@@ -13,6 +13,7 @@ import math
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +23,7 @@ from drlink_control_db import ControlPlaneError, resolve_root, utc_now_iso
 AUDIT_SCHEMA_VERSION = 1
 ACCESS_DECISION = "ACCESS_DECISION"
 MAX_EVENT_BYTES = 8 * 1024
+MAX_STATE_BYTES = 4 * 1024
 DEFAULT_SEGMENT_BYTES = 256 * 1024
 DEFAULT_HIGH_WATER_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_SEGMENTS_PER_INGEST = 4
@@ -241,9 +243,38 @@ class DurableAuditSpool:
         finally:
             os.close(fd)
 
+    def _read_state_file_locked(self) -> str:
+        # The sequence authority may never be read through a filesystem alias,
+        # unbounded file, or special device. Locking only protects our writers.
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit state file-open is unavailable.")
+        fd = os.open(
+            str(self.state_path),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not 0 < info.st_size <= MAX_STATE_BYTES
+            ):
+                raise ValueError("Audit state is not a bounded standalone file.")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                payload = handle.read(MAX_STATE_BYTES + 1)
+            if len(payload) != info.st_size:
+                raise ValueError("Audit state changed during read.")
+            return payload.decode("utf-8")
+        finally:
+            os.close(fd)
+
     def _load_state_locked(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            data = json.loads(
+                self._read_state_file_locked(),
+                object_pairs_hook=_unique_audit_object,
+                parse_constant=_reject_nonfinite_audit_constant,
+            )
             # An existing state file is authoritative. Missing, zero, or
             # coerced sequence numbers could reuse a committed audit sequence.
             next_sequence = data.get("next_sequence")

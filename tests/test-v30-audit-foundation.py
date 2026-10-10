@@ -293,6 +293,58 @@ class V30AuditSpoolTests(unittest.TestCase):
         second = self.spool.enqueue(self._event(result="DENY"))
         self.assertEqual(second["source_sequence"], 2)
 
+    def test_duplicate_authoritative_state_keys_fail_closed_before_sequence_reuse(self):
+        first = self.spool.enqueue(self._event())
+        self.assertEqual(first["source_sequence"], 1)
+        before_events = self.spool.active_path.read_bytes()
+        valid_state = self.spool.state_path.read_bytes()
+        malformed = (
+            '{"next_sequence":2,"next_sequence":1,"enqueue_failures":0,'
+            '"dropped_deny_count":0}',
+            '{"next_sequence":2,"enqueue_failures":1,"enqueue_failures":0,'
+            '"dropped_deny_count":0}',
+            '{"next_sequence":2,"enqueue_failures":0,'
+            '"dropped_deny_count":2,"dropped_deny_count":0}',
+        )
+        for raw in malformed:
+            with self.subTest(state=raw):
+                self.spool.state_path.write_text(raw + "\n", encoding="utf-8")
+                with self.assertRaises(AuditUnavailable):
+                    self.spool.enqueue(self._event(result="DENY"))
+                health = self.spool.health()
+                self.assertEqual(health["state_status"], "UNREADABLE")
+                self.assertEqual(self.spool.active_path.read_bytes(), before_events)
+                self.assertEqual(self.spool.state_path.read_bytes(), (raw + "\n").encode())
+        self.spool.state_path.write_bytes(valid_state)
+        next_event = self.spool.enqueue(self._event(result="DENY"))
+        self.assertEqual(next_event["source_sequence"], 2)
+
+    def test_bounded_authoritative_state_rejects_links_and_oversize(self):
+        first = self.spool.enqueue(self._event())
+        self.assertEqual(first["source_sequence"], 1)
+        valid_state = self.spool.state_path.read_bytes()
+        before_events = self.spool.active_path.read_bytes()
+        external = self.tmp / "external-state-preserved.json"
+        external.write_bytes(valid_state)
+        for kind in ("oversized", "symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                self.spool.state_path.unlink(missing_ok=True)
+                if kind == "oversized":
+                    self.spool.state_path.write_bytes(valid_state + b" " * 16384)
+                elif kind == "symlink":
+                    self.spool.state_path.symlink_to(external)
+                else:
+                    os.link(external, self.spool.state_path)
+                with self.assertRaises(AuditUnavailable):
+                    self.spool.enqueue(self._event(result="DENY"))
+                self.assertEqual(self.spool.active_path.read_bytes(), before_events)
+                self.assertEqual(external.read_bytes(), valid_state)
+                self.assertEqual(self.spool.health()["state_status"], "UNREADABLE")
+        self.spool.state_path.unlink()
+        self.spool.state_path.write_bytes(valid_state)
+        next_event = self.spool.enqueue(self._event(result="DENY"))
+        self.assertEqual(next_event["source_sequence"], 2)
+
     def test_missing_sequence_state_with_pending_spool_fails_closed(self):
         self.spool.enqueue(self._event())
         before = self.spool.active_path.read_bytes()
