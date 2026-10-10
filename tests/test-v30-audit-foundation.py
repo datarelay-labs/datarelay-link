@@ -370,6 +370,16 @@ class V30AuditSpoolTests(unittest.TestCase):
         second = self.spool.enqueue(self._event(result="DENY"))
         self.assertEqual(second["source_sequence"], 2)
 
+    def test_spool_rejects_nonfinite_metadata_before_durability(self):
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=repr(invalid)):
+                event = self._event()
+                event["source_meta"] = {"ip": invalid}
+                with self.assertRaises(AuditEventInvalid):
+                    self.spool.enqueue(event)
+                self.assertFalse(self.spool.state_path.exists())
+                self.assertFalse(self.spool.active_path.exists())
+
     def test_spool_seals_active_segment(self):
         self.spool.enqueue(self._event())
         segment = self.spool.seal_active()
@@ -584,6 +594,46 @@ class V30AuditIngestorTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
                 ).fetchone()[0], 0)
         segment.write_text(json.dumps(valid) + "\n", encoding="utf-8")
+        self.assertEqual(self.ingestor.ingest(max_segments=1)["inserted"], 1)
+
+    def test_import_rejects_duplicate_keys_and_nonfinite_json_without_checkpoint(self):
+        valid = self.spool.enqueue(self._event("ALLOW", "strict-json-envelope"))
+        segment = self.spool.seal_active()
+        self.assertIsNotNone(segment)
+        raw = json.dumps(valid, sort_keys=True)
+        variants = (
+            ("duplicate-source", raw.replace(
+                '"source": "remote-access"',
+                '"source": "untrusted", "source": "remote-access"', 1,
+            )),
+            ("duplicate-nested-ip", raw.replace(
+                '"ip": "198.51.100.10"',
+                '"ip": "203.0.113.5", "ip": "198.51.100.10"', 1,
+            )),
+            ("nonfinite-nan", raw.replace(
+                '"ip": "198.51.100.10"', '"ip": NaN', 1,
+            )),
+            ("nonfinite-infinity", raw.replace(
+                '"ip": "198.51.100.10"', '"ip": Infinity', 1,
+            )),
+            ("nonfinite-negative-infinity", raw.replace(
+                '"ip": "198.51.100.10"', '"ip": -Infinity', 1,
+            )),
+        )
+        for label, malformed in variants:
+            with self.subTest(label=label):
+                self.assertNotEqual(malformed, raw)
+                segment.write_text(malformed + "\n", encoding="utf-8")
+                with self.assertRaises(AuditEventInvalid):
+                    self.ingestor.ingest(max_segments=1)
+                self.assertTrue(segment.exists())
+                self.assertIsNone(self.plane.conn.execute(
+                    "SELECT * FROM audit_ingest_checkpoints WHERE source='remote-access'"
+                ).fetchone())
+                self.assertEqual(self.plane.conn.execute(
+                    "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
+                ).fetchone()[0], 0)
+        segment.write_text(raw + "\n", encoding="utf-8")
         self.assertEqual(self.ingestor.ingest(max_segments=1)["inserted"], 1)
 
     def test_invalid_segment_is_retained_and_not_checkpointed(self):

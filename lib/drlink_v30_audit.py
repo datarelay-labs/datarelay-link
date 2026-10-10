@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -362,10 +363,16 @@ class DurableAuditSpool:
             )
             record["source_sequence"] = sequence
             validate_access_event(record)
-            line = (
-                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                + "\n"
-            ).encode("utf-8")
+            try:
+                line = (
+                    json.dumps(
+                        record, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False, allow_nan=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise AuditEventInvalid("Audit event is not finite JSON.") from exc
             if len(line) > MAX_EVENT_BYTES:
                 raise AuditEventInvalid("Audit event exceeds maximum encoded size.")
             if self.spool_bytes() + len(line) > self.high_water_bytes:
@@ -475,6 +482,11 @@ def validate_access_event(event: dict[str, Any]) -> None:
             raise AuditEventInvalid("Audit metadata contains unapproved fields.")
         if any(isinstance(value, (dict, list, tuple, bool)) for value in metadata.values()):
             raise AuditEventInvalid("Audit metadata values must be scalar.")
+        if any(
+            isinstance(value, float) and not math.isfinite(value)
+            for value in metadata.values()
+        ):
+            raise AuditEventInvalid("Audit metadata values must be finite.")
         # Builders normalize ports to an integer. Imported JSONL must not
         # silently coerce strings or fractional evidence to a different port.
         if (
@@ -514,6 +526,19 @@ def validate_access_event(event: dict[str, Any]) -> None:
     _safe_meta(event.get("destination_meta") or {}, DESTINATION_META_KEYS)
 
 
+def _unique_audit_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in audit event JSON.")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_audit_constant(value: str) -> None:
+    raise ValueError("Non-finite number in audit event JSON: %s" % value)
+
+
 class AuditIngestor:
     """Core-owned bounded spool -> SQLite importer."""
 
@@ -533,7 +558,11 @@ class AuditIngestor:
             if not raw.strip():
                 continue
             try:
-                event = json.loads(raw.decode("utf-8"))
+                event = json.loads(
+                    raw.decode("utf-8"),
+                    object_pairs_hook=_unique_audit_object,
+                    parse_constant=_reject_nonfinite_audit_constant,
+                )
             except Exception as exc:
                 raise AuditEventInvalid(
                     "Audit segment %s line %s is invalid JSON." % (path.name, lineno)
