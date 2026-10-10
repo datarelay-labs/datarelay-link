@@ -301,6 +301,41 @@ class V30AuditSpoolTests(unittest.TestCase):
         self.spool.enqueue(self._event(result="DENY"))
         self.assertIsNotNone(self.spool.seal_active())
 
+    def test_spool_root_alias_is_rejected_before_directory_chmod_or_creation(self):
+        external = self.tmp / "protected-external-dir"
+        external.mkdir()
+        external.chmod(0o755)
+        mode = external.stat().st_mode & 0o777
+        root_alias = self.tmp / "spool-root-alias"
+        root_alias.symlink_to(external, target_is_directory=True)
+        parent_alias = self.tmp / "spool-parent-alias"
+        parent_alias.symlink_to(external, target_is_directory=True)
+
+        for path, create in (
+            (root_alias, True), (root_alias, False),
+            (parent_alias / "new-spool", True),
+        ):
+            with self.subTest(path=str(path), create=create):
+                with self.assertRaises(AuditUnavailable):
+                    DurableAuditSpool(path, "remote-access", create=create)
+                self.assertEqual(external.stat().st_mode & 0o777, mode)
+                self.assertFalse((external / ".lock").exists())
+                self.assertFalse((external / "new-spool").exists())
+
+    def test_spool_root_mode_failure_cannot_allow_writable_directory(self):
+        root = self.tmp / "preexisting-public-audit"
+        root.mkdir(mode=0o755)
+        root.chmod(0o755)
+        before = root.stat().st_mode & 0o777
+        with patch("drlink_v30_audit.os.fchmod",
+                   side_effect=PermissionError("spool mode cannot be secured")):
+            with self.assertRaises(AuditUnavailable):
+                DurableAuditSpool(root, "remote-access", create=True)
+        self.assertEqual(root.stat().st_mode & 0o777, before)
+        self.assertFalse((root / ".lock").exists())
+        self.assertFalse((root / "state.json").exists())
+        self.assertFalse((root / "active.jsonl").exists())
+
     def test_sequence_is_durable_across_spool_instances(self):
         one = self.spool.enqueue(self._event())
         again = DurableAuditSpool(

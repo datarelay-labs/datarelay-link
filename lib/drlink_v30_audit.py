@@ -216,17 +216,35 @@ class DurableAuditSpool:
         create: bool = True,
     ):
         self.root = Path(root)
+        # Reject directory aliases *before* mkdir/chmod: a linked parent/root
+        # could redirect this writer and its mode changes outside the spool.
+        if any(path.is_symlink() for path in (self.root, *self.root.parents)):
+            raise AuditUnavailable("Audit spool root must not traverse a symlink.")
         self.source = _safe_text(source, limit=128)
         if not self.source:
             raise ValueError("audit spool source is required")
         self.segment_bytes = max(MAX_EVENT_BYTES * 2, int(segment_bytes))
         self.high_water_bytes = max(self.segment_bytes * 2, int(high_water_bytes))
         if create:
-            self.root.mkdir(parents=True, exist_ok=True)
+            # A failed mode transition is not harmless: other users could
+            # replace the journal/lock under a writable spool directory.
             try:
-                os.chmod(self.root, 0o700)
-            except OSError:
-                pass
+                self.root.mkdir(parents=True, exist_ok=True)
+                if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+                    raise AuditUnavailable("Secure audit spool directory open is unavailable.")
+                fd = os.open(
+                    str(self.root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                )
+                try:
+                    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise AuditUnavailable("Audit spool root is not a directory.")
+                    os.fchmod(fd, 0o700)
+                    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                        raise AuditUnavailable("Audit spool root is not private.")
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                raise AuditUnavailable("Audit spool root cannot be secured.") from exc
         self.lock_path = self.root / ".lock"
         self.state_path = self.root / "state.json"
         self.active_path = self.root / "active.jsonl"
