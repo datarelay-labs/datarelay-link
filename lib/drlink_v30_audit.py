@@ -677,6 +677,11 @@ class AuditIngestor:
             os.close(fd)
         if len(payload) > self.spool.segment_bytes + MAX_EVENT_BYTES:
             raise AuditEventInvalid("Audit spool segment exceeds bounded size.")
+        # Only a newline-terminated JSONL record is a complete event. A
+        # crash between writing a valid JSON object and its newline must
+        # not advance the checkpoint or discard the uncommitted evidence.
+        if not payload or not payload.endswith(b"\n"):
+            raise AuditEventInvalid("Audit spool segment is empty or incomplete.")
         events: list[dict[str, Any]] = []
         for lineno, raw in enumerate(payload.splitlines(), start=1):
             if not raw.strip():
@@ -695,6 +700,8 @@ class AuditIngestor:
             if str(event["source"]) != self.spool.source:
                 raise AuditEventInvalid("Audit segment contains the wrong source.")
             events.append(event)
+        if not events:
+            raise AuditEventInvalid("Audit segment contains no committed events.")
         return events
 
     def _insert_event(self, event: dict[str, Any]) -> bool:

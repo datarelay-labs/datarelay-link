@@ -866,6 +866,50 @@ class V30AuditIngestorTests(unittest.TestCase):
         segment.write_bytes(raw)
         self.assertEqual(self.ingestor.ingest(max_segments=1)["inserted"], 1)
 
+    def test_incomplete_final_jsonl_line_never_advances_checkpoint(self):
+        # A crashed producer can write all JSON bytes but not the trailing
+        # newline. Such a line was not fully committed and must be retained.
+        event = self.spool.enqueue(self._event("ALLOW", "incomplete-line"))
+        segment = self.spool.seal_active()
+        self.assertIsNotNone(segment)
+        valid_bytes = segment.read_bytes()
+        self.assertTrue(valid_bytes.endswith(b"\n"))
+        segment.write_bytes(valid_bytes[:-1])
+        with self.assertRaises(AuditEventInvalid):
+            self.ingestor.ingest(max_segments=1)
+        self.assertTrue(segment.exists())
+        self.assertEqual(segment.read_bytes(), valid_bytes[:-1])
+        self.assertIsNone(
+            self.plane.conn.execute(
+                "SELECT * FROM audit_ingest_checkpoints WHERE source='remote-access'"
+            ).fetchone()
+        )
+        self.assertEqual(self.plane.conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
+        ).fetchone()[0], 0)
+        segment.write_bytes(valid_bytes)
+        result = self.ingestor.ingest(max_segments=1)
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(result["last_sequence"], event["source_sequence"])
+
+    def test_empty_or_blank_segment_is_retained_without_checkpoint(self):
+        self.spool.enqueue(self._event("ALLOW", "empty-segment"))
+        segment = self.spool.seal_active()
+        self.assertIsNotNone(segment)
+        for malformed in (b"", b"\n", b"  \n"):
+            with self.subTest(malformed=repr(malformed)):
+                segment.write_bytes(malformed)
+                with self.assertRaises(AuditEventInvalid):
+                    self.ingestor.ingest(max_segments=1)
+                self.assertTrue(segment.exists())
+                self.assertEqual(segment.read_bytes(), malformed)
+                self.assertIsNone(self.plane.conn.execute(
+                    "SELECT * FROM audit_ingest_checkpoints WHERE source='remote-access'"
+                ).fetchone())
+                self.assertEqual(self.plane.conn.execute(
+                    "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
+                ).fetchone()[0], 0)
+
     def test_invalid_segment_is_retained_and_not_checkpointed(self):
         # A durable producer has sequence state even when a segment is corrupt.
         self.spool.state_path.write_text(
