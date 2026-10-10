@@ -337,6 +337,46 @@ class V30ManagementJobTests(unittest.TestCase):
         )
         self.assertEqual(self.engine.get(job["id"])["status"], SUCCEEDED)
 
+    def test_job_actor_identity_rejects_coercion_and_controls_before_enqueue(self):
+        for invalid in (True, 7, 1.5, ["operator"], {"role": "operator"},
+                        "ops" + chr(10) + "admin", "ops" + chr(9) + "admin",
+                        "ops" + chr(27) + "admin"):
+            with self.subTest(actor=repr(invalid)):
+                with self.assertRaises(ControlPlaneError):
+                    self._enqueue(requested_by=invalid)
+                self.assertEqual(
+                    self.engine.conn.execute(
+                        "SELECT COUNT(*) FROM management_jobs"
+                    ).fetchone()[0], 0
+                )
+        self.assertEqual(self._enqueue(requested_by="web:admin")["requested_by"], "web:admin")
+
+    def test_worker_and_target_identity_reject_coercion_before_claim(self):
+        job = self._enqueue(targets=("1",))
+        for invalid in (True, 1, 1.5, ["worker"], {"id": "1"},
+                        "worker" + chr(10) + "name", "worker" + chr(9) + "name",
+                        "worker" + chr(27)):
+            with self.subTest(worker=repr(invalid)):
+                with self.assertRaises(ControlPlaneError):
+                    self.engine.claim_targets(worker_id=invalid, limit=1,
+                                              now=self.now + timedelta(seconds=1))
+                self.assertEqual(self.engine.get(job["id"])["status"], QUEUED)
+        for invalid in (True, 1, 1.5, ["1"], {"id": "1"},
+                        "1" + chr(10) + "forged", "1" + chr(9) + "forged"):
+            with self.subTest(target=repr(invalid)):
+                with self.assertRaises(ControlPlaneError):
+                    self.engine.claim_targets_for_target(
+                        target_id=invalid, worker_id="signed-agent", limit=1,
+                        now=self.now + timedelta(seconds=1),
+                    )
+                self.assertEqual(self.engine.get(job["id"])["status"], QUEUED)
+        claimed = self.engine.claim_targets_for_target(
+            target_id="1", worker_id="signed-agent", limit=1,
+            now=self.now + timedelta(seconds=1),
+        )
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(claimed[0]["target_id"], "1")
+
     def test_claim_and_per_target_results_are_truthful(self):
         job = self._enqueue(targets=("host-a", "host-b"))
         claims = self.engine.claim_targets(

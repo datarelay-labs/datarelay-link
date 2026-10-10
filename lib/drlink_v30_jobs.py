@@ -84,11 +84,17 @@ def _json(value: Any, *, max_bytes: int = 16384, field: str = "Management Job JS
 
 
 def _bounded_text(value: Any, *, field: str, max_len: int = 256) -> str:
-    text = str(value or "").strip()
+    # Actor, worker and target identity must not be synthesized by str(...)
+    # from a bool, number or container before an authorized queue/claim.
+    if not isinstance(value, str):
+        raise ControlPlaneError("%s must be a string." % field)
+    text = value.strip()
     if not text:
         raise ControlPlaneError("%s is required." % field)
     if len(text) > max_len:
         raise ControlPlaneError("%s is too long." % field)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ControlPlaneError("%s contains control characters." % field)
     return text
 
 
