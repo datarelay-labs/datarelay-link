@@ -296,6 +296,47 @@ class V30ManagementJobTests(unittest.TestCase):
         finally:
             bounded.close()
 
+    def test_nonfinite_job_payload_rejected_before_persisting_queue(self):
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            for value in (invalid, {"nested": [invalid]}):
+                with self.subTest(value=repr(value)):
+                    with self.assertRaises(ControlPlaneError):
+                        self._enqueue(
+                            targets=("host-a",),
+                            payload={"latency_seconds": value},
+                        )
+                    self.assertEqual(
+                        self.engine.conn.execute(
+                            "SELECT COUNT(*) FROM management_jobs"
+                        ).fetchone()[0], 0
+                    )
+
+    def test_nonfinite_agent_result_does_not_complete_running_claim(self):
+        job = self._enqueue(targets=("host-a",))
+        claim = self.engine.claim_targets(
+            worker_id="result-validation", limit=1,
+            now=self.now + timedelta(seconds=1),
+        )[0]
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=repr(invalid)):
+                with self.assertRaises(ControlPlaneError):
+                    self.engine.complete_target(
+                        job_id=claim["job_id"], target_id=claim["target_id"],
+                        claim_token=claim["claim_token"], status=SUCCEEDED,
+                        result={"latency_seconds": invalid},
+                        now=self.now + timedelta(seconds=2),
+                    )
+                target = self.engine.get(job["id"])["targets"][0]
+                self.assertEqual(target["status"], RUNNING)
+                self.assertEqual(target["result"], {})
+        self.engine.complete_target(
+            job_id=claim["job_id"], target_id=claim["target_id"],
+            claim_token=claim["claim_token"], status=SUCCEEDED,
+            result={"latency_seconds": 0.25},
+            now=self.now + timedelta(seconds=2),
+        )
+        self.assertEqual(self.engine.get(job["id"])["status"], SUCCEEDED)
+
     def test_claim_and_per_target_results_are_truthful(self):
         job = self._enqueue(targets=("host-a", "host-b"))
         claims = self.engine.claim_targets(

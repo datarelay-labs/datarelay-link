@@ -75,7 +75,7 @@ def _parse_utc(value: str) -> datetime:
 
 def _json(value: Any, *, max_bytes: int = 16384, field: str = "Management Job JSON") -> str:
     try:
-        raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ControlPlaneError("%s is not JSON serializable." % field) from exc
     if len(raw.encode("utf-8")) > max_bytes:
