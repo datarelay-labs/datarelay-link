@@ -232,9 +232,29 @@ class DurableAuditSpool:
         self.active_path = self.root / "active.jsonl"
 
     def _lock(self):
-        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit spool lock file-open is unavailable.")
+        fd = None
+        try:
+            fd = os.open(
+                str(self.lock_path),
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                | getattr(os, "O_NONBLOCK", 0),
+                0o600,
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable("Audit spool lock must be a standalone regular file.")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except OSError as exc:
+            if fd is not None:
+                os.close(fd)
+            raise AuditUnavailable("Audit spool lock is unavailable.") from exc
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            raise
 
     @staticmethod
     def _unlock(fd: int) -> None:
@@ -357,16 +377,24 @@ class DurableAuditSpool:
 
     def _seal_active_locked(self, last_sequence: Optional[int] = None) -> Optional[Path]:
         try:
-            if not self.active_path.is_file() or self.active_path.stat().st_size <= 0:
-                return None
-        except OSError:
+            info = self.active_path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool active file is unreadable.") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise AuditUnavailable("Audit spool active file is not a standalone regular file.")
+        if info.st_size <= 0:
             return None
         suffix = int(last_sequence or 0)
         segment = self.root / (
             "segment-%020d-%s.jsonl" % (suffix, secrets.token_hex(6))
         )
-        os.replace(self.active_path, segment)
-        _fsync_dir(self.root)
+        try:
+            os.replace(self.active_path, segment)
+            _fsync_dir(self.root)
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool segment sealing failed.") from exc
         return segment
 
     def seal_active(self) -> Optional[Path]:
@@ -415,12 +443,21 @@ class DurableAuditSpool:
             state["next_sequence"] = sequence + 1
             self._store_state_locked(state)
 
-            out = os.open(
-                str(self.active_path),
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                0o600,
-            )
             try:
+                out = os.open(
+                    str(self.active_path),
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                    | getattr(os, "O_NONBLOCK", 0),
+                    0o600,
+                )
+            except OSError as exc:
+                raise AuditUnavailable("Durable audit spool active file is unavailable.") from exc
+            try:
+                info = os.fstat(out)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise AuditUnavailable(
+                        "Audit spool active file is not a standalone regular file."
+                    )
                 _write_all(out, line)
                 os.fsync(out)
             except Exception as exc:
@@ -578,10 +615,32 @@ class AuditIngestor:
         self.spool = spool
 
     def _load_segment(self, path: Path) -> list[dict[str, Any]]:
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit segment file-open is unavailable.")
         try:
-            payload = path.read_bytes()
+            fd = os.open(
+                str(path),
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            )
         except OSError as exc:
             raise AuditUnavailable("Audit spool segment is unreadable.") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable(
+                    "Audit spool segment is not a standalone regular file."
+                )
+            limit = self.spool.segment_bytes + MAX_EVENT_BYTES
+            if info.st_size > limit:
+                raise AuditEventInvalid("Audit spool segment exceeds bounded size.")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                payload = handle.read(limit + 1)
+            if len(payload) != info.st_size:
+                raise AuditUnavailable("Audit spool segment changed while reading.")
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool segment is unreadable.") from exc
+        finally:
+            os.close(fd)
         if len(payload) > self.spool.segment_bytes + MAX_EVENT_BYTES:
             raise AuditEventInvalid("Audit spool segment exceeds bounded size.")
         events: list[dict[str, Any]] = []

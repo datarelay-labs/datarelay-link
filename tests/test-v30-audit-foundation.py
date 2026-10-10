@@ -257,6 +257,50 @@ class V30AuditSpoolTests(unittest.TestCase):
         self.assertEqual(injected, [True])
         self.assertEqual(self.spool.active_path.read_bytes(), b"")
 
+    def test_spool_rejects_linked_lock_and_active_files(self):
+        # A writable spool path cannot point at a file outside its private root.
+        for kind in ("lock-symlink", "lock-hardlink", "active-symlink", "active-hardlink"):
+            with self.subTest(kind=kind):
+                spool = DurableAuditSpool(
+                    self.tmp / ("unsafe-" + kind), "remote-access",
+                    segment_bytes=16 * 1024, high_water_bytes=64 * 1024,
+                )
+                external = self.tmp / ("outside-" + kind)
+                external.write_bytes(b"EXTERNAL_BYTES_MUST_NOT_CHANGE")
+                if kind.startswith("lock"):
+                    target = spool.lock_path
+                else:
+                    spool.enqueue(self._event())
+                    target = spool.active_path
+                    target.unlink()
+                if kind.endswith("symlink"):
+                    target.symlink_to(external)
+                else:
+                    os.link(external, target)
+                with self.assertRaises(AuditUnavailable):
+                    spool.enqueue(self._event(result="DENY"))
+                self.assertEqual(external.read_bytes(), b"EXTERNAL_BYTES_MUST_NOT_CHANGE")
+                self.assertEqual(target.exists(), True)
+
+    def test_sealing_rejects_aliased_active_file(self):
+        self.spool.enqueue(self._event())
+        external = self.tmp / "outside-active-for-seal.jsonl"
+        external.write_bytes(b"EXTERNAL_NOT_A_SPOOL_SEGMENT")
+        for linked in ("symlink", "hardlink"):
+            with self.subTest(linked=linked):
+                self.spool.active_path.unlink(missing_ok=True)
+                if linked == "symlink":
+                    self.spool.active_path.symlink_to(external)
+                else:
+                    os.link(external, self.spool.active_path)
+                with self.assertRaises(AuditUnavailable):
+                    self.spool.seal_active()
+                self.assertEqual(external.read_bytes(), b"EXTERNAL_NOT_A_SPOOL_SEGMENT")
+                self.assertEqual(self.spool.segments(), [])
+        self.spool.active_path.unlink()
+        self.spool.enqueue(self._event(result="DENY"))
+        self.assertIsNotNone(self.spool.seal_active())
+
     def test_sequence_is_durable_across_spool_instances(self):
         one = self.spool.enqueue(self._event())
         again = DurableAuditSpool(
@@ -686,6 +730,34 @@ class V30AuditIngestorTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
                 ).fetchone()[0], 0)
         segment.write_text(raw + "\n", encoding="utf-8")
+        self.assertEqual(self.ingestor.ingest(max_segments=1)["inserted"], 1)
+
+    def test_ingest_refuses_segment_links_without_touching_sqlite(self):
+        event = self.spool.enqueue(self._event("ALLOW", "segment-path-boundary"))
+        segment = self.spool.seal_active()
+        self.assertIsNotNone(segment)
+        segment.unlink()
+        raw = (json.dumps(event, sort_keys=True) + "\n").encode("utf-8")
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                external = Path(self.tmp) / ("outside-segment-" + kind + ".jsonl")
+                external.write_bytes(raw)
+                if kind == "symlink":
+                    segment.symlink_to(external)
+                else:
+                    os.link(external, segment)
+                with self.assertRaises(AuditUnavailable):
+                    self.ingestor.ingest(max_segments=1)
+                self.assertEqual(external.read_bytes(), raw)
+                self.assertEqual(segment.exists(), True)
+                self.assertIsNone(self.plane.conn.execute(
+                    "SELECT * FROM audit_ingest_checkpoints WHERE source='remote-access'"
+                ).fetchone())
+                self.assertEqual(self.plane.conn.execute(
+                    "SELECT COUNT(*) FROM audit_events WHERE category='ACCESS_DECISION'"
+                ).fetchone()[0], 0)
+                segment.unlink()
+        segment.write_bytes(raw)
         self.assertEqual(self.ingestor.ingest(max_segments=1)["inserted"], 1)
 
     def test_invalid_segment_is_retained_and_not_checkpointed(self):
