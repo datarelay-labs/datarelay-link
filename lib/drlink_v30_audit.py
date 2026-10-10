@@ -183,12 +183,17 @@ def build_access_decision_event(
 
 
 def _fsync_dir(path: Path) -> None:
+    """An audit journal is not durable if its directory entry cannot be synced."""
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+        raise AuditUnavailable("Secure audit spool directory sync is unavailable.")
     try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise AuditUnavailable("Audit spool directory sync cannot open directory.") from exc
     try:
         os.fsync(fd)
+    except OSError as exc:
+        raise AuditUnavailable("Audit spool directory sync failed.") from exc
     finally:
         os.close(fd)
 
@@ -382,16 +387,18 @@ class DurableAuditSpool:
         total = 0
         for path in self.root.glob("*.jsonl"):
             try:
-                total += path.stat().st_size
-            except OSError:
-                pass
+                info = path.lstat()
+            except OSError as exc:
+                raise AuditUnavailable("Audit spool backlog is unreadable.") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable("Audit spool backlog contains an unsafe file.")
+            total += info.st_size
         return total
 
     def segments(self) -> list[Path]:
-        return sorted(
-            (p for p in self.root.glob("segment-*.jsonl") if p.is_file()),
-            key=lambda p: p.name,
-        )
+        # Do not silently omit a dangling symlink or other suspicious entry.
+        # Missing sequence state + ignored segment could reuse sequence one.
+        return sorted(self.root.glob("segment-*.jsonl"), key=lambda p: p.name)
 
     def _seal_active_locked(self, last_sequence: Optional[int] = None) -> Optional[Path]:
         try:
@@ -519,10 +526,19 @@ class DurableAuditSpool:
                 oldest_age = max(0, int(time.time() - min(p.stat().st_mtime for p in segments)))
             except OSError:
                 oldest_age = 0
-        size = self.spool_bytes()
+        try:
+            size = self.spool_bytes()
+            backlog_readable = True
+        except AuditUnavailable:
+            # Unknown backlog is not an empty backlog. Surface a critical
+            # unhealthy state instead of erasing evidence or crashing Attention.
+            size = None
+            backlog_readable = False
         try:
             state = self._load_state_locked()
-            state_readable = True
+            state_readable = backlog_readable
+            if not backlog_readable:
+                state = {}
         except Exception:
             # A corrupt or missing authoritative sequence state is not
             # healthy, and its lost-event counters are UNKNOWN, never zero.
@@ -532,7 +548,7 @@ class DurableAuditSpool:
             "source": self.source,
             "spool_bytes": size,
             "high_water_bytes": self.high_water_bytes,
-            "high_water": size >= self.high_water_bytes,
+            "high_water": size is None or size >= self.high_water_bytes,
             "segment_count": len(segments),
             "oldest_segment_age_seconds": oldest_age,
             "state_status": "OK" if state_readable else "UNREADABLE",

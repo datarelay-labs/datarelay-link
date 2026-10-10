@@ -257,6 +257,44 @@ class V30AuditSpoolTests(unittest.TestCase):
         self.assertEqual(injected, [True])
         self.assertEqual(self.spool.active_path.read_bytes(), b"")
 
+    def test_directory_sync_open_failure_rejects_false_durable_enqueue(self):
+        original_open = os.open
+
+        def refuse_directory_sync(path, flags, *args, **kwargs):
+            if str(path) == str(self.spool.root) and flags & os.O_DIRECTORY:
+                raise OSError("audit directory descriptor unavailable")
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch("drlink_v30_audit.os.open", side_effect=refuse_directory_sync):
+            with self.assertRaises(AuditUnavailable):
+                self.spool.enqueue(self._event())
+        # The reserved sequence may have reached disk, but an event was not
+        # durably acknowledged and an ALLOW must never be falsely reported.
+        self.assertFalse(self.spool.active_path.exists())
+        self.assertEqual(
+            json.loads(self.spool.state_path.read_text())["next_sequence"], 2
+        )
+        recovered = self.spool.enqueue(self._event(result="DENY"))
+        self.assertEqual(recovered["source_sequence"], 2)
+
+    def test_directory_fsync_failure_rejects_false_durable_enqueue(self):
+        original_fsync = os.fsync
+
+        def refuse_directory_fsync(fd):
+            if os.readlink("/proc/self/fd/%d" % fd) == str(self.spool.root):
+                raise OSError("audit directory flush unavailable")
+            return original_fsync(fd)
+
+        with patch("drlink_v30_audit.os.fsync", side_effect=refuse_directory_fsync):
+            with self.assertRaises(AuditUnavailable):
+                self.spool.enqueue(self._event())
+        self.assertFalse(self.spool.active_path.exists())
+        self.assertEqual(
+            json.loads(self.spool.state_path.read_text())["next_sequence"], 2
+        )
+        recovered = self.spool.enqueue(self._event(result="DENY"))
+        self.assertEqual(recovered["source_sequence"], 2)
+
     def test_spool_rejects_linked_lock_and_active_files(self):
         # A writable spool path cannot point at a file outside its private root.
         for kind in ("lock-symlink", "lock-hardlink", "active-symlink", "active-hardlink"):
@@ -423,6 +461,39 @@ class V30AuditSpoolTests(unittest.TestCase):
         self.spool.state_path.write_bytes(valid_state)
         next_event = self.spool.enqueue(self._event(result="DENY"))
         self.assertEqual(next_event["source_sequence"], 2)
+
+    def test_dangling_segment_never_resets_missing_authoritative_sequence(self):
+        # A broken symlink is still forensic residue: ignoring it could
+        # restart the source's sequence at one after losing state.json.
+        dangling = self.spool.root / "segment-00000000000000000001-unreadable.jsonl"
+        dangling.symlink_to(self.tmp / "missing-outside-segment")
+        with self.assertRaises(AuditUnavailable):
+            self.spool.enqueue(self._event())
+        self.assertFalse(self.spool.state_path.exists())
+        self.assertFalse(self.spool.active_path.exists())
+        self.assertEqual(self.spool.segments(), [dangling])
+        health = self.spool.health()
+        self.assertEqual(health["state_status"], "UNREADABLE")
+        self.assertTrue(health["high_water"])
+
+    def test_segment_alias_cannot_hide_from_high_water_or_attention(self):
+        self.spool.enqueue(self._event())
+        before_state = self.spool.state_path.read_bytes()
+        before_events = self.spool.active_path.read_bytes()
+        dangling = self.spool.root / "segment-00000000000000000001-unreadable.jsonl"
+        dangling.symlink_to(self.tmp / "outside-missing-segment")
+        with self.assertRaises(AuditUnavailable):
+            self.spool.enqueue(self._event(result="DENY"))
+        self.assertEqual(self.spool.state_path.read_bytes(), before_state)
+        self.assertEqual(self.spool.active_path.read_bytes(), before_events)
+        health = self.spool.health()
+        self.assertEqual(health["state_status"], "UNREADABLE")
+        self.assertIsNone(health["spool_bytes"])
+        self.assertTrue(health["high_water"])
+        dangling.unlink()
+        self.assertEqual(
+            self.spool.enqueue(self._event(result="DENY"))["source_sequence"], 2
+        )
 
     def test_missing_sequence_state_with_pending_spool_fails_closed(self):
         self.spool.enqueue(self._event())

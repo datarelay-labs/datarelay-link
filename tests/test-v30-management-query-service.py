@@ -600,6 +600,44 @@ class V30ManagementQueryServiceTests(unittest.TestCase):
                 else:
                     self.assertEqual(spool.state_path.read_bytes(), invalid)
 
+    def test_dangling_audit_segment_is_critical_attention_not_empty_backlog(self):
+        from drlink_v30_audit import (
+            AuditUnavailable, DurableAuditSpool, build_access_decision_event,
+            default_access_spool_root,
+        )
+
+        spool = DurableAuditSpool(
+            default_access_spool_root("remote", self.tmp), "remote-access",
+        )
+        event = build_access_decision_event(
+            source="remote-access", event_type="remote.access.decision",
+            result="ALLOW",
+        )
+        spool.enqueue(event)
+        state_before = spool.state_path.read_bytes()
+        active_before = spool.active_path.read_bytes()
+        dangling = spool.root / "segment-00000000000000000001-unreadable.jsonl"
+        dangling.symlink_to(spool.root / "nonexistent-external")
+        with self.assertRaises(AuditUnavailable):
+            spool.enqueue(event)
+        attention = self.service.attention_summary()
+        row = next(
+            item for item in attention["signals"]["audit_spool"]["items"]
+            if item["source"] == "remote-access"
+        )
+        self.assertEqual(row["state_status"], "UNREADABLE")
+        self.assertIsNone(row["spool_bytes"])
+        self.assertTrue(row["high_water"])
+        self.assertGreaterEqual(
+            attention["signals"]["audit_spool"]["degraded_count"], 1,
+        )
+        self.assertTrue(any(
+            item["kind"] == "audit-spool" and item["severity"] == "critical"
+            for item in attention["items"]
+        ))
+        self.assertEqual(spool.state_path.read_bytes(), state_before)
+        self.assertEqual(spool.active_path.read_bytes(), active_before)
+
     def test_invalid_spool_failure_counters_do_not_hide_critical_attention(self):
         from drlink_v30_audit import (
             AuditUnavailable, DurableAuditSpool, build_access_decision_event,
