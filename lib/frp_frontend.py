@@ -208,6 +208,39 @@ def _mcp_location_block(mcp_bridge_port):
 ''' % {'port': mcp_bridge_port}
 
 
+def validate_pinned_endpoint_roles(*, allocator_url, control_host, frontend_port,
+                                   mcp_hostname, mcp_mode):
+    """Reject incompatible TLS identities before publishing a frontend.
+
+    TLS certificate selection occurs at SNI/port, before an HTTP path is
+    available. A public MCP leaf cannot satisfy a Private CA pinned allocator
+    or WSS Agent using the same authority. Do not silently change Agent trust.
+    PRIVATE_CA mode deliberately uses the existing DRLink CA.
+    """
+    from urllib.parse import urlsplit
+
+    if str(mcp_mode or "").upper() not in ("AUTO_ACME", "USER_CERTIFICATE"):
+        return
+    def normalize(host):
+        return str(host or "").strip().strip("[]").rstrip(".").casefold()
+    mcp = normalize(mcp_hostname)
+    if not mcp:
+        return
+    allocator = urlsplit(str(allocator_url or ""))
+    allocator_collision = (
+        allocator.scheme.lower() == "https"
+        and normalize(allocator.hostname) == mcp
+        and (allocator.port or 443) == int(frontend_port)
+    )
+    if normalize(control_host) == mcp or allocator_collision:
+        raise ValueError(
+            "ENDPOINT_TLS_ROLE_CONFLICT: public MCP TLS authority %s:%s overlaps "
+            "the Private CA pinned allocator or relay. Configure distinct "
+            "MCP and Agent authorities with the existing CA and matching SAN; "
+            "do not disable TLS verification." % (mcp, frontend_port)
+        )
+
+
 def render_nginx_conf(
     public_host,
     frontend_port,

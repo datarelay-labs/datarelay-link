@@ -1538,11 +1538,33 @@ def _with_tls_lock(root, fn):
         ) from exc
 
 
+def _validate_agent_tls_roles(root, hostname, mode):
+    """Reject an incompatible public MCP role before issuing/activating a leaf."""
+    import frp_frontend as frontend
+    import frp_server_config as server_config
+
+    path = _root(root) / "etc/drlink/config.json"
+    if not path.is_file():
+        return
+    cfg = server_config.load_config(path)
+    if cfg.get("deployment_mode") != "single443":
+        return
+    try:
+        frontend.validate_pinned_endpoint_roles(
+            allocator_url=cfg.get("allocator_public_url"),
+            control_host=server_config.control_host(cfg),
+            frontend_port=int(cfg.get("frp_control_public_port") or 443),
+            mcp_hostname=hostname, mcp_mode=mode)
+    except ValueError as exc:
+        raise McpTlsError(str(exc), failure_class="ENDPOINT_TLS_ROLE_CONFLICT") from exc
+
+
 def activate_material(plane, root, meta: dict, *, reload: bool = True, health_port: Optional[int] = None,
                       health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None) -> dict:
     """Stage → validate → activate → reload → health. Preserves previous on failure."""
     host = meta.get("hostname") or load_state(plane).get("hostname")
     mode = meta.get("mode") or load_state(plane).get("mode")
+    _validate_agent_tls_roles(root, host, mode)
 
     def _do():
         fullchain = meta["fullchain_pem"]
@@ -1651,6 +1673,7 @@ def issue_and_activate(plane, root=None, *, reload: bool = True, health_port: Op
             failure_class="TLS_MODE_INVALID",
         )
 
+    _validate_agent_tls_roles(root, host, mode)
     # Record pending intent without holding ACME in a write txn.
     state["pending_intent"] = {
         "mode": mode,

@@ -1488,6 +1488,12 @@ frp_server_apply_project_upgrade() {
   }
 
   frp_load_installed_server_runtime || return 1
+  if declare -F frp_server_check_endpoint_tls_roles >/dev/null 2>&1 &&
+      ! frp_server_check_endpoint_tls_roles; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
+    return 1
+  fi
   if ! frp_resolve_project_update_identity; then
     return 1
   fi
