@@ -66,8 +66,13 @@ function Get-FrpQualifiedWindowsUpdateMetadata {
 
 function Invoke-FrpVerifiedWindowsBootstrapUpgrade {
     param([Parameter(Mandatory=$true)][string]$Path)
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path -Upgrade
-    if ($LASTEXITCODE -ne 0) { throw "ERROR: qualified Windows product upgrade failed (exit $LASTEXITCODE)." }
+    # Stream diagnostics to the operator, not the success-output stream of
+    # the function that the public CLI uses as its integer exit status.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path -Upgrade | Out-Host
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "ERROR: qualified Windows product upgrade failed (exit $rc)."
+    }
 }
 
 function Invoke-FrpQualifiedWindowsProductUpdate {
@@ -93,14 +98,17 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
         $channel = [string]$installedVersion['RELEASE_CHANNEL']
     }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('drlink-update-' + [guid]::NewGuid().ToString('N'))
+    $failureClass = 'UPDATE_PREPARATION_FAILED'
     try {
         New-FrpProtectedDirectory -Path $work | Out-Null
         $manifestFile = Join-Path $work 'manifest.json'
         $sumsFile = Join-Path $work 'SHA256SUMS'
         $bootstrap = Join-Path $work 'bootstrap-client.ps1'
+        $failureClass = 'UPDATE_DOWNLOAD_FAILED'
         Write-Host 'Downloading qualified update metadata from DRLink Server...'
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/manifest.json" -DestinationPath $manifestFile
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/SHA256SUMS" -DestinationPath $sumsFile
+        $failureClass = 'INTEGRITY_FAILED'
         $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
         $target = Get-FrpQualifiedWindowsUpdateMetadata -Manifest $manifest -Checksums (Get-Content -LiteralPath $sumsFile -Raw) -InstalledChannel $channel
         Write-Host ("Data Relay Link: {0} -> {1}" -f (Get-FrpProjectVersion), $target.ProjectVersion)
@@ -111,14 +119,18 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
             Write-Host 'Check only. No update changes were applied.'
             return
         }
+        $failureClass = 'UPDATE_DOWNLOAD_FAILED'
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/agent/bootstrap-client.ps1" -DestinationPath $bootstrap
+        $failureClass = 'INTEGRITY_FAILED'
         if ((Get-FrpSha256HexOfFile -Path $bootstrap) -cne $target.Sha256) {
             throw 'ERROR: downloaded Windows product artifact SHA256 mismatch. No update changes were applied.'
         }
         Write-Host 'Qualified Windows product artifact verified.'
         # The existing -Upgrade installer re-verifies the outer bytes with
         # the enrolled Server, then refreshes software without enrollment.
+        $failureClass = 'UPDATE_INSTALLER_FAILED'
         Invoke-FrpVerifiedWindowsBootstrapUpgrade -Path $bootstrap
+        $failureClass = 'UPDATE_POSTVERIFY_FAILED'
         $result = Get-Content -LiteralPath (Get-FrpVersionPath) -Raw
         if ($result -notmatch ('(?m)^PROJECT_VERSION=' + [regex]::Escape($target.ProjectVersion) + '\r?$') -or
             $result -notmatch ('(?m)^SOURCE_HEAD=' + [regex]::Escape($target.SourceHead) + '\r?$') -or
@@ -126,6 +138,9 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
             throw 'ERROR: installed Windows product provenance does not match the verified target.'
         }
         Write-Host 'Product update complete. Identity, ports, services and CA trust preserved.'
+    } catch {
+        $_.Exception.Data['DrlinkFailureClass'] = $failureClass
+        throw
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }

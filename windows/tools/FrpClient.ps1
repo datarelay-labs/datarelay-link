@@ -735,7 +735,9 @@ function Invoke-FrpClientUpdate {
             } catch {
                 Write-Host ("ERROR: product update failed: {0}" -f $_.Exception.Message)
                 Write-Host 'Do not uninstall or re-enroll the Agent Host. See docs/UPGRADE.md.'
-                Write-Host 'FAILURE_CLASS=INTEGRITY_FAILED'
+                $failureClass = [string]$_.Exception.Data['DrlinkFailureClass']
+                if (-not $failureClass) { $failureClass = 'UPDATE_PREPARATION_FAILED' }
+                Write-Host ("FAILURE_CLASS={0}" -f $failureClass)
                 return 1
             }
         }
