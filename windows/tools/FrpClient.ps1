@@ -1453,7 +1453,7 @@ switch ($Command) {
             Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
             exit 1
         }
-        Stop-FrpClient | Out-Null
+        # The common restart path preflights launch before stopping the owned process.
         Start-FrpClient -Force:$true | Out-Null
         Write-Host 'Agent Host restarted.'
         Write-Host 'Identity and public port reservations were preserved.'

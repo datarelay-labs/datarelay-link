@@ -18,6 +18,7 @@ $tests = @(
     'test-tls-hostname-negative.ps1',
     'test-persistence.ps1',
     'test-process-control.ps1',
+    'test-runtime-restart-preflight.ps1',
     'test-zero-touch-command.ps1',
     'test-windows-strict-launcher.ps1',
     'test-frpclient-entrypoint.ps1',

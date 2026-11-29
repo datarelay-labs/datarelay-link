@@ -239,6 +239,52 @@ function Start-FrpDetachedProcess {
     } -ErrorAction Stop)
 }
 
+# Verify the installed engine can actually execute under the current account.
+# File presence and ACLs alone cannot detect application-control/AV denial.
+# The short-lived version probe has no tunnel or configuration side effects.
+function Invoke-FrpEngineVersionProbe {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Path
+    $info.Arguments = '--version'
+    $info.WorkingDirectory = [System.IO.Path]::GetDirectoryName($Path)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    try {
+        if (-not $proc.Start()) { throw 'engine version probe did not start' }
+        if (-not $proc.WaitForExit(10000)) {
+            try { $proc.Kill(); $null = $proc.WaitForExit(1000) } catch { }
+            throw 'engine version probe timed out'
+        }
+        return $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Assert-FrpEngineExecutable {
+    if (-not (Test-FrpIsWindowsHost)) { return }
+    $path = Get-FrpFrpcPath
+    try {
+        $rc = Invoke-FrpEngineVersionProbe -Path $path
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [System.ComponentModel.Win32Exception]) {
+            $code = $cause.NativeErrorCode
+            if ($code -in @(5,225,226,577,1260)) {
+                throw ("ERROR: FRP_EXECUTION_BLOCKED: frpc.exe launch denied by Windows (error {0}). Check Windows security/application-control events and verify the qualified binary. Do not disable protection." -f $code)
+            }
+            throw ("ERROR: FRP_EXECUTION_PREFLIGHT_FAILED: frpc.exe launch failed (Windows error {0})." -f $code)
+        }
+        throw 'ERROR: FRP_EXECUTION_PREFLIGHT_FAILED: frpc.exe version probe could not complete.'
+    }
+    if ($rc -ne 0) {
+        throw ("ERROR: FRP_EXECUTION_PREFLIGHT_FAILED: frpc.exe version probe exited {0}." -f $rc)
+    }
+}
+
 function Start-FrpClient {
     <#
     .SYNOPSIS
@@ -257,21 +303,22 @@ function Start-FrpClient {
     if (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) {
         throw 'ERROR: frpc.exe is missing; run update or reinstall'
     }
-    Set-FrpClientRuntimeIntent -Intent active
-
     $existingMeta = Read-FrpPidMetadata
+    $running = $false
     if ($null -ne $existingMeta) {
         $existing = [int]$existingMeta.pid
-        if (Test-FrpProcessAlive -ProcessId $existing -ValidateOwnership -ExpectedExe $existingMeta.exe) {
-            if (-not $Force) {
-                Write-Host ("frpc already running (pid {0})" -f $existing)
-                return $existing
-            }
-            Stop-FrpClient | Out-Null
-        } else {
-            Clear-FrpPidFile
+        $running = Test-FrpProcessAlive -ProcessId $existing -ValidateOwnership -ExpectedExe $existingMeta.exe
+        if ($running -and -not $Force) {
+            Set-FrpClientRuntimeIntent -Intent active
+            Write-Host ("frpc already running (pid {0})" -f $existing)
+            return $existing
         }
+        if (-not $running) { Clear-FrpPidFile }
     }
+    # A known launch denial must never turn a working runtime into downtime.
+    Assert-FrpEngineExecutable
+    Set-FrpClientRuntimeIntent -Intent active
+    if ($running) { Stop-FrpClient | Out-Null }
 
     if (-not (Test-FrpIsWindowsHost)) {
         # Linux CI: spawn a disposable sleep process so stop won't kill the test host.
