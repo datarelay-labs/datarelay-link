@@ -190,7 +190,7 @@ enabled
 Example first rule:
 
 ```text
-set ai-access claude-prod source claude destination production-servers permission read-only paths /var/log/** enabled
+set ai-access claude-prod source claude destination production-servers permission read-only paths '/var/log/**' enabled
 ```
 
 ### 4.1 Canonical execution-account contract

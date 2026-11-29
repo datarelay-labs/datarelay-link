@@ -778,6 +778,24 @@ class ActivationRollback(unittest.TestCase):
         self.assertNotIn("Previous configuration was restored", msg)
 
 
+class DocumentedAiPathExamples(unittest.TestCase):
+    def test_concrete_ai_path_commands_are_accepted_by_public_grammar(self):
+        import frp_ctl_grammar as grammar
+        count = 0
+        for name in ("CLI_REFERENCE.md", "AI_ACCESS_MCP.md",
+                     "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"):
+            for number, command in enumerate((ROOT / "docs" / name).read_text().splitlines(), 1):
+                if not command.startswith("set ai-access ") or " paths " not in command:
+                    continue
+                if any(marker in command for marker in ("<", "...", "[")):
+                    continue
+                with self.subTest(document=name, line=number):
+                    result = grammar.match(grammar.tokenize(command), role="server")
+                    self.assertEqual(result["status"], "ok", result)
+                    count += 1
+        self.assertGreaterEqual(count, 8)
+
+
 class PublicCliDispatch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-pub-")
