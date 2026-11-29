@@ -487,6 +487,13 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut buffer = [0u8; 8192];
+    // A live descendant can keep both pipes readable indefinitely after the
+    // leader exits. Bound this first drain; Python owns group termination
+    // and performs the second, deadline-bound drain without dropping bytes.
+    let mut post_exit_started: Option<Instant> = None;
+    let mut post_exit_bytes = 0usize;
+    const POST_EXIT_BYTES: usize = 1024 * 1024;
+    const POST_EXIT_TIME: Duration = Duration::from_millis(100);
 
     loop {
         #[cfg(target_os = "linux")]
@@ -540,6 +547,12 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
         if timeout_ms > 0 && started.elapsed() >= timeout {
             return 1;
         }
+        if exited && !wait_for_eof {
+            let observed = post_exit_started.get_or_insert_with(Instant::now);
+            if post_exit_bytes >= POST_EXIT_BYTES || observed.elapsed() >= POST_EXIT_TIME {
+                return 9;
+            }
+        }
 
         let mut fds = [
             libc::pollfd {
@@ -586,17 +599,18 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
                 {
                     return 8;
                 }
-            } else if !callback(index as i32 + 1, buffer.as_ptr(), count as usize, context) {
-                return 3;
+            } else {
+                if !callback(index as i32 + 1, buffer.as_ptr(), count as usize, context) {
+                    return 3;
+                }
+                if exited && !wait_for_eof {
+                    post_exit_bytes = post_exit_bytes.saturating_add(count as usize);
+                }
             }
         }
-        // Keep draining while either pipe remains immediately readable after
-        // the leader exits. A normal child can leave more than one buffer of
-        // output behind; treating the first partial read as descendant-held
-        // would incorrectly return status 9 before reaching EOF. The zero
-        // timeout poll above returns 9 only after buffered output is drained
-        // and a pipe still has no EOF, which is the inherited-pipe case that
-        // Python must clean up at process-group scope.
+        // Drain ordinary buffered output to EOF when possible. If a writer
+        // keeps the pipes open or exhausts the bounded post-exit budget,
+        // return 9 with the leader still waitable for caller-owned cleanup.
     }
 }
 
