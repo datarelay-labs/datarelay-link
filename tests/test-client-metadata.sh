@@ -100,9 +100,9 @@ python3 "$ROOT/tools/frp-client-info" ubuntu >"$WORKDIR/dup.out" 2>"$WORKDIR/dup
 rc=$?
 set -e
 [[ "$rc" -ne 0 ]] || fail "duplicate hostname should fail"
-grep -q 'multiple clients matched' "$WORKDIR/dup.err" || fail "ambiguous error"
+grep -q 'multiple Managed Hosts matched' "$WORKDIR/dup.err" || fail "ambiguous error"
 grep -q 'aabbccdd' "$WORKDIR/dup.err" || fail "ambiguous shows short id"
-grep -q 'Use a longer CLIENT ID prefix' "$WORKDIR/dup.err" || fail "ambiguous hint"
+grep -q 'Use a longer Host ID prefix' "$WORKDIR/dup.err" || fail "ambiguous hint"
 pass "DUPLICATE_HOSTNAME_SAFE"
 
 python3 "$ROOT/tools/frp-client-set" aabbccdd --label seoul-groupware --note "Seoul office groupware server" \
