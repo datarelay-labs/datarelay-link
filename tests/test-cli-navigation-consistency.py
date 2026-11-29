@@ -149,7 +149,7 @@ class NavigationSemantics(unittest.TestCase):
         self.assertIn("Exit", top)
         self.assertNotIn("Back/Cancel", top)
         sub = catalog.navigation_invalid_message("server.system", "zzz")
-        self.assertIn("1-10", sub)
+        self.assertIn("1-%d" % len(catalog.NAVIGATION_TREE["server.system"]), sub)
         self.assertIn("0", sub)
         self.assertNotIn("Back/Cancel", sub)
 
@@ -331,7 +331,7 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^1\) Remote Services$", out, re.M)), 3, out)  # initial, after 0 (back), after ? (stay)
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
-        rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "5", "9", "exit"], self.home)
+        rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
         self.assertIn("Current step: Managed Host name", out)
         self.assertIn("stay on this step", out.lower())

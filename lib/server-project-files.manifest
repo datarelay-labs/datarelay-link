@@ -63,6 +63,7 @@ project usr/local/lib/drlink/drlink_mcp_runtime.py 0644 lib/drlink_mcp_runtime.p
 project usr/local/lib/drlink/drlink_mcp_bridge.py 0644 lib/drlink_mcp_bridge.py python
 project usr/local/lib/drlink/drlink_mcp_server_executor.py 0644 lib/drlink_mcp_server_executor.py python
 project usr/local/lib/drlink/drlink_mcp_full_control.py 0644 lib/drlink_mcp_full_control.py python
+project usr/local/lib/drlink/operator-native-mcp-full-control.py 0700 tools/operator-native-mcp-full-control.py python
 project usr/local/lib/drlink/drlink_mcp_tls.py 0644 lib/drlink_mcp_tls.py python
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python
 project usr/local/lib/drlink/drlink-mcp-bridge.py 0755 server/drlink-mcp-bridge.py python
