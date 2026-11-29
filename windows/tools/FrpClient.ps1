@@ -1053,13 +1053,43 @@ function Get-FrpClientDoctorReport {
     if (Test-FrpIsWindowsHost) {
         if (Test-FrpExecutionTreeAcl) {
             [void]$lines.Add('Execution ACL     : PASS')
+            if ($st.Enrolled -and $st.RelayRequired -and $st.RuntimeIntent -ne 'paused' -and
+                (Test-Path -LiteralPath (Get-FrpFrpcPath) -PathType Leaf)) {
+                try {
+                    Assert-FrpEngineExecutable
+                    [void]$lines.Add('Engine execution  : PASS (local version probe)')
+                } catch {
+                    $kind = $(if ($_.Exception.Message -match 'FRP_EXECUTION_BLOCKED') { 'FRP_EXECUTION_BLOCKED' } else { 'FRP_EXECUTION_PREFLIGHT_FAILED' })
+                    [void]$lines.Add(("Engine execution  : FAIL ({0}); verify qualified binary and Windows security events." -f $kind))
+                    if ($kind -eq 'FRP_EXECUTION_BLOCKED') {
+                        $detections = @(Get-FrpEngineDefenderDetection)
+                        if ($detections.Count -gt 0) {
+                            [void]$lines.Add(('Defender evidence : ' + ($detections -join ', ')))
+                        } else {
+                            [void]$lines.Add('Defender evidence : NOT VERIFIED (check Protection History/application-control events)')
+                        }
+                    }
+                    $issues++
+                }
+            }
         } else {
             [void]$lines.Add('Execution ACL     : FAIL (verified product repair required)')
             $issues++
         }
     }
     [void]$lines.Add(('AI executor       : {0}' -f (Get-FrpAiExecutorStatusText)))
-    [void]$lines.Add(('Worker receipt    : {0}' -f (Get-FrpWorkerStatusText)))
+    $receipt = Get-FrpWorkerReceipt
+    [void]$lines.Add(('Worker receipt    : {0}' -f $receipt.Text))
+    if ($st.Enrolled -and $st.RuntimeIntent -ne 'paused') {
+        if ($receipt.Valid -and $receipt.Lifecycle -eq 'SYNC_OK') {
+            [void]$lines.Add('Management sync   : PASS (recent local receipt; Server verification separate)')
+        } elseif ($receipt.Valid -and $receipt.Lifecycle -in @('SYNC_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','TRANSPORT_FAILED','WORKER_FAILED')) {
+            [void]$lines.Add(('Management sync   : FAIL ({0}); run system synchronize and inspect the specific error.' -f $receipt.Lifecycle))
+            $issues++
+        } else {
+            [void]$lines.Add('Management sync   : NOT VERIFIED (no successful recent receipt)')
+        }
+    }
     [void]$lines.Add(("Running: {0} pid={1}" -f $st.Running, $st.Pid))
     if ($issues -gt 0) {
         [void]$lines.Add(("Doctor found {0} issue(s)" -f $issues))

@@ -732,15 +732,32 @@ function Write-FrpWorkerStatus {
     }
 }
 
-function Get-FrpWorkerStatusText {
+function Get-FrpWorkerReceipt {
+    $receipt = [pscustomobject]@{Valid=$false;Lifecycle='NOT_TESTED';Ai='NOT_TESTED';Text='NOT TESTED (no worker receipt)'}
     try {
-        if (-not (Test-FrpAiProfileAcl (Get-FrpAiExecutorProfilePath))) { return 'NOT TESTED (local profile unavailable)' }
+        if (-not (Test-FrpAiProfileAcl (Get-FrpAiExecutorProfilePath))) {
+            $receipt.Text='NOT TESTED (local profile unavailable)'; return $receipt
+        }
         $item = Get-Item -LiteralPath (Get-FrpWorkerStatusPath) -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.Length -gt 4096) { return 'NOT TESTED (invalid receipt)' }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.Length -gt 4096) {
+            $receipt.Text='NOT TESTED (invalid receipt)'; return $receipt
+        }
         $body = Get-Content -LiteralPath $item.FullName -Raw | ConvertFrom-Json
         $age = ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse([string]$body.timestamp)).TotalSeconds
-        if ($age -lt 0 -or $age -gt 120) { return 'NOT TESTED (worker receipt stale)' }
-        if (-not (Test-FrpWorkerReceiptClass $body.lifecycle) -or -not (Test-FrpWorkerReceiptClass $body.ai)) { return 'NOT TESTED (invalid receipt)' }
-        return ('Lifecycle={0}; AI={1} (local receipt, verify Server readiness)' -f $body.lifecycle,$body.ai)
-    } catch { return 'NOT TESTED (no worker receipt)' }
+        if ($age -lt 0 -or $age -gt 120) {
+            $receipt.Text='NOT TESTED (worker receipt stale)'; return $receipt
+        }
+        if (-not (Test-FrpWorkerReceiptClass $body.lifecycle) -or -not (Test-FrpWorkerReceiptClass $body.ai)) {
+            $receipt.Text='NOT TESTED (invalid receipt)'; return $receipt
+        }
+        $receipt.Valid=$true
+        $receipt.Lifecycle=[string]$body.lifecycle
+        $receipt.Ai=[string]$body.ai
+        $receipt.Text=('Lifecycle={0}; AI={1} (local receipt, verify Server readiness)' -f $body.lifecycle,$body.ai)
+        return $receipt
+    } catch { return $receipt }
+}
+
+function Get-FrpWorkerStatusText {
+    return (Get-FrpWorkerReceipt).Text
 }

@@ -285,6 +285,25 @@ function Assert-FrpEngineExecutable {
     }
 }
 
+# Advisory, read-only Defender evidence for this exact engine file. Do not
+# enumerate unrelated detections in diagnostics or change protection policy.
+function Get-FrpEngineDefenderDetection {
+    if (-not (Test-FrpIsWindowsHost)) { return @() }
+    if (-not (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Get-MpThreat -ErrorAction SilentlyContinue)) { return @() }
+    try {
+        $expected = 'file:_' + (Get-FrpFrpcPath)
+        $ids = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object {
+            @($_.Resources) -icontains $expected
+        } | ForEach-Object { $_.ThreatID })
+        if ($ids.Count -eq 0) { return @() }
+        return @(Get-MpThreat -ErrorAction Stop | Where-Object {
+            $_.IsActive -eq $true -and $ids -contains $_.ThreatID -and
+            [string]$_.ThreatName -match '^[A-Za-z0-9:/.!_-]{1,120}$'
+        } | ForEach-Object { [string]$_.ThreatName } | Sort-Object -Unique)
+    } catch { return @() }
+}
+
 function Start-FrpClient {
     <#
     .SYNOPSIS
