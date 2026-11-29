@@ -682,7 +682,7 @@ configurationBundle:
         self.assertIn("read-only", out)
         self.assertIn("/**", out)
 
-    def test_policy_reset_cancel_is_success_without_mutation(self):
+    def test_policy_reset_cancel_reports_not_applied_without_mutation(self):
         from unittest.mock import patch
         self._run("set", "ai-access", "one", "source", "bot", "destination",
                   "ubuntu-prod", "permission", "info-only", "enabled")
@@ -690,7 +690,9 @@ configurationBundle:
         os.environ.pop("DRLINK_CONFIRM", None)
         with patch("sys.stdin", io.StringIO("n\n")):
             rc, out, err = self._run("unset", "ai-access", "policy")
-        self.assertEqual(rc, 0, err)
+        # Match Remote/Internet Access: a requested mutation not applied is
+        # nonzero, even when the operator deliberately cancels the review.
+        self.assertEqual(rc, 1, err)
         self.assertIn("Reset ALL AI Access Rules", out)
         self.assertIn("Cancelled", out)
         self.assertEqual(self.plane.current_revision(), before)
