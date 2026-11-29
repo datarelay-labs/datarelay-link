@@ -11,6 +11,7 @@ Only drlink-mcp-bridge.service is restarted. Keep the receipt for --rollback.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -721,6 +722,78 @@ def verify_selected_worker(settings, layout=Layout()):
         raise RolloutError("Selected account cannot load installed code or enter the approved roots; no changes applied")
 
 
+@contextmanager
+def selected_worker_code_access(settings, layout=Layout()):
+    """Prepare only explicitly reviewed OS accounts for installed worker imports.
+
+    The existing protected code directory is not a credential/state directory.
+    Retain every other principal's effective rights and never grant write.
+    A failed worker probe or profile activation restores the exact prior ACL.
+    """
+    accounts = settings.get("exec_accounts")
+    if accounts is None:
+        accounts = {settings["exec_user"]: {"uid": settings["uid"]}}
+    uids = set()
+    for name, entry in accounts.items():
+        account = pwd.getpwnam(name)
+        if account.pw_uid != entry["uid"]:
+            raise RolloutError("Execution account changed after review")
+        if account.pw_uid != 0:
+            uids.add(account.pw_uid)
+    if not uids:
+        yield
+        return
+
+    library = layout.root / "usr/local/lib/drlink"
+    safe_path(library, layout)
+    fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    acl_name = "system.posix_acl_access"
+
+    def current_acl():
+        try:
+            return os.getxattr(fd, acl_name)
+        except OSError as exc:
+            if exc.errno != errno.ENODATA:
+                raise
+            return None
+
+    try:
+        info = os.fstat(fd)
+        original_mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid != OWNER_UID or original_mode & 0o022:
+            raise RolloutError("Unsafe installed software directory")
+        previous = current_acl()
+        wanted = previous
+        mode = original_mode
+        for uid in sorted(uids - {info.st_uid}):
+            wanted = _executor_code_acl(wanted, mode, uid)
+            mode |= 0o050
+        changed = False
+        try:
+            if wanted != previous:
+                if current_acl() != previous or stat.S_IMODE(os.fstat(fd).st_mode) != original_mode:
+                    raise RolloutError("Installed software ACL changed during review")
+                os.setxattr(fd, acl_name, wanted)
+                changed = True
+                if current_acl() != wanted or stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+                    raise RolloutError("Approved execution account ACL did not verify")
+            yield
+        except BaseException:
+            if changed:
+                if current_acl() != wanted or stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+                    raise RolloutError("Installed software ACL changed during activation; local review required")
+                if previous is None:
+                    os.removexattr(fd, acl_name)
+                    os.fchmod(fd, original_mode)
+                else:
+                    os.setxattr(fd, acl_name, previous)
+                if current_acl() != previous or stat.S_IMODE(os.fstat(fd).st_mode) != original_mode:
+                    raise RolloutError("Installed software ACL rollback did not verify")
+            raise
+    finally:
+        os.close(fd)
+
+
 def configure_installed(settings, layout=Layout(), *, reviewed=None):
     """Configure ONLY the existing local execution profile of installed code.
 
@@ -737,7 +810,9 @@ def configure_installed(settings, layout=Layout(), *, reviewed=None):
     # Reuse the existing profile format and location, not a second policy.
     proposed = dropin(settings)
     if previous is not None and previous["sha256"] == digest(proposed):
-        verify_installed_profile(settings)
+        with selected_worker_code_access(settings, layout):
+            verify_selected_worker(settings, layout)
+            verify_installed_profile(settings)
         return {"status": "already configured", "service": UNIT, "ai_access": "unchanged"}
     replacing = previous is not None
     if replacing:
@@ -745,36 +820,37 @@ def configure_installed(settings, layout=Layout(), *, reviewed=None):
                 or reviewed["previous"] != previous or reviewed["previous_bytes"] != target.read_bytes()
                 or reviewed["previous_values"] != running_profile_environment()):
             raise RolloutError("An existing operator execution profile differs or changed after review; preserve it and review locally")
-    verify_selected_worker(settings, layout)
-    service("is-active")
-    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    safe_path(target, layout)
-    # A reviewed migration replaces only the exact previously approved bytes.
-    if replacing:
-        if state(target, layout) != previous:
-            raise RolloutError("Existing execution profile changed after review")
-        atomic_write(target, proposed, mode=previous["mode"], uid=previous["uid"], gid=previous["gid"])
-    else:
-        _publish_new_profile(target, proposed)
-    try:
-        restart_bridge()
-        verify_installed_profile(settings)
-    except Exception as failure:
+    with selected_worker_code_access(settings, layout):
+        verify_selected_worker(settings, layout)
+        service("is-active")
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        safe_path(target, layout)
+        # A reviewed migration replaces only the exact previously approved bytes.
+        if replacing:
+            if state(target, layout) != previous:
+                raise RolloutError("Existing execution profile changed after review")
+            atomic_write(target, proposed, mode=previous["mode"], uid=previous["uid"], gid=previous["gid"])
+        else:
+            _publish_new_profile(target, proposed)
         try:
-            if state(target, layout) is None or digest(target.read_bytes()) != digest(proposed):
-                raise RolloutError("Local configuration changed during activation; manual review required")
-            if replacing:
-                atomic_write(target, reviewed["previous_bytes"], mode=previous["mode"],
-                             uid=previous["uid"], gid=previous["gid"])
-            else:
-                target.unlink()
             restart_bridge()
-            if replacing and running_profile_environment() != reviewed["previous_values"]:
-                raise RolloutError("Restored profile is not confirmed active")
-        except Exception as restore_failure:
-            raise RolloutError("Local execution setup failed; rollback requires local review") from restore_failure
-        raise RolloutError("Local execution setup failed and was rolled back") from failure
-    return {"status": "migrated" if replacing else "configured", "service": UNIT, "ai_access": "unchanged"}
+            verify_installed_profile(settings)
+        except Exception as failure:
+            try:
+                if state(target, layout) is None or digest(target.read_bytes()) != digest(proposed):
+                    raise RolloutError("Local configuration changed during activation; manual review required")
+                if replacing:
+                    atomic_write(target, reviewed["previous_bytes"], mode=previous["mode"],
+                                 uid=previous["uid"], gid=previous["gid"])
+                else:
+                    target.unlink()
+                restart_bridge()
+                if replacing and running_profile_environment() != reviewed["previous_values"]:
+                    raise RolloutError("Restored profile is not confirmed active")
+            except Exception as restore_failure:
+                raise RolloutError("Local execution setup failed; rollback requires local review") from restore_failure
+            raise RolloutError("Local execution setup failed and was rolled back") from failure
+        return {"status": "migrated" if replacing else "configured", "service": UNIT, "ai_access": "unchanged"}
 
 
 def _publish_new_profile(target, proposed):

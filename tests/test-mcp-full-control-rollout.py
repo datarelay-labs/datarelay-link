@@ -270,6 +270,69 @@ class RolloutTests(unittest.TestCase):
             rollout.grant_executor_code_access(path,uid)
             self.assertEqual(os.getxattr(path,"system.posix_acl_access"),raw)
 
+    def test_selected_account_acl_is_transactional_on_worker_failure(self):
+        self.installed_runtime()
+        library = self.layout.root / "usr/local/lib/drlink"
+        library.chmod(0o710)
+        account = pwd.getpwnam("nobody")
+        if account.pw_uid == os.geteuid():
+            self.skipTest("fixture owner is selected account")
+        proposed = rollout.multi_account_profile(["nobody"], [str(self.root)], reader="nobody")
+        with patch.object(rollout, "verify_selected_worker", side_effect=rollout.RolloutError("worker unavailable")):
+            with self.assertRaisesRegex(rollout.RolloutError, "worker unavailable"):
+                rollout.configure_installed(proposed, self.layout)
+        self.assertEqual(library.stat().st_mode & 0o777, 0o710)
+        with self.assertRaises(OSError) as cm:
+            os.getxattr(library, "system.posix_acl_access")
+        self.assertEqual(cm.exception.errno, rollout.errno.ENODATA)
+        self.assertFalse(self.layout.target(rollout.TARGETS[-1]).exists())
+        self.assert_untouched()
+
+    def test_selected_account_acl_preserves_existing_on_activation_failure(self):
+        self.installed_runtime()
+        library = self.layout.root / "usr/local/lib/drlink"
+        library.chmod(0o710)
+        account = pwd.getpwnam("nobody")
+        if account.pw_uid == os.geteuid():
+            self.skipTest("fixture owner is selected account")
+        original = rollout._executor_code_acl(None, 0o710, 34567)
+        os.setxattr(library, "system.posix_acl_access", original)
+        proposed = rollout.multi_account_profile(["nobody"], [str(self.root)], reader="nobody")
+        with patch.object(rollout, "verify_selected_worker"), patch.object(rollout, "verify_installed_profile", side_effect=rollout.RolloutError("activation failed")):
+            with self.assertRaisesRegex(rollout.RolloutError, "rolled back"):
+                rollout.configure_installed(proposed, self.layout)
+        self.assertEqual(os.getxattr(library, "system.posix_acl_access"), original)
+        self.assertEqual(library.stat().st_mode & 0o777, 0o750)
+        self.assertFalse(self.layout.target(rollout.TARGETS[-1]).exists())
+        self.assert_untouched()
+
+    @unittest.skipUnless(os.geteuid() == 0, "real UID worker probe requires root")
+    def test_explicit_existing_account_can_import_protected_installed_code(self):
+        self.installed_runtime()
+        # Only the disposable fixture ancestors are opened for traversal.
+        self.root.chmod(0o711)
+        library = self.layout.root / "usr/local/lib/drlink"
+        for directory in (self.layout.root, self.layout.root / "usr", self.layout.root / "usr/local", library.parent):
+            directory.chmod(0o711)
+        library.chmod(0o710)
+        for name in self.files:
+            self.layout.target(name).chmod(0o644)
+        approved = self.root / "approved"
+        approved.mkdir(mode=0o755)
+        approved.chmod(0o755)
+        proposed = rollout.multi_account_profile(["nobody", "root"], [str(approved)], True, reader="nobody")
+        with self.assertRaisesRegex(rollout.RolloutError, "cannot load installed code"):
+            rollout.verify_selected_worker(proposed, self.layout)
+        with patch.object(rollout, "verify_installed_profile"):
+            self.assertEqual(rollout.configure_installed(proposed, self.layout)["status"], "configured")
+        rollout.verify_selected_worker(proposed, self.layout)
+        raw = os.getxattr(library, "system.posix_acl_access")
+        entries = {(tag, uid): perm for tag, perm, uid in struct.iter_unpack("<HHI", raw[4:])}
+        self.assertEqual(entries[(2, pwd.getpwnam("nobody").pw_uid)], 5)
+        self.assertEqual(library.stat().st_mode & 0o007, 0)
+        self.assertEqual(library.stat().st_mode & 0o022, 0)
+        self.assert_untouched()
+
     def test_default_preparation_preserves_explicit_profile(self):
         with patch.object(rollout, "state", return_value={"sha256":"existing"}), \
              patch.object(rollout.pwd, "getpwnam") as account, \
