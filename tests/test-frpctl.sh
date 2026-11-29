@@ -266,9 +266,9 @@ grep -qi 'managed-host' "$WORKDIR/reject-set-client.combined" || fail "set clien
 expect_rejected unset-client unset client dp1
 grep -qi 'managed-host' "$WORKDIR/reject-unset-client.combined" || fail "unset client guidance"
 expect_rejected show-services show services
-grep -qi 'remote-service' "$WORKDIR/reject-show-services.combined" || fail "show services guidance"
+grep -qi 'managed-services' "$WORKDIR/reject-show-services.combined" || fail "show services guidance"
 expect_rejected set-service set service ssh target-port 2222
-grep -qi 'remote-service' "$WORKDIR/reject-set-service.combined" || fail "set service guidance"
+grep -qi 'managed-services' "$WORKDIR/reject-set-service.combined" || fail "set service guidance"
 expect_rejected system-services system services apply
 grep -qi 'remote-service' "$WORKDIR/reject-system-services.combined" || fail "system services guidance"
 expect_rejected show-internet show internet

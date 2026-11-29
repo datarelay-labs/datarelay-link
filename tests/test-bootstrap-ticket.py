@@ -1134,13 +1134,44 @@ def test_windows_renderer_frozen_and_launcher():
         ca.write_text('not-a-cert\n')
         env.allocator.cfg['tls_ca_cert'] = str(ca)
         env.allocator.cfg['allocator_public_url'] = inputs['allocator_url']
-        env.allocator.cfg['client_installer_url'] = 'https://remote.xdr.ooo/bootstrap-client.sh'
+        # Server-local qualification is required even for legacy ticket replay.
+        # Use a real isolated artifact manifest and digest, not a URL override.
+        env.allocator.cfg['client_installer_url'] = 'https://ignored.example/obsolete.sh'
+        artifact_root = env.root / 'artifacts'
+        artifact = artifact_root / 'agent/bootstrap-client.sh'
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text('#!/bin/bash\nexit 0\n')
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        head = 'a' * 40
+        (artifact_root / 'manifest.json').write_text(json.dumps({
+            'drlink_version': MOD.QA.DRLINK_VERSION,
+            'frp_version': MOD.QA.FRP_VERSION,
+            'qualification_status': 'PASS',
+            'source_head': head, 'immutable_source_ref': head,
+            'channel': 'development',
+            'artifacts': [{'artifact_type': 'agent-installer', 'platform': 'linux',
+                           'architecture': 'any', 'relative_path': 'agent/bootstrap-client.sh',
+                           'sha256': digest, 'source_head': head}],
+        }))
         original_fp = MOD.PKI.fingerprint_from_cert_file
+        previous_root = os.environ.get('DRLINK_ARTIFACT_ROOT')
         MOD.PKI.fingerprint_from_cert_file = lambda path: 'cd' * 32
+        os.environ['DRLINK_ARTIFACT_ROOT'] = str(artifact_root)
         try:
             linux = env.allocator.build_short_url_script(handle, 'linux')
+            if not linux or digest not in linux or 'ignored.example' in linux:
+                fail('legacy ticket must use verified Server-local installer')
+                return
+            artifact.write_text('corrupt fixture')
+            if env.allocator.build_short_url_script(handle, 'linux') is not None:
+                fail('corrupt qualified artifact served stage1')
+                return
         finally:
             MOD.PKI.fingerprint_from_cert_file = original_fp
+            if previous_root is None:
+                os.environ.pop('DRLINK_ARTIFACT_ROOT', None)
+            else:
+                os.environ['DRLINK_ARTIFACT_ROOT'] = previous_root
         if not linux or "FRP_BOOTSTRAP_TICKET='%s'" % ticket not in linux:
             fail('linux stage1 missing direct ticket environment')
             return
