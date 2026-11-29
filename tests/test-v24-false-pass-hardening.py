@@ -171,8 +171,12 @@ class FalsePassHardening(unittest.TestCase):
         agent = catalog.navigation_entries("client.agent")
         agent_labels = [e[1] for e in agent if e[1] != "Back"]
         self.assertEqual(
-            agent_labels, ["Show Agent", "Pause", "Resume", "Restart", "Autostart"]
+            agent_labels, ["Show Agent", "Pause", "Resume", "Restart", "Autostart",
+                           "Synchronize Remote Services"]
         )
+        sync = [e for e in agent if e[0] == "client_sync"]
+        self.assertEqual(len(sync), 1)
+        self.assertEqual(sync[0][3:], ("command", "system synchronize"))
         # No competing root Status/Diagnostics outside System.
         self.assertNotIn("Status", labels)
         self.assertNotIn("Diagnostics", labels)
