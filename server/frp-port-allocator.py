@@ -541,7 +541,7 @@ def load_json(path, default=None):
         return json.load(f)
 
 
-def atomic_write_json(path, data, mode=0o600):
+def atomic_write_json(path, data, mode=0o600, *, compact=False):
     p = Path(path)
     path_s = str(p)
     if path_s.endswith('mgmt-nonces.json') or path_s.endswith('mgmt-nonces.json.tmp') or p.name.startswith('mgmt-nonces.json.'):
@@ -552,7 +552,10 @@ def atomic_write_json(path, data, mode=0o600):
     fd, tmp = tempfile.mkstemp(prefix=p.name + '.', suffix='.tmp', dir=str(p.parent))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, sort_keys=True)
+            if compact:
+                json.dump(data, f, separators=(',', ':'), sort_keys=True)
+            else:
+                json.dump(data, f, indent=2, sort_keys=True)
             f.write('\n')
             f.flush()
             os.fsync(f.fileno())
@@ -2977,7 +2980,7 @@ class Allocator:
         return {'schema_version': 1, 'nonces': nonces}
 
     def save_nonces(self, data):
-        atomic_write_json(self.nonce_file, data)
+        atomic_write_json(self.nonce_file, data, compact=True)
 
     def expire_nonces(self, now=None):
         now = int(now if now is not None else time.time())

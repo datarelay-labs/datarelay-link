@@ -254,7 +254,14 @@ frpctl_audit_tail
         self.assertEqual(labels.get("Pause Agent"), "system pause")
         self.assertEqual(labels.get("Resume Agent"), "system resume")
         self.assertEqual(labels.get("Restart Agent"), "system restart")
-        self.assertEqual(labels.get("Agent autostart"), "system autostart")
+        autostart = [row for row in tree if row[0] == "both_sys_autostart"]
+        self.assertEqual(len(autostart), 1)
+        self.assertEqual(autostart[0][1], "Agent Autostart")
+        self.assertEqual(autostart[0][3:], ("submenu", "client.agent.autostart"))
+        commands = {row[4] for row in CATALOG.NAVIGATION_TREE["client.agent.autostart"]
+                    if row[3] == "command"}
+        self.assertEqual(commands, {"system autostart", "system autostart enable",
+                                    "system autostart disable"})
         for path in (
             ("system", "pause"),
             ("system", "resume"),
