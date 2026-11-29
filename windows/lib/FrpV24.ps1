@@ -113,6 +113,9 @@ function Invoke-FrpV24MgmtRequest {
     if ($data.error) { throw ('ERROR: Server management request failed: {0}' -f [string]$data.error) }
     $props = @($data.PSObject.Properties.Name)
     if ($aiJob -and $props -notcontains 'response_hmac') { throw 'ERROR: missing signed AI job response HMAC' }
+    if ($op -eq 'catalog.read' -and $props -contains 'ownedRemoteServices' -and $props -notcontains 'response_hmac') {
+        throw 'ERROR: missing signed Server publication authority HMAC'
+    }
     if ($props -contains 'response_hmac') {
         $received = [string]$data.response_hmac
         $plain = ConvertTo-FrpPlainObject $data
@@ -171,6 +174,37 @@ function Get-FrpV24ServiceObject {
     }
     throw ('ERROR: Service Object not found: {0}' -f $Name)
 }
+function Get-FrpV24LegacyPublication {
+    param($Item, $Catalog)
+    $matches = @($Catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq [string]$Item.id })
+    if ($matches.Count -eq 0) { return $null }
+    if ($matches.Count -ne 1) { throw 'ERROR: duplicate Server publication authority; no legacy binding inferred' }
+    $record = $matches[0]
+    $state = Read-FrpClientState
+    $expectedPool = ''
+    $objects = @($Catalog.serviceObjects | Where-Object {
+        [string]$_.id -ceq [string]$record.service_object_id -and
+        [string]$_.name -ieq [string]$record.service -and
+        [string]$_.type -in @('tcp','fixed-tcp') -and [int]$_.port -eq [int]$record.target_port
+    })
+    if ($objects.Count -eq 1) {
+        $expectedPool = $(if ($objects[0].type -eq 'fixed-tcp') { 'fixed-tcp' } else { 'normal' })
+    }
+    if (-not $record.publication_id -or [int]$record.generation -lt 1 -or
+        [string]$record.machine_id -cne [string]$state.machine_id -or
+        -not $record.service_object_id -or -not $record.service -or -not $record.destination -or
+        -not $record.target_host -or [int]$record.target_port -ne [int]$Item.local_port -or
+        [int]$record.endpoint_port -ne [int]$Item.remote_port -or
+        [int]$record.endpoint_port -lt 1 -or $record.pending_allocation -or $record.delete_pending -or
+        $objects.Count -ne 1 -or [string]$record.pool_class -ne $expectedPool) {
+        throw ('ERROR: Server publication authority conflicts with legacy service {0}; inspect existing reference and reservation. No binding inferred.' -f $Item.id)
+    }
+    # Local runtime health cannot be established by a configuration receipt.
+    $record | Add-Member -NotePropertyName status -NotePropertyValue $(if ($record.enabled) { 'DEGRADED' } else { 'DISABLED' }) -Force
+    $record | Add-Member -NotePropertyName reason -NotePropertyValue 'Runtime activation pending.' -Force
+    return $record
+}
+
 function Resolve-FrpV24LegacyServiceName {
     param([Parameter(Mandatory=$true)]$Item, [Parameter(Mandatory=$true)]$Catalog)
     $preset = ([string]$Item.preset).Trim().ToLowerInvariant()
@@ -726,6 +760,23 @@ function Invoke-FrpV24Synchronize {
         $item = $map[$key]
         if ($item.v24_remote_service) { continue }
         try {
+            $publication = Get-FrpV24LegacyPublication -Item $item -Catalog $catalog
+            if ($null -ne $publication) {
+                # The Server already owns this publication: adopt its exact
+                # reference and reservation without re-POSTing inferred state.
+                $record = Convert-FrpV24AckToRecord -Ack $publication
+                if (-not $record.endpoint_host) {
+                    $state = Read-FrpClientState
+                    $record['endpoint_host'] = $(if ($item.endpoint_host) { [string]$item.endpoint_host } elseif ($state.public_hostname) { [string]$state.public_hostname } else { [string]$state.frp_server })
+                }
+                if ($item.health_check) { $record['health_check'] = $item.health_check }
+                $map = ConvertTo-FrpV24RemoteMap
+                $map[[string]$key] = $record
+                Save-FrpV24ServiceMap -Map $map
+                $migrated[[string]$key] = $true
+                $changed++
+                continue
+            }
             $service = Resolve-FrpV24LegacyServiceName -Item $item -Catalog $catalog
             $setArgs = @{
                 Name = [string]$item.id

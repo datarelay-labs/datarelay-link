@@ -1100,7 +1100,7 @@ def _require_managed_host(plane, machine_id: str):
     return row
 
 
-def build_catalog_payload(plane) -> dict:
+def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     network_objects = []
     for obj in plane.list_objects():
         if obj["type"] not in ("host", "network", "fqdn", "managed_endpoint"):
@@ -1188,12 +1188,55 @@ def build_catalog_payload(plane) -> dict:
                 "addresses": addresses,
             }
         )
-    return {
+    payload = {
         "networkObjects": network_objects,
         "serviceObjects": service_objects,
         "managedHosts": managed_hosts,
         "syncedAt": utc_now_iso(),
     }
+    if machine_id is not None:
+        # Read-only projection of this authenticated host's existing bindings.
+        # Include unresolved rows too, so an Agent cannot guess a replacement
+        # for an existing publication with an incomplete reference.
+        import frp_server_config as scfg
+        try:
+            endpoint_host = scfg.resolve_public_endpoint_host(root=getattr(plane, "root", None), fallback="")
+        except (ValueError, OSError):
+            # Older/minimal Server configuration may not expose a hostname.
+            # Keep catalog available; the Agent retains its enrolled endpoint.
+            endpoint_host = ""
+        payload["ownedRemoteServices"] = [
+            {
+                "name": row["name"],
+                "machine_id": row["client_id"],
+                "publication_id": row["id"],
+                "generation": int(row["row_version"]),
+                "service": row["service_name"],
+                "service_object_id": row["service_object_id"],
+                "destination": row["destination_name"],
+                "destination_client_id": row["destination_client_id"],
+                "target_host": row["target_host"],
+                "target_port": row["target_port"],
+                "target_mode": row["target_mode"],
+                "enabled": bool(row["enabled"]),
+                "endpoint_host": endpoint_host,
+                "endpoint_port": row["public_port"],
+                "pool_class": row["pool_class"],
+                "pending_allocation": row["pending_allocation"],
+                "delete_pending": row["delete_pending"],
+            }
+            for row in plane.conn.execute(
+                "SELECT p.*, m.service_object_id, m.destination_name, "
+                "m.destination_client_id, m.pool_class, m.pending_allocation, "
+                "m.delete_pending, o.name AS service_name "
+                "FROM published_services p "
+                "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.released=0 ORDER BY p.name",
+                (machine_id,),
+            )
+        ]
+    return payload
 
 
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
@@ -2265,7 +2308,9 @@ def handle_allocator_http(
         # management traffic must not revive or refresh lifecycle presence.
         # AI executor freshness is updated only inside the AI job methods.
         if method.upper() == "GET" and parsed == "/v1/catalog":
-            return 200, _with_response_mac(build_catalog_payload(plane), auth)
+            # Never publish authority metadata in an unsigned compatibility reply.
+            owner = auth.machine_id if auth.client.get("mgmt_mac_key") else None
+            return 200, _with_response_mac(build_catalog_payload(plane, machine_id=owner), auth)
         if method.upper() == "POST" and parsed == "/v1/remote-services":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):

@@ -661,6 +661,26 @@ class MgmtApiAuthTests(unittest.TestCase):
         names = [obj["name"] for obj in catalog.get("networkObjects") or []]
         self.assertIn("github", names)
 
+    def test_catalog_owns_legacy_service_binding_without_port_guessing(self):
+        for name in ("rdp", "enrolled-tcp-3389"):
+            v24.set_service_object(self.server, name, type="tcp", port=3389, oneshot=True)
+        published = mgmt.upsert_remote_service_on_server(
+            root=self.agent_tmp, name="rdp", destination="this-host",
+            service="enrolled-tcp-3389", enabled=True, pool_class="normal",
+            target_host="127.0.0.1", target_port=3389, target_mode="self",
+        )
+        before = self.server.current_revision()
+        catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+        owned = catalog["ownedRemoteServices"]
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(owned[0]["name"], "rdp")
+        self.assertEqual(owned[0]["service"], "enrolled-tcp-3389")
+        self.assertEqual(owned[0]["endpoint_port"], published["endpoint_port"])
+        self.assertEqual(owned[0]["publication_id"], published["publication"]["id"])
+        self.assertEqual(owned[0]["machine_id"], MACHINE_A)
+        self.assertEqual(self.server.current_revision(), before)
+        self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
+
     def test_MGMT_AUTH_REMOTE_SERVICE_CREATE_VALID_AGENT_PASS(self):
         result = mgmt.upsert_remote_service_on_server(
             root=self.agent_tmp,
