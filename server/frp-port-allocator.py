@@ -3324,6 +3324,7 @@ class Allocator:
         registry_service_ids = []
         response_mac_key = None
         pending_nonce = None
+        recovery_receipt = None
         try:
             with LOCK:
                 with self.registry_lock():
@@ -3341,6 +3342,56 @@ class Allocator:
                     if not isinstance(services, dict):
                         services = {}
                     registry_service_ids = sorted(str(sid) for sid in services.keys())
+                    # This is a read-only recovery query, not an enrollment
+                    # replay. Compare the authenticated original intent to
+                    # current authority under the same registry lock. Never
+                    # overwrite a subsequent operator change.
+                    payload = json.loads(body.decode('utf-8'))
+                    if 'apply_recovery' in payload:
+                        try:
+                            recovery = payload['apply_recovery']
+                            op = payload.get('operation_id')
+                            if (not isinstance(recovery, dict)
+                                    or recovery.get('schema_version') != 1
+                                    or type(recovery.get('schema_version')) is not int
+                                    or not isinstance(op, str)
+                                    or not ENROLL_OPERATION_ID_RE.fullmatch(op)):
+                                raise ValueError('invalid recovery request')
+                            requested = normalize_services(payload.get('services'))
+                            existing = enrollment_service_projection(services, requested)
+                            enabled = {sid for sid, rec in existing.items()
+                                       if isinstance(rec, dict) and rec.get('enabled') is True}
+                            if enabled != {spec['id'] for spec in requested}:
+                                raise ValueError('enabled service set differs')
+                            ports = recovery.get('expected_ports')
+                            if not isinstance(ports, dict):
+                                raise ValueError('invalid reservation evidence')
+                            for sid, port in ports.items():
+                                rec = existing.get(sid)
+                                if (type(port) is not int or not isinstance(rec, dict)
+                                        or coerce_port(rec.get('remote_port')) != port):
+                                    raise ValueError('reservation differs')
+                            allocated = []
+                            for spec in requested:
+                                sid = spec['id']
+                                actual = normalize_service(dict(existing[sid], id=sid))
+                                if actual != spec:
+                                    raise ValueError('service target or scope differs')
+                                port = coerce_port(existing[sid].get('remote_port'))
+                                if port is None:
+                                    raise ValueError('missing reservation')
+                                allocated.append({'id': sid, 'remote_port': port})
+                            recovery_receipt = {
+                                'operation_id': op,
+                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                'services': allocated,
+                                'apply_recovery_verified': True,
+                            }
+                        except (ValueError, TypeError, KeyError, ServiceValidationError):
+                            return 409, api_error(
+                                'current Server authority does not match pending Apply; preserve journal',
+                                'RECOVERY_REQUIRED',
+                            )
 
                     if pending_nonce:
                         nonce_error = self.commit_nonce(
@@ -3381,6 +3432,8 @@ class Allocator:
             'registry_service_ids': registry_service_ids,
         }
         response_payload['public_hostname'] = cfg_public_hostname(self.cfg)
+        if recovery_receipt is not None:
+            response_payload.update(recovery_receipt)
         response_payload['response_hmac'] = MGMT.hmac_hex(
             response_mac_key, canonical_json(response_payload)
         )
@@ -3434,6 +3487,8 @@ class Allocator:
 
         if identity_auth and str(headers.get('X-Mgmt-Reconcile') or '').strip() == '1':
             return self.reconcile_client_registry(machine_id, headers, body, peer_host)
+        if 'apply_recovery' in payload:
+            return 400, api_error('Apply recovery requires authenticated read-only reconciliation', 'AUTH_FAILED')
 
         try:
             requested = normalize_services(payload.get('services'))

@@ -285,6 +285,11 @@ frp_client_sync() {
   frp_load_client_state "$(frp_client_state_path)"
   frp_acquire_client_lock || return 1
   trap 'frp_release_client_lock' EXIT
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before synchronization." >&2
+    return 1
+  fi
   if ! frp_client_reconcile_released_services 1; then
     return 1
   fi
@@ -440,11 +445,21 @@ PY
 }
 
 frp_apply_candidate() {
-  local current candidate
+  local current candidate recovery_phase="" recovery_operation="" recovery_info=""
   current="$(frp_client_state_path)"
   candidate="$CANDIDATE_FILE"
   frp_pending_validate || return 1
-  if [[ -f "$current" ]]; then
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    recovery_info="$(frp_pending_resume "$current" "$candidate")" || return 1
+    read -r recovery_operation recovery_phase <<<"$recovery_info"
+    [[ -n "$recovery_operation" && -n "$recovery_phase" ]] || return 1
+    if [[ "$(frp_identity_status)" != enrolled ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: pending Apply requires existing authenticated Agent identity; preserve journal." >&2
+      return 1
+    fi
+    echo "Recovering the original pending Apply using current signed Server authority."
+  fi
+  if [[ -z "$recovery_phase" && -f "$current" ]]; then
     if [[ ! -f "$(frp_client_access_path)" ]]; then
       frp_regenerate_access_from_state || true
     fi
@@ -458,11 +473,8 @@ frp_apply_candidate() {
         frp_regenerate_toml_from_state "$rec_token" || true
       fi
     fi
-    if [[ -f "$(frp_client_pending_path)" ]] && frp_artifacts_consistent; then
-      frp_pending_clear || return 1
-    fi
   fi
-  if frp_state_has_no_diff "$current" "$candidate"; then
+  if [[ -z "$recovery_phase" ]] && frp_state_has_no_diff "$current" "$candidate"; then
     echo "No pending changes."
     return 0
   fi
@@ -490,6 +502,7 @@ PY
 
   local change_class ident_status auth_mode="enrollment"
   change_class="$(frp_state_change_class "$current" "$candidate")"
+  [[ -z "$recovery_phase" ]] || change_class=runtime
   ident_status="$(frp_identity_status)"
   if [[ "$change_class" == runtime ]]; then
     if [[ "$ident_status" == enrolled ]]; then
@@ -519,31 +532,34 @@ PY
     return $?
   fi
 
-  if ! frp_client_reconcile_released_services; then
-    echo "ERROR: cannot apply because Agent synchronization failed." >&2
-    return 1
-  fi
-  if frp_state_has_no_diff "$current" "$candidate"; then
-    echo "No pending changes."
-    return 0
-  fi
-  change_class="$(frp_state_change_class "$current" "$candidate")"
-  if [[ "$change_class" == local ]]; then
-    frp_apply_local_metadata "$current" "$candidate"
-    return $?
-  fi
-  if [[ "$change_class" == none ]]; then
-    echo "No pending changes."
-    return 0
-  fi
-
-  if ! frp_lifecycle_recover; then
-    if [[ ! -f "$(frp_client_toml_path)" ]] && [[ "$(frp_identity_status)" == enrolled ]]; then
-      echo "ERROR: local runtime configuration is incomplete and cannot be repaired automatically." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
+  if [[ -z "$recovery_phase" ]]; then
+    if ! frp_client_reconcile_released_services; then
+      echo "ERROR: cannot apply because Agent synchronization failed." >&2
       return 1
     fi
-  fi
+    if frp_state_has_no_diff "$current" "$candidate"; then
+      echo "No pending changes."
+      return 0
+    fi
+    change_class="$(frp_state_change_class "$current" "$candidate")"
+    if [[ "$change_class" == local ]]; then
+      frp_apply_local_metadata "$current" "$candidate"
+      return $?
+    fi
+    if [[ "$change_class" == none ]]; then
+      echo "No pending changes."
+      return 0
+    fi
+
+    if ! frp_lifecycle_recover; then
+      if [[ ! -f "$(frp_client_toml_path)" ]] && [[ "$(frp_identity_status)" == enrolled ]]; then
+        echo "ERROR: local runtime configuration is incomplete and cannot be repaired automatically." >&2
+        frp_emit_failure_class RECOVERY_REQUIRED
+        return 1
+      fi
+    fi
+
+  fi  # Fresh Apply only: recovery must not prune or rewrite original intent.
 
   local enroll_id="" enroll_secret=""
   if [[ "$ident_status" == enrolled ]]; then
@@ -571,22 +587,22 @@ PY
 
   local work allocated meta token server port host_id machine_id hostname_value allocator_url
   local ciphertext backup local_rollback="N/A" server_rollback="N/A" restore_needed=0
-  local operation_id
-  operation_id="$(python3 - <<'PY'
+  local operation_id recovery_mode=0
+  if [[ -n "$recovery_phase" ]]; then
+    operation_id="$recovery_operation"
+    recovery_mode=1
+  else
+    operation_id="$(python3 - <<'PY'
 import secrets
 print(secrets.token_hex(16))
 PY
 )"
+  fi
   export FRP_CLIENT_OPERATION_ID="$operation_id"
   work="$(mktemp -d)"
   allocated="$work/allocated.json"
   meta="$work/meta.json"
-  if ! frp_pending_write prepare "$operation_id" pending; then
-    rm -rf "$work"
-    unset FRP_CLIENT_OPERATION_ID
-    return 1
-  fi
-
+  if [[ "$recovery_mode" == 0 ]]; then
   python3 - "$candidate" "$current" <<'PY'
 import json,sys
 from pathlib import Path
@@ -599,6 +615,12 @@ for key in ('allocator_url','frp_server','frp_server_port','hostname','machine_i
         cand.setdefault(key, cur.get(key))
 Path(sys.argv[1]).write_text(json.dumps(cand, indent=2, sort_keys=True)+'\n', encoding='utf-8')
 PY
+    if ! frp_pending_write prepare "$operation_id" pending; then
+      rm -rf "$work"
+      unset FRP_CLIENT_OPERATION_ID
+      return 1
+    fi
+  fi
 
   allocator_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["allocator_url"])' "$candidate")"
   machine_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["machine_id"])' "$candidate")"
@@ -607,15 +629,16 @@ PY
 
   local enroll_rc=0
   frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-    "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" \
+    "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" "$recovery_mode" \
     || enroll_rc=$?
-  if [[ "$enroll_rc" -eq 2 && "$auth_mode" == identity ]]; then
+  if [[ "$recovery_mode" == 0 && "$enroll_rc" -eq 2 && "$auth_mode" == identity ]]; then
     echo "ERROR: this Agent's management identity has been revoked." >&2
     echo "Run the server enrollment command to create a new Enrollment Code," >&2
     echo "then re-enroll this Agent." >&2
     if [[ -z "${FRP_ENROLLMENT_CODE:-}" && -n "${FRP_CLIENT_CANDIDATE:-}" ]]; then
       rm -rf "$work"
       unset enroll_secret FRP_CLIENT_OPERATION_ID || true
+      frp_pending_clear || return 1
       frp_emit_failure_class MANAGEMENT_IDENTITY
       return 1
     fi
@@ -647,9 +670,14 @@ PY
   if [[ "$enroll_rc" -ne 0 ]]; then
     rm -rf "$work"
     unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-    frp_pending_clear || true
-    echo "ERROR: enrollment failed; local configuration was not changed." >&2
-    frp_emit_failure_class SERVER_MUTATION_FAILED
+    if [[ "$recovery_mode" == 0 && "$enroll_rc" -eq 3 ]]; then
+      frp_pending_clear || return 1
+      echo "ERROR: Server rejected Apply before mutation; local configuration was not changed." >&2
+      frp_emit_failure_class SERVER_MUTATION_FAILED
+    else
+      echo "ERROR: RECOVERY_REQUIRED: Server outcome is unverified; preserve pending Apply and original candidate." >&2
+      frp_emit_failure_class RECOVERY_REQUIRED
+    fi
     return 1
   fi
   if ! frp_client_test_hook AFTER_SERVER_MUTATION; then
@@ -659,14 +687,16 @@ PY
     echo "ERROR: apply interrupted after the server accepted the change; local configuration was not changed." >&2
     echo "The server reservation is preserved. Retry Apply to reconcile." >&2
     frp_emit_failure_class FAILED_WITH_RESERVATION_PRESERVED
-    frp_pending_write server_mutation "$operation_id" ok || true
+    if [[ "$recovery_phase" != local_commit ]]; then
+      frp_pending_write server_mutation "$operation_id" ok "$allocated" || true
+    fi
     rm -rf "$work"
     unset enroll_secret FRP_CLIENT_OPERATION_ID || true
     echo "LOCAL_ROLLBACK=PASS"
     echo "SERVER_ROLLBACK=N/A"
     return 1
   fi
-  if ! frp_pending_write server_mutation "$operation_id" ok; then
+  if [[ "$recovery_phase" != local_commit ]] && ! frp_pending_write server_mutation "$operation_id" ok "$allocated"; then
     rm -rf "$work"
     unset enroll_secret FRP_CLIENT_OPERATION_ID
     frp_emit_failure_class RECOVERY_REQUIRED
@@ -833,6 +863,13 @@ PY
     || ! frp_atomic_copy_file "$(frp_client_access_path)" "$tmp_access" 0644 \
     || ! frp_atomic_write_json_file "$(frp_client_state_path)" "$tmp_state" 0600; then
     echo "ERROR: failed to write local Agent state; previous readable state was kept." >&2
+    if [[ "$recovery_mode" == 1 ]]; then
+      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+      rm -rf "$work"
+      unset enroll_secret token FRP_CLIENT_OPERATION_ID
+      frp_emit_failure_class RECOVERY_REQUIRED
+      return 1
+    fi
     frp_restore_client_files "$backup" || true
     rm -rf "$work"
     unset enroll_secret token FRP_CLIENT_OPERATION_ID
@@ -867,6 +904,14 @@ PY
   fi
 
   if [[ "$restore_needed" == "1" ]]; then
+    if [[ "$recovery_mode" == 1 ]]; then
+      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+      rm -rf "$work"
+      unset enroll_secret token FRP_CLIENT_OPERATION_ID
+      echo "ERROR: RECOVERY_REQUIRED: recovered runtime could not be verified; preserve journal and current configuration." >&2
+      frp_emit_failure_class RECOVERY_REQUIRED
+      return 1
+    fi
     echo "ERROR: activation failed; restoring previous local configuration." >&2
     if frp_restore_client_files "$backup" && frp_client_restart; then
       local_rollback="PASS"
@@ -908,6 +953,10 @@ PY
 }
 
 frp_compensate_previous() {
+  if [[ -n "${recovery_phase:-}" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: refusing to overwrite Server authority during read-only recovery." >&2
+    return 1
+  fi
   local allocator_url="$1" enroll_id="$2" enroll_secret="$3"
   local machine_id="$4" hostname_value="$5" previous_state="$6"
   local auth_mode="${7:-enrollment}"
@@ -1381,6 +1430,11 @@ frp_client_discard_pending() {
   pending="$(frp_client_draft_path)"
   frp_acquire_client_lock || return 1
   trap 'frp_release_client_lock' EXIT
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: preserve the original pending Apply; discard is unsafe." >&2
+    return 1
+  fi
   rm -f "$pending"
   echo "Pending service changes discarded."
 }

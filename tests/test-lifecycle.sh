@@ -260,6 +260,51 @@ assert svc['local_ip']=='10.10.20.40'
 PY
 pass "allocator success / local interrupt preserves previous state"
 
+# A locally consistent old candidate is not an authenticated completion.
+PENDING="$TREE/etc/frp/apply-pending.json"
+cp "$PENDING" "$WORKDIR/pending.before"
+cp "$STATE" "$WORKDIR/unrelated.json"
+: >"$HOOK"
+if apply_cand "$WORKDIR/unrelated.json" >"$WORKDIR/pending-noop.out" 2>&1; then
+  fail "unrelated no-op falsely completed pending Apply"
+fi
+files_equal "$PENDING" "$WORKDIR/pending.before" || fail "unrelated no-op changed journal"
+! grep -qx enroll "$HOOK" || fail "unrelated no-op contacted allocator"
+grep -q RECOVERY_REQUIRED "$WORKDIR/pending-noop.out" || fail "pending no-op guidance"
+pass "UNRELATED_NOOP_PRESERVES_PENDING_APPLY"
+# Simulate an independent, authenticated change to the isolated Server.
+# A recovery query must not silently overwrite that later authority.
+cp "$CAND" "$WORKDIR/server-conflict.json"
+python3 - "$WORKDIR/server-conflict.json" <<'PY'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]); d=json.loads(p.read_text())
+d['services']['grafana']['local_ip']='10.10.20.99'
+p.write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+mutate_fixture_server() {
+  FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+    source "$ROOT/tools/frp-client"
+    mid="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"machine_id\"])" "$1")"
+    host="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"hostname\"])" "$1")"
+    frp_enroll_services "$FRP_ALLOCATOR_URL" "" "" "$mid" "$host" "$1" "$2" "$3" identity
+  ' _ "$1" "$WORKDIR/mutate-allocated.json" "$WORKDIR/mutate-meta.json"
+}
+export ROOT
+mutate_fixture_server "$WORKDIR/server-conflict.json"
+cp "$ALLOC_ROOT/registry.json" "$WORKDIR/registry-conflict.before"
+if apply_cand "$CAND" >"$WORKDIR/server-conflict.out" 2>&1; then
+  fail "recovery overwrote independent Server change"
+fi
+files_equal "$PENDING" "$WORKDIR/pending.before" || fail "conflict changed journal"
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/registry-conflict.before" || fail "conflict mutated registry"
+files_equal "$STATE" "$WORKDIR/state.before" || fail "conflict changed local state"
+grep -q RECOVERY_REQUIRED "$WORKDIR/server-conflict.out" || fail "conflict recovery guidance"
+pass "SIGNED_RECOVERY_REJECTS_CHANGED_SERVER_AUTHORITY"
+# Only the test fixture's separate authenticated actor restores the original
+# intended authority. The product recovery query itself remains read-only.
+mutate_fixture_server "$CAND"
+cp "$ALLOC_ROOT/registry.json" "$WORKDIR/recovery-registry.before"
 # retry the same logical edit — lost-response recovery
 unset FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION || true
 apply_cand "$CAND" >"$WORKDIR/retry.out"
@@ -270,6 +315,8 @@ d=json.loads(Path(sys.argv[1]).read_text())
 assert d['services']['grafana']['local_ip']=='10.10.20.40'
 assert d['services']['grafana']['remote_port']==18401
 PY
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/recovery-registry.before" || fail "recovery wrote Server registry"
+[[ ! -e "$PENDING" ]] || fail "verified recovery did not clear journal"
 pass "lost-response retry commits the same reservation"
 
 # --- state write failure ---
@@ -300,6 +347,19 @@ PY
 )"
 [[ "$mode" == "0o600" ]] || fail "state mode after write fail $mode"
 pass "state write failure preserves previous JSON"
+# Finish the same failed transaction before starting an unrelated one.
+apply_cand "$CAND" >"$WORKDIR/state-write-recover.out"
+[[ ! -e "$PENDING" ]] || fail "local commit recovery left journal"
+python3 - "$STATE" "$CAND" <<'PY'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+assert d['services']['grafana']['local_ip']=='10.10.20.41'
+d['services']['grafana']['local_ip']='10.10.20.40'
+Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+apply_cand "$CAND" >"$WORKDIR/restore-baseline.out"
+pass "LOCAL_COMMIT_RECOVERY_REQUIRES_SIGNED_AUTHORITY"
 
 # --- config generation failure ---
 python3 - "$STATE" "$CAND" <<'PY'
@@ -370,6 +430,11 @@ unset FRP_CLIENT_HOOK_VERIFY_FAIL FRP_CLIENT_HOOK_COMPENSATE_FAIL
 grep -q 'SERVER_ROLLBACK=FAIL' "$WORKDIR/comp.out" "$WORKDIR/comp.err" || fail "compensation failure not reported"
 grep -q 'FAILURE_CLASS=RECOVERY_REQUIRED' "$WORKDIR/comp.out" "$WORKDIR/comp.err" || fail "rollback-fail class"
 pass "rollback failure is reported"
+# The Server still owns the attempted target after failed compensation.
+# Recover that exact intent instead of deleting the unresolved journal.
+apply_cand "$CAND" >"$WORKDIR/comp-recover.out"
+[[ ! -e "$PENDING" ]] || fail "compensation recovery left journal"
+pass "FAILED_COMPENSATION_RECOVERED_WITHOUT_REPLAY"
 
 # --- interrupted apply marker ---
 python3 - "$TREE/etc/frp/apply-pending.json" <<'PY'
@@ -388,9 +453,16 @@ PY
 "$ROOT/tools/frp-client" status >"$WORKDIR/pending-status.out"
 grep -q 'RECOVERY_REQUIRED' "$WORKDIR/pending-status.out" || fail "status pending marker"
 cp "$STATE" "$CAND"
-apply_cand "$CAND" >"$WORKDIR/pending-apply.out"
-[[ ! -f "$TREE/etc/frp/apply-pending.json" ]] || fail "apply did not clear consistent pending marker"
-pass "interrupted apply is detected and cleared when consistent"
+cp "$PENDING" "$WORKDIR/legacy.before"
+if apply_cand "$CAND" >"$WORKDIR/pending-apply.out" 2>&1; then
+  fail "legacy marker without authenticated intent was cleared"
+fi
+files_equal "$PENDING" "$WORKDIR/legacy.before" || fail "legacy marker changed"
+grep -q RECOVERY_REQUIRED "$WORKDIR/pending-apply.out" || fail "legacy recovery guidance"
+# Remove only the deliberately fabricated journal inside this isolated test
+# fixture, not a real pending operation.
+rm "$PENDING"
+pass "LEGACY_UNVERIFIED_APPLY_JOURNAL_PRESERVED"
 
 # --- missing access-info ---
 rm -f "$TREE/etc/frp/access-info.txt"

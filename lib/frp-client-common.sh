@@ -3786,12 +3786,16 @@ frp_enroll_services() {
   local machine_id="$4" hostname_value="$5" services_file="$6"
   local allocated_file="$7" meta_file="$8"
   local auth_mode="${9:-${FRP_MGMT_AUTH:-enrollment}}"
+  local recovery_mode="${10:-0}"
+  if [[ "$recovery_mode" == 1 ]]; then
+    [[ "$auth_mode" == identity ]] || return 1
+  fi
   local request timestamp signature response curl_err nonce py key_path pubkey_pem
   local verify_rc=0
   frp_client_hook_log enroll
   if [[ "${FRP_CLIENT_HOOK_ENROLL_FAIL:-}" == "1" ]]; then
     echo "ERROR: allocator unavailable" >&2
-    return 1
+    return 3 # explicit pre-send fixture: no mutation possible
   fi
   if [[ -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
     python3 - "$FRP_CLIENT_ENROLL_COUNT_FILE" <<'PY'
@@ -3817,7 +3821,7 @@ PY
         ;;
     esac
   fi
-  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" <<'PY'
+  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 raw=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
@@ -3861,6 +3865,9 @@ if pub:
 op_id=os.environ.get('FRP_CLIENT_OPERATION_ID','').strip()
 if op_id:
     payload['operation_id']=op_id
+if sys.argv[6] == '1':
+    marker = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
+    payload['apply_recovery'] = {'schema_version': 1, 'expected_ports': marker['expected_ports']}
 print(json.dumps(payload, separators=(',', ':')))
 PY
 )"
@@ -3897,6 +3904,7 @@ PY
       -X POST \
       -H 'Content-Type: application/json' \
       -H 'X-Mgmt-Auth: 1' \
+      -H "X-Mgmt-Reconcile: ${recovery_mode}" \
       -H "X-Timestamp: ${timestamp}" \
       -H "X-Mgmt-Nonce: ${nonce}" \
       -H "X-Mgmt-Signature: ${signature}" \
@@ -3909,7 +3917,7 @@ PY
     rm -f "$curl_err"
     local mac
     mac="$(frp_identity_load_mac)" || return 1
-    if MGMT_MAC_KEY="$mac" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
+    if MGMT_MAC_KEY="$mac" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" RECOVERY_MODE="$recovery_mode" RECOVERY_NONCE="$nonce" python3 - <<'PY'
 import hashlib,hmac,json,os,sys
 from pathlib import Path
 secret=os.environ['MGMT_MAC_KEY']
@@ -3920,12 +3928,19 @@ if isinstance(d, dict) and d.get('error'):
     lowered=err.lower()
     if 'revoked' in lowered or 'does not have a management identity' in lowered or 'unknown client identity' in lowered:
         raise SystemExit(2)
+    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'REPLAY_REJECTED'):
+        raise SystemExit(3)
     raise SystemExit(1)
 received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: allocator response HMAC verification failed')
+if os.environ['RECOVERY_MODE'] == '1':
+    if (d.get('apply_recovery_verified') is not True
+            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
+            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove current pending Apply authority')
 if 'ssh_port' in d or 'https_port' in d:
     raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
 if 'token_ciphertext' in d or 'mgmt_mac_key' in d or d.get('token'):
@@ -3951,8 +3966,8 @@ PY
       return 0
     else
       verify_rc=$?
-      if [[ "$verify_rc" -eq 2 ]]; then
-        return 2
+      if [[ "$verify_rc" -eq 2 || "$verify_rc" -eq 3 ]]; then
+        return "$verify_rc"
       fi
       return 1
     fi
@@ -3993,7 +4008,7 @@ PYPROOF
     return 1
   fi
   rm -f "$curl_err"
-  if ! ENROLL_SECRET="$enroll_secret" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
+  if ENROLL_SECRET="$enroll_secret" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
 import hashlib,hmac,json,os,sys
 from pathlib import Path
 secret=os.environ['ENROLL_SECRET']
@@ -4006,7 +4021,10 @@ if not isinstance(d, dict):
     print('ERROR: allocator returned an invalid enrollment response', file=sys.stderr)
     raise SystemExit(1)
 if d.get('error'):
-    raise SystemExit(f"ERROR: allocator rejected enrollment: {d.get('error')}")
+    print(f"ERROR: allocator rejected enrollment: {d.get('error')}", file=sys.stderr)
+    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND'):
+        raise SystemExit(3)
+    raise SystemExit(1)
 received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
@@ -4038,6 +4056,10 @@ if 'public_hostname' in d:
 Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
 PY
   then
+    :
+  else
+    verify_rc=$?
+    [[ "$verify_rc" -eq 3 ]] && return 3
     return 1
   fi
   if [[ -n "$pubkey_pem" ]]; then
@@ -4466,14 +4488,61 @@ except (OSError, ValueError, TypeError) as exc:
 PYPENDING
 }
 
+frp_pending_resume() {
+  frp_pending_validate || return 1
+  local marker
+  marker="$(frp_client_pending_path)"
+  [[ -f "$marker" ]] || return 0
+  python3 - "$marker" "$1" "$2" <<'PYRESUME'
+import hashlib, json, re, sys
+from pathlib import Path
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def intent(p):
+    data = json.loads(p.read_text(encoding="utf-8"))
+    for key in ("frp_server", "frp_server_port", "frp_transport", "public_hostname"):
+        data.pop(key, None)
+    for rec in data["services"].values():
+        rec.pop("remote_port", None)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+try:
+    marker, current, candidate = map(Path, sys.argv[1:])
+    m = json.loads(marker.read_text(encoding="utf-8"))
+    if not re.fullmatch(r"[0-9a-f]{32}", m["operation_id"]):
+        raise ValueError("legacy or invalid operation ID")
+    if not m.get("intent_sha256") or intent(candidate) != m["intent_sha256"]:
+        raise ValueError("candidate does not match original Apply intent")
+    ports = m.get("expected_ports")
+    if not isinstance(ports, dict) or any(type(v) is not int or not 1 <= v <= 65535 for v in ports.values()):
+        raise ValueError("missing or invalid original reservation evidence")
+    candidate_data = json.loads(candidate.read_text(encoding="utf-8"))
+    for sid, rec in candidate_data["services"].items():
+        port = rec.get("remote_port")
+        if sid in ports and port is not None and port != ports[sid]:
+            raise ValueError("candidate changes a reserved public port")
+        if rec.get("enabled", True) is False and sid in ports and port != ports[sid]:
+            raise ValueError("disabled reservation differs")
+        if rec.get("enabled", True) is False and sid not in ports and port is not None:
+            raise ValueError("unverified disabled reservation")
+    allowed = {m["prior_state_sha256"]}
+    if m["phase"] == "local_commit":
+        allowed.add(m["candidate_state_sha256"])
+    if digest(current) not in allowed:
+        raise ValueError("local state changed since Apply")
+    print(m["operation_id"], m["phase"])
+except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: preserve pending Apply; " + str(exc))
+PYRESUME
+}
+
 frp_pending_write() {
   local phase="$1" op_id="$2" server_outcome="${3:-pending}"
-  local dest current candidate
+  local dest current candidate receipt="${4:-}"
   frp_pending_validate || return 1
   dest="$(frp_client_pending_path)"
   current="$(frp_client_state_path)"
   candidate="${CANDIDATE_FILE:-}"
-  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" <<'PY'
+  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" "$receipt" <<'PY'
 import json, os, sys, tempfile, time
 from pathlib import Path
 dest = Path(sys.argv[1])
@@ -4496,22 +4565,64 @@ def sha(path):
     import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+intent_sha256 = ''
 service_ids = []
 if candidate and candidate.is_file():
     try:
         data = json.loads(candidate.read_text(encoding='utf-8'))
         service_ids = sorted((data.get('services') or {}).keys())
+        for key in ('frp_server', 'frp_server_port', 'frp_transport', 'public_hostname'):
+            data.pop(key, None)
+        for rec in data['services'].values():
+            rec.pop('remote_port', None)
+        import hashlib
+        intent_sha256 = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     except Exception:
         service_ids = []
+if dest.exists() and prior.get('intent_sha256') and prior['intent_sha256'] != intent_sha256:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: Apply intent changed during transaction')
+expected_ports = {}
+if dest.exists():
+    expected_ports = prior.get('expected_ports', {})
+elif current.is_file():
+    for sid, rec in json.loads(current.read_text(encoding='utf-8'))['services'].items():
+        port = rec.get('remote_port')
+        if port is not None:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise SystemExit('ERROR: invalid original reservation')
+            expected_ports[sid] = port
+if phase == 'server_mutation' and sys.argv[7]:
+    allocations = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
+    seen = set()
+    for rec in allocations:
+        sid, port = rec['id'], rec['remote_port']
+        if sid in seen or type(port) is not int or not 1 <= port <= 65535:
+            raise SystemExit('ERROR: invalid acknowledged reservation')
+        seen.add(sid)
+        if sid in expected_ports and expected_ports[sid] != port:
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server reservation changed during Apply')
+        expected_ports[sid] = port
+if phase == 'local_commit' and candidate and candidate.is_file():
+    for sid, rec in json.loads(candidate.read_text(encoding='utf-8'))['services'].items():
+        port = rec.get('remote_port')
+        if port is None:
+            continue
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise SystemExit('ERROR: invalid acknowledged reservation')
+        if sid in expected_ports and expected_ports[sid] != port:
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server reservation changed during Apply')
+        expected_ports[sid] = port
 marker = {
     'schema_version': 1,
     'operation_id': op_id,
+    'expected_ports': expected_ports,
     'phase': phase,
     'server_mutation': server_outcome,
     'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
     'service_ids': service_ids,
-    'prior_state_sha256': sha(current),
+    'prior_state_sha256': prior['prior_state_sha256'] if dest.exists() else sha(current),
     'candidate_state_sha256': sha(candidate) if candidate else '',
+    'intent_sha256': intent_sha256,
 }
 dest.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=dest.name + '.', suffix='.tmp', dir=str(dest.parent))
@@ -4656,6 +4767,11 @@ frp_lifecycle_recover() {
   access="$(frp_client_access_path)"
   pending="$(frp_client_pending_path)"
   frp_pending_validate || return 1
+  if [[ -f "$pending" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: interrupted Apply requires authenticated Server recovery; preserve the journal." >&2
+    frp_emit_failure_class RECOVERY_REQUIRED
+    return 2
+  fi
   if [[ ! -f "$state" ]]; then
     return 0
   fi
@@ -4705,17 +4821,6 @@ frp_lifecycle_recover() {
       echo "Repaired local runtime artifacts from client-state.json."
     else
       echo "ERROR: local Agent artifacts are inconsistent." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 2
-    fi
-  fi
-  if [[ -f "$pending" ]]; then
-    if frp_artifacts_consistent; then
-      frp_pending_clear || return 1
-    else
-      echo "ERROR: an Apply was interrupted and local state needs recovery." >&2
-      echo "RECOVERY_REQUIRED: run: sudo drlink system diagnostics" >&2
-      echo "Then: sudo drlink system synchronize" >&2
       frp_emit_failure_class RECOVERY_REQUIRED
       return 2
     fi

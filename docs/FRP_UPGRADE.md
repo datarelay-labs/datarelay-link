@@ -211,6 +211,22 @@ only unchanged authorized prior endpoints. Explicit recovery is required;
 a failed stop or file write is reported as unverified, not success.
 Local Apply journals are validated before repair, replacement or deletion;
 unknown schema, phase or outcome and different-operation writes are refused.
+An interrupted Unix Apply cannot be cleared by matching local artifacts, an
+unrelated no-op, synchronization or discarding the draft. Retry the original
+candidate with the original operation ID and existing enrolled Agent identity.
+The journal binds original desired intent, prior local state and known public
+reservations. Recovery uses the authenticated, read-only management reconcile
+request to compare the complete enabled service scope and known reservations
+against current Server authority, with a signed response bound to the fresh
+nonce and operation ID. It does not submit a second enrollment mutation.
+Older Servers lacking recovery evidence, legacy journals without intent
+evidence, changed local state, or a mismatching Server binding remain
+RECOVERY_REQUIRED. Preserve the journal and candidate for operator review.
+A lost request that never committed is not silently replayed. Normal
+compensation remains separate from recovery; failed recovery never compensates
+by overwriting current Server authority. Native installed qualification is
+required; isolated allocator/Agent tests are not release acceptance.
+
 Shared Unix engine and Server project backup retention preserves the snapshot
 referenced by either role's pending journal and the newly created snapshot.
 Unknown journal schemas defer pruning, even when the retention count is exceeded.
