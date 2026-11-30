@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Verify Linux Rust Native MCP server binary provenance."""
+from __future__ import annotations
+import argparse, hashlib, json, subprocess, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+SOURCES = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock", "native/drlink-mcp-server/src/main.rs")
+def digest(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=sorted(REQUIRED))
+    args = parser.parse_args()
+    native = ROOT / "lib/native"
+    records = [native / args.target / "mcp-server-build.json"] if args.target else sorted(native.glob("*/mcp-server-build.json"))
+    records = [p for p in records if p.is_file()]
+    if args.target and not records:
+        raise SystemExit(f"ERROR: packaged Rust MCP server target missing: {args.target}")
+    targets = {p.parent.name for p in records}
+    if not args.target and REQUIRED - targets:
+        raise SystemExit("ERROR: packaged Rust MCP server target(s) missing: " + ", ".join(sorted(REQUIRED - targets)))
+    for record_path in records:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        target = record_path.parent.name
+        source_head = record.get("source_head", "")
+        if record.get("target") != target or git("cat-file", "-e", f"{source_head}^{{commit}}").returncode:
+            raise SystemExit(f"ERROR: invalid Rust MCP server build provenance: {record_path}")
+        if git("merge-base", "--is-ancestor", source_head, "HEAD").returncode:
+            raise SystemExit(f"ERROR: source HEAD is not an ancestor: {target}")
+        if git("diff", "--quiet", source_head, "HEAD", "--", *SOURCES).returncode:
+            raise SystemExit(f"ERROR: Rust MCP server source changed since build: {target}")
+        if git("status", "--porcelain", "--untracked-files=all", "--", *SOURCES).stdout:
+            raise SystemExit(f"ERROR: Rust MCP server build inputs are dirty: {target}")
+        if record.get("build_script") != digest(ROOT / "scripts/build-native-mcp-server.sh") or record.get("cargo_lock") != digest(ROOT / SOURCES[1]):
+            raise SystemExit(f"ERROR: Rust MCP server build inputs changed: {target}")
+        if record.get("sources") != {path: digest(ROOT / path) for path in SOURCES}:
+            raise SystemExit(f"ERROR: Rust MCP server source checksums mismatch: {target}")
+        binary = record_path.parent / "drlink-mcp-server"
+        if not binary.is_file() or not binary.stat().st_mode & 0o111 or digest(binary) != record.get("binary"):
+            raise SystemExit(f"ERROR: Rust MCP server binary checksum/mode mismatch: {binary}")
+    print("NATIVE_MCP_SERVER_PROVENANCE=PASS targets=" + ",".join(sorted(targets)))
+    return 0
+if __name__ == "__main__": raise SystemExit(main())

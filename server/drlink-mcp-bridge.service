@@ -1,11 +1,14 @@
 [Unit]
-Description=Data Relay Link MCP Bridge
+Description=Data Relay Link Rust Native MCP Bridge
 After=network.target drlink-server.service
 Wants=drlink-server.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink-mcp-bridge.py --listen 127.0.0.1 --port 6103
+ExecStart=/usr/local/lib/drlink/drlink-mcp-server
+Environment=DRLINK_MCP_LISTEN=127.0.0.1
+Environment=DRLINK_MCP_PORT=6103
+Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
 Restart=on-failure
 RestartSec=2
 User=root

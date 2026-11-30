@@ -40,6 +40,12 @@ jobs:
           cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml
           cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
           cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
+          cargo +1.75.0 test --locked --target "${{ matrix.target }}" --manifest-path native/drlink-mcp-server/Cargo.toml
+          cargo +1.75.0 build --release --locked --target "${{ matrix.target }}" --manifest-path native/drlink-mcp-server/Cargo.toml
+          DRLINK_MCP_SERVER_TARGET="${{ matrix.target }}" scripts/build-native-mcp-server.sh
+          python3 scripts/verify-native-mcp-server-assets.py --target "${{ matrix.target }}"
+          DRLINK_MCP_SERVER_BINARY="$PWD/native/drlink-mcp-server/target/${{ matrix.target }}/release/drlink-mcp-server" \
+            python3 tests/test-umcp-rust-server.py
           scripts/build-native-runtime-assets.sh
           python3 scripts/verify-native-runtime-assets.py --target "${{ matrix.target }}"
           python3 tests/test-native-runtime-package-selection.py
