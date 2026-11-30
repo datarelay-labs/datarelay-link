@@ -314,30 +314,29 @@ print("ok")
 PY
 pass "A-019 prior-stable/backup/exact-head truthfulness"
 
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "A-019 release evidence binding"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" "$ROOT/scripts/check-release-qualification-evidence.py" <<'PYTEST' || fail "A-019 current-line evidence binding"
 from pathlib import Path
 import sys
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert 'doc.get("provenance_head")' in text
-assert 'doc.get("source_head")' in text
-assert 'release-manifest.json' in text
-assert '"A019_RELEASE_TARGET_PREFLIGHT"' in text
-assert '"A019_SOURCE_PROVENANCE_BINDING"' in text
-assert '"A019_DISPOSABLE_TARGET_PRECHECK"' in text
-print("ok")
-PY
-pass "A-019 qualification evidence binds source/provenance and target safety"
+runner, validator = (Path(p).read_text(encoding="utf-8") for p in sys.argv[1:])
+assert "a019-v230-to-v240.json" not in runner
+assert "--native-upgrade-evidence" in runner
+assert '"candidate_head": head' in validator
+assert '"source_head": source' in validator
+assert '"release_target_qualified"' in validator
+assert '"installed_before_source_head": prior["source_head"]' in validator
+assert 'NATIVE_UPGRADE_BASELINE_HEAD' in validator
+PYTEST
+pass "A-019 current-line evidence binds source and target safety"
 
-python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "A-019 golden ownership"
+python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PYTEST' || fail "A-019 historical harness isolation"
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
 main = text[text.find("\nmain()"):]
 assert "phase_golden_baseline" not in main
-assert "A019_GOLDEN_OWNER=tests/run-v230-to-v240-upgrade-e2e.sh" in main
-print("ok")
-PY
-pass "A-019 golden owned by dedicated harness"
+assert "LEGACY_V230_UPGRADE_SCOPE=NOT_APPLICABLE" in main
+PYTEST
+pass "A-019 historical harness is not part of current qualification"
 
 # --- Docs-free / wrong-ops: every invalid RC asserted ---
 python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "invalid RC asserts incomplete"

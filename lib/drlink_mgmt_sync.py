@@ -1100,7 +1100,7 @@ def _require_managed_host(plane, machine_id: str):
     return row
 
 
-def build_catalog_payload(plane) -> dict:
+def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     network_objects = []
     for obj in plane.list_objects():
         if obj["type"] not in ("host", "network", "fqdn", "managed_endpoint"):
@@ -1188,12 +1188,56 @@ def build_catalog_payload(plane) -> dict:
                 "addresses": addresses,
             }
         )
-    return {
+    payload = {
         "networkObjects": network_objects,
         "serviceObjects": service_objects,
         "managedHosts": managed_hosts,
         "syncedAt": utc_now_iso(),
     }
+    if machine_id is not None:
+        payload["publicationVersionCAS"] = 1
+        # Read-only projection of this authenticated host's existing bindings.
+        # Include unresolved rows too, so an Agent cannot guess a replacement
+        # for an existing publication with an incomplete reference.
+        import frp_server_config as scfg
+        try:
+            endpoint_host = scfg.resolve_public_endpoint_host(root=getattr(plane, "root", None), fallback="")
+        except (ValueError, OSError):
+            # Older/minimal Server configuration may not expose a hostname.
+            # Keep catalog available; the Agent retains its enrolled endpoint.
+            endpoint_host = ""
+        payload["ownedRemoteServices"] = [
+            {
+                "name": row["name"],
+                "machine_id": row["client_id"],
+                "publication_id": row["id"],
+                "generation": int(row["row_version"]),
+                "service": row["service_name"],
+                "service_object_id": row["service_object_id"],
+                "destination": row["destination_name"],
+                "destination_client_id": row["destination_client_id"],
+                "target_host": row["target_host"],
+                "target_port": row["target_port"],
+                "target_mode": row["target_mode"],
+                "enabled": bool(row["enabled"]),
+                "endpoint_host": endpoint_host,
+                "endpoint_port": row["public_port"],
+                "pool_class": row["pool_class"],
+                "pending_allocation": row["pending_allocation"],
+                "delete_pending": row["delete_pending"],
+            }
+            for row in plane.conn.execute(
+                "SELECT p.*, m.service_object_id, m.destination_name, "
+                "m.destination_client_id, m.pool_class, m.pending_allocation, "
+                "m.delete_pending, o.name AS service_name "
+                "FROM published_services p "
+                "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.released=0 ORDER BY p.name",
+                (machine_id,),
+            )
+        ]
+    return payload
 
 
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
@@ -1359,6 +1403,29 @@ def _mutate_publication(plane, auth, *args, **kwargs):
         return plane._mutate(*args, **kwargs)
 
 
+def _parse_expected_publication_version(value):
+    # Explicit absence differs from an omitted compatibility condition.
+    if not isinstance(value, dict) or set(value) != {"id", "generation"}:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: expected publication id and generation")
+    ident, generation = value["id"], value["generation"]
+    if ident is None and generation is None:
+        return value
+    if not isinstance(ident, str) or not ident or type(generation) is not int or generation < 1:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: invalid publication identity or generation")
+    return value
+
+
+def _check_expected_publication_version(expected, pub):
+    if expected is None:
+        return  # old Agent wire compatibility
+    actual = {"id": pub["id"], "generation": int(pub["row_version"])} if pub is not None else {"id": None, "generation": None}
+    if expected != actual:
+        raise MgmtSyncError(
+            "PUBLICATION_CONFLICT: Remote Service changed since the Agent observed it. "
+            "Review the current Server publication before retrying. No changes were applied."
+        )
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
     name = str(body.get("name") or "").strip()
@@ -1369,6 +1436,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     pool_class = str(body.get("pool_class") or "normal").strip().lower()
     preserve = body.get("preserve_endpoint_port")
     runtime_verified = bool(body.get("runtime_verified", False))
+    expected_version = (_parse_expected_publication_version(body["expected_publication_version"])
+                        if "expected_publication_version" in body else None)
     if not name or not destination or not service:
         raise MgmtSyncError("Remote Service name, destination, and service are required")
 
@@ -1427,6 +1496,12 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
     def write():
         nonlocal endpoint_port, proxy_id, publication, status, reason
+        if expected_version is not None:
+            current = plane.conn.execute(
+                "SELECT id,row_version FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                (client["id"], name),
+            ).fetchone()
+            _check_expected_publication_version(expected_version, current)
         # The initial dependency lookup happens before BEGIN IMMEDIATE. A public
         # Server deletion/edit can commit before this Agent publication acquires
         # the write lock. Re-resolve under the same transaction as the insert,
@@ -1732,7 +1807,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "machine_id": machine_id,
         "proxy_id": proxy_id,
         "publication": publication,
-        "generation": 1,
+        "generation": 1,  # legacy wire field; explicit publication version below
+        "publication_id": publication["id"],
+        "publication_generation": int(publication["row_version"]),
         "runtime_verified": runtime_verified,
         "target_host": target_host,
         "target_port": target_port,
@@ -1741,7 +1818,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
 
 def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
-                                 expected_publication: Optional[dict] = None) -> dict:
+                                 expected_publication: Optional[dict] = None,
+                                 expected_version: Optional[dict] = None) -> dict:
     machine_id = auth.machine_id
     client = _require_managed_host(plane, machine_id)
     if expected_publication is not None and (
@@ -1759,8 +1837,11 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
             (client["id"], name),
         ).fetchone()
+        # An already absent service is an idempotent delete. An existing
+        # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
@@ -1985,6 +2066,24 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 ).fetchone()
                 if pub is None:
                     continue
+                # New clients bind a health claim to a specific publication
+                # and row version. Older clients omit both fields; retain
+                # their existing protocol without treating it as versioned.
+                if "publication_id" in item or "publication_generation" in item:
+                    reported_version = item.get("publication_generation")
+                    if (item.get("publication_id") != pub["id"]
+                            or type(reported_version) is not int
+                            or reported_version != int(pub["row_version"])):
+                        updated.append({
+                            "name": name, "status": "DEGRADED",
+                            "reason": "Publication generation changed; synchronize before reporting runtime.",
+                            "endpoint_port": pub["public_port"],
+                            "pending_allocation": int(pub["public_port"] is None),
+                            "runtime_verified": False,
+                            "publication_id": pub["id"],
+                            "publication_generation": int(pub["row_version"]),
+                        })
+                        continue
                 meta = plane.conn.execute(
                     "SELECT * FROM remote_service_meta WHERE service_id = ?",
                     (pub["id"],),
@@ -2084,6 +2183,8 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 # Never echo the unvalidated Agent claim; HEALTHY is only
                 # computed by effective_remote_service_status above.
                 projection["runtime_verified"] = bool(verified_flag)
+                projection["publication_id"] = pub["id"]
+                projection["publication_generation"] = int(pub["row_version"])
                 try:
                     current_verified = int(meta["runtime_verified"] or 0)
                 except (KeyError, IndexError, TypeError):
@@ -2265,7 +2366,9 @@ def handle_allocator_http(
         # management traffic must not revive or refresh lifecycle presence.
         # AI executor freshness is updated only inside the AI job methods.
         if method.upper() == "GET" and parsed == "/v1/catalog":
-            return 200, _with_response_mac(build_catalog_payload(plane), auth)
+            # Never publish authority metadata in an unsigned compatibility reply.
+            owner = auth.machine_id if auth.client.get("mgmt_mac_key") else None
+            return 200, _with_response_mac(build_catalog_payload(plane, machine_id=owner), auth)
         if method.upper() == "POST" and parsed == "/v1/remote-services":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
@@ -2289,8 +2392,11 @@ def handle_allocator_http(
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
+            expected_version = (_parse_expected_publication_version(data["expected_publication_version"])
+                                if "expected_publication_version" in data else None)
             result = server_delete_remote_service(plane, auth, name,
-                                                 expected_publication=data.get("expected_publication"))
+                                                 expected_publication=data.get("expected_publication"),
+                                                 expected_version=expected_version)
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/ai-jobs/claim":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}

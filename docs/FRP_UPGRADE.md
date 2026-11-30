@@ -183,7 +183,164 @@ PRECHECK → DOWNLOAD → VERIFY → SNAPSHOT → STAGE → COMMIT → RESTART �
 ```
 
 Failure after mutation triggers rollback. If rollback fails, the operator
-sees an explicit `RECOVERY_REQUIRED` marker.
+sees an explicit `RECOVERY_REQUIRED` marker. The Unix engine update retains
+the commit journal until restart and health checks succeed or rollback is
+verified; a partial dual-role binary commit rolls back both engines.
+On an explicit `drlink system update engine` retry, a committed Unix
+engine journal binds the original protected backup directory, engine role
+and SHA-256 receipt. Verify the receipt and engine bytes before executing
+or restoring them; validate the old engine against current configuration.
+A retry performs recovery only, not another update. A recorded uncommitted
+stage can be abandoned after checking the prior versions. Missing receipt
+or role, malformed or conflicting transaction, and legacy commit without
+integrity evidence require operator review without replacing the journal.
+Product update cannot consume an engine journal. An inactive Agent remains
+inactive; file recovery is not evidence of live relay health. An active
+Agent with paused intent is inconsistent and requires review before update.
+
+
+The Unix Agent runtime projection rejects explicit unknown client-state
+schemas with `STATE_SCHEMA_UNSUPPORTED` before rewriting state or relay
+configuration. Preserve the file and use a compatible product; do not
+re-enroll to bypass a schema incompatibility. Historical unversioned Python
+projections remain readable.
+Runtime reconciliation may restore previous artifacts only if all previously
+enabled endpoints are still authorized. On restrictive failure (deletion,
+disable or changed endpoint), it stops/disables the Agent runtime and retains
+only unchanged authorized prior endpoints. Explicit recovery is required;
+a failed stop or file write is reported as unverified, not success.
+Local Apply journals are validated before repair, replacement or deletion;
+unknown schema, phase or outcome and different-operation writes are refused.
+An interrupted Unix Apply cannot be cleared by matching local artifacts, an
+unrelated no-op, synchronization or discarding the draft. Retry the original
+candidate with the original operation ID and existing enrolled Agent identity.
+The journal binds original desired intent, prior local state and known public
+reservations. New journals also retain the original non-secret candidate and
+its SHA-256 digest in the same protected, durable journal write. The ordinary
+Apply command and the interactive menu can resume that exact candidate even
+after the temporary session or draft is lost. While recovery is pending,
+ordinary draft edits and discard are refused; unrelated drafts are retained.
+Legacy journals lacking a candidate snapshot are not silently reconstructed.
+Recovery uses the authenticated, read-only management reconcile
+request to compare the complete enabled service scope and known reservations
+against current Server authority, with a signed response bound to the fresh
+nonce and operation ID. It does not submit a second enrollment mutation.
+Older Servers lacking recovery evidence, legacy journals without intent
+evidence, changed local state, or a mismatching Server binding remain
+RECOVERY_REQUIRED. Preserve the journal and candidate for operator review.
+A lost request that never committed is not silently replayed. Normal
+compensation remains separate from recovery; failed recovery never compensates
+by overwriting current Server authority. Fresh Apply compensation requires
+a nonce-bound authenticated receipt of the just-written allocator inventory
+generation. Under the allocator registry lock the Server compares that
+generation and all previous reservations before compensating; a stale
+generation or changed reservation is refused. A Server without the capability
+does not receive a blind compensation request. Compensation uses a distinct
+exact HTTPS route (/enroll/compensate), so a mid-operation downgrade cannot
+interpret it as an unconditional enrollment. Failed activation stops the
+runtime, restores local files, and only restarts the previous enabled service
+set after verified compensation. The Agent worker shares the Apply barrier and
+defers while any pending Apply journal exists, including unknown journals.
+Recovered activation rechecks Server bindings before removing the journal.
+The Server enrolls the Client, Managed Host, publications and associated
+objects in one SQLite mutation. SQLite synchronization errors return
+RECOVERY_REQUIRED rather than a signed success; failed synchronization
+restores the previous allocator inventory. A signed mutation nonce is
+persisted before SQLite synchronization, so a rejected SQLite write may
+consume that nonce. Recovery, conditional compensation and new Apply
+authority receipts also compare the inventory with the canonical SQLite
+publication rows (enabled scope, target and port) using one read-only
+snapshot. SQLite-only publication drift is rejected even when the allocator
+inventory is unchanged. These observations do not create an atomic
+transaction spanning the registry, enrollment records, SQLite, or runtime.
+Nor do they prove every referenced Network/Service Object's effective target
+or prevent a later Server change.
+Native installed qualification is required; isolated allocator/Agent tests are
+not release acceptance.
+
+Shared Unix engine and Server project backup retention preserves the snapshot
+referenced by either role's pending journal and the newly created snapshot.
+Unknown journal schemas defer pruning, even when the retention count is exceeded.
+On dual-role hosts engine updates take the Server lifecycle lock before
+the Agent management lock when updating Agent binaries. The shared flock
+inode is retained after release, so waiters cannot split across two inodes.
+Engine update/recovery also acquires the same software-upgrade barrier used
+by the background lifecycle worker before reading snapshots or journals.
+If reconciliation is in progress, retry after it finishes; no binary
+replacement or recovery mutation is attempted.
+Doctor distinguishes an intentionally paused inactive Agent from an
+unexpected active runtime with paused intent. It reports the latter
+as a warning (or a failure when the runtime result is failed), without
+changing lifecycle intent or restarting services.
+
+
+Linux/macOS product and engine updates validate role-specific and historical
+shared update journals before reading, adopting, overwriting or clearing
+them. Known schema-1 (including unversioned historical records) and schema-2
+records remain compatible; unknown schemas, operation/role mismatches and
+malformed records are preserved with `JOURNAL_SCHEMA_UNSUPPORTED`.
+Reading legacy identity never moves the marker. An Agent check-only update
+with interrupted recovery returns `RECOVERY_REQUIRED` without rolling back
+or clearing the journal; perform the explicitly intended recovery operation
+with a compatible product. Do not delete a journal to make an update proceed.
+
+On Windows, an engine update first downloads and verifies the qualified
+archive in a private staging directory and probes the extracted executable
+before stopping the installed relay. This local probe is not proof that
+Windows will allow the final installed path or SYSTEM launch. Before the
+first runtime change, an ACL-protected engine-update transaction journal
+records the verified backup digests, previous process observation and
+operator intent. If a synchronous failure occurs, the engine and version
+are restored from verified backups, without rewriting enrolled configuration,
+and the previous run state must be observed before rollback is reported.
+
+An interrupted update or failed rollback retains
+`state/engine-update-transaction.json` under the installed product root and the
+referenced `backups/update-*` directory. Diagnostics report
+`RECOVERY_REQUIRED`. On a supported recovery journal, an explicit
+`drlink system update engine` retry performs recovery only: it validates
+the protected backup and current enrolled identity/configuration digests,
+restores the previous engine and metadata when needed, and verifies execution
+at the installed path under normal Windows policy. The relay remains stopped
+and the current operator intent is preserved; this is file recovery, not proof
+of live relay readiness. Synchronize explicitly if active operation is intended.
+A changed identity/configuration, invalid journal, or blocked engine leaves
+the evidence intact. Do not re-enroll or delete the journal merely to retry.
+The product never disables Defender. Native crash-resume acceptance remains
+required.
+
+A Windows relay configuration change can revoke or redirect an existing
+binding. After execution preflight, the Agent stops stale relay traffic before
+committing the changed configuration even if the replacement is blocked.
+If config generation or commit fails, the Agent retains the protected
+runtime-reconcile transaction marker and ordinary start/resume refuses stale
+configuration. The existing system synchronize operation reconciles desired
+state before clearing that marker. An unknown, malformed or untrusted
+runtime-reconcile journal blocks reconciliation, journal replacement and
+desired-state writes with `RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED`.
+Keep the original journal and use a compatible product or operator recovery;
+do not delete it to resume. No automatic rollback may reactivate a
+revoked service simply to restore availability.
+
+Windows Agents negotiate publication-version compare-and-set with compatible
+Servers. Offline edits and queued deletes retain the initially observed
+publication identity and generation, including across repeated edits.
+Unacknowledged versioned bindings are excluded from the relay configuration.
+An exact matching signed Server publication can acknowledge a lost response
+without replaying the write. Other mismatches retain the intent as
+PUBLICATION_CONFLICT and do not overwrite or delete a newer publication.
+A conflicting service is excluded from the local runtime; other services
+can reconcile independently. To resolve a conflicting set, explicitly
+supply destination, service and enabled/disabled on the existing set
+remote-service command. To resolve a conflicting delete, explicitly repeat
+unset remote-service. Review the displayed live Server publication and
+confirm; the operation uses a new compare-and-set receipt. Background
+synchronization and bundle application never perform this explicit review.
+A paused Agent stays paused during configuration reconciliation. Keep the
+Server upgraded first; an Agent with a versioned outstanding intent refuses
+unguarded mutation on an older Server. Do not downgrade an Agent with an
+outstanding versioned transaction or delete queue.
+
 
 ## Legacy client secure bridge
 
@@ -253,27 +410,76 @@ digest). That digest is not a substitute for SHA256SUMS verification.
 - Server project tools: use `drlink system update product` rollback / restore from backup (implementation: `frp-project-update`).
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
-## Future release upgrade suite (from v2.3.0 prior-stable baseline)
+## Operator-managed HTTPS virtual hosts (single-443)
 
-The documented stable baseline is immutable tag `v2.3.0`. `v2.2.1` remains an
-older published release for historical and rollback evidence. `v2.3.1` was not
-manufactured and is not an upgrade baseline. Do not exclude a prior-stable
-upgrade gate from a final PASS.
+The generated `/etc/drlink/frontend.conf` is not an operator configuration
+surface. To opt in to sharing the existing HTTPS listener with a local HTTP
+application, use a root-owned, mode 0600 regular file
+`/etc/drlink/frontend-external-vhosts.json`:
 
-Use the dedicated live A-019 harness
-`tests/run-v230-to-v240-upgrade-e2e.sh`. It installs immutable `v2.3.0`,
-creates meaningful non-empty prior-stable state, captures a same-run sanitized
-golden fingerprint, creates and restore-proves a v2.3 backup, and then upgrades
-that exact fixture to the v2.4 candidate. The backup archive remains lab-only
-and is never committed. A successful run from a clean worktree on the explicitly
-qualified release target publishes ignored canonical evidence at
-`e2e-reports/release-qualification/a019-v230-to-v240.json`; PASS1/PASS2 reject
-missing, dirty, non-release-target, stale-HEAD, or incomplete A-019 evidence
-before destructive production-realistic qualification begins.
+```json
+{
+  "schema_version": 1,
+  "vhosts": [
+    {
+      "hostname": "app.example.com",
+      "certificate": "/etc/letsencrypt/live/app.example.com/fullchain.pem",
+      "private_key": "/etc/letsencrypt/live/app.example.com/privkey.pem",
+      "backend_port": 18544
+    }
+  ]
+}
+```
+
+Each entry has exactly those fields. The hostname must be a distinct exact
+lower-case DNS name, not a wildcard or a DRLink endpoint/alias. Setting a
+DRLink public/bootstrap hostname or MCP TLS hostname to an existing external
+vhost name is rejected before persisting the new intent. Conversely, external
+HTTPS intent cannot claim configured, pending or active MCP TLS names, even
+when no public MCP certificate is currently served. Retained active certificate
+metadata remains reserved until its associated material is explicitly retired.
+Unsetting a public/bootstrap alias remains available for recovery. The backend
+is HTTP on loopback only and may not use reserved DRLink ports or pools.
+No arbitrary nginx directives, include files, listener overrides or
+default-server selections are supported. Root-controlled certificate/key
+paths (including Certbot live symlinks) must exist; external private keys
+remain root-only. Before activating a rendered frontend, the certificate
+must have a matching DNS SAN (a conventional single-label certificate
+wildcard is accepted), be within its validity period, and match its private
+key. This opt-in identity check requires python3-cryptography. Back up the external application's certificates and backend
+separately. DRLink does not issue/renew external certificates or manage that
+application's lifecycle.
+
+During migration, translate the existing external vhost into this JSON
+contract and preserve a private backup of the old generated config. Do not
+copy arbitrary nginx text into the product renderer. Use the supported Server
+product update/reconfigure path in an approved maintenance window to regenerate
+and validate the frontend (same-version update detects changed intent); verify each hostname with its normal CA and test
+real backend traffic. Invalid or conflicting intent refuses activation and
+retains the previous generated config. Installer, product update and MCP TLS
+regeneration use the same renderer; product rollback leaves operator intent
+untouched. Server backup includes the JSON; restore applies it when present
+and preserves a local opt-in when an older backup lacks it. Backup validation
+and restore preflight check effective external intent against candidate Server
+and MCP TLS roles and verify destination certificate material before state
+replacement; the restored frontend must support the external intent. Provision
+the external certificate paths before restoring. An empty
+vhosts list explicitly removes the extension on regeneration. Do not edit the
+generated config or disable certificate verification as a recovery shortcut.
+
+## Current-line upgrade suite
+
+Owner decision (2026-11-30): v2.3.0 to v2.4.0 qualification is not required.
+The old live harness and immutable tag remain historical evidence only; do
+not reinstall or downgrade hosts to run it. Use the deployed 2.4 development
+artifact commit `c97f35eb62d75c2269a18754402a90af0ca0eb97` as the current regression baseline.
+Test actual supported update paths with nonempty state on authorized native
+test hosts and exact candidate artifacts. Existing failure/recovery, rollback,
+backup and state-preservation requirements remain in force.
 
 ### Scenarios (EVERY next release)
 
-1. **v2.3.0 → next** server project upgrade, then each OS client upgrade.
+1. **Current 2.4 development baseline → candidate** server project upgrade, then each OS client upgrade.
 2. **Mixed-version rolling**: new server + old clients; upgrade one client at a time.
 3. **Upgrade under traffic**: continuous SSH/HTTP/Egress during server and client upgrades; measure downtime and reconnect.
 4. **Interrupted / bad upgrade**: network loss, download failure, process kill, bad artifact, health-check failure → safe rollback; old version usable; state preserved.
@@ -290,5 +496,5 @@ ports unchanged
 services unchanged
 groups/tags unchanged
 Access unchanged
-no v2.4-only Egress state invented as v2.3 input
+no fabricated baseline state or altered trust
 ```

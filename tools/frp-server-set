@@ -94,6 +94,11 @@ def main(argv):
                     cfg['public_host'] = str(cfg['public_ip']).strip()
             else:
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
+            if not unset:
+                frontend = _load('frp_frontend', 'frp_frontend.py')
+                proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
+                            else SCFG.bootstrap_hostname(cfg))
+                frontend.load_external_vhosts(root, reserved_hosts=(proposed,))
             SCFG.atomic_write_config(cfg_path, cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')

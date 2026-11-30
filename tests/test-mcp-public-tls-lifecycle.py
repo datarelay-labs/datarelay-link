@@ -462,6 +462,23 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_external_vhost_mcp_intent_conflict(self):
+        base = Path(self.tmp)
+        for directory in (base, base / "etc", base / "etc/drlink"):
+            directory.chmod(0o755 if directory != base else 0o700)
+        manifest = base / "etc/drlink/frontend-external-vhosts.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "vhosts": [{
+            "hostname": "external.example.test", "certificate": "/etc/external/cert.pem",
+            "private_key": "/etc/external/key.pem", "backend_port": 18544}]}))
+        manifest.chmod(0o600)
+        before = mcp_tls.load_state(self.plane)
+        with self.assertRaises(mcp_tls.McpTlsError) as caught:
+            mcp_tls.configure_intent(self.plane, hostname="external.example.test")
+        self.assertEqual(caught.exception.failure_class, "ENDPOINT_TLS_ROLE_CONFLICT")
+        self.assertEqual(mcp_tls.load_state(self.plane), before)
+        mcp_tls.configure_intent(self.plane, hostname="mcp.example.test")
+        self.assertEqual(mcp_tls.load_state(self.plane)["hostname"], "mcp.example.test")
+
     def test_stopped_frontend_does_not_block_private_ca_or_import_recovery(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, hostname=host)
@@ -645,6 +662,32 @@ class McpTlsLifecycleTests(unittest.TestCase):
                 self.plane, self.tmp, cert_path=str(cert_path), key_path=str(key_path), reload=False
             )
         self.assertEqual(ctx.exception.failure_class, "UNSAFE_KEY_PERMISSIONS")
+
+    def test_public_mcp_cannot_replace_pinned_allocator_authority(self):
+        host = "mcp.example.test"
+        base = Path(self.tmp)
+        config = base / "etc/drlink/config.json"
+        config.write_text(json.dumps({
+            "deployment_mode": "single443", "public_host": "203.0.113.10",
+            "frp_control_public_port": 443,
+            "allocator_public_url": "https://" + host + "/enroll",
+        }))
+        dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)
+        dispatch(["set", "mcp-server", "mode", "auto-acme"], root=self.tmp)
+        before = mcp_tls.load_state(self.plane)
+        with mock.patch.object(mcp_tls, "issue_acme_certificate") as issue:
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+            self.assertEqual(ctx.exception.failure_class, "ENDPOINT_TLS_ROLE_CONFLICT")
+            issue.assert_not_called()
+        self.assertEqual(mcp_tls.load_state(self.plane), before)
+        self.assertFalse((mcp_tls.active_dir(self.tmp) / "meta.json").exists())
+        with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+            mcp_tls.activate_material(self.plane, self.tmp, {
+                "hostname": host, "mode": mcp_tls.MODE_USER_CERTIFICATE,
+            }, reload=False)
+        self.assertEqual(ctx.exception.failure_class, "ENDPOINT_TLS_ROLE_CONFLICT")
+        self.assertFalse((mcp_tls.active_dir(self.tmp) / "meta.json").exists())
 
     def test_private_ca_issue_and_warning(self):
         host = "mcp-internal.example.test"

@@ -257,6 +257,36 @@ grep -q 'frp_write_version_file "$(frp_server_fs /etc/drlink/version)"' "$ROOT/i
 grep -q "PROJECT_VERSION=${PROJECT_VERSION}" "$ROOT/VERSION" || fail "VERSION file"
 pass "SERVER_VERSION_TRACKING_UNBROKEN"
 
+# Refuse unknown journal and keep check-only read-only even for known pending
+# recovery. Run the public update entry point, not just the marker helpers.
+JOURNAL="$WORKDIR/journal-schema"
+write_client_fixture "$JOURNAL" 1 1
+mkdir -p "$JOURNAL/var/lib/drlink"
+for filename in client-update-pending.json update-pending.json; do
+  marker="$JOURNAL/var/lib/drlink/$filename"
+  for schema in 99 2; do
+    printf '{"schema_version":%s,"operation":"client-update","phase":"commit"}\n' "$schema" >"$marker"
+    marker_before="$(file_sha "$marker")"
+    tool_before="$(file_sha "$JOURNAL/usr/local/bin/frp-client")"
+    state_before="$(file_sha "$JOURNAL/etc/frp/client-state.json")"
+    if FRP_CLIENT_TEST_ROOT="$JOURNAL" "$ROOT/tools/frp-client" update --source "$ROOT" --check >"$WORKDIR/journal-check.out" 2>&1; then
+      fail "pending check should refuse recovery"
+    fi
+    grep -q 'RECOVERY_REQUIRED' "$WORKDIR/journal-check.out" || fail "pending check guidance"
+    if [[ "$schema" == 99 ]]; then
+      if FRP_CLIENT_TEST_ROOT="$JOURNAL" "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/journal-update.out" 2>&1; then
+        fail "unknown journal update accepted"
+      fi
+      grep -q 'JOURNAL_SCHEMA_UNSUPPORTED' "$WORKDIR/journal-update.out" || fail "unknown journal guidance"
+    fi
+    [[ "$(file_sha "$marker")" == "$marker_before" ]] || fail "pending marker changed"
+    [[ "$(file_sha "$JOURNAL/usr/local/bin/frp-client")" == "$tool_before" ]] || fail "pending tool changed"
+    [[ "$(file_sha "$JOURNAL/etc/frp/client-state.json")" == "$state_before" ]] || fail "pending state changed"
+    rm -f "$marker"
+  done
+done
+pass "CLIENT_UPDATE_JOURNAL_PREFLIGHT_READONLY"
+
 # --- B. Existing enrolled client safe upgrade
 
 ENROLLED="$WORKDIR/enrolled"
@@ -467,14 +497,16 @@ Path(sys.argv[1]).write_text(json.dumps({
 PY
 BEFORE_CLIENT="$(file_sha "$FRP_PEND/usr/local/bin/frp-client")"
 BEFORE_COMMON="$(file_sha "$FRP_PEND/usr/local/lib/drlink/frp-client-common.sh")"
-# frpc shim already reports 0.71.0 via write_dummy_frpc
-"$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/frp-pending.out" 2>"$WORKDIR/frp-pending.err" \
-  || fail "client-frp-update pending recovery should continue"
-[[ -f "$FRP_PEND/usr/local/bin/frp-client" ]] || fail "frp-client wiped by wrong snapshot recovery"
-[[ -f "$FRP_PEND/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "common lib wiped by wrong snapshot recovery"
-[[ ! -f "$FRP_PEND/var/lib/drlink/client-update-pending.json" ]] || fail "client-frp-update pending not cleared"
-grep -q 'already reached 0.71.0' "$WORKDIR/frp-pending.out" "$WORKDIR/frp-pending.err" \
-  || fail "missing frp-update pending clear message"
+# Same-version on disk is not recovery evidence. Product update must never
+# consume an engine journal, including historical receipts without digests.
+MARKER_SHA="$(file_sha "$FRP_PEND/var/lib/drlink/client-update-pending.json")"
+if "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/frp-pending.out" 2>"$WORKDIR/frp-pending.err"; then
+  fail "product update consumed engine journal"
+fi
+[[ "$(file_sha "$FRP_PEND/usr/local/bin/frp-client")" == "$BEFORE_CLIENT" ]] || fail "frp-client changed"
+[[ "$(file_sha "$FRP_PEND/usr/local/lib/drlink/frp-client-common.sh")" == "$BEFORE_COMMON" ]] || fail "common lib changed"
+[[ "$(file_sha "$FRP_PEND/var/lib/drlink/client-update-pending.json")" == "$MARKER_SHA" ]] || fail "engine journal changed"
+grep -q 'RECOVERY_REQUIRED' "$WORKDIR/frp-pending.out" "$WORKDIR/frp-pending.err" || fail "missing recovery guidance"
 # Direct restore_tools must refuse FRP-only snapshots.
 # shellcheck disable=SC1091
 . "$ROOT/lib/frp-client-common.sh"

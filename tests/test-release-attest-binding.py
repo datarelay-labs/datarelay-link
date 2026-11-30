@@ -569,6 +569,40 @@ def test_v240_stable_requires_protected_owner_review() -> None:
 
 def test_release_qualification_evidence_binding() -> None:
     head = git(ROOT, "rev-parse", "HEAD")
+    spec = importlib.util.spec_from_file_location("qualification", QUALIFICATION_SCRIPT)
+    qualification = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qualification)
+    current = json.loads((ROOT / "release-manifest.json").read_text())
+    prior = json.loads(git(ROOT, "show", qualification.NATIVE_UPGRADE_BASELINE_HEAD + ":release-manifest.json"))
+    # Synthetic evidence tests the validator, not native deployment readiness.
+    fixture_receipt = b"unit-test fixture only"
+    cohort = {
+        "schema_version": 1, "candidate_head": head, "end_head": head,
+        "source_head": current["source_head"], "baseline_head": qualification.NATIVE_UPGRADE_BASELINE_HEAD,
+        "baseline_version": "2.4.0", "candidate_version": current["project_version"],
+        "execution_mode": "NATIVE_INSTALLED", "final_status": "PASS",
+        "worktree_clean_start": True, "worktree_clean_end": True, "release_target_qualified": True,
+        "agents": {},
+    }
+    for index, (platform, artifact) in enumerate(qualification.NATIVE_UPGRADE_ARTIFACTS.items()):
+        invariants = {key: hashlib.sha256(key.encode()).hexdigest()
+                      for key in qualification.NATIVE_UPGRADE_INVARIANTS}
+        cases = list(qualification.NATIVE_UPGRADE_COMMON_CASES)
+        if platform == "windows":
+            cases += qualification.NATIVE_UPGRADE_WINDOWS_CASES
+        cohort["agents"][platform] = {
+            "host_identity_sha256": hashlib.sha256(platform.encode()).hexdigest(),
+            "installed_before_version": "2.4.0",
+            "installed_before_source_head": prior["source_head"],
+            "installed_after_version": current["project_version"],
+            "installed_after_source_head": current["source_head"],
+            "baseline_artifact_sha256": prior["artifacts"][artifact]["sha256"],
+            "candidate_artifact_sha256": current["artifacts"][artifact]["sha256"],
+            "before": dict(invariants), "after": dict(invariants),
+            "before_boot_sha256": "a" * 64, "after_boot_sha256": "b" * 64,
+            "cases": {name: {"status": "PASS", "path": f"{platform}/{name}.log",
+                             "sha256": hashlib.sha256(fixture_receipt).hexdigest()} for name in cases},
+        }
 
     def summary(pass_name: str) -> dict:
         return {
@@ -581,6 +615,7 @@ def test_release_qualification_evidence_binding() -> None:
                 f"{pass_name}_HEAD": head,
                 "END_HEAD": head,
                 "HEAD_UNCHANGED": "YES",
+                "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
                 "FUNCTIONAL_FULL_MATRIX": "PASS",
                 "RUN_ALL": "PASS",
                 pass_name: "PASS",
@@ -591,6 +626,8 @@ def test_release_qualification_evidence_binding() -> None:
                 "perf/baseline.json": True,
             },
             "final_status": "PASS",
+            "native_agent_upgrade": json.loads(json.dumps(cohort)),
+            "native_agent_upgrade_sha256": hashlib.sha256(qualification.canonical_json_bytes(cohort)).hexdigest(),
         }
 
     def digest(value: dict) -> str:
@@ -644,6 +681,41 @@ def test_release_qualification_evidence_binding() -> None:
         rejected = check(mismatched_endpoint)
         if rejected.returncode == 0 or "public_mcp_endpoint mismatch" not in rejected.stderr:
             fail("mismatched qualification MCP endpoint was accepted: %s" % rejected.stderr)
+
+        # Required native cohort must be present in both bound summaries.
+        for mutation in (
+            lambda d: d.pop("native_agent_upgrade"),
+            lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"),
+            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40),
+            lambda d: d["native_agent_upgrade"]["agents"].pop("macos"),
+            lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"),
+            lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64),
+            lambda d: d["native_agent_upgrade"]["agents"]["macos"].update(after_boot_sha256="a" * 64),
+            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(candidate_artifact_sha256="0" * 64),
+            lambda d: d["native_agent_upgrade"].update(execution_mode="FIXTURE"),
+            lambda d: d["native_agent_upgrade"].update(candidate_head="0" * 40),
+        ):
+            bad = json.loads(json.dumps(evidence))
+            target = bad["pass2_summary"]
+            mutation(target)
+            target["native_agent_upgrade_sha256"] = hashlib.sha256(
+                qualification.canonical_json_bytes(target.get("native_agent_upgrade"))).hexdigest()
+            bad["pass2_summary_sha256"] = digest(target)
+            rejected = check(bad)
+            if rejected.returncode == 0:
+                fail("invalid native Agent cohort was accepted")
+        # Local gate verifies actual retained receipt file bytes.
+        for agent in cohort["agents"].values():
+            for receipt in agent["cases"].values():
+                receipt_path = Path(tmp) / receipt["path"]
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                receipt_path.write_bytes(fixture_receipt)
+        if qualification.validate_native_upgrade(cohort, head, ROOT, Path(tmp)):
+            fail("synthetic validator fixture rejected")
+        receipt = cohort["agents"]["windows"]["cases"]["execution_block_recovery"]
+        (Path(tmp) / receipt["path"]).write_bytes(b"tampered")
+        if not any("digest mismatch" in e for e in qualification.validate_native_upgrade(cohort, head, ROOT, Path(tmp))):
+            fail("changed receipt bytes accepted")
 
         no_summaries = dict(evidence)
         no_summaries.pop("pass1_summary")

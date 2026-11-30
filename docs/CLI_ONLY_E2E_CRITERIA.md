@@ -139,7 +139,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-018.01 | four settings baseline and mutation |
 | A-018.02 | platform installer and launcher propagation |
 | A-018.03 | clear fallback and exact restoration |
-| A-019.01 | actual prior stable nonempty fixture |
+| A-019.01 | actual current-line nonempty baseline fixture |
 | A-019.02 | supported upgrade each applicable platform |
 | A-019.03 | identity config endpoint and traffic preservation |
 | A-020.01 | artifact integrity activation restart failures |

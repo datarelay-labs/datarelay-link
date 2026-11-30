@@ -1456,6 +1456,8 @@ frp_server_apply_project_upgrade() {
   # Server project-update owns the server transaction marker only.
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
+  frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
 
   [[ -d "$source" ]] || { echo "ERROR: update source directory is required" >&2; return 1; }
   # Local git checkouts persist exact HEAD as SOURCE_REF (pretags-safe Zero-Touch).
@@ -1488,6 +1490,12 @@ frp_server_apply_project_upgrade() {
   }
 
   frp_load_installed_server_runtime || return 1
+  if declare -F frp_server_check_endpoint_tls_roles >/dev/null 2>&1 &&
+      ! frp_server_check_endpoint_tls_roles; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
+    return 1
+  fi
   if ! frp_resolve_project_update_identity; then
     return 1
   fi
@@ -1554,6 +1562,30 @@ frp_server_apply_project_upgrade() {
     update_needed=1
   fi
 
+  # Operator intent is not part of the product bundle hash. Validate it
+  # read-only even for a same-source update; changed or removed intent
+  # requires frontend convergence through the normal snapshot transaction.
+  if frp_server_upgrade_is_single443; then
+    local external_path external_live external_digest rendered_digest
+    external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
+    external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
+    if [[ -e "$external_path" || -L "$external_path" ]] ||
+        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+      if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+          --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
+        echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
+        echo "State mutation             : NO"
+        frp_emit_failure_class STAGING_FAILED
+        return 1
+      fi
+      rendered_digest="$(sed -n 's/^[[:space:]]*# DRLINK_EXTERNAL_VHOST_SHA256=//p' "$external_live" 2>/dev/null || true)"
+      rendered_digest="${rendered_digest:-ABSENT}"
+      if [[ "$external_digest" != "$rendered_digest" ]]; then
+        update_needed=1
+      fi
+    fi
+  fi
+
   if [[ "$check_only" == "1" ]]; then
     if [[ "$update_needed" == "0" ]]; then
       echo "Update                    : not needed"
@@ -1587,7 +1619,7 @@ frp_server_apply_project_upgrade() {
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
   frp_server_create_snapshot "$snapshot" || return 1
-  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP"
+  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP" "$snapshot"
 
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-server.service && restart_frps=1
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-allocator.service && restart_alloc=1
@@ -1641,7 +1673,7 @@ frp_server_apply_project_upgrade() {
   FRP_TXN_BUNDLE_SHA256="${target_bundle:-}" \
   FRP_TXN_SNAPSHOT_PATH="$snapshot" \
   FRP_TXN_MUTATION_STARTED=true \
-    frp_txn_write project-update commit "$previous" "$target"
+    frp_txn_write project-update commit "$previous" "$target" || return 1
   _FRP_UPGRADE_MUTATION_STARTED=1
 
   if ! frp_server_upgrade_install_staged "$staged"; then

@@ -507,6 +507,13 @@ function ConvertTo-FrpServiceRecord {
     foreach ($key in @('destination','service_object','pool_class','status','reason','destination_client_id','endpoint_host')) {
         if ($null -ne $ht[$key] -and [string]$ht[$key] -ne '') { $rec[$key] = $ht[$key] }
     }
+    if ($ht['publication_id'] -and [int64]$ht['publication_generation'] -gt 0) {
+        $rec['publication_id'] = [string]$ht['publication_id']
+        $rec['publication_generation'] = [int64]$ht['publication_generation']
+    }
+    foreach ($key in @('pending_publication','publication_expected_absent','publication_conflict')) {
+        if ($ht[$key] -eq $true) { $rec[$key]=$true }
+    }
     if ($null -ne $ht['pending_allocation']) { $rec['pending_allocation'] = [bool]$ht['pending_allocation'] }
     if ($null -ne $ht['runtime_verified']) { $rec['runtime_verified'] = [bool]$ht['runtime_verified'] }
     if ($null -ne $ht['health_check'] -and $ht['health_check']) {
@@ -587,6 +594,12 @@ function Save-FrpClientState {
         [string]$InstallStatus,
         [string]$PublicHostname
     )
+    # Inspect existing persisted schema before any write, even when the
+    # caller explicitly supplies an alias or a replacement service map.
+    $previousState = $null
+    if (Test-Path -LiteralPath (Get-FrpStatePath)) {
+        $previousState = Read-FrpClientState
+    }
     Initialize-FrpDirectories
     $transport = ([string]$Transport).Trim().ToLowerInvariant()
     if (-not $transport) { $transport = 'tcp' }
@@ -626,16 +639,10 @@ function Save-FrpClientState {
     if ($hostnamePresent) {
         $alias = ([string]$PublicHostname).Trim()
         if ($alias) { $state['public_hostname'] = $alias }
-    } else {
-        $pathExisting = Get-FrpStatePath
-        if (Test-Path -LiteralPath $pathExisting) {
-            try {
-                $prev = Read-FrpClientState
-                if (@($prev.PSObject.Properties.Name) -contains 'public_hostname') {
-                    $prevAlias = ([string]$prev.public_hostname).Trim()
-                    if ($prevAlias) { $state['public_hostname'] = $prevAlias }
-                }
-            } catch { }
+    } elseif ($null -ne $previousState) {
+        if (@($previousState.PSObject.Properties.Name) -contains 'public_hostname') {
+            $prevAlias = ([string]$previousState.public_hostname).Trim()
+            if ($prevAlias) { $state['public_hostname'] = $prevAlias }
         }
     }
     $path = Get-FrpStatePath
@@ -656,7 +663,21 @@ function Read-FrpClientState {
         throw 'ERROR: client-state.json is missing'
     }
     $raw = [System.IO.File]::ReadAllText($path)
-    return ($raw | ConvertFrom-Json)
+    try { $state = $raw | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'ERROR: STATE_SCHEMA_UNSUPPORTED: persisted Agent state is invalid JSON; preserve it for recovery.' }
+    if ($null -eq $state -or $state -isnot [pscustomobject]) {
+        throw 'ERROR: STATE_SCHEMA_UNSUPPORTED: persisted Agent state must be an object; preserve it for recovery.'
+    }
+    # Legacy unversioned records are version zero. Only known integer
+    # schemas may be normalized by the current writer; future schemas must
+    # not be silently downgraded by an older product.
+    if (Test-FrpObjectHasProperty -Object $state -Name 'schema_version') {
+        $version = $state.schema_version
+        if (($version -isnot [int] -and $version -isnot [long]) -or $version -notin @(0,1)) {
+            throw 'ERROR: STATE_SCHEMA_UNSUPPORTED: unknown Agent state schema; use a compatible product version and preserve the state.'
+        }
+    }
+    return $state
 }
 
 function Test-FrpObjectHasProperty {

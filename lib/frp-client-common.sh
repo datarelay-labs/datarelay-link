@@ -2019,10 +2019,9 @@ try:
     data = json.loads(path.read_text(encoding='utf-8'))
 except Exception:
     raise SystemExit('ERROR: client-state.json is not valid JSON')
-if not isinstance(data, dict) or data.get('schema_version') != want:
+if not isinstance(data, dict) or type(data.get('schema_version')) is not int or data.get('schema_version') != want:
     raise SystemExit(
-        f'ERROR: unsupported client-state schema version {data.get("schema_version")!r}.\n'
-        'Re-enroll once with the current bootstrap installer to initialize Data Relay Link Agent management.'
+        'ERROR: RECOVERY_REQUIRED: STATE_SCHEMA_UNSUPPORTED: preserve client-state.json and use a compatible product.'
     )
 if not isinstance(data.get('services'), dict):
     raise SystemExit('ERROR: client-state.json services must be a map')
@@ -3302,6 +3301,10 @@ frp_client_reconcile_released_services() {
   FRP_RECONCILE_STATUS=NO_CHANGE
   path="$(frp_client_state_path)"
   [[ -f "$path" ]] || return 0
+  if ! frp_load_client_state "$path"; then
+    FRP_RECONCILE_STATUS=FAILURE
+    return 1
+  fi
 
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE:-}" == "1" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
@@ -3783,14 +3786,37 @@ frp_enroll_services() {
   local machine_id="$4" hostname_value="$5" services_file="$6"
   local allocated_file="$7" meta_file="$8"
   local auth_mode="${9:-${FRP_MGMT_AUTH:-enrollment}}"
-  local request timestamp signature response curl_err nonce py key_path pubkey_pem
-  local verify_rc=0
-  frp_client_hook_log enroll
+  local recovery_mode="${10:-0}" compensation_meta="${11:-}"
+  local expected_prior_services_sha256="${12:-}"
+  if [[ "$recovery_mode" != 0 ]]; then
+    [[ "$auth_mode" == identity ]] || return 1
+  fi
+  local request timestamp signature response curl_err nonce py key_path pubkey_pem request_url="$allocator_url"
+  if [[ "$recovery_mode" == 2 ]]; then
+    # Older allocator versions do not know this path and cannot silently
+    # execute an ordinary enrollment mutation if downgraded mid-operation.
+    request_url="$(python3 - "$allocator_url" <<'PYCOMPURL'
+from urllib.parse import urlsplit, urlunsplit
+import sys
+p = urlsplit(sys.argv[1])
+if p.scheme != 'https' or not p.netloc or p.path.rstrip('/') != '/enroll' or p.query or p.fragment:
+    raise SystemExit('ERROR: invalid allocator compensation endpoint')
+print(urlunsplit((p.scheme, p.netloc, '/enroll/compensate', '', '')))
+PYCOMPURL
+)" || return 1
+  fi
+  local verify_rc=0 reconcile_header=0
+  [[ "$recovery_mode" != 1 && "$recovery_mode" != 3 ]] || reconcile_header=1
+  if [[ "$recovery_mode" == 3 ]]; then
+    frp_client_hook_log apply_preflight
+  else
+    frp_client_hook_log enroll
+  fi
   if [[ "${FRP_CLIENT_HOOK_ENROLL_FAIL:-}" == "1" ]]; then
     echo "ERROR: allocator unavailable" >&2
-    return 1
+    return 3 # explicit pre-send fixture: no mutation possible
   fi
-  if [[ -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
+  if [[ "$recovery_mode" != 3 && -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
     python3 - "$FRP_CLIENT_ENROLL_COUNT_FILE" <<'PY'
 from pathlib import Path
 p = Path(__import__('sys').argv[1])
@@ -3814,7 +3840,7 @@ PY
         ;;
     esac
   fi
-  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" <<'PY'
+  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" "$compensation_meta" "$expected_prior_services_sha256" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 raw=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
@@ -3858,9 +3884,39 @@ if pub:
 op_id=os.environ.get('FRP_CLIENT_OPERATION_ID','').strip()
 if op_id:
     payload['operation_id']=op_id
+if sys.argv[6] == '1':
+    marker = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
+    payload['apply_recovery'] = {
+        'schema_version': 1,
+        'expected_ports': marker['expected_ports'],
+        'expected_prior_services_sha256': marker.get('prior_authority_sha256'),
+    }
+elif sys.argv[6] == '2':
+    import re
+    meta = json.loads(Path(sys.argv[8]).read_text(encoding='utf-8'))
+    digest = meta.get('apply_authority_sha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server compensation capability unverified')
+    ports = {}
+    for item in services:
+        port = item.get('remote_port')
+        if port is not None:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise SystemExit('ERROR: invalid previous reservation')
+            ports[item['id']] = port
+        elif item.get('enabled', True) is not False:
+            raise SystemExit('ERROR: missing previous reservation')
+    payload['apply_compensation'] = {'schema_version': 1, 'authority_sha256': digest, 'expected_ports': ports}
+elif sys.argv[6] == '3':
+    payload['apply_preflight'] = {'schema_version': 1}
+if sys.argv[6] == '0' and len(sys.argv) > 9 and sys.argv[9]:
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', sys.argv[9]):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid prior Apply authority digest')
+    payload['expected_services_sha256'] = sys.argv[9]
 print(json.dumps(payload, separators=(',', ':')))
 PY
-)"
+)" || return 1
   timestamp="$(date +%s)"
   py="$(frp_mgmt_auth_py)" || return 1
   curl_err="$(mktemp)"
@@ -3894,11 +3950,12 @@ PY
       -X POST \
       -H 'Content-Type: application/json' \
       -H 'X-Mgmt-Auth: 1' \
+      -H "X-Mgmt-Reconcile: ${reconcile_header}" \
       -H "X-Timestamp: ${timestamp}" \
       -H "X-Mgmt-Nonce: ${nonce}" \
       -H "X-Mgmt-Signature: ${signature}" \
       --data "$request" \
-      "$allocator_url" 2>"$curl_err")"; then
+      "$request_url" 2>"$curl_err")"; then
       frp_explain_allocator_curl_error "$curl_err"
       rm -f "$curl_err"
       return 1
@@ -3906,7 +3963,7 @@ PY
     rm -f "$curl_err"
     local mac
     mac="$(frp_identity_load_mac)" || return 1
-    if MGMT_MAC_KEY="$mac" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
+    if MGMT_MAC_KEY="$mac" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" RECOVERY_MODE="$recovery_mode" RECOVERY_NONCE="$nonce" python3 - <<'PY'
 import hashlib,hmac,json,os,sys
 from pathlib import Path
 secret=os.environ['MGMT_MAC_KEY']
@@ -3917,12 +3974,61 @@ if isinstance(d, dict) and d.get('error'):
     lowered=err.lower()
     if 'revoked' in lowered or 'does not have a management identity' in lowered or 'unknown client identity' in lowered:
         raise SystemExit(2)
+    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'REPLAY_REJECTED'):
+        raise SystemExit(3)
     raise SystemExit(1)
 received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: allocator response HMAC verification failed')
+if os.environ['RECOVERY_MODE'] == '1':
+    common = (d.get('operation_id') == os.environ.get('FRP_CLIENT_OPERATION_ID')
+              and d.get('request_nonce') == os.environ['RECOVERY_NONCE'])
+    if common and d.get('apply_prior_authority_verified') is True:
+        import re
+        digest=d.get('services_sha256')
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server prior-authority proof omitted its digest')
+        meta={
+            'frp_server': str(d['frp_server']),
+            'frp_server_port': str(d['frp_server_port']),
+            'frp_transport': str(d.get('frp_transport') or 'tcp'),
+            'prior_authority_sha256': digest,
+        }
+        if 'public_hostname' in d:
+            meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+        Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
+        raise SystemExit(4)
+    if not (common and d.get('apply_recovery_verified') is True):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove current pending Apply authority')
+if os.environ['RECOVERY_MODE'] == '3':
+    import re
+    digest = d.get('services_sha256')
+    if (d.get('apply_preflight_verified') is not True
+            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
+            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']
+            or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove pre-Apply authority')
+    meta={
+        'frp_server': str(d['frp_server']),
+        'frp_server_port': str(d['frp_server_port']),
+        'frp_transport': str(d.get('frp_transport') or 'tcp'),
+        'prior_authority_sha256': digest,
+    }
+    if 'public_hostname' in d:
+        meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+    Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
+    raise SystemExit(0)
+if os.environ['RECOVERY_MODE'] == '2' and d.get('apply_compensation_verified') is not True:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not verify compensation')
+authority = d.get('apply_authority_sha256')
+if authority is not None or os.environ['RECOVERY_MODE'] == '2':
+    import re
+    if (not isinstance(authority, str) or not re.fullmatch(r'[0-9a-f]{64}', authority)
+            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
+            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid Server authority receipt')
 if 'ssh_port' in d or 'https_port' in d:
     raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
 if 'token_ciphertext' in d or 'mgmt_mac_key' in d or d.get('token'):
@@ -3942,14 +4048,16 @@ meta={
 }
 if 'public_hostname' in d:
     meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+if authority is not None:
+    meta['apply_authority_sha256']=authority
 Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
 PY
     then
       return 0
     else
       verify_rc=$?
-      if [[ "$verify_rc" -eq 2 ]]; then
-        return 2
+      if [[ "$verify_rc" -eq 2 || "$verify_rc" -eq 3 || "$verify_rc" -eq 4 ]]; then
+        return "$verify_rc"
       fi
       return 1
     fi
@@ -3990,7 +4098,7 @@ PYPROOF
     return 1
   fi
   rm -f "$curl_err"
-  if ! ENROLL_SECRET="$enroll_secret" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
+  if ENROLL_SECRET="$enroll_secret" RESPONSE="$response" ALLOCATED_FILE="$allocated_file" META_FILE="$meta_file" python3 - <<'PY'
 import hashlib,hmac,json,os,sys
 from pathlib import Path
 secret=os.environ['ENROLL_SECRET']
@@ -4003,7 +4111,10 @@ if not isinstance(d, dict):
     print('ERROR: allocator returned an invalid enrollment response', file=sys.stderr)
     raise SystemExit(1)
 if d.get('error'):
-    raise SystemExit(f"ERROR: allocator rejected enrollment: {d.get('error')}")
+    print(f"ERROR: allocator rejected enrollment: {d.get('error')}", file=sys.stderr)
+    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND'):
+        raise SystemExit(3)
+    raise SystemExit(1)
 received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
@@ -4035,6 +4146,10 @@ if 'public_hostname' in d:
 Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
 PY
   then
+    :
+  else
+    verify_rc=$?
+    [[ "$verify_rc" -eq 3 ]] && return 3
     return 1
   fi
   if [[ -n "$pubkey_pem" ]]; then
@@ -4330,7 +4445,9 @@ frp_restore_client_files() {
         frpc.toml) dest="$(frp_client_toml_path)"; mode=0600 ;;
         access-info.txt) dest="$(frp_client_access_path)"; mode=0644 ;;
       esac
-      frp_atomic_copy_file "$dest" "$backup/$f" "$mode"
+      frp_atomic_copy_file "$dest" "$backup/$f" "$mode" || return 1
+    else
+      return 1
     fi
   done
 }
@@ -4401,15 +4518,15 @@ frp_release_client_lock() {
   local lock
   lock="$(frp_client_lock_dir)"
   if [[ -n "${FRP_CLIENT_LOCK_FD:-}" ]]; then
+    # Remove advisory PID while still owning the lock. Keep the inode so
+    # another opener/waiter cannot acquire a different lock after unlink.
+    rm -f "${lock}.pid"
     flock -u "$FRP_CLIENT_LOCK_FD" 2>/dev/null || true
     exec {FRP_CLIENT_LOCK_FD}>&- 2>/dev/null || true
     unset FRP_CLIENT_LOCK_FD
-    rm -f "${lock}.pid"
-    if [[ -f "$lock" ]]; then
-      rm -f "$lock"
-    fi
+    return 0
   fi
-  if [[ -d "$lock" ]]; then
+  if [[ -d "$lock" ]] && [[ "$(cat "$lock/pid" 2>/dev/null || true)" == "$$" ]]; then
     rm -rf "$lock"
   fi
 }
@@ -4426,18 +4543,146 @@ else:
 PY
 }
 
+# Validate the journal before any recovery, replacement or removal. Do not
+# interpret an unknown schema as an empty/finished transaction.
+frp_pending_validate() {
+  local path
+  path="$(frp_client_pending_path)" || return 1
+  [[ -e "$path" || -L "$path" ]] || return 0
+  python3 - "$path" <<'PYPENDING'
+import json, os, stat, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    st = p.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536 or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise ValueError("unsafe journal")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("unsupported schema")
+    phase = data.get("phase")
+    outcomes = {"prepare": "pending", "server_mutation": "ok", "local_commit": "ok"}
+    if not isinstance(phase, str) or phase not in outcomes or data.get("server_mutation") != outcomes[phase]:
+        raise ValueError("unsupported phase or outcome")
+    op = data.get("operation_id")
+    if not isinstance(op, str) or not op or len(op) > 128:
+        raise ValueError("invalid operation id")
+    ids = data.get("service_ids", [])
+    if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+        raise ValueError("invalid service ids")
+    for key in ("prior_state_sha256", "candidate_state_sha256", "started_at"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError("invalid field")
+    if "prior_authority_sha256" in data and (
+            not isinstance(data["prior_authority_sha256"], str)
+            or len(data["prior_authority_sha256"]) != 64
+            or any(ch not in "0123456789abcdef" for ch in data["prior_authority_sha256"])):
+        raise ValueError("invalid prior authority digest")
+except (OSError, ValueError, TypeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve apply-pending.json; " + str(exc))
+PYPENDING
+}
+
+frp_pending_resume() {
+  frp_pending_validate || return 1
+  local marker
+  marker="$(frp_client_pending_path)"
+  [[ -f "$marker" ]] || return 0
+  python3 - "$marker" "$1" "$2" <<'PYRESUME'
+import hashlib, json, re, sys
+from pathlib import Path
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def intent(p):
+    data = json.loads(p.read_text(encoding="utf-8"))
+    for key in ("frp_server", "frp_server_port", "frp_transport", "public_hostname"):
+        data.pop(key, None)
+    for rec in data["services"].values():
+        rec.pop("remote_port", None)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+try:
+    marker, current, candidate = map(Path, sys.argv[1:])
+    m = json.loads(marker.read_text(encoding="utf-8"))
+    if not re.fullmatch(r"[0-9a-f]{32}", m["operation_id"]):
+        raise ValueError("legacy or invalid operation ID")
+    if not m.get("intent_sha256") or intent(candidate) != m["intent_sha256"]:
+        raise ValueError("candidate does not match original Apply intent")
+    ports = m.get("expected_ports")
+    if not isinstance(ports, dict) or any(type(v) is not int or not 1 <= v <= 65535 for v in ports.values()):
+        raise ValueError("missing or invalid original reservation evidence")
+    candidate_data = json.loads(candidate.read_text(encoding="utf-8"))
+    for sid, rec in candidate_data["services"].items():
+        port = rec.get("remote_port")
+        if sid in ports and port is not None and port != ports[sid]:
+            raise ValueError("candidate changes a reserved public port")
+        if rec.get("enabled", True) is False and sid in ports and port != ports[sid]:
+            raise ValueError("disabled reservation differs")
+        if rec.get("enabled", True) is False and sid not in ports and port is not None:
+            raise ValueError("unverified disabled reservation")
+    allowed = {m["prior_state_sha256"]}
+    if m["phase"] == "local_commit":
+        allowed.add(m["candidate_state_sha256"])
+    if digest(current) not in allowed:
+        raise ValueError("local state changed since Apply")
+    print(m["operation_id"], m["phase"])
+except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: preserve pending Apply; " + str(exc))
+PYRESUME
+}
+
+# Restore only the original non-secret candidate from a validated journal.
+# The caller holds the Agent management lock and owns the private output file.
+frp_pending_extract_candidate() {
+  frp_pending_validate || return 1
+  python3 - "$(frp_client_pending_path)" "$1" <<'PYEXTRACT'
+import hashlib, json, sys
+from pathlib import Path
+try:
+    marker = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    original = marker["original_candidate"]
+    if not isinstance(original, dict):
+        raise ValueError("missing original candidate")
+    raw = json.dumps(original, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(raw).hexdigest() != marker["original_candidate_sha256"]:
+        raise ValueError("original candidate digest mismatch")
+    Path(sys.argv[2]).write_text(json.dumps(original, indent=2, sort_keys=True)+"\n", encoding="utf-8")
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: original candidate unavailable; preserve journal: " + str(exc))
+PYEXTRACT
+  local rc=$?
+  [[ "$rc" == 0 ]] || return "$rc"
+  frp_state_has_secrets "$1" || return 1
+}
+
 frp_pending_write() {
   local phase="$1" op_id="$2" server_outcome="${3:-pending}"
-  local dest current candidate
+  local dest current candidate receipt="${4:-}" prior_authority_sha256="${5:-}"
+  frp_pending_validate || return 1
   dest="$(frp_client_pending_path)"
   current="$(frp_client_state_path)"
   candidate="${CANDIDATE_FILE:-}"
-  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" <<'PY'
+  if [[ -n "$candidate" && -f "$candidate" ]]; then
+    frp_state_has_secrets "$candidate" || return 1
+  fi
+  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" "$receipt" "$prior_authority_sha256" <<'PY'
 import json, os, sys, tempfile, time
 from pathlib import Path
 dest = Path(sys.argv[1])
 phase, op_id, server_outcome = sys.argv[2:5]
 current, candidate = Path(sys.argv[5]), Path(sys.argv[6]) if sys.argv[6] else None
+prior_authority_sha256 = sys.argv[8]
+outcomes = {"prepare": "pending", "server_mutation": "ok", "local_commit": "ok"}
+if phase not in outcomes or server_outcome != outcomes[phase] or not op_id or len(op_id) > 128:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: invalid pending Apply transition")
+if dest.exists():
+    prior = json.loads(dest.read_text(encoding="utf-8"))
+    transitions = {"prepare": ("prepare", "server_mutation"),
+                   "server_mutation": ("server_mutation", "local_commit"),
+                   "local_commit": ("local_commit",)}
+    if prior["operation_id"] != op_id or phase not in transitions[prior["phase"]]:
+        raise SystemExit("ERROR: RECOVERY_REQUIRED: pending Apply belongs to a different operation or phase")
 
 def sha(path):
     if not path or not path.is_file():
@@ -4445,23 +4690,86 @@ def sha(path):
     import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+intent_sha256 = ''
 service_ids = []
 if candidate and candidate.is_file():
     try:
         data = json.loads(candidate.read_text(encoding='utf-8'))
         service_ids = sorted((data.get('services') or {}).keys())
+        for key in ('frp_server', 'frp_server_port', 'frp_transport', 'public_hostname'):
+            data.pop(key, None)
+        for rec in data['services'].values():
+            rec.pop('remote_port', None)
+        import hashlib
+        intent_sha256 = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     except Exception:
         service_ids = []
+if dest.exists() and prior.get('intent_sha256') and prior['intent_sha256'] != intent_sha256:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: Apply intent changed during transaction')
+expected_ports = {}
+if dest.exists():
+    expected_ports = prior.get('expected_ports', {})
+elif current.is_file():
+    for sid, rec in json.loads(current.read_text(encoding='utf-8'))['services'].items():
+        port = rec.get('remote_port')
+        if port is not None:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise SystemExit('ERROR: invalid original reservation')
+            expected_ports[sid] = port
+if phase == 'server_mutation' and sys.argv[7]:
+    allocations = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
+    seen = set()
+    for rec in allocations:
+        sid, port = rec['id'], rec['remote_port']
+        if sid in seen or type(port) is not int or not 1 <= port <= 65535:
+            raise SystemExit('ERROR: invalid acknowledged reservation')
+        seen.add(sid)
+        if sid in expected_ports and expected_ports[sid] != port:
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server reservation changed during Apply')
+        expected_ports[sid] = port
+if phase == 'local_commit' and candidate and candidate.is_file():
+    for sid, rec in json.loads(candidate.read_text(encoding='utf-8'))['services'].items():
+        port = rec.get('remote_port')
+        if port is None:
+            continue
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise SystemExit('ERROR: invalid acknowledged reservation')
+        if sid in expected_ports and expected_ports[sid] != port:
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server reservation changed during Apply')
+        expected_ports[sid] = port
 marker = {
     'schema_version': 1,
     'operation_id': op_id,
+    'expected_ports': expected_ports,
     'phase': phase,
     'server_mutation': server_outcome,
     'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
     'service_ids': service_ids,
-    'prior_state_sha256': sha(current),
+    'prior_state_sha256': prior['prior_state_sha256'] if dest.exists() else sha(current),
     'candidate_state_sha256': sha(candidate) if candidate else '',
+    'intent_sha256': intent_sha256,
 }
+if prior_authority_sha256:
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', prior_authority_sha256):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid prior Server authority digest')
+    marker['prior_authority_sha256'] = prior_authority_sha256
+elif dest.exists() and prior.get('prior_authority_sha256'):
+    marker['prior_authority_sha256'] = prior['prior_authority_sha256']
+# The immutable snapshot is part of the same durable journal write, not a
+# temporary session file. Legacy journals remain readable, never fabricated.
+if dest.exists():
+    if 'original_candidate' in prior:
+        marker['original_candidate'] = prior['original_candidate']
+        marker['original_candidate_sha256'] = prior['original_candidate_sha256']
+elif phase == 'prepare' and candidate and candidate.is_file():
+    import hashlib
+    original = json.loads(candidate.read_text(encoding='utf-8'))
+    marker['original_candidate'] = original
+    marker['original_candidate_sha256'] = hashlib.sha256(
+        json.dumps(original, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+if len((json.dumps(marker, indent=2, sort_keys=True)+'\n').encode('utf-8')) > 65536:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: pending Apply exceeds journal size limit')
 dest.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=dest.name + '.', suffix='.tmp', dir=str(dest.parent))
 try:
@@ -4472,6 +4780,14 @@ try:
         os.fsync(fh.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, dest)
+    fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
 finally:
     if os.path.exists(tmp):
         try:
@@ -4482,6 +4798,7 @@ PY
 }
 
 frp_pending_clear() {
+  frp_pending_validate || return 1
   rm -f "$(frp_client_pending_path)"
 }
 
@@ -4565,7 +4882,7 @@ try:
     data = json.loads(state_p.read_text(encoding='utf-8'))
 except Exception:
     raise SystemExit(2)
-if not isinstance(data, dict) or data.get('schema_version') != 1:
+if not isinstance(data, dict) or type(data.get('schema_version')) is not int or data.get('schema_version') != 1:
     raise SystemExit(2)
 services = data.get('services') or {}
 if not isinstance(services, dict):
@@ -4595,6 +4912,12 @@ frp_lifecycle_recover() {
   toml="$(frp_client_toml_path)"
   access="$(frp_client_access_path)"
   pending="$(frp_client_pending_path)"
+  frp_pending_validate || return 1
+  if [[ -f "$pending" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: interrupted Apply requires authenticated Server recovery; preserve the journal." >&2
+    frp_emit_failure_class RECOVERY_REQUIRED
+    return 2
+  fi
   if [[ ! -f "$state" ]]; then
     return 0
   fi
@@ -4644,17 +4967,6 @@ frp_lifecycle_recover() {
       echo "Repaired local runtime artifacts from client-state.json."
     else
       echo "ERROR: local Agent artifacts are inconsistent." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 2
-    fi
-  fi
-  if [[ -f "$pending" ]]; then
-    if frp_artifacts_consistent; then
-      frp_pending_clear
-    else
-      echo "ERROR: an Apply was interrupted and local state needs recovery." >&2
-      echo "RECOVERY_REQUIRED: run: sudo drlink system diagnostics" >&2
-      echo "Then: sudo drlink system synchronize" >&2
       frp_emit_failure_class RECOVERY_REQUIRED
       return 2
     fi
@@ -6360,39 +6672,25 @@ frp_client_apply_upgrade() {
   # Client upgrade owns the client transaction marker only.
   FRP_TXN_ROLE=client
   export FRP_TXN_ROLE
+  frp_txn_validate_role client || return 1
+  frp_txn_require_no_engine_recovery client || return 1
   frp_client_upgrade_validate_existing || return 1
-  frp_txn_adopt_legacy_marker client || return 1
+  if [[ "$check_only" != 1 ]]; then
+    frp_txn_adopt_legacy_marker client || return 1
+  fi
+  if [[ "$check_only" == 1 ]] && { [[ -f "$(frp_txn_marker_path client)" ]] ||
+      [[ -f "$(frp_txn_legacy_marker_path)" && "$(frp_txn_validate_marker "$(frp_txn_legacy_marker_path)")" == client ]]; }; then
+    echo "ERROR: RECOVERY_REQUIRED: interrupted Agent update; check-only does not perform recovery." >&2
+    return 1
+  fi
   if [[ -f "$(frp_txn_marker_path client)" ]]; then
     echo "A previous software update was interrupted."
-    local recovered="" op="" target_frp="" current_frp=""
+    local recovered="" op=""
     op="$(frp_txn_field operation)"
     recovered="$(frp_txn_field snapshot_path)"
     if [[ "$op" == "client-frp-update" ]]; then
-      # Shared client marker may belong to frp-update, not project-tool update.
-      target_frp="$(frp_txn_field candidate_version)"
-      current_frp="$(frp_parse_binary_version "$(frp_client_path /usr/local/bin/frpc)" 2>/dev/null || true)"
-      if [[ -n "$target_frp" && "$current_frp" == "$target_frp" ]]; then
-        echo "Interrupted FRP binary update already reached ${target_frp}; clearing marker."
-        frp_txn_clear client
-      elif [[ -n "$recovered" && -x "${recovered}/frpc" ]]; then
-        echo "Restoring previous FRP binary from interrupted frp-update backup..."
-        frp_atomic_install "${recovered}/frpc" "$(frp_client_path /usr/local/bin/frpc)" 0755 || {
-          echo "ERROR: interrupted FRP binary update could not be rolled back automatically." >&2
-          frp_emit_failure_class RECOVERY_REQUIRED
-          return 1
-        }
-        if ! frp_client_restart; then
-          echo "ERROR: restored FRP binary but frpc restart failed." >&2
-          frp_emit_failure_class RECOVERY_REQUIRED
-          return 1
-        fi
-        frp_txn_clear client
-        echo "Restored the previous FRP binary from backup."
-      else
-        echo "ERROR: pending client-frp-update does not name a usable FRP binary snapshot." >&2
-        frp_emit_failure_class RECOVERY_REQUIRED
-        return 1
-      fi
+      echo "ERROR: RECOVERY_REQUIRED: finish the interrupted engine update with drlink system update engine; product update cannot clear its journal." >&2
+      return 1
     else
       if [[ -z "$recovered" || ! -d "$recovered" ]]; then
         echo "ERROR: pending Agent software update does not name a usable snapshot; refusing to guess the newest backup." >&2
@@ -6539,7 +6837,7 @@ frp_client_apply_upgrade() {
 
   # The freshly installed lifecycle worker can reconcile pending intent when
   # its unit restarts. Exclude those writes throughout the protected snapshot
-  # window. Keep this lock inode: client-manage.lock is removed on release.
+  # window. Both lock inodes remain stable across operations.
   local preservation_lock
   preservation_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
   exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>>"$preservation_lock"
@@ -6602,7 +6900,7 @@ PY
   FRP_TXN_SOURCE_REF="$candidate_ref" \
   FRP_TXN_BUNDLE_SHA256="${target_bundle:-}" \
   FRP_TXN_MUTATION_STARTED=true \
-    frp_txn_write client-update commit "$previous" "$target"
+    frp_txn_write client-update commit "$previous" "$target" || return 1
   _FRP_CLIENT_UPGRADE_MUTATION_STARTED=1
   _FRP_CLIENT_UPGRADE_BACKUP="$backup"
   trap '_frp_client_upgrade_err; rm -rf "'"$staged"'"; return 1' ERR

@@ -69,15 +69,30 @@ def _frpc_toml_path(root: Optional[str] = None) -> Path:
     return _base(root) / "etc/frp/frpc.toml"
 
 
-def load_client_state(root: Optional[str] = None) -> dict:
+def load_client_state(root: Optional[str] = None, *, strict: bool = False) -> dict:
     path = _client_state_path(root)
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, dict):
+            raise ValueError("state is not an object")
+        # Historical unversioned projections remain readable. The installed
+        # Agent writer and Doctor define schema 1; no explicit future version
+        # may be projected or advertised as verified by this reader.
+        if "schema_version" in data:
+            version = data["schema_version"]
+            if type(version) is not int or version != 1:
+                raise ValueError("unknown Agent state schema")
+        if "services" in data and not isinstance(data["services"], dict):
+            raise ValueError("services is not a map")
+        return data
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ControlPlaneError(
+                "RECOVERY_REQUIRED: STATE_SCHEMA_UNSUPPORTED: preserve client-state.json and use a compatible product"
+            ) from exc
         return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -211,7 +226,11 @@ def build_desired_runtime_services(
             "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"
         )
     )
-    canonical_names = {str(row["name"]).strip().lower() for row in rows}
+    # Pending deletion still owns the legacy alias: never project it again.
+    canonical_names = {
+        str(row["name"]).strip().lower()
+        for row in plane_db.conn.execute("SELECT name FROM agent_remote_services")
+    }
     raw = state.get("services") if isinstance(state.get("services"), dict) else {}
     for sid, rec in raw.items():
         if not isinstance(rec, dict):
@@ -488,6 +507,50 @@ def _reload_frpc_authenticated(
         raise ControlPlaneError(
             "Authenticated local frpc reload lacks verified current-generation proxy evidence."
         )
+
+
+def _stop_frpc_for_recovery(root: Optional[str] = None) -> None:
+    """Fail closed using the existing verified Agent stop/disable contract."""
+    if root and str(root).rstrip("/") not in ("", "/"):
+        return  # Isolated test root: never operate a host unit.
+    common = Path(__file__).resolve().with_name("frp-client-common.sh")
+    try:
+        subprocess.run(
+            ["bash", "-c", 'source "$1"; frp_client_stop', "drlink-recovery", str(common)],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ControlPlaneError("Agent stop/disable could not be verified") from exc
+
+
+def _proxy_endpoint_signature(sid, rec):
+    if not isinstance(rec, dict) or rec.get("enabled", True) is False:
+        return None
+    try:
+        return (str(rec.get("id") or sid), str(rec["local_ip"]),
+                int(rec["local_port"]), int(rec["remote_port"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _authorized_prior_services(prior, current):
+    """Keep only previously present, still-identical authorized endpoints."""
+    safe = {}
+    restrictive = False
+    for sid, rec in prior.items():
+        signature = _proxy_endpoint_signature(sid, rec)
+        candidate = current.get(sid)
+        if signature is None:
+            if isinstance(rec, dict) and rec.get("enabled", True) is False and candidate == rec:
+                safe[sid] = candidate
+            elif isinstance(rec, dict) and rec.get("enabled", True) is not False:
+                restrictive = True
+            continue
+        if _proxy_endpoint_signature(sid, candidate) == signature:
+            safe[sid] = candidate
+        else:
+            restrictive = True
+    return safe, restrictive
 
 
 def _restart_frpc(root: Optional[str] = None) -> None:
@@ -781,7 +844,10 @@ def _apply_agent_runtime_serialized(
     if not runtime_should_apply():
         return {"ok": True, "skipped": True, "applied": [], "removed": [], "generation": 0}
 
-    state = load_client_state(root)
+    try:
+        state = load_client_state(root, strict=True)
+    except ControlPlaneError as exc:
+        return {"ok": False, "applied": [], "removed": [], "error": str(exc), "generation": 0}
     if not state:
         return {
             "ok": False,
@@ -1055,6 +1121,62 @@ def _apply_agent_runtime_serialized(
                 if not current_ready else "",
             )
     except Exception as exc:
+        # Re-evaluate committed intent at the failure boundary. Restoring
+        # old bytes is only safe when every previously enabled endpoint is
+        # still authorized. A signed delete/disable or changed target/port
+        # must never be undone by runtime rollback.
+        try:
+            current_intent = _agent_runtime_intent_snapshot(plane_db)
+            fresh = build_desired_runtime_services(plane_db, state, root=root)
+            safe_services, restrictive = _authorized_prior_services(
+                state.get("services") or {}, fresh)
+            if _agent_runtime_intent_snapshot(plane_db) != current_intent:
+                safe_services, restrictive = {}, True
+        except Exception:
+            safe_services, restrictive = {}, True
+        if restrictive:
+            recovery_errors = []
+            # The existing runtime may still contain a withdrawn endpoint.
+            # Stop/disable instead of restarting the unauthorized generation.
+            # This is intentionally stricter than additive hot-reload rollback.
+            try:
+                _stop_frpc_for_recovery(root)
+            except Exception:
+                recovery_errors.append("Agent stop/disable could not be verified")
+            try:
+                # A second restriction can be committed while stop waits.
+                # Never write a projection derived before that restriction.
+                current_intent = _agent_runtime_intent_snapshot(plane_db)
+                fresh = build_desired_runtime_services(plane_db, state, root=root)
+                safe_services, _ = _authorized_prior_services(safe_services, fresh)
+                if _agent_runtime_intent_snapshot(plane_db) != current_intent:
+                    safe_services = {}
+                safe_state = dict(state, services=safe_services)
+                safe_state["management_only"] = not any(
+                    _proxy_endpoint_signature(sid, rec) is not None
+                    for sid, rec in safe_services.items())
+                safe_toml = render_frpc_toml_text(
+                    server=server, server_port=server_port, token=token,
+                    host_id=host_id, services=safe_services, transport=transport,
+                    ca_file=ca_file, reload_admin=hot_reload_admin)
+                validate_frpc_toml_text(safe_toml)
+                _atomic_write_text(prev_toml, safe_toml)
+                _atomic_write_json(prev_state_path, safe_state)
+            except Exception:
+                recovery_errors.append("restrictive configuration could not be persisted")
+            try:
+                plane_db.conn.execute(
+                    "UPDATE agent_remote_services SET runtime_verified=0, "
+                    "status=CASE WHEN enabled=0 THEN 'DISABLED' ELSE 'DEGRADED' END, "
+                    "reason='Restrictive runtime recovery required' WHERE delete_pending=0")
+                plane_db.commit_if_autonomous()
+            except Exception:
+                recovery_errors.append("runtime status could not be invalidated")
+            details = "; ".join(recovery_errors) if recovery_errors else (
+                "Agent stopped; restrictive configuration preserved; synchronize and resume after recovery")
+            return {"ok": False, "applied": [], "removed": [], "generation": 0,
+                    "error": str(exc) + " RECOVERY_REQUIRED: " + details}
+
         # Rollback saved files first. A failed authenticated hot reload must
         # NEVER silently fall back to a full process restart: that would flap
         # unrelated Remote Services and defeat the continuity boundary.

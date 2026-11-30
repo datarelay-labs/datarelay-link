@@ -818,6 +818,25 @@ run_json "$LOCK" "$WORKDIR/lock.json" || true
 [[ -d "$LOCK/etc/frp/client-manage.lock" ]] || fail "doctor removed lock"
 pass "STALE_LOCK"
 
+# Stable flock inodes are not stale artifacts; Doctor observes actual
+# ownership without deleting the file or changing its content.
+LOCK_IDLE="$WORKDIR/idle-lock"
+cp -a "$CL" "$LOCK_IDLE"
+: >"$LOCK_IDLE/etc/frp/client-manage.lock"
+run_json "$LOCK_IDLE" "$WORKDIR/idle-lock.json" || true
+[[ "$(check_status "$WORKDIR/idle-lock.json" stale_lock)" == PASS ]] || fail "idle lock must pass"
+if command -v flock >/dev/null 2>&1; then
+  exec {DOCTOR_HOLD_FD}>>"$LOCK_IDLE/etc/frp/client-manage.lock"
+  flock -n "$DOCTOR_HOLD_FD"
+  run_json "$LOCK_IDLE" "$WORKDIR/held-lock.json" || true
+  [[ "$(check_status "$WORKDIR/held-lock.json" stale_lock)" == INFO ]] || fail "held lock must be INFO"
+  flock -u "$DOCTOR_HOLD_FD"
+  exec {DOCTOR_HOLD_FD}>&-
+fi
+[[ -f "$LOCK_IDLE/etc/frp/client-manage.lock" ]] || fail "doctor removed lock inode"
+pass "STABLE_MANAGEMENT_LOCK"
+
+
 # Backup retention
 BAK="$WORKDIR/backups"
 cp -a "$CL" "$BAK"

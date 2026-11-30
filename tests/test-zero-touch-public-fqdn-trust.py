@@ -82,6 +82,47 @@ class PublicFQDNTrustTests(unittest.TestCase):
         self.assertEqual(request.get_method(), 'HEAD')
         self.assertEqual(request.full_url, url)
 
+    def test_mixed_public_mcp_and_pinned_allocator_roles(self):
+        import frp_frontend as frontend
+        # The exact deployed regression: public MCP SNI was also the enrolled
+        # allocator authority, even though the latter requires the private CA.
+        with self.assertRaisesRegex(ValueError, "ENDPOINT_TLS_ROLE_CONFLICT"):
+            frontend.validate_pinned_endpoint_roles(
+                allocator_url="https://mcp.link.datarelay.run/enroll",
+                control_host="192.0.2.20", frontend_port=443,
+                mcp_hostname="MCP.LINK.DATARELAY.RUN.", mcp_mode="AUTO_ACME")
+        for mode in ("AUTO_ACME", "USER_CERTIFICATE"):
+            with self.subTest(mode=mode):
+                frontend.validate_pinned_endpoint_roles(
+                    allocator_url="https://remote.datarelay.run/enroll",
+                    control_host="192.0.2.20", frontend_port=443,
+                    mcp_hostname="mcp.link.datarelay.run", mcp_mode=mode)
+        frontend.validate_pinned_endpoint_roles(
+            allocator_url="https://remote.datarelay.run/enroll",
+            control_host="192.0.2.20", frontend_port=443,
+            mcp_hostname="remote.datarelay.run", mcp_mode="PRIVATE_CA")
+        frontend.validate_pinned_endpoint_roles(
+            allocator_url="https://mcp.link.datarelay.run:6099/enroll",
+            control_host="192.0.2.20", frontend_port=443,
+            mcp_hostname="mcp.link.datarelay.run", mcp_mode="AUTO_ACME")
+
+    def test_tls_failure_names_pin_and_authority_without_fallback(self):
+        import ssl
+        import contextlib
+        url = "https://mcp.link.datarelay.run/artifacts/agent/bootstrap-client.sh"
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+        stderr = io.StringIO()
+        with mock.patch("urllib.request.build_opener", return_value=opener), \
+             mock.patch("ssl.create_default_context") as context, \
+             contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            CLI.preflight_installer_url(url, strict_https=True, ca_file="/fixture/ca.crt")
+        self.assertIn("TLS_CERTIFICATE_VERIFY_FAILED", stderr.getvalue())
+        self.assertIn("mcp.link.datarelay.run", stderr.getvalue())
+        self.assertIn("Private CA", stderr.getvalue())
+        context.assert_called_once_with(cafile="/fixture/ca.crt")
+        opener.open.assert_called_once()
+
     def test_same_fixed_command_for_both_tls_modes(self):
         import frp_zero_touch as zt
         for host in ("remote.example.test","private.example.test","192.0.2.20:6099"):

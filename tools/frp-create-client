@@ -321,9 +321,19 @@ def preflight_installer_url(
             return
         except (OSError, ValueError) as exc:
             if strict_https:
-                fail('%s HTTPS TLS/reachability check failed: %s; no enrollment ticket was issued. '
+                reason = getattr(exc, 'reason', exc)
+                trust = 'pinned Private CA' if ca_file is not None else 'OS CA trust'
+                authority = parsed.hostname
+                if parsed.port is not None:
+                    authority = '%s:%s' % (authority, parsed.port)
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    fail('%s TLS_CERTIFICATE_VERIFY_FAILED: %s (%s); no enrollment ticket was issued. '
+                         'Verify the certificate chain and DNS/IP SAN. If MCP uses a public '
+                         'certificate, its TLS authority must not replace a Private CA pinned '
+                         'allocator. Do not disable TLS verification.' % (label, authority, trust))
+                fail('%s HTTPS TLS/reachability check failed: %s (%s, %s); no enrollment ticket was issued. '
                      'Verify the certificate chain and DNS/IP SAN before creating the Agent.'
-                     % (label, type(exc).__name__))
+                     % (label, type(reason).__name__, authority, trust))
             return
     fail('%s does not support GET after HEAD 405/501; no enrollment ticket was issued' % label)
 

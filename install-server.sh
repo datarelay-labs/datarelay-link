@@ -1585,6 +1585,30 @@ EOF2
   fi
 }
 
+# Read-only check of the active MCP TLS intent against proposed Agent roles.
+# The same SNI cannot present distinct public and private CA leaves by HTTP path.
+frp_server_check_endpoint_tls_roles() {
+  [[ "$FRP_DEPLOYMENT_MODE" == single443 ]] || return 0
+  local root
+  root="$(frp_server_fs /)"
+  [[ -f "$root/var/lib/drlink/tls/mcp/active/meta.json" ]] || return 0
+  python3 - "$BASE_DIR/lib" "$root" "$FRP_ALLOCATOR_PUBLIC_URL" "$FRP_PUBLIC_HOST" "$FRP_CONTROL_PUBLIC_PORT" <<'PYROLES'
+import sys
+sys.path.insert(0, sys.argv[1])
+from drlink_mcp_tls import frontend_tls_material
+from frp_frontend import validate_pinned_endpoint_roles
+material = frontend_tls_material(sys.argv[2])
+try:
+    validate_pinned_endpoint_roles(
+        allocator_url=sys.argv[3], control_host=sys.argv[4],
+        frontend_port=int(sys.argv[5]), mcp_hostname=material.get("hostname"),
+        mcp_mode=material.get("mode"))
+except ValueError as exc:
+    print("ERROR: " + str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PYROLES
+}
+
 write_frontend_config() {
   local dest="$1" pki run_dir log_dir temp_root
   local mcp_host="" mcp_cert="" mcp_key="" acme_root=""
@@ -1636,6 +1660,7 @@ PY
     --pid-path "${run_dir}/frontend/nginx.pid" \
     --error-log stderr \
     --temp-root "$temp_root" \
+    --external-root "$(frp_server_fs /)" \
     ${mcp_host:+--mcp-tls-hostname "$mcp_host"} \
     ${mcp_cert:+--mcp-tls-cert "$mcp_cert"} \
     ${mcp_key:+--mcp-tls-key "$mcp_key"} \
@@ -2507,6 +2532,8 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
+  frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
   # Identity migration for upgrades from pre-rename legacy product installs.
   frp_migrate_legacy_product_paths || return 1
 
@@ -2529,6 +2556,10 @@ frp_server_main() {
 
   load_existing_server_config
   resolve_server_settings
+  if ! frp_server_check_endpoint_tls_roles; then
+    frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
+    return 1
+  fi
 
   if frp_mode_is_single443; then
     if ! frp_nginx_preflight; then
@@ -2625,7 +2656,7 @@ frp_server_main() {
   frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT"
 
   frp_server_begin_tmp
-  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}"
+  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
     frp_server_rollback_snapshot
@@ -2834,7 +2865,15 @@ PY
     "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
     "$(frp_server_fs /etc/systemd/system/drlink-mcp-tls-renew.timer)"
   if frp_mode_is_single443; then
-    write_frontend_config "$frontend_conf"
+    local frontend_candidate
+    frontend_candidate="$(mktemp)"
+    if ! write_frontend_config "$frontend_candidate" || ! frp_frontend_validate_config "$frontend_candidate" ||
+        ! frp_atomic_install "$frontend_candidate" "$frontend_conf" 0600; then
+      rm -f "$frontend_candidate"
+      frp_server_fail_after_mutation STAGING_FAILED "frontend configuration invalid; previous frontend preserved."
+      return 1
+    fi
+    rm -f "$frontend_candidate"
     write_frontend_unit "$unit_frontend"
   else
     rm -f "$unit_frontend" "$frontend_conf"

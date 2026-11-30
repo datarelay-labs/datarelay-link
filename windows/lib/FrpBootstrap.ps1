@@ -66,8 +66,13 @@ function Get-FrpQualifiedWindowsUpdateMetadata {
 
 function Invoke-FrpVerifiedWindowsBootstrapUpgrade {
     param([Parameter(Mandatory=$true)][string]$Path)
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path -Upgrade
-    if ($LASTEXITCODE -ne 0) { throw "ERROR: qualified Windows product upgrade failed (exit $LASTEXITCODE)." }
+    # Stream diagnostics to the operator, not the success-output stream of
+    # the function that the public CLI uses as its integer exit status.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path -Upgrade | Out-Host
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "ERROR: qualified Windows product upgrade failed (exit $rc)."
+    }
 }
 
 function Invoke-FrpQualifiedWindowsProductUpdate {
@@ -93,14 +98,17 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
         $channel = [string]$installedVersion['RELEASE_CHANNEL']
     }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('drlink-update-' + [guid]::NewGuid().ToString('N'))
+    $failureClass = 'UPDATE_PREPARATION_FAILED'
     try {
         New-FrpProtectedDirectory -Path $work | Out-Null
         $manifestFile = Join-Path $work 'manifest.json'
         $sumsFile = Join-Path $work 'SHA256SUMS'
         $bootstrap = Join-Path $work 'bootstrap-client.ps1'
+        $failureClass = 'UPDATE_DOWNLOAD_FAILED'
         Write-Host 'Downloading qualified update metadata from DRLink Server...'
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/manifest.json" -DestinationPath $manifestFile
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/SHA256SUMS" -DestinationPath $sumsFile
+        $failureClass = 'INTEGRITY_FAILED'
         $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
         $target = Get-FrpQualifiedWindowsUpdateMetadata -Manifest $manifest -Checksums (Get-Content -LiteralPath $sumsFile -Raw) -InstalledChannel $channel
         Write-Host ("Data Relay Link: {0} -> {1}" -f (Get-FrpProjectVersion), $target.ProjectVersion)
@@ -111,14 +119,18 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
             Write-Host 'Check only. No update changes were applied.'
             return
         }
+        $failureClass = 'UPDATE_DOWNLOAD_FAILED'
         Invoke-FrpHttpsDownload -Url "$origin/artifacts/agent/bootstrap-client.ps1" -DestinationPath $bootstrap
+        $failureClass = 'INTEGRITY_FAILED'
         if ((Get-FrpSha256HexOfFile -Path $bootstrap) -cne $target.Sha256) {
             throw 'ERROR: downloaded Windows product artifact SHA256 mismatch. No update changes were applied.'
         }
         Write-Host 'Qualified Windows product artifact verified.'
         # The existing -Upgrade installer re-verifies the outer bytes with
         # the enrolled Server, then refreshes software without enrollment.
+        $failureClass = 'UPDATE_INSTALLER_FAILED'
         Invoke-FrpVerifiedWindowsBootstrapUpgrade -Path $bootstrap
+        $failureClass = 'UPDATE_POSTVERIFY_FAILED'
         $result = Get-Content -LiteralPath (Get-FrpVersionPath) -Raw
         if ($result -notmatch ('(?m)^PROJECT_VERSION=' + [regex]::Escape($target.ProjectVersion) + '\r?$') -or
             $result -notmatch ('(?m)^SOURCE_HEAD=' + [regex]::Escape($target.SourceHead) + '\r?$') -or
@@ -126,6 +138,9 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
             throw 'ERROR: installed Windows product provenance does not match the verified target.'
         }
         Write-Host 'Product update complete. Identity, ports, services and CA trust preserved.'
+    } catch {
+        $_.Exception.Data['DrlinkFailureClass'] = $failureClass
+        throw
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -359,7 +374,8 @@ function Expand-FrpZipSafe {
 function Install-FrpWindowsBinary {
     param(
         [string]$DownloadUrl,
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+        [string]$StageDirectory
     )
     Initialize-FrpDirectories
     Protect-FrpExecutionTree
@@ -387,13 +403,20 @@ No changes were applied.
 "@
     }
 
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid qualified FRP digest' }
     $binDir = Get-FrpBinDir
-    $dest = Get-FrpFrpcPath
-    if ((Test-Path -LiteralPath $dest) -and $env:FRP_WINDOWS_SKIP_DOWNLOAD -eq '1') {
+    if ($StageDirectory) {
+        # The caller creates this private directory under its protected backup
+        # root. Do not replace the installed engine or provenance in this phase.
+        $binDir = New-FrpProtectedDirectory -Path $StageDirectory
+    }
+    $dest = Join-Path $binDir 'frpc.exe'
+    if (-not $StageDirectory -and (Test-Path -LiteralPath $dest) -and $env:FRP_WINDOWS_SKIP_DOWNLOAD -eq '1') {
         return $dest
     }
 
-    $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
+    $downloadDir = if ($StageDirectory) { $binDir } else { [System.IO.Path]::GetTempPath() }
+    $tmpZip = Join-Path $downloadDir ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
     try {
         Write-Host 'Downloading FRP Windows amd64 package...'
         Invoke-FrpHttpsDownload -Url $DownloadUrl -DestinationPath $tmpZip -TimeoutSec 180
@@ -405,11 +428,193 @@ No changes were applied.
         if (-not (Test-Path -LiteralPath $dest)) {
             throw 'ERROR: frpc.exe extract failed'
         }
+        if ($StageDirectory) {
+            Restrict-FrpFileAcl -Path $dest
+            return $dest
+        }
         Write-FrpInstalledVersion -EngineSha256 $expected
         Protect-FrpExecutionTree
         return $dest
     } finally {
         Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-FrpRuntimeReconcileJournalCompatible {
+    # A later product may have a different recovery protocol. Do not erase its
+    # start guard, reinterpret its phase, or change enrolled desired state.
+    $path = Get-FrpRuntimeReconcileJournalPath
+    try { $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    catch { throw 'ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: relay configuration journal cannot be inspected.' }
+    try {
+        Assert-FrpRecoveryPath -Path (Get-FrpStateDir) -Directory
+        Assert-FrpRecoveryPath -Path $path
+        if ($item.Length -gt 32768) { throw 'oversized journal' }
+        $j = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $j -or $j -isnot [pscustomobject] -or
+            ($j.schema_version -isnot [int] -and $j.schema_version -isnot [long]) -or
+            $j.schema_version -ne 1 -or $j.phase -cnotin @('CONFIG_PENDING','RECOVERY_REQUIRED')) {
+            throw 'unsupported journal'
+        }
+        if ((Test-FrpObjectHasProperty -Object $j -Name 'candidate_sha256') -and
+            ($j.candidate_sha256 -isnot [string] -or $j.candidate_sha256 -cnotmatch '^[0-9a-f]{64}$')) {
+            throw 'invalid journal digest'
+        }
+    } catch {
+        throw 'ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve the relay configuration journal and use a compatible product or operator recovery.'
+    }
+}
+
+function Write-FrpRuntimeTransactionJournal {
+    param([Parameter(Mandatory=$true)]$Journal, [switch]$Reconcile)
+    if ($Reconcile) { Assert-FrpRuntimeReconcileJournalCompatible }
+    $path = if ($Reconcile) { Get-FrpRuntimeReconcileJournalPath } else { Get-FrpEngineUpdateJournalPath }
+    $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($Journal | ConvertTo-Json -Depth 8 -Compress))
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        Restrict-FrpFileAcl -Path $tmp
+        if (Test-Path -LiteralPath $path) {
+            if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'ERROR: unsafe engine update journal path'
+            }
+            [IO.File]::Replace($tmp,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$path) }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Write-FrpEngineUpdateJournal {
+    param([Parameter(Mandatory=$true)]$Journal)
+    Write-FrpRuntimeTransactionJournal -Journal $Journal
+}
+
+# Recovery trusts only the protected product transaction and its fixed
+# snapshot paths. Never execute a backup from a different filesystem path.
+function Assert-FrpRecoveryPath {
+    param([string]$Path,[switch]$Directory)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -ne [bool]$Directory -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'ERROR: unsafe recovery path'
+    }
+    if (Test-FrpIsWindowsHost) {
+        Initialize-FrpNativeAiFiles
+        [Drlink.NativeAiFiles]::CheckCodePath($item.FullName,[bool]$Directory)
+        $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $trusted += [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        }
+        $mask = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
+        $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw 'ERROR: untrusted recovery path owner' }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights -band $mask)) { throw 'ERROR: untrusted recovery path writer' }
+        }
+    }
+}
+
+function Get-FrpRecoveryDigest {
+    param([string]$Path)
+    Assert-FrpRecoveryPath -Path (Split-Path -Parent $Path) -Directory
+    try { $null = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return $null }
+    Assert-FrpRecoveryPath -Path $Path
+    return (Get-FrpSha256HexOfFile -Path $Path)
+}
+
+function Get-FrpEngineRecoveryInvariantHashes {
+    $paths = [ordered]@{
+        config=(Get-FrpTomlPath); state=(Get-FrpStatePath); client_id=(Get-FrpClientIdPath)
+        identity_pub=(Get-FrpIdentityPubPath); identity_mac=(Get-FrpIdentityMacPath)
+        identity_dpapi=(Join-Path (Get-FrpStateDir) 'client-identity.key.dpapi')
+        identity_plain=(Join-Path (Get-FrpStateDir) 'client-identity.key')
+        allocator_ca=(Get-FrpAllocatorCaPath)
+    }
+    $hashes = [ordered]@{}
+    foreach ($name in $paths.Keys) { $hashes[$name] = Get-FrpRecoveryDigest -Path $paths[$name] }
+    return $hashes
+}
+
+function Invoke-FrpInterruptedEngineRecovery {
+    # Called only by an explicit engine-update retry under the management lock.
+    # Restore verified bytes, not a possibly stale service publication or intent.
+    $journalPath = Get-FrpEngineUpdateJournalPath
+    try {
+        if ($script:FrpClientLockDepth -lt 1 -or [string]$script:FrpClientLockOwner -ne [string]$PID) { throw 'ERROR: recovery requires the management lock' }
+        if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) { throw 'ERROR: overlapping relay configuration transaction requires review' }
+        Assert-FrpRecoveryPath -Path (Get-FrpWindowsRoot) -Directory
+        Assert-FrpRecoveryPath -Path (Get-FrpStateDir) -Directory
+        Assert-FrpRecoveryPath -Path $journalPath
+        if ((Get-Item -LiteralPath $journalPath).Length -gt 32768) { throw 'ERROR: oversized recovery journal' }
+        $j = Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($j.schema_version -ne 2 -or $j.phase -notin @('APPLYING','RECOVERY_REQUIRED')) { throw 'ERROR: unsupported recovery journal; preserve for review' }
+        $backupRoot = [IO.Path]::GetFullPath((Get-FrpBackupDir))
+        $backup = [string]$j.backup
+        if (-not [IO.Path]::IsPathRooted($backup) -or
+            $backup -cne [IO.Path]::GetFullPath($backup) -or
+            (Split-Path -Parent $backup) -ine $backupRoot -or
+            (Split-Path -Leaf $backup) -cnotmatch '^update-[0-9]{14}-[0-9a-f]{8}$') {
+            throw 'ERROR: unexpected recovery backup location'
+        }
+        Assert-FrpRecoveryPath -Path $backupRoot -Directory
+        Assert-FrpRecoveryPath -Path $backup -Directory
+        $current = Get-FrpEngineRecoveryInvariantHashes
+        $expected = $j.invariant_sha256
+        foreach ($name in $current.Keys) {
+            if (-not (Test-FrpObjectHasProperty -Object $expected -Name $name) -or
+                ($null -ne $expected.$name -and [string]$expected.$name -cnotmatch '^[0-9a-f]{64}$') -or
+                $current[$name] -cne $expected.$name) {
+                throw 'ERROR: enrolled configuration or identity changed; recovery refused without rewriting state'
+            }
+        }
+        $targets = [ordered]@{'frpc.exe'=(Get-FrpFrpcPath);'version'=(Get-FrpVersionPath)}
+        foreach ($name in $targets.Keys) {
+            if (-not (Test-FrpObjectHasProperty -Object $j.snapshot_sha256 -Name $name)) { throw 'ERROR: incomplete recovery snapshot' }
+            $expectedHash = $j.snapshot_sha256.$name
+            if ($null -ne $expectedHash -and [string]$expectedHash -cnotmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid recovery digest' }
+            if ($name -eq 'frpc.exe' -and -not $expectedHash) { throw 'ERROR: no previous qualified engine to restore' }
+            if ((Get-FrpRecoveryDigest -Path (Join-Path $backup $name)) -cne $expectedHash) { throw 'ERROR: recovery backup digest mismatch' }
+            # Reject unexpected filesystem objects even if their bytes are not used.
+            $null = Get-FrpRecoveryDigest -Path $targets[$name]
+        }
+        if ((Get-FrpClientStatus).Running) {
+            Stop-FrpClient | Out-Null
+            if ((Get-FrpClientStatus).Running) { throw 'ERROR: relay shutdown could not be verified' }
+        }
+        foreach ($name in $targets.Keys) {
+            $dest = $targets[$name]
+            $expectedHash = $j.snapshot_sha256.$name
+            if ((Get-FrpRecoveryDigest -Path $dest) -cne $expectedHash) {
+                if ($expectedHash) {
+                    Copy-FrpProtectedFile -Source (Join-Path $backup $name) -Destination $dest | Out-Null
+                } else { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop }
+            }
+            if ((Get-FrpRecoveryDigest -Path $dest) -cne $expectedHash) { throw 'ERROR: recovered file digest mismatch' }
+        }
+        Protect-FrpExecutionTree
+        # Only check the installed path under normal OS policy; no alternate
+        # launch, exclusion, or automatic relay activation.
+        Assert-FrpEngineExecutable -Path (Get-FrpFrpcPath)
+        $after = Get-FrpEngineRecoveryInvariantHashes
+        foreach ($name in $current.Keys) {
+            if ($after[$name] -cne $current[$name]) { throw 'ERROR: enrolled configuration changed during recovery' }
+        }
+        if ((Get-FrpClientStatus).Running) { throw 'ERROR: unexpected runtime during recovery' }
+        Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+        Write-Host 'ENGINE_RECOVERY=PASS (previous engine and metadata verified; relay stopped)'
+        Write-Host 'Operator intent preserved. If active operation is intended, reconcile with system synchronize; do not re-enroll.'
+        return 0
+    } catch {
+        Write-Host ("ERROR: interrupted engine recovery failed: {0}" -f $_.Exception.Message)
+        Write-Host 'RECOVERY_REQUIRED=YES'
+        return 1
     }
 }
 

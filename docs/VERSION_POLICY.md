@@ -40,7 +40,7 @@ Stable v2.4.0 tag exists               NO
 
 Historical tags remain immutable regardless of whether they represented stable, RC, or historical release-line milestones.
 
-The v2.4 prior-stable upgrade lane is immutable `v2.3.0` to `v2.4.0`. `v2.2.1` stays available for historical and rollback evidence. It is not the supported prior-stable baseline. `v2.3.1` was not manufactured.
+Owner scope (2026-11-30): v2.3.0 to v2.4.0 upgrade qualification is retired because v2.3.0 is unused. The current upgrade regression baseline is the deployed 2.4.0 development artifact commit c97f35eb62d75c2269a18754402a90af0ca0eb97. Historical tags remain immutable; this is a qualification-scope change, not a release or tag change.
 
 Do not manufacture missing numbers, move old tags, or recreate them merely to make a sequence look continuous.
 

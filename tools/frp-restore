@@ -64,6 +64,7 @@ RESTORE_IGNORE = set(_STATE_PATHS.restore_ignore_files())
 FORENSIC_OPTIONAL = set(_STATE_PATHS.backup_forensic_optional_files())
 OPTIONAL_EXACT = {
     "etc/drlink/frontend.conf",
+    "etc/drlink/frontend-external-vhosts.json",
     "var/lib/drlink/mgmt-nonces.json",
     "var/lib/drlink/nginx-ownership",
     *_STATE_PATHS.restore_optional_exact(),
@@ -427,7 +428,7 @@ def replace_tree(source: Path | None, target: Path, rel: str) -> None:
             shutil.rmtree(old)
 
 
-def apply_payload(root: Path, extracted: Path, allow_hook: bool = True) -> None:
+def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, preserve_local_extension: bool = True) -> None:
     payload = extracted / "payload"
     count = 0
     hook_after = int(os.environ.get("FRP_RESTORE_HOOK_FAIL_AFTER", "0") or "0")
@@ -467,6 +468,10 @@ def apply_payload(root: Path, extracted: Path, allow_hook: bool = True) -> None:
         elif source.is_file():
             atomic_file(source, target, rel)
         elif rel in OPTIONAL_EXACT and (target.is_file() or target.is_symlink()):
+            # A historical backup predating the operator extension must not
+            # erase a local opt-in. Rollback still restores exact absence.
+            if rel == "etc/drlink/frontend-external-vhosts.json" and preserve_local_extension:
+                continue
             target.unlink()
         count += 1
         if allow_hook and hook_after and count >= hook_after:
@@ -624,6 +629,17 @@ def validate_staged_control_payload(extracted: Path) -> None:
         raise RestoreError("staged config.json is invalid") from exc
     if not isinstance(cfg, dict):
         raise RestoreError("staged config.json must be an object")
+
+    external_manifest = payload / "etc/drlink/frontend-external-vhosts.json"
+    if external_manifest.exists():
+        frontend = _load_module("frp_frontend", "frp_frontend.py")
+        if frontend is None:
+            raise RestoreError("external frontend intent validator unavailable")
+        try:
+            roles = frontend.external_reserved_roles(payload)
+            frontend.load_external_vhosts(payload, reserved_hosts=roles[0], reserved_ports=roles[1])
+        except (OSError, ValueError) as exc:
+            raise RestoreError("invalid staged external frontend intent: %s" % exc) from exc
 
     db_path = payload / CONTROL_DB_REL
     if not db_path.is_file():
@@ -1153,6 +1169,32 @@ def verify_restored_control_state(
         _wait_until_ready(client_active, "drlink-client.service is not active")
 
 
+def validate_restore_external_frontend(root: Path, extracted: Path) -> None:
+    """Check effective external intent against the restored authorities before cutover."""
+    payload = extracted / "payload"
+    rel = "etc/drlink/frontend-external-vhosts.json"
+    source = payload if (payload / rel).exists() else root
+    if not ((source / rel).exists() or (source / rel).is_symlink()):
+        return
+    frontend = _load_module("frp_frontend", "frp_frontend.py")
+    if frontend is None:
+        raise RestoreError("external frontend intent validator unavailable")
+    try:
+        roles = frontend.external_reserved_roles(payload)
+        entries = frontend.load_external_vhosts(
+            source, reserved_hosts=roles[0], reserved_ports=roles[1])
+        if entries:
+            # The candidate DB and certificate metadata determine the restored roles.
+            frontend.validate_external_mcp_authority(entries, payload)
+            # A backup's certificates are not external application material.
+            # Verify the actual destination references before any state write.
+            frontend.validate_external_vhost_material(entries, root)
+            if not (payload / "etc/drlink/frontend.conf").is_file():
+                raise ValueError("external HTTPS intent requires a restored single-443 frontend")
+    except (OSError, ValueError) as exc:
+        raise RestoreError("invalid effective external frontend intent: %s" % exc) from exc
+
+
 def restart_services(root: Path, allow_hook: bool = True, expect_client_role: bool = False) -> None:
     if allow_hook and os.environ.get("FRP_RESTORE_HOOK_RESTART_FAIL") == "1":
         raise RestoreError("simulated service restart failure")
@@ -1168,6 +1210,15 @@ def restart_services(root: Path, allow_hook: bool = True, expect_client_role: bo
         "drlink-tcp-egress.service",
     ]
     if (root / "etc/drlink/frontend.conf").is_file():
+        if allow_hook and (root / "etc/drlink/frontend-external-vhosts.json").exists():
+            # Canonical regeneration validates the restored operator intent,
+            # external certificate references and effective nginx config.
+            lib = str(Path(__file__).resolve().parent)
+            if lib not in sys.path:
+                sys.path.insert(0, lib)
+            import drlink_mcp_tls
+            material = drlink_mcp_tls.frontend_tls_material(root)
+            drlink_mcp_tls.refresh_frontend_config(root, enabled=bool(material))
         units.append("drlink-frontend.service")
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "restart", *units], check=True)
@@ -1439,6 +1490,7 @@ def main() -> int:
             candidate_temp, candidate = validate_to_temp(archive, require_semantic=True)
             manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
             assert_same_version_restore(root, manifest)
+            validate_restore_external_frontend(root, candidate)
             # Read-only validate: report security impact but never mutate / confirm.
             try:
                 impact = calculate_restore_access_security_impact(root, candidate)
@@ -1494,6 +1546,7 @@ def main() -> int:
             )
             if gate == "cancelled":
                 return 1
+            validate_restore_external_frontend(root, candidate)
             previous_revision = _read_restore_revision_floor(root)
             snapshot = make_snapshot(root)
             rollback_kind, rollback_temp, rollback = classify_rollback_snapshot(snapshot)
@@ -1517,7 +1570,7 @@ def main() -> int:
             except Exception as restore_exc:
                 if rollback_kind == "VALIDATED" and rollback is not None:
                     try:
-                        apply_payload(root, rollback, allow_hook=False)
+                        apply_payload(root, rollback, allow_hook=False, preserve_local_extension=False)
                         post_restore_reconcile(root, payload_source=rollback)
                         _reapply_egress_permissions_after_restore(root)
                         restart_services(root, allow_hook=False, expect_client_role=expect_client_role)

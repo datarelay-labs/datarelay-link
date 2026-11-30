@@ -106,6 +106,21 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
         for loopback in ("127.0.0.1", "localhost"):
             self.assertIsNone(v24.enrolled_target_object_name(loopback))
 
+    def test_failed_multi_service_enrollment_leaves_no_partial_sqlite_state(self):
+        from unittest.mock import patch
+        before = self.server.current_revision()
+        original = self.server.set_published_service
+        def fail_second(client, name, **kwargs):
+            if name == "aio-ssh":
+                raise RuntimeError("injected second publication failure")
+            return original(client, name, **kwargs)
+        with patch.object(self.server, "set_published_service", side_effect=fail_second):
+            with self.assertRaises(Exception):
+                self._publish()
+        self.assertIsNone(self.server.get_client(CLIENT))
+        self.assertEqual(self._server_rows(), [])
+        self.assertEqual(self.server.current_revision(), before)
+
     def test_enrollment_lan_targets_are_bound_not_self(self):
         self._publish()
         rows = self._server_rows()
@@ -393,6 +408,39 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             (row["published_id"],),
         ).fetchone()
         self.assertIn("diverges", ur.server_target_projection_reason(self.server, pub, meta))
+
+    def test_changed_referenced_network_object_is_authoritative_drift(self):
+        self._publish()
+        row = self._server_rows()[1]
+        obj = self.server.get_object(row["destination_name"])
+        self.server.conn.execute(
+            "UPDATE object_values SET value=?, normalized=? WHERE object_id=?",
+            ("192.0.2.77", "192.0.2.77", obj["id"]),
+        )
+        pub = self.server.conn.execute(
+            "SELECT * FROM published_services WHERE id=?", (row["published_id"],)
+        ).fetchone()
+        meta = self.server.conn.execute(
+            "SELECT * FROM remote_service_meta WHERE service_id=?",
+            (row["published_id"],),
+        ).fetchone()
+        self.assertIn("diverges", ur.server_target_projection_reason(self.server, pub, meta))
+
+    def test_changed_referenced_service_object_is_authoritative_drift(self):
+        self._publish()
+        row = self._server_rows()[1]
+        self.server.conn.execute(
+            "UPDATE service_objects SET port=port+1 WHERE id=?",
+            (row["service_object_id"],),
+        )
+        pub = self.server.conn.execute(
+            "SELECT * FROM published_services WHERE id=?", (row["published_id"],)
+        ).fetchone()
+        meta = self.server.conn.execute(
+            "SELECT * FROM remote_service_meta WHERE service_id=?",
+            (row["published_id"],),
+        ).fetchone()
+        self.assertIn("Service Object port", ur.server_target_projection_reason(self.server, pub, meta))
 
 
 if __name__ == "__main__":

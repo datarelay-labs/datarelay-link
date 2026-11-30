@@ -106,9 +106,15 @@ frp_txn_field() {
   if [[ -z "$role" ]]; then
     return 0
   fi
-  frp_txn_adopt_legacy_marker "$role" 2>/dev/null || true
-  marker="$(frp_txn_marker_path "$role")" || return 0
-  [[ -f "$marker" ]] || return 0
+  local legacy
+  frp_txn_validate_role "$role" || return 1
+  marker="$(frp_txn_marker_path "$role")" || return 1
+  if [[ ! -f "$marker" ]]; then
+    legacy="$(frp_txn_legacy_marker_path)"
+    [[ -f "$legacy" ]] || return 0
+    [[ "$(frp_txn_validate_marker "$legacy")" == "$role" ]] || return 0
+    marker="$legacy"
+  fi
   python3 - "$marker" "$field" <<'PY'
 import json, sys
 from pathlib import Path
@@ -151,8 +157,8 @@ frp_resolve_project_update_identity() {
   # Project-update identity recovery reads the server transaction marker only.
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
-  txn_ch="$(frp_txn_field release_channel)"
-  txn_ref="$(frp_txn_field source_ref)"
+  txn_ch="$(frp_txn_field release_channel)" || return 1
+  txn_ref="$(frp_txn_field source_ref)" || return 1
   if [[ -n "$txn_ch" || -n "$txn_ref" ]]; then
     if [[ -z "$txn_ch" || -z "$txn_ref" ]] || \
        ! FRP_RESOLVED_RELEASE_CHANNEL="$(frp_parse_known_release_channel "$txn_ch")"; then
@@ -2643,19 +2649,67 @@ frp_validate_frp_binary() {
 }
 
 frp_prune_backup_dirs() {
-  local root="$1" keep="${2:-$FRP_BACKUP_KEEP}"
-  python3 - "$root" "$keep" <<'PY'
-import shutil, sys
+  local root="$1" keep="${2:-$FRP_BACKUP_KEEP}" current="${3:-}"
+  local server client legacy marker expected
+  server="$(frp_txn_marker_path server)" || return 1
+  client="$(frp_txn_marker_path client)" || return 1
+  legacy="$(frp_txn_legacy_marker_path)" || return 1
+  # A pending receipt of either role may reference this shared backup root.
+  # Unknown receipts cannot safely participate in retention decisions.
+  for marker in "$server" "$client" "$legacy"; do
+    if [[ -e "$marker" || -L "$marker" ]]; then
+      expected=""
+      [[ "$marker" != "$server" ]] || expected=server
+      [[ "$marker" != "$client" ]] || expected=client
+      if ! frp_txn_validate_marker "$marker" "$expected" >/dev/null; then
+        echo "WARNING: backup retention deferred; unresolved journal preserved." >&2
+        return 0
+      fi
+    fi
+  done
+  python3 - "$root" "$keep" "$current" "$server" "$client" "$legacy" <<'PY'
+import json, shutil, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-keep = int(sys.argv[2])
-if not root.is_dir():
+keep = max(0, int(sys.argv[2]))
+if not root.is_dir() or root.is_symlink():
     raise SystemExit(0)
-dirs = sorted([p for p in root.iterdir() if p.is_dir()], key=lambda p: p.name)
-for extra in dirs[: max(0, len(dirs) - keep)]:
-    shutil.rmtree(extra, ignore_errors=True)
+protected = set()
+if sys.argv[3]:
+    protected.add(Path(sys.argv[3]))
+for name in sys.argv[4:]:
+    marker = Path(name)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        continue
+    except (OSError, ValueError):
+        # A concurrent change or unreadable receipt must not cause deletion.
+        raise SystemExit(0)
+    if not isinstance(data, dict) or type(data.get("schema_version", 1)) is not int or data.get("schema_version", 1) not in (1, 2):
+        raise SystemExit(0)
+    snapshot = data.get("snapshot_path")
+    if not snapshot and data.get("phase") != "stage":
+        # A historical committed transaction has no precise recovery pointer.
+        # Preserve the entire backup inventory instead of guessing.
+        raise SystemExit(0)
+    if snapshot:
+        if not isinstance(snapshot, str):
+            raise SystemExit(0)
+        protected.add(Path(snapshot))
+dirs = sorted([p for p in root.iterdir() if p.is_dir() and not p.is_symlink()],
+              key=lambda p: p.name, reverse=True)
+retained = {p for p in dirs if p in protected}
+for path in dirs:
+    if len(retained) >= keep:
+        break
+    retained.add(path)
+for path in dirs:
+    if path not in retained:
+        shutil.rmtree(path, ignore_errors=True)
 PY
 }
+
 
 frp_txn_marker_path() {
   # Role-specific transaction markers prevent dual-role collision.
@@ -2704,12 +2758,90 @@ frp_txn_role_for_operation() {
   esac
 }
 
+# Read-only compatibility check shared by all transaction consumers.
+# Missing schema is the historical schema-1 marker; no future version is
+# interpreted, relocated, overwritten or cleared.
+frp_txn_validate_marker() {
+  python3 - "$1" "${2:-}" <<'PYTXN'
+import json, stat, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+expected = sys.argv[2]
+try:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        raise ValueError("unsafe journal")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    version = data.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported version")
+    operation = data.get("operation")
+    roles = {"install": "server", "project-update": "server", "frp-update": "server",
+             "client-update": "client", "client-frp-update": "client"}
+    # Historical role-specific Server marker used "update" and
+    # "systemd-apply"; the shared legacy marker cannot disambiguate "update".
+    if version == 1 and expected == "server" and operation == "update":
+        operation = "frp-update"
+    role = roles.get(operation)
+    if role is None or (expected and role != expected):
+        raise ValueError("unknown operation or role mismatch")
+    phases = ("stage", "commit")
+    if version == 1 and role == "server":
+        phases += ("systemd-apply",)
+    if data.get("phase") not in phases:
+        raise ValueError("unknown phase")
+    if "mutation_started" in data and type(data["mutation_started"]) is not bool:
+        raise ValueError("invalid mutation flag")
+    for key in ("previous_version", "candidate_version", "release_channel",
+                "source_ref", "bundle_sha256", "snapshot_path",
+                "snapshot_sha256", "engine_role", "previous_client_version"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError("invalid field")
+except (OSError, ValueError, TypeError) as exc:
+    sys.stderr.write("ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve the update journal; %s\n" % exc)
+    raise SystemExit(1)
+print(role)
+PYTXN
+}
+
+frp_txn_validate_role() {
+  local role="$1" marker legacy
+  marker="$(frp_txn_marker_path "$role")" || return 1
+  legacy="$(frp_txn_legacy_marker_path)"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    frp_txn_validate_marker "$marker" "$role" >/dev/null || return 1
+  fi
+  if [[ -e "$legacy" || -L "$legacy" ]]; then
+    frp_txn_validate_marker "$legacy" >/dev/null || return 1
+  fi
+}
+
+frp_txn_require_no_engine_recovery() {
+  local role="$1" operation other_role
+  if [[ "$role" == client ]]; then
+    other_role="$(FRP_TXN_ROLE=server frp_txn_field engine_role)" || return 1
+    if [[ "$other_role" == both ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: dual-role engine transaction owns this Agent." >&2
+      return 1
+    fi
+  fi
+  operation="$(FRP_TXN_ROLE="$role" frp_txn_field operation)" || return 1
+  case "$operation" in
+    frp-update|client-frp-update|update)
+      echo "ERROR: RECOVERY_REQUIRED: finish the interrupted engine update with drlink system update engine before product changes." >&2
+      return 1 ;;
+  esac
+}
+
 frp_txn_adopt_legacy_marker() {
   # Move legacy update-pending.json into the role-specific path when the
   # operation field unambiguously identifies the role. Fail closed otherwise.
   local role="${1:-${FRP_TXN_ROLE:-}}"
   local legacy target op
   [[ -n "$role" ]] || return 1
+  frp_txn_validate_role "$role" || return 1
   legacy="$(frp_txn_legacy_marker_path)"
   [[ -f "$legacy" ]] || return 0
   target="$(frp_txn_marker_path "$role")" || return 1
@@ -2736,7 +2868,7 @@ PY
         return 1
       fi
       ;;
-    client-update)
+    client-update|client-frp-update)
       if [[ "$role" != "client" ]]; then
         echo "ERROR: legacy transaction marker belongs to the client role; refusing server recovery." >&2
         echo "FAILURE_CLASS=TXN_MARKER_ROLE_MISMATCH" >&2
@@ -2764,13 +2896,14 @@ frp_txn_write() {
   frp_txn_adopt_legacy_marker "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   dir="$(dirname "$marker")"
-  mkdir -p "$dir"
-  chmod 700 "$dir" 2>/dev/null || true
-  tmp="$(mktemp "${dir}/.update-pending.XXXXXX")"
+  mkdir -p "$dir" || return 1
+  chmod 700 "$dir" 2>/dev/null || return 1
+  tmp="$(mktemp "${dir}/.update-pending.XXXXXX")" || return 1
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \
     "${FRP_TXN_BUNDLE_SHA256:-}" "${FRP_TXN_SNAPSHOT_PATH:-}" \
-    "${FRP_TXN_MUTATION_STARTED:-true}" <<'PY'
+    "${FRP_TXN_MUTATION_STARTED:-true}" "${FRP_TXN_SNAPSHOT_SHA256:-}" \
+    "${FRP_TXN_ENGINE_ROLE:-}" "${FRP_TXN_PREVIOUS_CLIENT_VERSION:-}" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2793,14 +2926,21 @@ for key, raw in (
     ("source_ref", sys.argv[7]),
     ("bundle_sha256", sys.argv[8]),
     ("snapshot_path", sys.argv[9]),
+    ("snapshot_sha256", sys.argv[11]),
+    ("engine_role", sys.argv[12]),
+    ("previous_client_version", sys.argv[13]),
 ):
     value = optional(raw)
     if value is not None:
         record[key] = value
 Path(sys.argv[1]).write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 PY
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$marker"
+  if ! frp_txn_validate_marker "$tmp" "$role" >/dev/null ||
+     ! chmod 0644 "$tmp" ||
+     ! frp_durable_replace "$tmp" "$marker"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 frp_txn_clear() {
@@ -2810,8 +2950,9 @@ frp_txn_clear() {
     echo "ERROR: transaction clear requires a role (server|client)" >&2
     return 1
   fi
+  frp_txn_validate_role "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
-  rm -f "$marker"
+  rm -f "$marker" || return 1
   # Never clear the other role's marker. Legacy shared marker is only removed
   # when it unambiguously belongs to this role.
   local legacy op
@@ -2831,11 +2972,12 @@ PY
       install|project-update|frp-update)
         [[ "$role" == "server" ]] && rm -f "$legacy"
         ;;
-      client-update)
+      client-update|client-frp-update)
         [[ "$role" == "client" ]] && rm -f "$legacy"
         ;;
     esac
   fi
+  return 0
 }
 
 frp_audit_emit() {

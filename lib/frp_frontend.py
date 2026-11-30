@@ -12,6 +12,9 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 
 import argparse
+import json
+import hashlib
+import stat
 import os
 import re
 from pathlib import Path
@@ -208,6 +211,275 @@ def _mcp_location_block(mcp_bridge_port):
 ''' % {'port': mcp_bridge_port}
 
 
+def validate_pinned_endpoint_roles(*, allocator_url, control_host, frontend_port,
+                                   mcp_hostname, mcp_mode):
+    """Reject incompatible TLS identities before publishing a frontend.
+
+    TLS certificate selection occurs at SNI/port, before an HTTP path is
+    available. A public MCP leaf cannot satisfy a Private CA pinned allocator
+    or WSS Agent using the same authority. Do not silently change Agent trust.
+    PRIVATE_CA mode deliberately uses the existing DRLink CA.
+    """
+    from urllib.parse import urlsplit
+
+    if str(mcp_mode or "").upper() not in ("AUTO_ACME", "USER_CERTIFICATE"):
+        return
+    def normalize(host):
+        return str(host or "").strip().strip("[]").rstrip(".").casefold()
+    mcp = normalize(mcp_hostname)
+    if not mcp:
+        return
+    allocator = urlsplit(str(allocator_url or ""))
+    allocator_collision = (
+        allocator.scheme.lower() == "https"
+        and normalize(allocator.hostname) == mcp
+        and (allocator.port or 443) == int(frontend_port)
+    )
+    if normalize(control_host) == mcp or allocator_collision:
+        raise ValueError(
+            "ENDPOINT_TLS_ROLE_CONFLICT: public MCP TLS authority %s:%s overlaps "
+            "the Private CA pinned allocator or relay. Configure distinct "
+            "MCP and Agent authorities with the existing CA and matching SAN; "
+            "do not disable TLS verification." % (mcp, frontend_port)
+        )
+
+
+EXTERNAL_VHOST_REL = 'etc/drlink/frontend-external-vhosts.json'
+_EXTERNAL_HOST = re.compile(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+_EXTERNAL_PATH = re.compile(r'/[A-Za-z0-9_./-]+$')
+
+
+def _unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate external vhost configuration key')
+        result[key] = value
+    return result
+
+
+def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
+    """Opt-in, fixed-schema operator input; never parse arbitrary nginx text."""
+    base = Path(root).absolute()
+    path = base / EXTERNAL_VHOST_REL
+    uid = 0 if base == Path('/') else os.geteuid()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return ()
+    # Production parents must be root-controlled. Isolated test roots are
+    # owned by the test executor and never read real /etc.
+    for directory in (base, base / 'etc', path.parent):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return ()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+            raise ValueError('external vhost directory must be trusted and not writable by group/other')
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        raise ValueError('external vhost configuration cannot be opened safely') from exc
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError('external vhost configuration must be a trusted regular 0600 file')
+        data = handle.read(65537)
+    if len(data) > 65536:
+        raise ValueError('external vhost configuration exceeds 64 KiB')
+    doc = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_json)
+    if not isinstance(doc, dict) or set(doc) != {'schema_version', 'vhosts'} or type(doc['schema_version']) is not int or doc['schema_version'] != 1:
+        raise ValueError('unsupported external vhost schema')
+    entries = doc['vhosts']
+    if not isinstance(entries, list) or len(entries) > 32:
+        raise ValueError('external vhosts must be a list of at most 32 entries')
+    used = {str(h).lower().rstrip('.') for h in reserved_hosts if h}
+    ports = set(reserved_ports) | {80, 443, 6099, 6101, 6102, 6103, 7000}
+    output = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {'hostname', 'certificate', 'private_key', 'backend_port'}:
+            raise ValueError('external vhost requires hostname, certificate, private_key, backend_port only')
+        host = entry['hostname']
+        if not isinstance(host, str) or not _EXTERNAL_HOST.fullmatch(host) or host in used:
+            raise ValueError('external vhost hostname invalid or conflicts with DRLink/another vhost')
+        used.add(host)
+        port = entry['backend_port']
+        if type(port) is not int or not 1024 < port <= 65535 or port in ports:
+            raise ValueError('external vhost backend port conflicts with DRLink or is invalid')
+        for key in ('certificate', 'private_key'):
+            value = entry[key]
+            if not isinstance(value, str) or not _EXTERNAL_PATH.fullmatch(value) or '..' in value.split('/'):
+                raise ValueError('external vhost TLS path invalid')
+        if base == Path('/'):
+            validate_external_tls_paths(entry)
+        output.append(entry)
+    return tuple(output)
+
+
+def validate_external_tls_paths(entry):
+    """Require root-controlled existing TLS files, including Certbot symlinks."""
+    for key in ('certificate', 'private_key'):
+        original = Path(entry[key])
+        try:
+            resolved = original.resolve(strict=True)
+            for ancestor in set(original.parents) | set(resolved.parents):
+                info = ancestor.stat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError('external vhost TLS directory is not root-controlled')
+            info = resolved.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError('external vhost TLS material is not root-controlled')
+            if key == 'private_key' and info.st_mode & 0o077:
+                raise ValueError('external vhost private key must be root-only')
+        except OSError as exc:
+            raise ValueError('external vhost TLS material unavailable') from exc
+
+
+def validate_external_tls_identity(entry):
+    """Validate leaf SAN, validity and matching key; nginx -t alone cannot."""
+    from datetime import datetime, timezone
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+    except ImportError as exc:
+        raise ValueError('python3-cryptography required for external HTTPS identity validation') from exc
+    host = entry['hostname']
+    try:
+        cert = x509.load_pem_x509_certificate(Path(entry['certificate']).read_bytes())
+        key = serialization.load_pem_private_key(Path(entry['private_key']).read_bytes(), password=None)
+        sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        names = sans.value.get_values_for_type(x509.DNSName)
+    except Exception as exc:
+        raise ValueError('external vhost TLS material or DNS SAN invalid for %s' % host) from exc
+    def matches(name):
+        name = name.lower()
+        return name == host or (name.startswith('*.') and
+                               host.split('.', 1)[1] == name[2:])
+    if not any(matches(name) for name in names):
+        raise ValueError('external vhost certificate DNS SAN does not match %s' % host)
+    now = datetime.now(timezone.utc)
+    start = getattr(cert, 'not_valid_before_utc', None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
+    end = getattr(cert, 'not_valid_after_utc', None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
+    if not start <= now < end:
+        raise ValueError('external vhost certificate is outside its validity period for %s' % host)
+    encoding = serialization.Encoding.DER
+    fmt = serialization.PublicFormat.SubjectPublicKeyInfo
+    if cert.public_key().public_bytes(encoding, fmt) != key.public_key().public_bytes(encoding, fmt):
+        raise ValueError('external vhost certificate/private key mismatch for %s' % host)
+
+
+def validate_external_vhost_material(entries, root):
+    """Validate real material; isolated structural fixtures never read live /etc."""
+    base = Path(root).absolute()
+    for entry in entries:
+        if base == Path('/'):
+            validate_external_tls_paths(entry)
+            validate_external_tls_identity(entry)
+        elif all(base in Path(entry[key]).parents for key in ('certificate', 'private_key')):
+            # Live isolated nginx tests use certificates inside their own tree.
+            validate_external_tls_identity(entry)
+
+
+def validate_external_mcp_authority(entries, root):
+    """Reserve configured, pending and active MCP names even before TLS activation."""
+    if not entries:
+        return
+    import sqlite3
+
+    base = Path(root).absolute()
+    db = base / 'var/lib/drlink/drlink.db'
+    state = {}
+    if db.exists():
+        try:
+            conn = sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=5)
+            try:
+                row = conn.execute('SELECT value FROM system_meta WHERE key = ?',
+                                   ('mcp_tls',)).fetchone()
+                state = json.loads(row[0]) if row else {}
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            raise ValueError('external vhost cannot verify MCP TLS intent') from exc
+    if not isinstance(state, dict):
+        raise ValueError('invalid MCP TLS intent')
+    hosts = [state.get('hostname')]
+    pending = state.get('pending_intent')
+    if pending is not None:
+        if not isinstance(pending, dict):
+            raise ValueError('invalid pending MCP TLS intent')
+        hosts.append(pending.get('hostname'))
+    active = base / 'var/lib/drlink/tls/mcp/active/meta.json'
+    if active.exists():
+        try:
+            meta = json.loads(active.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError('invalid active MCP TLS metadata') from exc
+        if not isinstance(meta, dict):
+            raise ValueError('invalid active MCP TLS metadata')
+        hosts.append(meta.get('hostname'))
+    if any(host is not None and not isinstance(host, str) for host in hosts):
+        raise ValueError('invalid MCP TLS hostname')
+    reserved = {host.strip().lower().rstrip('.') for host in hosts if host}
+    if any(entry['hostname'] in reserved for entry in entries):
+        raise ValueError('external vhost hostname conflicts with MCP TLS authority')
+
+
+def external_reserved_roles(root):
+    """Derive extra reserved aliases/ports from the canonical Server config."""
+    import frp_server_config as server_config
+    path = Path(root) / 'etc/drlink/config.json'
+    if not path.is_file():
+        return (), ()
+    cfg = server_config.load_config(path)
+    hosts = (server_config.control_host(cfg), server_config.public_hostname(cfg),
+             server_config.bootstrap_hostname(cfg), server_config.public_url_host(cfg))
+    from frp_infrastructure_ports import infrastructure_ports, tcp_relay_port_range
+    ports = list(infrastructure_ports(cfg))
+    lo, hi = tcp_relay_port_range(cfg)
+    ports.extend(range(lo, hi + 1))
+    for key in ('egress_listen_port', 'allocator_public_port', 'listen_port'):
+        if cfg.get(key):
+            ports.append(_require_port(cfg[key], key))
+    for start, end in (('port_start', 'port_end'),):
+        if cfg.get(start) and cfg.get(end):
+            lo, hi = _require_port(cfg[start], start), _require_port(cfg[end], end)
+            ports.extend(range(lo, hi + 1))
+    return hosts, ports
+
+
+def external_vhost_digest(entries):
+    if not entries:
+        return 'ABSENT'
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def external_vhost_blocks(entries, port):
+    return ''.join("""
+    # Operator-managed HTTPS virtual host, rendered from protected JSON.
+    server {
+        listen %(port)s ssl;
+        server_name %(hostname)s;
+        ssl_certificate %(certificate)s;
+        ssl_certificate_key %(private_key)s;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        location / {
+            proxy_pass http://127.0.0.1:%(backend_port)s;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_read_timeout 3600s;
+            proxy_buffering off;
+        }
+    }
+""" % dict(entry, port=port) for entry in entries)
+
+
 def render_nginx_conf(
     public_host,
     frontend_port,
@@ -227,6 +499,9 @@ def render_nginx_conf(
     acme_webroot='',
     acme_http_port=80,
     acme_http_hostname='',
+    external_root=None,
+    external_reserved_hosts=(),
+    external_reserved_ports=(),
 ):
     host = _require_host(public_host, 'public_host')
     frontend_port = _require_port(frontend_port, 'frontend_port')
@@ -259,6 +534,17 @@ def render_nginx_conf(
     if webroot:
         webroot = _require_abs_path(webroot, 'acme_webroot')
     public_mcp = bool(mcp_host and mcp_cert and mcp_key)
+    external = ''
+    if external_root is not None:
+        entries = load_external_vhosts(
+            external_root, reserved_hosts=(host, mcp_host, challenge_host, *external_reserved_hosts),
+            reserved_ports=(frontend_port, allocator_listen_port, control_listen_port,
+                            mcp_bridge_port, http_port, *external_reserved_ports))
+        validate_external_mcp_authority(entries, external_root)
+        validate_external_vhost_material(entries, external_root)
+        external = external_vhost_blocks(entries, frontend_port)
+        if entries:
+            external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + external_vhost_digest(entries) + '\n' + external
 
     mcp_block = _mcp_location_block(mcp_bridge_port)
     allocator_block = allocator_proxy_locations(allocator_listen_port, ca_cert)
@@ -378,7 +664,7 @@ http {
             return 404;
         }
     }
-%s
+%s%s
 }
 ''' % (
         pid_path,
@@ -398,6 +684,7 @@ http {
         allocator_block,
         control_mcp,
         public_mcp_server,
+        external,
     )
 
 
@@ -457,6 +744,9 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
             allocator_listen_port,
             ca_cert,
         )
+        + _allocator_https_proxy_location(
+            'location = /enroll/compensate', allocator_listen_port, ca_cert,
+        )
         + _allocator_https_proxy_location(management, allocator_listen_port, ca_cert)
     )
 
@@ -470,12 +760,12 @@ def rewrite_listen_for_syntax_check(text, listen_host='127.0.0.1', listen_port=4
     """
     host = _require_host(listen_host, 'syntax_check_listen_host')
     port = _require_port(listen_port, 'syntax_check_listen_port')
-    # Rewrite every SSL listen to unique high ports derived from the base.
-    ssl_ports = []
+    # Preserve virtual hosts sharing the same listener in validation.
+    ssl_ports = {}
 
     def _ssl_sub(match):
-        p = port + len(ssl_ports)
-        ssl_ports.append(p)
+        target = match.group(0).strip()
+        p = ssl_ports.setdefault(target, port + len(ssl_ports))
         return '%slisten %s:%s ssl;' % (match.group(1), host, p)
 
     rewritten = _LISTEN_SSL_RE.sub(_ssl_sub, text)
@@ -593,7 +883,19 @@ def main(argv=None):
     parser.add_argument('--mcp-tls-key', default='')
     parser.add_argument('--acme-webroot', default='')
     parser.add_argument('--acme-http-port', type=int, default=80)
+    parser.add_argument('--external-root', default=None)
+    parser.add_argument('--external-intent-digest', action='store_true')
     args = parser.parse_args(argv)
+    if args.external_intent_digest:
+        if args.external_root is None:
+            parser.error('--external-root is required for external intent validation')
+        roles = external_reserved_roles(args.external_root)
+        entries = load_external_vhosts(
+            args.external_root, reserved_hosts=roles[0], reserved_ports=roles[1])
+        validate_external_mcp_authority(entries, args.external_root)
+        validate_external_vhost_material(entries, args.external_root)
+        print(external_vhost_digest(entries))
+        return
     if args.verify_proxy:
         ok, message = verify_frontend_proxy(
             args.public_host,
@@ -626,6 +928,7 @@ def main(argv=None):
     ]
     if missing:
         parser.error('missing required arguments: %s' % ', '.join(missing))
+    roles = external_reserved_roles(args.external_root) if args.external_root is not None else ((), ())
     write_nginx_conf(
         args.dest,
         public_host=args.public_host,
@@ -643,6 +946,8 @@ def main(argv=None):
         mcp_tls_key=args.mcp_tls_key,
         acme_webroot=args.acme_webroot,
         acme_http_port=args.acme_http_port,
+        external_root=args.external_root,
+        external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
     )
 
 

@@ -2023,13 +2023,10 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Prior-stable upgrade evidence
+# Current-line upgrade evidence
 # ---------------------------------------------------------------------------
-# A-019 is intentionally not executed inside this current-candidate suite.
-# tests/run-v230-to-v240-upgrade-e2e.sh owns destructive v2.3 fixture setup,
-# same-run sanitized golden evidence, backup proof, and v2.4 upgrade proof.
-# run-production-realistic-qualification.sh verifies its clean exact-HEAD
-# canonical evidence before invoking this extended suite.
+# Historical v2.3 upgrade harness is retained for reference, not required.
+# Current-line native receipts are validated by the qualification runner.
 
 # ---------------------------------------------------------------------------
 # Qualification-owned cleanup
@@ -2147,9 +2144,8 @@ main() {
   phase_fixed_tcp_remote_service
   phase_soak
   phase_extended_cleanup
-  # Prior-stable capture is owned by the dedicated A-019 harness. This suite
-  # runs on the current v2.4 candidate and must not attempt a v2.3 capture here.
-  pq_note "A019_GOLDEN_OWNER=tests/run-v230-to-v240-upgrade-e2e.sh"
+  # Do not install or downgrade to the retired baseline.
+  pq_note "LEGACY_V230_UPGRADE_SCOPE=NOT_APPLICABLE"
   pq_note "EXTENDED_FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ) FAILS=$PROD_QUAL_FAILS"
   if [[ "${PROD_QUAL_FAILS:-0}" -gt 0 ]]; then
     exit 1

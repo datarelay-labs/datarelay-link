@@ -49,6 +49,25 @@ broad vendor destination catalogs
 3. Establish automatic first-claim enrollment and preserve downstream authentication, artifact integrity and signed service destinations. The initial unauthenticated execution risk is recorded, not a passed security gate.
 4. Regenerate artifacts, update structural tests, validate native Linux/macOS/Windows, exact-HEAD CI and real external enrollment/service E2E before qualification.
 
+### P0 — Upgrade reliability and backward compatibility (OPEN, Issue #328)
+
+Preserve existing enrolled identities, service references, reservations, CA
+trust, and CLI compatibility; do not replace the product or silently weaken
+trust. The incident-remediation workstream is coordinated in Issue #328.
+
+- UR-01/02: reproduce field failures and unify endpoint role/trust checks.
+- UR-03/04/05: reuse transactional snapshots and authoritative signed Server
+  references; add durable recovery, idempotent versioned migrations, and
+  observed/desired state convergence without guessing ambiguous bindings.
+- UR-06/07: Windows update/run-state failure taxonomy, execution preflight,
+  actionable diagnostics and verified recovery; never change Defender policy.
+- UR-08: isolated Windows native Rust supervisor PoC after the contracts stabilize.
+- UR-09/10: persistent current 2.4-line native update cohorts (v2.3.0 upgrade retired by owner 2026-11-30) and exact-artifact
+  acceptance receipts integrated with the existing release gates. CI success
+  alone does not qualify a release.
+- UR-11: MCP file operations distinguish authorized absence from denied access;
+  preserve authorization, OS account boundaries, path checks, and audit.
+
 ## 2. Phase DL-0 — proven relay foundation
 
 **Status:** Existing foundation; preserve while redesigning control plane.

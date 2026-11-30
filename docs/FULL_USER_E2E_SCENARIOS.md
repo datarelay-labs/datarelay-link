@@ -879,7 +879,7 @@ AI_CLIENTS=
 
 Before testing, capture the exact build identity from every assigned installed product role, not only from Git. Pre-clean/stale installations may be inventoried for preparation evidence, but behavior observed before the exact candidate is pinned is **not current-candidate product evidence** and must not be counted as a product finding. Record it as pre-candidate/stale correlation only.
 
-Except for an explicit prior-stable upgrade precondition such as A-019, no scenario becomes PASS-eligible until its participating Server/Agent runtime source identities match `PRODUCT_SOURCE_HEAD`. After an upgrade scenario reaches the candidate, post-upgrade evidence must also match the same product source.
+Except for an explicit current-line update precondition such as A-019, no scenario becomes PASS-eligible until its participating Server/Agent runtime source identities match `PRODUCT_SOURCE_HEAD`. After an upgrade scenario reaches the candidate, post-upgrade evidence must also match the same product source.
 
 ### 5.1 Host inventory and SSH access resolution (no lab literals in this contract)
 
@@ -1007,7 +1007,7 @@ On systemd hosts, a historical unit name that appears only as `LoadState=not-fou
 
 Dedicated upgrade/restore exceptions must still begin from a known state created or freshly staged for **this run**:
 
-- an A-019 prior-stable upgrade host may contain the supported prior stable product only after the general cleanup gate, installed/staged specifically for the current RUN_ID;
+- an A-019 update host may contain the supported current-line baseline product only after the general cleanup gate, installed/staged specifically for the current RUN_ID;
 - backup/restore/revision scenarios may restore only state created or intentionally captured by the current run unless the scenario explicitly tests migration of a named historical artifact;
 - no host may inherit an unexplained previous RUN_ID, Managed Host identity, endpoint reservation, policy, enrollment, AI credential, Bundle, certificate, or runtime process.
 
@@ -2632,11 +2632,13 @@ After each relevant change, regenerate or inspect:
 
 Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. No extra configuration or inline verifier. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
 
-## A-019 — Prior-stable upgrade to candidate — MANDATORY when an upgrade path is claimed
+## A-019 — Current-line update to candidate — MANDATORY when an upgrade path is claimed
 
-On each applicable real platform, start from the actual currently supported prior stable release and update using only the supported public CLI/install path.
+The owner retired v2.3.0 → 2.4 validation on 2026-11-30. Do not stage v2.3.0 for this scenario.
 
-An empty prior-stable Server is **insufficient** for full PASS. Before upgrade, the prior-stable fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
+On each applicable real platform, start from the actual deployed 2.4 development baseline (see VERSION_POLICY.md) and update using only the supported public CLI/install path.
+
+An empty baseline Server is **insufficient** for full PASS. Before upgrade, the baseline fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
 
 1. preserved identity material (Server and/or enrolled client/Managed Host identity as applicable);
 2. at least one Service/Remote Service or equivalent endpoint reservation;
@@ -2658,7 +2660,7 @@ Verify:
 - reboot after upgrade succeeds;
 - real Remote Access and Internet Access traffic succeeds after upgrade.
 
-If only an empty prior-stable install can be staged, the maximum disposition is `PARTIAL` with `PRIOR_STABLE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
+If only an empty baseline install can be staged, the maximum disposition is `PARTIAL` with `BASELINE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
 

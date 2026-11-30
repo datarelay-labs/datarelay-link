@@ -251,6 +251,25 @@ run_update() {
     "$UPDATE" "$@"
 }
 
+# Even same-version/no-op and --check paths must reject an unknown journal.
+J="$WORKDIR/journal-schema"
+setup_tree "$J" "0.71.0"
+journal="$J/var/lib/drlink/server-update-pending.json"
+printf '{"schema_version":99,"operation":"frp-update","phase":"commit"}\n' >"$journal"
+journal_before="$(file_sha "$journal")"
+binary_before="$(file_sha "$J/usr/local/bin/frps")"
+for args in check apply; do
+  argv=()
+  [[ "$args" != check ]] || argv+=(--check)
+  if run_update "$J" "${argv[@]}" >"$WORKDIR/journal-$args.out" 2>&1; then
+    fail "unknown journal accepted by engine updater"
+  fi
+  grep -q 'JOURNAL_SCHEMA_UNSUPPORTED' "$WORKDIR/journal-$args.out" || fail "unknown journal guidance"
+  [[ "$(file_sha "$journal")" == "$journal_before" ]] || fail "unknown journal overwritten"
+  [[ "$(file_sha "$J/usr/local/bin/frps")" == "$binary_before" ]] || fail "engine changed with unknown journal"
+done
+pass "ENGINE_UPDATE_JOURNAL_PREFLIGHT"
+
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
 setup_tree "$A" "0.71.0"
@@ -442,6 +461,86 @@ grep -q "restart drlink-server" "$F/var/lib/drlink/update-actions.log" || fail "
 pass "CASE F restart/health failure rollback"
 pass "CASE G rollback safety"
 
+# A failed rollback must retain the original commit receipt and snapshot.
+RB="$WORKDIR/rollback-failure-marker"
+setup_tree "$RB" "0.70.0"
+RB_RC=0
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-f" \
+FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.71.0 \
+FRP_UPDATE_HOOK_ROLLBACK_RESTART_FAIL=1 \
+  run_update "$RB" >"$WORKDIR/rollback-failure.out" 2>&1 || RB_RC=$?
+[[ "$RB_RC" -eq 2 ]] || fail "failed rollback exit"
+python3 - "$RB/var/lib/drlink/server-update-pending.json" <<'PYTEST'
+import json, sys
+from pathlib import Path
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record["operation"] == "frp-update"
+assert record["phase"] == "commit"
+assert record["mutation_started"] is True
+assert (Path(record["snapshot_path"]) / "frps").is_file()
+PYTEST
+pass "ENGINE_FAILED_ROLLBACK_RETAINS_JOURNAL"
+
+# Recovery must be explicit and cannot overwrite an unrelated transaction.
+JOURNAL="$RB/var/lib/drlink/server-update-pending.json"
+cp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+if run_update "$RB" --check >"$WORKDIR/recovery-check.out" 2>&1; then
+  fail "pending engine check incorrectly reports normal availability"
+fi
+cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+# Pretend the candidate binary survived but restart/health was never confirmed.
+cp "$WORKDIR/frps-0.71.0-f" "$RB/usr/local/bin/frps"
+BACKUP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$JOURNAL")"
+cp "$BACKUP/frps" "$WORKDIR/recovery-engine.before"
+printf '\n# tampered\n' >>"$BACKUP/frps"
+if run_update "$RB" >"$WORKDIR/recovery-tamper.out" 2>&1; then
+  fail "tampered backup or same-version pending journal accepted"
+fi
+cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.71.0 ]]
+cp "$WORKDIR/recovery-engine.before" "$BACKUP/frps"
+run_update "$RB" >"$WORKDIR/recovery-retry.out" 2>&1 || fail "verified explicit engine recovery"
+grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/recovery-retry.out" || fail "missing recovery result"
+[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.70.0 ]]
+[[ ! -e "$JOURNAL" ]]
+pass "ENGINE_EXPLICIT_RECOVERY_VERIFIES_BACKUP"
+
+# Cross-operation and legacy receipts stay byte-identical; an uncommitted
+# stage can be cleared without downloading or replacing any engine.
+ST="$WORKDIR/engine-stage"
+setup_tree "$ST" "0.70.0"
+ST_MARKER="$ST/var/lib/drlink/server-update-pending.json"
+for record in '{"schema_version":2,"operation":"project-update","phase":"commit"}' '{"operation":"frp-update","phase":"commit"}'; do
+  printf '%s\n' "$record" >"$ST_MARKER"
+  cp "$ST_MARKER" "$WORKDIR/stage-before"
+  if run_update "$ST" >"$WORKDIR/cross-operation.out" 2>&1; then fail "unresolved transaction accepted"; fi
+  cmp "$ST_MARKER" "$WORKDIR/stage-before"
+done
+printf '%s\n' '{"schema_version":2,"operation":"frp-update","phase":"stage","mutation_started":false,"engine_role":"server","previous_version":"0.70.0","candidate_version":"0.71.0"}' >"$ST_MARKER"
+chmod 0600 "$ST_MARKER"
+FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 run_update "$ST" >"$WORKDIR/stage-recovery.out" 2>&1 || { cat "$WORKDIR/stage-recovery.out" >&2; fail "uncommitted stage recovery"; }
+grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/stage-recovery.out"
+[[ ! -e "$ST_MARKER" ]]
+[[ "$(frp_parse_binary_version "$ST/usr/local/bin/frps")" == 0.70.0 ]]
+pass "ENGINE_STAGE_AND_CROSS_OPERATION_RECOVERY"
+
+# Server and Agent share this backup root; retention must preserve any
+# pending receipt even if its snapshot is the oldest directory.
+RET="$WORKDIR/retention"
+setup_tree "$RET" "0.70.0"
+RET_BASE="$RET/var/lib/drlink/backups"
+mkdir -p "$RET_BASE/000-pending" "$RET_BASE/001-current" "$RET_BASE/002-new" "$RET_BASE/003-new"
+RET_MARKER="$RET/var/lib/drlink/client-update-pending.json"
+printf '{"schema_version":2,"operation":"client-frp-update","phase":"commit","snapshot_path":"%s"}\n' "$RET_BASE/000-pending" >"$RET_MARKER"
+FRP_UPDATE_ROOT="$RET" frp_prune_backup_dirs "$RET_BASE" 2 "$RET_BASE/001-current"
+[[ -d "$RET_BASE/000-pending" && -d "$RET_BASE/001-current" ]] || fail "retention removed referenced/current snapshot"
+[[ ! -d "$RET_BASE/002-new" && ! -d "$RET_BASE/003-new" ]] || fail "retention count"
+mkdir "$RET_BASE/003-new"
+printf '%s\n' '{"schema_version":99,"operation":"client-frp-update","phase":"commit"}' >"$RET_MARKER"
+FRP_UPDATE_ROOT="$RET" frp_prune_backup_dirs "$RET_BASE" 1
+[[ -d "$RET_BASE/000-pending" && -d "$RET_BASE/001-current" && -d "$RET_BASE/003-new" ]] || fail "unknown receipt allowed retention deletion"
+pass "BACKUP_RETENTION_PRESERVES_PENDING_RECEIPTS"
+
 # --- CASE J: installer rerun / source regression ---
 grep -q 'migrate_token.py" ensure' "$ROOT/install-server.sh" || fail "CASE J missing token ensure"
 grep -q 'init-registry' "$ROOT/install-server.sh" || fail "CASE J missing registry init"
@@ -498,6 +597,46 @@ EOF
   chmod 600 "$tree/etc/frp/client-state.json"
 }
 
+# A dual-role engine update must serialize with both role authorities.
+LOCKTREE="$WORKDIR/dual-role-locks"
+setup_dual_tree "$LOCKTREE" "0.70.0"
+if command -v flock >/dev/null 2>&1; then
+  exec {HOLD_FD}>>"$LOCKTREE/etc/frp/client-manage.lock"
+  flock -n "$HOLD_FD"
+  for role in client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-lock.out" 2>&1; then
+      fail "dual role engine $role bypassed client lock"
+    fi
+    grep -q 'another Data Relay Link Agent management operation' "$WORKDIR/engine-lock.out" || fail "client lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  exec {HOLD_FD}>>"$LOCKTREE/var/lib/drlink/server-lifecycle.lock"
+  flock -n "$HOLD_FD"
+  for role in server client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-lock.out" 2>&1; then
+      fail "dual role engine $role bypassed server lock"
+    fi
+    grep -q 'another server lifecycle operation' "$WORKDIR/engine-lock.out" || fail "server lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  pass "DUAL_ROLE_ENGINE_LOCK_SERIALIZATION"
+  # The background worker uses a separate stable software-upgrade barrier.
+  # A binary update/recovery must also exclude that worker before snapshots.
+  exec {HOLD_FD}>>"$LOCKTREE/etc/frp/client-software-upgrade.lock"
+  flock -n "$HOLD_FD"
+  for role in client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-worker-lock.out" 2>&1; then
+      fail "engine $role bypassed lifecycle worker barrier"
+    fi
+    grep -q 'Agent lifecycle reconciliation is running' "$WORKDIR/engine-worker-lock.out" || fail "worker lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  pass "ENGINE_LIFECYCLE_WORKER_BARRIER"
+fi
+
 K="$WORKDIR/case-k"
 CLIENT_NOOP="$WORKDIR/client-noop"
 setup_dual_tree "$CLIENT_NOOP" "0.71.0"
@@ -538,6 +677,34 @@ if "frps" not in found or "frpc" not in found:
     raise SystemExit(1)
 PY
 pass "CASE K dual-role update"
+
+PARTIAL="$WORKDIR/dual-partial-commit"
+setup_dual_tree "$PARTIAL" "0.70.0"
+PARTIAL_RC=0
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-dual" \
+FRP_UPDATE_HOOK_NEW_BINARY_FRPC="$WORKDIR/frpc-0.71.0-dual" \
+FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY=1 \
+  run_update "$PARTIAL" >"$WORKDIR/dual-partial.out" 2>&1 || PARTIAL_RC=$?
+[[ "$PARTIAL_RC" -eq 1 ]] || fail "partial commit must return failure"
+[[ "$(frp_parse_binary_version "$PARTIAL/usr/local/bin/frps")" == 0.70.0 ]] || fail "partial commit left frps updated"
+[[ "$(frp_parse_binary_version "$PARTIAL/usr/local/bin/frpc")" == 0.70.0 ]] || fail "partial commit changed frpc"
+[[ ! -f "$PARTIAL/var/lib/drlink/server-update-pending.json" ]] || fail "verified rollback left marker"
+grep -q 'Rollback completed successfully' "$WORKDIR/dual-partial.out" || fail "partial commit rollback not verified"
+pass "DUAL_ROLE_PARTIAL_COMMIT_ROLLBACK"
+
+PAUSED="$WORKDIR/paused-engine-update"
+setup_dual_tree "$PAUSED" "0.70.0"
+rm "$PAUSED/usr/local/bin/frps" "$PAUSED/etc/frp/server_token" "$PAUSED/etc/drlink/config.json"
+printf '%s\n' '{"schema":1,"intent":"paused"}' >"$PAUSED/var/lib/drlink/agent-lifecycle.json"
+cp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
+FRP_UPDATE_TEST_CLIENT_RUNTIME=inactive \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.71.0-dual" \
+  run_update "$PAUSED" --role client >"$WORKDIR/paused-update.out" 2>&1 || fail "paused engine file update"
+[[ "$(frp_parse_binary_version "$PAUSED/usr/local/bin/frpc")" == 0.71.0 ]]
+[[ ! -f "$PAUSED/var/lib/drlink/update-actions.log" ]] || fail "paused engine update started runtime"
+cmp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
+grep -q 'runtime remains inactive' "$WORKDIR/paused-update.out"
+pass "PAUSED_AGENT_ENGINE_UPDATE_PRESERVES_INTENT"
 
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"

@@ -53,6 +53,22 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
     def full_call(self):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
+    def test_pending_apply_prevents_worker_runtime_mutation(self):
+        etc = Path(self.root) / "etc/frp"
+        etc.mkdir(parents=True)
+        pending = etc / "apply-pending.json"
+        for contents in ('{"schema_version":1,"phase":"prepare"}', '{"schema_version":99}', 'not-json'):
+            pending.write_text(contents)
+            with mock.patch.object(lifecycle, "_reconcile_once") as reconcile:
+                result = lifecycle.reconcile_once(self.root)
+                self.assertEqual(result["status"], "DEFERRED")
+                reconcile.assert_not_called()
+            self.assertEqual(pending.read_text(), contents)
+        pending.unlink()
+        with mock.patch.object(lifecycle, "_reconcile_once", return_value={"status": "HEARTBEAT"}) as reconcile:
+            self.assertEqual(lifecycle.reconcile_once(self.root)["status"], "HEARTBEAT")
+            reconcile.assert_called_once_with(self.root)
+
     def test_first_heartbeat_after_failure_runs_full_synchronization(self):
         sync = self.run_cycles([OSError("Server unreachable"), {"reconcile_required": False}])
         self.assertEqual(sync.call_args_list, [self.full_call()])
