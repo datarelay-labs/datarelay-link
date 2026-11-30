@@ -9,14 +9,17 @@ import os
 import pwd
 import re
 import socket
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +32,23 @@ import drlink_v24 as v24  # noqa: E402
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+class CimdMetadataHandler(BaseHTTPRequestHandler):
+    document = b"{}"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):  # noqa: N802
+        if self.path != "/client.json":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(type(self).document)))
+        self.end_headers()
+        self.wfile.write(type(self).document)
 
 
 class RustNativeMcpE2E(unittest.TestCase):
@@ -81,6 +101,30 @@ class RustNativeMcpE2E(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                cimd_port = probe.getsockname()[1]
+            key = Path(root) / "cimd-key.pem"
+            cert = Path(root) / "cimd-cert.pem"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key),
+                 "-out", str(cert), "-days", "1", "-nodes", "-subj", "/CN=cimd.test"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            cimd_handler = type("CimdHandler", (CimdMetadataHandler,), {})
+            cimd_server = ThreadingHTTPServer(("127.0.0.1", cimd_port), cimd_handler)
+            cimd_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            cimd_tls.load_cert_chain(str(cert), str(key))
+            cimd_server.socket = cimd_tls.wrap_socket(cimd_server.socket, server_side=True)
+            cimd_thread = threading.Thread(target=cimd_server.serve_forever, daemon=True)
+            cimd_thread.start()
+            cimd_client_id = f"https://cimd.test:{cimd_port}/client.json"
+            cimd_handler.document = json.dumps({
+                "client_id": cimd_client_id,
+                "redirect_uris": ["http://127.0.0.1:4301/callback"],
+                "client_name": "UMCP scripted CIMD client",
+                "scope": "drlink.ai offline_access",
+            }).encode("utf-8")
             control = str(Path(root) / "mcp-control.sock")
             env = dict(os.environ)
             env.update({
@@ -88,7 +132,8 @@ class RustNativeMcpE2E(unittest.TestCase):
                 "DRLINK_MCP_PORT": str(port),
                 "DRLINK_MCP_ROOT": root,
                 "DRLINK_MCP_CONTROL_SOCKET": control,
-                "DRLINK_MCP_CONTROL_PROGRAM": str(ROOT / "lib/drlink_mcp_control.py"),
+                "DRLINK_MCP_CONTROL_PROGRAM": str(ROOT / "tests/umcp-cimd-control-wrapper.py"),
+                "DRLINK_UMCP_CIMD_TEST_PORT": str(cimd_port),
                 "DRLINK_MCP_SERVER_SELF_ENABLED": "1",
                 "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED": "1",
                 "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED": "1",
@@ -358,6 +403,53 @@ class RustNativeMcpE2E(unittest.TestCase):
                 self.assertEqual(status, 200)
                 status, _ = mcp_call("tools/list", {}, refreshed["access_token"])
                 self.assertEqual(status, 401)
+
+                cimd_verifier = "c" * 43
+                cimd_challenge = base64.urlsafe_b64encode(
+                    hashlib.sha256(cimd_verifier.encode()).digest()
+                ).decode().rstrip("=")
+                cimd_fields = {
+                    "response_type": "code", "client_id": cimd_client_id,
+                    "redirect_uri": "http://127.0.0.1:4301/callback",
+                    "code_challenge": cimd_challenge, "code_challenge_method": "S256",
+                    "resource": resource, "scope": "drlink.ai offline_access", "state": "cimd-flow",
+                }
+                status, _, cimd_page_bytes = open_request(
+                    "/oauth/authorize?" + urllib.parse.urlencode(cimd_fields)
+                )
+                self.assertEqual(status, 200)
+                cimd_page = cimd_page_bytes.decode()
+                cimd_pending = re.search(r"(oap_[A-Za-z0-9_-]+)", cimd_page).group(1)
+                cimd_completion = re.search(r"/oauth/continue\?t=([^&\" ]+)", cimd_page).group(1)
+                plane = ControlPlane(root)
+                try:
+                    approved = plane.approve_oauth_pending(cimd_pending, identity)
+                    self.assertEqual(approved.get("status"), "approved")
+                finally:
+                    plane.close()
+                status, cimd_headers, _ = open_request(
+                    "/oauth/continue?t=" + cimd_completion, redirects=False
+                )
+                self.assertEqual(status, 302)
+                cimd_callback = urllib.parse.urlparse(cimd_headers["Location"])
+                cimd_query = urllib.parse.parse_qs(cimd_callback.query)
+                self.assertEqual(cimd_query["state"], ["cimd-flow"])
+                status, _, cimd_token_body = token_request({
+                    "grant_type": "authorization_code", "code": cimd_query["code"][0],
+                    "redirect_uri": "http://127.0.0.1:4301/callback", "client_id": cimd_client_id,
+                    "code_verifier": cimd_verifier, "resource": resource,
+                })
+                self.assertEqual(status, 200)
+                cimd_token = json.loads(cimd_token_body)["access_token"]
+                status, listed = mcp_call("tools/list", {}, cimd_token)
+                self.assertEqual(status, 200)
+                self.assertGreaterEqual(len(listed["result"]["tools"]), 20)
+                status, cimd_allowed = mcp_call(
+                    "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
+                    cimd_token, "server_read_file",
+                )
+                self.assertEqual(status, 200)
+                self.assertFalse(cimd_allowed["result"].get("isError"))
             finally:
                 proc.terminate()
                 try:
@@ -367,6 +459,9 @@ class RustNativeMcpE2E(unittest.TestCase):
                     proc.wait(timeout=5)
                 if Path(control).exists():
                     self.fail("Rust shutdown left the control socket behind")
+                cimd_server.shutdown()
+                cimd_server.server_close()
+                cimd_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,13 @@ class PythonMcpRetirementTests(unittest.TestCase):
         service = (ROOT / "server/drlink-mcp-bridge.service").read_text()
         self.assertNotIn("server/drlink-mcp-bridge.py", manifest)
         self.assertIn("ExecStart=/usr/local/lib/drlink/drlink-mcp-server", service)
+        preview = (ROOT / "tools/operator-native-mcp-preview.py").read_text(encoding="utf-8")
+        upgrade = (ROOT / "tools/operator-native-mcp-upgrade.py").read_text(encoding="utf-8")
+        domain = (ROOT / "tools/operator-native-mcp-domain.py").read_text(encoding="utf-8")
+        self.assertNotIn("ExecStart=/usr/bin/python3", preview)
+        self.assertIn("drlink-mcp-server", preview)
+        self.assertNotIn("drlink_mcp_bridge\\.py", upgrade)
+        self.assertNotIn("drlink_mcp_bridge\\.py", domain)
 
     def test_public_http_transport_is_absent_from_the_adapter(self):
         self.assertFalse(hasattr(drlink_mcp_bridge, "make_handler"))

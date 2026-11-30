@@ -57,9 +57,8 @@ def installed_release() -> Path:
         raise RuntimeError("Managed root-owned Native MCP Preview unit is missing")
     unit = preview.UNIT.read_text(encoding="utf-8")
     matches = re.findall(
-        r"^ExecStart=/usr/bin/python3 " + re.escape(str(preview.ROOT_INSTALL)) +
-        r"/([0-9a-f]{40})/lib/drlink_mcp_bridge\.py --listen 127\.0\.0\.1 --port " +
-        str(preview.PORT) + r"$", unit, re.M)
+        r"^ExecStart=" + re.escape(str(preview.ROOT_INSTALL)) +
+        r"/([0-9a-f]{40})/" + re.escape(preview.SERVER_RELATIVE.as_posix()) + r"$", unit, re.M)
     if len(matches) != 1:
         raise RuntimeError("Unexpected Native MCP Preview executable")
     path = preview.ROOT_INSTALL / matches[0]

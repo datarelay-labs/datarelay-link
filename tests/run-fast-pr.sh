@@ -177,6 +177,9 @@ echo "=== Native MCP full-control regressions ==="
 python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-server-self.py
+python3 tests/test-mcp-operator-rollout.py
+python3 tests/test-mcp-native-direct-upgrade.py
+python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
 python3 tests/test-mcp-bridge-job-metrics.py
