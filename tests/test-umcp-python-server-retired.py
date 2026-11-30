@@ -24,15 +24,30 @@ class PythonMcpRetirementTests(unittest.TestCase):
         self.assertNotIn("server/drlink-mcp-bridge.py", manifest)
         self.assertIn("ExecStart=/usr/local/lib/drlink/drlink-mcp-server", service)
 
-    def test_public_entrypoint_cannot_start_python_http_server(self):
+    def test_public_http_transport_is_absent_from_the_adapter(self):
+        self.assertFalse(hasattr(drlink_mcp_bridge, "make_handler"))
+        self.assertFalse(hasattr(drlink_mcp_bridge, "ThreadingHTTPServer"))
+        self.assertFalse(hasattr(drlink_mcp_bridge, "HTTPServer"))
+        self.assertFalse(hasattr(drlink_mcp_bridge, "BaseHTTPRequestHandler"))
+        self.assertFalse(hasattr(drlink_mcp_bridge, "oauth_pending_approval_page"))
         tree = ast.parse((ROOT / "lib/drlink_mcp_bridge.py").read_text())
-        funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-        for name in ("serve", "main"):
-            calls = [node for node in ast.walk(funcs[name]) if isinstance(node, ast.Call)]
-            self.assertFalse(any(
-                isinstance(call.func, ast.Name) and call.func.id in {"ThreadingHTTPServer", "_supervise"}
-                for call in calls
-            ), name)
+        names = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+        self.assertFalse(names & {"make_handler", "ThreadingHTTPServer", "_ReusePortServer", "_supervise"})
+        source = (ROOT / "lib/drlink_mcp_bridge.py").read_text(encoding="utf-8")
+        for retired in ("BaseHTTPRequestHandler", "ThreadingMixIn", "from http.server", "oauth_pending_approval_page",
+                        "DRLINK_MCP_WORKERS", "serve(workers="):
+            self.assertNotIn(retired, source)
+
+    def test_ci_uses_rust_contract_instead_of_python_public_suites(self):
+        for relative in ("tests/run-fast-pr.sh", "tests/run-all.sh"):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("tests/test-umcp-rust-server.py", source, relative)
+            for retired in ("test-ai-access-mcp-e2e.py", "test-oauth-redirect-uri-validation.py",
+                            "test-mcp-server-full-control-public.py", "test-mcp-remote-connector-interop.py"):
+                self.assertNotIn(retired, source, (relative, retired))
+        product_docs = (ROOT / "docs/SERVER_NATIVE_MCP.md").read_text(encoding="utf-8")
+        self.assertNotIn("test-ai-access-mcp-e2e.py", product_docs)
+        self.assertNotIn("test-mcp-server-full-control-public.py", product_docs)
 
 
 if __name__ == "__main__":

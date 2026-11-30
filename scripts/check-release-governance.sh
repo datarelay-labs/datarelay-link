@@ -145,7 +145,7 @@ if [[ "$PROJECT_VERSION" == 2.4.* ]]; then
     lib/drlink_ai_agent.py \
     native/drlink-mcp-server/src/main.rs \
     server/drlink-mcp-bridge.service \
-    tests/test-ai-access-mcp-e2e.py
+    tests/test-umcp-rust-server.py
   do
     if [[ ! -f "$req" ]]; then
       echo "missing $req" >&2

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import pwd
 import re
 import socket
 import subprocess
@@ -51,7 +52,13 @@ class RustNativeMcpE2E(unittest.TestCase):
                     (identity,),
                 )
                 plane.conn.commit()
-                v24.set_permission_object(plane, "umcp-host-info", permissions=["host-info"], oneshot=True)
+                v24.set_permission_object(
+                    plane,
+                    "umcp-host-info",
+                    permissions=["host-info", "process-read", "file-read", "file-write",
+                                 "file-upload", "file-download", "command-exec"],
+                    oneshot=True,
+                )
                 v24.set_ai_access_rule(
                     plane,
                     "umcp-self-read-only",
@@ -59,6 +66,7 @@ class RustNativeMcpE2E(unittest.TestCase):
                     source=identity,
                     destination="server:self",
                     permission="umcp-host-info",
+                    paths=[str(Path(root)) + "/**"],
                     enabled=True,
                     oneshot=True,
                 )
@@ -82,6 +90,11 @@ class RustNativeMcpE2E(unittest.TestCase):
                 "DRLINK_MCP_CONTROL_SOCKET": control,
                 "DRLINK_MCP_CONTROL_PROGRAM": str(ROOT / "lib/drlink_mcp_control.py"),
                 "DRLINK_MCP_SERVER_SELF_ENABLED": "1",
+                "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED": "1",
+                "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED": "1",
+                "DRLINK_MCP_SERVER_EXEC_USER": pwd.getpwuid(os.geteuid()).pw_name,
+                "DRLINK_MCP_SERVER_ALLOWED_ROOTS": root,
+                "DRLINK_MCP_SERVER_DEFAULT_CWD": root,
                 "DRLINK_MCP_NATIVE_PUBLIC_URL": "https://umcp-test.example.invalid/mcp",
                 "DRLINK_MCP_RUNTIME": "rust",
                 "DRLINK_MCP_NATIVE_LIBRARY": str(ROOT / "native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so"),
@@ -139,6 +152,40 @@ class RustNativeMcpE2E(unittest.TestCase):
                 )
                 self.assertEqual(status, 403)
 
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    claim = pool.submit(
+                        open_request,
+                        "/agent/v1/claim",
+                        data=b'{"limit":4,"wait_ms":3000}',
+                        headers={"Content-Type": "application/json", "Authorization": "Bearer " + agent_bearer},
+                        method="POST",
+                    )
+                    time.sleep(0.2)
+                    plane = ControlPlane(root)
+                    try:
+                        principal_id = plane.get_principal(identity)["id"]
+                        queued = plane.enqueue_ai_job(
+                            principal_id=principal_id, endpoint_object_id="umcp-agent-endpoint",
+                            client_id=agent_id, capability="host-info", arguments={}, patterns=[], timeout=30,
+                        )
+                    finally:
+                        plane.close()
+                    status, _, held_body = claim.result(timeout=5)
+                self.assertEqual(status, 200)
+                claimed_jobs = json.loads(held_body)["jobs"]
+                self.assertEqual([job["id"] for job in claimed_jobs], [queued])
+                claimed_job = claimed_jobs[0]
+                status, _, _ = open_request(
+                    "/agent/v1/complete",
+                    data=json.dumps({
+                        "id": queued, "claim_token": claimed_job["claim_token"],
+                        "attempt_id": claimed_job["attempt_id"], "result": {"result": "ALLOW"},
+                    }).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer " + agent_bearer},
+                    method="POST",
+                )
+                self.assertEqual(status, 200)
+
                 wrong_origin = {"Origin": "https://evil.example", "Host": "localhost:%d" % port}
                 status, _, _ = open_request("/oauth/token", data=b"", headers=wrong_origin, method="POST")
                 self.assertEqual(status, 403)
@@ -170,6 +217,25 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, allowed = mcp_call("tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server")
                 self.assertEqual(status, 200)
                 self.assertEqual(allowed["result"]["structuredContent"]["target"], "server:self")
+                public_file = str(Path(root) / "rust-public-contract.txt")
+                status, written = mcp_call(
+                    "tools/call",
+                    {"name": "server_write_file", "arguments": {"path": public_file, "content": "rust-native\n"}},
+                    bearer,
+                    "server_write_file",
+                )
+                self.assertEqual(status, 200, written)
+                self.assertFalse(written["result"].get("isError"), written)
+                self.assertEqual(Path(public_file).read_text(encoding="utf-8"), "rust-native\n")
+                status, read = mcp_call(
+                    "tools/call",
+                    {"name": "server_read_file", "arguments": {"path": public_file}},
+                    bearer,
+                    "server_read_file",
+                )
+                self.assertEqual(status, 200, read)
+                self.assertFalse(read["result"].get("isError"), read)
+                self.assertEqual(read["result"]["structuredContent"]["content_b64"], "cnVzdC1uYXRpdmUK")
                 with ThreadPoolExecutor(max_workers=30) as pool:
                     burst = list(pool.map(
                         lambda _: mcp_call(
@@ -183,7 +249,7 @@ class RustNativeMcpE2E(unittest.TestCase):
                     for _, result in burst
                 ), burst)
                 status, denied = mcp_call(
-                    "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
+                    "tools/call", {"name": "server_read_file", "arguments": {"path": "/etc/passwd"}},
                     bearer, "server_read_file",
                 )
                 self.assertEqual(status, 200)

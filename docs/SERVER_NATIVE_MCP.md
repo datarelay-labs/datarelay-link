@@ -90,20 +90,24 @@ Focused source checks:
 
 ```bash
 python3 tests/test-mcp-server-full-control.py
-python3 tests/test-mcp-server-full-control-public.py
 python3 tests/test-mcp-full-control-rollout.py
 bash tests/test-project-file-manifest.sh
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-server-local-executor.py
-python3 tests/test-ai-access-mcp-e2e.py
-python3 tests/test-mcp-remote-connector-interop.py
+python3 tests/test-umcp-python-baseline.py
+python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-umcp-oauth-adapter.py
+cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
+python3 tests/test-umcp-rust-server.py
 ```
 
 The runtime suite includes real temporary Git add/commit/push/clone, file CRUD,
 general commands, prompt/stdin/EOF, output continuation, bounded registry,
 same-group cleanup, account/root opt-in, identity and live-policy denial.
-The public suite exercises authenticated HTTP `tools/list` and `tools/call`;
-internal handlers alone cannot establish discoverability or public dispatch.
+The Rust server suite exercises the authenticated public HTTP `tools/list` and
+`tools/call` endpoints, OAuth DCR/PKCE/token lifecycle, AI Access allow/deny,
+and the isolated Agent claim interface. Python bridge listener tests are retired;
+the Python module remains only as the Control Plane adapter.
 
 Source/loopback tests do not establish actual ChatGPT acceptance. After the
 qualified candidate is deployed, use the genuine existing Native MCP connection

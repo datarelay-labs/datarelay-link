@@ -115,7 +115,8 @@ def _dispatch(bridge, request: dict) -> dict:
             return {"ok": False, "kind": exc.oauth_error, "description": str(exc)}
         except ControlPlaneError as exc:
             return {"ok": False, "kind": "invalid_request", "description": str(exc)}
-        auto = os.environ.get("DRLINK_OAUTH_AUTO_APPROVE") == "1" and bridge.listen_host in ("127.0.0.1", "localhost", "::1")
+        auto = (os.environ.get("DRLINK_OAUTH_AUTO_APPROVE") == "1" and
+                bridge_module.oauth_auto_approval_allowed(peer, source))
         if auto and not pending.get("unbound"):
             try:
                 approved = bridge.plane.approve_oauth_pending(pending["id"], retain_for_browser=False)
