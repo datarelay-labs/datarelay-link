@@ -72,7 +72,6 @@ project usr/local/lib/drlink/drlink_mcp_full_control.py 0644 lib/drlink_mcp_full
 project usr/local/lib/drlink/operator-native-mcp-full-control.py 0700 tools/operator-native-mcp-full-control.py python
 project usr/local/lib/drlink/drlink_mcp_tls.py 0644 lib/drlink_mcp_tls.py python
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python
-project usr/local/lib/drlink/drlink-mcp-bridge.py 0755 server/drlink-mcp-bridge.py python
 project usr/local/lib/drlink/frp_infrastructure_ports.py 0644 lib/frp_infrastructure_ports.py python
 project usr/local/lib/drlink/frp_ctl_repl.py 0644 lib/frp_ctl_repl.py python
 project usr/local/lib/drlink/frp_machine_id.py 0644 lib/frp_machine_id.py python

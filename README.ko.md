@@ -275,8 +275,7 @@ Apple Silicon macOS Agent 패키지에 target별 Rust library가 포함됩니다
 native runner의 build, provenance, runtime 선택, egress/MCP adapter 테스트를 통과했고,
 Apple Silicon은 runtime 발견, process lifecycle, client-port 및 artifact 검증을 통과했습니다.
 정확한 artifact HEAD `b4e9fd2f`의 `tests/run-fast-pr.sh`는 `FAST_PR=PASS`이고,
-해당 PR CI와 Codex 검토에서는 major finding이 없었습니다. MCP rollback은 `DRLINK_MCP_RUNTIME=python`이며, `auto`는 library가 없으면 Python으로
-돌아가고 명시적 `rust` 선택은 library 부재 시 서비스 초기화를 fail-closed 합니다.
+Rust Native MCP Server가 유일한 공개 MCP listener이며 Python public listener/launcher와 Python transport rollback은 제거되었습니다. Python Control Plane adapter는 Rust 서버의 인증된 로컬 인터페이스로 유지됩니다. `DRLINK_MCP_RUNTIME`은 이 adapter가 사용하는 내부 네이티브 process/output helper 선택이며 공개 서버 전환 설정이 아닙니다.
 R3에서는 Python이 시작한 Linux/macOS Agent 및 Server executor 자식 프로세스의
 stdout/stderr pipe를 Rust가 poll하고 읽습니다. macOS는 timeout/retry drain 호출 사이에 유지되는 kqueue process-exit watcher로
 종료를 관찰하고, Linux는 waitid를 사용합니다. Apple Silicon 재검증에서 정상 EOF와 descendant-held-pipe retry가 통과했습니다. process 시작,

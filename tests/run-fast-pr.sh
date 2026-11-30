@@ -12,6 +12,7 @@ git ls-files -z '*.sh' | xargs -0 -r -n 1 bash -n --
 echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 python3 tests/test-umcp-python-baseline.py
+python3 tests/test-umcp-python-server-retired.py
 
 echo "=== pinned Rust runtime regression ==="
 cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml

@@ -2606,33 +2606,17 @@ def _supervise(host, port, root, count) -> None:
 
 
 def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
-    count = _worker_count(os.environ.get("DRLINK_MCP_WORKERS", "1") if workers is None else workers)
-    if count > 1:
-        _supervise(host, int(port), root, count)
-        return
-    # Production bridge never starts Server-local Managed Host impersonation loops.
-    bridge = MCPBridge(root=root, auto_agents=False)
-    bridge.listen_host = host
-    bridge.listen_port = int(port)
-    httpd = ThreadingHTTPServer((host, int(port)), make_handler(bridge))
-    httpd._drlink_native_accept = bridge._dispatch_admission.accept
-    httpd.serve_forever()
+    del host, port, root, workers
+    raise RuntimeError(
+        "the Python MCP public transport has been retired; run the Rust native MCP server"
+    )
 
 
 def main(argv=None):
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Data Relay Link MCP Bridge")
-    parser.add_argument("--listen", default=os.environ.get("DRLINK_MCP_LISTEN", DEFAULT_LISTEN))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("DRLINK_MCP_PORT", DEFAULT_PORT)))
-    parser.add_argument(
-        "--workers",
-        type=str,
-        default=os.environ.get("DRLINK_MCP_WORKERS", "1"),
-        help="Bridge worker processes (1..32 or opt-in auto; default 1)",
+    del argv
+    raise SystemExit(
+        "the Python MCP public transport has been retired; run the Rust native MCP server"
     )
-    args = parser.parse_args(argv)
-    serve(args.listen, args.port, workers=args.workers)
 
 
 if __name__ == "__main__":

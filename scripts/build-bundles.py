@@ -110,7 +110,6 @@ files=[
  'server/drlink-egress.service',
  'server/drlink-tcp-egress.service',
  'server/drlink-frontend.service',
- 'server/drlink-mcp-bridge.py',
  'server/drlink-mcp-bridge.service',
  'server/drlink-mcp-server',
  'lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server',
