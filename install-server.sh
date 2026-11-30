@@ -1660,6 +1660,7 @@ PY
     --pid-path "${run_dir}/frontend/nginx.pid" \
     --error-log stderr \
     --temp-root "$temp_root" \
+    --external-root "$(frp_server_fs /)" \
     ${mcp_host:+--mcp-tls-hostname "$mcp_host"} \
     ${mcp_cert:+--mcp-tls-cert "$mcp_cert"} \
     ${mcp_key:+--mcp-tls-key "$mcp_key"} \
@@ -2862,7 +2863,15 @@ PY
     "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
     "$(frp_server_fs /etc/systemd/system/drlink-mcp-tls-renew.timer)"
   if frp_mode_is_single443; then
-    write_frontend_config "$frontend_conf"
+    local frontend_candidate
+    frontend_candidate="$(mktemp)"
+    if ! write_frontend_config "$frontend_candidate" || ! frp_frontend_validate_config "$frontend_candidate" ||
+        ! frp_atomic_install "$frontend_candidate" "$frontend_conf" 0600; then
+      rm -f "$frontend_candidate"
+      frp_server_fail_after_mutation STAGING_FAILED "frontend configuration invalid; previous frontend preserved."
+      return 1
+    fi
+    rm -f "$frontend_candidate"
     write_frontend_unit "$unit_frontend"
   else
     rm -f "$unit_frontend" "$frontend_conf"

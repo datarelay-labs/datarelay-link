@@ -616,12 +616,156 @@ def test_live_management_routes_through_frontend():
                 proc.wait(timeout=5)
 
 
+def test_external_vhosts_live_and_validation():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import copy
+    import drlink_mcp_tls
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'external-vhost-ok')
+        def log_message(self, *args):
+            pass
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        host, external_host = 'relay.example.test', 'external.example.test'
+        pki = frp_pki.ensure_pki(str(base / 'etc/drlink/pki'), host)
+        external_pki = frp_pki.ensure_pki(str(base / 'external-pki'), external_host)
+        backend = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = Thread(target=backend.serve_forever, daemon=True)
+        thread.start()
+        frontend_port = free_port()
+        config = {'deployment_mode': 'single443', 'public_host': host,
+                  'frp_control_public_port': frontend_port, 'frp_control_listen_port': 7000,
+                  'allocator_listen_port': 6099, 'public_hostname': 'published.example.test',
+                  'bootstrap_hostname': 'bootstrap.example.test',
+                  'port_start': 6000, 'port_end': 6098}
+        (base / 'etc/drlink/config.json').write_text(json.dumps(config))
+        manifest = base / frp_frontend.EXTERNAL_VHOST_REL
+        entry = {'hostname': external_host, 'certificate': external_pki['server_crt'],
+                 'private_key': external_pki['server_key'], 'backend_port': backend.server_port}
+        doc = {'schema_version': 1, 'vhosts': [entry]}
+        def write(value):
+            manifest.write_text(json.dumps(value))
+            manifest.chmod(0o600)
+        dest = base / 'etc/drlink/frontend.conf'
+        temp = base / 'var/lib/drlink/nginx'
+        for name in ('body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'):
+            (temp / name).mkdir(parents=True, exist_ok=True)
+        (base / 'run/drlink/frontend').mkdir(parents=True)
+        def render():
+            roles = frp_frontend.external_reserved_roles(base)
+            return frp_frontend.render_nginx_conf(
+                public_host=host, frontend_port=frontend_port, allocator_listen_port=6099,
+                control_listen_port=7000, ca_cert=pki['ca_crt'], server_cert=pki['server_crt'],
+                server_key=pki['server_key'], pid_path=str(base / 'run/drlink/frontend/nginx.pid'),
+                temp_root=str(temp), external_root=base,
+                external_reserved_hosts=roles[0], external_reserved_ports=roles[1])
+        proc = None
+        try:
+            clean = render()
+            assert external_host not in clean
+            write(doc)
+            original = render()
+            assert original.count('server_name ' + external_host + ';') == 1
+            assert original.index('server_name ' + host + ';') < original.index('server_name ' + external_host + ';')
+            assert original == render() == render()
+            for patch in (
+                {'hostname': host}, {'hostname': 'published.example.test'},
+                {'hostname': 'bootstrap.example.test'}, {'hostname': '*.example.test'},
+                {'hostname': 'bad.example.test;'}, {'backend_port': 6103},
+                {'backend_port': 6004}, {'backend_port': 6201},
+                {'certificate': '/tmp/evil;include'}, {'default_server': True},
+            ):
+                invalid = copy.deepcopy(doc)
+                invalid['vhosts'][0].update(patch)
+                write(invalid)
+                try:
+                    render()
+                except ValueError:
+                    pass
+                else:
+                    fail('invalid external vhost accepted', patch)
+            write({'schema_version': 1, 'vhosts': [entry, entry]})
+            try:
+                render()
+            except ValueError:
+                pass
+            else:
+                fail('duplicate external vhost accepted')
+            write(doc)
+            manifest.chmod(0o666)
+            try:
+                render()
+            except ValueError:
+                pass
+            else:
+                fail('writable external vhost configuration accepted')
+            manifest.unlink()
+            alternate = base / 'alternate.json'
+            alternate.write_text(json.dumps(doc))
+            alternate.chmod(0o600)
+            manifest.symlink_to(alternate)
+            try:
+                render()
+            except ValueError:
+                pass
+            else:
+                fail('external vhost symlink accepted')
+            manifest.unlink()
+            write(doc)
+            dest.write_text(original)
+            if not nginx_bin():
+                print('SKIP EXTERNAL_VHOST_LIVE: nginx unavailable')
+                return
+            # Actual TLS lifecycle re-render uses the same protected intent.
+            snapshot = drlink_mcp_tls.refresh_frontend_config(base)
+            assert dest.read_text() == original
+            assert snapshot['previous'] == original.encode()
+            write({'schema_version': 1, 'vhosts': [dict(entry, hostname=host)]})
+            try:
+                drlink_mcp_tls.refresh_frontend_config(base)
+            except drlink_mcp_tls.McpTlsError:
+                pass
+            else:
+                fail('invalid re-render accepted')
+            assert dest.read_text() == original
+            write(doc)
+            proc = subprocess.Popen([nginx_bin(), '-c', str(dest)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result = frp_doctor.https_loopback_get(external_host, frontend_port, '/', external_pki['ca_crt'], timeout=1)
+                if result.get('ok'):
+                    break
+                time.sleep(0.05)
+            else:
+                fail('external HTTPS unavailable', result)
+            assert result['body'] == b'external-vhost-ok'
+            # Different independent trust roots: cross-validation must fail.
+            wrong = frp_doctor.https_loopback_get(external_host, frontend_port, '/', pki['ca_crt'], timeout=1)
+            assert not wrong.get('ok')
+            with socket.create_connection(('127.0.0.1', frontend_port), timeout=2) as raw:
+                with ssl.create_default_context(cafile=pki['ca_crt']).wrap_socket(raw, server_hostname=host):
+                    pass
+            pass_('EXTERNAL_VHOST_LIVE_SNI_AND_TLS_RERENDER')
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            backend.shutdown()
+            backend.server_close()
+            thread.join(timeout=2)
+
+
 def main():
     test_backend_identity_ip_and_dns()
     test_502_html_is_not_a_ca()
     test_doctor_frontend_502_fails_overall()
     test_live_frontend_proxy()
     test_live_management_routes_through_frontend()
+    test_external_vhosts_live_and_validation()
     print()
     print('FRONTEND_PROXY_TEST=PASS')
 

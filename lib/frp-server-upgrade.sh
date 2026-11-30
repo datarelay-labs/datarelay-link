@@ -1560,6 +1560,30 @@ frp_server_apply_project_upgrade() {
     update_needed=1
   fi
 
+  # Operator intent is not part of the product bundle hash. Validate it
+  # read-only even for a same-source update; changed or removed intent
+  # requires frontend convergence through the normal snapshot transaction.
+  if frp_server_upgrade_is_single443; then
+    local external_path external_live external_digest rendered_digest
+    external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
+    external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
+    if [[ -e "$external_path" || -L "$external_path" ]] ||
+        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+      if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+          --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
+        echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
+        echo "State mutation             : NO"
+        frp_emit_failure_class STAGING_FAILED
+        return 1
+      fi
+      rendered_digest="$(sed -n 's/^[[:space:]]*# DRLINK_EXTERNAL_VHOST_SHA256=//p' "$external_live" 2>/dev/null || true)"
+      rendered_digest="${rendered_digest:-ABSENT}"
+      if [[ "$external_digest" != "$rendered_digest" ]]; then
+        update_needed=1
+      fi
+    fi
+  fi
+
   if [[ "$check_only" == "1" ]]; then
     if [[ "$update_needed" == "0" ]]; then
       echo "Update                    : not needed"

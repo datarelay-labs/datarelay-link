@@ -130,6 +130,9 @@ mkdir -p "$OUTDIR"
 chmod 755 "$OUTDIR"
 export FRP_DEPLOY_TEST_ROOT="$TREE"
 
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
+chmod 600 "$TREE/etc/drlink/frontend-external-vhosts.json"
+EXT_BACKUP_HASH="$(sha256sum "$TREE/etc/drlink/frontend-external-vhosts.json" | awk '{print $1}')"
 BACKUP_STDOUT="$WORKDIR/backup.stdout"
 python3 "$ROOT/tools/frp-backup" "$BACKUP" >"$BACKUP_STDOUT" \
   || fail "backup creation"
@@ -171,6 +174,7 @@ grep -q 'missing required file' "$WORKDIR/missing.stderr" || fail "missing-file 
 pass "RESTORE_MISSING_FILE_REJECTED"
 
 seed_state "$TREE" mutated
+printf '%s\n' '{"schema_version":1,"vhosts":[{"hostname":"changed.example.test","certificate":"/etc/cert.pem","private_key":"/etc/key.pem","backend_port":18544}]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
 printf 'stale\n' >"$TREE/etc/drlink/frontend.conf"
 RESTORE_STDOUT="$WORKDIR/restore.stdout"
 python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" \
@@ -212,6 +216,8 @@ if grep -qE 'token-original-super-secret|private note|original-enrollment' "$RES
 fi
 find "$TREE/var/lib/drlink/backups" -name 'pre-restore-*.tar.gz' -type f \
   | grep -q . || fail "pre-restore snapshot missing"
+[[ "$(sha256sum "$TREE/etc/drlink/frontend-external-vhosts.json" | awk '{print $1}')" == "$EXT_BACKUP_HASH" ]] || fail "external frontend intent restore"
+[[ "$(mode_of "$TREE/etc/drlink/frontend-external-vhosts.json")" == "0o600" ]] || fail "external frontend intent permissions"
 pass "RESTORE_EXACT_STATE_PERMISSIONS_NO_SECRET_LEAK"
 pass "AUDIT_INCLUDED_IN_BACKUP_RESTORE"
 

@@ -57,6 +57,7 @@ REQUIRED = tuple(
 )
 OPTIONAL_FILES = (
     "etc/drlink/frontend.conf",
+    "etc/drlink/frontend-external-vhosts.json",
     "var/lib/drlink/mgmt-nonces.json",
     "var/lib/drlink/nginx-ownership",
     *_STATE_PATHS.backup_optional_files(),

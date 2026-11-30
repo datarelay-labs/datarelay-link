@@ -134,6 +134,7 @@ generated var/lib/drlink/nginx-ownership - - none
 binary usr/local/bin/frps - - none
 version etc/drlink/version - - none
 protected etc/frp/server_token - - none
+protected etc/drlink/frontend-external-vhosts.json - - none
 protected var/lib/drlink/registry.json - - none
 protected var/lib/drlink/runtime/client-inventory.json - - none
 protected var/lib/drlink/access-control.json - - none

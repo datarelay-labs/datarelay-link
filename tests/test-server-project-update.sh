@@ -996,6 +996,51 @@ grep -q "PROJECT_VERSION=${PROJECT_VERSION}" "$OAUTH/etc/drlink/version" ||
   fail "version written before runtime convergence"
 pass "PROJECT_UPDATE_MCP_FRONTEND_RUNTIME_CONVERGENCE"
 
+# Operator extensions remain independent of generated nginx configuration.
+EXT="$WORKDIR/external-vhost"
+setup_tree "$EXT"
+cat >"$EXT/etc/drlink/frontend-external-vhosts.json" <<'JSON'
+{"schema_version":1,"vhosts":[{"hostname":"external.example.test","certificate":"/etc/letsencrypt/live/external.example.test/fullchain.pem","private_key":"/etc/letsencrypt/live/external.example.test/privkey.pem","backend_port":18544}]}
+JSON
+chmod 600 "$EXT/etc/drlink/frontend-external-vhosts.json"
+EXT_MANIFEST_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+for attempt in 1 2; do
+  port=18544
+  if [[ "$attempt" == 2 ]]; then
+    # Same source/bundle but changed independent operator intent must converge.
+    port=18545
+    sed -i 's/18544/18545/' "$EXT/etc/drlink/frontend-external-vhosts.json"
+    EXT_MANIFEST_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+    run_local "$EXT" --check >"$WORKDIR/ext-check.out" || fail "external drift check"
+    grep -q 'Update *: available' "$WORKDIR/ext-check.out" || fail "external drift not detected"
+    grep -q 'proxy_pass http://127.0.0.1:18544;' "$EXT/etc/drlink/frontend.conf" || fail "check changed config"
+  fi
+  run_local "$EXT" >"$WORKDIR/ext-$attempt.out" || fail "external vhost update $attempt"
+  grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf" || fail "external vhost lost"
+  grep -q "proxy_pass http://127.0.0.1:$port;" "$EXT/etc/drlink/frontend.conf" || fail "external backend lost"
+  [[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$EXT_MANIFEST_HASH" ]] || fail "operator extension changed"
+done
+EXT_CONF_HASH="$(sha "$EXT/etc/drlink/frontend.conf")"
+# An invalid extension cannot replace the last known good generated config.
+python3 - "$EXT/etc/drlink/frontend-external-vhosts.json" <<'PYTEST'
+import json, sys
+from pathlib import Path
+p=Path(sys.argv[1]); doc=json.loads(p.read_text()); doc['vhosts'][0]['hostname']='server.example'; p.write_text(json.dumps(doc))
+PYTEST
+BAD_EXT_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+if run_local "$EXT" >"$WORKDIR/ext-invalid.out" 2>&1; then
+  fail "invalid external extension accepted"
+fi
+[[ "$(sha "$EXT/etc/drlink/frontend.conf")" == "$EXT_CONF_HASH" ]] || fail "last good external config not preserved"
+[[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$BAD_EXT_HASH" ]] || fail "operator intent overwritten"
+# Explicit empty manifest removes the independent extension; no stale block.
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$EXT/etc/drlink/frontend-external-vhosts.json"
+run_local "$EXT" >"$WORKDIR/ext-remove.out" || fail "external vhost removal"
+if grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf"; then
+  fail "removed external vhost remains"
+fi
+pass "PROJECT_UPDATE_EXTERNAL_VHOST_TWO_UPGRADES_AND_INVALID_ROLLBACK"
+
 RB_OAUTH="$WORKDIR/oauth-runtime-rollback"
 setup_tree "$RB_OAUTH"
 seed_stale_oauth_runtime "$RB_OAUTH"

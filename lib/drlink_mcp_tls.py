@@ -1326,23 +1326,28 @@ def refresh_frontend_config(root, *, enabled: bool = True,
     meta = json.loads(active_meta.read_text()) if enabled and active_meta.is_file() else {}
     host = str(meta.get('hostname') or '')
     port = int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)
-    rendered = frontend.render_nginx_conf(
-        public_host=server_config.control_host(cfg), frontend_port=port,
-        allocator_listen_port=int(cfg.get('allocator_listen_port') or frontend.DEFAULT_ALLOCATOR_LISTEN_PORT),
-        control_listen_port=int(cfg.get('frp_control_listen_port') or frontend.DEFAULT_BACKEND_CONTROL_PORT),
-        ca_cert=local_path(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt'),
-        server_cert=local_path(cfg.get('tls_server_cert') or '/etc/drlink/pki/server.crt'),
-        server_key=local_path(cfg.get('tls_server_key') or '/etc/drlink/pki/server.key'),
-        pid_path=str(base / 'run/drlink/frontend/nginx.pid'),
-        temp_root=str(base / 'var/lib/drlink/nginx'),
-        mcp_tls_hostname=host,
-        mcp_tls_cert=str(active / 'fullchain.pem') if enabled and meta else '',
-        mcp_tls_key=str(active / 'privkey.pem') if enabled and meta else '',
-        acme_webroot=str(acme_webroot(base)) if (
-            meta.get('mode') == MODE_AUTO_ACME or acme_challenge_hostname
-        ) else '',
-        acme_http_hostname=acme_challenge_hostname or '',
-    )
+    try:
+        roles = frontend.external_reserved_roles(base)
+        rendered = frontend.render_nginx_conf(
+            public_host=server_config.control_host(cfg), frontend_port=port,
+            allocator_listen_port=int(cfg.get('allocator_listen_port') or frontend.DEFAULT_ALLOCATOR_LISTEN_PORT),
+            control_listen_port=int(cfg.get('frp_control_listen_port') or frontend.DEFAULT_BACKEND_CONTROL_PORT),
+            ca_cert=local_path(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt'),
+            server_cert=local_path(cfg.get('tls_server_cert') or '/etc/drlink/pki/server.crt'),
+            server_key=local_path(cfg.get('tls_server_key') or '/etc/drlink/pki/server.key'),
+            pid_path=str(base / 'run/drlink/frontend/nginx.pid'),
+            temp_root=str(base / 'var/lib/drlink/nginx'),
+            mcp_tls_hostname=host,
+            mcp_tls_cert=str(active / 'fullchain.pem') if enabled and meta else '',
+            mcp_tls_key=str(active / 'privkey.pem') if enabled and meta else '',
+            acme_webroot=str(acme_webroot(base)) if (
+                meta.get('mode') == MODE_AUTO_ACME or acme_challenge_hostname
+            ) else '',
+            acme_http_hostname=acme_challenge_hostname or '',
+            external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
+        )
+    except (OSError, ValueError) as exc:
+        raise McpTlsError(str(exc), failure_class='PROXY_CONFIG_INVALID') from exc
     nginx = shutil.which('nginx')
     if not nginx:
         raise McpTlsError('nginx is required to validate certificate routing', failure_class='PROXY_CONFIG_INVALID')

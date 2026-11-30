@@ -307,6 +307,51 @@ digest). That digest is not a substitute for SHA256SUMS verification.
 - Server project tools: use `drlink system update product` rollback / restore from backup (implementation: `frp-project-update`).
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
+## Operator-managed HTTPS virtual hosts (single-443)
+
+The generated `/etc/drlink/frontend.conf` is not an operator configuration
+surface. To opt in to sharing the existing HTTPS listener with a local HTTP
+application, use a root-owned, mode 0600 regular file
+`/etc/drlink/frontend-external-vhosts.json`:
+
+```json
+{
+  "schema_version": 1,
+  "vhosts": [
+    {
+      "hostname": "app.example.com",
+      "certificate": "/etc/letsencrypt/live/app.example.com/fullchain.pem",
+      "private_key": "/etc/letsencrypt/live/app.example.com/privkey.pem",
+      "backend_port": 18544
+    }
+  ]
+}
+```
+
+Each entry has exactly those fields. The hostname must be a distinct exact
+lower-case DNS name, not a wildcard or a DRLink endpoint/alias. The backend
+is HTTP on loopback only and may not use reserved DRLink ports or pools.
+No arbitrary nginx directives, include files, listener overrides or
+default-server selections are supported. Root-controlled certificate/key
+paths (including Certbot live symlinks) must exist; external private keys
+remain root-only. Back up the external application's certificates and backend
+separately. DRLink does not issue/renew external certificates or manage that
+application's lifecycle.
+
+During migration, translate the existing external vhost into this JSON
+contract and preserve a private backup of the old generated config. Do not
+copy arbitrary nginx text into the product renderer. Use the supported Server
+product update/reconfigure path in an approved maintenance window to regenerate
+and validate the frontend (same-version update detects changed intent); verify each hostname with its normal CA and test
+real backend traffic. Invalid or conflicting intent refuses activation and
+retains the previous generated config. Installer, product update and MCP TLS
+regeneration use the same renderer; product rollback leaves operator intent
+untouched. Server backup includes the JSON; restore applies it when present
+and preserves a local opt-in when an older backup lacks it. A restored external
+certificate path must be provisioned before starting the frontend. An empty
+vhosts list explicitly removes the extension on regeneration. Do not edit the
+generated config or disable certificate verification as a recovery shortcut.
+
 ## Current-line upgrade suite
 
 Owner decision (2026-11-30): v2.3.0 to v2.4.0 qualification is not required.
