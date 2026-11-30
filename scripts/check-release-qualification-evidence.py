@@ -64,6 +64,8 @@ def public_mcp_endpoint_error(value: object) -> str | None:
     return None
 
 
+# Owner scope 2026-11-30: qualify the deployed 2.4 development line, not v2.3.0.
+NATIVE_UPGRADE_BASELINE_HEAD = "c97f35eb62d75c2269a18754402a90af0ca0eb97"
 NATIVE_UPGRADE_ARTIFACTS = {
     "linux": "bootstrap-client.sh",
     "windows": "bootstrap-client.ps1",
@@ -94,10 +96,10 @@ def validate_native_upgrade(doc: object, head: str, root: Path, receipt_root: Pa
     try:
         manifest = json.loads((root / "release-manifest.json").read_text(encoding="utf-8"))
         prior = json.loads(subprocess.check_output(
-            ["git", "-C", str(root), "show", "v2.3.0:release-manifest.json"], text=True
+            ["git", "-C", str(root), "show", NATIVE_UPGRADE_BASELINE_HEAD + ":release-manifest.json"], text=True
         ))
         prior_head = subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "v2.3.0^{commit}"], text=True
+            ["git", "-C", str(root), "rev-parse", NATIVE_UPGRADE_BASELINE_HEAD + "^{commit}"], text=True
         ).strip()
     except (OSError, ValueError, subprocess.CalledProcessError, KeyError) as exc:
         return [f"native Agent upgrade manifest/baseline unavailable: {exc}"]
@@ -107,7 +109,7 @@ def validate_native_upgrade(doc: object, head: str, root: Path, receipt_root: Pa
         errors.append("native Agent upgrade candidate manifest source_head invalid")
     for field, want in {
         "candidate_head": head, "end_head": head, "source_head": source,
-        "baseline_head": prior_head, "baseline_version": "2.3.0",
+        "baseline_head": prior_head, "baseline_version": "2.4.0",
         "candidate_version": manifest.get("project_version"),
         "execution_mode": "NATIVE_INSTALLED", "final_status": "PASS",
     }.items():
@@ -132,7 +134,8 @@ def validate_native_upgrade(doc: object, head: str, root: Path, receipt_root: Pa
         else:
             hosts.add(host)
         for field, want in {
-            "installed_before_version": "2.3.0",
+            "installed_before_version": "2.4.0",
+            "installed_before_source_head": prior["source_head"],
             "installed_after_version": manifest.get("project_version"),
             "installed_after_source_head": source,
             "baseline_artifact_sha256": prior["artifacts"][artifact]["sha256"],
@@ -201,7 +204,6 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
         f"{pass_name}_HEAD": head,
         "END_HEAD": head,
         "HEAD_UNCHANGED": "YES",
-        "UPGRADE_V230_TO_V240": "PASS",
         "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
         pass_name: "PASS",
     }

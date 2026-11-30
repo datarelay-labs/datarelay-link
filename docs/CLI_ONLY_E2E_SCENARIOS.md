@@ -1203,11 +1203,13 @@ After each relevant change, regenerate or inspect:
 Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. No extra configuration or inline verifier. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
 
 
-## A-019 — Prior-stable upgrade to candidate — MANDATORY when an upgrade path is claimed
+## A-019 — Current-line update to candidate — MANDATORY when an upgrade path is claimed
 
-On each applicable real platform, start from the actual currently supported prior stable release and update using only the supported public CLI/install path.
+The owner retired v2.3.0 → 2.4 validation on 2026-11-30. Do not stage v2.3.0 for this scenario.
 
-An empty prior-stable Server is **insufficient** for full PASS. Before upgrade, the prior-stable fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
+On each applicable real platform, start from the actual deployed 2.4 development baseline (see VERSION_POLICY.md) and update using only the supported public CLI/install path.
+
+An empty baseline Server is **insufficient** for full PASS. Before upgrade, the baseline fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
 
 1. preserved identity material (Server and/or enrolled client/Managed Host identity as applicable);
 2. at least one Service/Remote Service or equivalent endpoint reservation;
@@ -1229,7 +1231,7 @@ Verify:
 - reboot after upgrade succeeds;
 - real Remote Access and Internet Access traffic succeeds after upgrade.
 
-If only an empty prior-stable install can be staged, the maximum disposition is `PARTIAL` with `PRIOR_STABLE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
+If only an empty baseline install can be staged, the maximum disposition is `PARTIAL` with `BASELINE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
 
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment

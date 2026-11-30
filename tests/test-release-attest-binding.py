@@ -573,13 +573,13 @@ def test_release_qualification_evidence_binding() -> None:
     qualification = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(qualification)
     current = json.loads((ROOT / "release-manifest.json").read_text())
-    prior = json.loads(git(ROOT, "show", "v2.3.0:release-manifest.json"))
+    prior = json.loads(git(ROOT, "show", qualification.NATIVE_UPGRADE_BASELINE_HEAD + ":release-manifest.json"))
     # Synthetic evidence tests the validator, not native deployment readiness.
     fixture_receipt = b"unit-test fixture only"
     cohort = {
         "schema_version": 1, "candidate_head": head, "end_head": head,
-        "source_head": current["source_head"], "baseline_head": git(ROOT, "rev-parse", "v2.3.0^{commit}"),
-        "baseline_version": "2.3.0", "candidate_version": current["project_version"],
+        "source_head": current["source_head"], "baseline_head": qualification.NATIVE_UPGRADE_BASELINE_HEAD,
+        "baseline_version": "2.4.0", "candidate_version": current["project_version"],
         "execution_mode": "NATIVE_INSTALLED", "final_status": "PASS",
         "worktree_clean_start": True, "worktree_clean_end": True, "release_target_qualified": True,
         "agents": {},
@@ -592,7 +592,8 @@ def test_release_qualification_evidence_binding() -> None:
             cases += qualification.NATIVE_UPGRADE_WINDOWS_CASES
         cohort["agents"][platform] = {
             "host_identity_sha256": hashlib.sha256(platform.encode()).hexdigest(),
-            "installed_before_version": "2.3.0",
+            "installed_before_version": "2.4.0",
+            "installed_before_source_head": prior["source_head"],
             "installed_after_version": current["project_version"],
             "installed_after_source_head": current["source_head"],
             "baseline_artifact_sha256": prior["artifacts"][artifact]["sha256"],
@@ -614,7 +615,6 @@ def test_release_qualification_evidence_binding() -> None:
                 f"{pass_name}_HEAD": head,
                 "END_HEAD": head,
                 "HEAD_UNCHANGED": "YES",
-                "UPGRADE_V230_TO_V240": "PASS",
                 "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
                 "FUNCTIONAL_FULL_MATRIX": "PASS",
                 "RUN_ALL": "PASS",
@@ -685,6 +685,8 @@ def test_release_qualification_evidence_binding() -> None:
         # Required native cohort must be present in both bound summaries.
         for mutation in (
             lambda d: d.pop("native_agent_upgrade"),
+            lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"),
+            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40),
             lambda d: d["native_agent_upgrade"]["agents"].pop("macos"),
             lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"),
             lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64),

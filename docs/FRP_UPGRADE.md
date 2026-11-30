@@ -307,27 +307,19 @@ digest). That digest is not a substitute for SHA256SUMS verification.
 - Server project tools: use `drlink system update product` rollback / restore from backup (implementation: `frp-project-update`).
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
-## Future release upgrade suite (from v2.3.0 prior-stable baseline)
+## Current-line upgrade suite
 
-The documented stable baseline is immutable tag `v2.3.0`. `v2.2.1` remains an
-older published release for historical and rollback evidence. `v2.3.1` was not
-manufactured and is not an upgrade baseline. Do not exclude a prior-stable
-upgrade gate from a final PASS.
-
-Use the dedicated live A-019 harness
-`tests/run-v230-to-v240-upgrade-e2e.sh`. It installs immutable `v2.3.0`,
-creates meaningful non-empty prior-stable state, captures a same-run sanitized
-golden fingerprint, creates and restore-proves a v2.3 backup, and then upgrades
-that exact fixture to the v2.4 candidate. The backup archive remains lab-only
-and is never committed. A successful run from a clean worktree on the explicitly
-qualified release target publishes ignored canonical evidence at
-`e2e-reports/release-qualification/a019-v230-to-v240.json`; PASS1/PASS2 reject
-missing, dirty, non-release-target, stale-HEAD, or incomplete A-019 evidence
-before destructive production-realistic qualification begins.
+Owner decision (2026-11-30): v2.3.0 to v2.4.0 qualification is not required.
+The old live harness and immutable tag remain historical evidence only; do
+not reinstall or downgrade hosts to run it. Use the deployed 2.4 development
+artifact commit `c97f35eb62d75c2269a18754402a90af0ca0eb97` as the current regression baseline.
+Test actual supported update paths with nonempty state on authorized native
+test hosts and exact candidate artifacts. Existing failure/recovery, rollback,
+backup and state-preservation requirements remain in force.
 
 ### Scenarios (EVERY next release)
 
-1. **v2.3.0 → next** server project upgrade, then each OS client upgrade.
+1. **Current 2.4 development baseline → candidate** server project upgrade, then each OS client upgrade.
 2. **Mixed-version rolling**: new server + old clients; upgrade one client at a time.
 3. **Upgrade under traffic**: continuous SSH/HTTP/Egress during server and client upgrades; measure downtime and reconnect.
 4. **Interrupted / bad upgrade**: network loss, download failure, process kill, bad artifact, health-check failure → safe rollback; old version usable; state preserved.
@@ -344,5 +336,5 @@ ports unchanged
 services unchanged
 groups/tags unchanged
 Access unchanged
-no v2.4-only Egress state invented as v2.3 input
+no fabricated baseline state or altered trust
 ```

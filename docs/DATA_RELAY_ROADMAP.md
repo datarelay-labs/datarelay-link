@@ -62,7 +62,7 @@ trust. The incident-remediation workstream is coordinated in Issue #328.
 - UR-06/07: Windows update/run-state failure taxonomy, execution preflight,
   actionable diagnostics and verified recovery; never change Defender policy.
 - UR-08: isolated Windows native Rust supervisor PoC after the contracts stabilize.
-- UR-09/10: persistent previous-version native upgrade cohorts and exact-artifact
+- UR-09/10: persistent current 2.4-line native update cohorts (v2.3.0 upgrade retired by owner 2026-11-30) and exact-artifact
   acceptance receipts integrated with the existing release gates. CI success
   alone does not qualify a release.
 - UR-11: MCP file operations distinguish authorized absence from denied access;

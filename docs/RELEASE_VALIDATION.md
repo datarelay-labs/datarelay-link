@@ -504,8 +504,9 @@ Use this order for v2.4 release closure. **Product-quality convergence comes bef
 8. Execute A-019 and remaining release-specific qualification.
 
 A-019 additionally requires a retained native installed Agent upgrade cohort
-on Linux, Windows and macOS. Use the immutable v2.3.0 installer baseline and
-the exact candidate manifest artifacts. Before starting the existing PASS1
+on Linux, Windows and macOS. Use the deployed 2.4 development artifact commit
+`c97f35eb62d75c2269a18754402a90af0ca0eb97` and the exact candidate manifest artifacts.
+The unused v2.3.0 upgrade lane is retired by the owner (2026-11-30); it is not a release prerequisite. Before starting the existing PASS1
 qualification, retain the native ledger at
 `e2e-reports/release-qualification/native-agent-upgrade.json` (or set
 `FRP_E2E_NATIVE_AGENT_UPGRADE_EVIDENCE`). Each platform records installed
@@ -520,7 +521,7 @@ The existing qualification runner validates the receipt bytes before the
 matrix, embeds the validated cohort and digest into both PASS summaries,
 and the release attestation checks exact candidate binding. This is an
 additional requirement within A-019, not a replacement for the existing
-Server migration or full user E2E gates. A validated ledger does not by itself
+current-line Server update or full user E2E gates. A validated ledger does not by itself
 authenticate the source of test observations; protected owner review remains
 required.
 
