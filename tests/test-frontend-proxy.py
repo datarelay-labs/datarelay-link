@@ -616,6 +616,48 @@ def test_live_management_routes_through_frontend():
                 proc.wait(timeout=5)
 
 
+def test_external_certificate_validity_and_wildcards():
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key_path = base / 'key.pem'
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                             serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()))
+        key_path.chmod(0o600)
+        cert_path = base / 'cert.pem'
+        now = datetime.now(timezone.utc)
+        cn = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'external.example.test')])
+        for san, host, start, end, allowed in (
+            ('*.example.test', 'external.example.test', -1, 1, True),
+            ('*.example.test', 'nested.external.example.test', -1, 1, False),
+            ('*.example.test', 'example.test', -1, 1, False),
+            ('external.example.test', 'external.example.test', -3, -1, False),
+            ('external.example.test', 'external.example.test', 1, 3, False),
+            ('EXTERNAL.example.test', 'external.example.test', -1, 1, True),
+        ):
+            cert = (x509.CertificateBuilder().subject_name(cn).issuer_name(cn)
+                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(now + timedelta(days=start))
+                    .not_valid_after(now + timedelta(days=end))
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName(san)]), critical=False)
+                    .sign(key, hashes.SHA256()))
+            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            entry = {'hostname': host, 'certificate': str(cert_path), 'private_key': str(key_path)}
+            try:
+                frp_frontend.validate_external_tls_identity(entry)
+            except ValueError:
+                assert not allowed, (san, host, start, end)
+            else:
+                assert allowed, (san, host, start, end)
+        pass_('EXTERNAL_CERT_WILDCARD_AND_VALIDITY')
+
+
 def test_external_vhosts_live_and_validation():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -672,6 +714,50 @@ def test_external_vhosts_live_and_validation():
             assert original.count('server_name ' + external_host + ';') == 1
             assert original.index('server_name ' + host + ';') < original.index('server_name ' + external_host + ';')
             assert original == render() == render()
+            # A configured but not yet active MCP name is still reserved.
+            import sqlite3
+            db = base / 'var/lib/drlink/drlink.db'
+            with sqlite3.connect(str(db)) as conn:
+                conn.execute('CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT)')
+                conn.execute('INSERT INTO system_meta VALUES (?, ?)',
+                             ('mcp_tls', json.dumps({'hostname': external_host, 'mode': 'PRIVATE_CA'})))
+            try:
+                render()
+            except ValueError:
+                pass
+            else:
+                fail('configured inactive MCP hostname accepted as external vhost')
+            with sqlite3.connect(str(db)) as conn:
+                conn.execute('UPDATE system_meta SET value=? WHERE key=?',
+                             (json.dumps({'hostname': 'mcp.example.test',
+                                          'pending_intent': {'hostname': external_host}}), 'mcp_tls'))
+            try:
+                frp_frontend.main(['--external-root', str(base), '--external-intent-digest'])
+            except ValueError:
+                pass
+            else:
+                fail('pending MCP hostname accepted during same-version check')
+            with sqlite3.connect(str(db)) as conn:
+                conn.execute('DELETE FROM system_meta')
+            active = base / 'var/lib/drlink/tls/mcp/active/meta.json'
+            active.parent.mkdir(parents=True)
+            active.write_text(json.dumps({'hostname': external_host}))
+            try:
+                render()
+            except ValueError:
+                pass
+            else:
+                fail('active MCP hostname accepted as external vhost')
+            active.unlink()
+            # The same-version check must validate material, not only JSON digest.
+            write({'schema_version': 1, 'vhosts': [dict(entry, hostname='wrong.example.test')]})
+            try:
+                frp_frontend.main(['--external-root', str(base), '--external-intent-digest'])
+            except ValueError:
+                pass
+            else:
+                fail('wrong certificate SAN accepted during same-version check')
+            write(doc)
             for patch in (
                 {'hostname': host}, {'hostname': 'published.example.test'},
                 {'hostname': 'bootstrap.example.test'}, {'hostname': '*.example.test'},
@@ -769,6 +855,7 @@ def main():
     test_doctor_frontend_502_fails_overall()
     test_live_frontend_proxy()
     test_live_management_routes_through_frontend()
+    test_external_certificate_validity_and_wildcards()
     test_external_vhosts_live_and_validation()
     print()
     print('FRONTEND_PROXY_TEST=PASS')

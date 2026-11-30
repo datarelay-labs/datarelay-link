@@ -1184,30 +1184,8 @@ def validate_restore_external_frontend(root: Path, extracted: Path) -> None:
         entries = frontend.load_external_vhosts(
             source, reserved_hosts=roles[0], reserved_ports=roles[1])
         if entries:
-            # The candidate DB and certificate metadata, not live state,
-            # determine the MCP hostname(s) after restore.
-            conn = _open_sqlite_readonly(payload / CONTROL_DB_REL)
-            try:
-                row = conn.execute("SELECT value FROM system_meta WHERE key = ?",
-                                   ("mcp_tls",)).fetchone()
-                mcp_state = json.loads(row[0]) if row else {}
-            finally:
-                conn.close()
-            if not isinstance(mcp_state, dict):
-                raise ValueError("invalid restored MCP TLS intent")
-            mcp_hosts = [mcp_state.get("hostname")]
-            pending = mcp_state.get("pending_intent")
-            if isinstance(pending, dict):
-                mcp_hosts.append(pending.get("hostname"))
-            active = payload / "var/lib/drlink/tls/mcp/active/meta.json"
-            if active.is_file():
-                meta = json.loads(active.read_text())
-                if not isinstance(meta, dict):
-                    raise ValueError("invalid restored active MCP TLS metadata")
-                mcp_hosts.append(meta.get("hostname"))
-            reserved = {str(host).lower().rstrip(".") for host in mcp_hosts if host}
-            if any(entry["hostname"] in reserved for entry in entries):
-                raise ValueError("external vhost hostname conflicts with restored MCP TLS authority")
+            # The candidate DB and certificate metadata determine the restored roles.
+            frontend.validate_external_mcp_authority(entries, payload)
             # A backup's certificates are not external application material.
             # Verify the actual destination references before any state write.
             frontend.validate_external_vhost_material(entries, root)

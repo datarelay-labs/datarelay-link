@@ -382,6 +382,50 @@ def validate_external_vhost_material(entries, root):
             validate_external_tls_identity(entry)
 
 
+def validate_external_mcp_authority(entries, root):
+    """Reserve configured, pending and active MCP names even before TLS activation."""
+    if not entries:
+        return
+    import sqlite3
+
+    base = Path(root).absolute()
+    db = base / 'var/lib/drlink/drlink.db'
+    state = {}
+    if db.exists():
+        try:
+            conn = sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=5)
+            try:
+                row = conn.execute('SELECT value FROM system_meta WHERE key = ?',
+                                   ('mcp_tls',)).fetchone()
+                state = json.loads(row[0]) if row else {}
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            raise ValueError('external vhost cannot verify MCP TLS intent') from exc
+    if not isinstance(state, dict):
+        raise ValueError('invalid MCP TLS intent')
+    hosts = [state.get('hostname')]
+    pending = state.get('pending_intent')
+    if pending is not None:
+        if not isinstance(pending, dict):
+            raise ValueError('invalid pending MCP TLS intent')
+        hosts.append(pending.get('hostname'))
+    active = base / 'var/lib/drlink/tls/mcp/active/meta.json'
+    if active.exists():
+        try:
+            meta = json.loads(active.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError('invalid active MCP TLS metadata') from exc
+        if not isinstance(meta, dict):
+            raise ValueError('invalid active MCP TLS metadata')
+        hosts.append(meta.get('hostname'))
+    if any(host is not None and not isinstance(host, str) for host in hosts):
+        raise ValueError('invalid MCP TLS hostname')
+    reserved = {host.strip().lower().rstrip('.') for host in hosts if host}
+    if any(entry['hostname'] in reserved for entry in entries):
+        raise ValueError('external vhost hostname conflicts with MCP TLS authority')
+
+
 def external_reserved_roles(root):
     """Derive extra reserved aliases/ports from the canonical Server config."""
     import frp_server_config as server_config
@@ -496,6 +540,7 @@ def render_nginx_conf(
             external_root, reserved_hosts=(host, mcp_host, challenge_host, *external_reserved_hosts),
             reserved_ports=(frontend_port, allocator_listen_port, control_listen_port,
                             mcp_bridge_port, http_port, *external_reserved_ports))
+        validate_external_mcp_authority(entries, external_root)
         validate_external_vhost_material(entries, external_root)
         external = external_vhost_blocks(entries, frontend_port)
         if entries:
@@ -842,8 +887,11 @@ def main(argv=None):
         if args.external_root is None:
             parser.error('--external-root is required for external intent validation')
         roles = external_reserved_roles(args.external_root)
-        print(external_vhost_digest(load_external_vhosts(
-            args.external_root, reserved_hosts=roles[0], reserved_ports=roles[1])))
+        entries = load_external_vhosts(
+            args.external_root, reserved_hosts=roles[0], reserved_ports=roles[1])
+        validate_external_mcp_authority(entries, args.external_root)
+        validate_external_vhost_material(entries, args.external_root)
+        print(external_vhost_digest(entries))
         return
     if args.verify_proxy:
         ok, message = verify_frontend_proxy(
