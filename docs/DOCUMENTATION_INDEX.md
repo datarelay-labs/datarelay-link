@@ -36,6 +36,7 @@ The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained i
 | Exhaustive direct CLI audit | `CLI_EXHAUSTIVE_AUDIT.md` |
 | Exhaustive AI-assisted command audit | `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md` |
 | Internal control-plane architecture | `CONTROL_PLANE_ARCHITECTURE.md` |
+| Rust-native public MCP migration and four-client acceptance | [DL-9 UMCP-1–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) (planned; not an installed support claim) |
 
 ## Operator lifecycle documents
 
@@ -45,7 +46,7 @@ The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained i
 | Upgrade / release channels | `UPGRADE.md` |
 | Remote Service + Remote Access operation | `REMOTE_ACCESS.md` |
 | MCP Server Settings / AI Access | `AI_ACCESS_MCP.md` |
-| Native Server-self MCP (v2.4, optional/unqualified candidate) | `SERVER_NATIVE_MCP.md` |
+| Native Server-self execution (optional for Managed Host-only use; qualification separate) | `SERVER_NATIVE_MCP.md` |
 | Troubleshooting | `TROUBLESHOOTING.md` |
 | Zero-Touch design and acceptance | `ZERO_TOUCH_REGRESSION_CONTROL.md` |
 | Deployment topology | `DEPLOYMENT_MODES.md` |

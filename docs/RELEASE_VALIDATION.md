@@ -296,7 +296,7 @@ Do not treat legacy SSE-only behavior as the target if current clients support m
 
 For each client claimed supported, record exact product/version and transport/auth method.
 
-Target matrix:
+Existing baseline and target matrix (historical SDK PASS applies only to its recorded candidate; not a current UMCP result):
 
 ```text
 MCP_SPEC_VERSION=2026-07-28
@@ -312,7 +312,7 @@ Other clients=OUT_OF_SCOPE for Universal MCP workstream
 Official SDK E2E=PASS (HTTPS /mcp through product frontend in tests)
 ```
 
-The Universal MCP candidate additionally requires UMCP-6/7 evidence for all four named clients, protocol and tool parity, legacy-path retirement, and state-preserving upgrade/rollback as defined in the [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). The existing ChatGPT owner/UI protected release gate remains mandatory. Real ChatGPT owner/UI acceptance is retained as JSON evidence. By default the
+The Universal MCP candidate additionally requires UMCP-6/7 evidence for all four named clients, protocol and tool parity, legacy-path retirement, and state-preserving upgrade/rollback as defined in the [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Retain one exact-candidate result per client (client/version/surface, negotiated protocol and transport, authentication flow, public endpoint, source and artifact digests, timestamps, allow/deny and lifecycle receipts, upgrade/reconnect results). Record PASS/FAIL/BLOCKED/NOT_RUN independently; a shared SDK fixture, ISOC client result or another client's PASS cannot populate a missing row. The existing ChatGPT owner/UI protected release gate remains mandatory. Real ChatGPT owner/UI acceptance is retained as JSON evidence. By default the
 qualification harness reads `e2e-reports/chatgpt-owner-acceptance.json`; an
 external evidence path may be supplied with `FRP_E2E_CHATGPT_OWNER_EVIDENCE`.
 The evidence is valid only when it binds all of the following to the candidate
@@ -448,7 +448,7 @@ process cleanup
 OS account/sudo boundary
 read-only role with exec=false
 policy change affects next invocation
-running command not implicitly killed by policy edit
+unrelated policy edit does not implicitly kill running command; tracked native Server job cancellation on effective grant/account loss is verified separately
 ```
 
 ## 20. MCP file transfer Real E2E

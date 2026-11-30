@@ -76,7 +76,7 @@ Canonical sentence for network policy timing:
 
 > **Policy changes apply immediately to new connections.**
 
-For AI operations, each new MCP tool invocation is authorized against the current policy revision. A policy edit does not implicitly kill a command that was already running.
+For AI operations, each new MCP tool invocation is authorized against the current policy revision. An unrelated policy edit does not implicitly kill a command that was already running; loss of a tracked native Server job's effective grant follows the native execution cancellation contract.
 
 ## 3. Product planes
 
@@ -942,7 +942,7 @@ Canonical rule:
 
 > **Policy changes apply immediately to new operations.**
 
-A long-running tool operation already authorized is not implicitly terminated by a later policy edit unless an explicit cancellation mechanism is invoked.
+A long-running operation is not terminated solely because an unrelated policy edit occurs. Tracked native Server jobs must be cancelled upon loss of effective grant/account eligibility under [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md); subsequent calls reauthorize. Managed Host operations retain their existing cancellation/lifecycle contract. This is an authorization boundary, not a general OS process sandbox.
 
 ## 42. AI audit
 

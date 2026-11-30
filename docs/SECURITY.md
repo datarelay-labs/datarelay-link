@@ -408,7 +408,7 @@ For file operations, store path, byte count/direction, result, and rule attribut
 
 A new MCP tool call sees current policy.
 
-A command already running is not implicitly killed by a later policy edit unless the operator invokes an explicit cancellation mechanism.
+A previously authorized operation is not terminated solely by an unrelated policy edit. For tracked native Server jobs, loss of the effective grant or account eligibility requires cancellation and denies subsequent input/poll/stop access under the current native execution contract (see [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md)); explicit cancellation and the existing Managed Host lifecycle remain distinct. Never reuse a stale authorization decision for a new invocation.
 
 ## 26. Audit integrity
 
