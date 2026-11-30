@@ -1195,6 +1195,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         "syncedAt": utc_now_iso(),
     }
     if machine_id is not None:
+        payload["publicationVersionCAS"] = 1
         # Read-only projection of this authenticated host's existing bindings.
         # Include unresolved rows too, so an Agent cannot guess a replacement
         # for an existing publication with an incomplete reference.
@@ -1402,6 +1403,29 @@ def _mutate_publication(plane, auth, *args, **kwargs):
         return plane._mutate(*args, **kwargs)
 
 
+def _parse_expected_publication_version(value):
+    # Explicit absence differs from an omitted compatibility condition.
+    if not isinstance(value, dict) or set(value) != {"id", "generation"}:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: expected publication id and generation")
+    ident, generation = value["id"], value["generation"]
+    if ident is None and generation is None:
+        return value
+    if not isinstance(ident, str) or not ident or type(generation) is not int or generation < 1:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: invalid publication identity or generation")
+    return value
+
+
+def _check_expected_publication_version(expected, pub):
+    if expected is None:
+        return  # old Agent wire compatibility
+    actual = {"id": pub["id"], "generation": int(pub["row_version"])} if pub is not None else {"id": None, "generation": None}
+    if expected != actual:
+        raise MgmtSyncError(
+            "PUBLICATION_CONFLICT: Remote Service changed since the Agent observed it. "
+            "Review the current Server publication before retrying. No changes were applied."
+        )
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
     name = str(body.get("name") or "").strip()
@@ -1412,6 +1436,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     pool_class = str(body.get("pool_class") or "normal").strip().lower()
     preserve = body.get("preserve_endpoint_port")
     runtime_verified = bool(body.get("runtime_verified", False))
+    expected_version = (_parse_expected_publication_version(body["expected_publication_version"])
+                        if "expected_publication_version" in body else None)
     if not name or not destination or not service:
         raise MgmtSyncError("Remote Service name, destination, and service are required")
 
@@ -1470,6 +1496,12 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
     def write():
         nonlocal endpoint_port, proxy_id, publication, status, reason
+        if expected_version is not None:
+            current = plane.conn.execute(
+                "SELECT id,row_version FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                (client["id"], name),
+            ).fetchone()
+            _check_expected_publication_version(expected_version, current)
         # The initial dependency lookup happens before BEGIN IMMEDIATE. A public
         # Server deletion/edit can commit before this Agent publication acquires
         # the write lock. Re-resolve under the same transaction as the insert,
@@ -1786,7 +1818,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
 
 def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
-                                 expected_publication: Optional[dict] = None) -> dict:
+                                 expected_publication: Optional[dict] = None,
+                                 expected_version: Optional[dict] = None) -> dict:
     machine_id = auth.machine_id
     client = _require_managed_host(plane, machine_id)
     if expected_publication is not None and (
@@ -1804,8 +1837,11 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
             (client["id"], name),
         ).fetchone()
+        # An already absent service is an idempotent delete. An existing
+        # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
@@ -2356,8 +2392,11 @@ def handle_allocator_http(
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
+            expected_version = (_parse_expected_publication_version(data["expected_publication_version"])
+                                if "expected_publication_version" in data else None)
             result = server_delete_remote_service(plane, auth, name,
-                                                 expected_publication=data.get("expected_publication"))
+                                                 expected_publication=data.get("expected_publication"),
+                                                 expected_version=expected_version)
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/ai-jobs/claim":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}

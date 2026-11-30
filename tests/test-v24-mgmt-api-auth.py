@@ -681,6 +681,45 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self.server.current_revision(), before)
         self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
 
+    def test_publication_compare_and_set_rejects_stale_offline_writes(self):
+        url = self.base + "/v1/remote-services"
+        def write(expected, enabled=True):
+            body = json.loads(self._create_body("cas-rs", enabled=enabled))
+            body["expected_publication_version"] = expected
+            return mgmt._request_json("POST", url, body, root=self.agent_tmp)
+        def version(result):
+            return {"id": result["publication_id"], "generation": result["publication_generation"]}
+        absent = {"id": None, "generation": None}
+        first = write(absent)
+        current = write(version(first), enabled=False)
+        before = self._snapshot()
+        for stale in (absent, version(first), {"id": "different", "generation": current["publication_generation"]}):
+            with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+                write(stale)
+            self.assertEqual(self._snapshot(), before)
+        for invalid in (None, {}, {"id": current["publication_id"], "generation": True}, {"id": None, "generation": 1}):
+            with self.assertRaisesRegex(mgmt.MgmtSyncError, "INVALID_PUBLICATION_VERSION"):
+                write(invalid)
+            self.assertEqual(self._snapshot(), before)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url + "/cas-rs",
+                               {"expected_publication_version": version(first)}, root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        self.assertFalse(self.server.conn.execute("SELECT enabled FROM published_services WHERE id=?", (current["publication_id"],)).fetchone()[0])
+        self.assertEqual(write(version(current), enabled=False)["publication_generation"], current["publication_generation"])
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["publicationVersionCAS"], 1)
+        result = mgmt._request_json("DELETE", url + "/cas-rs",
+                                    {"expected_publication_version": version(current)}, root=self.agent_tmp)
+        self.assertEqual(result["status"], "DELETED")
+        recreated = write(absent)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url + "/cas-rs",
+                               {"expected_publication_version": version(current)}, root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
+
     def test_stale_publication_generation_cannot_verify_rebound_service(self):
         v24.set_service_object(self.server, "alternate-ssh", type="tcp", port=2222, oneshot=True)
         def publish(service, port):
