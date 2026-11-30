@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import time
@@ -121,6 +122,41 @@ def inject(point_name):
 
 
 def main():
+    # A hard process exit after the SQLite commit must leave a journal that a
+    # fresh allocator process can reconcile. Exceptions are not equivalent to
+    # process loss because they still run Python cleanup/finally blocks.
+    if hasattr(os, "fork"):
+        env = Env()
+        try:
+            eid, secret = env.add_enrollment("c" * 16, "secret-" + "c" * 16)
+            ticket_path = env.add_bootstrap_ticket(eid)
+            key = env.root / "identity.key"
+            pub = env.root / "identity.pub"
+            MOD.MGMT.generate_keypair(key, pub)
+            pub_pem = pub.read_text(encoding="utf-8")
+            operation_id = "c0123456789abcdef0123456789abcde"
+            child = os.fork()
+            if child == 0:
+                def hard_exit_after_sqlite(point):
+                    if point == "AFTER_SQLITE_COMMIT":
+                        os._exit(86)
+                MOD._test_enrollment_failure_point = hard_exit_after_sqlite
+                env.enroll("machine-process-loss", eid, secret,
+                           pubkey=pub_pem, operation_id=operation_id)
+                os._exit(87)
+            _, status = os.waitpid(child, 0)
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 86, status
+            env.allocator = MOD.Allocator(str(env.cfg))
+            code, result = env.enroll("machine-process-loss", eid, secret,
+                                      pubkey=pub_pem, operation_id=operation_id)
+            assert code == 200, result
+            assert json.loads(ticket_path.read_text())["completed_at"]
+            assert not env.allocator.enrollment_transaction_path(eid).exists()
+            assert "machine-process-loss" in (env.load_registry().get("clients") or {})
+            print("ENROLLMENT_HARD_PROCESS_EXIT_AFTER_SQLITE_RECOVERS=PASS")
+        finally:
+            env.cleanup()
+
     # AFTER_REGISTRY_COMMIT → full rollback (unused enrollment, no client)
     env = Env()
     try:
