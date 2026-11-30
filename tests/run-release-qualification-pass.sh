@@ -63,6 +63,8 @@ required = {
     pass_name + "_HEAD": head,
     "END_HEAD": head,
     "HEAD_UNCHANGED": "YES",
+    "UPGRADE_V230_TO_V240": "PASS",
+    "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
     pass_name: "PASS",
 }
 for key, want in required.items():

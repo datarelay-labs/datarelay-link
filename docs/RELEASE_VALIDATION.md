@@ -502,6 +502,28 @@ Use this order for v2.4 release closure. **Product-quality convergence comes bef
 6. Rerun every exhaustive contract invalidated by those fixes. Product/CLI/documentation changes require a fresh CLI Feature/Scenario reconciliation; behavior/runtime/platform changes require a fresh Full User E2E. If either exhaustive contract finds another defect, return to the applicable remediation/rerun step. **Repeat this loop until both latest complete runs have zero new and zero unresolved in-scope product defects/actionable usability findings.**
 7. Only after product-quality convergence, freeze one final candidate and run the final exact-HEAD confirmation set: CLI Feature/Scenario reconciliation on the frozen content, then Full User E2E PASS1 and PASS2 on the unchanged final HEAD.
 8. Execute A-019 and remaining release-specific qualification.
+
+A-019 additionally requires a retained native installed Agent upgrade cohort
+on Linux, Windows and macOS. Use the immutable v2.3.0 installer baseline and
+the exact candidate manifest artifacts. Before starting the existing PASS1
+qualification, retain the native ledger at
+`e2e-reports/release-qualification/native-agent-upgrade.json` (or set
+`FRP_E2E_NATIVE_AGENT_UPGRADE_EVIDENCE`). Each platform records installed
+versions/source identity, artifact SHA256, distinct host identity digest,
+before/after digests of normalized identity, service bindings, reservations,
+CA trust and permissions, actual boot identity change, and retained scenario
+receipts. The validator's `NATIVE_UPGRADE_COMMON_CASES` and
+`NATIVE_UPGRADE_WINDOWS_CASES` define required scenarios. Each receipt has
+status PASS, a relative path and SHA256; keep the original sanitized command,
+runtime and traffic evidence beside the ledger. No fixture/CI substitution.
+The existing qualification runner validates the receipt bytes before the
+matrix, embeds the validated cohort and digest into both PASS summaries,
+and the release attestation checks exact candidate binding. This is an
+additional requirement within A-019, not a replacement for the existing
+Server migration or full user E2E gates. A validated ledger does not by itself
+authenticate the source of test observations; protected owner review remains
+required.
+
 9. Run final exact-head CI and automated regression, SBOM, artifact, provenance, governance, attestation, and protected-approval gates.
 10. Perform final release audit, then merge/tag/publish only if every required gate is green.
 

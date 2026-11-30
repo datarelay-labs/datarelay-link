@@ -118,6 +118,19 @@ else
   exit 1
 fi
 
+# Extend A-019 with native Agent cohort receipts on the same candidate.
+# Missing or fixture-only evidence cannot become deployment qualification.
+NATIVE_UPGRADE_EVIDENCE="${FRP_E2E_NATIVE_AGENT_UPGRADE_EVIDENCE:-$ROOT/e2e-reports/release-qualification/native-agent-upgrade.json}"
+if python3 "$ROOT/scripts/check-release-qualification-evidence.py" --root "$ROOT" \
+    --native-upgrade-evidence "$NATIVE_UPGRADE_EVIDENCE" \
+    --validated-output "$OUT/native-agent-upgrade.json" >"$OUT/native-agent-upgrade.log" 2>&1; then
+  pq_gate UPGRADE_NATIVE_AGENT_COHORT PASS
+else
+  cat "$OUT/native-agent-upgrade.log" >&2
+  pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED
+  exit 1
+fi
+
 # --- Precheck ---
 # Fail closed before the matrix, macOS retry, fleet rebuild, reboot, or any
 # other destructive path. A failed host precheck must not be ignored.
@@ -488,6 +501,14 @@ doc = {
     "evidence_paths": evidence,
     "final_status": gates.get(pass_name, "UNKNOWN"),
 }
+cohort_path = out / "native-agent-upgrade.json"
+if cohort_path.is_file():
+    import hashlib
+    cohort = json.loads(cohort_path.read_text(encoding="utf-8"))
+    doc["native_agent_upgrade"] = cohort
+    doc["native_agent_upgrade_sha256"] = hashlib.sha256(
+        (json.dumps(cohort, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    ).hexdigest()
 (out / "summary.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 }

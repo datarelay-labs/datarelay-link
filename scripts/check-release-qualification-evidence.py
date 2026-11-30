@@ -64,7 +64,121 @@ def public_mcp_endpoint_error(value: object) -> str | None:
     return None
 
 
-def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endpoint: str) -> list[str]:
+NATIVE_UPGRADE_ARTIFACTS = {
+    "linux": "bootstrap-client.sh",
+    "windows": "bootstrap-client.ps1",
+    "macos": "bootstrap-client.sh",
+}
+NATIVE_UPGRADE_INVARIANTS = (
+    "identity", "service_bindings", "port_reservations", "ca_trust", "permissions",
+)
+NATIVE_UPGRADE_COMMON_CASES = (
+    "persistent_upgrade", "real_relay_traffic", "management_sync",
+    "network_interruption", "mixed_trust", "reboot_resume",
+)
+NATIVE_UPGRADE_WINDOWS_CASES = (
+    "legacy_rdp_duplicate_objects", "qualified_self_update",
+    "execution_block_recovery", "interrupted_engine_recovery", "offline_publication_conflict",
+)
+
+
+def validate_native_upgrade(doc: object, head: str, root: Path, receipt_root: Path | None = None) -> list[str]:
+    """Check the retained native cohort ledger; never infer live PASS from CI.
+
+    The local prerequisite verifies receipt bytes. Attestation rechecks the
+    embedded ledger against the exact candidate and its artifact manifest.
+    Human/operator evidence provenance remains part of protected release review.
+    """
+    if not isinstance(doc, dict) or type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
+        return ["native Agent upgrade evidence schema_version must be 1"]
+    try:
+        manifest = json.loads((root / "release-manifest.json").read_text(encoding="utf-8"))
+        prior = json.loads(subprocess.check_output(
+            ["git", "-C", str(root), "show", "v2.3.0:release-manifest.json"], text=True
+        ))
+        prior_head = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "v2.3.0^{commit}"], text=True
+        ).strip()
+    except (OSError, ValueError, subprocess.CalledProcessError, KeyError) as exc:
+        return [f"native Agent upgrade manifest/baseline unavailable: {exc}"]
+    errors = []
+    source = manifest.get("source_head")
+    if not isinstance(source, str) or not SHA_RE.fullmatch(source):
+        errors.append("native Agent upgrade candidate manifest source_head invalid")
+    for field, want in {
+        "candidate_head": head, "end_head": head, "source_head": source,
+        "baseline_head": prior_head, "baseline_version": "2.3.0",
+        "candidate_version": manifest.get("project_version"),
+        "execution_mode": "NATIVE_INSTALLED", "final_status": "PASS",
+    }.items():
+        if doc.get(field) != want:
+            errors.append(f"native Agent upgrade {field} mismatch")
+    for flag in ("worktree_clean_start", "worktree_clean_end", "release_target_qualified"):
+        if doc.get(flag) is not True:
+            errors.append(f"native Agent upgrade {flag} must be true")
+    agents = doc.get("agents")
+    if not isinstance(agents, dict) or set(agents) != set(NATIVE_UPGRADE_ARTIFACTS):
+        return errors + ["native Agent upgrade requires linux, windows, macos receipts"]
+    hosts = set()
+    for platform, artifact in NATIVE_UPGRADE_ARTIFACTS.items():
+        agent = agents[platform]
+        label = f"native Agent upgrade {platform}"
+        if not isinstance(agent, dict):
+            errors.append(f"{label}: missing Agent record")
+            continue
+        host = agent.get("host_identity_sha256")
+        if not isinstance(host, str) or not SHA256_RE.fullmatch(host) or host in hosts:
+            errors.append(f"{label}: distinct host identity digest required")
+        else:
+            hosts.add(host)
+        for field, want in {
+            "installed_before_version": "2.3.0",
+            "installed_after_version": manifest.get("project_version"),
+            "installed_after_source_head": source,
+            "baseline_artifact_sha256": prior["artifacts"][artifact]["sha256"],
+            "candidate_artifact_sha256": manifest["artifacts"][artifact]["sha256"],
+        }.items():
+            if agent.get(field) != want:
+                errors.append(f"{label}: {field} mismatch")
+        before, after = agent.get("before"), agent.get("after")
+        for key in NATIVE_UPGRADE_INVARIANTS:
+            value = before.get(key) if isinstance(before, dict) else None
+            if (not isinstance(value, str) or not SHA256_RE.fullmatch(value)
+                    or not isinstance(after, dict) or after.get(key) != value):
+                errors.append(f"{label}: {key} not preserved")
+        boots = (agent.get("before_boot_sha256"), agent.get("after_boot_sha256"))
+        if any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in boots) or boots[0] == boots[1]:
+            errors.append(f"{label}: real reboot evidence required")
+        cases = agent.get("cases")
+        required = set(NATIVE_UPGRADE_COMMON_CASES)
+        if platform == "windows":
+            required.update(NATIVE_UPGRADE_WINDOWS_CASES)
+        if not isinstance(cases, dict) or set(cases) != required:
+            errors.append(f"{label}: incomplete native scenario coverage")
+            continue
+        for name, receipt in cases.items():
+            if not isinstance(receipt, dict) or receipt.get("status") != "PASS":
+                errors.append(f"{label}: {name} is not PASS")
+                continue
+            rel, digest = receipt.get("path"), receipt.get("sha256")
+            if (not isinstance(rel, str) or not rel or "\\" in rel
+                    or Path(rel).is_absolute() or ".." in Path(rel).parts
+                    or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest)):
+                errors.append(f"{label}: {name} invalid receipt reference")
+                continue
+            if receipt_root is not None:
+                path = receipt_root / rel
+                try:
+                    if (not path.resolve().is_relative_to(receipt_root.resolve())
+                            or not path.is_file() or path.stat().st_size == 0
+                            or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+                        raise ValueError("missing/changed receipt")
+                except (OSError, ValueError):
+                    errors.append(f"{label}: {name} receipt missing or digest mismatch")
+    return errors
+
+
+def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endpoint: str, root: Path) -> list[str]:
     errors: list[str] = []
     if not isinstance(summary, dict):
         return [f"{pass_name} summary must be an object"]
@@ -87,6 +201,8 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
         f"{pass_name}_HEAD": head,
         "END_HEAD": head,
         "HEAD_UNCHANGED": "YES",
+        "UPGRADE_V230_TO_V240": "PASS",
+        "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
         pass_name: "PASS",
     }
     for key, want in required.items():
@@ -104,6 +220,11 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
         for rel in ("summary.txt", "matrix.log"):
             if evidence_paths.get(rel) is not True:
                 errors.append(f"{pass_name} summary must retain {rel}")
+    cohort = summary.get("native_agent_upgrade")
+    digest = summary.get("native_agent_upgrade_sha256")
+    if not isinstance(digest, str) or hashlib.sha256(canonical_json_bytes(cohort)).hexdigest() != digest:
+        errors.append(f"{pass_name}: native Agent upgrade ledger digest mismatch")
+    errors.extend(f"{pass_name}: {e}" for e in validate_native_upgrade(cohort, head, root))
     return errors
 
 
@@ -155,8 +276,11 @@ def validate(root: Path, evidence_path: Path) -> tuple[dict, list[str]]:
             actual = hashlib.sha256(canonical_json_bytes(summary)).hexdigest()
             if actual != digest:
                 errors.append(f"{digest_field} does not match embedded {field}")
-        errors.extend(validate_summary(summary, pass_name, head, public_mcp_endpoint))
+        errors.extend(validate_summary(summary, pass_name, head, public_mcp_endpoint, root))
 
+    p1, p2 = data.get("pass1_summary"), data.get("pass2_summary")
+    if isinstance(p1, dict) and isinstance(p2, dict) and p1.get("native_agent_upgrade_sha256") != p2.get("native_agent_upgrade_sha256"):
+        errors.append("PASS1/PASS2 native Agent upgrade cohort must match")
     outputs = {
         "head": head,
         "evidence_sha256": hashlib.sha256(raw).hexdigest(),
@@ -169,10 +293,29 @@ def validate(root: Path, evidence_path: Path) -> tuple[dict, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
-    parser.add_argument("--evidence", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--evidence")
+    mode.add_argument("--native-upgrade-evidence")
+    parser.add_argument("--validated-output")
     args = parser.parse_args(argv)
-
-    outputs, errors = validate(Path(args.root).resolve(), Path(args.evidence).resolve())
+    root = Path(args.root).resolve()
+    if args.native_upgrade_evidence:
+        path = Path(args.native_upgrade_evidence).resolve()
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            errors = validate_native_upgrade(doc, git_head(root), root, path.parent)
+        except (OSError, ValueError) as exc:
+            errors = [f"native Agent upgrade evidence unavailable: {exc}"]
+        if errors:
+            for error in errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            print("NATIVE_AGENT_UPGRADE_EVIDENCE=FAIL", file=sys.stderr)
+            return 1
+        if args.validated_output:
+            Path(args.validated_output).write_bytes(canonical_json_bytes(doc))
+        print("NATIVE_AGENT_UPGRADE_EVIDENCE=PASS")
+        return 0
+    outputs, errors = validate(root, Path(args.evidence).resolve())
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
