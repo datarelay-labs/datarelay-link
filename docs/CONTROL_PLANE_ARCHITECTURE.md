@@ -845,7 +845,8 @@ Examples:
 ```text
 chatgpt-support
 claude-ops
-cursor-dev
+claude-code-dev
+codex-dev
 ```
 
 Conceptual fields:
@@ -1029,10 +1030,10 @@ OAuth             Data Relay Link is both the built-in OAuth 2.1
 `client_credentials` exists for machine/API MCP clients that can present
 `client_id` plus the AI Identity's Static Bearer as `client_secret` and receive a
 short-lived resource-bound `drauth_` access token. That access token is not the
-Static Bearer token. Cursor typically uses Static Bearer headers.
-Claude/ChatGPT custom connectors are expected to use authorization_code+PKCE,
+Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
+ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
-sessions. DCR/CIMD clients remain unbound until an operator approves OAuth
+sessions; verify each actual client. DCR/CIMD clients remain unbound until an operator approves OAuth
 consent against a concrete AI Identity. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
 Issuer, resource, authorization endpoint, token endpoint, registration
