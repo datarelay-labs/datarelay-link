@@ -664,6 +664,7 @@ def sync_enrolled_client(
     services: Optional[dict] = None,
     addresses: Optional[list] = None,
     connected: bool = True,
+    before_commit=None,
 ) -> dict:
     """Upsert Client + Managed Endpoint + Published Services after real enrollment.
 
@@ -682,7 +683,7 @@ def sync_enrolled_client(
                 return sync_enrolled_client(
                     plane, client_id=client_id, hostname=hostname, label=label,
                     description=description, services=services, addresses=addresses,
-                    connected=connected)
+                    connected=connected, before_commit=before_commit)
             finally:
                 plane._batch_mode = False
                 plane._batch_results = prior_results
@@ -803,6 +804,8 @@ def sync_enrolled_client(
     # approved OAuth owner's scope. Other identities gain no implicit access.
     from drlink_v24 import enroll_managed_host_in_owner_mcp_access
     enroll_managed_host_in_owner_mcp_access(plane, client_id)
+    if before_commit is not None:
+        before_commit()
     return {"client_id": client_id, "services": len(services)}
 
 

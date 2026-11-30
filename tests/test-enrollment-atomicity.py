@@ -119,6 +119,13 @@ def main():
         assert code != 200, result
         assert "machine-split" not in (reg.get("clients") or {}), reg
         assert not enr.get("used_at") and not enr.get("bound_machine_id"), enr
+        plane = MOD.RP.open_plane(env.allocator.cfg)
+        try:
+            assert plane.conn.execute(
+                "SELECT 1 FROM managed_endpoints WHERE client_id=?", ("machine-split",)
+            ).fetchone() is None, "SQLite retained an endpoint after enrollment rollback"
+        finally:
+            plane.close()
         print("ENROLLMENT_FAIL_AFTER_REGISTRY_COMMIT=PASS")
     finally:
         env.cleanup()

@@ -202,7 +202,7 @@ def enrollment_service_projection(existing_services, requested):
     return services
 
 
-def sync_enrollment_to_control_plane(cfg, client, machine_id):
+def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None):
     """Persist enrolled client inventory into SQLite (authoritative).
 
     The allocator may also maintain a derived enrollment inventory projection
@@ -233,6 +233,7 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
             services=client.get('services') if isinstance(client.get('services'), dict) else {},
             addresses=addresses,
             connected=True,
+            before_commit=before_commit,
         )
         return True
     except Exception as exc:
@@ -3874,7 +3875,10 @@ class Allocator:
 
                         client['services'] = updated
                         self.save_registry(state)
-                        if not sync_enrollment_to_control_plane(self.cfg, client, machine_id):
+                        if not sync_enrollment_to_control_plane(
+                                self.cfg, client, machine_id,
+                                before_commit=lambda: _test_enrollment_failure_point(
+                                    'AFTER_REGISTRY_COMMIT')):
                             if previous_client is None:
                                 clients.pop(machine_id, None)
                             else:
@@ -3896,12 +3900,6 @@ class Allocator:
                                 and enroll_path is not None
                             ):
                                 self.save_enrollment(enroll_path, previous_enrollment)
-
-                        try:
-                            _test_enrollment_failure_point('AFTER_REGISTRY_COMMIT')
-                        except Exception:
-                            _rollback_enrollment_attempt()
-                            raise
 
                         if record is not None and enroll_path is not None:
                             record['bound_machine_id'] = machine_id
