@@ -13,8 +13,8 @@ drlink_online_install() (
     fail 'Requested source ref conflicts with the existing expected source ref.'
   [[ "$(uname -s)" == Linux ]] || fail 'Data Relay Link Server requires Linux.'
   case "$(uname -m)" in
-    x86_64|amd64) native=linux_amd64.tar.gz ;;
-    aarch64|arm64) native=linux_arm64.tar.gz ;;
+    x86_64|amd64) native=linux_amd64.tar.gz; target=x86_64-unknown-linux-gnu ;;
+    aarch64|arm64) native=linux_arm64.tar.gz; target=aarch64-unknown-linux-gnu ;;
     *) fail 'Unsupported Linux CPU architecture.' ;;
   esac
   for cmd in curl tar base64 sha256sum mktemp cat; do
@@ -40,25 +40,40 @@ drlink_online_install() (
     printf '%s  %s\n' "$digest" "$dest" | sha256sum --check --status ||
       fail "SHA256 mismatch: $rel"
   }
-  rows=(
-@BINARY_ROWS@
-  )
+  case "$target" in
+    x86_64-unknown-linux-gnu)
+      core_rel='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar'
+      core_sha='@X86_CORE_SHA256@'; core_size='@X86_CORE_SIZE@'
+      rows=(
+@X86_BINARY_ROWS@
+      ) ;;
+    aarch64-unknown-linux-gnu)
+      core_rel='dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar'
+      core_sha='@ARM_CORE_SHA256@'; core_size='@ARM_CORE_SIZE@'
+      rows=(
+@ARM_BINARY_ROWS@
+      ) ;;
+  esac
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
-  fetch 'dist/bootstrap-server-core.tar' '@CORE_SHA256@' '@CORE_SIZE@' "$work/core.tar"
+  fetch "$core_rel" "$core_sha" "$core_size" "$work/core.tar"
   mkdir "$work/core"
   tar -xf "$work/core.tar" -C "$work/core" || fail 'Core extraction failed.'
-  # Native FRP first. The other three archives are required by the existing
-  # Server-local Agent distribution contract, not by the Server CPU.
-  for phase in native agent; do
-    for row in "${rows[@]}"; do
-      IFS='|' read -r rel digest size <<< "$row"
-      if [[ "$phase" == native ]]; then
-        [[ "$rel" == *"$native" ]] || continue
-      else
-        [[ "$rel" != *"$native" ]] || continue
-      fi
-      fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
-    done
+  # Native FRP and MCP artifacts first. The other three archives are required
+  # by the existing Server-local Agent distribution contract, not by this CPU.
+  for row in "${rows[@]}"; do
+    IFS='|' read -r rel digest size <<< "$row"
+    [[ "$rel" != lib/native/* && "$rel" == *"$native" ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+  done
+  for row in "${rows[@]}"; do
+    IFS='|' read -r rel digest size <<< "$row"
+    [[ "$rel" == lib/native/* ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+  done
+  for row in "${rows[@]}"; do
+    IFS='|' read -r rel digest size <<< "$row"
+    [[ "$rel" != lib/native/* && "$rel" != *"$native" ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
   done
   echo 'Reconstructing and verifying the qualified offline installer...'
   bundle="$work/bootstrap-server.sh"

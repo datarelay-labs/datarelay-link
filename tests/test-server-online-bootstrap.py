@@ -138,33 +138,41 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
 
     def test_small_entry_and_transfer_reduction(self):
         self.assertLess(ONLINE.stat().st_size, 8192)
-        core = ROOT / 'dist/bootstrap-server-core.tar'
+        core = ROOT / 'dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar'
         assets = list((ROOT/'third_party/frp').glob('*/binaries/*'))
         self.assertEqual(len(assets), 4)
-        self.assertLess(ONLINE.stat().st_size+core.stat().st_size+sum(x.stat().st_size for x in assets),
+        mcp_assets = [ROOT / 'lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server',
+                      ROOT / 'lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json']
+        self.assertLess(ONLINE.stat().st_size+core.stat().st_size+
+                        sum(x.stat().st_size for x in assets + mcp_assets),
                         OFFLINE.stat().st_size*0.8)
     def assert_success(self, arch, native):
         result = self.run_installer(arch=arch)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
         requests=self.log.read_text().splitlines()
-        self.assertEqual(len(requests),5)
-        self.assertEqual(requests[0],'dist/bootstrap-server-core.tar')
+        self.assertEqual(len(requests),7)
+        target = 'x86_64-unknown-linux-gnu' if arch == 'x86_64' else 'aarch64-unknown-linux-gnu'
+        self.assertEqual(requests[0],f'dist/bootstrap-server-core-{target}.tar')
         self.assertTrue(requests[1].endswith(native),requests)
-        self.assertEqual(len(set(requests)),5)
+        self.assertEqual(requests[2:4], [f'lib/native/{target}/drlink-mcp-server',
+                                         f'lib/native/{target}/mcp-server-build.json'])
+        other = 'aarch64-unknown-linux-gnu' if target.startswith('x86_64') else 'x86_64-unknown-linux-gnu'
+        self.assertFalse(any(f'lib/native/{other}/' in rel for rel in requests))
+        self.assertEqual(len(set(requests)),7)
         self.assertEqual(self.marker.read_text().splitlines(),['--upgrade','--check'])
     def test_amd64(self):
         self.assert_success('x86_64','linux_amd64.tar.gz')
     def test_arm64(self):
         self.assert_success('aarch64','linux_arm64.tar.gz')
     def test_corrupted_core_never_executes(self):
-        result=self.run_installer(TEST_CORRUPT='dist/bootstrap-server-core.tar')
+        result=self.run_installer(TEST_CORRUPT='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar')
         self.assertNotEqual(result.returncode,0)
         self.assertIn('SHA256 mismatch',result.stderr)
         self.assertFalse(self.marker.exists())
         self.assertEqual(len(self.log.read_text().splitlines()),1)
     def test_timeout_never_executes(self):
-        result=self.run_installer(TEST_FAIL='dist/bootstrap-server-core.tar')
+        result=self.run_installer(TEST_FAIL='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar')
         self.assertNotEqual(result.returncode,0)
         self.assertIn('Download failed or timed out',result.stderr)
         self.assertFalse(self.marker.exists())
