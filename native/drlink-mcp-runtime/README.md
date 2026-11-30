@@ -1,5 +1,7 @@
 # Data Relay Link bounded MCP runtime
 
+> This document describes the existing bounded R2/R3 helper implementation, including its historical/current candidate fallback behavior. The owner-approved next Server architecture is the [Rust Native Universal MCP Bridge & Server](../../docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Reuse applicable Rust helpers; retire superseded Python public MCP server FFI/worker/fallback paths after parity and migration qualification. Keep Agent helpers and shared Control Plane authority. The old Server fallback is not a target production option.
+
 This Rust component owns bounded runtime operations around existing Python
 authority: atomic, nonblocking dispatch admission; retention and paging for
 streamed job output; stdout/stderr draining for Python-spawned children; one
