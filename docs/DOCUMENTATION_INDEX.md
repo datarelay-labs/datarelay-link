@@ -19,6 +19,8 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 
 ## Canonical product and CLI specifications
 
+The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained in [DATA_RELAY_ROADMAP.md, DL-9](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Four clients only; current implementation and historical evidence are distinct from the planned native-server target.
+
 | Area | Canonical document |
 |---|---|
 | Product model / scope | `PRODUCT_MASTER.md` |

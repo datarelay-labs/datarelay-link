@@ -64,7 +64,8 @@ Examples:
 ```text
 chatgpt
 claude
-cursor-dev
+claude-code
+codex
 custom-ai
 ```
 
@@ -99,7 +100,7 @@ Public MCP is served only through the `single443` HTTPS frontend. `direct` deplo
 
 For a single443 Server with an explicitly configured MCP TLS hostname and mode, that hostname is the canonical `https://<MCP-HOSTNAME>/mcp` origin for OAuth issuer, discovery, registration and token exchange. The configured MCP hostname is the authoritative public origin; do not expose a competing public configuration path. After a hostname change, inspect `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource/mcp` through the externally reachable MCP HTTPS hostname; the issuer, registration endpoint, token endpoint and protected resource must all match the routed, certificate-valid FQDN. Internal loopback discovery checks do not substitute for the external client test.
 
-### First-time ChatGPT OAuth connection (DCR / CIMD)
+### First-time remote OAuth connection (DCR / CIMD)
 
 On a fresh DRLink Server, there may be no existing AI Identity. The first
 remote OAuth authorization must **not** require a pre-existing VERIFIED
@@ -126,6 +127,8 @@ identity (that would make initial onboarding impossible).
    first identity, the superseded authorization code is invalidated and
    cannot later acquire trusted access.
 4. The verified identity remains DENY until the operator reviews and applies a separate Access Rule. The wizard may preselect the verified source and offer an explicit Owner profile as described above; no policy is created if the operator skips this step.
+
+**Planned four-client target:** ChatGPT Web, Claude Web, Claude Code and Codex. The above ChatGPT example is the existing onboarding pattern, not proof of CLI support. The Rust-native implementation must preserve explicit operator approval, verified identity binding and separate AI Access authorization, with native loopback callbacks, DCR/CIMD and exact token-exchange binding. See [DL-9 Universal MCP roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Other clients are outside this workstream.
 
 This flow permits first-time OAuth onboarding without using a private
 registration database edit, fabricated credentials or an automatic
@@ -335,7 +338,7 @@ or successful unit fixture substitutes for a real publicly trusted certificate.
 These checks qualify local certificate activation; real MCP host interoperability
 remains a separate user gate.
 
-Do not claim ChatGPT, Claude, Cursor, or another MCP host as supported solely from protocol conformance.
+Do not claim any of the four target clients supported solely from protocol conformance. Each requires actual-client evidence; no additional client is in scope.
 
 Release qualification must retain real interoperability evidence for every host explicitly claimed as supported.
 
