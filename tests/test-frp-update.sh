@@ -517,11 +517,29 @@ for record in '{"schema_version":2,"operation":"project-update","phase":"commit"
   cmp "$ST_MARKER" "$WORKDIR/stage-before"
 done
 printf '%s\n' '{"schema_version":2,"operation":"frp-update","phase":"stage","mutation_started":false,"engine_role":"server","previous_version":"0.70.0","candidate_version":"0.71.0"}' >"$ST_MARKER"
-FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 run_update "$ST" >"$WORKDIR/stage-recovery.out" 2>&1 || fail "uncommitted stage recovery"
+chmod 0600 "$ST_MARKER"
+FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 run_update "$ST" >"$WORKDIR/stage-recovery.out" 2>&1 || { cat "$WORKDIR/stage-recovery.out" >&2; fail "uncommitted stage recovery"; }
 grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/stage-recovery.out"
 [[ ! -e "$ST_MARKER" ]]
 [[ "$(frp_parse_binary_version "$ST/usr/local/bin/frps")" == 0.70.0 ]]
 pass "ENGINE_STAGE_AND_CROSS_OPERATION_RECOVERY"
+
+# Server and Agent share this backup root; retention must preserve any
+# pending receipt even if its snapshot is the oldest directory.
+RET="$WORKDIR/retention"
+setup_tree "$RET" "0.70.0"
+RET_BASE="$RET/var/lib/drlink/backups"
+mkdir -p "$RET_BASE/000-pending" "$RET_BASE/001-current" "$RET_BASE/002-new" "$RET_BASE/003-new"
+RET_MARKER="$RET/var/lib/drlink/client-update-pending.json"
+printf '{"schema_version":2,"operation":"client-frp-update","phase":"commit","snapshot_path":"%s"}\n' "$RET_BASE/000-pending" >"$RET_MARKER"
+FRP_UPDATE_ROOT="$RET" frp_prune_backup_dirs "$RET_BASE" 2 "$RET_BASE/001-current"
+[[ -d "$RET_BASE/000-pending" && -d "$RET_BASE/001-current" ]] || fail "retention removed referenced/current snapshot"
+[[ ! -d "$RET_BASE/002-new" && ! -d "$RET_BASE/003-new" ]] || fail "retention count"
+mkdir "$RET_BASE/003-new"
+printf '%s\n' '{"schema_version":99,"operation":"client-frp-update","phase":"commit"}' >"$RET_MARKER"
+FRP_UPDATE_ROOT="$RET" frp_prune_backup_dirs "$RET_BASE" 1
+[[ -d "$RET_BASE/000-pending" && -d "$RET_BASE/001-current" && -d "$RET_BASE/003-new" ]] || fail "unknown receipt allowed retention deletion"
+pass "BACKUP_RETENTION_PRESERVES_PENDING_RECEIPTS"
 
 # --- CASE J: installer rerun / source regression ---
 grep -q 'migrate_token.py" ensure' "$ROOT/install-server.sh" || fail "CASE J missing token ensure"
@@ -578,6 +596,33 @@ EOF
 EOF
   chmod 600 "$tree/etc/frp/client-state.json"
 }
+
+# A dual-role engine update must serialize with both role authorities.
+LOCKTREE="$WORKDIR/dual-role-locks"
+setup_dual_tree "$LOCKTREE" "0.70.0"
+if command -v flock >/dev/null 2>&1; then
+  exec {HOLD_FD}>>"$LOCKTREE/etc/frp/client-manage.lock"
+  flock -n "$HOLD_FD"
+  for role in client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-lock.out" 2>&1; then
+      fail "dual role engine $role bypassed client lock"
+    fi
+    grep -q 'another Data Relay Link Agent management operation' "$WORKDIR/engine-lock.out" || fail "client lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  exec {HOLD_FD}>>"$LOCKTREE/var/lib/drlink/server-lifecycle.lock"
+  flock -n "$HOLD_FD"
+  for role in server client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-lock.out" 2>&1; then
+      fail "dual role engine $role bypassed server lock"
+    fi
+    grep -q 'another server lifecycle operation' "$WORKDIR/engine-lock.out" || fail "server lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  pass "DUAL_ROLE_ENGINE_LOCK_SERIALIZATION"
+fi
 
 K="$WORKDIR/case-k"
 CLIENT_NOOP="$WORKDIR/client-noop"

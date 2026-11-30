@@ -734,18 +734,19 @@ flock -u "$LOCKFD"
 exec {LOCKFD}>&-
 pass "draft mutation lock; read-only status unlocked"
 
-# flock-based release must remove the lock file; doctor treats leftovers as stale.
+# flock-based release keeps the inode; deleting it can split waiters.
 rm -f "$TREE/etc/frp/client-manage.lock" "$TREE/etc/frp/client-manage.lock.pid"
 rm -rf "$TREE/etc/frp/client-manage.lock"
 unset FRP_CLIENT_LOCK_FD || true
 frp_acquire_client_lock
 lock_path="$(frp_client_lock_dir)"
-[[ -e "$lock_path" || -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
+lock_inode="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")"
 frp_release_client_lock
-if [[ -e "$lock_path" || -f "${lock_path}.pid" ]]; then
-  fail "lock release left $lock_path"
-fi
-pass "lock release leaves no stale lock file"
+[[ -f "$lock_path" && ! -e "${lock_path}.pid" ]] || fail "stable lock inode or PID cleanup"
+frp_acquire_client_lock
+[[ "$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")" == "$lock_inode" ]] || fail "management lock inode changed"
+frp_release_client_lock
+pass "lock release retains stable inode without stale PID"
 
 # Existing install refuses re-enrollment via the installer
 fp_before="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"

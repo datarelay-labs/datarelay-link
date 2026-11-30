@@ -2649,19 +2649,67 @@ frp_validate_frp_binary() {
 }
 
 frp_prune_backup_dirs() {
-  local root="$1" keep="${2:-$FRP_BACKUP_KEEP}"
-  python3 - "$root" "$keep" <<'PY'
-import shutil, sys
+  local root="$1" keep="${2:-$FRP_BACKUP_KEEP}" current="${3:-}"
+  local server client legacy marker expected
+  server="$(frp_txn_marker_path server)" || return 1
+  client="$(frp_txn_marker_path client)" || return 1
+  legacy="$(frp_txn_legacy_marker_path)" || return 1
+  # A pending receipt of either role may reference this shared backup root.
+  # Unknown receipts cannot safely participate in retention decisions.
+  for marker in "$server" "$client" "$legacy"; do
+    if [[ -e "$marker" || -L "$marker" ]]; then
+      expected=""
+      [[ "$marker" != "$server" ]] || expected=server
+      [[ "$marker" != "$client" ]] || expected=client
+      if ! frp_txn_validate_marker "$marker" "$expected" >/dev/null; then
+        echo "WARNING: backup retention deferred; unresolved journal preserved." >&2
+        return 0
+      fi
+    fi
+  done
+  python3 - "$root" "$keep" "$current" "$server" "$client" "$legacy" <<'PY'
+import json, shutil, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-keep = int(sys.argv[2])
-if not root.is_dir():
+keep = max(0, int(sys.argv[2]))
+if not root.is_dir() or root.is_symlink():
     raise SystemExit(0)
-dirs = sorted([p for p in root.iterdir() if p.is_dir()], key=lambda p: p.name)
-for extra in dirs[: max(0, len(dirs) - keep)]:
-    shutil.rmtree(extra, ignore_errors=True)
+protected = set()
+if sys.argv[3]:
+    protected.add(Path(sys.argv[3]))
+for name in sys.argv[4:]:
+    marker = Path(name)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        continue
+    except (OSError, ValueError):
+        # A concurrent change or unreadable receipt must not cause deletion.
+        raise SystemExit(0)
+    if not isinstance(data, dict) or type(data.get("schema_version", 1)) is not int or data.get("schema_version", 1) not in (1, 2):
+        raise SystemExit(0)
+    snapshot = data.get("snapshot_path")
+    if not snapshot and data.get("phase") != "stage":
+        # A historical committed transaction has no precise recovery pointer.
+        # Preserve the entire backup inventory instead of guessing.
+        raise SystemExit(0)
+    if snapshot:
+        if not isinstance(snapshot, str):
+            raise SystemExit(0)
+        protected.add(Path(snapshot))
+dirs = sorted([p for p in root.iterdir() if p.is_dir() and not p.is_symlink()],
+              key=lambda p: p.name, reverse=True)
+retained = {p for p in dirs if p in protected}
+for path in dirs:
+    if len(retained) >= keep:
+        break
+    retained.add(path)
+for path in dirs:
+    if path not in retained:
+        shutil.rmtree(path, ignore_errors=True)
 PY
 }
+
 
 frp_txn_marker_path() {
   # Role-specific transaction markers prevent dual-role collision.

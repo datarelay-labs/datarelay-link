@@ -1619,7 +1619,7 @@ frp_server_apply_project_upgrade() {
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
   frp_server_create_snapshot "$snapshot" || return 1
-  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP"
+  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP" "$snapshot"
 
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-server.service && restart_frps=1
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-allocator.service && restart_alloc=1

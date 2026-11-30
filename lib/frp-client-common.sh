@@ -4404,15 +4404,15 @@ frp_release_client_lock() {
   local lock
   lock="$(frp_client_lock_dir)"
   if [[ -n "${FRP_CLIENT_LOCK_FD:-}" ]]; then
+    # Remove advisory PID while still owning the lock. Keep the inode so
+    # another opener/waiter cannot acquire a different lock after unlink.
+    rm -f "${lock}.pid"
     flock -u "$FRP_CLIENT_LOCK_FD" 2>/dev/null || true
     exec {FRP_CLIENT_LOCK_FD}>&- 2>/dev/null || true
     unset FRP_CLIENT_LOCK_FD
-    rm -f "${lock}.pid"
-    if [[ -f "$lock" ]]; then
-      rm -f "$lock"
-    fi
+    return 0
   fi
-  if [[ -d "$lock" ]]; then
+  if [[ -d "$lock" ]] && [[ "$(cat "$lock/pid" 2>/dev/null || true)" == "$$" ]]; then
     rm -rf "$lock"
   fi
 }
@@ -4429,9 +4429,47 @@ else:
 PY
 }
 
+# Validate the journal before any recovery, replacement or removal. Do not
+# interpret an unknown schema as an empty/finished transaction.
+frp_pending_validate() {
+  local path
+  path="$(frp_client_pending_path)" || return 1
+  [[ -e "$path" || -L "$path" ]] || return 0
+  python3 - "$path" <<'PYPENDING'
+import json, os, stat, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    st = p.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536 or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise ValueError("unsafe journal")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("unsupported schema")
+    phase = data.get("phase")
+    outcomes = {"prepare": "pending", "server_mutation": "ok", "local_commit": "ok"}
+    if not isinstance(phase, str) or phase not in outcomes or data.get("server_mutation") != outcomes[phase]:
+        raise ValueError("unsupported phase or outcome")
+    op = data.get("operation_id")
+    if not isinstance(op, str) or not op or len(op) > 128:
+        raise ValueError("invalid operation id")
+    ids = data.get("service_ids", [])
+    if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+        raise ValueError("invalid service ids")
+    for key in ("prior_state_sha256", "candidate_state_sha256", "started_at"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError("invalid field")
+except (OSError, ValueError, TypeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve apply-pending.json; " + str(exc))
+PYPENDING
+}
+
 frp_pending_write() {
   local phase="$1" op_id="$2" server_outcome="${3:-pending}"
   local dest current candidate
+  frp_pending_validate || return 1
   dest="$(frp_client_pending_path)"
   current="$(frp_client_state_path)"
   candidate="${CANDIDATE_FILE:-}"
@@ -4441,6 +4479,16 @@ from pathlib import Path
 dest = Path(sys.argv[1])
 phase, op_id, server_outcome = sys.argv[2:5]
 current, candidate = Path(sys.argv[5]), Path(sys.argv[6]) if sys.argv[6] else None
+outcomes = {"prepare": "pending", "server_mutation": "ok", "local_commit": "ok"}
+if phase not in outcomes or server_outcome != outcomes[phase] or not op_id or len(op_id) > 128:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: invalid pending Apply transition")
+if dest.exists():
+    prior = json.loads(dest.read_text(encoding="utf-8"))
+    transitions = {"prepare": ("prepare", "server_mutation"),
+                   "server_mutation": ("server_mutation", "local_commit"),
+                   "local_commit": ("local_commit",)}
+    if prior["operation_id"] != op_id or phase not in transitions[prior["phase"]]:
+        raise SystemExit("ERROR: RECOVERY_REQUIRED: pending Apply belongs to a different operation or phase")
 
 def sha(path):
     if not path or not path.is_file():
@@ -4475,6 +4523,14 @@ try:
         os.fsync(fh.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, dest)
+    fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
 finally:
     if os.path.exists(tmp):
         try:
@@ -4485,6 +4541,7 @@ PY
 }
 
 frp_pending_clear() {
+  frp_pending_validate || return 1
   rm -f "$(frp_client_pending_path)"
 }
 
@@ -4598,6 +4655,7 @@ frp_lifecycle_recover() {
   toml="$(frp_client_toml_path)"
   access="$(frp_client_access_path)"
   pending="$(frp_client_pending_path)"
+  frp_pending_validate || return 1
   if [[ ! -f "$state" ]]; then
     return 0
   fi
@@ -4653,7 +4711,7 @@ frp_lifecycle_recover() {
   fi
   if [[ -f "$pending" ]]; then
     if frp_artifacts_consistent; then
-      frp_pending_clear
+      frp_pending_clear || return 1
     else
       echo "ERROR: an Apply was interrupted and local state needs recovery." >&2
       echo "RECOVERY_REQUIRED: run: sudo drlink system diagnostics" >&2
@@ -6528,7 +6586,7 @@ frp_client_apply_upgrade() {
 
   # The freshly installed lifecycle worker can reconcile pending intent when
   # its unit restarts. Exclude those writes throughout the protected snapshot
-  # window. Keep this lock inode: client-manage.lock is removed on release.
+  # window. Both lock inodes remain stable across operations.
   local preservation_lock
   preservation_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
   exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>>"$preservation_lock"

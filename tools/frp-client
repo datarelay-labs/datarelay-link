@@ -443,6 +443,7 @@ frp_apply_candidate() {
   local current candidate
   current="$(frp_client_state_path)"
   candidate="$CANDIDATE_FILE"
+  frp_pending_validate || return 1
   if [[ -f "$current" ]]; then
     if [[ ! -f "$(frp_client_access_path)" ]]; then
       frp_regenerate_access_from_state || true
@@ -458,7 +459,7 @@ frp_apply_candidate() {
       fi
     fi
     if [[ -f "$(frp_client_pending_path)" ]] && frp_artifacts_consistent; then
-      frp_pending_clear
+      frp_pending_clear || return 1
     fi
   fi
   if frp_state_has_no_diff "$current" "$candidate"; then
@@ -580,7 +581,11 @@ PY
   work="$(mktemp -d)"
   allocated="$work/allocated.json"
   meta="$work/meta.json"
-  frp_pending_write prepare "$operation_id" pending
+  if ! frp_pending_write prepare "$operation_id" pending; then
+    rm -rf "$work"
+    unset FRP_CLIENT_OPERATION_ID
+    return 1
+  fi
 
   python3 - "$candidate" "$current" <<'PY'
 import json,sys
@@ -661,7 +666,12 @@ PY
     echo "SERVER_ROLLBACK=N/A"
     return 1
   fi
-  frp_pending_write server_mutation "$operation_id" ok
+  if ! frp_pending_write server_mutation "$operation_id" ok; then
+    rm -rf "$work"
+    unset enroll_secret FRP_CLIENT_OPERATION_ID
+    frp_emit_failure_class RECOVERY_REQUIRED
+    return 1
+  fi
   server="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["frp_server"])' "$meta")"
   port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["frp_server_port"])' "$meta")"
   ciphertext="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("token_ciphertext") or "")' "$meta")"
@@ -813,7 +823,12 @@ PY
     frp_emit_failure_class FAILED_WITH_RESERVATION_PRESERVED
     return 1
   fi
-  frp_pending_write local_commit "$operation_id" ok
+  if ! frp_pending_write local_commit "$operation_id" ok; then
+    rm -rf "$work"
+    unset enroll_secret token FRP_CLIENT_OPERATION_ID
+    frp_emit_failure_class RECOVERY_REQUIRED
+    return 1
+  fi
   if ! frp_atomic_copy_file "$(frp_client_toml_path)" "$tmp_toml" 0600 \
     || ! frp_atomic_copy_file "$(frp_client_access_path)" "$tmp_access" 0644 \
     || ! frp_atomic_write_json_file "$(frp_client_state_path)" "$tmp_state" 0600; then
@@ -881,7 +896,7 @@ PY
   fi
 
   frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
-  frp_pending_clear
+  frp_pending_clear || return 1
   rm -rf "$work"
   unset enroll_secret token FRP_CLIENT_OPERATION_ID
   echo "Applied pending changes."
@@ -1357,7 +1372,7 @@ frp_client_apply_pending() {
   frp_load_client_state "$current"
   frp_acquire_client_lock || return 1
   trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-  frp_apply_candidate
+  frp_apply_candidate || return $?
   rm -f "$pending"
 }
 

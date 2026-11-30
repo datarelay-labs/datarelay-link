@@ -166,6 +166,60 @@ PYSTATE
 done
 pass "RECONCILE_UNKNOWN_STATE_SCHEMA_PRESERVED"
 
+# Unknown apply journal must be preserved by every local consumer before
+# artifact repair, same-state no-op, or pending operation replacement.
+write_state ''
+PENDING="$TREE/etc/frp/apply-pending.json"
+cp "$TREE/etc/frp/client-state.json" "$WORKDIR/apply-candidate.json"
+for raw in '{"schema_version":99,"phase":"prepare","operation_id":"fixture","server_mutation":"pending"}' '{"schema_version":true,"phase":"prepare","operation_id":"fixture","server_mutation":"pending"}' '{"schema_version":1,"phase":"future","operation_id":"fixture","server_mutation":"pending"}' 'not-json' '[]'; do
+  printf '%s\n' "$raw" >"$PENDING"
+  cp "$PENDING" "$WORKDIR/pending.before"
+  for operation in write clear recover apply; do
+    if FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+      source "$ROOT/tools/frp-client"
+      CANDIDATE_FILE="$1"
+      case "$2" in
+        write) frp_pending_write prepare abcdef0123456789 pending ;;
+        clear) frp_pending_clear ;;
+        recover) frp_lifecycle_recover ;;
+        apply) frp_apply_candidate ;;
+      esac
+    ' _ "$WORKDIR/apply-candidate.json" "$operation" >"$WORKDIR/pending.out" 2>&1; then
+      fail "unknown apply journal accepted: $operation"
+    fi
+    grep -q JOURNAL_SCHEMA_UNSUPPORTED "$WORKDIR/pending.out" || fail "missing pending journal guidance"
+    cmp "$PENDING" "$WORKDIR/pending.before" || fail "apply journal changed"
+  done
+  [[ ! -f "$TREE/etc/frp/access-info.txt" ]] || fail "unknown journal triggered artifact repair"
+done
+rm -f "$PENDING"
+pass "UNKNOWN_APPLY_JOURNAL_PRESERVED"
+
+# A supported record owned by another Apply must not be overwritten.
+FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+  source "$ROOT/tools/frp-client"
+  CANDIDATE_FILE="$1"
+  frp_pending_write prepare abcdef0123456789 pending
+' _ "$WORKDIR/apply-candidate.json"
+cp "$PENDING" "$WORKDIR/pending.before"
+if FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+  source "$ROOT/tools/frp-client"
+  CANDIDATE_FILE="$1"
+  frp_pending_write prepare other-operation pending
+' _ "$WORKDIR/apply-candidate.json" >"$WORKDIR/pending.out" 2>&1; then
+  fail "different Apply operation replaced pending journal"
+fi
+cmp "$PENDING" "$WORKDIR/pending.before" || fail "different operation changed journal"
+FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+  source "$ROOT/tools/frp-client"
+  CANDIDATE_FILE="$1"
+  frp_pending_write server_mutation abcdef0123456789 ok
+  frp_pending_write local_commit abcdef0123456789 ok
+  frp_pending_clear
+' _ "$WORKDIR/apply-candidate.json"
+[[ ! -e "$PENDING" ]] || fail "known operation transition failed"
+pass "APPLY_JOURNAL_OPERATION_OWNERSHIP"
+
 # 1. successful reconcile (enabled service released)
 write_state ''
 export FRP_CLIENT_RECONCILE_REGISTRY_IDS='["ssh"]'

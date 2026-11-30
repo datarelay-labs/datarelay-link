@@ -323,7 +323,7 @@ for directory in (root, root.parent):
 PYRECEIPT
   BACKUP_RECEIPT_SHA="$(frp_file_sha256 "${BACKUP_DIR}/engine-recovery.json")" || return 1
   validate_engine_snapshot || return 1
-  frp_prune_backup_dirs "$BACKUP_ROOT" "$FRP_BACKUP_KEEP"
+  frp_prune_backup_dirs "$BACKUP_ROOT" "$FRP_BACKUP_KEEP" "$BACKUP_DIR"
 }
 
 validate_engine_snapshot() {
@@ -800,33 +800,53 @@ else
 fi
 export FRP_TXN_ROLE
 
-# Serialize against other lifecycle mutations for the same role.
-if [[ "$UPDATE_ROLE" == "client" && "$HAS_SERVER" != "1" ]]; then
-  if [[ -f /usr/local/lib/drlink/frp-client-common.sh ]]; then
+# On a dual-role host the Server lifecycle lock also protects the shared
+# backup root. Take it before the Agent management lock, never the reverse.
+CLIENT_LOCK_ACQUIRED=0
+release_update_locks() {
+  if [[ "$CLIENT_LOCK_ACQUIRED" == 1 ]]; then
+    frp_release_client_lock
+  fi
+  if [[ -n "${FRP_UPDATE_LOCK_FD:-}" ]]; then
+    exec {FRP_UPDATE_LOCK_FD}>&- 2>/dev/null || true
+  fi
+  cleanup
+}
+trap release_update_locks EXIT
+
+if [[ "$HAS_SERVER" == 1 ]]; then
+  _frp_update_server_lock="$(frp_path /var/lib/drlink/server-lifecycle.lock)"
+  mkdir -p "$(dirname "$_frp_update_server_lock")"
+  require_cmd flock || exit 1
+  exec {FRP_UPDATE_LOCK_FD}>>"$_frp_update_server_lock"
+  if ! flock -n "$FRP_UPDATE_LOCK_FD"; then
+    echo "ERROR: another server lifecycle operation is already running." >&2
+    exit 1
+  fi
+fi
+if [[ "$UPDATE_ROLE" != server ]]; then
+  # Source the matching code first in a checkout; installed paths are the
+  # fallback. The test root must be the verified engine harness root.
+  if frp_test_harness_enabled; then
+    export FRP_CLIENT_TEST_ROOT="${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}"
+  else
+    unset FRP_CLIENT_TEST_ROOT
+  fi
+  if [[ -f "${_SCRIPT_DIR}/../lib/frp-client-common.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "${_SCRIPT_DIR}/../lib/frp-client-common.sh"
+  elif [[ -f /usr/local/lib/drlink/frp-client-common.sh ]]; then
     # shellcheck disable=SC1091
     . /usr/local/lib/drlink/frp-client-common.sh
   elif [[ -f '/Library/Application Support/drlink/lib/frp-client-common.sh' ]]; then
     # shellcheck disable=SC1091
     . '/Library/Application Support/drlink/lib/frp-client-common.sh'
-  elif [[ -f "${_SCRIPT_DIR}/../lib/frp-client-common.sh" ]]; then
-    # shellcheck disable=SC1091
-    . "${_SCRIPT_DIR}/../lib/frp-client-common.sh"
+  else
+    echo "ERROR: Agent management lock implementation unavailable." >&2
+    exit 1
   fi
-  if declare -F frp_acquire_client_lock >/dev/null 2>&1; then
-    frp_acquire_client_lock || exit 1
-    trap 'frp_release_client_lock; cleanup' EXIT
-  fi
-else
-  _frp_update_server_lock="$(frp_path /var/lib/drlink/server-lifecycle.lock)"
-  mkdir -p "$(dirname "$_frp_update_server_lock")"
-  if command -v flock >/dev/null 2>&1 && [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || -z "${FRP_DEPLOY_TEST_ROOT:-}${FRP_UPDATE_ROOT:-}" ]]; then
-    exec {FRP_UPDATE_LOCK_FD}>>"$_frp_update_server_lock"
-    if ! flock -n "$FRP_UPDATE_LOCK_FD"; then
-      echo "ERROR: another server lifecycle operation is already running." >&2
-      exit 1
-    fi
-    trap 'exec {FRP_UPDATE_LOCK_FD}>&- 2>/dev/null || true; cleanup' EXIT
-  fi
+  frp_acquire_client_lock || exit 1
+  CLIENT_LOCK_ACQUIRED=1
 fi
 
 frp_txn_validate_role "$FRP_TXN_ROLE" || exit 1

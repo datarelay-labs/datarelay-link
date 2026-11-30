@@ -1695,7 +1695,25 @@ def check_backups_and_locks(report, paths, role):
         pid_path = Path(str(lock) + '.pid')
         if pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
-    if lock_exists:
+    if lock.is_file() and not lock.is_symlink():
+        # A stable flock inode is expected even when no operation is active.
+        # Probe the existing file without creating it or modifying its bytes.
+        try:
+            import fcntl
+            fd = os.open(lock, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    report.add('stale_lock', INFO, 'Agent management lock is held', 'pid=%s' % (pid or 'unknown'), '', 'state')
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    report.add('stale_lock', PASS, 'Agent management lock inode is idle', '', '', 'state')
+            finally:
+                os.close(fd)
+        except (OSError, ImportError):
+            report.add('stale_lock', WARN, 'Agent management lock could not be verified', '', 'Do not remove the lock file.', 'state')
+    elif lock_exists:
         alive = False
         if pid and pid.isdigit():
             try:

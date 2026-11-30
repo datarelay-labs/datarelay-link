@@ -204,6 +204,20 @@ schemas with `STATE_SCHEMA_UNSUPPORTED` before rewriting state or relay
 configuration. Preserve the file and use a compatible product; do not
 re-enroll to bypass a schema incompatibility. Historical unversioned Python
 projections remain readable.
+Runtime reconciliation may restore previous artifacts only if all previously
+enabled endpoints are still authorized. On restrictive failure (deletion,
+disable or changed endpoint), it stops/disables the Agent runtime and retains
+only unchanged authorized prior endpoints. Explicit recovery is required;
+a failed stop or file write is reported as unverified, not success.
+Local Apply journals are validated before repair, replacement or deletion;
+unknown schema, phase or outcome and different-operation writes are refused.
+Shared Unix engine and Server project backup retention preserves the snapshot
+referenced by either role's pending journal and the newly created snapshot.
+Unknown journal schemas defer pruning, even when the retention count is exceeded.
+On dual-role hosts engine updates take the Server lifecycle lock before
+the Agent management lock when updating Agent binaries. The shared flock
+inode is retained after release, so waiters cannot split across two inodes.
+
 
 Linux/macOS product and engine updates validate role-specific and historical
 shared update journals before reading, adopting, overwriting or clearing
