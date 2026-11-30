@@ -185,6 +185,58 @@ PY
 [[ ! -f "$TREE/etc/frp/apply-pending.json" ]] || fail "pending marker left after success"
 pass "add service success is consistent"
 
+# A lost process after durable prepare may retry the same operation only after
+# signed proof of the captured prior generation and mutation-time CAS.
+python3 - "$STATE" "$CAND" <<'PY'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+d['services']['grafana']['local_port']=3001
+Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+cp "$ALLOC_ROOT/registry.json" "$WORKDIR/prepared-registry.before"
+export FRP_CLIENT_HOOK_AFTER_PREPARE=1
+if apply_cand "$CAND" >"$WORKDIR/prepare-interrupt.out" 2>&1; then
+  fail "after-prepare interruption unexpectedly succeeded"
+fi
+unset FRP_CLIENT_HOOK_AFTER_PREPARE
+PENDING="$TREE/etc/frp/apply-pending.json"
+python3 - "$PENDING" <<'PY' || fail "prepare journal lacks CAS authority"
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+assert d['phase']=='prepare'
+assert len(d['operation_id'])==32
+assert len(d['prior_authority_sha256'])==64
+PY
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/prepared-registry.before" || fail "prepare interruption mutated Server"
+first_operation="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operation_id"])' "$PENDING")"
+export FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION=1
+if "$ROOT/tools/frp-client" apply-pending >"$WORKDIR/prepare-replay-interrupt.out" 2>&1; then
+  fail "post-CAS interruption unexpectedly succeeded"
+fi
+unset FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION
+second_operation="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operation_id"])' "$PENDING")"
+[[ "$first_operation" == "$second_operation" ]] || fail "prepare retry changed operation ID"
+python3 - "$PENDING" "$ALLOC_ROOT/registry.json" <<'PY' || fail "prior-authority CAS replay did not apply once"
+import json,sys
+from pathlib import Path
+journal,registry=(json.loads(Path(p).read_text()) for p in sys.argv[1:])
+assert journal['phase']=='server_mutation'
+svc=registry['clients'][journal['original_candidate']['machine_id']]['services']['grafana']
+assert svc['local_port']==3001 and svc['remote_port']==18401
+PY
+"$ROOT/tools/frp-client" apply-pending >"$WORKDIR/prepare-replay-finalize.out"
+python3 - "$STATE" "$PENDING" <<'PY' || fail "prepare retry did not finish local commit"
+import json,sys
+from pathlib import Path
+state=json.loads(Path(sys.argv[1]).read_text())
+assert state['services']['grafana']['local_port']==3001
+assert state['services']['grafana']['remote_port']==18401
+assert not Path(sys.argv[2]).exists()
+PY
+pass "PREPARE_RETRY_REQUIRES_PRIOR_AUTHORITY_CAS_AND_REUSES_OPERATION"
+
 # --- duplicate add retry ---
 cp "$STATE" "$CAND"
 : >"$HOOK"

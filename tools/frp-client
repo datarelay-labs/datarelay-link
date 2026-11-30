@@ -625,6 +625,7 @@ PY
   work="$(mktemp -d)"
   allocated="$work/allocated.json"
   meta="$work/meta.json"
+  local prior_authority_sha256=""
   if [[ "$recovery_mode" == 0 ]]; then
   python3 - "$candidate" "$current" <<'PY'
 import json,sys
@@ -638,9 +639,42 @@ for key in ('allocator_url','frp_server','frp_server_port','hostname','machine_i
         cand.setdefault(key, cur.get(key))
 Path(sys.argv[1]).write_text(json.dumps(cand, indent=2, sort_keys=True)+'\n', encoding='utf-8')
 PY
-    if ! frp_pending_write prepare "$operation_id" pending; then
+    allocator_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["allocator_url"])' "$candidate")"
+    machine_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["machine_id"])' "$candidate")"
+    hostname_value="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["hostname"])' "$candidate")"
+    if [[ "$auth_mode" == identity ]]; then
+      local preflight_rc=0
+      frp_enroll_services "$allocator_url" "" "" \
+        "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 3 \
+        || preflight_rc=$?
+      if [[ "$preflight_rc" -eq 2 ]]; then
+        # A revoked identity must follow the established explicit re-enrollment
+        # flow below; it cannot authorize a read-only CAS preflight.
+        prior_authority_sha256=""
+      elif [[ "$preflight_rc" -ne 0 ]]; then
+        rm -rf "$work"
+        unset FRP_CLIENT_OPERATION_ID
+        echo "ERROR: RECOVERY_REQUIRED: could not capture prior Server authority; Apply was not sent." >&2
+        return 1
+      else
+        prior_authority_sha256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("prior_authority_sha256", ""))' "$meta")"
+        [[ "$prior_authority_sha256" =~ ^[0-9a-f]{64}$ ]] || {
+          rm -rf "$work"
+          unset FRP_CLIENT_OPERATION_ID
+          echo "ERROR: RECOVERY_REQUIRED: preflight omitted the prior authority digest; Apply was not sent." >&2
+          return 1
+        }
+      fi
+    fi
+    if ! frp_pending_write prepare "$operation_id" pending "" "$prior_authority_sha256"; then
       rm -rf "$work"
       unset FRP_CLIENT_OPERATION_ID
+      return 1
+    fi
+    if ! frp_client_test_hook AFTER_PREPARE; then
+      rm -rf "$work"
+      unset enroll_secret FRP_CLIENT_OPERATION_ID || true
+      frp_emit_failure_class RECOVERY_REQUIRED
       return 1
     fi
   fi
@@ -649,11 +683,23 @@ PY
   machine_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["machine_id"])' "$candidate")"
   hostname_value="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["hostname"])' "$candidate")"
   host_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["host_id"])' "$candidate")"
+  if [[ "$recovery_mode" == 1 ]]; then
+    prior_authority_sha256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("prior_authority_sha256", ""))' "$(frp_client_pending_path)")"
+  fi
 
   local enroll_rc=0
   frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-    "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" "$recovery_mode" \
+    "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" "$recovery_mode" "" \
+    "$prior_authority_sha256" \
     || enroll_rc=$?
+  if [[ "$recovery_mode" == 1 && "$enroll_rc" -eq 4 ]]; then
+    # The signed read-only query proved the original Server generation is
+    # still current. Replay the same operation only with mutation-time CAS.
+    enroll_rc=0
+    frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
+      "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 0 "" \
+      "$prior_authority_sha256" || enroll_rc=$?
+  fi
   if [[ "$recovery_mode" == 0 && "$enroll_rc" -eq 2 && "$auth_mode" == identity ]]; then
     echo "ERROR: this Agent's management identity has been revoked." >&2
     echo "Run the server enrollment command to create a new Enrollment Code," >&2
@@ -982,9 +1028,35 @@ PY
   if [[ "$recovery_mode" == 1 ]]; then
     # Detect changes while the recovered runtime was being activated.
     # This is a second observation, not a distributed transaction/lease.
-    if ! frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" \
-        "$candidate" "$work/recheck-allocated.json" "$work/recheck-meta.json" identity 1 ||
-      ! python3 - "$allocated" "$work/recheck-allocated.json" "$meta" "$work/recheck-meta.json" <<'PYRECHECK'
+    local recheck_error="" recheck_rc=0 recheck_prior_ack=0
+    frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" \
+      "$candidate" "$work/recheck-allocated.json" "$work/recheck-meta.json" identity 1 \
+      || recheck_rc=$?
+    if [[ "$recheck_rc" -eq 4 ]]; then
+      # A no-op Server mutation can legitimately leave the same generation as
+      # the saved ACK (for example, changing only a disabled service). Accept
+      # this receipt only when the current signed generation is byte-for-byte
+      # the generation acknowledged by this Apply.
+      if python3 - "$meta" "$work/recheck-meta.json" <<'PYACK'
+import json, re, sys
+from pathlib import Path
+ack, current = (json.loads(Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:])
+expected = ack.get('apply_authority_sha256')
+observed = current.get('prior_authority_sha256')
+if (not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)
+        or expected != observed
+        or any(ack.get(key) != current.get(key) for key in
+               ('frp_server', 'frp_server_port', 'frp_transport', 'public_hostname'))):
+    raise SystemExit(1)
+PYACK
+      then
+        recheck_rc=0
+        recheck_prior_ack=1
+      fi
+    fi
+    if [[ "$recheck_rc" -ne 0 ]]; then
+      recheck_error="Server authority changed during recovered activation; signed read-only reconciliation did not verify (code ${recheck_rc})"
+    elif [[ "$recheck_prior_ack" == 0 ]] && ! python3 - "$allocated" "$work/recheck-allocated.json" "$meta" "$work/recheck-meta.json" <<'PYRECHECK'
 import json, sys
 from pathlib import Path
 a, b, m, n = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
@@ -992,10 +1064,13 @@ if sorted(a, key=lambda item: item['id']) != sorted(b, key=lambda item: item['id
     raise SystemExit('ERROR: recovered Server endpoint or reservation changed during activation')
 PYRECHECK
     then
+      recheck_error="signed Server endpoint/reservation receipt changed during activation"
+    fi
+    if [[ -n "$recheck_error" ]]; then
       frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
       rm -rf "$work"
       unset enroll_secret token FRP_CLIENT_OPERATION_ID
-      echo "ERROR: RECOVERY_REQUIRED: Server authority changed during recovered activation; preserve journal." >&2
+      echo "ERROR: RECOVERY_REQUIRED: ${recheck_error}; preserve journal." >&2
       frp_emit_failure_class RECOVERY_REQUIRED
       return 1
     fi

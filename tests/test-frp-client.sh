@@ -747,6 +747,13 @@ frp_acquire_client_lock
 [[ "$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")" == "$lock_inode" ]] || fail "management lock inode changed"
 frp_release_client_lock
 pass "lock release retains stable inode without stale PID"
+# Reconcile the retained transaction from the deliberate compensation-failure
+# scenario before reconfiguring this fixture as a separate legacy client.
+if [[ -f "$TREE/etc/frp/apply-pending.json" ]]; then
+  "$ROOT/tools/frp-client" apply-pending >"$WORKDIR/comp-recovery.out" 2>"$WORKDIR/comp-recovery.err" \
+    || { cat "$WORKDIR/comp-recovery.out" "$WORKDIR/comp-recovery.err"; fail "recover pending compensation before legacy case"; }
+fi
+[[ ! -e "$TREE/etc/frp/apply-pending.json" ]] || fail "fixture retained unrelated Apply journal"
 
 # Existing install refuses re-enrollment via the installer
 fp_before="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"
@@ -793,7 +800,7 @@ secret_legacy='enroll-secret-1122334455667788aabbccddeeff0011'
 write_enrollment "$ALLOC_ROOT/enrollments" "$eid_legacy" "$secret_legacy"
 export FRP_CLIENT_CANDIDATE="$CAND"
 export FRP_ENROLLMENT_CODE="${eid_legacy}.${secret_legacy}"
-"$ROOT/tools/frp-client" apply >"$WORKDIR/legacy.out"
+"$ROOT/tools/frp-client" apply >"$WORKDIR/legacy.out" 2>"$WORKDIR/legacy.err" || { echo "legacy diagnostic files in $WORKDIR"; cat "$WORKDIR/legacy.out" "$WORKDIR/legacy.err"; fail "legacy first apply"; }
 grep -q 'one-time Enrollment Code' "$WORKDIR/legacy.out" || fail "legacy should explain one-time code"
 [[ -f "$TREE/etc/frp/client-identity.key" ]] || fail "legacy did not establish identity"
 python3 - "$STATE" <<'PY' || fail "legacy mutation"

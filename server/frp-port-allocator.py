@@ -3520,11 +3520,39 @@ class Allocator:
                     if not isinstance(services, dict):
                         services = {}
                     registry_service_ids = sorted(str(sid) for sid in services.keys())
+                    services_sha256 = hashlib.sha256(
+                        canonical_json(services).encode('utf-8')
+                    ).hexdigest()
                     # This is a read-only recovery query, not an enrollment
                     # replay. Compare the authenticated original intent to
                     # current authority under the same registry lock. Never
                     # overwrite a subsequent operator change.
                     payload = json.loads(body.decode('utf-8'))
+                    preflight_receipt = None
+                    if 'apply_preflight' in payload:
+                        try:
+                            preflight = payload['apply_preflight']
+                            op = payload.get('operation_id')
+                            if (not isinstance(preflight, dict)
+                                    or type(preflight.get('schema_version')) is not int
+                                    or preflight.get('schema_version') != 1
+                                    or not isinstance(op, str)
+                                    or not ENROLL_OPERATION_ID_RE.fullmatch(op)):
+                                raise ValueError('invalid Apply preflight')
+                            verify_sqlite_apply_authority(self.cfg, machine_id, services)
+                            preflight_receipt = {
+                                'operation_id': op,
+                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                'apply_preflight_verified': True,
+                                'services_sha256': services_sha256,
+                            }
+                        except (ValueError, TypeError, KeyError):
+                            return 409, api_error(
+                                'current Server/SQLite authority cannot be proven for Apply; preserve journal',
+                                'RECOVERY_REQUIRED',
+                            )
+                    if 'apply_recovery' in payload and preflight_receipt is not None:
+                        return 400, api_error('invalid combined Apply recovery request', 'AUTH_FAILED')
                     if 'apply_recovery' in payload:
                         try:
                             recovery = payload['apply_recovery']
@@ -3535,37 +3563,50 @@ class Allocator:
                                     or not isinstance(op, str)
                                     or not ENROLL_OPERATION_ID_RE.fullmatch(op)):
                                 raise ValueError('invalid recovery request')
-                            requested = normalize_services(payload.get('services'))
-                            existing = enrollment_service_projection(services, requested)
-                            enabled = {sid for sid, rec in existing.items()
-                                       if isinstance(rec, dict) and rec.get('enabled') is True}
-                            if enabled != {spec['id'] for spec in requested}:
-                                raise ValueError('enabled service set differs')
-                            ports = recovery.get('expected_ports')
-                            if not isinstance(ports, dict):
-                                raise ValueError('invalid reservation evidence')
-                            for sid, port in ports.items():
-                                rec = existing.get(sid)
-                                if (type(port) is not int or not isinstance(rec, dict)
-                                        or coerce_port(rec.get('remote_port')) != port):
-                                    raise ValueError('reservation differs')
-                            allocated = []
-                            for spec in requested:
-                                sid = spec['id']
-                                actual = normalize_service(dict(existing[sid], id=sid))
-                                if actual != spec:
-                                    raise ValueError('service target or scope differs')
-                                port = coerce_port(existing[sid].get('remote_port'))
-                                if port is None:
-                                    raise ValueError('missing reservation')
-                                allocated.append({'id': sid, 'remote_port': port})
+                            prior_digest = recovery.get('expected_prior_services_sha256')
+                            if (prior_digest is not None
+                                    and (not isinstance(prior_digest, str)
+                                         or not re.fullmatch(r'[0-9a-f]{64}', prior_digest))):
+                                raise ValueError('invalid prior authority digest')
                             verify_sqlite_apply_authority(self.cfg, machine_id, services)
-                            recovery_receipt = {
-                                'operation_id': op,
-                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
-                                'services': allocated,
-                                'apply_recovery_verified': True,
-                            }
+                            if (prior_digest is not None
+                                    and hmac.compare_digest(prior_digest, services_sha256)):
+                                recovery_receipt = {
+                                    'operation_id': op,
+                                    'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                    'apply_prior_authority_verified': True,
+                                }
+                            else:
+                                requested = normalize_services(payload.get('services'))
+                                existing = enrollment_service_projection(services, requested)
+                                enabled = {sid for sid, rec in existing.items()
+                                           if isinstance(rec, dict) and rec.get('enabled') is True}
+                                if enabled != {spec['id'] for spec in requested}:
+                                    raise ValueError('enabled service set differs')
+                                ports = recovery.get('expected_ports')
+                                if not isinstance(ports, dict):
+                                    raise ValueError('invalid reservation evidence')
+                                for sid, port in ports.items():
+                                    rec = existing.get(sid)
+                                    if (type(port) is not int or not isinstance(rec, dict)
+                                            or coerce_port(rec.get('remote_port')) != port):
+                                        raise ValueError('reservation differs')
+                                allocated = []
+                                for spec in requested:
+                                    sid = spec['id']
+                                    actual = normalize_service(dict(existing[sid], id=sid))
+                                    if actual != spec:
+                                        raise ValueError('service target or scope differs')
+                                    port = coerce_port(existing[sid].get('remote_port'))
+                                    if port is None:
+                                        raise ValueError('missing reservation')
+                                    allocated.append({'id': sid, 'remote_port': port})
+                                recovery_receipt = {
+                                    'operation_id': op,
+                                    'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                    'services': allocated,
+                                    'apply_recovery_verified': True,
+                                }
                         except (ValueError, TypeError, KeyError, ServiceValidationError):
                             return 409, api_error(
                                 'current Server authority does not match pending Apply; preserve journal',
@@ -3610,9 +3651,12 @@ class Allocator:
             'frp_transport': cfg_frp_transport(self.cfg),
             'registry_service_ids': registry_service_ids,
         }
+        response_payload['services_sha256'] = services_sha256
         response_payload['public_hostname'] = cfg_public_hostname(self.cfg)
         if recovery_receipt is not None:
             response_payload.update(recovery_receipt)
+        if preflight_receipt is not None:
+            response_payload.update(preflight_receipt)
         response_payload['response_hmac'] = MGMT.hmac_hex(
             response_mac_key, canonical_json(response_payload)
         )
@@ -3648,6 +3692,12 @@ class Allocator:
                 'operation_id must be 32 lowercase hexadecimal characters',
                 'AUTH_FAILED',
             )
+        expected_services_sha256 = payload.get('expected_services_sha256')
+        if expected_services_sha256 is not None and (
+                not identity_auth or not operation_id
+                or not isinstance(expected_services_sha256, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', expected_services_sha256)):
+            return 400, api_error('invalid Apply authority compare-and-swap', 'AUTH_FAILED')
         if MID is not None:
             try:
                 machine_id = MID.validate_machine_id(machine_id, required=True)
@@ -3789,6 +3839,25 @@ class Allocator:
                                 )
                         if client is None:
                             return 403, api_error('unknown client identity', 'AUTH_FAILED')
+                        if expected_services_sha256 is not None:
+                            try:
+                                verify_sqlite_apply_authority(
+                                    self.cfg, machine_id, client.get('services') or {}
+                                )
+                                current_services_sha256 = hashlib.sha256(
+                                    canonical_json(client.get('services') or {}).encode('utf-8')
+                                ).hexdigest()
+                            except ValueError:
+                                return 409, api_error(
+                                    'current Server/SQLite authority is inconsistent; preserve Apply journal',
+                                    'RECOVERY_REQUIRED',
+                                )
+                            if not hmac.compare_digest(
+                                    expected_services_sha256, current_services_sha256):
+                                return 409, api_error(
+                                    'Server authority changed since Apply prepare; preserve journal',
+                                    'RECOVERY_REQUIRED',
+                                )
                         if compensation is not None:
                             try:
                                 if (type(compensation.get('schema_version')) is not int

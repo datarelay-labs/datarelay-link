@@ -3787,6 +3787,7 @@ frp_enroll_services() {
   local allocated_file="$7" meta_file="$8"
   local auth_mode="${9:-${FRP_MGMT_AUTH:-enrollment}}"
   local recovery_mode="${10:-0}" compensation_meta="${11:-}"
+  local expected_prior_services_sha256="${12:-}"
   if [[ "$recovery_mode" != 0 ]]; then
     [[ "$auth_mode" == identity ]] || return 1
   fi
@@ -3805,13 +3806,17 @@ PYCOMPURL
 )" || return 1
   fi
   local verify_rc=0 reconcile_header=0
-  [[ "$recovery_mode" != 1 ]] || reconcile_header=1
-  frp_client_hook_log enroll
+  [[ "$recovery_mode" != 1 && "$recovery_mode" != 3 ]] || reconcile_header=1
+  if [[ "$recovery_mode" == 3 ]]; then
+    frp_client_hook_log apply_preflight
+  else
+    frp_client_hook_log enroll
+  fi
   if [[ "${FRP_CLIENT_HOOK_ENROLL_FAIL:-}" == "1" ]]; then
     echo "ERROR: allocator unavailable" >&2
     return 3 # explicit pre-send fixture: no mutation possible
   fi
-  if [[ -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
+  if [[ "$recovery_mode" != 3 && -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
     python3 - "$FRP_CLIENT_ENROLL_COUNT_FILE" <<'PY'
 from pathlib import Path
 p = Path(__import__('sys').argv[1])
@@ -3835,7 +3840,7 @@ PY
         ;;
     esac
   fi
-  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" "$compensation_meta" <<'PY'
+  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" "$compensation_meta" "$expected_prior_services_sha256" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 raw=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
@@ -3881,7 +3886,11 @@ if op_id:
     payload['operation_id']=op_id
 if sys.argv[6] == '1':
     marker = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
-    payload['apply_recovery'] = {'schema_version': 1, 'expected_ports': marker['expected_ports']}
+    payload['apply_recovery'] = {
+        'schema_version': 1,
+        'expected_ports': marker['expected_ports'],
+        'expected_prior_services_sha256': marker.get('prior_authority_sha256'),
+    }
 elif sys.argv[6] == '2':
     import re
     meta = json.loads(Path(sys.argv[8]).read_text(encoding='utf-8'))
@@ -3898,6 +3907,13 @@ elif sys.argv[6] == '2':
         elif item.get('enabled', True) is not False:
             raise SystemExit('ERROR: missing previous reservation')
     payload['apply_compensation'] = {'schema_version': 1, 'authority_sha256': digest, 'expected_ports': ports}
+elif sys.argv[6] == '3':
+    payload['apply_preflight'] = {'schema_version': 1}
+if sys.argv[6] == '0' and len(sys.argv) > 9 and sys.argv[9]:
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', sys.argv[9]):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid prior Apply authority digest')
+    payload['expected_services_sha256'] = sys.argv[9]
 print(json.dumps(payload, separators=(',', ':')))
 PY
 )" || return 1
@@ -3967,10 +3983,43 @@ expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: allocator response HMAC verification failed')
 if os.environ['RECOVERY_MODE'] == '1':
-    if (d.get('apply_recovery_verified') is not True
-            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
-            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
+    common = (d.get('operation_id') == os.environ.get('FRP_CLIENT_OPERATION_ID')
+              and d.get('request_nonce') == os.environ['RECOVERY_NONCE'])
+    if common and d.get('apply_prior_authority_verified') is True:
+        import re
+        digest=d.get('services_sha256')
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise SystemExit('ERROR: RECOVERY_REQUIRED: Server prior-authority proof omitted its digest')
+        meta={
+            'frp_server': str(d['frp_server']),
+            'frp_server_port': str(d['frp_server_port']),
+            'frp_transport': str(d.get('frp_transport') or 'tcp'),
+            'prior_authority_sha256': digest,
+        }
+        if 'public_hostname' in d:
+            meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+        Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
+        raise SystemExit(4)
+    if not (common and d.get('apply_recovery_verified') is True):
         raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove current pending Apply authority')
+if os.environ['RECOVERY_MODE'] == '3':
+    import re
+    digest = d.get('services_sha256')
+    if (d.get('apply_preflight_verified') is not True
+            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
+            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']
+            or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove pre-Apply authority')
+    meta={
+        'frp_server': str(d['frp_server']),
+        'frp_server_port': str(d['frp_server_port']),
+        'frp_transport': str(d.get('frp_transport') or 'tcp'),
+        'prior_authority_sha256': digest,
+    }
+    if 'public_hostname' in d:
+        meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+    Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
+    raise SystemExit(0)
 if os.environ['RECOVERY_MODE'] == '2' and d.get('apply_compensation_verified') is not True:
     raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not verify compensation')
 authority = d.get('apply_authority_sha256')
@@ -4007,7 +4056,7 @@ PY
       return 0
     else
       verify_rc=$?
-      if [[ "$verify_rc" -eq 2 || "$verify_rc" -eq 3 ]]; then
+      if [[ "$verify_rc" -eq 2 || "$verify_rc" -eq 3 || "$verify_rc" -eq 4 ]]; then
         return "$verify_rc"
       fi
       return 1
@@ -4526,6 +4575,11 @@ try:
     for key in ("prior_state_sha256", "candidate_state_sha256", "started_at"):
         if key in data and not isinstance(data[key], str):
             raise ValueError("invalid field")
+    if "prior_authority_sha256" in data and (
+            not isinstance(data["prior_authority_sha256"], str)
+            or len(data["prior_authority_sha256"]) != 64
+            or any(ch not in "0123456789abcdef" for ch in data["prior_authority_sha256"])):
+        raise ValueError("invalid prior authority digest")
 except (OSError, ValueError, TypeError) as exc:
     raise SystemExit("ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve apply-pending.json; " + str(exc))
 PYPENDING
@@ -4604,7 +4658,7 @@ PYEXTRACT
 
 frp_pending_write() {
   local phase="$1" op_id="$2" server_outcome="${3:-pending}"
-  local dest current candidate receipt="${4:-}"
+  local dest current candidate receipt="${4:-}" prior_authority_sha256="${5:-}"
   frp_pending_validate || return 1
   dest="$(frp_client_pending_path)"
   current="$(frp_client_state_path)"
@@ -4612,12 +4666,13 @@ frp_pending_write() {
   if [[ -n "$candidate" && -f "$candidate" ]]; then
     frp_state_has_secrets "$candidate" || return 1
   fi
-  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" "$receipt" <<'PY'
+  python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" "$receipt" "$prior_authority_sha256" <<'PY'
 import json, os, sys, tempfile, time
 from pathlib import Path
 dest = Path(sys.argv[1])
 phase, op_id, server_outcome = sys.argv[2:5]
 current, candidate = Path(sys.argv[5]), Path(sys.argv[6]) if sys.argv[6] else None
+prior_authority_sha256 = sys.argv[8]
 outcomes = {"prepare": "pending", "server_mutation": "ok", "local_commit": "ok"}
 if phase not in outcomes or server_outcome != outcomes[phase] or not op_id or len(op_id) > 128:
     raise SystemExit("ERROR: RECOVERY_REQUIRED: invalid pending Apply transition")
@@ -4694,6 +4749,13 @@ marker = {
     'candidate_state_sha256': sha(candidate) if candidate else '',
     'intent_sha256': intent_sha256,
 }
+if prior_authority_sha256:
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', prior_authority_sha256):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid prior Server authority digest')
+    marker['prior_authority_sha256'] = prior_authority_sha256
+elif dest.exists() and prior.get('prior_authority_sha256'):
+    marker['prior_authority_sha256'] = prior['prior_authority_sha256']
 # The immutable snapshot is part of the same durable journal write, not a
 # temporary session file. Legacy journals remain readable, never fabricated.
 if dest.exists():
