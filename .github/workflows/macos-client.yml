@@ -35,6 +35,7 @@ jobs:
           DRLINK_NATIVE_TARGET: ${{ matrix.target }}
           DRLINK_NATIVE_LINKER: cc
           DRLINK_NATIVE_STRIP: strip
+          DRLINK_MCP_SERVER_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
           cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml
