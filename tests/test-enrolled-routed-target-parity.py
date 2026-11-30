@@ -106,6 +106,21 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
         for loopback in ("127.0.0.1", "localhost"):
             self.assertIsNone(v24.enrolled_target_object_name(loopback))
 
+    def test_failed_multi_service_enrollment_leaves_no_partial_sqlite_state(self):
+        from unittest.mock import patch
+        before = self.server.current_revision()
+        original = self.server.set_published_service
+        def fail_second(client, name, **kwargs):
+            if name == "aio-ssh":
+                raise RuntimeError("injected second publication failure")
+            return original(client, name, **kwargs)
+        with patch.object(self.server, "set_published_service", side_effect=fail_second):
+            with self.assertRaises(Exception):
+                self._publish()
+        self.assertIsNone(self.server.get_client(CLIENT))
+        self.assertEqual(self._server_rows(), [])
+        self.assertEqual(self.server.current_revision(), before)
+
     def test_enrollment_lan_targets_are_bound_not_self(self):
         self._publish()
         rows = self._server_rows()

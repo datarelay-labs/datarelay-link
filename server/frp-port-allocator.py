@@ -209,12 +209,12 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
     under /var/lib/drlink/runtime/ for transport/reconcile, but SQLite is SSOT.
     """
     if RP is None or not isinstance(client, dict) or not machine_id:
-        return
+        return False
     try:
         plane = RP.open_plane(cfg)
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
-        return
+        return False
     try:
         addresses = []
         observed = client.get('observed') if isinstance(client.get('observed'), dict) else {}
@@ -234,13 +234,62 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
             addresses=addresses,
             connected=True,
         )
+        return True
     except Exception as exc:
         print('allocator control-plane sync failed: %s' % exc, flush=True)
+        return False
     finally:
         try:
             plane.close()
         except Exception:
             pass
+
+
+def verify_sqlite_apply_authority(cfg, machine_id, services):
+    """Confirm allocator inventory agrees with canonical publication rows.
+
+    Read only, one SQLite snapshot. This is not a cross-store transaction;
+    a subsequent operator mutation can still invalidate the observation.
+    """
+    if RP is None:
+        raise ValueError('SQLite authority unavailable')
+    from drlink_v24 import enrolled_destination_reference
+    from drlink_upgrade_reconcile import is_v24_runtime_projection
+
+    plane = None
+    try:
+        plane = RP.ControlPlane(RP.root_from_cfg(cfg), read_only=True)
+        plane.conn.execute("BEGIN")
+        rows = {str(r['name']).casefold(): r for r in plane.conn.execute(
+            "SELECT p.*, m.delete_pending FROM published_services p "
+            "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+            "WHERE p.client_id=? AND p.released=0", (machine_id,))}
+        expected_enabled = set()
+        for sid, rec in services.items():
+            if not isinstance(rec, dict):
+                raise ValueError('invalid inventory record')
+            name = (str(rec.get('name') or sid) if is_v24_runtime_projection(
+                sid, rec, plane=plane, client_id=machine_id) else str(sid)).casefold()
+            row = rows.get(name)
+            enabled = rec.get('enabled') is not False
+            if enabled:
+                expected_enabled.add(name)
+            if row is None or bool(row['enabled']) != enabled or row['delete_pending']:
+                raise ValueError('SQLite publication missing, disabled or pending deletion')
+            if coerce_port(row['public_port']) != coerce_port(rec.get('remote_port')):
+                raise ValueError('SQLite reservation differs')
+            if enabled:
+                host, _ = enrolled_destination_reference(rec.get('local_ip'))
+                if (str(row['target_host']) != host
+                        or coerce_port(row['target_port']) != coerce_port(rec.get('local_port'))):
+                    raise ValueError('SQLite publication target differs')
+        if {name for name, row in rows.items() if row['enabled'] and not row['delete_pending']} != expected_enabled:
+            raise ValueError('SQLite enabled publication scope differs')
+    except Exception as exc:
+        raise ValueError('SQLite publication authority unavailable or inconsistent') from exc
+    finally:
+        if plane is not None:
+            plane.close()
 
 
 def _load_machine_id():
@@ -3381,6 +3430,7 @@ class Allocator:
                                 if port is None:
                                     raise ValueError('missing reservation')
                                 allocated.append({'id': sid, 'remote_port': port})
+                            verify_sqlite_apply_authority(self.cfg, machine_id, services)
                             recovery_receipt = {
                                 'operation_id': op,
                                 'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
@@ -3597,6 +3647,7 @@ class Allocator:
                                         or compensation['schema_version'] != 1
                                         or not operation_id):
                                     raise ValueError('invalid compensation version')
+                                verify_sqlite_apply_authority(self.cfg, machine_id, client.get('services') or {})
                                 expected = compensation['authority_sha256']
                                 actual = hashlib.sha256(canonical_json(client.get('services') or {}).encode('utf-8')).hexdigest()
                                 if not isinstance(expected, str) or not hmac.compare_digest(expected, actual):
@@ -3670,7 +3721,6 @@ class Allocator:
 
                         client['services'] = updated
                         self.save_registry(state)
-                        sync_enrollment_to_control_plane(self.cfg, client, machine_id)
 
                         if pending_nonce:
                             try:
@@ -3699,8 +3749,22 @@ class Allocator:
                                 return 403, api_error(
                                     nonce_error, classify_auth_error(nonce_error)
                                 )
+                        if not sync_enrollment_to_control_plane(self.cfg, client, machine_id):
+                            clients[machine_id] = previous_client
+                            self.save_registry(state)
+                            return 500, api_error(
+                                'SQLite publication synchronization failed; verify current authority before retry',
+                                'RECOVERY_REQUIRED',
+                            )
                         response_mac_key = client.get('mgmt_mac_key')
                         if operation_id:
+                            try:
+                                verify_sqlite_apply_authority(self.cfg, machine_id, client['services'])
+                            except ValueError:
+                                return 409, api_error(
+                                    'SQLite publication authority does not match applied inventory; preserve journal',
+                                    'RECOVERY_REQUIRED',
+                                )
                             authority_receipt = {
                                 'operation_id': operation_id,
                                 'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
@@ -3810,7 +3874,16 @@ class Allocator:
 
                         client['services'] = updated
                         self.save_registry(state)
-                        sync_enrollment_to_control_plane(self.cfg, client, machine_id)
+                        if not sync_enrollment_to_control_plane(self.cfg, client, machine_id):
+                            if previous_client is None:
+                                clients.pop(machine_id, None)
+                            else:
+                                clients[machine_id] = previous_client
+                            self.save_registry(state)
+                            return 500, api_error(
+                                'SQLite enrollment synchronization failed; verify current authority before retry',
+                                'RECOVERY_REQUIRED',
+                            )
 
                         def _rollback_enrollment_attempt():
                             if previous_client is None:

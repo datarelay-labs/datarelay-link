@@ -242,8 +242,19 @@ runtime, restores local files, and only restarts the previous enabled service
 set after verified compensation. The Agent worker shares the Apply barrier and
 defers while any pending Apply journal exists, including unknown journals.
 Recovered activation rechecks Server bindings before removing the journal.
-These checks are scoped to the allocator inventory and are not a distributed
-SQLite/runtime transaction or guarantee against a later Server change.
+The Server enrolls the Client, Managed Host, publications and associated
+objects in one SQLite mutation. SQLite synchronization errors return
+RECOVERY_REQUIRED rather than a signed success; failed synchronization
+restores the previous allocator inventory. A signed mutation nonce is
+persisted before SQLite synchronization, so a rejected SQLite write may
+consume that nonce. Recovery, conditional compensation and new Apply
+authority receipts also compare the inventory with the canonical SQLite
+publication rows (enabled scope, target and port) using one read-only
+snapshot. SQLite-only publication drift is rejected even when the allocator
+inventory is unchanged. These observations do not create an atomic
+transaction spanning the registry, enrollment records, SQLite, or runtime.
+Nor do they prove every referenced Network/Service Object's effective target
+or prevent a later Server change.
 Native installed qualification is required; isolated allocator/Agent tests are
 not release acceptance.
 

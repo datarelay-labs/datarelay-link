@@ -670,6 +670,25 @@ def sync_enrolled_client(
     Registry JSON must not remain an independent authority; callers should treat
     this SQLite write as the durable inventory commit for the enrollment.
     """
+    # Join the existing ControlPlane mutation transaction. All nested
+    # enrollment publications, client/endpoint objects and owner-group
+    # extension must commit together, with one runtime generation.
+    if not plane._batch_mode:
+        def write():
+            prior_results = plane._batch_results
+            plane._batch_mode = True
+            plane._batch_results = []
+            try:
+                return sync_enrolled_client(
+                    plane, client_id=client_id, hostname=hostname, label=label,
+                    description=description, services=services, addresses=addresses,
+                    connected=connected)
+            finally:
+                plane._batch_mode = False
+                plane._batch_results = prior_results
+        return plane._mutate("sync authenticated enrollment " + client_id,
+                             "synchronize enrolled client and publications", write)
+
     addresses = addresses or []
     if hostname and not any(a.get("address") == hostname for a in addresses):
         # hostname may be non-IP; only seed IP-looking observed addresses
