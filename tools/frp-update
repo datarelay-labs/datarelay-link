@@ -804,6 +804,10 @@ export FRP_TXN_ROLE
 # backup root. Take it before the Agent management lock, never the reverse.
 CLIENT_LOCK_ACQUIRED=0
 release_update_locks() {
+  if [[ -n "${FRP_ENGINE_WORKER_LOCK_FD:-}" ]]; then
+    exec {FRP_ENGINE_WORKER_LOCK_FD}>&- 2>/dev/null || true
+    unset FRP_ENGINE_WORKER_LOCK_FD
+  fi
   if [[ "$CLIENT_LOCK_ACQUIRED" == 1 ]]; then
     frp_release_client_lock
   fi
@@ -847,6 +851,24 @@ if [[ "$UPDATE_ROLE" != server ]]; then
   fi
   frp_acquire_client_lock || exit 1
   CLIENT_LOCK_ACQUIRED=1
+  # Lifecycle worker and product upgrade already share this stable inode.
+  # Acquire before snapshots, journal inspection and candidate execution.
+  # The Agent management lock alone does not exclude background projection.
+  worker_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
+  frp_require_safe_write_path "$worker_lock" || exit 1
+  exec {FRP_ENGINE_WORKER_LOCK_FD}>>"$worker_lock"
+  chmod 0600 "$worker_lock" || exit 1
+  if ! python3 - "$FRP_ENGINE_WORKER_LOCK_FD" <<'PYWORKERLOCK'
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(1)
+PYWORKERLOCK
+  then
+    echo "ERROR: Agent lifecycle reconciliation is running; retry the engine update." >&2
+    exit 1
+  fi
 fi
 
 frp_txn_validate_role "$FRP_TXN_ROLE" || exit 1

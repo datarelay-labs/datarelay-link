@@ -117,6 +117,10 @@ class AgentIdleRuntimeHealth(unittest.TestCase):
         set_lifecycle_intent("paused", root=self.root)
         self.assertEqual(self.probe()["level"], "Paused")
         self.assertEqual(self.probe("active")["level"], "Warning")
+        self.assertEqual(self.diagnostic("active"), doctor.WARN)
+        self.desired()
+        self.assertEqual(self.diagnostic("inactive"), doctor.PASS)
+        self.assertEqual(self.diagnostic("failed"), doctor.FAIL)
 
     def test_status_explains_idle_without_claiming_relay_connectivity(self):
         with patch.dict(os.environ, {"DRLINK_TEST_RUNTIME_UNIT": "inactive"}), \

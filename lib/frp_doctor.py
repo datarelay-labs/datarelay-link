@@ -3738,10 +3738,36 @@ def check_client(report, paths, facts, skip_network):
         report.add('frpc_config', FAIL, 'frpc.toml is missing', '', 'sudo drlink system synchronize, or restore from backup', 'state')
 
     check_agent_runtime_projection(report, paths, state)
-    if not agent_runtime_required(paths, state):
-        info = (facts.get('units') or {}).get('frpc') or {}
-        active = str(info.get('active') or 'unknown')
-        if active == 'inactive' and str(info.get('result') or 'success') == 'success':
+    info = (facts.get('units') or {}).get('frpc') or {}
+    active = str(info.get('active') or 'unknown')
+    runtime_result = str(info.get('result') or 'success')
+    # Match public Agent status: intentionally paused is not a missing
+    # runtime failure, but active while paused is a real inconsistency.
+    # Read the persisted lifecycle intent without repairing or changing it.
+    intent = 'running'
+    intent_path = '/var/lib/drlink/agent-lifecycle.json'
+    if paths.exists(intent_path):
+        try:
+            value = json.loads(paths.read_text(intent_path) or '')
+            if (not isinstance(value, dict)
+                    or type(value.get('schema')) is not int or value['schema'] != 1
+                    or value.get('intent') not in ('running', 'paused')):
+                raise ValueError('unsupported lifecycle intent')
+            intent = value['intent']
+        except (ValueError, TypeError):
+            intent = 'unknown'
+            report.add('agent_lifecycle_intent', WARN, 'Agent lifecycle intent is invalid or unreadable',
+                       '', 'Preserve the intent file and inspect Agent status; doctor does not change state.', 'runtime')
+    if intent == 'paused' and runtime_result == 'success' and active in ('inactive', 'dead'):
+        report.add('frpc_service', PASS, 'Agent runtime is intentionally paused',
+                   'state=%s' % active, '', 'runtime')
+    elif intent == 'paused' and active == 'active':
+        report.add('frpc_service', WARN if runtime_result == 'success' else FAIL,
+                   'Agent runtime is active while lifecycle intent is paused',
+                   'state=%s result=%s' % (active, runtime_result),
+                   'Verify the intended lifecycle state; doctor does not stop or restart services.', 'runtime')
+    elif not agent_runtime_required(paths, state):
+        if active == 'inactive' and runtime_result == 'success':
             report.add(
                 'frpc_service', PASS,
                 'frpc is inactive because no enabled services are published',

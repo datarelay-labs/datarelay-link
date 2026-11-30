@@ -217,6 +217,14 @@ Unknown journal schemas defer pruning, even when the retention count is exceeded
 On dual-role hosts engine updates take the Server lifecycle lock before
 the Agent management lock when updating Agent binaries. The shared flock
 inode is retained after release, so waiters cannot split across two inodes.
+Engine update/recovery also acquires the same software-upgrade barrier used
+by the background lifecycle worker before reading snapshots or journals.
+If reconciliation is in progress, retry after it finishes; no binary
+replacement or recovery mutation is attempted.
+Doctor distinguishes an intentionally paused inactive Agent from an
+unexpected active runtime with paused intent. It reports the latter
+as a warning (or a failure when the runtime result is failed), without
+changing lifecycle intent or restarting services.
 
 
 Linux/macOS product and engine updates validate role-specific and historical

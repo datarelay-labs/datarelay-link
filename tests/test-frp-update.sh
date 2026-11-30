@@ -622,6 +622,19 @@ if command -v flock >/dev/null 2>&1; then
   flock -u "$HOLD_FD"
   exec {HOLD_FD}>&-
   pass "DUAL_ROLE_ENGINE_LOCK_SERIALIZATION"
+  # The background worker uses a separate stable software-upgrade barrier.
+  # A binary update/recovery must also exclude that worker before snapshots.
+  exec {HOLD_FD}>>"$LOCKTREE/etc/frp/client-software-upgrade.lock"
+  flock -n "$HOLD_FD"
+  for role in client both; do
+    if run_update "$LOCKTREE" --role "$role" --check >"$WORKDIR/engine-worker-lock.out" 2>&1; then
+      fail "engine $role bypassed lifecycle worker barrier"
+    fi
+    grep -q 'Agent lifecycle reconciliation is running' "$WORKDIR/engine-worker-lock.out" || fail "worker lock guidance"
+  done
+  flock -u "$HOLD_FD"
+  exec {HOLD_FD}>&-
+  pass "ENGINE_LIFECYCLE_WORKER_BARRIER"
 fi
 
 K="$WORKDIR/case-k"
