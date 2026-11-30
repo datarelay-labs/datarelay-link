@@ -162,6 +162,41 @@ class OAuthRedirectUriValidationTests(unittest.TestCase):
             )
             self.assertIn(uri, issued["redirect_uris"])
 
+    def test_authorize_allows_only_dynamic_port_for_registered_loopback_uri(self):
+        issued = self.plane.register_oauth_client(
+            {
+                "redirect_uris": ["http://localhost/callback"],
+                "token_endpoint_auth_method": "none",
+                "client_name": "dynamic-loopback",
+            }
+        )
+        resolved = self.plane.resolve_oauth_authorize_client(
+            issued["client_id"], "http://localhost:57479/callback"
+        )
+        self.assertEqual(resolved["redirect_uri"], "http://localhost:57479/callback")
+        for uri in (
+            "http://127.0.0.1:57479/callback",
+            "http://localhost:57479/other",
+            "http://localhost:57479/callback?extra=1",
+            "https://localhost:57479/callback",
+        ):
+            with self.assertRaises(ControlPlaneError, msg=uri):
+                self.plane.resolve_oauth_authorize_client(issued["client_id"], uri)
+
+    def test_cimd_authorize_allows_rfc8252_dynamic_loopback_port(self):
+        client_id = "https://client.example/metadata"
+        resolved = self.plane.resolve_oauth_authorize_client(
+            client_id,
+            "http://localhost:46589/callback",
+            _cimd_doc={
+                "client_name": "CIMD loopback client",
+                "redirect_uris": ["http://localhost/callback"],
+                "scope": "drlink.ai offline_access",
+            },
+        )
+        self.assertEqual(resolved["source"], "cimd")
+        self.assertEqual(resolved["redirect_uri"], "http://localhost:46589/callback")
+
     def test_authorize_rejects_deceptive_redirect_via_http(self):
         port = free_port()
         bridge = MCPBridge(root=self.tmp, plane=self.plane, auto_agents=False)

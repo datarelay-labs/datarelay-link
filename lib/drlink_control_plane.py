@@ -4173,6 +4173,44 @@ class ControlPlane:
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
 
+    def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
+        """Match exact redirects, plus RFC 8252 dynamic loopback ports.
+
+        Native clients such as Claude Code reserve an ephemeral localhost port
+        for the OAuth callback. Permit only that port to vary when the
+        registered callback is an unported loopback HTTP URI; host, path,
+        query, and fragment must still match exactly.
+        """
+        if registered_uri == requested_uri:
+            return True
+        from urllib.parse import urlparse
+
+        try:
+            registered = urlparse(registered_uri)
+            requested = urlparse(requested_uri)
+            registered_port = registered.port
+            requested_port = requested.port
+        except ValueError:
+            return False
+        if (
+            registered.scheme != "http"
+            or requested.scheme != "http"
+            or registered.username is not None
+            or registered.password is not None
+            or requested.username is not None
+            or requested.password is not None
+            or registered_port is not None
+            or requested_port is None
+            or not self._oauth_loopback_http_host(registered.hostname or "")
+            or (registered.hostname or "").lower() != (requested.hostname or "").lower()
+            or registered.path != requested.path
+            or registered.params != requested.params
+            or registered.query != requested.query
+            or registered.fragment != requested.fragment
+        ):
+            return False
+        return True
+
     def _cimd_exact_identifier(self, url: str) -> str:
         """Return the Client Identifier URL unchanged.
 
@@ -4443,7 +4481,7 @@ class ControlPlane:
         static = self._lookup_oauth_client(client_id)
         if static is not None:
             allowed = self._redirect_uris_list(static["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not any(self._oauth_redirect_uri_matches(uri, redirect_uri) for uri in allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             principal = self.conn.execute(
                 "SELECT * FROM ai_principals WHERE id = ? AND enabled = 1", (static["principal_id"],)
@@ -4462,7 +4500,7 @@ class ControlPlane:
         dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not any(self._oauth_redirect_uri_matches(uri, redirect_uri) for uri in allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             return {
                 "client_id": client_id,
@@ -4480,7 +4518,7 @@ class ControlPlane:
             if not isinstance(redirects, list):
                 raise ControlPlaneError("CIMD redirect_uris must be a list")
             allowed = [self._validate_oauth_redirect_uri(str(x)) for x in redirects]
-            if redirect_uri not in allowed:
+            if not any(self._oauth_redirect_uri_matches(uri, redirect_uri) for uri in allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             now = utc_now_iso()
             cimd_scope = str(doc.get("scope") or "drlink.ai offline_access").strip()

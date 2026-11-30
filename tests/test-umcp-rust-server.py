@@ -193,6 +193,24 @@ class RustNativeMcpE2E(unittest.TestCase):
                 )
                 self.assertEqual(status, 201)
                 client_id = json.loads(registered_body)["client_id"]
+                dynamic_registration = dict(registration, redirect_uris=["http://localhost/callback"])
+                status, _, dynamic_body = open_request(
+                    "/oauth/register", data=json.dumps(dynamic_registration).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                self.assertEqual(status, 201)
+                dynamic_client = json.loads(dynamic_body)["client_id"]
+                dynamic_fields = {
+                    "response_type": "code", "client_id": dynamic_client,
+                    "redirect_uri": "http://localhost:46589/callback",
+                    "code_challenge": "a" * 43, "code_challenge_method": "S256",
+                    "resource": resource, "scope": "drlink.ai offline_access", "state": "dynamic-port",
+                }
+                status, _, dynamic_page = open_request(
+                    "/oauth/authorize?" + urllib.parse.urlencode(dynamic_fields)
+                )
+                self.assertEqual(status, 200, dynamic_page.decode()[:160])
+                self.assertIn("Approve Data Relay Link connection", dynamic_page.decode())
                 invalid_registration = dict(registration, redirect_uris=["http://127.0.0.1:4300/*"])
                 status, _, _ = open_request(
                     "/oauth/register", data=json.dumps(invalid_registration).encode(),
