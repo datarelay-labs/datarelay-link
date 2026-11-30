@@ -465,6 +465,132 @@ function Write-FrpEngineUpdateJournal {
     Write-FrpRuntimeTransactionJournal -Journal $Journal
 }
 
+# Recovery trusts only the protected product transaction and its fixed
+# snapshot paths. Never execute a backup from a different filesystem path.
+function Assert-FrpRecoveryPath {
+    param([string]$Path,[switch]$Directory)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -ne [bool]$Directory -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'ERROR: unsafe recovery path'
+    }
+    if (Test-FrpIsWindowsHost) {
+        Initialize-FrpNativeAiFiles
+        [Drlink.NativeAiFiles]::CheckCodePath($item.FullName,[bool]$Directory)
+        $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $trusted += [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        }
+        $mask = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
+        $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw 'ERROR: untrusted recovery path owner' }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights -band $mask)) { throw 'ERROR: untrusted recovery path writer' }
+        }
+    }
+}
+
+function Get-FrpRecoveryDigest {
+    param([string]$Path)
+    Assert-FrpRecoveryPath -Path (Split-Path -Parent $Path) -Directory
+    try { $null = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return $null }
+    Assert-FrpRecoveryPath -Path $Path
+    return (Get-FrpSha256HexOfFile -Path $Path)
+}
+
+function Get-FrpEngineRecoveryInvariantHashes {
+    $paths = [ordered]@{
+        config=(Get-FrpTomlPath); state=(Get-FrpStatePath); client_id=(Get-FrpClientIdPath)
+        identity_pub=(Get-FrpIdentityPubPath); identity_mac=(Get-FrpIdentityMacPath)
+        identity_dpapi=(Join-Path (Get-FrpStateDir) 'client-identity.key.dpapi')
+        identity_plain=(Join-Path (Get-FrpStateDir) 'client-identity.key')
+        allocator_ca=(Get-FrpAllocatorCaPath)
+    }
+    $hashes = [ordered]@{}
+    foreach ($name in $paths.Keys) { $hashes[$name] = Get-FrpRecoveryDigest -Path $paths[$name] }
+    return $hashes
+}
+
+function Invoke-FrpInterruptedEngineRecovery {
+    # Called only by an explicit engine-update retry under the management lock.
+    # Restore verified bytes, not a possibly stale service publication or intent.
+    $journalPath = Get-FrpEngineUpdateJournalPath
+    try {
+        if ($script:FrpClientLockDepth -lt 1 -or [string]$script:FrpClientLockOwner -ne [string]$PID) { throw 'ERROR: recovery requires the management lock' }
+        if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) { throw 'ERROR: overlapping relay configuration transaction requires review' }
+        Assert-FrpRecoveryPath -Path (Get-FrpWindowsRoot) -Directory
+        Assert-FrpRecoveryPath -Path (Get-FrpStateDir) -Directory
+        Assert-FrpRecoveryPath -Path $journalPath
+        if ((Get-Item -LiteralPath $journalPath).Length -gt 32768) { throw 'ERROR: oversized recovery journal' }
+        $j = Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($j.schema_version -ne 2 -or $j.phase -notin @('APPLYING','RECOVERY_REQUIRED')) { throw 'ERROR: unsupported recovery journal; preserve for review' }
+        $backupRoot = [IO.Path]::GetFullPath((Get-FrpBackupDir))
+        $backup = [string]$j.backup
+        if (-not [IO.Path]::IsPathRooted($backup) -or
+            $backup -cne [IO.Path]::GetFullPath($backup) -or
+            (Split-Path -Parent $backup) -ine $backupRoot -or
+            (Split-Path -Leaf $backup) -cnotmatch '^update-[0-9]{14}-[0-9a-f]{8}$') {
+            throw 'ERROR: unexpected recovery backup location'
+        }
+        Assert-FrpRecoveryPath -Path $backupRoot -Directory
+        Assert-FrpRecoveryPath -Path $backup -Directory
+        $current = Get-FrpEngineRecoveryInvariantHashes
+        $expected = $j.invariant_sha256
+        foreach ($name in $current.Keys) {
+            if (-not (Test-FrpObjectHasProperty -Object $expected -Name $name) -or
+                ($null -ne $expected.$name -and [string]$expected.$name -cnotmatch '^[0-9a-f]{64}$') -or
+                $current[$name] -cne $expected.$name) {
+                throw 'ERROR: enrolled configuration or identity changed; recovery refused without rewriting state'
+            }
+        }
+        $targets = [ordered]@{'frpc.exe'=(Get-FrpFrpcPath);'version'=(Get-FrpVersionPath)}
+        foreach ($name in $targets.Keys) {
+            if (-not (Test-FrpObjectHasProperty -Object $j.snapshot_sha256 -Name $name)) { throw 'ERROR: incomplete recovery snapshot' }
+            $expectedHash = $j.snapshot_sha256.$name
+            if ($null -ne $expectedHash -and [string]$expectedHash -cnotmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid recovery digest' }
+            if ($name -eq 'frpc.exe' -and -not $expectedHash) { throw 'ERROR: no previous qualified engine to restore' }
+            if ((Get-FrpRecoveryDigest -Path (Join-Path $backup $name)) -cne $expectedHash) { throw 'ERROR: recovery backup digest mismatch' }
+            # Reject unexpected filesystem objects even if their bytes are not used.
+            $null = Get-FrpRecoveryDigest -Path $targets[$name]
+        }
+        if ((Get-FrpClientStatus).Running) {
+            Stop-FrpClient | Out-Null
+            if ((Get-FrpClientStatus).Running) { throw 'ERROR: relay shutdown could not be verified' }
+        }
+        foreach ($name in $targets.Keys) {
+            $dest = $targets[$name]
+            $expectedHash = $j.snapshot_sha256.$name
+            if ((Get-FrpRecoveryDigest -Path $dest) -cne $expectedHash) {
+                if ($expectedHash) {
+                    Copy-FrpProtectedFile -Source (Join-Path $backup $name) -Destination $dest | Out-Null
+                } else { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop }
+            }
+            if ((Get-FrpRecoveryDigest -Path $dest) -cne $expectedHash) { throw 'ERROR: recovered file digest mismatch' }
+        }
+        Protect-FrpExecutionTree
+        # Only check the installed path under normal OS policy; no alternate
+        # launch, exclusion, or automatic relay activation.
+        Assert-FrpEngineExecutable -Path (Get-FrpFrpcPath)
+        $after = Get-FrpEngineRecoveryInvariantHashes
+        foreach ($name in $current.Keys) {
+            if ($after[$name] -cne $current[$name]) { throw 'ERROR: enrolled configuration changed during recovery' }
+        }
+        if ((Get-FrpClientStatus).Running) { throw 'ERROR: unexpected runtime during recovery' }
+        Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+        Write-Host 'ENGINE_RECOVERY=PASS (previous engine and metadata verified; relay stopped)'
+        Write-Host 'Operator intent preserved. If active operation is intended, reconcile with system synchronize; do not re-enroll.'
+        return 0
+    } catch {
+        Write-Host ("ERROR: interrupted engine recovery failed: {0}" -f $_.Exception.Message)
+        Write-Host 'RECOVERY_REQUIRED=YES'
+        return 1
+    }
+}
+
 function New-FrpEntryClaim {
     param([string]$Action,[string]$Locator,[string]$MachineId,[string]$Hostname,
           [string]$PrivatePem,[string]$PublicPem,[string]$Nonce)

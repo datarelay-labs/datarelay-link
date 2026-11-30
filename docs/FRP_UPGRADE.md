@@ -198,12 +198,17 @@ and the previous run state must be observed before rollback is reported.
 An interrupted update or failed rollback retains
 `state/engine-update-transaction.json` under the installed product root and the
 referenced `backups/update-*` directory. Diagnostics report
-`RECOVERY_REQUIRED`; another engine update refuses to overwrite that
-evidence. Preserve both and inspect the recorded hashes, current engine,
-configuration and process state before recovery. Do not re-enroll or delete
-the journal merely to retry. If Windows application control denies the engine,
-investigate the qualified artifact and security events; the product never
-disables Defender. Crash-resume automation is not yet qualified.
+`RECOVERY_REQUIRED`. On a supported recovery journal, an explicit
+`drlink system update engine` retry performs recovery only: it validates
+the protected backup and current enrolled identity/configuration digests,
+restores the previous engine and metadata when needed, and verifies execution
+at the installed path under normal Windows policy. The relay remains stopped
+and the current operator intent is preserved; this is file recovery, not proof
+of live relay readiness. Synchronize explicitly if active operation is intended.
+A changed identity/configuration, invalid journal, or blocked engine leaves
+the evidence intact. Do not re-enroll or delete the journal merely to retry.
+The product never disables Defender. Native crash-resume acceptance remains
+required.
 
 A Windows relay configuration change can revoke or redirect an existing
 binding. After execution preflight, the Agent stops stale relay traffic before

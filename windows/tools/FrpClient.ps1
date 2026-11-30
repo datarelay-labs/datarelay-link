@@ -829,9 +829,7 @@ function Invoke-FrpClientUpdate {
     $journalPath = Get-FrpEngineUpdateJournalPath
     try {
         if (Test-Path -LiteralPath $journalPath) {
-            Write-Host 'ERROR: prior engine update transaction requires recovery; preserve the journal and backup. Do not re-enroll.'
-            Write-Host 'RECOVERY_REQUIRED=YES'
-            return 1
+            return (Invoke-FrpInterruptedEngineRecovery)
         }
         Assert-FrpEngineRecoveryReady
         Initialize-FrpDirectories
@@ -886,9 +884,10 @@ function Invoke-FrpClientUpdate {
         $before = Get-FrpClientStatus
         $wasRunning = [bool]$before.Running
         $journal = [ordered]@{
-            schema_version=1; phase='APPLYING'; backup=$backupRoot
+            schema_version=2; phase='APPLYING'; backup=$backupRoot
             previous_running=$wasRunning; previous_pid=$before.Pid
             previous_intent=$before.RuntimeIntent; snapshot_sha256=$hashes
+            invariant_sha256=(Get-FrpEngineRecoveryInvariantHashes)
             candidate_sha256=$candidateDigest; package_sha256=$sha
         }
         Write-FrpEngineUpdateJournal -Journal $journal

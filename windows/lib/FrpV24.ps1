@@ -388,6 +388,9 @@ function Update-FrpV24RuntimeStatus {
     return $allAcknowledged
 }
 function Invoke-FrpV24LifecycleSync {
+    if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
+        throw 'ERROR: RECOVERY_REQUIRED: retry system update engine before background relay reconciliation.'
+    }
     # A pending config commit cannot be satisfied by a status receipt from
     # the prior runtime. Reconcile actual desired configuration first.
     if (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) -and
