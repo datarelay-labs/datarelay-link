@@ -43,7 +43,7 @@ drlink_online_install() (
   case "$target" in
     x86_64-unknown-linux-gnu)
       core_rel='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar'
-      core_sha='60bac2194cdf39a7d99fb6e1ff89addaedfe06dde5f0caca07940a213224529b'; core_size='21391360'
+      core_sha='544223b4995843703d4488b8ea4675405e0b538e1e7767b13f362208ca2928f0'; core_size='21391360'
       rows=(
     "lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server|7a496606e3a5b2566f06136a081398f507e44a98c9eb74e980b7668debef6340|1534552"
     "lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json|467af5c7e24a93784fb81dc1bd7ffeb2035cf781c844a98d419d40b126c22e78|827"
@@ -54,7 +54,7 @@ drlink_online_install() (
       ) ;;
     aarch64-unknown-linux-gnu)
       core_rel='dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar'
-      core_sha='057fb885dd4ae5f98c2169310c7b0009579c815cfc13cd09dc97f24bae502703'; core_size='21606400'
+      core_sha='ebf95905a85fa435993aceb9a87dbf2e4afe0430c1b9293455567b15daf3b72e'; core_size='21606400'
       rows=(
     "lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server|f0025752b3fdc5d4f6a446598598787f79fb339fc91d599c5227765834752da4|1378792"
     "lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json|08f5eeec3701d8354cf6c636fc4c2be5df903001c33ff80e740e863070a3d79b|828"
@@ -97,11 +97,11 @@ drlink_online_install() (
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' '31075be504402059ba611470a7d0dbdbc8286a6fa906713f5baa25ceb1645a7e' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' 'b8c44b0e137c83a1f441b3f31d309f9bf7420100eedb396d916f0f3b25e614ca' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='31075be504402059ba611470a7d0dbdbc8286a6fa906713f5baa25ceb1645a7e'
+  export FRP_BUNDLE_SHA256='b8c44b0e137c83a1f441b3f31d309f9bf7420100eedb396d916f0f3b25e614ca'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"
