@@ -461,6 +461,26 @@ grep -q "restart drlink-server" "$F/var/lib/drlink/update-actions.log" || fail "
 pass "CASE F restart/health failure rollback"
 pass "CASE G rollback safety"
 
+# A failed rollback must retain the original commit receipt and snapshot.
+RB="$WORKDIR/rollback-failure-marker"
+setup_tree "$RB" "0.70.0"
+RB_RC=0
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-f" \
+FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.71.0 \
+FRP_UPDATE_HOOK_ROLLBACK_RESTART_FAIL=1 \
+  run_update "$RB" >"$WORKDIR/rollback-failure.out" 2>&1 || RB_RC=$?
+[[ "$RB_RC" -eq 2 ]] || fail "failed rollback exit"
+python3 - "$RB/var/lib/drlink/server-update-pending.json" <<'PYTEST'
+import json, sys
+from pathlib import Path
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record["operation"] == "frp-update"
+assert record["phase"] == "commit"
+assert record["mutation_started"] is True
+assert (Path(record["snapshot_path"]) / "frps").is_file()
+PYTEST
+pass "ENGINE_FAILED_ROLLBACK_RETAINS_JOURNAL"
+
 # --- CASE J: installer rerun / source regression ---
 grep -q 'migrate_token.py" ensure' "$ROOT/install-server.sh" || fail "CASE J missing token ensure"
 grep -q 'init-registry' "$ROOT/install-server.sh" || fail "CASE J missing registry init"
@@ -557,6 +577,20 @@ if "frps" not in found or "frpc" not in found:
     raise SystemExit(1)
 PY
 pass "CASE K dual-role update"
+
+PARTIAL="$WORKDIR/dual-partial-commit"
+setup_dual_tree "$PARTIAL" "0.70.0"
+PARTIAL_RC=0
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-dual" \
+FRP_UPDATE_HOOK_NEW_BINARY_FRPC="$WORKDIR/frpc-0.71.0-dual" \
+FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY=1 \
+  run_update "$PARTIAL" >"$WORKDIR/dual-partial.out" 2>&1 || PARTIAL_RC=$?
+[[ "$PARTIAL_RC" -eq 1 ]] || fail "partial commit must return failure"
+[[ "$(frp_parse_binary_version "$PARTIAL/usr/local/bin/frps")" == 0.70.0 ]] || fail "partial commit left frps updated"
+[[ "$(frp_parse_binary_version "$PARTIAL/usr/local/bin/frpc")" == 0.70.0 ]] || fail "partial commit changed frpc"
+[[ ! -f "$PARTIAL/var/lib/drlink/server-update-pending.json" ]] || fail "verified rollback left marker"
+grep -q 'Rollback completed successfully' "$WORKDIR/dual-partial.out" || fail "partial commit rollback not verified"
+pass "DUAL_ROLE_PARTIAL_COMMIT_ROLLBACK"
 
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"

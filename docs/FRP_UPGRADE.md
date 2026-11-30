@@ -183,7 +183,9 @@ PRECHECK → DOWNLOAD → VERIFY → SNAPSHOT → STAGE → COMMIT → RESTART �
 ```
 
 Failure after mutation triggers rollback. If rollback fails, the operator
-sees an explicit `RECOVERY_REQUIRED` marker.
+sees an explicit `RECOVERY_REQUIRED` marker. The Unix engine update retains
+the commit journal until restart and health checks succeed or rollback is
+verified; a partial dual-role binary commit rolls back both engines.
 
 Linux/macOS product and engine updates validate role-specific and historical
 shared update journals before reading, adopting, overwriting or clearing

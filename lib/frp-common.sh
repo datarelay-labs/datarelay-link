@@ -2830,13 +2830,13 @@ frp_txn_write() {
   frp_txn_adopt_legacy_marker "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   dir="$(dirname "$marker")"
-  mkdir -p "$dir"
-  chmod 700 "$dir" 2>/dev/null || true
-  tmp="$(mktemp "${dir}/.update-pending.XXXXXX")"
+  mkdir -p "$dir" || return 1
+  chmod 700 "$dir" 2>/dev/null || return 1
+  tmp="$(mktemp "${dir}/.update-pending.XXXXXX")" || return 1
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \
     "${FRP_TXN_BUNDLE_SHA256:-}" "${FRP_TXN_SNAPSHOT_PATH:-}" \
-    "${FRP_TXN_MUTATION_STARTED:-true}" <<'PY'
+    "${FRP_TXN_MUTATION_STARTED:-true}" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2865,8 +2865,12 @@ for key, raw in (
         record[key] = value
 Path(sys.argv[1]).write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 PY
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$marker"
+  if ! frp_txn_validate_marker "$tmp" "$role" >/dev/null ||
+     ! chmod 0644 "$tmp" ||
+     ! frp_durable_replace "$tmp" "$marker"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 frp_txn_clear() {
@@ -2878,7 +2882,7 @@ frp_txn_clear() {
   fi
   frp_txn_validate_role "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
-  rm -f "$marker"
+  rm -f "$marker" || return 1
   # Never clear the other role's marker. Legacy shared marker is only removed
   # when it unambiguously belongs to this role.
   local legacy op
