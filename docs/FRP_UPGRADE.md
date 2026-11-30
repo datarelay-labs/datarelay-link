@@ -185,6 +185,16 @@ PRECHECK → DOWNLOAD → VERIFY → SNAPSHOT → STAGE → COMMIT → RESTART �
 Failure after mutation triggers rollback. If rollback fails, the operator
 sees an explicit `RECOVERY_REQUIRED` marker.
 
+Linux/macOS product and engine updates validate role-specific and historical
+shared update journals before reading, adopting, overwriting or clearing
+them. Known schema-1 (including unversioned historical records) and schema-2
+records remain compatible; unknown schemas, operation/role mismatches and
+malformed records are preserved with `JOURNAL_SCHEMA_UNSUPPORTED`.
+Reading legacy identity never moves the marker. An Agent check-only update
+with interrupted recovery returns `RECOVERY_REQUIRED` without rolling back
+or clearing the journal; perform the explicitly intended recovery operation
+with a compatible product. Do not delete a journal to make an update proceed.
+
 On Windows, an engine update first downloads and verifies the qualified
 archive in a private staging directory and probes the extracted executable
 before stopping the installed relay. This local probe is not proof that

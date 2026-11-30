@@ -1456,6 +1456,7 @@ frp_server_apply_project_upgrade() {
   # Server project-update owns the server transaction marker only.
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
+  frp_txn_validate_role server || return 1
 
   [[ -d "$source" ]] || { echo "ERROR: update source directory is required" >&2; return 1; }
   # Local git checkouts persist exact HEAD as SOURCE_REF (pretags-safe Zero-Touch).
@@ -1671,7 +1672,7 @@ frp_server_apply_project_upgrade() {
   FRP_TXN_BUNDLE_SHA256="${target_bundle:-}" \
   FRP_TXN_SNAPSHOT_PATH="$snapshot" \
   FRP_TXN_MUTATION_STARTED=true \
-    frp_txn_write project-update commit "$previous" "$target"
+    frp_txn_write project-update commit "$previous" "$target" || return 1
   _FRP_UPGRADE_MUTATION_STARTED=1
 
   if ! frp_server_upgrade_install_staged "$staged"; then

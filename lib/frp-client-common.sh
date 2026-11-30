@@ -6360,8 +6360,16 @@ frp_client_apply_upgrade() {
   # Client upgrade owns the client transaction marker only.
   FRP_TXN_ROLE=client
   export FRP_TXN_ROLE
+  frp_txn_validate_role client || return 1
   frp_client_upgrade_validate_existing || return 1
-  frp_txn_adopt_legacy_marker client || return 1
+  if [[ "$check_only" != 1 ]]; then
+    frp_txn_adopt_legacy_marker client || return 1
+  fi
+  if [[ "$check_only" == 1 ]] && { [[ -f "$(frp_txn_marker_path client)" ]] ||
+      [[ -f "$(frp_txn_legacy_marker_path)" && "$(frp_txn_validate_marker "$(frp_txn_legacy_marker_path)")" == client ]]; }; then
+    echo "ERROR: RECOVERY_REQUIRED: interrupted Agent update; check-only does not perform recovery." >&2
+    return 1
+  fi
   if [[ -f "$(frp_txn_marker_path client)" ]]; then
     echo "A previous software update was interrupted."
     local recovered="" op="" target_frp="" current_frp=""
@@ -6602,7 +6610,7 @@ PY
   FRP_TXN_SOURCE_REF="$candidate_ref" \
   FRP_TXN_BUNDLE_SHA256="${target_bundle:-}" \
   FRP_TXN_MUTATION_STARTED=true \
-    frp_txn_write client-update commit "$previous" "$target"
+    frp_txn_write client-update commit "$previous" "$target" || return 1
   _FRP_CLIENT_UPGRADE_MUTATION_STARTED=1
   _FRP_CLIENT_UPGRADE_BACKUP="$backup"
   trap '_frp_client_upgrade_err; rm -rf "'"$staged"'"; return 1' ERR

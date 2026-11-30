@@ -2532,6 +2532,7 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
+  frp_txn_validate_role server || return 1
   # Identity migration for upgrades from pre-rename legacy product installs.
   frp_migrate_legacy_product_paths || return 1
 
@@ -2654,7 +2655,7 @@ frp_server_main() {
   frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT"
 
   frp_server_begin_tmp
-  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}"
+  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
     frp_server_rollback_snapshot

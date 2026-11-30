@@ -251,6 +251,25 @@ run_update() {
     "$UPDATE" "$@"
 }
 
+# Even same-version/no-op and --check paths must reject an unknown journal.
+J="$WORKDIR/journal-schema"
+setup_tree "$J" "0.71.0"
+journal="$J/var/lib/drlink/server-update-pending.json"
+printf '{"schema_version":99,"operation":"frp-update","phase":"commit"}\n' >"$journal"
+journal_before="$(file_sha "$journal")"
+binary_before="$(file_sha "$J/usr/local/bin/frps")"
+for args in check apply; do
+  argv=()
+  [[ "$args" != check ]] || argv+=(--check)
+  if run_update "$J" "${argv[@]}" >"$WORKDIR/journal-$args.out" 2>&1; then
+    fail "unknown journal accepted by engine updater"
+  fi
+  grep -q 'JOURNAL_SCHEMA_UNSUPPORTED' "$WORKDIR/journal-$args.out" || fail "unknown journal guidance"
+  [[ "$(file_sha "$journal")" == "$journal_before" ]] || fail "unknown journal overwritten"
+  [[ "$(file_sha "$J/usr/local/bin/frps")" == "$binary_before" ]] || fail "engine changed with unknown journal"
+done
+pass "ENGINE_UPDATE_JOURNAL_PREFLIGHT"
+
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
 setup_tree "$A" "0.71.0"

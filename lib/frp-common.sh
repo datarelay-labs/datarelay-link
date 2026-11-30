@@ -106,9 +106,15 @@ frp_txn_field() {
   if [[ -z "$role" ]]; then
     return 0
   fi
-  frp_txn_adopt_legacy_marker "$role" 2>/dev/null || true
-  marker="$(frp_txn_marker_path "$role")" || return 0
-  [[ -f "$marker" ]] || return 0
+  local legacy
+  frp_txn_validate_role "$role" || return 1
+  marker="$(frp_txn_marker_path "$role")" || return 1
+  if [[ ! -f "$marker" ]]; then
+    legacy="$(frp_txn_legacy_marker_path)"
+    [[ -f "$legacy" ]] || return 0
+    [[ "$(frp_txn_validate_marker "$legacy")" == "$role" ]] || return 0
+    marker="$legacy"
+  fi
   python3 - "$marker" "$field" <<'PY'
 import json, sys
 from pathlib import Path
@@ -151,8 +157,8 @@ frp_resolve_project_update_identity() {
   # Project-update identity recovery reads the server transaction marker only.
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
-  txn_ch="$(frp_txn_field release_channel)"
-  txn_ref="$(frp_txn_field source_ref)"
+  txn_ch="$(frp_txn_field release_channel)" || return 1
+  txn_ref="$(frp_txn_field source_ref)" || return 1
   if [[ -n "$txn_ch" || -n "$txn_ref" ]]; then
     if [[ -z "$txn_ch" || -z "$txn_ref" ]] || \
        ! FRP_RESOLVED_RELEASE_CHANNEL="$(frp_parse_known_release_channel "$txn_ch")"; then
@@ -2704,12 +2710,72 @@ frp_txn_role_for_operation() {
   esac
 }
 
+# Read-only compatibility check shared by all transaction consumers.
+# Missing schema is the historical schema-1 marker; no future version is
+# interpreted, relocated, overwritten or cleared.
+frp_txn_validate_marker() {
+  python3 - "$1" "${2:-}" <<'PYTXN'
+import json, stat, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+expected = sys.argv[2]
+try:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        raise ValueError("unsafe journal")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    version = data.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported version")
+    operation = data.get("operation")
+    roles = {"install": "server", "project-update": "server", "frp-update": "server",
+             "client-update": "client", "client-frp-update": "client"}
+    # Historical role-specific Server marker used "update" and
+    # "systemd-apply"; the shared legacy marker cannot disambiguate "update".
+    if version == 1 and expected == "server" and operation == "update":
+        operation = "frp-update"
+    role = roles.get(operation)
+    if role is None or (expected and role != expected):
+        raise ValueError("unknown operation or role mismatch")
+    phases = ("stage", "commit")
+    if version == 1 and role == "server":
+        phases += ("systemd-apply",)
+    if data.get("phase") not in phases:
+        raise ValueError("unknown phase")
+    if "mutation_started" in data and type(data["mutation_started"]) is not bool:
+        raise ValueError("invalid mutation flag")
+    for key in ("previous_version", "candidate_version", "release_channel",
+                "source_ref", "bundle_sha256", "snapshot_path"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError("invalid field")
+except (OSError, ValueError, TypeError) as exc:
+    sys.stderr.write("ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve the update journal; %s\n" % exc)
+    raise SystemExit(1)
+print(role)
+PYTXN
+}
+
+frp_txn_validate_role() {
+  local role="$1" marker legacy
+  marker="$(frp_txn_marker_path "$role")" || return 1
+  legacy="$(frp_txn_legacy_marker_path)"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    frp_txn_validate_marker "$marker" "$role" >/dev/null || return 1
+  fi
+  if [[ -e "$legacy" || -L "$legacy" ]]; then
+    frp_txn_validate_marker "$legacy" >/dev/null || return 1
+  fi
+}
+
 frp_txn_adopt_legacy_marker() {
   # Move legacy update-pending.json into the role-specific path when the
   # operation field unambiguously identifies the role. Fail closed otherwise.
   local role="${1:-${FRP_TXN_ROLE:-}}"
   local legacy target op
   [[ -n "$role" ]] || return 1
+  frp_txn_validate_role "$role" || return 1
   legacy="$(frp_txn_legacy_marker_path)"
   [[ -f "$legacy" ]] || return 0
   target="$(frp_txn_marker_path "$role")" || return 1
@@ -2736,7 +2802,7 @@ PY
         return 1
       fi
       ;;
-    client-update)
+    client-update|client-frp-update)
       if [[ "$role" != "client" ]]; then
         echo "ERROR: legacy transaction marker belongs to the client role; refusing server recovery." >&2
         echo "FAILURE_CLASS=TXN_MARKER_ROLE_MISMATCH" >&2
@@ -2810,6 +2876,7 @@ frp_txn_clear() {
     echo "ERROR: transaction clear requires a role (server|client)" >&2
     return 1
   fi
+  frp_txn_validate_role "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   rm -f "$marker"
   # Never clear the other role's marker. Legacy shared marker is only removed
@@ -2831,11 +2898,12 @@ PY
       install|project-update|frp-update)
         [[ "$role" == "server" ]] && rm -f "$legacy"
         ;;
-      client-update)
+      client-update|client-frp-update)
         [[ "$role" == "client" ]] && rm -f "$legacy"
         ;;
     esac
   fi
+  return 0
 }
 
 frp_audit_emit() {
