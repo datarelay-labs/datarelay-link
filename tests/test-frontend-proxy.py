@@ -85,6 +85,8 @@ def test_backend_identity_ip_and_dns():
             fail('allocator allowlist')
         if 'enroll(?:/preflight)?' not in conf:
             fail('enrollment preflight route missing')
+        if 'location = /enroll/compensate' not in conf:
+            fail('conditional compensation route missing')
         for route in (
             'catalog',
             'remote-services-status',
@@ -533,6 +535,22 @@ def test_live_management_routes_through_frontend():
             except urllib.error.HTTPError as exc:
                 if exc.code != 403:
                     fail('unsigned management claim', (exc.code, exc.read()[:300]))
+            registry_before = registry_path.read_bytes()
+            unsigned_compensation = urllib.request.Request(
+                'https://127.0.0.1:%s/enroll/compensate' % frontend_port,
+                data=b'{"apply_compensation":{"schema_version":1}}',
+                headers={'Content-Type': 'application/json'}, method='POST',
+            )
+            try:
+                urllib.request.urlopen(unsigned_compensation, context=ctx, timeout=5)
+                fail('unsigned conditional compensation was accepted')
+            except urllib.error.HTTPError as exc:
+                body = exc.read()
+                if exc.code != 403 or not body.startswith(b'{'):
+                    fail('conditional compensation did not reach authenticated allocator', (exc.code, body[:200]))
+            if registry_path.read_bytes() != registry_before:
+                fail('unsigned conditional compensation changed registry')
+            pass_('SINGLE443_COMPENSATION_AUTH_REQUIRED')
             claimed = mgmt.claim_ai_jobs_on_server(root=str(agent_root), limit=4)
             ids = [job['id'] for job in claimed.get('jobs') or []]
             if job_id not in ids:

@@ -3439,7 +3439,8 @@ class Allocator:
         )
         return 200, response_payload
 
-    def enroll(self, enrollment_id, timestamp, signature, body, headers=None, peer_host=None):
+    def enroll(self, enrollment_id, timestamp, signature, body, headers=None, peer_host=None,
+               compensation_only=False):
         headers = headers or {}
         identity_auth = str(headers.get('X-Mgmt-Auth') or '').strip() == '1'
         source_ip = CREG.request_source_ip(peer_host, headers)
@@ -3485,6 +3486,13 @@ class Allocator:
         except ValueError:
             return 400, api_error('invalid hostname', 'AUTH_FAILED')
 
+        if compensation_only:
+            if (not identity_auth or str(headers.get('X-Mgmt-Reconcile') or '').strip() == '1'
+                    or not isinstance(payload.get('apply_compensation'), dict)
+                    or 'apply_recovery' in payload):
+                return 400, api_error('invalid authenticated compensation request', 'AUTH_FAILED')
+        elif 'apply_compensation' in payload:
+            return 400, api_error('conditional compensation requires its dedicated endpoint', 'AUTH_FAILED')
         if identity_auth and str(headers.get('X-Mgmt-Reconcile') or '').strip() == '1':
             return self.reconcile_client_registry(machine_id, headers, body, peer_host)
         if 'apply_recovery' in payload:
@@ -3500,6 +3508,10 @@ class Allocator:
         pending_nonce = None
         allocated = []
         response_mac_key = None
+        authority_receipt = None
+        compensation = payload.get('apply_compensation')
+        if 'apply_compensation' in payload and (not identity_auth or not isinstance(compensation, dict)):
+            return 400, api_error('invalid authenticated compensation request', 'AUTH_FAILED')
 
         try:
             with LOCK:
@@ -3579,6 +3591,28 @@ class Allocator:
                                 )
                         if client is None:
                             return 403, api_error('unknown client identity', 'AUTH_FAILED')
+                        if compensation is not None:
+                            try:
+                                if (type(compensation.get('schema_version')) is not int
+                                        or compensation['schema_version'] != 1
+                                        or not operation_id):
+                                    raise ValueError('invalid compensation version')
+                                expected = compensation['authority_sha256']
+                                actual = hashlib.sha256(canonical_json(client.get('services') or {}).encode('utf-8')).hexdigest()
+                                if not isinstance(expected, str) or not hmac.compare_digest(expected, actual):
+                                    raise ValueError('Server service generation changed')
+                                ports = compensation['expected_ports']
+                                if not isinstance(ports, dict):
+                                    raise ValueError('missing previous reservations')
+                                existing = enrollment_service_projection(client.get('services'), requested)
+                                if not {spec['id'] for spec in requested}.issubset(ports):
+                                    raise ValueError('missing enabled reservation')
+                                for sid, port in ports.items():
+                                    if (type(port) is not int or not 1 <= port <= 65535
+                                            or coerce_port((existing.get(sid) or {}).get('remote_port')) != port):
+                                        raise ValueError('previous reservation changed')
+                            except (ValueError, TypeError, KeyError):
+                                return 409, api_error('Server authority changed; compensation refused', 'RECOVERY_REQUIRED')
                         previous_client = json.loads(json.dumps(client))
                         client['hostname'] = hostname or client.get('hostname', '')
                         client['last_enrolled_at'] = now_iso
@@ -3666,6 +3700,13 @@ class Allocator:
                                     nonce_error, classify_auth_error(nonce_error)
                                 )
                         response_mac_key = client.get('mgmt_mac_key')
+                        if operation_id:
+                            authority_receipt = {
+                                'operation_id': operation_id,
+                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                'apply_authority_sha256': hashlib.sha256(canonical_json(client['services']).encode('utf-8')).hexdigest(),
+                                'apply_compensation_verified': compensation is not None,
+                            }
                     else:
                         previous_client = (
                             json.loads(json.dumps(client))
@@ -3868,6 +3909,8 @@ class Allocator:
                     'management response authentication is not available',
                     'SERVER_MUTATION_FAILED',
                 )
+            if authority_receipt is not None:
+                response_payload.update(authority_receipt)
             response_payload['response_hmac'] = MGMT.hmac_hex(
                 mac_secret, canonical_json(response_payload)
             )
@@ -4219,7 +4262,7 @@ def make_handler(allocator):
                         )
                         self.send_json(code, result)
                         return
-                    if path == '/enroll':
+                    if path in ('/enroll', '/enroll/compensate'):
                         peer_host = ''
                         try:
                             peer_host = self.client_address[0]
@@ -4232,6 +4275,7 @@ def make_handler(allocator):
                             body,
                             headers=self.headers,
                             peer_host=peer_host,
+                            compensation_only=(path == '/enroll/compensate'),
                         )
                         self.send_json(code, result)
                         return

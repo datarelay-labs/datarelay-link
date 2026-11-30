@@ -873,7 +873,7 @@ eid_rev='bb22cc33dd44ee55'
 secret_rev='enroll-secret-bb22cc33dd44ee55bb22cc33dd44ee55'
 write_enrollment "$ALLOC_ROOT/enrollments" "$eid_rev" "$secret_rev"
 export FRP_ENROLLMENT_CODE="${eid_rev}.${secret_rev}"
-"$ROOT/tools/frp-client" apply >"$WORKDIR/recovered.out" 2>"$WORKDIR/recovered.err"
+"$ROOT/tools/frp-client" apply >"$WORKDIR/recovered.out" 2>"$WORKDIR/recovered.err" || { cat "$WORKDIR/recovered.err" >&2; fail "re-enrollment Apply failed"; }
 python3 - "$STATE" <<'PY' || fail "re-enroll after revoke"
 import json,sys
 from pathlib import Path

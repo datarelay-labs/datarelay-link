@@ -142,6 +142,21 @@ apply_cand() {
   "$ROOT/tools/frp-client" apply
 }
 
+# A background reconciliation pass must exclude even a no-change Apply.
+cp "$STATE" "$WORKDIR/worker-lock-candidate.json"
+cp "$STATE" "$WORKDIR/worker-lock-before.json"
+exec {WORKER_FD}>>"$TREE/etc/frp/client-software-upgrade.lock"
+flock -n "$WORKER_FD"
+if apply_cand "$WORKDIR/worker-lock-candidate.json" >"$WORKDIR/worker-lock.out" 2>&1; then
+  fail "Apply bypassed lifecycle worker lock"
+fi
+grep -q 'Agent lifecycle reconciliation is running' "$WORKDIR/worker-lock.out" || fail "worker lock guidance"
+files_equal "$STATE" "$WORKDIR/worker-lock-before.json" || fail "busy worker changed Agent state"
+[[ ! -e "$TREE/etc/frp/apply-pending.json" ]] || fail "busy worker created pending journal"
+flock -u "$WORKER_FD"
+exec {WORKER_FD}>&-
+pass "APPLY_SHARES_LIFECYCLE_WORKER_BARRIER"
+
 # --- add grafana ---
 CAND="$WORKDIR/cand-add.json"
 python3 - "$STATE" "$CAND" <<'PY'
@@ -272,6 +287,36 @@ files_equal "$PENDING" "$WORKDIR/pending.before" || fail "unrelated no-op change
 ! grep -qx enroll "$HOOK" || fail "unrelated no-op contacted allocator"
 grep -q RECOVERY_REQUIRED "$WORKDIR/pending-noop.out" || fail "pending no-op guidance"
 pass "UNRELATED_NOOP_PRESERVES_PENDING_APPLY"
+# Legacy Server and signed stale-receipt responses must both fail closed.
+# Only the HTTP transport is substituted, not the receipt verifier.
+export ROOT
+for receipt_case in legacy stale_nonce; do
+  if FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+    source "$ROOT/tools/frp-client"
+    export FRP_CLIENT_OPERATION_ID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"operation_id\"])" "$(frp_client_pending_path)")"
+    mid="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"machine_id\"])" "$1")"
+    host="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"hostname\"])" "$1")"
+    frp_allocator_curl() {
+      [[ " $* " == *"X-Mgmt-Reconcile: 1"* ]] || return 1
+      MGMT_MAC_KEY="$(frp_identity_load_mac)" python3 - <<'"'"'PY'"'"'
+import hashlib,hmac,json,os,sys
+d={"frp_server":"203.0.113.10","frp_server_port":443,"frp_transport":"tcp","registry_service_ids":["ssh","grafana"]}
+if os.environ["RECEIPT_CASE"]=="stale_nonce":
+    d.update(apply_recovery_verified=True, operation_id=os.environ["FRP_CLIENT_OPERATION_ID"], request_nonce="old-nonce", services=[])
+d["response_hmac"]=hmac.new(os.environ["MGMT_MAC_KEY"].encode(),json.dumps(d,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
+print(json.dumps(d))
+PY
+    }
+    export RECEIPT_CASE="$4"
+    frp_enroll_services "$FRP_ALLOCATOR_URL" "" "" "$mid" "$host" "$1" "$2" "$3" identity 1
+  ' _ "$CAND" "$WORKDIR/invalid-receipt-allocated.json" "$WORKDIR/invalid-receipt-meta.json" "$receipt_case" >"$WORKDIR/receipt-$receipt_case.out" 2>&1; then
+    fail "accepted $receipt_case recovery receipt"
+  fi
+  grep -q 'did not prove current pending Apply authority' "$WORKDIR/receipt-$receipt_case.out" || fail "missing receipt rejection guidance: $receipt_case"
+  [[ ! -e "$WORKDIR/invalid-receipt-allocated.json" && ! -e "$WORKDIR/invalid-receipt-meta.json" ]] || fail "invalid receipt wrote outputs"
+  files_equal "$PENDING" "$WORKDIR/pending.before" || fail "invalid receipt changed journal"
+done
+pass "RECOVERY_REJECTS_OLD_SERVER_AND_STALE_NONCE"
 # Simulate an independent, authenticated change to the isolated Server.
 # A recovery query must not silently overwrite that later authority.
 cp "$CAND" "$WORKDIR/server-conflict.json"
@@ -410,7 +455,47 @@ print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))
 PY
 )"
 [[ "$toml_mode" == "0o600" ]] || fail "toml mode after rollback $toml_mode"
+python3 - "$ALLOC_ROOT/registry.json" "$STATE" <<'PY'
+import json,sys
+from pathlib import Path
+registry, state = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
+server = registry['clients'][state['machine_id']]['services']
+assert server['grafana']['local_ip'] == state['services']['grafana']['local_ip']
+assert server['grafana']['remote_port'] == state['services']['grafana']['remote_port']
+PY
 pass "frpc restart failure restores prior runtime"
+# A failed compensation must never start the old runtime against the
+# still-mutated Server. Capture the actual shell activation sequence.
+python3 - "$STATE" "$CAND" <<'PY'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+d['services']['grafana']['local_ip']='10.10.20.46'
+Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+: >"$HOOK"
+export FRP_CLIENT_HOOK_RESTART_FAIL=1 FRP_CLIENT_HOOK_COMPENSATE_FAIL=1
+echo 0 >"$FRP_CLIENT_ENROLL_COUNT_FILE"
+if apply_cand "$CAND" >"$WORKDIR/unsafe-rollback.out" 2>&1; then
+  fail "failed rollback compensation returned success"
+fi
+unset FRP_CLIENT_HOOK_RESTART_FAIL FRP_CLIENT_HOOK_COMPENSATE_FAIL
+[[ "$(grep -cx restart "$HOOK")" == 1 ]] || fail "old runtime restarted without Server compensation"
+grep -qx stop "$HOOK" || fail "runtime not stopped after failed compensation"
+[[ -f "$PENDING" ]] || fail "failed compensation lost journal"
+grep -q RECOVERY_REQUIRED "$WORKDIR/unsafe-rollback.out" || fail "missing recovery guidance"
+pass "FAILED_COMPENSATION_NEVER_RESTARTS_OLD_RUNTIME"
+apply_cand "$CAND" >"$WORKDIR/unsafe-rollback-recover.out"
+[[ ! -e "$PENDING" ]] || fail "recovery left journal"
+# Return to the baseline only through a separate normal Apply.
+python3 - "$STATE" "$CAND" <<'PY'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+d['services']['grafana']['local_ip']='10.10.20.40'
+Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+apply_cand "$CAND" >"$WORKDIR/rollback-baseline.out"
 
 # --- compensation failure reported ---
 python3 - "$STATE" "$CAND" <<'PY'
@@ -573,5 +658,61 @@ if grep -qx enroll "$HOOK"; then fail "local-only contacted allocator"; fi
 if grep -qx restart "$HOOK"; then fail "local-only restarted"; fi
 pass "local-only metadata still skips allocator"
 
+# --- conditional compensation on signed prior generation ---
+# Use an independent authenticated actor and a real isolated HTTPS allocator.
+cp "$STATE" "$WORKDIR/cas-prior.json"
+python3 - "$STATE" "$WORKDIR/cas-applied.json" "$WORKDIR/cas-later.json" "$WORKDIR/cas-wrong-port.json" <<'PY'
+import json, sys
+from pathlib import Path
+prior = json.loads(Path(sys.argv[1]).read_text())
+for path, target in zip(sys.argv[2:4], ('10.10.20.71', '10.10.20.72')):
+    d = json.loads(json.dumps(prior))
+    d['services']['grafana']['local_ip'] = target
+    Path(path).write_text(json.dumps(d))
+prior['services']['grafana']['remote_port'] += 1
+Path(sys.argv[4]).write_text(json.dumps(prior))
+PY
+cas_request() {
+  FRP_CLIENT_OPERATION_ID=0123456789abcdef0123456789abcdef FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+    source "$ROOT/tools/frp-client"
+    mid="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"machine_id\"])" "$1")"
+    host="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"hostname\"])" "$1")"
+    frp_enroll_services "$FRP_ALLOCATOR_URL" "" "" "$mid" "$host" "$1" "$2" "$3" identity "$4" "${5:-}"
+  ' _ "$1" "$WORKDIR/cas-allocated.json" "$2" "$3" "${4:-}"
+}
+cas_request "$WORKDIR/cas-applied.json" "$WORKDIR/cas-receipt.json" 0
+cp "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-before.json"
+if cas_request "$WORKDIR/cas-wrong-port.json" "$WORKDIR/cas-out.json" 2 "$WORKDIR/cas-receipt.json" >"$WORKDIR/cas-port.out" 2>&1; then
+  fail "compensation accepted changed reservation"
+fi
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-before.json" || fail "wrong reservation mutated registry"
+pass "COMPENSATION_REJECTS_CHANGED_RESERVATION"
+cas_request "$WORKDIR/cas-later.json" "$WORKDIR/cas-later-receipt.json" 0
+cp "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-before.json"
+if cas_request "$WORKDIR/cas-prior.json" "$WORKDIR/cas-out.json" 2 "$WORKDIR/cas-receipt.json" >"$WORKDIR/cas-drift.out" 2>&1; then
+  fail "compensation overwrote later Server generation"
+fi
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-before.json" || fail "stale compensation mutated registry"
+grep -q 'authority changed' "$WORKDIR/cas-drift.out" || fail "missing conditional compensation guidance"
+pass "COMPENSATION_REJECTS_LATER_SERVER_GENERATION"
+printf '{}\n' >"$WORKDIR/cas-old-server.json"
+: >"$HOOK"
+if cas_request "$WORKDIR/cas-prior.json" "$WORKDIR/cas-out.json" 2 "$WORKDIR/cas-old-server.json" >"$WORKDIR/cas-old.out" 2>&1; then
+  fail "compensation accepted missing capability"
+fi
+files_equal "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-before.json" || fail "unverified compensation mutated registry"
+grep -q 'capability unverified' "$WORKDIR/cas-old.out" || fail "missing capability guidance"
+pass "COMPENSATION_REQUIRES_AUTHENTICATED_CAPABILITY"
+cas_request "$WORKDIR/cas-prior.json" "$WORKDIR/cas-out.json" 2 "$WORKDIR/cas-later-receipt.json"
+python3 - "$ALLOC_ROOT/registry.json" "$WORKDIR/cas-prior.json" <<'PY'
+import json,sys
+from pathlib import Path
+reg, prior = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
+for sid, svc in prior['services'].items():
+    if svc.get('enabled', True) is not False:
+        actual = reg['clients'][prior['machine_id']]['services'][sid]
+        assert actual['local_ip'] == svc['local_ip'] and actual['remote_port'] == svc['remote_port']
+PY
+pass "CONDITIONAL_COMPENSATION_RESTORES_EXACT_RESERVATIONS"
 echo
 echo "LIFECYCLE_TEST=PASS"

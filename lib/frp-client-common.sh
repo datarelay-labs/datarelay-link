@@ -3786,12 +3786,26 @@ frp_enroll_services() {
   local machine_id="$4" hostname_value="$5" services_file="$6"
   local allocated_file="$7" meta_file="$8"
   local auth_mode="${9:-${FRP_MGMT_AUTH:-enrollment}}"
-  local recovery_mode="${10:-0}"
-  if [[ "$recovery_mode" == 1 ]]; then
+  local recovery_mode="${10:-0}" compensation_meta="${11:-}"
+  if [[ "$recovery_mode" != 0 ]]; then
     [[ "$auth_mode" == identity ]] || return 1
   fi
-  local request timestamp signature response curl_err nonce py key_path pubkey_pem
-  local verify_rc=0
+  local request timestamp signature response curl_err nonce py key_path pubkey_pem request_url="$allocator_url"
+  if [[ "$recovery_mode" == 2 ]]; then
+    # Older allocator versions do not know this path and cannot silently
+    # execute an ordinary enrollment mutation if downgraded mid-operation.
+    request_url="$(python3 - "$allocator_url" <<'PYCOMPURL'
+from urllib.parse import urlsplit, urlunsplit
+import sys
+p = urlsplit(sys.argv[1])
+if p.scheme != 'https' or not p.netloc or p.path.rstrip('/') != '/enroll' or p.query or p.fragment:
+    raise SystemExit('ERROR: invalid allocator compensation endpoint')
+print(urlunsplit((p.scheme, p.netloc, '/enroll/compensate', '', '')))
+PYCOMPURL
+)" || return 1
+  fi
+  local verify_rc=0 reconcile_header=0
+  [[ "$recovery_mode" != 1 ]] || reconcile_header=1
   frp_client_hook_log enroll
   if [[ "${FRP_CLIENT_HOOK_ENROLL_FAIL:-}" == "1" ]]; then
     echo "ERROR: allocator unavailable" >&2
@@ -3821,7 +3835,7 @@ PY
         ;;
     esac
   fi
-  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" <<'PY'
+  request="$(python3 - "$machine_id" "$hostname_value" "$services_file" "$pubkey_pem" "$(frp_health_check_py)" "$recovery_mode" "$(frp_client_pending_path)" "$compensation_meta" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 raw=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
@@ -3868,9 +3882,25 @@ if op_id:
 if sys.argv[6] == '1':
     marker = json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))
     payload['apply_recovery'] = {'schema_version': 1, 'expected_ports': marker['expected_ports']}
+elif sys.argv[6] == '2':
+    import re
+    meta = json.loads(Path(sys.argv[8]).read_text(encoding='utf-8'))
+    digest = meta.get('apply_authority_sha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: Server compensation capability unverified')
+    ports = {}
+    for item in services:
+        port = item.get('remote_port')
+        if port is not None:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise SystemExit('ERROR: invalid previous reservation')
+            ports[item['id']] = port
+        elif item.get('enabled', True) is not False:
+            raise SystemExit('ERROR: missing previous reservation')
+    payload['apply_compensation'] = {'schema_version': 1, 'authority_sha256': digest, 'expected_ports': ports}
 print(json.dumps(payload, separators=(',', ':')))
 PY
-)"
+)" || return 1
   timestamp="$(date +%s)"
   py="$(frp_mgmt_auth_py)" || return 1
   curl_err="$(mktemp)"
@@ -3904,12 +3934,12 @@ PY
       -X POST \
       -H 'Content-Type: application/json' \
       -H 'X-Mgmt-Auth: 1' \
-      -H "X-Mgmt-Reconcile: ${recovery_mode}" \
+      -H "X-Mgmt-Reconcile: ${reconcile_header}" \
       -H "X-Timestamp: ${timestamp}" \
       -H "X-Mgmt-Nonce: ${nonce}" \
       -H "X-Mgmt-Signature: ${signature}" \
       --data "$request" \
-      "$allocator_url" 2>"$curl_err")"; then
+      "$request_url" 2>"$curl_err")"; then
       frp_explain_allocator_curl_error "$curl_err"
       rm -f "$curl_err"
       return 1
@@ -3941,6 +3971,15 @@ if os.environ['RECOVERY_MODE'] == '1':
             or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
             or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
         raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not prove current pending Apply authority')
+if os.environ['RECOVERY_MODE'] == '2' and d.get('apply_compensation_verified') is not True:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: Server did not verify compensation')
+authority = d.get('apply_authority_sha256')
+if authority is not None or os.environ['RECOVERY_MODE'] == '2':
+    import re
+    if (not isinstance(authority, str) or not re.fullmatch(r'[0-9a-f]{64}', authority)
+            or d.get('operation_id') != os.environ.get('FRP_CLIENT_OPERATION_ID')
+            or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
+        raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid Server authority receipt')
 if 'ssh_port' in d or 'https_port' in d:
     raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
 if 'token_ciphertext' in d or 'mgmt_mac_key' in d or d.get('token'):
@@ -3960,6 +3999,8 @@ meta={
 }
 if 'public_hostname' in d:
     meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+if authority is not None:
+    meta['apply_authority_sha256']=authority
 Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
 PY
     then
@@ -4355,7 +4396,9 @@ frp_restore_client_files() {
         frpc.toml) dest="$(frp_client_toml_path)"; mode=0600 ;;
         access-info.txt) dest="$(frp_client_access_path)"; mode=0644 ;;
       esac
-      frp_atomic_copy_file "$dest" "$backup/$f" "$mode"
+      frp_atomic_copy_file "$dest" "$backup/$f" "$mode" || return 1
+    else
+      return 1
     fi
   done
 }

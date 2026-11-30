@@ -444,7 +444,30 @@ PY
   fi
 }
 
-frp_apply_candidate() {
+frp_apply_candidate() (
+  # The caller holds the Agent management lock. Share the software/worker
+  # barrier as well so reconciliation cannot rewrite files during Apply.
+  frp_pending_validate || return 1
+  local worker_lock worker_fd
+  worker_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
+  frp_require_safe_write_path "$worker_lock" || return 1
+  exec {worker_fd}>>"$worker_lock" || return 1
+  chmod 0600 "$worker_lock" || return 1
+  if ! python3 - "$worker_fd" <<'PYWORKER'
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(1)
+PYWORKER
+  then
+    echo "ERROR: Agent lifecycle reconciliation is running; retry Apply." >&2
+    return 1
+  fi
+  frp_apply_candidate_locked
+)
+
+frp_apply_candidate_locked() {
   local current candidate recovery_phase="" recovery_operation="" recovery_info=""
   current="$(frp_client_state_path)"
   candidate="$CANDIDATE_FILE"
@@ -709,7 +732,7 @@ PY
     if ! token="$(frp_decrypt_token "$ciphertext" "$enroll_secret")"; then
       echo "ERROR: token decryption failed; local configuration was not changed." >&2
       if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-        "$machine_id" "$hostname_value" "$current" "$auth_mode"; then
+        "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
         server_rollback="PASS"
       else
         server_rollback="FAIL"
@@ -731,7 +754,7 @@ PY
     if ! token="$(frp_read_existing_token)"; then
       echo "ERROR: existing FRP client configuration is missing the FRP token; re-enroll this client." >&2
       if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-        "$machine_id" "$hostname_value" "$current" "$auth_mode"; then
+        "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
         server_rollback="PASS"
       else
         server_rollback="FAIL"
@@ -767,7 +790,7 @@ PY
   if ! frp_merge_ports_into_state "$candidate" "$allocated"; then
     echo "ERROR: allocator response could not be merged; local configuration was not changed." >&2
     frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode" || true
+      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta" || true
     rm -rf "$work"
     unset enroll_secret token FRP_CLIENT_OPERATION_ID
     frp_emit_failure_class SERVER_MUTATION_FAILED
@@ -795,7 +818,7 @@ PY
   if ! frp_client_test_hook CONFIG_GENERATION; then
     echo "ERROR: generated frpc configuration failed verification." >&2
     if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode"; then
+      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
       server_rollback="PASS"
       frp_pending_clear
       frp_emit_failure_class CONFIG_GENERATION_FAILED
@@ -816,7 +839,7 @@ PY
   if ! frp_client_verify_config "$tmp_toml"; then
     echo "ERROR: generated frpc configuration failed verification." >&2
     if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode"; then
+      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
       server_rollback="PASS"
       frp_pending_clear
       frp_emit_failure_class CONFIG_GENERATION_FAILED
@@ -870,10 +893,15 @@ PY
       frp_emit_failure_class RECOVERY_REQUIRED
       return 1
     fi
-    frp_restore_client_files "$backup" || true
+    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+    if frp_restore_client_files "$backup"; then
+      local_rollback=PASS
+    else
+      local_rollback=FAIL
+    fi
     rm -rf "$work"
     unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=PASS"
+    echo "LOCAL_ROLLBACK=${local_rollback}"
     echo "SERVER_ROLLBACK=N/A"
     frp_emit_failure_class LOCAL_STATE_WRITE_FAILED
     return 1
@@ -913,16 +941,27 @@ PY
       return 1
     fi
     echo "ERROR: activation failed; restoring previous local configuration." >&2
-    if frp_restore_client_files "$backup" && frp_client_restart; then
+    local stopped=0
+    if frp_client_stop; then stopped=1; fi
+    if frp_restore_client_files "$backup"; then
       local_rollback="PASS"
     else
       local_rollback="FAIL"
     fi
-    if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode"; then
+    if [[ "$stopped" == 1 && "$local_rollback" == PASS ]] &&
+      frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
+        "$machine_id" "$hostname_value" "$backup/client-state.json" "$auth_mode" "$meta"; then
       server_rollback="PASS"
+      # A previously management-only state must remain stopped.
+      if [[ "$(python3 -c 'import json,sys; print(sum(v.get("enabled", True) is not False for v in json.load(open(sys.argv[1]))["services"].values()))' "$current")" != 0 ]]; then
+        if ! frp_client_restart; then
+          local_rollback="FAIL"
+          frp_client_stop || true
+        fi
+      fi
     else
       server_rollback="FAIL"
+      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
     fi
     rm -rf "$work"
     unset enroll_secret token FRP_CLIENT_OPERATION_ID
@@ -940,6 +979,27 @@ PY
     return 1
   fi
 
+  if [[ "$recovery_mode" == 1 ]]; then
+    # Detect changes while the recovered runtime was being activated.
+    # This is a second observation, not a distributed transaction/lease.
+    if ! frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" \
+        "$candidate" "$work/recheck-allocated.json" "$work/recheck-meta.json" identity 1 ||
+      ! python3 - "$allocated" "$work/recheck-allocated.json" "$meta" "$work/recheck-meta.json" <<'PYRECHECK'
+import json, sys
+from pathlib import Path
+a, b, m, n = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
+if sorted(a, key=lambda item: item['id']) != sorted(b, key=lambda item: item['id']) or m != n:
+    raise SystemExit('ERROR: recovered Server endpoint or reservation changed during activation')
+PYRECHECK
+    then
+      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+      rm -rf "$work"
+      unset enroll_secret token FRP_CLIENT_OPERATION_ID
+      echo "ERROR: RECOVERY_REQUIRED: Server authority changed during recovered activation; preserve journal." >&2
+      frp_emit_failure_class RECOVERY_REQUIRED
+      return 1
+    fi
+  fi
   frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
   frp_pending_clear || return 1
   rm -rf "$work"
@@ -955,22 +1015,40 @@ PY
 frp_compensate_previous() {
   if [[ -n "${recovery_phase:-}" ]]; then
     echo "ERROR: RECOVERY_REQUIRED: refusing to overwrite Server authority during read-only recovery." >&2
+    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
     return 1
   fi
   local allocator_url="$1" enroll_id="$2" enroll_secret="$3"
   local machine_id="$4" hostname_value="$5" previous_state="$6"
-  local auth_mode="${7:-enrollment}"
+  local auth_mode="${7:-enrollment}" authority_meta="${8:-}"
   local work allocated meta
   work="$(mktemp -d)"
   allocated="$work/allocated.json"
   meta="$work/meta.json"
-  echo "Attempting server registry compensation with the previous service set ..."
-  if frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-    "$machine_id" "$hostname_value" "$previous_state" "$allocated" "$meta" "$auth_mode"; then
+  echo "Attempting conditional Server compensation with the previous service set ..."
+  if [[ "$auth_mode" == identity && -f "$authority_meta" ]] &&
+    frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
+      "$machine_id" "$hostname_value" "$previous_state" "$allocated" "$meta" identity 2 "$authority_meta" &&
+    python3 - "$previous_state" "$allocated" "$meta" <<'PYCOMP'
+import json, sys
+from pathlib import Path
+state, allocated, meta = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
+want = {sid: rec.get('remote_port') for sid, rec in state['services'].items()
+        if rec.get('enabled', True) is not False}
+got = {rec['id']: rec['remote_port'] for rec in allocated}
+if (len(got) != len(allocated) or got != want
+        or str(state.get('frp_server')) != str(meta.get('frp_server'))
+        or str(state.get('frp_server_port')) != str(meta.get('frp_server_port'))
+        or (state.get('frp_transport') or 'tcp') != meta.get('frp_transport')
+        or (state.get('public_hostname') or '') != (meta.get('public_hostname') or '')):
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: compensation endpoint or reservations differ')
+PYCOMP
+  then
     rm -rf "$work"
     return 0
   fi
   rm -rf "$work"
+  frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
   return 1
 }
 

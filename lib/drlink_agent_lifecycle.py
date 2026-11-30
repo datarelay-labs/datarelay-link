@@ -127,6 +127,12 @@ def reconcile_once(root: Optional[str] = None) -> dict:
             locks.enter_context(ExclusiveFileLock(lock, timeout=0))
         except LockTimeout:
             return {"status": "DEFERRED", "updated": 0}
+        # A crashed Apply has released its process lock, but its transaction
+        # may still own an unresolved Server generation. Do not let the worker
+        # restart or reproject it before explicit authenticated recovery.
+        pending = lock.with_name("apply-pending.json")
+        if os.path.lexists(pending):
+            return {"status": "DEFERRED", "updated": 0, "reason": "pending Apply recovery"}
         return _reconcile_once(root)
 
 

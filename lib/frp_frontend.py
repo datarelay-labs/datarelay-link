@@ -744,6 +744,9 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
             allocator_listen_port,
             ca_cert,
         )
+        + _allocator_https_proxy_location(
+            'location = /enroll/compensate', allocator_listen_port, ca_cert,
+        )
         + _allocator_https_proxy_location(management, allocator_listen_port, ca_cert)
     )
 

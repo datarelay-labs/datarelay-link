@@ -224,8 +224,22 @@ evidence, changed local state, or a mismatching Server binding remain
 RECOVERY_REQUIRED. Preserve the journal and candidate for operator review.
 A lost request that never committed is not silently replayed. Normal
 compensation remains separate from recovery; failed recovery never compensates
-by overwriting current Server authority. Native installed qualification is
-required; isolated allocator/Agent tests are not release acceptance.
+by overwriting current Server authority. Fresh Apply compensation requires
+a nonce-bound authenticated receipt of the just-written allocator inventory
+generation. Under the allocator registry lock the Server compares that
+generation and all previous reservations before compensating; a stale
+generation or changed reservation is refused. A Server without the capability
+does not receive a blind compensation request. Compensation uses a distinct
+exact HTTPS route (/enroll/compensate), so a mid-operation downgrade cannot
+interpret it as an unconditional enrollment. Failed activation stops the
+runtime, restores local files, and only restarts the previous enabled service
+set after verified compensation. The Agent worker shares the Apply barrier and
+defers while any pending Apply journal exists, including unknown journals.
+Recovered activation rechecks Server bindings before removing the journal.
+These checks are scoped to the allocator inventory and are not a distributed
+SQLite/runtime transaction or guarantee against a later Server change.
+Native installed qualification is required; isolated allocator/Agent tests are
+not release acceptance.
 
 Shared Unix engine and Server project backup retention preserves the snapshot
 referenced by either role's pending journal and the newly created snapshot.
