@@ -240,7 +240,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] `stable-release-owner-ui` has at least one required reviewer and administrator bypass is disabled.
 - [ ] denied, cancelled, skipped, or unconfigured protected owner/UI review fails closed before stable attestation proceeds.
 - [ ] Claude interoperability tested if claimed supported.
-- [ ] Cursor interoperability tested if claimed supported.
+- [ ] For the Rust-native Universal MCP candidate, ChatGPT Web, Claude Web, Claude Code and Codex each pass actual-client OAuth, discovery, allowed/denied calls, reconnect/refresh/revoke and applicable operation parity. Other clients are out of scope; no inferred support. Complete UMCP-1–7 including removal of obsolete Python public MCP paths and package/upgrade/rollback evidence. See [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
 
 Evidence:
 

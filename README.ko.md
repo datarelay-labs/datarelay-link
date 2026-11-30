@@ -275,7 +275,7 @@ Apple Silicon macOS Agent 패키지에 target별 Rust library가 포함됩니다
 native runner의 build, provenance, runtime 선택, egress/MCP adapter 테스트를 통과했고,
 Apple Silicon은 runtime 발견, process lifecycle, client-port 및 artifact 검증을 통과했습니다.
 정확한 artifact HEAD `b4e9fd2f`의 `tests/run-fast-pr.sh`는 `FAST_PR=PASS`이고,
-해당 PR CI와 Codex 검토에서는 major finding이 없었습니다. MCP rollback은 `DRLINK_MCP_RUNTIME=python`이며, `auto`는 library가 없으면 Python으로
+해당 PR CI와 Codex 검토에서는 major finding이 없었습니다. 기존 R1–R3 후보의 역사적 MCP rollback은 `DRLINK_MCP_RUNTIME=python`이며, `auto`는 library가 없으면 Python으로
 돌아가고 명시적 `rust` 선택은 library 부재 시 서비스 초기화를 fail-closed 합니다.
 R3에서는 Python이 시작한 Linux/macOS Agent 및 Server executor 자식 프로세스의
 stdout/stderr pipe를 Rust가 poll하고 읽습니다. macOS는 timeout/retry drain 호출 사이에 유지되는 kqueue process-exit watcher로
@@ -326,7 +326,7 @@ unauthorized job/upstream connect는 0건, fixture FD는 계속 38개였습니�
 Reconciliation 및 Direct/AI-assisted Full User E2E는 NOT_RUN 상태입니다. 실제
 production, merge, release 또는 permission/auth 변경은 수행하지 않았습니다.
 
-### 2026-11-28 Rust workstream closeout exception
+### 2026-11-28 Rust workstream closeout exception (기존 후보의 검증 이력; 신규 Rust MCP 서버의 fallback 정책이 아님)
 
 Issue #302의 최신 owner decision 및 PR #304 comment `7231534607`에 따라
 현재 Rust workstream qualification에서는 사용할 수 없는 `final-e2e-rocky9-pass2`를
@@ -383,6 +383,8 @@ cgroup I/O pressure avg10 0.07%, 세 번째 `vmstat` sample CPU 사용량 11%였
 환경 contention을 완전히 배제하지 못했으므로 조건부 600ms 기준 요건을 충족하지 않습니다.
 
 ### AI Access / MCP
+
+다음 승인된 개발 목표는 Rust 네이티브 Universal MCP Bridge & Server입니다. 지원 목표는 ChatGPT Web, Claude Web, Claude Code, Codex 네 가지로 한정합니다. 기존 Control Plane, Agent, Relay 계약을 유지하며, 실제 클라이언트 동등성 및 상태 보존 업그레이드 검증 후 Python 공개 MCP 서버와 중복 fallback을 제거합니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) 참조. 현재 지원 완료를 의미하지 않습니다.
 
 MCP Bridge는 v2.4.0 **target**에 포함되며, stable release 전에 qualification이 필요합니다. 이미 출시된 stable 기능으로 설명하지 마십시오.
 
