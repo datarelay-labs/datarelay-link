@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,6 +170,18 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, allowed = mcp_call("tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server")
                 self.assertEqual(status, 200)
                 self.assertEqual(allowed["result"]["structuredContent"]["target"], "server:self")
+                with ThreadPoolExecutor(max_workers=30) as pool:
+                    burst = list(pool.map(
+                        lambda _: mcp_call(
+                            "tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server"
+                        ),
+                        range(30),
+                    ))
+                self.assertTrue(all(status == 200 for status, _ in burst), burst)
+                self.assertTrue(all(
+                    result.get("result", {}).get("structuredContent", {}).get("target") == "server:self"
+                    for _, result in burst
+                ), burst)
                 status, denied = mcp_call(
                     "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
                     bearer, "server_read_file",

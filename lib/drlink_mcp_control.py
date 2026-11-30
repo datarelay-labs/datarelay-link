@@ -247,6 +247,7 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
     class Server(socketserver.ThreadingUnixStreamServer):
         daemon_threads = False
         allow_reuse_address = False
+        request_queue_size = 128
 
     socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     server = Server(str(socket_path), Handler)
