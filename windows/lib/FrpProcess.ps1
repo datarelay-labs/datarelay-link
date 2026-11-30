@@ -265,8 +265,8 @@ function Invoke-FrpEngineVersionProbe {
 }
 
 function Assert-FrpEngineExecutable {
+    param([string]$Path = (Get-FrpFrpcPath))
     if (-not (Test-FrpIsWindowsHost)) { return }
-    $path = Get-FrpFrpcPath
     try {
         $rc = Invoke-FrpEngineVersionProbe -Path $path
     } catch {
@@ -304,6 +304,19 @@ function Get-FrpEngineDefenderDetection {
     } catch { return @() }
 }
 
+function Assert-FrpEngineRecoveryReady {
+    if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) {
+        throw 'ERROR: RECOVERY_REQUIRED: unfinished relay configuration reconciliation; run system synchronize before starting the relay.'
+    }
+    # The only exception is the engine updater's own locked apply/rollback
+    # path in this process. No worker, reboot or operator start may race it.
+    if ((Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) -and
+        -not ($script:FrpEngineUpdateActive -and $script:FrpClientLockDepth -gt 0 -and
+              [string]$script:FrpClientLockOwner -eq [string]$PID)) {
+        throw 'ERROR: RECOVERY_REQUIRED: unfinished engine update; preserve journal and backup before restarting.'
+    }
+}
+
 function Start-FrpClient {
     <#
     .SYNOPSIS
@@ -312,6 +325,7 @@ function Start-FrpClient {
     param(
         [switch]$Force
     )
+    Assert-FrpEngineRecoveryReady
     Initialize-FrpDirectories
     Initialize-FrpRuntimeLog | Out-Null
     Clear-FrpStalePid

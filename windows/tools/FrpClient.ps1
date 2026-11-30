@@ -821,75 +821,157 @@ function Invoke-FrpClientUpdate {
     }
     if (-not (Enter-FrpClientLock)) { return 1 }
     try {
-    Initialize-FrpDirectories
-    Protect-FrpExecutionTree
-    # The snapshot includes frpc.toml, which carries the plaintext FRP token,
-    # so the backup directory and every copy get the product-enforced ACL.
-    $backupRoot = New-FrpBackupRoot -Prefix 'update'
-    $snapshotMap = [ordered]@{
-        'frpc.exe'          = (Get-FrpFrpcPath)
-        'frpc.toml'         = (Get-FrpTomlPath)
-        'client-state.json' = (Get-FrpStatePath)
-        'version'           = (Get-FrpVersionPath)
-    }
-    foreach ($name in @($snapshotMap.Keys)) {
-        $src = $snapshotMap[$name]
-        if (Test-Path -LiteralPath $src) {
-            Copy-FrpProtectedFile -Source $src -Destination (Join-Path $backupRoot $name) | Out-Null
-        }
-    }
-    $wasRunning = $false
+    $backupRoot = $null
+    $candidateDir = $null
+    $journal = $null
+    $mutationStarted = $false
+    $replacementStarted = $false
+    $journalPath = Get-FrpEngineUpdateJournalPath
     try {
-        $st = Get-FrpClientStatus
-        if ($st.Running) {
-            $wasRunning = $true
-            Stop-FrpClient | Out-Null
+        if (Test-Path -LiteralPath $journalPath) {
+            Write-Host 'ERROR: prior engine update transaction requires recovery; preserve the journal and backup. Do not re-enroll.'
+            Write-Host 'RECOVERY_REQUIRED=YES'
+            return 1
         }
-        Install-FrpWindowsBinary -DownloadUrl $url -ExpectedSha256 $sha | Out-Null
+        Assert-FrpEngineRecoveryReady
+        Initialize-FrpDirectories
+        Protect-FrpExecutionTree
+        $backupRoot = New-FrpBackupRoot -Prefix 'update'
+        $candidateDir = Join-Path $backupRoot 'candidate'
+        $null = New-FrpProtectedDirectory -Path $candidateDir
+        $candidate = Install-FrpWindowsBinary -DownloadUrl $url -ExpectedSha256 $sha -StageDirectory $candidateDir
+        if ([string]$candidate -cne (Join-Path $candidateDir 'frpc.exe') -or
+            -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw 'ERROR: staged FRP engine missing or unexpected path'
+        }
+        # Verified download, extraction and actual short execution BEFORE stop.
+        $candidateDigest = Get-FrpSha256HexOfFile -Path $candidate
+        Assert-FrpEngineExecutable -Path $candidate
+        if ((Get-FrpSha256HexOfFile -Path $candidate) -cne $candidateDigest) {
+            throw 'ERROR: staged FRP engine changed during execution preflight'
+        }
+        $snapshotMap = [ordered]@{
+            'frpc.exe'          = (Get-FrpFrpcPath)
+            'frpc.toml'         = (Get-FrpTomlPath)
+            'client-state.json' = (Get-FrpStatePath)
+            'version'           = (Get-FrpVersionPath)
+            'runtime-intent.json' = (Join-Path (Get-FrpStateDir) 'runtime-intent.json')
+        }
+        $hashes = [ordered]@{}
+        foreach ($name in @($snapshotMap.Keys)) {
+            $src = $snapshotMap[$name]
+            $hashes[$name] = $null
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+                $bak = Join-Path $backupRoot $name
+                Copy-FrpProtectedFile -Source $src -Destination $bak | Out-Null
+                $hashes[$name] = Get-FrpSha256HexOfFile -Path $src
+                if ((Get-FrpSha256HexOfFile -Path $bak) -cne $hashes[$name]) { throw 'ERROR: engine update backup digest mismatch' }
+            } elseif (Test-Path -LiteralPath $src) { throw 'ERROR: engine update snapshot target is not a file' }
+        }
+        $restoreIntent = {
+            $name = 'runtime-intent.json'
+            $dest = $snapshotMap[$name]
+            if ($hashes[$name]) {
+                $bak = Join-Path $backupRoot $name
+                if ((Get-FrpSha256HexOfFile -Path $bak) -cne $hashes[$name]) { throw 'ERROR: runtime intent backup digest mismatch' }
+                if (-not (Test-Path -LiteralPath $dest -PathType Leaf) -or
+                    (Get-FrpSha256HexOfFile -Path $dest) -cne $hashes[$name]) {
+                    Copy-FrpProtectedFile -Source $bak -Destination $dest | Out-Null
+                }
+                if ((Get-FrpSha256HexOfFile -Path $dest) -cne $hashes[$name]) { throw 'ERROR: runtime intent restoration failed' }
+            } elseif (Test-Path -LiteralPath $dest) {
+                Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
+            }
+        }
+        $before = Get-FrpClientStatus
+        $wasRunning = [bool]$before.Running
+        $journal = [ordered]@{
+            schema_version=1; phase='APPLYING'; backup=$backupRoot
+            previous_running=$wasRunning; previous_pid=$before.Pid
+            previous_intent=$before.RuntimeIntent; snapshot_sha256=$hashes
+            candidate_sha256=$candidateDigest; package_sha256=$sha
+        }
+        Write-FrpEngineUpdateJournal -Journal $journal
+        $mutationStarted = $true
+        $script:FrpEngineUpdateActive = $true
+        if ($wasRunning) {
+            Stop-FrpClient | Out-Null
+            if ((Get-FrpClientStatus).Running) { throw 'ERROR: existing FRP process did not stop' }
+        }
+        $replacementStarted = $true
+        Copy-Item -LiteralPath $candidate -Destination (Get-FrpFrpcPath) -Force -ErrorAction Stop
+        if ((Get-FrpSha256HexOfFile -Path (Get-FrpFrpcPath)) -cne $candidateDigest) { throw 'ERROR: installed engine digest mismatch' }
         if ($env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE -eq '1') {
             throw 'ERROR: simulated failure after binary replace (FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE=1)'
         }
-        # Preserve identity/ports: do not rewrite state or toml here.
+        Write-FrpInstalledVersion -EngineSha256 $sha
+        Protect-FrpExecutionTree
         if ($env:FRP_WINDOWS_FAIL_AFTER_METADATA_WRITE -eq '1') {
             throw 'ERROR: simulated failure after metadata write (FRP_WINDOWS_FAIL_AFTER_METADATA_WRITE=1)'
         }
         if ($wasRunning) {
-            if ($env:FRP_WINDOWS_FAIL_BEFORE_RESTART -eq '1') {
-                throw 'ERROR: simulated failure before restart (FRP_WINDOWS_FAIL_BEFORE_RESTART=1)'
-            }
+            if ($env:FRP_WINDOWS_FAIL_BEFORE_RESTART -eq '1') { throw 'ERROR: simulated failure before restart' }
             Start-FrpClient | Out-Null
         }
+        & $restoreIntent
+        if ([bool](Get-FrpClientStatus).Running -ne $wasRunning) { throw 'ERROR: engine update runtime verification failed' }
+        foreach ($name in @('frpc.toml','client-state.json')) {
+            if (($hashes[$name] -and (Get-FrpSha256HexOfFile -Path $snapshotMap[$name]) -cne $hashes[$name]) -or
+                (-not $hashes[$name] -and (Test-Path -LiteralPath $snapshotMap[$name]))) {
+                throw 'ERROR: engine update changed enrolled configuration'
+            }
+        }
+        Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
         Write-Host 'FRP engine update complete (identity and port reservations preserved).'
         return 0
     } catch {
         Write-Host ("ERROR: update failed: {0}" -f $_.Exception.Message)
-        Write-Host 'Attempting full rollback from backup...'
-        $rollbackOk = $true
+        if (-not $mutationStarted) {
+            Write-Host 'No runtime changes were applied.'
+            return 1
+        }
+        Write-Host 'Attempting rollback from verified backup...'
         try {
-            foreach ($name in @('frpc.exe', 'frpc.toml', 'client-state.json', 'version')) {
-                $bak = Join-Path $backupRoot $name
-                if (-not (Test-Path -LiteralPath $bak)) { continue }
-                $dest = $snapshotMap[$name]
-                $destDir = Split-Path -Parent $dest
-                if (-not (Test-Path -LiteralPath $destDir)) {
-                    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+            if ($replacementStarted) {
+                if ((Get-FrpClientStatus).Running) { Stop-FrpClient | Out-Null }
+                if ((Get-FrpClientStatus).Running) { throw 'ERROR: replacement still running' }
+                foreach ($name in @('frpc.exe','version')) {
+                    $dest = $snapshotMap[$name]
+                    if ($hashes[$name]) {
+                        $bak = Join-Path $backupRoot $name
+                        if ((Get-FrpSha256HexOfFile -Path $bak) -cne $hashes[$name]) { throw 'ERROR: engine rollback backup digest mismatch' }
+                        Copy-Item -LiteralPath $bak -Destination $dest -Force -ErrorAction Stop
+                        if ((Get-FrpSha256HexOfFile -Path $dest) -cne $hashes[$name]) { throw 'ERROR: engine rollback restored digest mismatch' }
+                    } elseif (Test-Path -LiteralPath $dest) {
+                        Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
+                    }
                 }
-                Copy-Item -LiteralPath $bak -Destination $dest -Force
+                Protect-FrpExecutionTree
             }
-            Protect-FrpExecutionTree
-            if ($wasRunning) {
-                Start-FrpClient | Out-Null
+            foreach ($name in @('frpc.toml','client-state.json')) {
+                if (($hashes[$name] -and (Get-FrpSha256HexOfFile -Path $snapshotMap[$name]) -cne $hashes[$name]) -or
+                (-not $hashes[$name] -and (Test-Path -LiteralPath $snapshotMap[$name]))) {
+                    throw 'ERROR: enrolled configuration changed; manual recovery required'
+                }
             }
+            if ($wasRunning -and -not (Get-FrpClientStatus).Running) { Start-FrpClient | Out-Null }
+            & $restoreIntent
+            if ([bool](Get-FrpClientStatus).Running -ne $wasRunning) { throw 'ERROR: prior runtime could not be verified' }
+            Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
             Write-Host 'Rollback restored snapshotted files and prior run state.'
         } catch {
-            $rollbackOk = $false
             Write-Host ("ERROR: rollback failed: {0}" -f $_.Exception.Message)
-            Write-Host 'RECOVERY_REQUIRED=YES'
-        }
-        if (-not $rollbackOk) {
+            $journal.phase = 'RECOVERY_REQUIRED'
+            try { Write-FrpEngineUpdateJournal -Journal $journal } catch { Write-Host 'ERROR: could not update recovery journal; preserve existing journal.' }
+            Write-Host ("Backup: {0}" -f $backupRoot)
             Write-Host 'RECOVERY_REQUIRED=YES'
         }
         return 1
+    } finally {
+        $script:FrpEngineUpdateActive = $false
+        if ($candidateDir -and -not (Test-Path -LiteralPath $journalPath)) {
+            Remove-Item -LiteralPath $candidateDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     } finally {
         Exit-FrpClientLock
@@ -1001,6 +1083,14 @@ function Get-FrpClientDoctorReport {
     $lines = New-Object System.Collections.Generic.List[string]
     $issues = 0
     [void]$lines.Add('Data Relay Link Agent Host diagnostics')
+    if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
+        [void]$lines.Add('Engine update     : RECOVERY_REQUIRED (preserve transaction journal and backup; do not re-enroll)')
+        $issues++
+    }
+    if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) {
+        [void]$lines.Add('Relay config      : RECOVERY_REQUIRED (run system synchronize before starting relay)')
+        $issues++
+    }
     [void]$lines.Add(("Root: {0}" -f (Get-FrpWindowsRoot)))
     if (Test-FrpIsEnrolled) {
         [void]$lines.Add('Enrolled: yes')
@@ -1423,73 +1513,90 @@ switch ($Command) {
         exit [int]$rc
     }
     'resume' {
-        if (-not (Test-FrpIsEnrolled)) {
-            Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
-            exit 1
-        }
-        $st = Get-FrpClientStatus
-        $autoOn = Test-FrpAutostartTaskExists
-        $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
-        if ($st.Running -and $autoOn -and $lifecycleOn) {
-            Set-FrpClientRuntimeIntent -Intent active
-            Write-Host 'Agent Host is already active.'
+        if (-not (Enter-FrpClientLock)) { exit 1 }
+        try {
+            try { Assert-FrpEngineRecoveryReady } catch { Write-Host $_.Exception.Message; exit 1 }
+            if (-not (Test-FrpIsEnrolled)) {
+                Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
+                exit 1
+            }
+            $st = Get-FrpClientStatus
+            $autoOn = Test-FrpAutostartTaskExists
+            $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            if ($st.Running -and $autoOn -and $lifecycleOn) {
+                Set-FrpClientRuntimeIntent -Intent active
+                Write-Host 'Agent Host is already active.'
+                Write-Host 'Runtime    : active'
+                Write-Host 'Autostart  : enabled'
+                Write-Host 'Identity   : preserved'
+                exit 0
+            }
+            try {
+                Install-FrpAutostartTask | Out-Null
+                Install-FrpLifecycleTask | Out-Null
+            } catch {
+                Write-Host $_.Exception.Message
+                exit 1
+            }
+            Start-FrpClient -Force:$Force | Out-Null
+            Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'
             Write-Host 'Identity   : preserved'
             exit 0
+        } finally {
+            Exit-FrpClientLock
         }
-        try {
-            Install-FrpAutostartTask | Out-Null
-            Install-FrpLifecycleTask | Out-Null
-        } catch {
-            Write-Host $_.Exception.Message
-            exit 1
-        }
-        Start-FrpClient -Force:$Force | Out-Null
-        Write-Host 'Agent Host resumed.'
-        Write-Host 'Runtime    : active'
-        Write-Host 'Autostart  : enabled'
-        Write-Host 'Identity   : preserved'
-        exit 0
     }
     'pause' {
-        $st = Get-FrpClientStatus
-        $autoOn = Test-FrpAutostartTaskExists
-        $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
-        if (-not $st.Running -and -not $autoOn -and -not $lifecycleOn) {
-            Set-FrpClientRuntimeIntent -Intent paused
-            Write-Host 'Agent Host is already paused.'
-            Write-Host 'Runtime is stopped and autostart is disabled.'
-            exit 0
-        }
-        try { $null = Invoke-FrpAgentLifecycle -State 'disconnected' } catch { }
-        Stop-FrpClient | Out-Null
+        if (-not (Enter-FrpClientLock)) { exit 1 }
         try {
-            Uninstall-FrpAutostartTask | Out-Null
-            Uninstall-FrpLifecycleTask | Out-Null
-        } catch {
-            Write-Host $_.Exception.Message
-            exit 1
+            $st = Get-FrpClientStatus
+            $autoOn = Test-FrpAutostartTaskExists
+            $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            if (-not $st.Running -and -not $autoOn -and -not $lifecycleOn) {
+                Set-FrpClientRuntimeIntent -Intent paused
+                Write-Host 'Agent Host is already paused.'
+                Write-Host 'Runtime is stopped and autostart is disabled.'
+                exit 0
+            }
+            try { $null = Invoke-FrpAgentLifecycle -State 'disconnected' } catch { }
+            Stop-FrpClient | Out-Null
+            try {
+                Uninstall-FrpAutostartTask | Out-Null
+                Uninstall-FrpLifecycleTask | Out-Null
+            } catch {
+                Write-Host $_.Exception.Message
+                exit 1
+            }
+            Set-FrpClientRuntimeIntent -Intent paused
+            Write-Host 'Agent Host paused.'
+            Write-Host 'Runtime    : stopped'
+            Write-Host 'Autostart  : disabled'
+            Write-Host 'Identity   : preserved'
+            Write-Host 'Services   : preserved'
+            Write-Host 'Public ports: preserved'
+            exit 0
+        } finally {
+            Exit-FrpClientLock
         }
-        Set-FrpClientRuntimeIntent -Intent paused
-        Write-Host 'Agent Host paused.'
-        Write-Host 'Runtime    : stopped'
-        Write-Host 'Autostart  : disabled'
-        Write-Host 'Identity   : preserved'
-        Write-Host 'Services   : preserved'
-        Write-Host 'Public ports: preserved'
-        exit 0
     }
     'restart' {
-        if (-not (Test-FrpIsEnrolled)) {
-            Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
-            exit 1
+        if (-not (Enter-FrpClientLock)) { exit 1 }
+        try {
+            try { Assert-FrpEngineRecoveryReady } catch { Write-Host $_.Exception.Message; exit 1 }
+            if (-not (Test-FrpIsEnrolled)) {
+                Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
+                exit 1
+            }
+            # The common restart path preflights launch before stopping the owned process.
+            Start-FrpClient -Force:$true | Out-Null
+            Write-Host 'Agent Host restarted.'
+            Write-Host 'Identity and public port reservations were preserved.'
+            exit 0
+        } finally {
+            Exit-FrpClientLock
         }
-        # The common restart path preflights launch before stopping the owned process.
-        Start-FrpClient -Force:$true | Out-Null
-        Write-Host 'Agent Host restarted.'
-        Write-Host 'Identity and public port reservations were preserved.'
-        exit 0
     }
     'status' {
         $st = Get-FrpClientStatus

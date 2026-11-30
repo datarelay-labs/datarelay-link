@@ -374,7 +374,8 @@ function Expand-FrpZipSafe {
 function Install-FrpWindowsBinary {
     param(
         [string]$DownloadUrl,
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+        [string]$StageDirectory
     )
     Initialize-FrpDirectories
     Protect-FrpExecutionTree
@@ -402,13 +403,20 @@ No changes were applied.
 "@
     }
 
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid qualified FRP digest' }
     $binDir = Get-FrpBinDir
-    $dest = Get-FrpFrpcPath
-    if ((Test-Path -LiteralPath $dest) -and $env:FRP_WINDOWS_SKIP_DOWNLOAD -eq '1') {
+    if ($StageDirectory) {
+        # The caller creates this private directory under its protected backup
+        # root. Do not replace the installed engine or provenance in this phase.
+        $binDir = New-FrpProtectedDirectory -Path $StageDirectory
+    }
+    $dest = Join-Path $binDir 'frpc.exe'
+    if (-not $StageDirectory -and (Test-Path -LiteralPath $dest) -and $env:FRP_WINDOWS_SKIP_DOWNLOAD -eq '1') {
         return $dest
     }
 
-    $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
+    $downloadDir = if ($StageDirectory) { $binDir } else { [System.IO.Path]::GetTempPath() }
+    $tmpZip = Join-Path $downloadDir ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
     try {
         Write-Host 'Downloading FRP Windows amd64 package...'
         Invoke-FrpHttpsDownload -Url $DownloadUrl -DestinationPath $tmpZip -TimeoutSec 180
@@ -420,12 +428,41 @@ No changes were applied.
         if (-not (Test-Path -LiteralPath $dest)) {
             throw 'ERROR: frpc.exe extract failed'
         }
+        if ($StageDirectory) {
+            Restrict-FrpFileAcl -Path $dest
+            return $dest
+        }
         Write-FrpInstalledVersion -EngineSha256 $expected
         Protect-FrpExecutionTree
         return $dest
     } finally {
         Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Write-FrpRuntimeTransactionJournal {
+    param([Parameter(Mandatory=$true)]$Journal, [switch]$Reconcile)
+    $path = if ($Reconcile) { Get-FrpRuntimeReconcileJournalPath } else { Get-FrpEngineUpdateJournalPath }
+    $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($Journal | ConvertTo-Json -Depth 8 -Compress))
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        Restrict-FrpFileAcl -Path $tmp
+        if (Test-Path -LiteralPath $path) {
+            if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'ERROR: unsafe engine update journal path'
+            }
+            [IO.File]::Replace($tmp,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$path) }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Write-FrpEngineUpdateJournal {
+    param([Parameter(Mandatory=$true)]$Journal)
+    Write-FrpRuntimeTransactionJournal -Journal $Journal
 }
 
 function New-FrpEntryClaim {

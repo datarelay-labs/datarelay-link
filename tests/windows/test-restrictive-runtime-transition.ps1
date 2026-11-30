@@ -1,0 +1,57 @@
+# A restrictive desired-state transition must not retain a stale live relay.
+. (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot '_import.ps1')
+try {
+    $old = [ordered]@{
+        rdp = @{id='rdp';name='RDP';preset='rdp';local_ip='127.0.0.1';local_port=3389;remote_port=6004;enabled=$true}
+        ssh = @{id='ssh';name='SSH';preset='ssh';local_ip='127.0.0.1';local_port=22;remote_port=6005;enabled=$true}
+    }
+    New-FrpClientToml -ServerAddr 'relay.example.test' -ServerPort 7000 -Token 'fixture' -HostId 'fixture' -Services $old | Out-Null
+    $oldHash=Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)
+    $old.rdp.enabled=$false
+    $script:running=$true
+    $script:events=[System.Collections.Generic.List[string]]::new()
+    function Read-FrpClientState { return @{frp_server='relay.example.test';frp_server_port=7000;host_id='fixture';frp_transport='tcp';services=$old} }
+    function Get-FrpClientStatus { return @{Running=$script:running;Pid=42} }
+    function Assert-FrpEngineExecutable { $script:events.Add('probe'); throw 'ERROR: FRP_EXECUTION_BLOCKED: fixture denied' }
+    function Stop-FrpClient { $script:events.Add('stop'); $script:running=$false; return $true }
+    function Start-FrpClient { $script:events.Add('launch'); throw 'unexpected blocked launch' }
+    function Test-FrpLifecycleTaskHealthy { return $true }
+    function Install-FrpAutostartTask {}
+    function Uninstall-FrpAutostartTask {}
+    function Set-FrpInstallStatus { param($Status) }
+    $failure=''
+    try { Update-FrpV24Runtime } catch { $failure=$_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'FRP_EXECUTION_BLOCKED') 'preserve specific OS denial'
+    Assert-FrpTrue ($failure -match 'RECOVERY_REQUIRED') 'changed configuration with blocked runtime explicitly degraded'
+    Assert-FrpEqual 'probe,stop' ($script:events -join ',') 'preflight before stopping stale relay, no blocked launch'
+    Assert-FrpTrue (-not $script:running) 'stale relay stopped despite blocked replacement'
+    Assert-FrpTrue ((Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)) -ne $oldHash) 'restrictive config committed'
+    Assert-FrpTrue ((Get-Content -LiteralPath (Get-FrpTomlPath) -Raw) -notmatch 'remotePort = 6004') 'disabled service absent from relay config'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath))) 'verified config commit clears pending journal'
+    # A render failure leaves old bytes, so neither boot nor an ordinary
+    # operator start can relaunch those stale bindings.
+    $script:running=$true
+    $script:events.Clear()
+    $realRender = ${function:New-FrpClientToml}
+    function New-FrpClientToml { throw 'fixture config render failed' }
+    $failure=''
+    try { Update-FrpV24Runtime } catch { $failure=$_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'RECOVERY_REQUIRED') 'failed render is recoverable failure'
+    Assert-FrpTrue (-not $script:running) 'unverified stale runtime stopped'
+    Assert-FrpTrue (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) 'pending config journal retained'
+    $failure=''
+    try { Assert-FrpEngineRecoveryReady } catch { $failure=$_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'RECOVERY_REQUIRED') 'pending config journal blocks ordinary launch'
+    Set-Item Function:New-FrpClientToml -Value $realRender
+    $script:statusCalls=0
+    function Update-FrpV24RuntimeStatus { $script:statusCalls++; return $true }
+    function Invoke-FrpV24Synchronize { return 7 }
+    Assert-FrpEqual 7 (Invoke-FrpV24LifecycleSync) 'pending journal forces reconcile'
+    Assert-FrpEqual 0 $script:statusCalls 'stale healthy receipt cannot skip recovery'
+    $failure=''
+    try { Update-FrpV24Runtime } catch { $failure=$_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'FRP_EXECUTION_BLOCKED') 'reconcile retries config commit while engine remains blocked'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath))) 'recovery verifies current config before clearing journal'
+    Write-FrpTestPass 'test-restrictive-runtime-transition'
+} finally { Remove-FrpWindowsTestRoot }

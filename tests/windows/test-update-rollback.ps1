@@ -29,14 +29,43 @@ try {
     Assert-FrpTrue $m.Success 'found Invoke-FrpClientUpdate'
     Invoke-Expression $m.Value
 
+    $script:running = $true
+    $script:stops = 0
+    $script:starts = 0
+    $script:denyCandidate = $true
+    $script:denyRestore = $false
+    function Get-FrpClientStatus { return @{Running=$script:running;Pid=42;RuntimeIntent='active'} }
+    function Stop-FrpClient { $script:stops++; $script:running=$false; return $true }
+    function Start-FrpClient {
+        $script:starts++
+        if ($script:denyRestore) { throw 'fixture OS denies restored binary' }
+        $script:running=$true
+        # Real Start-FrpClient writes active intent; legacy absence must survive.
+        Set-FrpClientRuntimeIntent -Intent active
+        return 43
+    }
     function Install-FrpWindowsBinary {
-        param($DownloadUrl, $ExpectedSha256)
-        Set-Content -LiteralPath (Get-FrpFrpcPath) -Value 'NEW_BINARY'
-        Set-Content -LiteralPath (Get-FrpVersionPath) -Value "PROJECT_VERSION=9.9.9`n"
-        return (Get-FrpFrpcPath)
+        param($DownloadUrl, $ExpectedSha256, $StageDirectory)
+        Assert-FrpTrue $script:running 'download and extraction happen before stop'
+        Assert-FrpTrue ([bool]$StageDirectory) 'candidate must be staged separately'
+        $path=Join-Path $StageDirectory 'frpc.exe'
+        Set-Content -LiteralPath $path -Value 'NEW_BINARY'
+        return $path
+    }
+    function Assert-FrpEngineExecutable {
+        param($Path)
+        if ($Path -ne (Get-FrpFrpcPath) -and $script:denyCandidate) {
+            throw 'ERROR: FRP_EXECUTION_BLOCKED: fixture denied candidate'
+        }
     }
     $DownloadUrl = 'https://example.test/frp.zip'
     $ExpectedSha256 = 'a' * 64
+    $rc = Invoke-FrpClientUpdate
+    Assert-FrpEqual 1 $rc 'blocked staged candidate rejected'
+    Assert-FrpEqual 0 $script:stops 'preflight denial preserves current process'
+    Assert-FrpEqual 0 $script:starts 'no restart on preflight failure'
+    Assert-FrpEqual 'ORIGINAL_BINARY' ((Get-Content -LiteralPath (Get-FrpFrpcPath) -Raw).Trim()) 'installed binary unchanged'
+    $script:denyCandidate = $false
     $env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE = '1'
     $rc = Invoke-FrpClientUpdate
     Assert-FrpEqual 1 $rc 'update returns failure'
@@ -45,6 +74,20 @@ try {
     Assert-FrpEqual $origState ((Get-Content -LiteralPath (Get-FrpStatePath) -Raw).Trim()) 'state restored'
     Assert-FrpEqual $origVer ((Get-Content -LiteralPath (Get-FrpVersionPath) -Raw).Trim()) 'version restored'
 
+    Assert-FrpEqual 1 $script:stops 'one stop only after successful preflight'
+    Assert-FrpTrue $script:running 'prior runtime verified after rollback'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Join-Path (Get-FrpStateDir) 'runtime-intent.json'))) 'legacy intent absence preserved'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath))) 'completed rollback clears active journal'
+    $script:denyRestore = $true
+    $rc = Invoke-FrpClientUpdate
+    Assert-FrpEqual 1 $rc 'failed rollback returns failure'
+    Assert-FrpTrue (-not $script:running) 'OS denial cannot imply restored runtime'
+    $journal = Get-Content -LiteralPath (Get-FrpEngineUpdateJournalPath) -Raw | ConvertFrom-Json
+    Assert-FrpEqual 'RECOVERY_REQUIRED' $journal.phase 'failed rollback journal retained'
+    $stopCount = $script:stops
+    $rc = Invoke-FrpClientUpdate
+    Assert-FrpEqual 1 $rc 'unresolved transaction prevents another engine update'
+    Assert-FrpEqual $stopCount $script:stops 'unresolved journal preserves evidence'
     Write-FrpTestPass 'test-update-rollback'
 } finally {
     Remove-Item Env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE -ErrorAction SilentlyContinue

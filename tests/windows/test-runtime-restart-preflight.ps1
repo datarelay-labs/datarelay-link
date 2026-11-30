@@ -29,6 +29,13 @@ try {
         throw [System.ComponentModel.Win32Exception]::new(5)
     }
 
+    Set-Content -LiteralPath (Get-FrpEngineUpdateJournalPath) -Value '{"phase":"APPLYING"}'
+    $failure = ''
+    try { Start-FrpClient -Force | Out-Null } catch { $failure = $_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'RECOVERY_REQUIRED') 'unresolved engine journal blocks restart'
+    Assert-FrpEqual 0 $script:probes 'unresolved journal blocks launch probe'
+    Assert-FrpEqual 0 $script:stops 'unresolved journal leaves existing process'
+    Remove-Item -LiteralPath (Get-FrpEngineUpdateJournalPath) -Force
     $existing = Start-FrpClient
     Assert-FrpEqual 1234 $existing 'idempotent start preserves live PID'
     Assert-FrpEqual 0 $script:probes 'no unnecessary probe on no-op'

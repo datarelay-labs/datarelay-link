@@ -185,6 +185,36 @@ PRECHECK → DOWNLOAD → VERIFY → SNAPSHOT → STAGE → COMMIT → RESTART �
 Failure after mutation triggers rollback. If rollback fails, the operator
 sees an explicit `RECOVERY_REQUIRED` marker.
 
+On Windows, an engine update first downloads and verifies the qualified
+archive in a private staging directory and probes the extracted executable
+before stopping the installed relay. This local probe is not proof that
+Windows will allow the final installed path or SYSTEM launch. Before the
+first runtime change, an ACL-protected engine-update transaction journal
+records the verified backup digests, previous process observation and
+operator intent. If a synchronous failure occurs, the engine and version
+are restored from verified backups, without rewriting enrolled configuration,
+and the previous run state must be observed before rollback is reported.
+
+An interrupted update or failed rollback retains
+`state/engine-update-transaction.json` under the installed product root and the
+referenced `backups/update-*` directory. Diagnostics report
+`RECOVERY_REQUIRED`; another engine update refuses to overwrite that
+evidence. Preserve both and inspect the recorded hashes, current engine,
+configuration and process state before recovery. Do not re-enroll or delete
+the journal merely to retry. If Windows application control denies the engine,
+investigate the qualified artifact and security events; the product never
+disables Defender. Crash-resume automation is not yet qualified.
+
+A Windows relay configuration change can revoke or redirect an existing
+binding. After execution preflight, the Agent stops stale relay traffic before
+committing the changed configuration even if the replacement is blocked.
+If config generation or commit fails, the Agent retains the protected
+runtime-reconcile transaction marker and ordinary start/resume refuses stale
+configuration. The existing system synchronize operation reconciles desired
+state before clearing that marker. No automatic rollback may reactivate a
+revoked service simply to restore availability.
+
+
 ## Legacy client secure bridge
 
 Legacy clients installed before secure project-update metadata
