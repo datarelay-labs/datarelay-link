@@ -426,6 +426,22 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
         ).fetchone()
         self.assertIn("diverges", ur.server_target_projection_reason(self.server, pub, meta))
 
+    def test_changed_referenced_service_object_is_authoritative_drift(self):
+        self._publish()
+        row = self._server_rows()[1]
+        self.server.conn.execute(
+            "UPDATE service_objects SET port=port+1 WHERE id=?",
+            (row["service_object_id"],),
+        )
+        pub = self.server.conn.execute(
+            "SELECT * FROM published_services WHERE id=?", (row["published_id"],)
+        ).fetchone()
+        meta = self.server.conn.execute(
+            "SELECT * FROM remote_service_meta WHERE service_id=?",
+            (row["published_id"],),
+        ).fetchone()
+        self.assertIn("Service Object port", ur.server_target_projection_reason(self.server, pub, meta))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
