@@ -17,6 +17,7 @@ $tests = @(
     'test-security.ps1',
     'test-tls-hostname-negative.ps1',
     'test-persistence.ps1',
+    'test-state-schema-compatibility.ps1',
     'test-process-control.ps1',
     'test-runtime-restart-preflight.ps1',
     'test-restrictive-runtime-transition.ps1',
