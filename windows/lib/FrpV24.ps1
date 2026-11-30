@@ -1592,42 +1592,86 @@ function Get-FrpV24PendingDeletePath {
     return (Join-Path (Get-FrpStateDir) 'v24-pending-deletes.json')
 }
 
+function ConvertTo-FrpV24PendingDeleteEntry {
+    param($Entry)
+    if ($Entry -is [string]) {
+        if (-not $Entry.Trim()) { throw 'empty queued name' }
+        return [pscustomobject]@{name=$Entry;expected_publication_version=$null}
+    }
+    if ($Entry -isnot [pscustomobject] -and $Entry -isnot [System.Collections.IDictionary]) { throw 'invalid queued entry' }
+    $keys=if ($Entry -is [System.Collections.IDictionary]) { @($Entry.Keys) } else { @($Entry.PSObject.Properties.Name) }
+    if (@($keys | Where-Object { $_ -cnotin @('name','expected_publication_version','conflict') }).Count -gt 0 -or
+        $Entry.name -isnot [string] -or -not $Entry.name.Trim() -or
+        'expected_publication_version' -cnotin $keys) { throw 'invalid queued delete schema' }
+    if ('conflict' -cin $keys -and $Entry.conflict -isnot [bool]) { throw 'invalid conflict flag' }
+    $version=$Entry.expected_publication_version
+    if ($null -ne $version) {
+        if ($version -isnot [pscustomobject] -and $version -isnot [System.Collections.IDictionary]) { throw 'invalid queued publication version' }
+        $fields=if ($version -is [System.Collections.IDictionary]) { @($version.Keys) } else { @($version.PSObject.Properties.Name) }
+        if ($fields.Count -ne 2 -or 'id' -cnotin $fields -or 'generation' -cnotin $fields) { throw 'invalid queued publication version fields' }
+        if ($null -ne $version.id -or $null -ne $version.generation) {
+            if ($version.id -isnot [string] -or -not $version.id.Trim() -or
+                ($version.generation -isnot [int] -and $version.generation -isnot [long]) -or
+                $version.generation -lt 1) { throw 'invalid queued publication version values' }
+        }
+    }
+    $normalized=[ordered]@{name=[string]$Entry.name;expected_publication_version=$null}
+    if ($null -ne $version) { $normalized.expected_publication_version=[pscustomobject]@{id=$version.id;generation=$version.generation} }
+    if ($Entry.conflict) { $normalized['conflict']=$true }
+    return [pscustomobject]$normalized
+}
+
 function Get-FrpV24PendingDeletes {
     $path=Get-FrpV24PendingDeletePath
     if (-not (Test-Path -LiteralPath $path)) { return @() }
     try {
-        $raw=Get-Content -LiteralPath $path -Raw
-        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
-        foreach ($entry in @($raw | ConvertFrom-Json -ErrorAction Stop)) {
-            if ($entry -is [string] -and $entry.Trim()) {
-                [pscustomobject]@{name=$entry;expected_publication_version=$null}
-            } elseif ($entry.name -and (Test-FrpObjectHasProperty -Object $entry -Name 'expected_publication_version')) {
-                $entry
-            } else { throw 'invalid queued delete' }
-        }
-    } catch { throw 'ERROR: pending Remote Service delete queue is unreadable' }
+        $raw=[IO.File]::ReadAllText($path)
+        # ConvertFrom-Json emits arrays differently on Windows PowerShell 5.1.
+        # The common parser preserves the array; assignment before enumeration
+        # also avoids treating a single-element array as a queue entry.
+        $decoded=ConvertFrom-FrpJson -Json $raw
+        if ($decoded -is [string]) { $decoded=@($decoded) } # legacy singleton
+        if ($decoded -isnot [array]) { throw 'invalid queued delete root' }
+        $seen=@{}
+        $entries=@(foreach ($entry in $decoded) {
+            $record=ConvertTo-FrpV24PendingDeleteEntry -Entry $entry
+            if ($seen.ContainsKey($record.name)) { throw 'duplicate queued delete name' }
+            $seen[$record.name]=$true
+            $record
+        })
+        return $entries
+    } catch { throw 'ERROR: PENDING_DELETE_SCHEMA_UNSUPPORTED: pending Remote Service delete queue is unreadable; preserve for recovery' }
 }
 function Save-FrpV24PendingDeletes {
     param($Entries)
-    Initialize-FrpDirectories
-    $path=Get-FrpV24PendingDeletePath
+    # Never overwrite evidence from an unknown/malformed queue.
+    $null=Get-FrpV24PendingDeletes
     $unique=[ordered]@{}
     foreach ($entry in @($Entries)) {
-        if ($entry.name) { $unique[([string]$entry.name).ToLowerInvariant()]=$entry }
+        $record=ConvertTo-FrpV24PendingDeleteEntry -Entry $entry
+        if ($unique.Contains($record.name)) { throw 'ERROR: duplicate queued delete name' }
+        $unique[$record.name]=$record
     }
+    Initialize-FrpDirectories
+    $path=Get-FrpV24PendingDeletePath
     if ($unique.Count -eq 0) {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
         return
     }
-    $tmp=$path+'.tmp'
+    $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
     $wire=@(foreach ($entry in $unique.Values) {
         if ($null -eq $entry.expected_publication_version -and -not $entry.conflict) { [string]$entry.name }
         else { $entry }
     })
-    [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject $wire -Depth 8)+[Environment]::NewLine)
-    Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
-    Restrict-FrpFileAcl -Path $path
+    try {
+        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $wire -Depth 8)+[Environment]::NewLine)
+        $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        Restrict-FrpFileAcl -Path $tmp
+        if (Test-Path -LiteralPath $path) {
+            [IO.File]::Replace($tmp,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$path) }
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
 function Add-FrpV24PendingDelete {
     param([Parameter(Mandatory=$true)][string]$Name,$ExpectedVersion)
