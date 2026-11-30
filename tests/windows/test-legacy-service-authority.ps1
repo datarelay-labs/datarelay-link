@@ -27,6 +27,9 @@ try {
     Assert-FrpEqual 'enrolled-tcp-3389' $script:map.rdp.service_object 'actual reference retained'
     Assert-FrpEqual 6004 $script:map.rdp.remote_port 'original public port retained'
     Assert-FrpTrue $script:map.rdp.v24_remote_service 'canonical record saved'
+    $normalized = ConvertTo-FrpServiceRecord -Item $script:map.rdp
+    Assert-FrpEqual 'publication-existing' $normalized.publication_id 'publication identity survives normalization'
+    Assert-FrpEqual 1 $normalized.publication_generation 'publication generation survives normalization'
     # Contradictory or cross-host receipts must fail, never select by port/name.
     foreach ($field in @('machine_id','endpoint_port','service_object_id')) {
         $script:map = [ordered]@{rdp=@{id='rdp';preset='rdp';local_ip='127.0.0.1';local_port=3389;remote_port=6004;enabled=$true}}

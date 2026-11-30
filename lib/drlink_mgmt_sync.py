@@ -1775,7 +1775,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "machine_id": machine_id,
         "proxy_id": proxy_id,
         "publication": publication,
-        "generation": 1,
+        "generation": 1,  # legacy wire field; explicit publication version below
+        "publication_id": publication["id"],
+        "publication_generation": int(publication["row_version"]),
         "runtime_verified": runtime_verified,
         "target_host": target_host,
         "target_port": target_port,
@@ -2028,6 +2030,24 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 ).fetchone()
                 if pub is None:
                     continue
+                # New clients bind a health claim to a specific publication
+                # and row version. Older clients omit both fields; retain
+                # their existing protocol without treating it as versioned.
+                if "publication_id" in item or "publication_generation" in item:
+                    reported_version = item.get("publication_generation")
+                    if (item.get("publication_id") != pub["id"]
+                            or type(reported_version) is not int
+                            or reported_version != int(pub["row_version"])):
+                        updated.append({
+                            "name": name, "status": "DEGRADED",
+                            "reason": "Publication generation changed; synchronize before reporting runtime.",
+                            "endpoint_port": pub["public_port"],
+                            "pending_allocation": int(pub["public_port"] is None),
+                            "runtime_verified": False,
+                            "publication_id": pub["id"],
+                            "publication_generation": int(pub["row_version"]),
+                        })
+                        continue
                 meta = plane.conn.execute(
                     "SELECT * FROM remote_service_meta WHERE service_id = ?",
                     (pub["id"],),
@@ -2127,6 +2147,8 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 # Never echo the unvalidated Agent claim; HEALTHY is only
                 # computed by effective_remote_service_status above.
                 projection["runtime_verified"] = bool(verified_flag)
+                projection["publication_id"] = pub["id"]
+                projection["publication_generation"] = int(pub["row_version"])
                 try:
                     current_verified = int(meta["runtime_verified"] or 0)
                 except (KeyError, IndexError, TypeError):

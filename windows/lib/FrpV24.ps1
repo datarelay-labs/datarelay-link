@@ -357,7 +357,12 @@ function Update-FrpV24RuntimeStatus {
         # Demote before transport: an unavailable/tampered ACK cannot retain stale HEALTHY.
         $item.status = $(if ($item.enabled -eq $false) { 'DISABLED' } else { 'DEGRADED' })
         $item['runtime_verified'] = $false
-        $claims += [ordered]@{name=[string]$item.id;status=$status;runtime_verified=$verified;endpoint_port=$item.remote_port;reason=$(if ($status -eq 'DEGRADED') {'Current Agent runtime is not verified.'} else {''})}
+        $claim = [ordered]@{name=[string]$item.id;status=$status;runtime_verified=$verified;endpoint_port=$item.remote_port;reason=$(if ($status -eq 'DEGRADED') {'Current Agent runtime is not verified.'} else {''})}
+        if ($item.publication_id -and [int64]$item.publication_generation -gt 0) {
+            $claim['publication_id'] = [string]$item.publication_id
+            $claim['publication_generation'] = [int64]$item.publication_generation
+        }
+        $claims += $claim
     }
     if (-not $claims.Count) { return $false }
     Save-FrpV24ServiceMap -Map $map
@@ -367,6 +372,13 @@ function Update-FrpV24RuntimeStatus {
         $item = $map[$claim.name.ToLowerInvariant()]
         if ($matches.Count -ne 1 -or [int]$matches[0].endpoint_port -ne [int]$item.remote_port) { $allAcknowledged = $false; continue }
         $result = $matches[0]
+        if ($claim.publication_id -and
+            ([string]$result.publication_id -cne [string]$claim.publication_id -or
+             [int64]$result.publication_generation -ne [int64]$claim.publication_generation)) {
+            $item.reason = 'Publication generation changed or unverified; synchronize before reporting runtime.'
+            $allAcknowledged = $false
+            continue
+        }
         $item.status = $(if ($item.enabled -eq $false) { 'DISABLED' } elseif ($claim.runtime_verified -and $result.status -eq 'HEALTHY' -and $result.runtime_verified -eq $true -and -not $result.pending_allocation) { 'HEALTHY' } else { 'DEGRADED' })
         $item['runtime_verified'] = ($item.status -eq 'HEALTHY')
         $item.reason = [string]$result.reason
@@ -604,6 +616,13 @@ function Convert-FrpV24AckToRecord {
     if ($Ack.endpoint_host) { $rec['endpoint_host'] = [string]$Ack.endpoint_host }
     if ($Ack.endpoint_port) { $rec['remote_port'] = [int]$Ack.endpoint_port }
     if ($Ack.destination_client_id) { $rec['destination_client_id'] = [string]$Ack.destination_client_id }
+    # The signed catalog adoption path has generation; the upsert response
+    # advertises publication_generation only on supporting Servers.
+    $generation = if ($Ack.publication_generation) { $Ack.publication_generation } else { $Ack.generation }
+    if ($Ack.publication_id -and [int64]$generation -gt 0) {
+        $rec['publication_id'] = [string]$Ack.publication_id
+        $rec['publication_generation'] = [int64]$generation
+    }
     return $rec
 }
 function Get-FrpV24BindingKey {

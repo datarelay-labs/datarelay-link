@@ -507,6 +507,10 @@ function ConvertTo-FrpServiceRecord {
     foreach ($key in @('destination','service_object','pool_class','status','reason','destination_client_id','endpoint_host')) {
         if ($null -ne $ht[$key] -and [string]$ht[$key] -ne '') { $rec[$key] = $ht[$key] }
     }
+    if ($ht['publication_id'] -and [int64]$ht['publication_generation'] -gt 0) {
+        $rec['publication_id'] = [string]$ht['publication_id']
+        $rec['publication_generation'] = [int64]$ht['publication_generation']
+    }
     if ($null -ne $ht['pending_allocation']) { $rec['pending_allocation'] = [bool]$ht['pending_allocation'] }
     if ($null -ne $ht['runtime_verified']) { $rec['runtime_verified'] = [bool]$ht['runtime_verified'] }
     if ($null -ne $ht['health_check'] -and $ht['health_check']) {

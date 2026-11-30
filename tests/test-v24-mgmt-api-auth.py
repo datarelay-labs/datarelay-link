@@ -681,6 +681,43 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self.server.current_revision(), before)
         self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
 
+    def test_stale_publication_generation_cannot_verify_rebound_service(self):
+        v24.set_service_object(self.server, "alternate-ssh", type="tcp", port=2222, oneshot=True)
+        def publish(service, port):
+            return mgmt.upsert_remote_service_on_server(
+                root=self.agent_tmp, name="generation-test", destination="this-host",
+                service=service, enabled=True, pool_class="normal",
+                target_host="127.0.0.1", target_port=port, target_mode="self",
+            )
+        old = publish("ssh", 22)
+        current = publish("alternate-ssh", 2222)
+        self.assertEqual(old["publication_id"], current["publication_id"])
+        self.assertGreater(current["publication_generation"], old["publication_generation"])
+        self.assertEqual(current["publication_generation"], current["publication"]["row_version"])
+        self.assertEqual(publish("alternate-ssh", 2222)["publication_generation"], current["publication_generation"])
+        self.assertEqual(current["endpoint_port"], old["endpoint_port"])
+        revision = self.server.current_revision()
+        def report(receipt):
+            return mgmt.report_remote_service_status_on_server(root=self.agent_tmp, services=[{
+                "name": "generation-test", "status": "HEALTHY", "runtime_verified": True,
+                "endpoint_port": current["endpoint_port"],
+                "publication_id": receipt["publication_id"],
+                "publication_generation": receipt["publication_generation"],
+            }])["services"][0]
+        stale = report(old)
+        self.assertEqual(stale["status"], "DEGRADED")
+        self.assertFalse(stale["runtime_verified"])
+        self.assertEqual(stale["publication_generation"], current["publication_generation"])
+        self.assertEqual(self.server.current_revision(), revision)
+        fresh = report(current)
+        self.assertEqual(fresh["status"], "HEALTHY")
+        self.assertTrue(fresh["runtime_verified"])
+        self.assertEqual(fresh["publication_generation"], current["publication_generation"])
+        # An older claim must not overwrite an already verified current service.
+        self.assertFalse(report(old)["runtime_verified"])
+        meta = self.server.conn.execute("SELECT status,runtime_verified FROM remote_service_meta WHERE service_id=?", (current["publication_id"],)).fetchone()
+        self.assertEqual(tuple(meta), ("HEALTHY", 1))
+
     def test_MGMT_AUTH_REMOTE_SERVICE_CREATE_VALID_AGENT_PASS(self):
         result = mgmt.upsert_remote_service_on_server(
             root=self.agent_tmp,
