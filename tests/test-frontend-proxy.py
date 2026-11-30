@@ -678,6 +678,10 @@ def test_external_vhosts_live_and_validation():
                 {'hostname': 'bad.example.test;'}, {'backend_port': 6103},
                 {'backend_port': 6004}, {'backend_port': 6201},
                 {'certificate': '/tmp/evil;include'}, {'default_server': True},
+                # nginx -t alone accepts the wrong hostname on a valid leaf.
+                {'hostname': 'wrong.example.test'},
+                {'certificate': pki['server_crt']},
+                {'private_key': pki['server_key']},
             ):
                 invalid = copy.deepcopy(doc)
                 invalid['vhosts'][0].update(patch)

@@ -337,7 +337,10 @@ is HTTP on loopback only and may not use reserved DRLink ports or pools.
 No arbitrary nginx directives, include files, listener overrides or
 default-server selections are supported. Root-controlled certificate/key
 paths (including Certbot live symlinks) must exist; external private keys
-remain root-only. Back up the external application's certificates and backend
+remain root-only. Before activating a rendered frontend, the certificate
+must have a matching DNS SAN (a conventional single-label certificate
+wildcard is accepted), be within its validity period, and match its private
+key. This opt-in identity check requires python3-cryptography. Back up the external application's certificates and backend
 separately. DRLink does not issue/renew external certificates or manage that
 application's lifecycle.
 
@@ -350,8 +353,11 @@ real backend traffic. Invalid or conflicting intent refuses activation and
 retains the previous generated config. Installer, product update and MCP TLS
 regeneration use the same renderer; product rollback leaves operator intent
 untouched. Server backup includes the JSON; restore applies it when present
-and preserves a local opt-in when an older backup lacks it. A restored external
-certificate path must be provisioned before starting the frontend. An empty
+and preserves a local opt-in when an older backup lacks it. Backup validation
+and restore preflight check effective external intent against candidate Server
+and MCP TLS roles and verify destination certificate material before state
+replacement; the restored frontend must support the external intent. Provision
+the external certificate paths before restoring. An empty
 vhosts list explicitly removes the extension on regeneration. Do not edit the
 generated config or disable certificate verification as a recovery shortcut.
 

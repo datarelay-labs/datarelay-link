@@ -312,25 +312,74 @@ def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
             value = entry[key]
             if not isinstance(value, str) or not _EXTERNAL_PATH.fullmatch(value) or '..' in value.split('/'):
                 raise ValueError('external vhost TLS path invalid')
-            if base == Path('/'):
-                # Certbot's root-owned live symlinks are supported; reject
-                # writable ancestors and resolved material owned by other users.
-                original = Path(value)
-                try:
-                    resolved = original.resolve(strict=True)
-                    for ancestor in set(original.parents) | set(resolved.parents):
-                        info = ancestor.stat()
-                        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-                            raise ValueError('external vhost TLS directory is not root-controlled')
-                    info = resolved.stat()
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-                        raise ValueError('external vhost TLS material is not root-controlled')
-                    if key == 'private_key' and info.st_mode & 0o077:
-                        raise ValueError('external vhost private key must be root-only')
-                except OSError as exc:
-                    raise ValueError('external vhost TLS material unavailable') from exc
+        if base == Path('/'):
+            validate_external_tls_paths(entry)
         output.append(entry)
     return tuple(output)
+
+
+def validate_external_tls_paths(entry):
+    """Require root-controlled existing TLS files, including Certbot symlinks."""
+    for key in ('certificate', 'private_key'):
+        original = Path(entry[key])
+        try:
+            resolved = original.resolve(strict=True)
+            for ancestor in set(original.parents) | set(resolved.parents):
+                info = ancestor.stat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError('external vhost TLS directory is not root-controlled')
+            info = resolved.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError('external vhost TLS material is not root-controlled')
+            if key == 'private_key' and info.st_mode & 0o077:
+                raise ValueError('external vhost private key must be root-only')
+        except OSError as exc:
+            raise ValueError('external vhost TLS material unavailable') from exc
+
+
+def validate_external_tls_identity(entry):
+    """Validate leaf SAN, validity and matching key; nginx -t alone cannot."""
+    from datetime import datetime, timezone
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+    except ImportError as exc:
+        raise ValueError('python3-cryptography required for external HTTPS identity validation') from exc
+    host = entry['hostname']
+    try:
+        cert = x509.load_pem_x509_certificate(Path(entry['certificate']).read_bytes())
+        key = serialization.load_pem_private_key(Path(entry['private_key']).read_bytes(), password=None)
+        sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        names = sans.value.get_values_for_type(x509.DNSName)
+    except Exception as exc:
+        raise ValueError('external vhost TLS material or DNS SAN invalid for %s' % host) from exc
+    def matches(name):
+        name = name.lower()
+        return name == host or (name.startswith('*.') and
+                               host.split('.', 1)[1] == name[2:])
+    if not any(matches(name) for name in names):
+        raise ValueError('external vhost certificate DNS SAN does not match %s' % host)
+    now = datetime.now(timezone.utc)
+    start = getattr(cert, 'not_valid_before_utc', None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
+    end = getattr(cert, 'not_valid_after_utc', None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
+    if not start <= now < end:
+        raise ValueError('external vhost certificate is outside its validity period for %s' % host)
+    encoding = serialization.Encoding.DER
+    fmt = serialization.PublicFormat.SubjectPublicKeyInfo
+    if cert.public_key().public_bytes(encoding, fmt) != key.public_key().public_bytes(encoding, fmt):
+        raise ValueError('external vhost certificate/private key mismatch for %s' % host)
+
+
+def validate_external_vhost_material(entries, root):
+    """Validate real material; isolated structural fixtures never read live /etc."""
+    base = Path(root).absolute()
+    for entry in entries:
+        if base == Path('/'):
+            validate_external_tls_paths(entry)
+            validate_external_tls_identity(entry)
+        elif all(base in Path(entry[key]).parents for key in ('certificate', 'private_key')):
+            # Live isolated nginx tests use certificates inside their own tree.
+            validate_external_tls_identity(entry)
 
 
 def external_reserved_roles(root):
@@ -447,6 +496,7 @@ def render_nginx_conf(
             external_root, reserved_hosts=(host, mcp_host, challenge_host, *external_reserved_hosts),
             reserved_ports=(frontend_port, allocator_listen_port, control_listen_port,
                             mcp_bridge_port, http_port, *external_reserved_ports))
+        validate_external_vhost_material(entries, external_root)
         external = external_vhost_blocks(entries, frontend_port)
         if entries:
             external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + external_vhost_digest(entries) + '\n' + external
