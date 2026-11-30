@@ -65,6 +65,7 @@ $tests = @(
     'test-public-operator-guidance.ps1',
     'test-v24-cli-convergence.ps1',
     'test-legacy-service-authority.ps1',
+    'test-publication-version-intent.ps1',
     'test-v24-runtime-verification.ps1',
     'test-reconcile-release.ps1',
     'test-public-hostname.ps1',

@@ -219,6 +219,25 @@ configuration. The existing system synchronize operation reconciles desired
 state before clearing that marker. No automatic rollback may reactivate a
 revoked service simply to restore availability.
 
+Windows Agents negotiate publication-version compare-and-set with compatible
+Servers. Offline edits and queued deletes retain the initially observed
+publication identity and generation, including across repeated edits.
+Unacknowledged versioned bindings are excluded from the relay configuration.
+An exact matching signed Server publication can acknowledge a lost response
+without replaying the write. Other mismatches retain the intent as
+PUBLICATION_CONFLICT and do not overwrite or delete a newer publication.
+A conflicting service is excluded from the local runtime; other services
+can reconcile independently. To resolve a conflicting set, explicitly
+supply destination, service and enabled/disabled on the existing set
+remote-service command. To resolve a conflicting delete, explicitly repeat
+unset remote-service. Review the displayed live Server publication and
+confirm; the operation uses a new compare-and-set receipt. Background
+synchronization and bundle application never perform this explicit review.
+A paused Agent stays paused during configuration reconciliation. Keep the
+Server upgraded first; an Agent with a versioned outstanding intent refuses
+unguarded mutation on an older Server. Do not downgrade an Agent with an
+outstanding versioned transaction or delete queue.
+
 
 ## Legacy client secure bridge
 

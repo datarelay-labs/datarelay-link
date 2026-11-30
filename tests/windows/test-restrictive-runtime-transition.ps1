@@ -53,5 +53,21 @@ try {
     try { Update-FrpV24Runtime } catch { $failure=$_.Exception.Message }
     Assert-FrpTrue ($failure -match 'FRP_EXECUTION_BLOCKED') 'reconcile retries config commit while engine remains blocked'
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath))) 'recovery verifies current config before clearing journal'
+    # A paused operator intent stays paused even when a new conflict or
+    # unacknowledged versioned binding changes the configuration.
+    $old.rdp.enabled=$true
+    $old.rdp['v24_remote_service']=$true
+    $old.rdp['publication_conflict']=$true
+    $old.ssh['v24_remote_service']=$true
+    $old.ssh['pending_publication']=$true
+    $old.ssh['publication_id']='fixture-publication'
+    $old.ssh['publication_generation']=1
+    $script:events.Clear()
+    function Get-FrpClientStatus { return @{Running=$script:running;Pid=42;RuntimeIntent='paused'} }
+    Update-FrpV24Runtime
+    $config=Get-Content -LiteralPath (Get-FrpTomlPath) -Raw
+    Assert-FrpTrue ($config -notmatch 'remotePort = 6004|remotePort = 6005') 'conflict and pending intent absent from relay'
+    Assert-FrpEqual 0 $script:events.Count 'paused reconciliation does not probe or launch'
+    Assert-FrpTrue (-not $script:running) 'paused relay remains stopped'
     Write-FrpTestPass 'test-restrictive-runtime-transition'
 } finally { Remove-FrpWindowsTestRoot }

@@ -113,7 +113,10 @@ function Invoke-FrpV24MgmtRequest {
     if ($data.error) { throw ('ERROR: Server management request failed: {0}' -f [string]$data.error) }
     $props = @($data.PSObject.Properties.Name)
     if ($aiJob -and $props -notcontains 'response_hmac') { throw 'ERROR: missing signed AI job response HMAC' }
-    if ($op -eq 'catalog.read' -and $props -contains 'ownedRemoteServices' -and $props -notcontains 'response_hmac') {
+    if ((Test-FrpObjectHasProperty -Object $Body -Name 'expected_publication_version') -and $props -notcontains 'response_hmac') {
+        throw 'ERROR: missing signed publication mutation acknowledgment'
+    }
+    if ($op -eq 'catalog.read' -and ($props -contains 'ownedRemoteServices' -or $props -contains 'publicationVersionCAS') -and $props -notcontains 'response_hmac') {
         throw 'ERROR: missing signed Server publication authority HMAC'
     }
     if ($props -contains 'response_hmac') {
@@ -151,6 +154,7 @@ function Get-FrpV24Catalog {
         Save-FrpV24CatalogCache -Catalog $catalog
         return $catalog
     } catch {
+        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         $path = Get-FrpV24CatalogCachePath
         if (Test-Path -LiteralPath $path) {
             return ((Get-Content -LiteralPath $path -Raw) | ConvertFrom-Json)
@@ -312,7 +316,7 @@ function Save-FrpV24RuntimeBoundary {
 function Test-FrpV24RuntimeService {
     param($Item, [string]$HostId)
     try {
-        if ($Item.enabled -eq $false -or $Item.pending_allocation -or -not $Item.remote_port) { return $false }
+        if ($Item.enabled -eq $false -or $Item.pending_allocation -or $Item.pending_publication -or $Item.publication_conflict -or -not $Item.remote_port) { return $false }
         $boundary = Get-Content -LiteralPath (Join-Path (Get-FrpStateDir) 'v24-runtime-boundary.json') -Raw | ConvertFrom-Json
         $status = Get-FrpClientStatus
         if (-not $status.Running -or [int]$status.Pid -ne [int]$boundary.pid) { return $false }
@@ -352,6 +356,7 @@ function Update-FrpV24RuntimeStatus {
     foreach ($key in @($map.Keys)) {
         $item = $map[$key]
         if (-not $item.v24_remote_service) { continue }
+        if ($item.pending_publication -or $item.publication_conflict) { $allAcknowledged=$false; continue }
         $verified = Test-FrpV24RuntimeService -Item $item -HostId ([string]$state.host_id)
         $status = if ($item.enabled -eq $false) { 'DISABLED' } elseif ($verified) { 'HEALTHY' } else { 'DEGRADED' }
         # Demote before transport: an unavailable/tampered ACK cannot retain stale HEALTHY.
@@ -394,6 +399,7 @@ function Invoke-FrpV24LifecycleSync {
     # A pending config commit cannot be satisfied by a status receipt from
     # the prior runtime. Reconcile actual desired configuration first.
     if (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) -and
+        @(Get-FrpV24PendingDeletes).Count -eq 0 -and
         (Update-FrpV24RuntimeStatus)) { return 0 }
     return (Invoke-FrpV24Synchronize)
 }
@@ -413,7 +419,7 @@ function Update-FrpV24Runtime {
         $enabled = ($item.enabled -ne $false)
         if ($enabled) { $desiredEnabledAny = $true }
         $pending = ($item.v24_remote_service -and ($item.pending_allocation -eq $true -or -not $item.remote_port))
-        if ($pending) { continue }
+        if ($pending -or ($item.pending_publication -and ($item.publication_id -or $item.publication_expected_absent)) -or $item.publication_conflict) { continue }
         $runtimeMap[$sid] = $item
         if ($enabled) { $runtimeEnabledAny = $true }
     }
@@ -446,7 +452,7 @@ function Update-FrpV24Runtime {
         $candidateHash = Get-FrpSha256HexOfFile -Path $candidate
         $configurationChanged = ($candidateHash -cne (Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)))
         if ($configurationChanged -or (Test-Path -LiteralPath $journalPath)) {
-            if ($runtimeEnabledAny) {
+            if ($runtimeEnabledAny -and (Get-FrpClientStatus).RuntimeIntent -ne 'paused') {
                 try { Assert-FrpEngineExecutable } catch { $probeFailure = $_.Exception.Message }
             }
             Write-FrpRuntimeTransactionJournal -Reconcile -Journal @{
@@ -497,6 +503,13 @@ function Update-FrpV24Runtime {
         throw ('ERROR: RECOVERY_REQUIRED: desired relay configuration committed; runtime not activated. ' + $probeFailure)
     }
 
+    $observed=Get-FrpClientStatus
+    if ($observed.RuntimeIntent -eq 'paused') {
+        Set-FrpInstallStatus -Status $(if ($desiredEnabledAny) { 'installed' } else { 'management_only' })
+        if ($observed.Running) { Stop-FrpClient | Out-Null }
+        if ((Get-FrpClientStatus).Running) { throw 'ERROR: paused relay shutdown not verified' }
+        return
+    }
     # Lifecycle heartbeat remains present for active, pending, and management-only Agents.
     # A running lifecycle worker can itself reconcile. Re-registering its
     # healthy task here would terminate that worker in the middle of apply.
@@ -556,13 +569,16 @@ function Format-FrpV24RemoteRecord {
         $state = Read-FrpClientState
         if (-not $Item.runtime_verified -or -not (Test-FrpV24RuntimeService -Item $Item -HostId ([string]$state.host_id))) { $status = 'DEGRADED' }
     }
-    return @(
+    $lines = @(
         ('Remote Service: {0}' -f [string]$Item.id)
         ('  Destination : {0}' -f $destination)
         ('  Service     : {0}' -f $service)
         ('  State       : {0}' -f $status)
         ('  Endpoint    : {0}' -f $endpoint)
-    ) -join [Environment]::NewLine
+    )
+    if ($Item.publication_conflict) { $lines += '  Publication : CONFLICT (review Server state; intent retained)' }
+    elseif ($Item.pending_publication) { $lines += '  Publication : Pending Server acknowledgment' }
+    return ($lines -join [Environment]::NewLine)
 }
 function Show-FrpV24RemoteServices {
     if (-not (Test-Path -LiteralPath (Get-FrpStatePath))) {
@@ -572,12 +588,14 @@ function Show-FrpV24RemoteServices {
     $map = ConvertTo-FrpV24RemoteMap
     if ($map.Count -eq 0) {
         Write-Host 'No Remote Services configured.'
-        return 0
     }
     foreach ($key in @($map.Keys | Sort-Object)) {
         $item = $map[$key]
         Write-Host (Format-FrpV24RemoteRecord -Item $item)
         Write-Host ''
+    }
+    foreach ($entry in @(Get-FrpV24PendingDeletes)) {
+        Write-Host ('Pending Server release: {0} ({1})' -f $entry.name,$(if ($entry.conflict) {'CONFLICT; review before retrying'} else {'retained until acknowledged'}))
     }
     return 0
 }
@@ -662,6 +680,142 @@ function Assert-FrpV24UniqueBinding {
     }
 }
 
+function Get-FrpV24ExpectedPublicationVersion {
+    param([string]$Name,$Existing,$Catalog)
+    # A saved observation takes precedence over any subsequently fetched
+    # catalog; refreshing a queued write's base would defeat compare-and-set.
+    $queued = @(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name })
+    if ($Existing.publication_id -and [int64]$Existing.publication_generation -gt 0) {
+        return @{id=[string]$Existing.publication_id;generation=[int64]$Existing.publication_generation}
+    }
+    if ($Existing.publication_expected_absent) { return @{id=$null;generation=$null} }
+    if ($queued.Count -eq 1 -and $null -ne $queued[0].expected_publication_version) {
+        return (ConvertTo-FrpPlainObject $queued[0].expected_publication_version)
+    }
+    if ($Catalog.publicationVersionCAS -ne 1) { return $null }
+    $matches = @($Catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq $Name })
+    if ($matches.Count -gt 1) { throw 'ERROR: PUBLICATION_CONFLICT: duplicate Server publication authority' }
+    if ($queued.Count -gt 0 -or $Existing.pending_publication) {
+        throw 'ERROR: PUBLICATION_CONFLICT: queued legacy intent has no verified base version; review Server state'
+    }
+    if ($matches.Count -eq 0) {
+        if ($Existing -and $Existing.remote_port) { throw 'ERROR: PUBLICATION_CONFLICT: previous publication absent on Server; review before recreating' }
+        return @{id=$null;generation=$null}
+    }
+    $pub=$matches[0]
+    # Mixed-version transition: only bootstrap an existing acknowledged
+    # record when the signed Server projection agrees with its local binding.
+    if (-not $Existing -or $pub.machine_id -cne (Read-FrpClientState).machine_id -or
+        -not $pub.publication_id -or [int64]$pub.generation -lt 1 -or
+        $pub.pending_allocation -or $pub.delete_pending -or
+        [int]$pub.endpoint_port -ne [int]$Existing.remote_port -or
+        [int]$pub.target_port -ne [int]$Existing.local_port -or
+        [string]$pub.target_host -ine [string]$Existing.local_ip -or
+        [bool]$pub.enabled -ne [bool]$Existing.enabled -or
+        ($Existing.v24_remote_service -and
+            ([string]$pub.destination -ine [string]$Existing.destination -or
+             [string]$pub.service -ine [string]$Existing.service_object))) {
+        throw 'ERROR: PUBLICATION_CONFLICT: local binding disagrees with Server; review before changing'
+    }
+    return @{id=[string]$pub.publication_id;generation=[int64]$pub.generation}
+}
+
+function Get-FrpV24MatchingPublication {
+    param($Item,$Catalog)
+    if ($Catalog.publicationVersionCAS -ne 1) { return $null }
+    $matches=@($Catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq [string]$Item.id })
+    if ($matches.Count -ne 1) { return $null }
+    $pub=$matches[0]
+    if ($pub.machine_id -cne (Read-FrpClientState).machine_id -or
+        -not $pub.publication_id -or [int64]$pub.generation -lt 1 -or
+        -not $pub.service_object_id -or $pub.delete_pending -or $pub.pending_allocation -or
+        [string]$pub.service -ine [string]$Item.service_object -or
+        [string]$pub.destination -ine [string]$Item.destination -or
+        [string]$pub.destination_client_id -ine [string]$Item.destination_client_id -or
+        [bool]$pub.enabled -ne [bool]$Item.enabled -or
+        [int]$pub.target_port -ne [int]$Item.local_port -or
+        [string]$pub.target_host -ine [string]$Item.local_ip -or
+        ($Item.remote_port -and [int]$pub.endpoint_port -ne [int]$Item.remote_port) -or
+        ([bool]$Item.enabled -and [int]$pub.endpoint_port -lt 1)) { return $null }
+    if ($Item.publication_id -and [string]$pub.publication_id -cne [string]$Item.publication_id) { return $null }
+    if ($Item.publication_generation -and [int64]$pub.generation -lt [int64]$Item.publication_generation) { return $null }
+    $objects=@($Catalog.serviceObjects | Where-Object {
+        [string]$_.id -ceq [string]$pub.service_object_id -and
+        [string]$_.name -ieq [string]$pub.service -and
+        [int]$_.port -eq [int]$pub.target_port -and
+        [string]$_.type -in @('tcp','fixed-tcp')
+    })
+    if ($objects.Count -ne 1) { return $null }
+    $pool=if ($objects[0].type -eq 'fixed-tcp') { 'fixed-tcp' } else { 'normal' }
+    if ([string]$pub.pool_class -ne $pool) { return $null }
+    $record=Convert-FrpV24AckToRecord -Ack $pub
+    $record['status']=if ($pub.enabled) { 'DEGRADED' } else { 'DISABLED' }
+    $record['reason']='Server publication acknowledged; runtime verification pending.'
+    $record['runtime_verified']=$false
+    if (-not $record.endpoint_host) { $record['endpoint_host']=[string]$Item.endpoint_host }
+    if ($Item.health_check) { $record['health_check']=$Item.health_check }
+    return $record
+}
+
+function Get-FrpV24ReviewedPublicationVersion {
+    param([string]$Name,[string]$Action)
+    $catalog=Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
+    if ($catalog.publicationVersionCAS -ne 1) { throw 'ERROR: PUBLICATION_CONFLICT: live Server version verification required' }
+    $matches=@($catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq $Name })
+    if ($matches.Count -gt 1) { throw 'ERROR: duplicate Server publication authority' }
+    $version=@{id=$null;generation=$null}
+    $port=$null
+    if ($matches.Count -eq 1) {
+        $pub=$matches[0]
+        if ($pub.machine_id -cne (Read-FrpClientState).machine_id -or -not $pub.publication_id -or [int64]$pub.generation -lt 1) {
+            throw 'ERROR: invalid Server publication authority'
+        }
+        $version=@{id=[string]$pub.publication_id;generation=[int64]$pub.generation}
+        $port=$pub.endpoint_port
+        Write-Host ('Current Server publication: {0}; generation={1}; destination={2}; service={3}; target={4}:{5}; enabled={6}; endpoint={7}' -f
+            $Name,$version.generation,$pub.destination,$pub.service,$pub.target_host,$pub.target_port,$pub.enabled,$port)
+    } else {
+        Write-Host ('Current Server publication: {0}; absent' -f $Name)
+    }
+    if (-not (Confirm-FrpV24Destructive -Prompt ('Resolve conflict: {0} against this current Server publication?' -f $Action))) {
+        throw 'ERROR: conflict resolution cancelled. Queued intent retained.'
+    }
+    return [pscustomobject]@{Version=$version;EndpointPort=$port;Catalog=$catalog}
+}
+
+function Assert-FrpV24EngineTransactionClear {
+    if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
+        throw 'ERROR: RECOVERY_REQUIRED: retry system update engine before changing relay configuration.'
+    }
+}
+
+function Set-FrpV24ConfigPending {
+    Assert-FrpV24EngineTransactionClear
+    # Persist the start guard before changing a local intent that could revoke
+    # or redirect an existing tunnel. Fixture mode never runs a real relay.
+    if ($env:FRP_WINDOWS_V24_FIXTURE_DIR) { return }
+    $path=Get-FrpRuntimeReconcileJournalPath
+    if (-not (Test-Path -LiteralPath $path)) {
+        Write-FrpRuntimeTransactionJournal -Reconcile -Journal @{schema_version=1;phase='CONFIG_PENDING'}
+    }
+}
+
+function Set-FrpV24PublicationConflict {
+    param([string]$Name,[switch]$DeferRuntime)
+    $map=ConvertTo-FrpV24RemoteMap
+    $key=$Name.ToLowerInvariant()
+    if ($map.Contains($key)) {
+        $map[$key]['publication_conflict']=$true
+        $map[$key]['status']='DEGRADED'
+        $map[$key]['runtime_verified']=$false
+        $map[$key]['reason']='PUBLICATION_CONFLICT: review current Server publication; queued intent retained.'
+        Set-FrpV24ConfigPending
+        Save-FrpV24ServiceMap -Map $map
+        # Even a failed sync must remove the stale proxy from the runtime.
+        if (-not $DeferRuntime) { Update-FrpV24Runtime }
+    }
+}
+
 function Invoke-FrpV24SetRemoteService {
     param(
         [Parameter(Mandatory=$true)][string]$Name,
@@ -673,7 +827,14 @@ function Invoke-FrpV24SetRemoteService {
         [switch]$RequireServer
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
+    Assert-FrpV24EngineTransactionClear
     $existing = Get-FrpV24RemoteRecord -Name $Name
+    $explicitBinding=($Destination -and $Service -and $null -ne $Enabled)
+    $queuedConflict=@(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name -and $_.conflict }).Count -gt 0
+    $reviewed=$null
+    if (($existing.publication_conflict -or $queuedConflict) -and -not $RequireServer -and -not $SkipRuntime -and $explicitBinding) {
+        $reviewed=Get-FrpV24ReviewedPublicationVersion -Name $Name -Action ('set destination={0}; service={1}; enabled={2}' -f $Destination,$Service,$Enabled)
+    }
     if ($null -ne $existing) {
         if (-not $Destination) { $Destination = [string]$existing.destination }
         if (-not $Service) { $Service = [string]$existing.service_object }
@@ -683,7 +844,16 @@ function Invoke-FrpV24SetRemoteService {
         throw 'ERROR: new Remote Service requires destination and service'
     }
     if ($null -eq $Enabled) { $Enabled = $true }
-    $catalog = Get-FrpV24Catalog
+    $catalog = if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog }
+    try { $baseVersion = if ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
+    catch {
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer }
+        throw
+    }
+    if ($null -ne $baseVersion -and $catalog.publicationVersionCAS -ne 1) {
+        Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer
+        throw 'ERROR: PUBLICATION_CONFLICT: Server version check unavailable; versioned intent retained'
+    }
     $sobj = Get-FrpV24ServiceObject -Name $Service -Catalog $catalog
     $target = Resolve-FrpV24DestinationTarget -Destination $Destination -Catalog $catalog
     Assert-FrpV24UniqueBinding -Name $Name -Destination $Destination -Service ([string]$sobj.name) -Catalog $catalog -Map (ConvertTo-FrpV24RemoteMap)
@@ -694,7 +864,9 @@ function Invoke-FrpV24SetRemoteService {
     }
     $pool = $(if ([string]$sobj.type -eq 'fixed-tcp') { 'fixed-tcp' } else { 'normal' })
     $preserve = $null
-    if ($null -ne $existing -and $existing.remote_port) { $preserve = [int]$existing.remote_port }
+    if ($reviewed) {
+        if ($reviewed.EndpointPort) { $preserve=[int]$reviewed.EndpointPort }
+    } elseif ($null -ne $existing -and $existing.remote_port) { $preserve = [int]$existing.remote_port }
     $body = [ordered]@{
         name = $Name
         destination = $Destination
@@ -708,11 +880,20 @@ function Invoke-FrpV24SetRemoteService {
     }
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
-
+    if ($null -ne $baseVersion) { $body['expected_publication_version']=$baseVersion }
+    $offline=$false
     try {
         $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/remote-services' -Body $body
+        if ($null -ne $baseVersion -and (-not $ack.publication_id -or [int64]$ack.publication_generation -lt 1)) {
+            throw 'ERROR: missing versioned publication acknowledgment; synchronize before retrying'
+        }
     } catch {
-        if ($RequireServer -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') {
+            Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer
+            throw
+        }
+        if ($reviewed -or $RequireServer -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        $offline=$true
         $state = Read-FrpClientState
         $ack = [pscustomobject]@{
             name = $Name
@@ -735,6 +916,16 @@ function Invoke-FrpV24SetRemoteService {
     $map = ConvertTo-FrpV24RemoteMap
     $key = ([string]$Name).ToLowerInvariant()
     $map[$key] = Convert-FrpV24AckToRecord -Ack $ack
+    if ($offline) {
+        $map[$key]['pending_publication']=$true
+        if ($null -ne $baseVersion) {
+            if ($baseVersion.id) {
+                $map[$key]['publication_id']=$baseVersion.id
+                $map[$key]['publication_generation']=$baseVersion.generation
+            } else { $map[$key]['publication_expected_absent']=$true }
+        }
+    }
+    Set-FrpV24ConfigPending
     Save-FrpV24ServiceMap -Map $map
     # Desired state is present again, so any older queued delete for this name
     # is obsolete and must not release the service on the next synchronize.
@@ -759,22 +950,43 @@ function Invoke-FrpV24UnsetRemoteService {
         [switch]$SkipRuntime,
         [switch]$Quiet
     )
+    Assert-FrpV24EngineTransactionClear
     $existing = Get-FrpV24RemoteRecord -Name $Name
-    if ($null -eq $existing) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
-    if (-not $NoConfirm) {
+    $queuedConflict=@(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name -and $_.conflict }).Count -gt 0
+    $reviewed=$null
+    if (($existing.publication_conflict -or $queuedConflict) -and -not $NoConfirm -and -not $SkipRuntime) {
+        $reviewed=Get-FrpV24ReviewedPublicationVersion -Name $Name -Action 'delete'
+    }
+    if ($null -eq $existing -and -not $reviewed) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
+    if (-not $NoConfirm -and -not $reviewed) {
         if (-not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}?' -f $Name))) {
             Write-Host 'Cancelled. No changes were applied.'
             return 0
         }
     }
+    $catalog=if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog }
+    try { $baseVersion=if ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
+    catch {
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name }
+        throw
+    }
+    if ($null -ne $baseVersion -and $catalog.publicationVersionCAS -ne 1) {
+        Set-FrpV24PublicationConflict -Name $Name
+        throw 'ERROR: PUBLICATION_CONFLICT: Server version check unavailable; versioned intent retained'
+    }
+    $body=$null
+    if ($null -ne $baseVersion) { $body=@{expected_publication_version=$baseVersion} }
     $escaped = [Uri]::EscapeDataString($Name)
     $queued = $false
     try {
-        Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
+        $ack=Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) -Body $body
+        if ($null -ne $baseVersion -and $ack.status -notin @('ABSENT','DELETED')) { throw 'ERROR: deletion acknowledgment not verified' }
         Remove-FrpV24PendingDelete -Name $Name
     } catch {
-        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
-        Add-FrpV24PendingDelete -Name $Name
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name; throw }
+        if ($reviewed -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        Set-FrpV24ConfigPending
+        Add-FrpV24PendingDelete -Name $Name -ExpectedVersion $baseVersion
         $queued = $true
     }
     $map = ConvertTo-FrpV24RemoteMap
@@ -783,6 +995,7 @@ function Invoke-FrpV24UnsetRemoteService {
         if ([string]$key -ieq $Name) { $removeKey = $key; break }
     }
     if ($null -ne $removeKey) { $map.Remove($removeKey) }
+    Set-FrpV24ConfigPending
     Save-FrpV24ServiceMap -Map $map
     if (-not $SkipRuntime) { Update-FrpV24Runtime }
     if (-not $Quiet) {
@@ -801,6 +1014,7 @@ function Invoke-FrpV24Synchronize {
         return 1
     }
     try {
+        Assert-FrpV24EngineTransactionClear
         # Synchronize is an explicit reconnect operation: require a live Server.
         $catalog = Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
         Save-FrpV24CatalogCache -Catalog $catalog
@@ -810,14 +1024,45 @@ function Invoke-FrpV24Synchronize {
     }
 
     $deleted = 0
-    foreach ($name in @(Get-FrpV24PendingDeletes)) {
+    $conflicts=0
+    $conflictNames=@{}
+    $runtimeAttempted=$false
+    try {
+    foreach ($entry in @(Get-FrpV24PendingDeletes)) {
         try {
-            $escaped = [Uri]::EscapeDataString([string]$name)
-            Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
-            Remove-FrpV24PendingDelete -Name ([string]$name)
+            $name=[string]$entry.name
+            # Both a present intent and a queued delete can survive a crash
+            # between two durable writes. Neither wins by accident.
+            if ($null -ne (Get-FrpV24RemoteRecord -Name $name)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: both present intent and queued deletion exist; explicit review required'
+            }
+            $baseVersion=$entry.expected_publication_version
+            if ($catalog.publicationVersionCAS -eq 1 -and $null -eq $baseVersion -and
+                @($catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq $name }).Count -eq 0) {
+                Remove-FrpV24PendingDelete -Name $name
+                $deleted++
+                continue
+            }
+            if (($null -ne $baseVersion -and $catalog.publicationVersionCAS -ne 1) -or
+                ($null -eq $baseVersion -and $catalog.publicationVersionCAS -eq 1)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: queued delete has no compatible verified base version; review Server state'
+            }
+            $body=$null
+            if ($null -ne $baseVersion) { $body=@{expected_publication_version=$baseVersion} }
+            $escaped = [Uri]::EscapeDataString($name)
+            $ack=Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) -Body $body
+            if ($null -ne $baseVersion -and $ack.status -notin @('ABSENT','DELETED')) { throw 'ERROR: deletion acknowledgment not verified' }
+            Remove-FrpV24PendingDelete -Name $name
             $deleted++
         } catch {
             Write-Host $_.Exception.Message
+            if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') {
+                Set-FrpV24PendingDeleteConflict -Name $name
+                $conflictNames[$name.ToLowerInvariant()]=$true
+                Set-FrpV24PublicationConflict -Name $name -DeferRuntime
+                $conflicts++
+                continue
+            }
             return 1
         }
     }
@@ -829,6 +1074,7 @@ function Invoke-FrpV24Synchronize {
     # Upgrade convergence: promote pre-v2.4 Windows service records into the
     # canonical Remote Service model while preserving their existing endpoint.
     foreach ($key in @($map.Keys)) {
+        if ($conflictNames.ContainsKey(([string]$key).ToLowerInvariant())) { continue }
         $item = $map[$key]
         if ($item.v24_remote_service) { continue }
         try {
@@ -844,6 +1090,7 @@ function Invoke-FrpV24Synchronize {
                 if ($item.health_check) { $record['health_check'] = $item.health_check }
                 $map = ConvertTo-FrpV24RemoteMap
                 $map[[string]$key] = $record
+                Set-FrpV24ConfigPending
                 Save-FrpV24ServiceMap -Map $map
                 $migrated[[string]$key] = $true
                 $changed++
@@ -870,12 +1117,30 @@ function Invoke-FrpV24Synchronize {
 
     $map = ConvertTo-FrpV24RemoteMap
     foreach ($key in @($map.Keys)) {
-        if ($migrated.ContainsKey([string]$key)) { continue }
+        if ($migrated.ContainsKey([string]$key) -or $conflictNames.ContainsKey(([string]$key).ToLowerInvariant())) { continue }
         $item = $map[$key]
         if (-not $item.v24_remote_service) { continue }
         $service = [string]$item.service_object
         if (-not $service) { continue }
         try {
+            $matching=Get-FrpV24MatchingPublication -Item $item -Catalog $catalog
+            if ($null -ne $matching) {
+                $map=ConvertTo-FrpV24RemoteMap
+                $map[[string]$key]=$matching
+                Set-FrpV24ConfigPending
+                Save-FrpV24ServiceMap -Map $map
+                $changed++
+                continue
+            }
+            if ($catalog.publicationVersionCAS -eq 1) {
+                $baseVersion=Get-FrpV24ExpectedPublicationVersion -Name ([string]$item.id) -Existing $item -Catalog $catalog
+                $actual=@($catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq [string]$item.id })
+                if ($actual.Count -gt 1 -or
+                    ($actual.Count -eq 0 -and $baseVersion.id) -or
+                    ($actual.Count -eq 1 -and ([string]$actual[0].publication_id -cne [string]$baseVersion.id -or [int64]$actual[0].generation -ne [int64]$baseVersion.generation))) {
+                    throw 'ERROR: PUBLICATION_CONFLICT: current Server publication differs from saved intent'
+                }
+            }
             Get-FrpV24ServiceObject -Name $service -Catalog $catalog | Out-Null
             $setArgs = @{
                 Name = [string]$item.id
@@ -890,15 +1155,32 @@ function Invoke-FrpV24Synchronize {
             $changed++
         } catch {
             Write-Host $_.Exception.Message
+            if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') {
+                Set-FrpV24PublicationConflict -Name ([string]$item.id) -DeferRuntime
+                $conflicts++
+                continue
+            }
             return 1
         }
     }
+    $runtimeAttempted=$true
     try { Update-FrpV24Runtime } catch {
         Write-Host $_.Exception.Message
         return 1
     }
+    if ($conflicts) {
+        Write-Host ('Agent Remote Service synchronization incomplete. Reconciled: {0}; deleted: {1}; conflicts: {2}' -f $changed,$deleted,$conflicts)
+        Write-Host 'Review Server publication. Use explicit set (destination/service/enabled) or unset to resolve a conflicting intent.'
+        return 1
+    }
     Write-Host ('Agent Remote Service synchronization complete. Reconciled: {0}; deleted: {1}' -f $changed, $deleted)
     return 0
+    } finally {
+        if ($conflicts -gt 0 -and -not $runtimeAttempted) {
+            try { Update-FrpV24Runtime }
+            catch { Write-Host ('ERROR: conflict runtime reconciliation failed: ' + $_.Exception.Message) }
+        }
+    }
 }
 function ConvertFrom-FrpV24YamlScalar {
     param([string]$Text)
@@ -1271,6 +1553,8 @@ function Show-FrpV24Agent {
 function Test-FrpV24OfflineEligibleError {
     param([string]$Message)
     $m = ([string]$Message).ToLowerInvariant()
+    # Transport unavailability is not authorization, TLS or integrity failure.
+    if ($m -match 'certificate|trust relationship|secure channel|integrity|hmac|authentication|unauthorized|forbidden|publication_conflict|access is denied|\b40[13]\b') { return $false }
     return (
         $m -match 'allocator request failed' -or
         $m -match 'server management url is not configured' -or
@@ -1309,42 +1593,58 @@ function Get-FrpV24PendingDeletePath {
 }
 
 function Get-FrpV24PendingDeletes {
-    $path = Get-FrpV24PendingDeletePath
+    $path=Get-FrpV24PendingDeletePath
     if (-not (Test-Path -LiteralPath $path)) { return @() }
     try {
-        $raw = Get-Content -LiteralPath $path -Raw
+        $raw=Get-Content -LiteralPath $path -Raw
         if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
-        return @($raw | ConvertFrom-Json)
-    } catch {
-        throw 'ERROR: pending Remote Service delete queue is unreadable'
-    }
+        foreach ($entry in @($raw | ConvertFrom-Json -ErrorAction Stop)) {
+            if ($entry -is [string] -and $entry.Trim()) {
+                [pscustomobject]@{name=$entry;expected_publication_version=$null}
+            } elseif ($entry.name -and (Test-FrpObjectHasProperty -Object $entry -Name 'expected_publication_version')) {
+                $entry
+            } else { throw 'invalid queued delete' }
+        }
+    } catch { throw 'ERROR: pending Remote Service delete queue is unreadable' }
 }
 function Save-FrpV24PendingDeletes {
-    param([string[]]$Names)
+    param($Entries)
     Initialize-FrpDirectories
-    $path = Get-FrpV24PendingDeletePath
-    $unique = @($Names | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Sort-Object -Unique)
+    $path=Get-FrpV24PendingDeletePath
+    $unique=[ordered]@{}
+    foreach ($entry in @($Entries)) {
+        if ($entry.name) { $unique[([string]$entry.name).ToLowerInvariant()]=$entry }
+    }
     if ($unique.Count -eq 0) {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         return
     }
-    $tmp = $path + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, ($unique | ConvertTo-Json) + [Environment]::NewLine)
+    $tmp=$path+'.tmp'
+    $wire=@(foreach ($entry in $unique.Values) {
+        if ($null -eq $entry.expected_publication_version -and -not $entry.conflict) { [string]$entry.name }
+        else { $entry }
+    })
+    [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject $wire -Depth 8)+[Environment]::NewLine)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
     Restrict-FrpFileAcl -Path $path
 }
-
 function Add-FrpV24PendingDelete {
-    param([Parameter(Mandatory=$true)][string]$Name)
-    $all = New-Object System.Collections.ArrayList
-    foreach ($item in @(Get-FrpV24PendingDeletes)) { [void]$all.Add([string]$item) }
-    [void]$all.Add($Name)
-    Save-FrpV24PendingDeletes -Names @($all)
+    param([Parameter(Mandatory=$true)][string]$Name,$ExpectedVersion)
+    $all=@(Get-FrpV24PendingDeletes)
+    if (@($all | Where-Object { [string]$_.name -ieq $Name }).Count -gt 0) { return }
+    $all+=@([pscustomobject]@{name=$Name;expected_publication_version=$ExpectedVersion})
+    Save-FrpV24PendingDeletes -Entries $all
 }
-
+function Set-FrpV24PendingDeleteConflict {
+    param([string]$Name)
+    $entries=@(Get-FrpV24PendingDeletes)
+    foreach ($entry in $entries) {
+        if ([string]$entry.name -ieq $Name) { $entry | Add-Member -NotePropertyName conflict -NotePropertyValue $true -Force }
+    }
+    Save-FrpV24PendingDeletes -Entries $entries
+}
 function Remove-FrpV24PendingDelete {
     param([Parameter(Mandatory=$true)][string]$Name)
-    $left = @((Get-FrpV24PendingDeletes) | Where-Object { [string]$_ -ine $Name })
-    Save-FrpV24PendingDeletes -Names $left
+    Save-FrpV24PendingDeletes -Entries @((Get-FrpV24PendingDeletes) | Where-Object { [string]$_.name -ine $Name })
 }

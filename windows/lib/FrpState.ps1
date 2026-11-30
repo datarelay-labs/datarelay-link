@@ -511,6 +511,9 @@ function ConvertTo-FrpServiceRecord {
         $rec['publication_id'] = [string]$ht['publication_id']
         $rec['publication_generation'] = [int64]$ht['publication_generation']
     }
+    foreach ($key in @('pending_publication','publication_expected_absent','publication_conflict')) {
+        if ($ht[$key] -eq $true) { $rec[$key]=$true }
+    }
     if ($null -ne $ht['pending_allocation']) { $rec['pending_allocation'] = [bool]$ht['pending_allocation'] }
     if ($null -ne $ht['runtime_verified']) { $rec['runtime_verified'] = [bool]$ht['runtime_verified'] }
     if ($null -ne $ht['health_check'] -and $ht['health_check']) {
