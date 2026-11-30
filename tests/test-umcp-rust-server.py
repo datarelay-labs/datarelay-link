@@ -164,7 +164,7 @@ class RustNativeMcpE2E(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(len(listed["result"]["tools"]), 20)
                 status, unknown = mcp_call("unknown/method", {}, bearer)
-                self.assertEqual(status, 200)
+                self.assertEqual(status, 200, unknown)
                 self.assertEqual(unknown["error"]["code"], -32601)
                 status, allowed = mcp_call("tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server")
                 self.assertEqual(status, 200)
