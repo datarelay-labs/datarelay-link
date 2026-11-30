@@ -329,7 +329,10 @@ application, use a root-owned, mode 0600 regular file
 ```
 
 Each entry has exactly those fields. The hostname must be a distinct exact
-lower-case DNS name, not a wildcard or a DRLink endpoint/alias. The backend
+lower-case DNS name, not a wildcard or a DRLink endpoint/alias. Setting a
+DRLink public/bootstrap hostname or MCP TLS hostname to an existing external
+vhost name is rejected before persisting the new intent. Unsetting an alias
+remains available for recovery. The backend
 is HTTP on loopback only and may not use reserved DRLink ports or pools.
 No arbitrary nginx directives, include files, listener overrides or
 default-server selections are supported. Root-controlled certificate/key

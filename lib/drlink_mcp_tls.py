@@ -1520,6 +1520,8 @@ def configure_intent(
         state["renewal_enabled"] = False
     elif state.get("mode") == MODE_PRIVATE_CA:
         state["renewal_enabled"] = True  # local reissue before expiry
+    if state.get("hostname") and (hostname is not None or mode is not None):
+        _validate_external_tls_role(getattr(plane, "root", None), state["hostname"])
     save_state(plane, state)
     _audit(
         plane,
@@ -1543,11 +1545,24 @@ def _with_tls_lock(root, fn):
         ) from exc
 
 
+def _validate_external_tls_role(root, hostname):
+    """Reject external HTTPS authority collisions before persisting MCP intent."""
+    import frp_frontend as frontend
+
+    if not hostname:
+        return
+    try:
+        frontend.load_external_vhosts(_root(root), reserved_hosts=(hostname,))
+    except (OSError, ValueError) as exc:
+        raise McpTlsError(str(exc), failure_class="ENDPOINT_TLS_ROLE_CONFLICT") from exc
+
+
 def _validate_agent_tls_roles(root, hostname, mode):
     """Reject an incompatible public MCP role before issuing/activating a leaf."""
     import frp_frontend as frontend
     import frp_server_config as server_config
 
+    _validate_external_tls_role(root, hostname)
     path = _root(root) / "etc/drlink/config.json"
     if not path.is_file():
         return

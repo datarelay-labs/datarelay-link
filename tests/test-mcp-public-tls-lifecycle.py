@@ -462,6 +462,23 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_external_vhost_mcp_intent_conflict(self):
+        base = Path(self.tmp)
+        for directory in (base, base / "etc", base / "etc/drlink"):
+            directory.chmod(0o755 if directory != base else 0o700)
+        manifest = base / "etc/drlink/frontend-external-vhosts.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "vhosts": [{
+            "hostname": "external.example.test", "certificate": "/etc/external/cert.pem",
+            "private_key": "/etc/external/key.pem", "backend_port": 18544}]}))
+        manifest.chmod(0o600)
+        before = mcp_tls.load_state(self.plane)
+        with self.assertRaises(mcp_tls.McpTlsError) as caught:
+            mcp_tls.configure_intent(self.plane, hostname="external.example.test")
+        self.assertEqual(caught.exception.failure_class, "ENDPOINT_TLS_ROLE_CONFLICT")
+        self.assertEqual(mcp_tls.load_state(self.plane), before)
+        mcp_tls.configure_intent(self.plane, hostname="mcp.example.test")
+        self.assertEqual(mcp_tls.load_state(self.plane)["hostname"], "mcp.example.test")
+
     def test_stopped_frontend_does_not_block_private_ca_or_import_recovery(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, hostname=host)
