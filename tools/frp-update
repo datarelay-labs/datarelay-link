@@ -86,6 +86,8 @@ PREVIOUS_VERSION="unknown"
 TOKEN_BEFORE=""
 REGISTRY_BEFORE=""
 BACKUP_DIR=""
+BACKUP_RECEIPT_SHA=""
+CLIENT_RUNTIME_RESTART=1
 INSTALLED_NEW=0
 TMPDIR=""
 EXTRACTED_FRPC=""
@@ -199,6 +201,16 @@ health_check_server() {
 
 health_check_client() {
   local ver
+  if [[ "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
+    # File-only update/recovery of an intentionally inactive Agent.
+    if [[ "$SKIP_SYSTEMD" == 1 ]]; then return 0; fi
+    if frp_is_darwin; then
+      ! frp_macos_launchd_running
+    else
+      [[ "$(systemctl is-active drlink-client 2>/dev/null || true)" == inactive ]]
+    fi
+    return $?
+  fi
   ver="$(frp_parse_binary_version "$FRPC_BIN")"
   if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION:-}" && "$ver" == "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION}" ]]; then
     echo "ERROR: health check failed for FRP ${ver}" >&2
@@ -235,40 +247,41 @@ health_check() {
 create_backup() {
   local ts bin name cfg
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  BACKUP_DIR="${BACKUP_ROOT}/${ts}-${PREVIOUS_VERSION}"
-  mkdir -p "$BACKUP_DIR"
-  chmod 700 "$BACKUP_ROOT" 2>/dev/null || true
-  chmod 700 "$BACKUP_DIR"
+  frp_require_safe_write_path "$BACKUP_ROOT" || return 1
+  mkdir -p "$BACKUP_ROOT" || return 1
+  chmod 700 "$BACKUP_ROOT" || return 1
+  BACKUP_DIR="$(mktemp -d "${BACKUP_ROOT}/${ts}-${PREVIOUS_VERSION}.XXXXXX")" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
   case "${UPDATE_ROLE:-server}" in
     client)
       bin="$FRPC_BIN"; name=frpc; cfg="$FRPC_CONFIG"
-      cp "$bin" "${BACKUP_DIR}/${name}"
-      chmod 0755 "${BACKUP_DIR}/${name}"
+      cp "$bin" "${BACKUP_DIR}/${name}" || return 1
+      chmod 0755 "${BACKUP_DIR}/${name}" || return 1
       if [[ -f "$cfg" ]]; then
-        cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$cfg")"
+        cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")" || return 1
+        chmod 600 "${BACKUP_DIR}/$(basename "$cfg")" || return 1
       fi
       ;;
     both)
-      cp "$FRPS_BIN" "${BACKUP_DIR}/frps"
-      cp "$FRPC_BIN" "${BACKUP_DIR}/frpc"
-      chmod 0755 "${BACKUP_DIR}/frps" "${BACKUP_DIR}/frpc"
+      cp "$FRPS_BIN" "${BACKUP_DIR}/frps" || return 1
+      cp "$FRPC_BIN" "${BACKUP_DIR}/frpc" || return 1
+      chmod 0755 "${BACKUP_DIR}/frps" "${BACKUP_DIR}/frpc" || return 1
       if [[ -f "$FRPS_CONFIG" ]]; then
-        cp "$FRPS_CONFIG" "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")"
+        cp "$FRPS_CONFIG" "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")" || return 1
+        chmod 600 "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")" || return 1
       fi
       if [[ -f "$FRPC_CONFIG" ]]; then
-        cp "$FRPC_CONFIG" "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")"
+        cp "$FRPC_CONFIG" "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")" || return 1
+        chmod 600 "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")" || return 1
       fi
       ;;
     *)
       bin="$FRPS_BIN"; name=frps; cfg="$FRPS_CONFIG"
-      cp "$bin" "${BACKUP_DIR}/${name}"
-      chmod 0755 "${BACKUP_DIR}/${name}"
+      cp "$bin" "${BACKUP_DIR}/${name}" || return 1
+      chmod 0755 "${BACKUP_DIR}/${name}" || return 1
       if [[ -f "$cfg" ]]; then
-        cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$cfg")"
+        cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")" || return 1
+        chmod 600 "${BACKUP_DIR}/$(basename "$cfg")" || return 1
       fi
       ;;
   esac
@@ -279,13 +292,155 @@ TARGET_FRP_VERSION=${TARGET_VERSION}
 BACKUP_UTC=${ts}
 ROLE=${UPDATE_ROLE:-server}
 EOF
-  chmod 644 "${BACKUP_DIR}/metadata"
+  chmod 644 "${BACKUP_DIR}/metadata" || return 1
+  # Bind the exact prior engine bytes and role to the durable commit marker.
+  python3 - "$BACKUP_DIR" "$UPDATE_ROLE" <<'PYRECEIPT' || return 1
+import hashlib, json, os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+role = sys.argv[2]
+names = {"server": ["frps"], "client": ["frpc"], "both": ["frps", "frpc"]}[role]
+receipt = {"schema_version": 1, "role": role, "files": {}}
+for name in names:
+    with (root / name).open("rb") as fh:
+        receipt["files"][name] = hashlib.sha256(fh.read()).hexdigest()
+        os.fsync(fh.fileno())
+with (root / "engine-recovery.json").open("w", encoding="utf-8") as fh:
+    json.dump(receipt, fh, sort_keys=True)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.chmod(root / "engine-recovery.json", 0o600)
+for directory in (root, root.parent):
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            os.fsync(fd)
+        except OSError:
+            # Match the product's durable-replace portability contract.
+            pass
+    finally:
+        os.close(fd)
+PYRECEIPT
+  BACKUP_RECEIPT_SHA="$(frp_file_sha256 "${BACKUP_DIR}/engine-recovery.json")" || return 1
+  validate_engine_snapshot || return 1
   frp_prune_backup_dirs "$BACKUP_ROOT" "$FRP_BACKUP_KEEP"
 }
+
+validate_engine_snapshot() {
+  python3 - "$BACKUP_ROOT" "$BACKUP_DIR" "$BACKUP_RECEIPT_SHA" "$UPDATE_ROLE" <<'PYRECOVERY'
+import hashlib, json, os, re, stat, sys
+from pathlib import Path
+base, root = map(Path, sys.argv[1:3])
+digest, role = sys.argv[3:5]
+def protected(path, directory=False):
+    st = path.lstat()
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
+        raise ValueError("not a protected file/directory")
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise ValueError("untrusted owner or writable snapshot")
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+try:
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("no verified snapshot receipt; legacy commit requires operator review")
+    if root.parent != base or root.name in ("", ".", ".."):
+        raise ValueError("snapshot is outside the fixed backup directory")
+    protected(base, True)
+    protected(root, True)
+    receipt = root / "engine-recovery.json"
+    protected(receipt)
+    if sha(receipt) != digest:
+        raise ValueError("snapshot receipt digest mismatch")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    names = {"server": {"frps"}, "client": {"frpc"}, "both": {"frps", "frpc"}}[role]
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1 or data.get("role") != role or set(data["files"]) != names:
+        raise ValueError("snapshot role/schema mismatch")
+    for name in names:
+        path = root / name
+        protected(path)
+        if not path.stat().st_mode & 0o100 or sha(path) != data["files"][name]:
+            raise ValueError("backup engine digest mismatch")
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print("ERROR: RECOVERY_REQUIRED: %s" % exc, file=sys.stderr)
+    raise SystemExit(1)
+PYRECOVERY
+}
+
+recover_pending_engine() {
+  local op phase mutation saved_role previous saved_client marker legacy
+  marker="$(frp_txn_marker_path "$FRP_TXN_ROLE")" || return 1
+  legacy="$(frp_txn_legacy_marker_path)"
+  if [[ -f "$marker" && -f "$legacy" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: ambiguous update journals; preserve both." >&2
+    return 1
+  fi
+  [[ -f "$marker" ]] || marker="$legacy"
+  python3 - "$marker" <<'PYJOURNAL' || return 1
+import os, stat, sys
+from pathlib import Path
+st = Path(sys.argv[1]).lstat()
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: untrusted engine journal")
+PYJOURNAL
+  op="$(frp_txn_field operation)" || return 1
+  [[ -n "$op" ]] || return 0
+  if [[ "$CHECK_ONLY" == 1 || "$op" != "$TXN_OPERATION" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: existing transaction must be recovered by its owning operation." >&2
+    return 1
+  fi
+  phase="$(frp_txn_field phase)" || return 1
+  mutation="$(frp_txn_field mutation_started)" || return 1
+  saved_role="$(frp_txn_field engine_role)" || return 1
+  if [[ "$saved_role" != "$UPDATE_ROLE" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: missing or mismatched engine role; preserve journal for operator review." >&2
+    return 1
+  fi
+  previous="$(frp_txn_field previous_version)" || return 1
+  if [[ "$phase" == stage && "$mutation" == false ]]; then
+    # No binary commit was attempted. Only abandon the recorded stage if the
+    # currently installed prior version is still observable.
+    if [[ "$PREVIOUS_VERSION" != "$previous" ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: engine changed during staging." >&2
+      return 1
+    fi
+    if [[ "$UPDATE_ROLE" == both ]]; then
+      saved_client="$(frp_txn_field previous_client_version)" || return 1
+      [[ -n "$saved_client" && "$PREVIOUS_FRPC_VERSION" == "$saved_client" ]] || return 1
+    fi
+    frp_txn_clear "$FRP_TXN_ROLE" || return 1
+    echo "ENGINE_RECOVERY=PASS (uncommitted stage abandoned)"
+    return 0
+  fi
+  if [[ "$phase" != commit || "$mutation" != true ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: inconsistent engine journal; preserve for review." >&2
+    return 1
+  fi
+  BACKUP_DIR="$(frp_txn_field snapshot_path)" || return 1
+  BACKUP_RECEIPT_SHA="$(frp_txn_field snapshot_sha256)" || return 1
+  validate_engine_snapshot || return 1
+  # Verify restored engine compatibility against current configuration, not
+  # historical configuration; never rewrite enrolled state.
+  if [[ "$UPDATE_ROLE" != client ]]; then
+    "${BACKUP_DIR}/frps" verify -c "$FRPS_CONFIG" || return 1
+  fi
+  if [[ "$UPDATE_ROLE" != server ]]; then
+    "${BACKUP_DIR}/frpc" verify -c "$FRPC_CONFIG" || return 1
+  fi
+  PREVIOUS_VERSION="$previous"
+  do_rollback || return 1
+  frp_txn_clear "$FRP_TXN_ROLE" || return 1
+  if [[ "$UPDATE_ROLE" != server && "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
+    echo "ENGINE_RECOVERY=PASS (previous engine files verified; Agent remains inactive; no new update attempted)"
+  else
+    echo "ENGINE_RECOVERY=PASS (previous engine verified; no new update attempted)"
+  fi
+}
+
 
 do_rollback() {
   local name dest
   FRP_UPDATE_IN_ROLLBACK=1
+  validate_engine_snapshot || return 1
   echo "Rolling back to FRP ${PREVIOUS_VERSION} ..."
   case "${UPDATE_ROLE:-server}" in
     client)
@@ -327,6 +482,12 @@ do_rollback() {
       }
       ;;
   esac
+  if [[ "$UPDATE_ROLE" != client ]]; then
+    [[ "$(frp_file_sha256 "$FRPS_BIN")" == "$(frp_file_sha256 "$BACKUP_DIR/frps")" ]] || return 1
+  fi
+  if [[ "$UPDATE_ROLE" != server ]]; then
+    [[ "$(frp_file_sha256 "$FRPC_BIN")" == "$(frp_file_sha256 "$BACKUP_DIR/frpc")" ]] || return 1
+  fi
   if ! restart_frp_unit; then
     echo "ERROR: rollback restart failed" >&2
     return 1
@@ -352,7 +513,11 @@ fail_update() {
       echo "Restored FRP : ${PREVIOUS_VERSION}"
       echo "Target FRP   : ${TARGET_VERSION}"
       echo
-      echo "The previous FRP version is running."
+      if [[ "$UPDATE_ROLE" != server && "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
+        echo "Previous engine files restored; Agent remains inactive."
+      else
+        echo "The previous FRP version is running."
+      fi
       report_preservation
       frp_txn_clear "$txn_role" || exit 2
       exit 1
@@ -592,6 +757,7 @@ validate_new_binary() {
 }
 
 restart_frp_client_unit() {
+  [[ "$CLIENT_RUNTIME_RESTART" == 1 ]] || return 0
   if [[ "$SKIP_SYSTEMD" == "1" ]]; then
     mkdir -p "$(dirname "$(frp_path /var/lib/drlink/update-actions.log)")"
     echo "restart drlink-client" >>"$(frp_path /var/lib/drlink/update-actions.log)"
@@ -602,17 +768,8 @@ restart_frp_client_unit() {
     return 0
   fi
   if frp_is_darwin; then
-    if declare -F frp_client_restart >/dev/null 2>&1; then
-      frp_client_restart || return 1
-      return 0
-    fi
-    frp_macos_launchd_set_enabled enable || return 1
-    if frp_macos_launchd_running; then
-      frp_macos_launchd_kickstart || return 1
-    else
-      frp_macos_launchd_bootstrap || return 1
-    fi
-    return 0
+    frp_macos_launchd_kickstart
+    return $?
   fi
   systemctl restart drlink-client
 }
@@ -684,6 +841,61 @@ if [[ "$UPDATE_ROLE" == "client" ]]; then
 fi
 snapshot_preservation
 
+if [[ "$UPDATE_ROLE" != server ]]; then
+  # Preserve current lifecycle intent. An inactive Agent is never started
+  # merely to qualify a binary update or interrupted recovery.
+  intent="$(python3 - "$(frp_path /var/lib/drlink/agent-lifecycle.json)" <<'PYINTENT'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if type(data.get("schema")) is not int or data["schema"] != 1 or data.get("intent") not in ("paused", "running"):
+        raise ValueError("invalid intent")
+    print(data["intent"])
+except FileNotFoundError:
+    print("running")
+except (OSError, ValueError, AttributeError):
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: unreadable Agent lifecycle intent")
+PYINTENT
+)" || exit 1
+  if [[ "$SKIP_SYSTEMD" == 1 ]]; then
+    runtime="${FRP_UPDATE_TEST_CLIENT_RUNTIME:-active}"
+  elif frp_is_darwin; then
+    if frp_macos_launchd_running; then runtime=active; else runtime=inactive; fi
+  else
+    runtime="$(systemctl is-active drlink-client 2>/dev/null || true)"
+  fi
+  case "$runtime" in
+    inactive) CLIENT_RUNTIME_RESTART=0 ;;
+    active)
+      if [[ "$intent" == paused ]]; then
+        echo "ERROR: RECOVERY_REQUIRED: paused Agent has active runtime; resolve before update." >&2
+        exit 1
+      fi ;;
+    *) echo "ERROR: RECOVERY_REQUIRED: Agent runtime state is not verified." >&2; exit 1 ;;
+  esac
+fi
+if [[ "$UPDATE_ROLE" == both ]]; then
+  other_operation="$(FRP_TXN_ROLE=client frp_txn_field operation)" || exit 1
+  if [[ -n "$other_operation" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: separate Agent transaction must be resolved first." >&2
+    exit 1
+  fi
+elif [[ "$UPDATE_ROLE" == client ]]; then
+  # A Server engine journal can own both binaries on a dual-role host.
+  other_role="$(FRP_TXN_ROLE=server frp_txn_field engine_role)" || exit 1
+  if [[ "$other_role" == both ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: dual-role engine transaction owns this Agent." >&2
+    exit 1
+  fi
+fi
+pending_operation="$(frp_txn_field operation)" || exit 1
+if [[ -n "$pending_operation" ]]; then
+  recover_pending_engine || exit 1
+  exit 0
+fi
+
 echo "Update role : ${UPDATE_ROLE}"
 if [[ "$UPDATE_ROLE" == "both" ]]; then
   echo "Current frps: ${PREVIOUS_VERSION}"
@@ -728,6 +940,7 @@ echo "Checking prerequisites..."
 frp_checksum_for "$TARGET_VERSION" "$FRP_ARCH" >/dev/null
 
 TMPDIR="$(frp_secure_mktemp_dir)"
+FRP_TXN_ENGINE_ROLE="$UPDATE_ROLE" FRP_TXN_PREVIOUS_CLIENT_VERSION="$PREVIOUS_FRPC_VERSION" \
 FRP_TXN_MUTATION_STARTED=false frp_txn_write "$TXN_OPERATION" stage "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
 echo "Downloading FRP v${TARGET_VERSION}..."
@@ -742,6 +955,9 @@ validate_new_binary || fail_update "${UPDATE_FAIL_CLASS:-STAGING_FAILED}"
 echo "Creating rollback backup..."
 create_backup || fail_update STAGING_FAILED
 FRP_TXN_SNAPSHOT_PATH="$BACKUP_DIR" \
+FRP_TXN_SNAPSHOT_SHA256="$BACKUP_RECEIPT_SHA" \
+FRP_TXN_ENGINE_ROLE="$UPDATE_ROLE" \
+FRP_TXN_PREVIOUS_CLIENT_VERSION="$PREVIOUS_FRPC_VERSION" \
 FRP_TXN_MUTATION_STARTED=true \
   frp_txn_write "$TXN_OPERATION" commit "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
@@ -778,6 +994,9 @@ frp_txn_clear "$FRP_TXN_ROLE" || exit 2
 frp_audit_emit frp_update.completed
 echo
 echo "FRP update completed successfully."
+if [[ "$UPDATE_ROLE" != server && "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
+  echo "Agent engine files updated; runtime remains inactive, live relay not verified."
+fi
 echo
 if [[ "$UPDATE_ROLE" == "both" ]]; then
   echo "Previous frps: ${PREVIOUS_VERSION}"

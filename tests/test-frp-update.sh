@@ -481,6 +481,48 @@ assert (Path(record["snapshot_path"]) / "frps").is_file()
 PYTEST
 pass "ENGINE_FAILED_ROLLBACK_RETAINS_JOURNAL"
 
+# Recovery must be explicit and cannot overwrite an unrelated transaction.
+JOURNAL="$RB/var/lib/drlink/server-update-pending.json"
+cp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+if run_update "$RB" --check >"$WORKDIR/recovery-check.out" 2>&1; then
+  fail "pending engine check incorrectly reports normal availability"
+fi
+cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+# Pretend the candidate binary survived but restart/health was never confirmed.
+cp "$WORKDIR/frps-0.71.0-f" "$RB/usr/local/bin/frps"
+BACKUP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$JOURNAL")"
+cp "$BACKUP/frps" "$WORKDIR/recovery-engine.before"
+printf '\n# tampered\n' >>"$BACKUP/frps"
+if run_update "$RB" >"$WORKDIR/recovery-tamper.out" 2>&1; then
+  fail "tampered backup or same-version pending journal accepted"
+fi
+cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
+[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.71.0 ]]
+cp "$WORKDIR/recovery-engine.before" "$BACKUP/frps"
+run_update "$RB" >"$WORKDIR/recovery-retry.out" 2>&1 || fail "verified explicit engine recovery"
+grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/recovery-retry.out" || fail "missing recovery result"
+[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.70.0 ]]
+[[ ! -e "$JOURNAL" ]]
+pass "ENGINE_EXPLICIT_RECOVERY_VERIFIES_BACKUP"
+
+# Cross-operation and legacy receipts stay byte-identical; an uncommitted
+# stage can be cleared without downloading or replacing any engine.
+ST="$WORKDIR/engine-stage"
+setup_tree "$ST" "0.70.0"
+ST_MARKER="$ST/var/lib/drlink/server-update-pending.json"
+for record in '{"schema_version":2,"operation":"project-update","phase":"commit"}' '{"operation":"frp-update","phase":"commit"}'; do
+  printf '%s\n' "$record" >"$ST_MARKER"
+  cp "$ST_MARKER" "$WORKDIR/stage-before"
+  if run_update "$ST" >"$WORKDIR/cross-operation.out" 2>&1; then fail "unresolved transaction accepted"; fi
+  cmp "$ST_MARKER" "$WORKDIR/stage-before"
+done
+printf '%s\n' '{"schema_version":2,"operation":"frp-update","phase":"stage","mutation_started":false,"engine_role":"server","previous_version":"0.70.0","candidate_version":"0.71.0"}' >"$ST_MARKER"
+FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 run_update "$ST" >"$WORKDIR/stage-recovery.out" 2>&1 || fail "uncommitted stage recovery"
+grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/stage-recovery.out"
+[[ ! -e "$ST_MARKER" ]]
+[[ "$(frp_parse_binary_version "$ST/usr/local/bin/frps")" == 0.70.0 ]]
+pass "ENGINE_STAGE_AND_CROSS_OPERATION_RECOVERY"
+
 # --- CASE J: installer rerun / source regression ---
 grep -q 'migrate_token.py" ensure' "$ROOT/install-server.sh" || fail "CASE J missing token ensure"
 grep -q 'init-registry' "$ROOT/install-server.sh" || fail "CASE J missing registry init"
@@ -591,6 +633,20 @@ FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY=1 \
 [[ ! -f "$PARTIAL/var/lib/drlink/server-update-pending.json" ]] || fail "verified rollback left marker"
 grep -q 'Rollback completed successfully' "$WORKDIR/dual-partial.out" || fail "partial commit rollback not verified"
 pass "DUAL_ROLE_PARTIAL_COMMIT_ROLLBACK"
+
+PAUSED="$WORKDIR/paused-engine-update"
+setup_dual_tree "$PAUSED" "0.70.0"
+rm "$PAUSED/usr/local/bin/frps" "$PAUSED/etc/frp/server_token" "$PAUSED/etc/drlink/config.json"
+printf '%s\n' '{"schema":1,"intent":"paused"}' >"$PAUSED/var/lib/drlink/agent-lifecycle.json"
+cp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
+FRP_UPDATE_TEST_CLIENT_RUNTIME=inactive \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.71.0-dual" \
+  run_update "$PAUSED" --role client >"$WORKDIR/paused-update.out" 2>&1 || fail "paused engine file update"
+[[ "$(frp_parse_binary_version "$PAUSED/usr/local/bin/frpc")" == 0.71.0 ]]
+[[ ! -f "$PAUSED/var/lib/drlink/update-actions.log" ]] || fail "paused engine update started runtime"
+cmp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
+grep -q 'runtime remains inactive' "$WORKDIR/paused-update.out"
+pass "PAUSED_AGENT_ENGINE_UPDATE_PRESERVES_INTENT"
 
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"

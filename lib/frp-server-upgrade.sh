@@ -1457,6 +1457,7 @@ frp_server_apply_project_upgrade() {
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
   frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
 
   [[ -d "$source" ]] || { echo "ERROR: update source directory is required" >&2; return 1; }
   # Local git checkouts persist exact HEAD as SOURCE_REF (pretags-safe Zero-Touch).

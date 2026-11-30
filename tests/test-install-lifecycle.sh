@@ -1456,10 +1456,12 @@ setup_update_tree "$INTU" "0.70.0"
 mkdir -p "$INTU/var/lib/drlink"
 echo '{"operation":"update","phase":"commit","previous_version":"0.70.0","candidate_version":"0.71.0"}' \
   >"$INTU/var/lib/drlink/server-update-pending.json"
-# Next successful same-version (already current after we put 0.71.0? tree is 0.70.0)
-# Leave marker; running update to 0.71.0 should complete and clear marker.
+# Historical commit without an integrity receipt is preserved for review.
+# Retrying an engine update must not overwrite the unresolved transaction.
 write_dummy_frps "$WORKDIR/frps-int" "0.71.0"
-if ! env \
+INTU_MARKER="$INTU/var/lib/drlink/server-update-pending.json"
+cp "$INTU_MARKER" "$WORKDIR/intu-marker.before"
+if env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
   FRP_DEPLOY_TEST_ROOT="$INTU" \
@@ -1467,10 +1469,10 @@ if ! env \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
   FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-int" \
   "$UPDATE" >"$WORKDIR/intu.out" 2>"$WORKDIR/intu.err"; then
-  cat "$WORKDIR/intu.out" "$WORKDIR/intu.err" >&2
-  fail "interrupted update retry"
+  fail "unverified historical interrupted update accepted"
 fi
-[[ ! -f "$INTU/var/lib/drlink/server-update-pending.json" ]] || fail "interrupted update left marker"
+cmp "$INTU_MARKER" "$WORKDIR/intu-marker.before" || fail "interrupted update changed marker"
+grep -q RECOVERY_REQUIRED "$WORKDIR/intu.out" "$WORKDIR/intu.err" || fail "missing recovery guidance"
 pass "INTERRUPTED_UPDATE_RECOVERY"
 
 # Backup retention

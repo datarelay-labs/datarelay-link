@@ -2533,6 +2533,7 @@ frp_server_main() {
     return 1
   fi
   frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
   # Identity migration for upgrades from pre-rename legacy product installs.
   frp_migrate_legacy_product_paths || return 1
 

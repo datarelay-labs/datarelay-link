@@ -2747,7 +2747,8 @@ try:
     if "mutation_started" in data and type(data["mutation_started"]) is not bool:
         raise ValueError("invalid mutation flag")
     for key in ("previous_version", "candidate_version", "release_channel",
-                "source_ref", "bundle_sha256", "snapshot_path"):
+                "source_ref", "bundle_sha256", "snapshot_path",
+                "snapshot_sha256", "engine_role", "previous_client_version"):
         if key in data and not isinstance(data[key], str):
             raise ValueError("invalid field")
 except (OSError, ValueError, TypeError) as exc:
@@ -2767,6 +2768,23 @@ frp_txn_validate_role() {
   if [[ -e "$legacy" || -L "$legacy" ]]; then
     frp_txn_validate_marker "$legacy" >/dev/null || return 1
   fi
+}
+
+frp_txn_require_no_engine_recovery() {
+  local role="$1" operation other_role
+  if [[ "$role" == client ]]; then
+    other_role="$(FRP_TXN_ROLE=server frp_txn_field engine_role)" || return 1
+    if [[ "$other_role" == both ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: dual-role engine transaction owns this Agent." >&2
+      return 1
+    fi
+  fi
+  operation="$(FRP_TXN_ROLE="$role" frp_txn_field operation)" || return 1
+  case "$operation" in
+    frp-update|client-frp-update|update)
+      echo "ERROR: RECOVERY_REQUIRED: finish the interrupted engine update with drlink system update engine before product changes." >&2
+      return 1 ;;
+  esac
 }
 
 frp_txn_adopt_legacy_marker() {
@@ -2836,7 +2854,8 @@ frp_txn_write() {
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \
     "${FRP_TXN_BUNDLE_SHA256:-}" "${FRP_TXN_SNAPSHOT_PATH:-}" \
-    "${FRP_TXN_MUTATION_STARTED:-true}" <<'PY' || { rm -f "$tmp"; return 1; }
+    "${FRP_TXN_MUTATION_STARTED:-true}" "${FRP_TXN_SNAPSHOT_SHA256:-}" \
+    "${FRP_TXN_ENGINE_ROLE:-}" "${FRP_TXN_PREVIOUS_CLIENT_VERSION:-}" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2859,6 +2878,9 @@ for key, raw in (
     ("source_ref", sys.argv[7]),
     ("bundle_sha256", sys.argv[8]),
     ("snapshot_path", sys.argv[9]),
+    ("snapshot_sha256", sys.argv[11]),
+    ("engine_role", sys.argv[12]),
+    ("previous_client_version", sys.argv[13]),
 ):
     value = optional(raw)
     if value is not None:

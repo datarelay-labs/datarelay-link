@@ -186,6 +186,18 @@ Failure after mutation triggers rollback. If rollback fails, the operator
 sees an explicit `RECOVERY_REQUIRED` marker. The Unix engine update retains
 the commit journal until restart and health checks succeed or rollback is
 verified; a partial dual-role binary commit rolls back both engines.
+On an explicit `drlink system update engine` retry, a committed Unix
+engine journal binds the original protected backup directory, engine role
+and SHA-256 receipt. Verify the receipt and engine bytes before executing
+or restoring them; validate the old engine against current configuration.
+A retry performs recovery only, not another update. A recorded uncommitted
+stage can be abandoned after checking the prior versions. Missing receipt
+or role, malformed or conflicting transaction, and legacy commit without
+integrity evidence require operator review without replacing the journal.
+Product update cannot consume an engine journal. An inactive Agent remains
+inactive; file recovery is not evidence of live relay health. An active
+Agent with paused intent is inconsistent and requires review before update.
+
 
 Linux/macOS product and engine updates validate role-specific and historical
 shared update journals before reading, adopting, overwriting or clearing
