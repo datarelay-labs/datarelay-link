@@ -4578,6 +4578,30 @@ except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
 PYRESUME
 }
 
+# Restore only the original non-secret candidate from a validated journal.
+# The caller holds the Agent management lock and owns the private output file.
+frp_pending_extract_candidate() {
+  frp_pending_validate || return 1
+  python3 - "$(frp_client_pending_path)" "$1" <<'PYEXTRACT'
+import hashlib, json, sys
+from pathlib import Path
+try:
+    marker = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    original = marker["original_candidate"]
+    if not isinstance(original, dict):
+        raise ValueError("missing original candidate")
+    raw = json.dumps(original, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(raw).hexdigest() != marker["original_candidate_sha256"]:
+        raise ValueError("original candidate digest mismatch")
+    Path(sys.argv[2]).write_text(json.dumps(original, indent=2, sort_keys=True)+"\n", encoding="utf-8")
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    raise SystemExit("ERROR: RECOVERY_REQUIRED: original candidate unavailable; preserve journal: " + str(exc))
+PYEXTRACT
+  local rc=$?
+  [[ "$rc" == 0 ]] || return "$rc"
+  frp_state_has_secrets "$1" || return 1
+}
+
 frp_pending_write() {
   local phase="$1" op_id="$2" server_outcome="${3:-pending}"
   local dest current candidate receipt="${4:-}"
@@ -4585,6 +4609,9 @@ frp_pending_write() {
   dest="$(frp_client_pending_path)"
   current="$(frp_client_state_path)"
   candidate="${CANDIDATE_FILE:-}"
+  if [[ -n "$candidate" && -f "$candidate" ]]; then
+    frp_state_has_secrets "$candidate" || return 1
+  fi
   python3 - "$dest" "$phase" "$op_id" "$server_outcome" "$current" "$candidate" "$receipt" <<'PY'
 import json, os, sys, tempfile, time
 from pathlib import Path
@@ -4667,6 +4694,20 @@ marker = {
     'candidate_state_sha256': sha(candidate) if candidate else '',
     'intent_sha256': intent_sha256,
 }
+# The immutable snapshot is part of the same durable journal write, not a
+# temporary session file. Legacy journals remain readable, never fabricated.
+if dest.exists():
+    if 'original_candidate' in prior:
+        marker['original_candidate'] = prior['original_candidate']
+        marker['original_candidate_sha256'] = prior['original_candidate_sha256']
+elif phase == 'prepare' and candidate and candidate.is_file():
+    import hashlib
+    original = json.loads(candidate.read_text(encoding='utf-8'))
+    marker['original_candidate'] = original
+    marker['original_candidate_sha256'] = hashlib.sha256(
+        json.dumps(original, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+if len((json.dumps(marker, indent=2, sort_keys=True)+'\n').encode('utf-8')) > 65536:
+    raise SystemExit('ERROR: RECOVERY_REQUIRED: pending Apply exceeds journal size limit')
 dest.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=dest.name + '.', suffix='.tmp', dir=str(dest.parent))
 try:

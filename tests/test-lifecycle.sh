@@ -278,6 +278,44 @@ pass "allocator success / local interrupt preserves previous state"
 # A locally consistent old candidate is not an authenticated completion.
 PENDING="$TREE/etc/frp/apply-pending.json"
 cp "$PENDING" "$WORKDIR/pending.before"
+# Losing the interactive session must not lose the original intent.
+# All ordinary draft edits and discard must refuse while the journal exists.
+DRAFT="$TREE/var/lib/drlink/client-draft.json"
+mkdir -p "$(dirname "$DRAFT")"
+cp "$CAND" "$DRAFT"
+cp "$DRAFT" "$WORKDIR/draft.before"
+if "$ROOT/tools/frp-client" set-service grafana target-port 4321 >"$WORKDIR/draft-edit.out" 2>&1; then
+  fail "pending Apply allowed a draft edit"
+fi
+files_equal "$DRAFT" "$WORKDIR/draft.before" || fail "pending draft changed"
+if "$ROOT/tools/frp-client" discard-pending >"$WORKDIR/draft-discard.out" 2>&1; then
+  fail "pending Apply allowed draft discard"
+fi
+files_equal "$PENDING" "$WORKDIR/pending.before" || fail "draft action changed journal"
+FRP_CLIENT_TEST_INPUT=$'7\n8\n' "$ROOT/tools/frp-client" >"$WORKDIR/menu-pending.out" 2>&1
+grep -q 'RECOVERY_REQUIRED' "$WORKDIR/menu-pending.out" || fail "interactive discard did not warn"
+files_equal "$DRAFT" "$WORKDIR/draft.before" || fail "interactive changed draft"
+# Simulate loss of the original draft only in this isolated test.
+rm "$DRAFT"
+# A damaged embedded candidate must not be accepted or delete the journal.
+python3 - "$PENDING" <<'PY'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]);d=json.loads(p.read_text())
+d['original_candidate']['services']['grafana']['local_ip']='10.10.20.254'
+p.write_text(json.dumps(d))
+PY
+cp "$PENDING" "$WORKDIR/damaged-journal.json"
+if "$ROOT/tools/frp-client" apply-pending >"$WORKDIR/damaged-recovery.out" 2>&1; then
+  fail "damaged embedded candidate accepted"
+fi
+grep -q 'original candidate digest mismatch' "$WORKDIR/damaged-recovery.out" || fail "damaged candidate guidance"
+files_equal "$PENDING" "$WORKDIR/damaged-journal.json" || fail "damaged journal modified"
+files_equal "$STATE" "$WORKDIR/state.before" || fail "damaged journal changed local state"
+# Restore the deliberately damaged test fixture only.
+cp "$WORKDIR/pending.before" "$PENDING"
+pass "PENDING_APPLY_PROTECTS_DRAFT_AND_INTERACTIVE_SESSION"
+pass "DAMAGED_ORIGINAL_CANDIDATE_REJECTED"
 cp "$STATE" "$WORKDIR/unrelated.json"
 : >"$HOOK"
 if apply_cand "$WORKDIR/unrelated.json" >"$WORKDIR/pending-noop.out" 2>&1; then
@@ -352,7 +390,12 @@ mutate_fixture_server "$CAND"
 cp "$ALLOC_ROOT/registry.json" "$WORKDIR/recovery-registry.before"
 # retry the same logical edit — lost-response recovery
 unset FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION || true
-apply_cand "$CAND" >"$WORKDIR/retry.out"
+# Public Apply Pending recovers from the durable original candidate even
+# after the original temporary candidate/draft has disappeared.
+cp "$CAND" "$WORKDIR/original-candidate.json"
+rm "$CAND"
+"$ROOT/tools/frp-client" apply-pending >"$WORKDIR/retry.out"
+cp "$STATE" "$CAND"
 python3 - "$STATE" <<'PY' || fail "retry after lost apply"
 import json,sys
 from pathlib import Path
@@ -714,5 +757,59 @@ for sid, svc in prior['services'].items():
         assert actual['local_ip'] == svc['local_ip'] and actual['remote_port'] == svc['remote_port']
 PY
 pass "CONDITIONAL_COMPENSATION_RESTORES_EXACT_RESERVATIONS"
+
+# Drift after the first signed recovery receipt, before final activation
+# confirmation. The independent test actor changes Server authority at the
+# deterministic proxy-wait boundary, not through the recovery request.
+cp "$STATE" "$WORKDIR/drift-prior.json"
+python3 - "$STATE" "$WORKDIR/drift-candidate.json" "$WORKDIR/drift-later.json" <<'PY'
+import json,sys
+from pathlib import Path
+prior=json.loads(Path(sys.argv[1]).read_text())
+for path, target in zip(sys.argv[2:], ('10.10.20.81', '10.10.20.82')):
+    d=json.loads(json.dumps(prior))
+    d['services']['grafana']['local_ip']=target
+    Path(path).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+export FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION=1
+if apply_cand "$WORKDIR/drift-candidate.json" >"$WORKDIR/drift-interrupt.out" 2>&1; then
+  fail "drift setup interruption unexpectedly succeeded"
+fi
+unset FRP_CLIENT_HOOK_AFTER_SERVER_MUTATION
+: >"$HOOK"
+if FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+  source "$ROOT/tools/frp-client"
+  CANDIDATE_FILE="$1"
+  export FRP_CLIENT_CANDIDATE="$1"
+  frp_load_client_state "$(frp_client_state_path)"
+  frp_acquire_client_lock
+  trap frp_release_client_lock EXIT
+  # Bind independent actor inputs before frp_client_wait_proxies is invoked.
+  drift_candidate="$2"; drift_allocated="$3"; drift_meta="$4"
+  frp_client_wait_proxies() {
+    FRP_CLIENT_OPERATION_ID=9876543210abcdef9876543210abcdef frp_enroll_services \
+      "$FRP_ALLOCATOR_URL" "" "" "$machine_id" "$hostname_value" \
+      "$drift_candidate" "$drift_allocated" "$drift_meta" identity
+  }
+  frp_apply_candidate
+' _ "$WORKDIR/drift-candidate.json" "$WORKDIR/drift-later.json" "$WORKDIR/drift-allocated.json" "$WORKDIR/drift-meta.json" >"$WORKDIR/drift-recover.out" 2>&1; then
+  fail "recovered activation accepted changed Server binding"
+fi
+grep -q 'Server authority changed during recovered activation' "$WORKDIR/drift-recover.out" || { cat "$WORKDIR/drift-recover.out"; fail "drift recovery guidance"; }
+grep -qx stop "$HOOK" || fail "drift recovery did not stop runtime"
+[[ -f "$PENDING" ]] || fail "drift recovery discarded journal"
+python3 - "$ALLOC_ROOT/registry.json" "$STATE" <<'PY'
+import json,sys
+from pathlib import Path
+reg,state=(json.loads(Path(p).read_text()) for p in sys.argv[1:])
+assert reg['clients'][state['machine_id']]['services']['grafana']['local_ip']=='10.10.20.82'
+assert state['services']['grafana']['local_ip']=='10.10.20.81'
+PY
+pass "RECOVERY_DETECTS_DRIFT_DURING_ACTIVATION"
+# Only a separate authenticated test actor restores matching authority.
+mutate_fixture_server "$WORKDIR/drift-candidate.json"
+"$ROOT/tools/frp-client" apply-pending >"$WORKDIR/drift-resolved.out"
+[[ ! -e "$PENDING" ]] || fail "resolved drift retained journal"
+pass "DRIFT_RECOVERY_RESUMES_FROM_ORIGINAL_JOURNAL"
 echo
 echo "LIFECYCLE_TEST=PASS"

@@ -1056,11 +1056,16 @@ frp_client_interactive() {
   local current
   current="$(frp_client_state_path)"
   frp_load_client_state "$current"
-  CANDIDATE_FILE="$(mktemp)"
-  frp_copy_state "$current" "$CANDIDATE_FILE"
   frp_acquire_client_lock || exit 1
+  CANDIDATE_FILE="$(mktemp)"
   trap 'rm -f "$CANDIDATE_FILE"; unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
   trap 'exit 130' INT TERM
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    frp_pending_extract_candidate "$CANDIDATE_FILE" || return 1
+  else
+    frp_copy_state "$current" "$CANDIDATE_FILE"
+  fi
 
   local choice
   while true; do
@@ -1110,13 +1115,25 @@ PY
     case "$_frp_nav_rc" in
       10|11) continue ;;
     esac
+    if [[ -e "$(frp_client_pending_path)" || -L "$(frp_client_pending_path)" ]]; then
+      case "$choice" in
+        1|2|3|7)
+          echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing or discarding." >&2
+          continue ;;
+      esac
+    fi
     case "$choice" in
       1) menu_add_service ;;
       2) menu_edit_service ;;
       3) menu_enable_disable ;;
       4) echo; frp_client_info ;;
       5) echo; frp_client_status ;;
-      6) frp_apply_candidate || true ;;
+      6)
+        if [[ -f "$(frp_client_pending_path)" ]]; then
+          frp_pending_extract_candidate "$CANDIDATE_FILE" || continue
+        fi
+        frp_apply_candidate || true
+        ;;
       7)
         frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
         echo "Pending changes discarded."
@@ -1135,6 +1152,11 @@ frp_client_draft_path() {
 }
 
 frp_client_ensure_pending() {
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing the draft." >&2
+    return 1
+  fi
   local pending current
   pending="$(frp_client_draft_path)"
   current="$(frp_client_state_path)"
@@ -1160,7 +1182,7 @@ PY
 
 frp_client_set_service_field() {
   local sid="$1" prop="$2" value="$3"
-  frp_client_ensure_pending
+  frp_client_ensure_pending || return 1
   python3 - "$CANDIDATE_FILE" "$sid" "$prop" "$value" "$(frp_health_check_py)" <<'PY'
 import importlib.util, json, re, sys
 from pathlib import Path
@@ -1205,7 +1227,7 @@ PY
 
 frp_client_set_service_enabled() {
   local sid="$1" enable="$2"
-  frp_client_ensure_pending
+  frp_client_ensure_pending || return 1
   python3 - "$CANDIDATE_FILE" "$sid" "$enable" <<'PY'
 import json, sys
 from pathlib import Path
@@ -1358,7 +1380,7 @@ frp_client_add_service_from_profile() {
     fi
   fi
   profile_json="$(frp_client_resolve_profile_json "$selector")" || return $?
-  frp_client_ensure_pending
+  frp_client_ensure_pending || return 1
   payload="$(PROFILE_JSON="$profile_json" FRP_SOURCE_ROOT="${FRP_SOURCE_ROOT:-}" python3 - "$sid" "$name" <<'PY'
 import importlib.util
 import json
@@ -1432,7 +1454,7 @@ frp_client_add_service_cli() {
       if [[ -n "${FRP_CTL_TEST_INPUT:-}" && -z "${FRP_CLIENT_TEST_INPUT+x}" ]]; then
         export FRP_CLIENT_TEST_INPUT="${FRP_CTL_TEST_INPUT}"
       fi
-      frp_client_ensure_pending
+      frp_client_ensure_pending || return 1
       menu_add_service
       return $?
     fi
@@ -1476,7 +1498,7 @@ frp_client_add_service_cli() {
       ;;
     *) echo "ERROR: preset must be ssh, http, https, or custom" >&2; return 2 ;;
   esac
-  frp_client_ensure_pending
+  frp_client_ensure_pending || return 1
   local payload
   payload="$(python3 -c 'import json,sys; print(json.dumps({
     "id": sys.argv[1], "name": sys.argv[2], "preset": sys.argv[3],
@@ -1487,18 +1509,36 @@ frp_client_add_service_cli() {
 }
 
 frp_client_apply_pending() {
-  local pending
+  local pending current remove_draft=0
   pending="$(frp_client_draft_path)"
+  current="$(frp_client_state_path)"
+  frp_acquire_client_lock || return 1
+  trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    # Recover from the immutable journal, even after a menu exit or a lost
+    # temporary draft. Preserve any unrelated draft rather than deleting it.
+    if [[ -f "$pending" ]] && frp_pending_resume "$current" "$pending" >/dev/null 2>&1; then
+      remove_draft=1
+    fi
+    (
+      CANDIDATE_FILE="$(mktemp)" || exit 1
+      trap 'rm -f "$CANDIDATE_FILE"' EXIT
+      frp_pending_extract_candidate "$CANDIDATE_FILE" || exit 1
+      export FRP_CLIENT_CANDIDATE="$CANDIDATE_FILE"
+      frp_load_client_state "$current" || exit 1
+      frp_apply_candidate
+    ) || return $?
+    if [[ "$remove_draft" == 1 ]]; then rm -f "$pending"; fi
+    return 0
+  fi
   if [[ ! -f "$pending" ]]; then
     echo "No pending service changes."
     return 0
   fi
   CANDIDATE_FILE="$pending"
   export FRP_CLIENT_CANDIDATE="$pending"
-  current="$(frp_client_state_path)"
   frp_load_client_state "$current"
-  frp_acquire_client_lock || return 1
-  trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
   frp_apply_candidate || return $?
   rm -f "$pending"
 }

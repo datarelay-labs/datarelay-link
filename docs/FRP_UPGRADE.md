@@ -215,7 +215,13 @@ An interrupted Unix Apply cannot be cleared by matching local artifacts, an
 unrelated no-op, synchronization or discarding the draft. Retry the original
 candidate with the original operation ID and existing enrolled Agent identity.
 The journal binds original desired intent, prior local state and known public
-reservations. Recovery uses the authenticated, read-only management reconcile
+reservations. New journals also retain the original non-secret candidate and
+its SHA-256 digest in the same protected, durable journal write. The ordinary
+Apply command and the interactive menu can resume that exact candidate even
+after the temporary session or draft is lost. While recovery is pending,
+ordinary draft edits and discard are refused; unrelated drafts are retained.
+Legacy journals lacking a candidate snapshot are not silently reconstructed.
+Recovery uses the authenticated, read-only management reconcile
 request to compare the complete enabled service scope and known reservations
 against current Server authority, with a signed response bound to the fresh
 nonce and operation ID. It does not submit a second enrollment mutation.
