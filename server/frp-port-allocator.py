@@ -2434,6 +2434,131 @@ class Allocator:
     def save_bootstrap(self, path, record):
         atomic_write_json(path, record, mode=0o600)
 
+    def enrollment_transaction_path(self, enrollment_id):
+        """Return the bounded journal path for one enrollment credential."""
+        directory = self.enrollments_dir / '.transactions'
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(str(directory), 0o700)
+        except OSError:
+            pass
+        digest = hashlib.sha256(str(enrollment_id).encode('utf-8')).hexdigest()
+        return directory / (digest + '.json')
+
+    def write_enrollment_transaction(self, path, journal):
+        atomic_write_json(path, journal, mode=0o600)
+        try:
+            os.chmod(str(path), 0o600)
+        except OSError:
+            pass
+
+    def enrollment_control_plane_client_exists(self, machine_id):
+        if RP is None:
+            return None
+        plane = None
+        try:
+            plane = RP.open_plane(self.cfg)
+            return plane.conn.execute(
+                'SELECT 1 FROM clients WHERE id=?', (str(machine_id),)
+            ).fetchone() is not None
+        except Exception:
+            return None
+        finally:
+            if plane is not None:
+                try:
+                    plane.close()
+                except Exception:
+                    pass
+
+    def recover_initial_enrollment_transaction(self, machine_id, enrollment_id):
+        """Reconcile a journaled initial enrollment without guessing authority.
+
+        A matching registry and canonical SQLite projection can finish the
+        enrollment record/ticket commit. If SQLite never acquired a client and
+        the registry still exactly matches the journaled intent, the registry
+        half may be rolled back. Any later or ambiguous state remains blocked.
+        """
+        path = self.enrollment_transaction_path(enrollment_id)
+        if not path.exists():
+            return None
+        try:
+            if path.stat().st_size > 32768:
+                raise ValueError('journal exceeds size limit')
+            journal = load_json(path)
+            if (not isinstance(journal, dict)
+                    or journal.get('schema_version') != 1
+                    or type(journal.get('schema_version')) is not int
+                    or journal.get('machine_id') != str(machine_id)
+                    or journal.get('enrollment_id') != str(enrollment_id)
+                    or journal.get('phase') not in (
+                        'prepared', 'registry_committed', 'sqlite_committed',
+                        'record_committed', 'ticket_consumed')):
+                raise ValueError('unsupported or mismatched journal')
+            services_sha256 = journal.get('services_sha256')
+            if not isinstance(services_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', services_sha256):
+                raise ValueError('invalid service digest')
+            request_sha256 = journal.get('request_sha256')
+            if not isinstance(request_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', request_sha256):
+                raise ValueError('invalid request digest')
+        except Exception as exc:
+            return 'RECOVERY_REQUIRED: preserve initial enrollment journal (%s)' % exc
+
+        state = self.load_registry()
+        client = (state.get('clients') or {}).get(machine_id)
+        registry_matches = (
+            isinstance(client, dict)
+            and hashlib.sha256(canonical_json(client.get('services') or {}).encode('utf-8')).hexdigest()
+            == services_sha256
+        )
+        sqlite_matches = False
+        if registry_matches:
+            try:
+                verify_sqlite_apply_authority(self.cfg, machine_id, client.get('services') or {})
+                sqlite_matches = self.enrollment_control_plane_client_exists(machine_id) is True
+            except Exception:
+                sqlite_matches = False
+
+        record, record_path = self.load_enrollment(enrollment_id)
+        if record is None or record_path is None:
+            return 'RECOVERY_REQUIRED: enrollment record is missing; preserve the journal'
+        if record.get('bound_machine_id') not in (None, machine_id):
+            return 'RECOVERY_REQUIRED: enrollment record is bound elsewhere; preserve the journal'
+
+        if registry_matches and sqlite_matches:
+            record['bound_machine_id'] = machine_id
+            record['used_at'] = record.get('used_at') or journal.get('committed_at') or utc_now_iso()
+            record['last_used_at'] = record.get('last_used_at') or record['used_at']
+            operation_id = journal.get('operation_id')
+            if operation_id:
+                record['operation_id'] = operation_id
+            else:
+                record.pop('operation_id', None)
+            try:
+                self.save_enrollment(record_path, record)
+                self.write_enrollment_transaction(path, dict(journal, phase='record_committed'))
+                if not self.complete_bootstrap_for_enrollment(enrollment_id, machine_id):
+                    return 'RECOVERY_REQUIRED: bootstrap ticket completion failed; preserve the journal'
+                self.write_enrollment_transaction(path, dict(journal, phase='ticket_consumed'))
+                unlink_quiet(path)
+                return {'recovered': True, 'request_sha256': request_sha256}
+            except Exception:
+                return 'RECOVERY_REQUIRED: could not complete enrollment record/ticket; preserve the journal'
+
+        sqlite_exists = self.enrollment_control_plane_client_exists(machine_id)
+        if not registry_matches and client is None and sqlite_exists is False:
+            # The operation stopped before either durable client projection.
+            unlink_quiet(path)
+            return False
+        if (registry_matches and not sqlite_matches and sqlite_exists is False
+                and journal.get('sqlite_prior_client') is False):
+            # SQLite's transaction did not commit. Remove only the exact
+            # journal-owned registry generation; never overwrite newer state.
+            state.setdefault('clients', {}).pop(machine_id, None)
+            self.save_registry(state)
+            unlink_quiet(path)
+            return False
+        return 'RECOVERY_REQUIRED: registry and SQLite do not prove one enrollment generation; preserve the journal'
+
     def cleanup_expired_bootstrap_tickets(
         self, now=None, keep_id=None, force=False, already_locked=False
     ):
@@ -3290,7 +3415,9 @@ class Allocator:
             )
         return 200, {'valid': True, 'status': 'ready'}
 
-    def _used_enrollment_idempotent_replay(self, client, record, payload, requested):
+    def _used_enrollment_idempotent_replay(
+        self, client, record, payload, requested, *, journal_recovery=False
+    ):
         """Allow only the original enrollment operation to replay after commit.
 
         New clients bind the first successful enrollment to operation_id. A
@@ -3324,19 +3451,20 @@ class Allocator:
         # Legacy/no-key clients cannot prove that distinction: after public
         # uninstall the same machine_id and service set may be recreated, so
         # accepting "no key == no key" would make a consumed code reusable.
-        if raw in (None, '') or not stored_pem:
+        if (raw in (None, '') or not stored_pem) and not journal_recovery:
             return None, 'enrollment code already used'
-        try:
-            presented = MGMT.canonicalize_pubkey_pem(raw)
-            stored = MGMT.canonicalize_pubkey_pem(stored_pem)
-        except Exception:
-            return None, 'enrollment code already used'
-        if presented != stored:
-            return None, 'enrollment code already used'
-        presented_alg = str(payload.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
-        stored_alg = str(client.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
-        if presented_alg != MGMT.MGMT_ALG or stored_alg != MGMT.MGMT_ALG:
-            return None, 'enrollment code already used'
+        if not journal_recovery:
+            try:
+                presented = MGMT.canonicalize_pubkey_pem(raw)
+                stored = MGMT.canonicalize_pubkey_pem(stored_pem)
+            except Exception:
+                return None, 'enrollment code already used'
+            if presented != stored:
+                return None, 'enrollment code already used'
+            presented_alg = str(payload.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
+            stored_alg = str(client.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
+            if presented_alg != MGMT.MGMT_ALG or stored_alg != MGMT.MGMT_ALG:
+                return None, 'enrollment code already used'
 
         existing = client.get('services') or {}
         if not isinstance(existing, dict):
@@ -3560,6 +3688,8 @@ class Allocator:
         allocated = []
         response_mac_key = None
         authority_receipt = None
+        journal_recovery = False
+        journal_request_sha256 = None
         compensation = payload.get('apply_compensation')
         if 'apply_compensation' in payload and (not identity_auth or not isinstance(compensation, dict)):
             return 400, api_error('invalid authenticated compensation request', 'AUTH_FAILED')
@@ -3568,6 +3698,14 @@ class Allocator:
             with LOCK:
                 with self.registry_lock():
                     if not identity_auth:
+                        recovery_error = self.recover_initial_enrollment_transaction(
+                            machine_id, enrollment_id
+                        )
+                        if isinstance(recovery_error, str):
+                            return 409, api_error(recovery_error, 'RECOVERY_REQUIRED')
+                        if isinstance(recovery_error, dict):
+                            journal_recovery = True
+                            journal_request_sha256 = recovery_error.get('request_sha256')
                         record, enroll_path = self.load_enrollment(enrollment_id)
                         if not record:
                             return 403, api_error('unknown enrollment id', 'AUTH_FAILED')
@@ -3615,8 +3753,17 @@ class Allocator:
                             return 403, api_error(
                                 'enrollment code already used', 'AUTH_FAILED'
                             )
+                        journal_replay = (
+                            journal_recovery
+                            and isinstance(journal_request_sha256, str)
+                            and hmac.compare_digest(
+                                journal_request_sha256,
+                                hashlib.sha256(body).hexdigest(),
+                            )
+                        )
                         allocated, replay_error = self._used_enrollment_idempotent_replay(
-                            client, record, payload, requested
+                            client, record, payload, requested,
+                            journal_recovery=journal_replay,
                         )
                         if replay_error:
                             return 403, api_error(replay_error, 'AUTH_FAILED')
@@ -3778,12 +3925,13 @@ class Allocator:
                             if isinstance(client, dict)
                             else None
                         )
-                        previous_enrollment = (
-                            json.loads(json.dumps(record))
-                            if isinstance(record, dict)
-                            else None
-                        )
                         now_iso = utc_now_iso()
+                        initial_enrollment = (
+                            not identity_auth and record is not None
+                            and previous_client is None
+                        )
+                        enrollment_journal_path = None
+                        enrollment_journal = None
 
                         if client is None:
                             client = {
@@ -3874,32 +4022,97 @@ class Allocator:
                             })
 
                         client['services'] = updated
+                        if initial_enrollment:
+                            enrollment_journal_path = self.enrollment_transaction_path(
+                                record.get('id') or enrollment_id
+                            )
+                            prior_sqlite_client = self.enrollment_control_plane_client_exists(machine_id)
+                            enrollment_journal = {
+                                'schema_version': 1,
+                                'phase': 'prepared',
+                                'machine_id': machine_id,
+                                'enrollment_id': str(record.get('id') or enrollment_id),
+                                'operation_id': operation_id or None,
+                                'request_sha256': hashlib.sha256(body).hexdigest(),
+                                'services_sha256': hashlib.sha256(
+                                    canonical_json(client.get('services') or {}).encode('utf-8')
+                                ).hexdigest(),
+                                'sqlite_prior_client': prior_sqlite_client,
+                                'committed_at': now_iso,
+                            }
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
                         self.save_registry(state)
+                        if enrollment_journal is not None:
+                            enrollment_journal = dict(
+                                enrollment_journal, phase='registry_committed'
+                            )
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
+                            try:
+                                _test_enrollment_failure_point('AFTER_REGISTRY_DURABLE')
+                            except Exception:
+                                return 409, api_error(
+                                    'registry committed but SQLite synchronization is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
                         if not sync_enrollment_to_control_plane(
                                 self.cfg, client, machine_id,
                                 before_commit=lambda: _test_enrollment_failure_point(
                                     'AFTER_REGISTRY_COMMIT')):
+                            if enrollment_journal is not None:
+                                try:
+                                    verify_sqlite_apply_authority(
+                                        self.cfg, machine_id, client.get('services') or {}
+                                    )
+                                    sqlite_client_exists = self.enrollment_control_plane_client_exists(
+                                        machine_id
+                                    )
+                                except Exception:
+                                    sqlite_committed = False
+                                else:
+                                    sqlite_committed = (
+                                        enrollment_journal.get('sqlite_prior_client') is False
+                                        and sqlite_client_exists is True
+                                    )
+                                if sqlite_committed:
+                                    return 409, api_error(
+                                        'SQLite committed but enrollment finalization is pending; retry with the same identity and enrollment code',
+                                        'RECOVERY_REQUIRED',
+                                    )
+                                if enrollment_journal.get('sqlite_prior_client') is not False:
+                                    return 409, api_error(
+                                        'SQLite prior authority is ambiguous; preserve enrollment journal and retry after review',
+                                        'RECOVERY_REQUIRED',
+                                    )
                             if previous_client is None:
                                 clients.pop(machine_id, None)
                             else:
                                 clients[machine_id] = previous_client
                             self.save_registry(state)
+                            if enrollment_journal_path is not None:
+                                unlink_quiet(enrollment_journal_path)
                             return 500, api_error(
                                 'SQLite enrollment synchronization failed; verify current authority before retry',
                                 'RECOVERY_REQUIRED',
                             )
 
-                        def _rollback_enrollment_attempt():
-                            if previous_client is None:
-                                clients.pop(machine_id, None)
-                            else:
-                                clients[machine_id] = previous_client
-                            self.save_registry(state)
-                            if (
-                                previous_enrollment is not None
-                                and enroll_path is not None
-                            ):
-                                self.save_enrollment(enroll_path, previous_enrollment)
+                        if enrollment_journal is not None:
+                            enrollment_journal = dict(
+                                enrollment_journal, phase='sqlite_committed'
+                            )
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
+                            try:
+                                _test_enrollment_failure_point('AFTER_SQLITE_COMMIT')
+                            except Exception:
+                                return 409, api_error(
+                                    'SQLite committed but enrollment finalization is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
 
                         if record is not None and enroll_path is not None:
                             record['bound_machine_id'] = machine_id
@@ -3912,10 +4125,17 @@ class Allocator:
                             try:
                                 self.save_enrollment(enroll_path, record)
                             except Exception:
-                                # Fail closed: never leave registry enrolled while
-                                # the enrollment record remains unused/unbound.
-                                _rollback_enrollment_attempt()
+                                # A committed SQLite projection is reconciled from
+                                # the durable journal on the next same-credential
+                                # retry; do not claim a cross-store rollback.
                                 raise
+                            if enrollment_journal is not None:
+                                enrollment_journal = dict(
+                                    enrollment_journal, phase='record_committed'
+                                )
+                                self.write_enrollment_transaction(
+                                    enrollment_journal_path, enrollment_journal
+                                )
                             try:
                                 _test_enrollment_failure_point(
                                     'AFTER_ENROLLMENT_RECORD_COMMIT'
@@ -3929,12 +4149,16 @@ class Allocator:
                                 record.get('id') or enrollment_id, machine_id
                             )
                             if not completed:
-                                # Fail closed: never report enrollment success while the
-                                # bootstrap ticket remains reusable. Roll back registry
-                                # and enrollment mutations from this attempt.
-                                _rollback_enrollment_attempt()
-                                raise OSError(
-                                    'failed to consume bootstrap ticket after enrollment'
+                                return 409, api_error(
+                                    'SQLite and registry committed but bootstrap ticket completion is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
+                            if enrollment_journal is not None:
+                                enrollment_journal = dict(
+                                    enrollment_journal, phase='ticket_consumed'
+                                )
+                                self.write_enrollment_transaction(
+                                    enrollment_journal_path, enrollment_journal
                                 )
                             try:
                                 _test_enrollment_failure_point('AFTER_BOOTSTRAP_CONSUME')
@@ -3943,6 +4167,8 @@ class Allocator:
                                 # generation (registry + enrollment bound). Do not resurrect
                                 # an unused enrollment code after bootstrap was spent.
                                 raise
+                        if enrollment_journal_path is not None:
+                            unlink_quiet(enrollment_journal_path)
                         response_mac_key = None
         except RegistrySchemaError as exc:
             print('allocator registry error: %s' % exc, flush=True)
@@ -3957,11 +4183,23 @@ class Allocator:
             )
         except OSError as exc:
             print('allocator persist error: %s' % exc, flush=True)
+            if (not identity_auth and enrollment_id
+                    and self.enrollment_transaction_path(enrollment_id).exists()):
+                return 409, api_error(
+                    'initial enrollment is committed or ambiguous; retry with the same identity and enrollment code',
+                    'RECOVERY_REQUIRED',
+                )
             return 500, api_error(
                 'failed to persist registry', 'SERVER_MUTATION_FAILED'
             )
         except RuntimeError as exc:
             print('allocator runtime error: %s' % exc, flush=True)
+            if (not identity_auth and enrollment_id
+                    and self.enrollment_transaction_path(enrollment_id).exists()):
+                return 409, api_error(
+                    'initial enrollment is committed or ambiguous; retry with the same identity and enrollment code',
+                    'RECOVERY_REQUIRED',
+                )
             return 500, api_error(
                 'internal server error', 'SERVER_MUTATION_FAILED'
             )
