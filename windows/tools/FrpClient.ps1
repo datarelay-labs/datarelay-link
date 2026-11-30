@@ -551,6 +551,20 @@ function Show-FrpClientInfo {
     return 0
 }
 
+function Assert-FrpProjectUpdateStateCompatible {
+    # The candidate reader runs before any installed management file is
+    # replaced. A future schema or unreadable queue cannot be normalized by
+    # accident, including when upgrading a legacy installation.
+    if (Test-Path -LiteralPath (Get-FrpStatePath)) {
+        $null = Read-FrpClientState
+    }
+    $null = Get-FrpV24PendingDeletes
+    if ((Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) -or
+        (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath))) {
+        throw 'ERROR: RECOVERY_REQUIRED: finish the existing engine/configuration transaction before updating product management software.'
+    }
+}
+
 function Install-FrpProjectManagementFiles {
     param([Parameter(Mandatory = $true)][string]$SrcRoot)
     Initialize-FrpDirectories
@@ -760,6 +774,7 @@ function Invoke-FrpClientUpdate {
         $lifecycleTouched = $false
         $lifecycleWasPresent = $false
         try {
+            Assert-FrpProjectUpdateStateCompatible
             $beforeStatus = Get-FrpClientStatus
             $lifecycleWasPresent = $beforeStatus.LifecycleEnabled
             if ($lifecycleWasPresent -and -not (Test-FrpLifecycleTaskHealthy)) {

@@ -38,5 +38,37 @@ try {
             Assert-FrpEqual $hash (Get-FrpSha256HexOfFile -Path $path) 'future schema bytes preserved'
         }
     }
+    $clientText=Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1') -Raw
+    foreach ($fn in @('Assert-FrpProjectUpdateStateCompatible','Invoke-FrpClientUpdate')) {
+        $match=[regex]::Match($clientText,('(?ms)^function '+$fn+' \{.*?
+\}'))
+        Assert-FrpTrue $match.Success ('find '+$fn)
+        Invoke-Expression $match.Value
+    }
+    $script:FrpUpdateMode='project'
+    function Resolve-FrpProjectSourceRoot { return 'fixture-source' }
+    function Get-FrpClientStatus { throw 'unexpected installed runtime access' }
+    $script:mutations=0
+    function Install-FrpProjectManagementFiles { $script:mutations++; throw 'unexpected update' }
+    $state.schema_version=2
+    [IO.File]::WriteAllText($path,($state | ConvertTo-Json -Depth 8))
+    $hash=Get-FrpSha256HexOfFile -Path $path
+    Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'future state rejects product update'
+    Assert-FrpEqual $hash (Get-FrpSha256HexOfFile -Path $path) 'future state preserved'
+    $state.schema_version=1
+    [IO.File]::WriteAllText($path,($state | ConvertTo-Json -Depth 8))
+    $queue=Get-FrpV24PendingDeletePath
+    [IO.File]::WriteAllText($queue,'{"schema_version":2}')
+    Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'unknown delete queue rejects product update'
+    Assert-FrpEqual '{"schema_version":2}' ([IO.File]::ReadAllText($queue)) 'future queue preserved'
+    Remove-Item -LiteralPath $queue -Force
+    Set-Content -LiteralPath (Get-FrpEngineUpdateJournalPath) -Value '{"phase":"RECOVERY_REQUIRED"}'
+    Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'pending engine transaction rejects product update'
+    Assert-FrpEqual 0 $script:mutations 'no management file replacement'
+    Remove-Item -LiteralPath (Get-FrpEngineUpdateJournalPath) -Force
+    Add-FrpV24PendingDelete -Name ssh -ExpectedVersion @{id='fixture-publication';generation=3}
+    $hash=Get-FrpSha256HexOfFile -Path $queue
+    Assert-FrpProjectUpdateStateCompatible
+    Assert-FrpEqual $hash (Get-FrpSha256HexOfFile -Path $queue) 'compatible versioned queue preserved during preflight'
     Write-FrpTestPass 'test-state-schema-compatibility'
 } finally { Remove-FrpWindowsTestRoot }
