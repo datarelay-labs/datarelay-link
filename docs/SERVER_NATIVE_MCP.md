@@ -80,6 +80,8 @@ The combined setup reviews the active managed profile against its exact local fi
 
 ## Packaging and deployment
 
+The planned [Rust Native Universal MCP Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) replaces the Python public Bridge, not native execution policy or Agent/FRP. Keep the existing authority and executor contract, with one authorized internal dispatch path. The current Python source tests below remain applicable until equivalent native regression coverage and actual four-client parity are qualified; retire superseded entry points and rollout helpers only at the verified migration cutover.
+
 Implement in the existing Bridge, native executor, Agent execution path, shared authorization and public CLI/configuration code. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. A legacy rollout helper may remain for compatible historical artifacts only; it is not the target user configuration procedure.
 
 Use exact-HEAD, reviewed development qualification before rollout. Preserve TLS/OAuth, DB, audit, FRP, unrelated services and existing operator permissions. Back up changed configuration and runtime, verify artifact hashes, apply atomically or restore the previous effective state on failure; report incomplete rollback. No production deployment or permission change is authorized by this document. A current tool/platform denial is binding. Reconnection is required only for actual credential or host tool-discovery changes, not ordinary policy edits.
@@ -105,7 +107,7 @@ same-group cleanup, account/root opt-in, identity and live-policy denial.
 The public suite exercises authenticated HTTP `tools/list` and `tools/call`;
 internal handlers alone cannot establish discoverability or public dispatch.
 
-Source/loopback tests do not establish actual ChatGPT acceptance. After the
+Source/loopback tests do not establish actual ChatGPT acceptance or the planned Claude Web, Claude Code and Codex acceptance. After the
 qualified candidate is deployed, use the genuine existing Native MCP connection
 to demonstrate hostname/account, file CRUD, shell/argv, Git write/commit/push
 in a disposable repository, process input/output/stop, and the authorized
