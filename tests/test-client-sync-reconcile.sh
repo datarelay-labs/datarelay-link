@@ -143,6 +143,29 @@ PY
 
 export ROOT
 
+# Future or malformed schemas must not be rewritten by background reconcile.
+for version in 2 99 true 1.0 '"1"' null; do
+  write_state ''
+  python3 - "$TREE/etc/frp/client-state.json" "$version" <<'PYSTATE'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state["schema_version"] = json.loads(sys.argv[2])
+path.write_text(json.dumps(state))
+PYSTATE
+  cp "$TREE/etc/frp/client-state.json" "$WORKDIR/schema.before"
+  cp "$TREE/etc/frp/frpc.toml" "$WORKDIR/config.before"
+  export FRP_CLIENT_RECONCILE_REGISTRY_IDS='["ssh"]'
+  run_reconcile
+  unset FRP_CLIENT_RECONCILE_REGISTRY_IDS
+  [[ "$RECONCILE_RC" -ne 0 ]] || fail "unknown state schema accepted"
+  grep -q STATE_SCHEMA_UNSUPPORTED "$WORKDIR/reconcile.err" || fail "missing schema guidance"
+  cmp "$TREE/etc/frp/client-state.json" "$WORKDIR/schema.before" || fail "unknown state mutated"
+  cmp "$TREE/etc/frp/frpc.toml" "$WORKDIR/config.before" || fail "runtime config mutated"
+done
+pass "RECONCILE_UNKNOWN_STATE_SCHEMA_PRESERVED"
+
 # 1. successful reconcile (enabled service released)
 write_state ''
 export FRP_CLIENT_RECONCILE_REGISTRY_IDS='["ssh"]'

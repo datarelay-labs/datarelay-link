@@ -232,6 +232,25 @@ class FRPAuthenticatedReloadSecurityTests(unittest.TestCase):
 
 
 class RuntimeApplyRemoveTests(unittest.TestCase):
+    def test_unknown_client_state_schema_refuses_runtime_projection(self):
+        path = Path(self.tmp, "etc/frp/client-state.json")
+        toml = Path(self.tmp, "etc/frp/frpc.toml")
+        original = json.loads(path.read_text())
+        toml_before = toml.read_bytes()
+        for version in (2, 99, True, 1.0, "1", None):
+            with self.subTest(version=version):
+                state = dict(original, schema_version=version)
+                _write_json(path, state)
+                before = path.read_bytes()
+                with mock.patch.object(runtime, "_restart_frpc") as restart:
+                    result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("STATE_SCHEMA_UNSUPPORTED", result["error"])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(toml.read_bytes(), toml_before)
+                restart.assert_not_called()
+                self.assertEqual(runtime.load_client_state(self.tmp), {})
+
     def _populate_capacity_projection(self):
         # Distinct canonical services with a shared local target are sufficient
         # to expose projection work growth; no wall-clock/SLO assertion.
@@ -547,7 +566,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         _write_json(
             frp / "client-state.json",
             {
-                "schema_version": 2,
+                "schema_version": 1,
                 "allocator_url": "https://example:6099/enroll",
                 "frp_server": "203.0.113.9",
                 "frp_server_port": 443,
@@ -1079,7 +1098,7 @@ class OfflineRuntimeReconcileTests(unittest.TestCase):
         _write_json(
             frp / "client-state.json",
             {
-                "schema_version": 2,
+                "schema_version": 1,
                 "allocator_url": "https://example:6099/enroll",
                 "frp_server": "203.0.113.9",
                 "frp_server_port": 443,

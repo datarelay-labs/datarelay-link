@@ -199,6 +199,12 @@ inactive; file recovery is not evidence of live relay health. An active
 Agent with paused intent is inconsistent and requires review before update.
 
 
+The Unix Agent runtime projection rejects explicit unknown client-state
+schemas with `STATE_SCHEMA_UNSUPPORTED` before rewriting state or relay
+configuration. Preserve the file and use a compatible product; do not
+re-enroll to bypass a schema incompatibility. Historical unversioned Python
+projections remain readable.
+
 Linux/macOS product and engine updates validate role-specific and historical
 shared update journals before reading, adopting, overwriting or clearing
 them. Known schema-1 (including unversioned historical records) and schema-2

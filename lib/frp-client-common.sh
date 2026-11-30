@@ -2019,10 +2019,9 @@ try:
     data = json.loads(path.read_text(encoding='utf-8'))
 except Exception:
     raise SystemExit('ERROR: client-state.json is not valid JSON')
-if not isinstance(data, dict) or data.get('schema_version') != want:
+if not isinstance(data, dict) or type(data.get('schema_version')) is not int or data.get('schema_version') != want:
     raise SystemExit(
-        f'ERROR: unsupported client-state schema version {data.get("schema_version")!r}.\n'
-        'Re-enroll once with the current bootstrap installer to initialize Data Relay Link Agent management.'
+        'ERROR: RECOVERY_REQUIRED: STATE_SCHEMA_UNSUPPORTED: preserve client-state.json and use a compatible product.'
     )
 if not isinstance(data.get('services'), dict):
     raise SystemExit('ERROR: client-state.json services must be a map')
@@ -3302,6 +3301,10 @@ frp_client_reconcile_released_services() {
   FRP_RECONCILE_STATUS=NO_CHANGE
   path="$(frp_client_state_path)"
   [[ -f "$path" ]] || return 0
+  if ! frp_load_client_state "$path"; then
+    FRP_RECONCILE_STATUS=FAILURE
+    return 1
+  fi
 
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE:-}" == "1" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
@@ -4565,7 +4568,7 @@ try:
     data = json.loads(state_p.read_text(encoding='utf-8'))
 except Exception:
     raise SystemExit(2)
-if not isinstance(data, dict) or data.get('schema_version') != 1:
+if not isinstance(data, dict) or type(data.get('schema_version')) is not int or data.get('schema_version') != 1:
     raise SystemExit(2)
 services = data.get('services') or {}
 if not isinstance(services, dict):

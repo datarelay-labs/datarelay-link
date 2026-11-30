@@ -69,15 +69,30 @@ def _frpc_toml_path(root: Optional[str] = None) -> Path:
     return _base(root) / "etc/frp/frpc.toml"
 
 
-def load_client_state(root: Optional[str] = None) -> dict:
+def load_client_state(root: Optional[str] = None, *, strict: bool = False) -> dict:
     path = _client_state_path(root)
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, dict):
+            raise ValueError("state is not an object")
+        # Historical unversioned projections remain readable. The installed
+        # Agent writer and Doctor define schema 1; no explicit future version
+        # may be projected or advertised as verified by this reader.
+        if "schema_version" in data:
+            version = data["schema_version"]
+            if type(version) is not int or version != 1:
+                raise ValueError("unknown Agent state schema")
+        if "services" in data and not isinstance(data["services"], dict):
+            raise ValueError("services is not a map")
+        return data
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ControlPlaneError(
+                "RECOVERY_REQUIRED: STATE_SCHEMA_UNSUPPORTED: preserve client-state.json and use a compatible product"
+            ) from exc
         return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -781,7 +796,10 @@ def _apply_agent_runtime_serialized(
     if not runtime_should_apply():
         return {"ok": True, "skipped": True, "applied": [], "removed": [], "generation": 0}
 
-    state = load_client_state(root)
+    try:
+        state = load_client_state(root, strict=True)
+    except ControlPlaneError as exc:
+        return {"ok": False, "applied": [], "removed": [], "error": str(exc), "generation": 0}
     if not state:
         return {
             "ok": False,
