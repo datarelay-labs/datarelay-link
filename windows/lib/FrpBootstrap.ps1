@@ -440,8 +440,35 @@ No changes were applied.
     }
 }
 
+function Assert-FrpRuntimeReconcileJournalCompatible {
+    # A later product may have a different recovery protocol. Do not erase its
+    # start guard, reinterpret its phase, or change enrolled desired state.
+    $path = Get-FrpRuntimeReconcileJournalPath
+    try { $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    catch { throw 'ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: relay configuration journal cannot be inspected.' }
+    try {
+        Assert-FrpRecoveryPath -Path (Get-FrpStateDir) -Directory
+        Assert-FrpRecoveryPath -Path $path
+        if ($item.Length -gt 32768) { throw 'oversized journal' }
+        $j = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $j -or $j -isnot [pscustomobject] -or
+            ($j.schema_version -isnot [int] -and $j.schema_version -isnot [long]) -or
+            $j.schema_version -ne 1 -or $j.phase -cnotin @('CONFIG_PENDING','RECOVERY_REQUIRED')) {
+            throw 'unsupported journal'
+        }
+        if ((Test-FrpObjectHasProperty -Object $j -Name 'candidate_sha256') -and
+            ($j.candidate_sha256 -isnot [string] -or $j.candidate_sha256 -cnotmatch '^[0-9a-f]{64}$')) {
+            throw 'invalid journal digest'
+        }
+    } catch {
+        throw 'ERROR: RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED: preserve the relay configuration journal and use a compatible product or operator recovery.'
+    }
+}
+
 function Write-FrpRuntimeTransactionJournal {
     param([Parameter(Mandatory=$true)]$Journal, [switch]$Reconcile)
+    if ($Reconcile) { Assert-FrpRuntimeReconcileJournalCompatible }
     $path = if ($Reconcile) { Get-FrpRuntimeReconcileJournalPath } else { Get-FrpEngineUpdateJournalPath }
     $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {

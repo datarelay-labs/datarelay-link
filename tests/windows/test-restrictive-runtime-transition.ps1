@@ -69,5 +69,32 @@ try {
     Assert-FrpTrue ($config -notmatch 'remotePort = 6004|remotePort = 6005') 'conflict and pending intent absent from relay'
     Assert-FrpEqual 0 $script:events.Count 'paused reconciliation does not probe or launch'
     Assert-FrpTrue (-not $script:running) 'paused relay remains stopped'
+    # An older reader must not rewrite or clear an unknown transaction schema.
+    $journalPath=Get-FrpRuntimeReconcileJournalPath
+    foreach ($raw in @('{"schema_version":2,"phase":"CONFIG_PENDING"}',
+                       '{"schema_version":"1","phase":"CONFIG_PENDING"}',
+                       '{"schema_version":1,"phase":"FUTURE_PHASE"}',
+                       '{"schema_version":1,"phase":"CONFIG_PENDING","candidate_sha256":"invalid"}',
+                       'not-json')) {
+        [IO.File]::WriteAllText($journalPath,$raw)
+        Restrict-FrpFileAcl -Path $journalPath
+        $journalHash=Get-FrpSha256HexOfFile -Path $journalPath
+        $configHash=Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)
+        $script:events.Clear()
+        foreach ($operation in @(
+            { Update-FrpV24Runtime },
+            { Set-FrpV24ConfigPending },
+            { Invoke-FrpV24LifecycleSync },
+            { Write-FrpRuntimeTransactionJournal -Reconcile -Journal @{schema_version=1;phase='CONFIG_PENDING'} }
+        )) {
+            $failure=''
+            try { & $operation | Out-Null } catch { $failure=$_.Exception.Message }
+            Assert-FrpTrue ($failure -match 'RECOVERY_REQUIRED.*JOURNAL_SCHEMA_UNSUPPORTED') 'unknown journal refuses reconciliation and writes'
+            Assert-FrpEqual $journalHash (Get-FrpSha256HexOfFile -Path $journalPath) 'unknown journal bytes retained'
+            Assert-FrpEqual $configHash (Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)) 'relay configuration unchanged'
+            Assert-FrpEqual 0 $script:events.Count 'no runtime mutation'
+        }
+    }
+    Remove-Item -LiteralPath $journalPath -Force
     Write-FrpTestPass 'test-restrictive-runtime-transition'
 } finally { Remove-FrpWindowsTestRoot }

@@ -216,7 +216,11 @@ committing the changed configuration even if the replacement is blocked.
 If config generation or commit fails, the Agent retains the protected
 runtime-reconcile transaction marker and ordinary start/resume refuses stale
 configuration. The existing system synchronize operation reconciles desired
-state before clearing that marker. No automatic rollback may reactivate a
+state before clearing that marker. An unknown, malformed or untrusted
+runtime-reconcile journal blocks reconciliation, journal replacement and
+desired-state writes with `RECOVERY_REQUIRED: JOURNAL_SCHEMA_UNSUPPORTED`.
+Keep the original journal and use a compatible product or operator recovery;
+do not delete it to resume. No automatic rollback may reactivate a
 revoked service simply to restore availability.
 
 Windows Agents negotiate publication-version compare-and-set with compatible

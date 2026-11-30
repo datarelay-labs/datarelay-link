@@ -396,6 +396,7 @@ function Invoke-FrpV24LifecycleSync {
     if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
         throw 'ERROR: RECOVERY_REQUIRED: retry system update engine before background relay reconciliation.'
     }
+    Assert-FrpRuntimeReconcileJournalCompatible
     # A pending config commit cannot be satisfied by a status receipt from
     # the prior runtime. Reconcile actual desired configuration first.
     if (-not (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) -and
@@ -404,6 +405,7 @@ function Invoke-FrpV24LifecycleSync {
     return (Invoke-FrpV24Synchronize)
 }
 function Update-FrpV24Runtime {
+    Assert-FrpRuntimeReconcileJournalCompatible
     if (-not (Test-Path -LiteralPath (Get-FrpTomlPath))) {
         throw 'ERROR: frpc.toml is missing; cannot activate Remote Service runtime'
     }
@@ -787,6 +789,7 @@ function Assert-FrpV24EngineTransactionClear {
     if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
         throw 'ERROR: RECOVERY_REQUIRED: retry system update engine before changing relay configuration.'
     }
+    Assert-FrpRuntimeReconcileJournalCompatible
 }
 
 function Set-FrpV24ConfigPending {
