@@ -18,7 +18,7 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ### Planned follow-on (not implemented or released)
 
-- Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Retire obsolete Python public Server paths after actual four-client parity and state-preserving upgrade/rollback; preserve current Control Plane, Agent and relay contracts. This is not a new version or support claim.
+- Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). The candidate on draft PR #332 retires the obsolete Python public Server paths; acceptance still requires actual four-client parity and state-preserving upgrade/rollback evidence. Current Control Plane, Agent and relay contracts are preserved. This is not a new version or support claim.
 
 ## 2.4.0 — development target
 
