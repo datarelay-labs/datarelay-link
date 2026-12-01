@@ -201,3 +201,10 @@ system diagnostics
 ```
 
 Policy-test output and Remote Service runtime status should be read separately: authorization can be ALLOW while connectivity is DEGRADED.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Existing Agent-local lifecycle, ports and passthrough remain current. Future named publication is Server-owned metadata for same immutable service, not new Service Object/policy. Web, SSH helper, RD Gateway and registered TCP retain direct-path policy and target identity. Named activation/old listener closure explicit; no bare DNS-only SSH/RDP claim.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

@@ -5349,3 +5349,10 @@ runtime activation, verification, audit, and final state.
 ```
 
 This is the canonical CLI and AI-configuration behavior for Data Relay Link v2.4.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Current v2.4 freeze remains unchanged. Future UAG extends public command/role and ConfigurationBundle contracts: Server owns publication metadata, Agent owns target, same immutable IDs and policy. Freeze explicit grammar/schema before implementation; update all operator/AI surfaces together, UAG-R11/R14.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

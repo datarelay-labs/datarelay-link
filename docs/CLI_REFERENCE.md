@@ -629,3 +629,10 @@ implicit default-DENY-only policy model
 ```
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future named-service commands are NOT present or implied. UAG-01 freezes grammar/help/completion/roles/output before implementation. Preserve show managed-services fields/automation compatibility, Agent-local mutation, stable ports and public CLI; add safe discovery/export only when qualified.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

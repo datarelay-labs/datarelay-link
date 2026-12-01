@@ -677,3 +677,25 @@ weaken any global E2E/security/release requirement, or authorize release.
 PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
+
+<!-- UAG-20261201 -->
+## Unified Access Gateway (UAG) — required future feature
+
+**QUEUED_REQUIRED / NOT_STARTED**, P1, additive post-v2.4 feature release (version under VERSION_POLICY). Single execution queue [#184](https://github.com/datarelay-labs/datarelay-link/issues/184); existing P0/exclusive UI sequence intact. [Product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+
+All required in dependency order; no design-only closure:
+- [ ] UAG-01 ingress inventory/PoC, license review, numeric performance budget, threat model, migration, 443 coexistence; freeze actual CLI/schema/authority and test IDs.
+- [ ] UAG-02 persistent service registry/alias lifecycle.
+- [ ] UAG-03 DNS/TLS, imported/private trust, optional ACME renewal.
+- [ ] UAG-04 native Web passthrough and verified re-encryption.
+- [ ] UAG-05 named SSH with standard client/helper and host-key trust.
+- [ ] UAG-06 native RD Gateway and client compatibility.
+- [ ] UAG-07 authenticated registered-service TCP.
+- [ ] UAG-08 optional authenticated access portal.
+- [ ] UAG-09 browser SSH/RDP (optional deployment, required delivery).
+- [ ] UAG-10 verified cross-platform helper and native launch.
+- [ ] UAG-11 CLI/AI/MCP/portal and ConfigurationBundle parity.
+- [ ] UAG-12 reversible lifecycle, old endpoints and ingress preservation.
+- [ ] UAG-13 automated UAG-R01..R14, real client/traffic, CI, full release gates.
+
+Next eligible action: UAG-01 in isolated lab. Preserve active workers and production. Old browser terminal/RDP exclusions apply to current v2.4/existing UI, not this future feature.

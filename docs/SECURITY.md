@@ -542,3 +542,10 @@ Manual Enrollment Codes are likewise not reusable as fresh-install credentials a
 An AI Access Rule with destination managed-hosts:trusted matches only a current active managed endpoint linked to a trusted enrolled Agent. The rule includes future trusted Agent enrollments only when the operator explicitly selects this destination; no automatic authorization follows OAuth. Native server:self, unknown endpoints, unrelated Network Objects and untrusted or inactive hosts are excluded. All rule permission, path, Identity and target OS boundaries still apply. Existing named groups remain separate.
 
 Managed Host Group AI Access uses the current authoritative server inventory and a stable group ID, not a Network Group or a mutable name. Only active trusted managed endpoints whose client IDs are current members qualify. Group membership changes change the applicable access; review group membership as a security operation. Missing/corrupt inventory, deleted group, and revoked or removed hosts fail closed for the group rule. Recreating a group with the same name does not restore a prior rule. ConfigurationBundle exports the immutable group selector; the group must exist at import. Existing identity, permission, path and target OS checks still apply.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Named access is not a new authority. Same effective Remote Access policy and trusted original peer before every forward; Internet/AI stay separate. Reject spoofed forwarding metadata, unknown/mismatched routes and arbitrary CONNECT. Bind policy to route revision; isolate portal/browser sessions and credentials, preserve target trust and explicit gateway auth. Define active-session revocation policy and test it. UAG-R02/R04/R05/R09/R10/R12 mandatory.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

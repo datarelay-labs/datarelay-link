@@ -292,3 +292,10 @@ Environment: `FRP_DEPLOYMENT_MODE=direct|single443`,
 Internal backend ports can be overridden with the existing
 `FRP_CONTROL_LISTEN_PORT` and `FRP_ALLOCATOR_LISTEN_PORT` variables.
 The WebSocket path is not an installer setting.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Current Direct and single443 unchanged; documented baseline port pool is not a new restriction on configured pools. UAG adds one configured TLS/443 entry only after topology qualification. Preserve allocator, FRP/WSS, bootstrap, MCP/OAuth, management and third-party vhosts; no listener takeover/default-cert fallback. Preflight SNI/ALPN/Host, trusted peer and certificate ownership; UAG-R01/R02/R05/R12.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

@@ -1249,3 +1249,10 @@ A foundation change requires an explicit architecture decision before implementa
 ## 52. Documentation authority
 
 Use `DOCUMENTATION_INDEX.md` for the current document map. For the target AI onboarding flow use `AI_ACCESS_MCP.md`. Historical migration decisions and replaced specifications live in Git history; current database migration and release qualification remain governed by `UPGRADE.md`, `VERSION_POLICY.md`, `RELEASE_CHECKLIST.md`, and `RELEASE_VALIDATION.md`.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Use existing SQLite authority, immutable Host/Service IDs, revisioned runtime snapshots and Agent ownership. No shadow registry, nontransactional dual writes, implicit alias reassignment or stale authorization fallback. Test crash/reconcile and migration under UAG-R03/R12.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

@@ -876,3 +876,27 @@ REAL_ARM_SYSTEMD=NOT_TESTED
 REAL_OPENSSL_1_0_2_TLS_ENROLLMENT=NOT_TESTED
 ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 ```
+
+<!-- UAG-20261201 -->
+## UAG regression qualification contract (future release)
+
+**Applicability:** first UAG candidate, every later affected change, and full qualification of any release containing UAG. Existing v2.4 inventories (116 Full User / 100 CLI-only) and active RUN_IDs unchanged. Before implementation map these requirements to explicit new scenario IDs and focused automated tests. This appendix is not execution or PASS. Retain exact HEAD, installed artifact digest, revision, commands, client versions, expected/observed outcome and audit correlation. Two exact-HEAD full Real E2E passes remain required.
+
+| ID | Required regression / acceptance evidence |
+|---|---|
+| UAG-R01 | Upgrade legacy Direct and single443 with UAG disabled: actual SSH, RDP, HTTPS, Custom/Fixed TCP, IP fallback, reserved port/identity and policies unchanged. |
+| UAG-R02 | Concurrent named Web/SSH/RDP/TCP, FRP/WSS, allocator, eight-character Zero-Touch, MCP/OAuth/discovery and external vhost traffic; actual SAN/issuer/route. Unknown SNI/Host/ALPN, mismatch, reserved paths, no-SNI/ECH and malformed traffic cannot fall through to management/another target. |
+| UAG-R03 | Alias collision/case/IDNA/length/reserved names, concurrent edit, target edit, rename/disable/enable/revoke/release, offline reconnect, stale cache and alias reuse; no cross-service routing or reservation loss. |
+| UAG-R04 | Effective Remote Access allow/deny for each direct/named transport, IPv4/IPv6 where supported, forged forwarding/PROXY metadata, NAT/trusted proxy, unknown source, stale policy, policy change/revocation during sessions; no loopback/alternate-port bypass. Independent Internet/AI Access. |
+| UAG-R05 | Wildcard/delegated/private DNS; SAN one-label/base hostname, wrong/expired cert, ACME renewal failure, atomic reload, custom CA, backend hostname verification/pin; external vhost certs unchanged; no insecure fallback. |
+| UAG-R06 | Actual HTTPS passthrough and re-encryption, WebSocket, streaming/large transfer, redirects, cookie/origin isolation, backend TLS failure, cross-service Host/authority tampering. |
+| UAG-R07 | Real native SSH helper/config, legacy direct connection, target credentials, stable host-key alias, changed key denied, user config preserved, reconnect and real file/command transport where supported. |
+| UAG-R08 | Real native RD Gateway on supported client OS/version, valid/invalid gateway and target credentials, target allow/deny, TCP-only fallback, reconnect, generated config; distinguish unsupported clients/UDP. |
+| UAG-R09 | Actual bidirectional TCP, arbitrary CONNECT host/port and SSRF denied, loopback bridge, concurrency/timeout/cancellation; half-close qualified only if claimed. |
+| UAG-R10 | Portal visibility vs connection authority, roles/session expiry, browser SSH/RDP origin/CSRF/session isolation, clipboard/file policy, no credential leakage; helper integrity/install/update/removal preserving user files, no shell injection. |
+| UAG-R11 | CLI/AI/portal parity, safe export/import/config test/diff/apply, stale/denied/unknown alias; MCP retains AI Identity/per-call authority; no human credential export. |
+| UAG-R12 | Reboot, failed validation/reload, crash between DB/runtime publish, upgrade/rollback, backup/restore, renew, DNS outage, external nginx ownership/bytes; recover validated routes without resurrecting revoked permission. Explicit closure of old listener and verified denial; rollback restores intended service. |
+| UAG-R13 | Baseline vs candidate latency/throughput, long sessions, slow peers, bounded buffers/concurrency, resource exhaustion, concurrent transport/control and existing 3600-second soak where applicable. Define numeric budgets before implementation, same topology/load, fix material regressions. |
+| UAG-R14 | Existing public CLI/AI and applicable old scenarios intact; exact-HEAD CI, actual installed user journeys and security/review findings closed. Disabled-feature evidence cannot substitute for enabled acceptance. |
+
+Automate failure/lifecycle checks R02–R12 before enabling default. Actual app/client evidence for each supported protocol; fixture, TCP connect or HTTP status alone is not acceptance. Never relabel old-source evidence.
