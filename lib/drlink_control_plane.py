@@ -413,8 +413,12 @@ class ControlPlane:
         conn: Optional[sqlite3.Connection] = None,
         *,
         read_only: bool = False,
+        expiry_relay: Optional[str] = None,
     ):
         self.root = root
+        # Unprivileged enforcement points cannot write the Control DB; they hand the first observation of a
+        # lapsed Rule to the root relay at this socket path instead (see drlink_expiry_relay).
+        self._expiry_relay = expiry_relay
         # Resolve the live DB once: db_path() probes several host marker files and used to run three times
         # per request plane (db_file, runtime_dir, read-only connect). runtime_dir() is db_path().parent/runtime.
         self.db_file = db_path(root)
@@ -778,6 +782,24 @@ class ControlPlane:
         alt = self.evaluate_internet_access(*args, candidate_ips=candidate_ips, _ignore_expiry=True)
         return self._record_lapsed_winner("internet", alt)
 
+    def record_rule_expiry_observed_if_lapsed(self, plane: str, rule_name: str, expires_at: str) -> bool:
+        """Relay entry point: record only if this exact Rule is enabled and its stored expiry has passed.
+
+        The caller is not trusted, so the Rule is re-read here instead of believing the request.
+        """
+        family = {"remote-access": "remote", "internet-access": "internet"}.get(str(plane))
+        if family is None:
+            return False
+        row = self.conn.execute(
+            "SELECT * FROM policy_rules WHERE plane = ? AND name = ? COLLATE NOCASE", (family, str(rule_name))
+        ).fetchone()
+        stored = _rule_expiry.row_expires_at(row) if row is not None else None
+        if row is None or not row["enabled"] or stored is None or stored != str(expires_at):
+            return False
+        if not _rule_expiry.is_expired(stored):
+            return False
+        return self.record_rule_expiry_observed(str(plane), row["name"], stored)
+
     def record_rule_expiry_observed(self, plane: str, rule_name: str, expires_at: str, *, commit: bool = True) -> bool:
         """Audit, once per (plane, rule, expiry instant), that an expired Rule was observed.
 
@@ -793,6 +815,10 @@ class ControlPlane:
                 (str(plane), str(rule_name), str(expires_at)),
             ).fetchone():
                 return False
+            if self._expiry_relay:
+                import drlink_expiry_relay
+
+                return drlink_expiry_relay.observe(self._expiry_relay, plane, rule_name, expires_at)
             writer = ControlPlane(self.root)
             try:
                 return writer.record_rule_expiry_observed(plane, rule_name, expires_at, commit=commit)

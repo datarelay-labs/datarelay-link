@@ -60,6 +60,7 @@ files=[
  'lib/drlink_mgmt_sync.py',
  'lib/drlink_v24.py',
  'lib/drlink_rule_expiry.py',
+ 'lib/drlink_expiry_relay.py',
  'lib/drlink_service_diagnosis.py',
  'lib/drlink_v24_bundle.py',
  'lib/drlink_v24_cli.py',

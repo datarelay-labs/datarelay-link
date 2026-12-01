@@ -166,6 +166,21 @@ def cached_generation_status(plane: ControlPlane, plane_name: str, validated_rev
     return generation_status(plane, plane_name, validated_revision=validated_revision)
 
 
+def _expiry_relay_for(root: Optional[str]) -> Optional[str]:
+    """Relay socket for an enforcement process that cannot write the Control DB (the egress account).
+
+    Root services (drlink-access, the MCP Bridge) can write the DB and record the observation themselves.
+    """
+    try:
+        if os.access(db_path(root), os.W_OK):
+            return None
+    except OSError:
+        return None
+    import drlink_expiry_relay
+
+    return drlink_expiry_relay.socket_path(root)
+
+
 def _observe_lapsed(observe) -> None:
     """Best effort: audit that a denial came from an expired Rule; never alters the decision."""
     try:
@@ -885,7 +900,7 @@ class ControlPlaneCache:
                     # Explicit RO avoids SQLite's RW -> RO fallback under a
                     # hardened service mount, whose unmatched deferred-close
                     # descriptors accumulate beside this long-lived plane.
-                    self.plane = ControlPlane(root, read_only=True)
+                    self.plane = ControlPlane(root, read_only=True, expiry_relay=_expiry_relay_for(root))
                     self.db_identity = identity
                 fp = self._fingerprint(self.plane)
                 if not force and fp == self.fingerprint and self.load_error is None:
@@ -931,7 +946,7 @@ class ControlPlaneCache:
         _ISOLATED_CONN_LOCK.acquire()
         conn = None
         try:
-            plane = ControlPlane(root, read_only=True)
+            plane = ControlPlane(root, read_only=True, expiry_relay=_expiry_relay_for(root))
             conn = plane.conn
             # Pin the request snapshot before checking its generation. A
             # concurrent healthy commit is not an authorization failure merely

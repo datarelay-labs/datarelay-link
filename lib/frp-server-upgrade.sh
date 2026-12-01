@@ -15,6 +15,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_control_db.py
   drlink_control_plane.py
   drlink_rule_expiry.py
+  drlink_expiry_relay.py
   drlink_mgmt_sync.py
   drlink_upgrade_reconcile.py
   drlink_qualified_artifacts.py
@@ -35,6 +36,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_control_db.py
   drlink_control_plane.py
   drlink_rule_expiry.py
+  drlink_expiry_relay.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
