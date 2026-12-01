@@ -139,6 +139,7 @@ python3 tests/test-short-url-qualified-provenance.py
 python3 tests/test-short-url-derived-installer.py
 python3 tests/test-legacy-backup-migration.py
 python3 tests/test-egress-runtime-no-list-permission.py
+python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py
