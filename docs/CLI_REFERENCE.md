@@ -630,7 +630,7 @@ implicit default-DENY-only policy model
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
 
-<!-- SDC-20261201 -->
-## Future SDC discovery/export (not implemented)
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export (planned)
 
-Extend existing managed-services read-only inventory; keep current command grammar and unfiltered output until the future contract is qualified. Search and copy actual endpoints; SSH export only OpenSSH, Termius, PuTTY. No new commands claimed working. [SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
+[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) will provide read-only export of existing SSH service profiles for OpenSSH, Termius and PuTTY. Exact additive CLI grammar will be defined before implementation. Existing commands remain unchanged.

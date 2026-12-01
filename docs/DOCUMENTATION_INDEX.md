@@ -151,7 +151,7 @@ CLI와 AI 지원 명령 전수 감사
 
 CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. AI-only requests execute `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`. FULL_USER_E2E remains responsible for live state-changing journeys.
 
-<!-- SDC-20261201 -->
-## Future SDC references
+<!-- CONFIG_EXPORT_20261201 -->
+## Planned SSH Config Export
 
-[SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [versioned roadmap](DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release). Future design only. Prior UAG gateway proposal withdrawn.
+[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned); [roadmap](DATA_RELAY_ROADMAP.md#ssh-config-export); [qualification criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).

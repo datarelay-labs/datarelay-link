@@ -877,20 +877,17 @@ REAL_OPENSSL_1_0_2_TLS_ENROLLMENT=NOT_TESTED
 ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 ```
 
-<!-- SDC-20261201 -->
-## SDC regression qualification contract (future release)
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export qualification
 
-Only applies to candidates implementing SDC and later affected changes. Preserve existing 116 Full User / 100 CLI-only IDs, active runs and release gates. Before implementation assign new scenario IDs and test cases without altering existing requirements. Record exact Source HEAD, installed artifact/client versions, actual imports/connections and outcomes. No fixtures or synthetic endpoint observations substituted for user acceptance.
+Applies to candidates implementing SSH Config Export. Retain existing release gates, scenario IDs and active runs; assign additional test cases before implementation.
 
 | ID | Required evidence |
 |---|---|
-| SDC-R01 | Unfiltered managed-services output/order/automation, existing CLI/help/role and endpoint semantics unchanged; no new listeners, DNS/TLS, policy, identity, schema or port allocation effects. Real old-path SSH/HTTPS/RDP/TCP continue to work. |
-| SDC-R02 | Search/filter/group/completion for host/service/group/protocol/port/status; case/Unicode, duplicate names, empty and ambiguous results, stale/degraded state; one authoritative snapshot, no fabricated endpoints. |
-| SDC-R03 | Accurate copyable SSH/HTTP(S)/generic endpoint details, safe formatting/explicit username, IPv4/IPv6/hostname when supported; no unvalidated scheme or shell execution. |
-| SDC-R04 | Real OpenSSH standalone config Include and SSH to actual registered target; stable unique aliases, no clobber of user config/known_hosts or disabled host-key checks; reject unsafe input and stale identity assumptions. |
-| SDC-R05 | Actual supported Termius import and SSH, correct endpoint/port/group where supported; reimport, collision handling, quoting, Unicode and CSV injection tests. Document supported versions/limitations rather than guessing. |
-| SDC-R06 | Actual Windows PuTTY Saved Sessions import and SSH; deterministic names, escaping, repeat import and preview collision behavior; unrelated registry keys/sessions unchanged; no automatic registry write/delete or credential content. |
-| SDC-R07 | All/selected group exports only authorized eligible SSH services, immutable IDs drive uniqueness, no port-22 heuristic; deny/omit released/disabled/unresolved entries, warn stale/degraded and refresh after endpoint reuse; no password, private key, token or unauthorized inventory exposure. |
-| SDC-R08 | CLI and existing eligible Web/AI discovery parity, exact-HEAD automated tests/review and applicable real user scenarios; no change to current ACL, Agent authority, bootstrap/MCP, ingress, upgrade or relay. Retain all existing required full release gates. |
+| CEX-R01 | Export all eligible or existing group SSH services using actual allocated endpoint, authorized inventory and consistent snapshot; deterministic unique names; exclude released/disabled/unresolved records and correctly report stale/degraded status. |
+| CEX-R02 | Actual OpenSSH config import/Include and authorized SSH connection; user config and host-key checks preserved. |
+| CEX-R03 | Actual supported Termius import and authorized SSH connection; supported versions, format, duplicate/reimport behavior and field escaping verified. |
+| CEX-R04 | Actual supported PuTTY Saved Sessions import and authorized SSH connection; verify naming/collision/reimport and preserve unrelated settings. |
+| CEX-R05 | Reject malicious names/fields, unsafe directives, CSV formula/control character and registry injection; no secrets, automatic import or overwrite; read-only product state and existing CLI/access behavior preserved. Exact-HEAD CI, review, Surface Reconciliation and applicable Full User E2E required. |
 
-Do not mark an import adapter accepted from file generation alone; real import and real authorized SSH connection are required for each of the three target clients. Unsupported versions and repeat-import limitations are disclosed. No additional client exports or transport subsystem.
+File generation alone is not client acceptance; record actual supported client versions, import and SSH results. Unexecuted tests are not PASS.

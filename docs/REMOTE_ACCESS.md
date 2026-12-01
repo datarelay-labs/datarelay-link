@@ -201,8 +201,3 @@ system diagnostics
 ```
 
 Policy-test output and Remote Service runtime status should be read separately: authorization can be ALLOW while connectivity is DEGRADED.
-
-<!-- SDC-20261201 -->
-## Future SDC access convenience (not implemented)
-
-Discovery and connection profile export use existing endpoints and Remote Access enforcement; do not create or change routes, policies, listeners, ports or target credentials. Existing Agent-local mutation remains unchanged. [SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

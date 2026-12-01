@@ -678,18 +678,15 @@ PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
 
-<!-- SDC-20261201 -->
-## Service Discovery & Connection Catalog (SDC) — required future feature
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export
 
-**QUEUED_REQUIRED / NOT_STARTED**, P1, additive future feature, version under VERSION_POLICY. Replaces the withdrawn UAG proposal; no competing backlog. Existing P0/exclusive UI and release gates unchanged. [Canonical queue #184](https://github.com/datarelay-labs/datarelay-link/issues/184). [Product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
+**QUEUED_REQUIRED / NOT_STARTED.** [Execution queue #184](https://github.com/datarelay-labs/datarelay-link/issues/184). Preserve current project priorities and acceptance requirements.
 
-- [ ] SDC-01 existing inventory search/filter.
-- [ ] SDC-02 group reuse and completion/disambiguation.
-- [ ] SDC-03 accurate connection information and copyable commands/URLs.
-- [ ] SDC-04 existing authorized CLI/eligible Web inventory catalog, no new portal/listener.
-- [ ] SDC-05 OpenSSH config export.
-- [ ] SDC-06 Termius supported import export (CSV candidate, actual validation).
-- [ ] SDC-07 PuTTY Saved Sessions export (.reg candidate, actual validation).
-- [ ] SDC-08 deterministic/actual client import and SSH tests, safe repeat import, exact-HEAD CI, Surface Reconciliation and applicable Full User E2E; no design-only closure.
+- [ ] CEX-01 — Implement read-only SSH Config Export from existing Managed Services, all eligible or existing group; freeze exact CLI grammar and verify supported client import formats.
+- [ ] CEX-02 — OpenSSH config export.
+- [ ] CEX-03 — Termius profile export.
+- [ ] CEX-04 — PuTTY Saved Sessions export.
+- [ ] CEX-05 — Validate safe deterministic output, actual client import/reimport and SSH connections, unchanged existing product behavior, exact-HEAD CI and applicable user acceptance.
 
-Next eligible action: inventory/CLI audit, verify actual three-client import formats and supported versions, freeze grammar and test cases. No other client export formats. Keep existing FRP, ports, DNS/TLS and policies intact.
+[Product contract](PRODUCT_MASTER.md#29-ssh-config-export-planned) · [Regression criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).

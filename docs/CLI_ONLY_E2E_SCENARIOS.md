@@ -2369,8 +2369,3 @@ Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 
 Refer to docs/CLI_ONLY_E2E_BLOCKER_AUDIT.md for a per-contract assessment of
 real prerequisites versus artificial test-start restrictions.
-
-<!-- SDC-20261201 -->
-## Future SDC applicability (not implemented)
-
-Add non-AI SDC search/export/import/SSH scenarios when the feature is implemented. Keep all current 100 IDs and test profile unchanged until then; actual three-client imports must be observed. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

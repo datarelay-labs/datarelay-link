@@ -5350,7 +5350,7 @@ runtime activation, verification, audit, and final state.
 
 This is the canonical CLI and AI-configuration behavior for Data Relay Link v2.4.
 
-<!-- SDC-20261201 -->
-## Future SDC extension boundary (not implemented)
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export (planned)
 
-The v2.4 freeze remains unchanged. SDC reuses the current Server read-only Managed Services inventory and group semantics, preserves Agent ownership and public ports, and adds only search/connection information and three SSH profile exports. Freeze exact additive grammar and output contracts before implementation, including authorized AI-assisted discovery; never invent commands or grant connectivity. [SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
+Future additive [SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) uses existing authorized Managed Services records and public endpoint assignments. Freeze exact command grammar and output before implementation; current CLI contract remains unchanged.

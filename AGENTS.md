@@ -88,8 +88,3 @@ The selected runtime performs implementation, deterministic testing, and termina
 `AI 지원 명령 전수 감사` → `docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.
-
-<!-- SDC-20261201 -->
-## Future SDC regression boundary
-
-Read the [SDC product contract](docs/PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature) and [regression matrix](docs/RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release) before implementing SDC. Preserve current CLI/endpoint/ACL contracts and active scenario IDs. Only OpenSSH, Termius and PuTTY SSH export; no UAG transport or proxy work. Future scope, not current functionality.

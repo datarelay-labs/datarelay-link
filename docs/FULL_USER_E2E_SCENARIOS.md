@@ -4385,8 +4385,3 @@ On a trigger, the minimum startup sequence is:
 ~~~
 
 No additional planning document, old audit document, historical evidence review, Cursor run, or human host-selection step is a prerequisite.
-
-<!-- SDC-20261201 -->
-## Future SDC applicability (not implemented)
-
-Before first SDC candidate add explicit scenario IDs for applicable SDC-R01..R08, including actual OpenSSH, Termius and PuTTY import and SSH traffic, collision/reimport and unchanged legacy access. Preserve all original 116 IDs and active RUN_IDs. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

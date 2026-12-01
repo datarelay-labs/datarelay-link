@@ -361,8 +361,3 @@ automatic firewall / DNS management
 **Data Relay Link is source available, not open source.**
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
-
-<!-- SDC-20261201 -->
-## Planned: Service Discovery & Connection Catalog
-
-Future convenience improvement: search existing endpoints and export SSH connection profiles for OpenSSH, Termius and PuTTY only. Existing ports, FRP and access policies remain unchanged; no additional DRLink client, proxy or gateway. [Roadmap](docs/DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature). Not a current feature.

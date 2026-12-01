@@ -504,8 +504,3 @@ automatic firewall / DNS management
 **Data Relay Link는 source available이며 open source가 아닙니다.**
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
-
-<!-- SDC-20261201 -->
-## 향후 개발: Service Discovery & Connection Catalog
-
-기존 서비스 검색 및 접속 정보 제공, OpenSSH·Termius·PuTTY의 SSH 접속 설정 파일 내보내기만 지원할 계획입니다. 기존 포트·FRP·접근 정책을 유지하고 별도의 DRLink 클라이언트, 프록시, 게이트웨이는 개발하지 않습니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature). 현재 지원 기능은 아닙니다.

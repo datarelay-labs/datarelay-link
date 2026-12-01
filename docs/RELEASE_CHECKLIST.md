@@ -533,7 +533,7 @@ BLOCKERS=
 
 `FINAL_STATUS=PASS` is invalid if any mandatory applicable gate lacks retained evidence.
 
-<!-- SDC-20261201 -->
-## Future SDC acceptance (not implemented)
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export (planned)
 
-Candidates including SDC require SDC-R01..R08, actual three-client import/connection evidence and existing release gates; no new transport subsystem. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
+For candidates implementing SSH Config Export, require CEX-R01..R05 and actual import/SSH connection evidence for OpenSSH, Termius and PuTTY. [qualification criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).
