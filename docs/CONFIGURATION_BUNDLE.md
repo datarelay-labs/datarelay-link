@@ -622,3 +622,10 @@ direct runtime JSON editing
 ## 24. Authority rule
 
 When this document conflicts with the current CLI/AI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG schema is additive/versioned; test/diff/apply/import/export retain unrelated fields and deny alias collisions, wrong role, stale refs and invalid cert/targets. Unknown schema is not silently ignored; secrets never exported. Preserve old bundle behavior and use atomic route/policy revision. UAG-R03/R11/R12.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

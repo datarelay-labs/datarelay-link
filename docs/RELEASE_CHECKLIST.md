@@ -532,3 +532,10 @@ BLOCKERS=
 ```
 
 `FINAL_STATUS=PASS` is invalid if any mandatory applicable gate lacks retained evidence.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** For candidates containing UAG, require all UAG-R01..R14 with exact-HEAD evidence, actual Web/SSH/RDP/TCP and legacy traffic, migration/rollback, third-party vhost/443 coexistence, security negatives and same-topology performance. Existing release gates remain mandatory. No check from design/fixtures; current v2.4 without UAG unaffected.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

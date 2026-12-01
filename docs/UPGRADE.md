@@ -207,3 +207,10 @@ Relay Engine is the pinned upstream `fatedier/frp` dependency.
 Stable publication requires the exact qualified HEAD, immutable tag, immutable artifacts, checksums, release manifest, release notes, and required E2E evidence.
 
 If product/dependency/generated release bytes change after final qualification, qualification must be repeated according to `RELEASE_CHECKLIST.md`.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG is additive, not a maintenance requirement. Preserve old reservations, immutable IDs, named registry, policy, cert/private CA, OAuth origin, user SSH/RDP config and operator-owned nginx files. Transactional validation, atomic reload, backup/restore and explicit old-listener closure; rollback and interrupted-upgrade tests UAG-R01/R03/R12. No restored revoked routes through stale cache.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

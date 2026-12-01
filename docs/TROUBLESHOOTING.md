@@ -281,3 +281,10 @@ application certificates
 ```
 
 Distinguish product failure from environment prerequisites before weakening product security.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG diagnostics distinguish DNS, SNI/Host/ALPN, cert/SAN, route readiness, ACL, trusted peer, backend reachability and application credentials. Report degraded/unknown truthfully; read-only diagnosis never mutates DNS, TLS, firewall or vhost. No disable-verification workaround; preserve original direct endpoint and recovery procedure.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

@@ -236,3 +236,10 @@ uninstall/reinstall where required by the release gate
 ```
 
 Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualification.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG setup optional/reversible; upgrade or clean install with disabled UAG preserves existing roles, enrollment and endpoints. One-time wildcard/delegated DNS, cert import/private CA or optional ACME; no silent external changes. Preflight occupied 443 and preserve foreign vhosts. Verify actual legacy/new traffic and bootstrap before activation.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
