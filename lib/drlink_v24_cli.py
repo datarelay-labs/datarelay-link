@@ -660,6 +660,14 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         ):
             sys.stdout.write("  %s\n" % m["name"])
         return 0
+    if res == "ssh-config":
+        _require_server(plane, "SSH Config Export")
+        import drlink_ssh_config_export as _cex
+        try:
+            _cex_host = _public_endpoint_host(plane)
+        except _scfg.ConfigError:
+            _cex_host = "unconfigured"
+        return _cex.run_show(plane, rest, _cex_host)
     if res == "managed-services":
         _require_server(plane, "Managed Services")
         if len(rest) != 1:

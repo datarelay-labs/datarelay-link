@@ -1551,6 +1551,15 @@ def domain_help(topic, role):
                 "  show managed-services\n\n"
                 "List all Server port mappings with host, service, target and status.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
+    if topic == "ssh-config":
+        if not server:
+            return "SSH Config Export is available on a Data Relay Link server.\n"
+        return ("SSH Config Export\n=================\n\n"
+                "  show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]\n\n"
+                "Read-only. Prints SSH connection profiles for existing SSH Managed Services to standard\n"
+                "output (omitted services are listed on standard error). Redirect it to a file, then import it\n"
+                "yourself in the client. Nothing is imported or overwritten, and no secrets or host-key\n"
+                "settings are included. Re-run it after endpoint changes.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
             return (
@@ -2835,6 +2844,7 @@ COMPLETION_DOMAIN_GROUPS = (
         (
             "managed-hosts",
             "managed-services",
+            "ssh-config",
             "managed-host",
             "clients",
             "client",

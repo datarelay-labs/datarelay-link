@@ -54,6 +54,7 @@ show status
 
 show managed-hosts
 show managed-services
+show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses

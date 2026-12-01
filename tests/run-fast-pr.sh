@@ -56,6 +56,12 @@ python3 tests/test-worktree-audit.py
 bash tests/test-server-install-config.sh
 ./tests/test-cli-catalog-parity.sh
 python3 tests/test-public-cli-grammar-parity.py
+# SSH Config Export (OpenSSH/Termius/PuTTY): unit contract + real ssh/sshd qualification.
+# The live test reports NOT_RUN (exit 0) only when ssh/sshd/ssh-keygen are absent.
+python3 -I tests/test-ssh-config-export.py
+python3 tests/test-ssh-config-export-openssh-live.py
+# Real PuTTY (reg import + plink) runs on Windows CI; elsewhere it prints NOT_RUN.
+python3 tests/test-ssh-config-export-putty-windows.py
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-managed-host-liveness.py
