@@ -88,3 +88,10 @@ The selected runtime performs implementation, deterministic testing, and termina
 `AI 지원 명령 전수 감사` → `docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.
+
+<!-- UAG-20261201 -->
+## Future UAG regression boundary (2026-12-01)
+
+**Planned / not implemented; current scope unchanged.** For future UAG or any change to its ingress, routing, policy, TLS, service registry, installation or upgrade boundaries, read the product contract and regression matrix before implementation. Preserve current v2.4 and active-run contracts; map applicable UAG-R01..R14 to deterministic regressions and real-user scenarios before enabled-feature acceptance. Do not remove existing scenario IDs, weaken original-peer ACL or overwrite operator-owned ingress. A docs-only change is not runtime qualification.
+
+Authority: [UAG product contract](docs/PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](docs/RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

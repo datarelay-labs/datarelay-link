@@ -79,3 +79,10 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 4. Post-run owner-selected implementer bugs/rollback cleanup, preserve unrelated product services and protected backups. Never touch DRLink v3 host/linux114, DP OS upgrade, physical Mac exclusions, management SSH/tunnels, or other developers' worktrees.
 
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
+
+<!-- UAG-20261201 -->
+## Future UAG regression boundary (2026-12-01)
+
+**Planned / not implemented; current scope unchanged.** For a future UAG candidate, register the applicable scenario extensions and baseline before the first run; use actual user/client journeys and isolated topology with simultaneous legacy/new traffic. Apply existing finding accumulation, targeted regression, exact-HEAD and full confirmation rules; never transfer a legacy-path PASS to a new named path.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

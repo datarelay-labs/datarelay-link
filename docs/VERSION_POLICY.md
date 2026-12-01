@@ -406,3 +406,10 @@ Before qualifying the v2.4.0 candidate (exact-SHA development, or an optional pr
 [ ] all product/runtime features implemented
 [ ] release manifest reflects actual candidate bytes
 ```
+
+<!-- UAG-20261201 -->
+## Future UAG regression boundary (2026-12-01)
+
+**Planned / not implemented; current scope unchanged.** UAG is a future feature, not a v2.4 maintenance requirement. Preserve existing supported public contracts through a tested reversible migration; choose version by actual compatibility impact (MINOR only if backward-compatible, otherwise MAJOR). No future version or planned endpoint is advertised as released.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
