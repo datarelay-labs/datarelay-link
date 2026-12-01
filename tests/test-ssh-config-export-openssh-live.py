@@ -131,6 +131,16 @@ try:
     check("OPENSSH_HOST_KEY_CHECK_NOT_DISABLED", fields.get("stricthostkeychecking") in ("ask", None)
           and "userknownhostsfile" in fields)
 
+    # Termius imports an ssh_config file; the real ssh parser must resolve the
+    # exact same endpoint from the Termius export.
+    termius_conf = tmp / "termius_ssh_config"
+    termius_conf.write_text(export("termius"))
+    tg = run([SSH, "-F", str(termius_conf), "-G", "alpha-ssh"])
+    tfields = dict(line.split(" ", 1) for line in tg.stdout.splitlines() if " " in line)
+    check("TERMIUS_SSH_CONFIG_PARSED_BY_REAL_SSH",
+          tg.returncode == 0 and tfields.get("hostname") == "127.0.0.1"
+          and tfields.get("port") == str(port) and tfields.get("user") == user, tg.stderr + tg.stdout[:200])
+
     strict = run([SSH, "-F", str(user_conf), "-o", "BatchMode=yes", "alpha-ssh", "echo", "CEX_OK"])
     check("OPENSSH_UNKNOWN_HOST_KEY_STILL_REJECTED",
           strict.returncode != 0 and "Host key verification failed" in strict.stderr and not known.exists()

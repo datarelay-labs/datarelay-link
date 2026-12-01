@@ -634,4 +634,4 @@ Use the Network/Service/Permission Object model, AI Identity, Remote Service, an
 <!-- CONFIG_EXPORT_20261201 -->
 ## SSH Config Export (planned)
 
-[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) will provide read-only export of existing SSH service profiles for OpenSSH, Termius and PuTTY. Exact additive CLI grammar will be defined before implementation. Existing commands remain unchanged.
+[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) provides read-only export of existing SSH service profiles: `show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]` (Server only). OpenSSH and Termius output is ssh_config text (`Host`, `HostName`, `Port`, optional `User`); PuTTY output is a Saved Sessions `.reg` file. Profile text goes to standard output and omission notes to standard error (prefixed `# `); nothing is imported or overwritten. Import yourself: OpenSSH via `Include`, Termius via Hosts > New Host > Import (ssh_config file), PuTTY via `reg import`. Existing commands remain unchanged.

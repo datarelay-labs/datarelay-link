@@ -1,7 +1,8 @@
 name: ssh-config-export-clients
 # Real-client qualification for SSH Config Export (roadmap #184 CEX-01..05).
-# OpenSSH: real sshd + real ssh on Linux. PuTTY: real reg import + real plink on Windows.
-# Termius has no headless import path; it stays NOT_RUN and is recorded as such.
+# OpenSSH: real sshd + real ssh on Linux. PuTTY: real reg import + real plink on Windows against a
+# temporary real SSH server (authentication and command execution).
+# Termius imports an ssh_config file through its GUI; that import is a user test and stays NOT_RUN here.
 on:
   pull_request:
     paths:
@@ -68,7 +69,10 @@ jobs:
           $plink = (Get-Command plink.exe -ErrorAction Stop).Source
           Write-Host "plink resolved to $plink"
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $plink)
-      - name: Real PuTTY reg import and plink connection
+      - name: Install temporary SSH server library
+        shell: bash
+        run: python -m pip install 'asyncssh>=2.14,<3'
+      - name: Real PuTTY reg import, plink authentication and command execution
         shell: bash
         run: |
           set -euo pipefail

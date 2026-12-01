@@ -7,7 +7,6 @@ collected separately by tests/test-ssh-config-export-openssh-live.py and tests/t
 """
 from __future__ import annotations
 
-import csv
 import io
 import re
 import sys
@@ -213,21 +212,31 @@ class RenderTests(unittest.TestCase):
                 continue
             self.assertRegex(s, r"^(Host|HostName|Port|User) \S+$")
 
-    def test_termius_csv_round_trips_and_has_no_secret_columns(self):
-        text = cex.render("termius", snapshot(ep(), ep(profile="db01-ssh", label="db01", port=22002)), user="alice")
-        rows = list(csv.reader(io.StringIO(text)))
-        self.assertEqual(rows[0], list(cex.TERMIUS_HEADER))
-        self.assertEqual(len(rows), 3)
-        idx = {name: i for i, name in enumerate(rows[0])}
-        self.assertEqual(rows[1][idx["Label"]], "web01-ssh")
-        self.assertEqual(rows[1][idx["Hostname/IP"]], HOST)
-        self.assertEqual(rows[1][idx["Port"]], "22001")
-        self.assertEqual(rows[1][idx["Username"]], "alice")
-        self.assertEqual(rows[1][idx["Protocol"]], "ssh")
-        self.assertEqual(rows[1][idx["Password"]], "")
-        for row in rows[1:]:
-            for cell in row:
-                self.assertFalse(cell[:1] in ("=", "+", "-", "@", "\t", "\r"), repr(cell))
+    def test_termius_uses_documented_ssh_config_import_not_csv(self):
+        snap = snapshot(ep(), ep(profile="db01-ssh", label="db01", port=22002))
+        text = cex.render("termius", snap, user="alice")
+        # Termius documents importing an ssh_config file (Hosts > New Host > Import).
+        self.assertIn("Hosts > New Host > Import", text)
+        self.assertNotIn("Hostname/IP", text)
+        self.assertFalse(hasattr(cex, "TERMIUS_HEADER"))
+        for stanza in ("Host web01-ssh\n    HostName %s\n    Port 22001\n    User alice\n" % HOST,
+                       "Host db01-ssh\n    HostName %s\n    Port 22002\n    User alice\n" % HOST):
+            self.assertIn(stanza, text)
+
+    def test_termius_stanzas_match_openssh_and_carry_only_safe_directives(self):
+        snap = snapshot(ep(), ep(profile="db01-ssh", port=22002, status="DEGRADED"))
+        def body(t):
+            return [l for l in t.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual(body(cex.render("termius", snap, user="bob")),
+                         body(cex.render("openssh", snap, user="bob")))
+        text = cex.render("termius", snap, user="bob")
+        for line in body(text):
+            self.assertRegex(line.strip(), r"^(Host|HostName|Port|User) \S+$")
+        lowered = text.lower()
+        for forbidden in ("stricthostkeychecking", "userknownhostsfile", "proxycommand",
+                          "identityfile", "password", "localcommand"):
+            self.assertNotIn(forbidden, lowered)
+        self.assertRegex(text, r"(?m)^# .*db01-ssh.*DEGRADED")
 
     def test_putty_reg_is_importable_session_only(self):
         text = cex.render("putty", snapshot(ep(), ep(profile="db01-ssh", port=22002)), user="alice")

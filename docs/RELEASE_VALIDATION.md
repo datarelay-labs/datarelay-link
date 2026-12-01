@@ -898,6 +898,6 @@ File generation alone is not client acceptance; record actual supported client v
 |---|---|---|
 | CEX-R01 | PASS (unit, real ControlPlane DB) | `tests/test-ssh-config-export.py` (29 cases). |
 | CEX-R02 | PASS (real client) | `tests/test-ssh-config-export-openssh-live.py`: real user-mode sshd and ssh; import, host-key checks preserved, authorized connection, reimport identical, stale profile detected by failure. Also run in CI job `openssh-linux`. |
-| CEX-R03 | NOT_RUN | Termius has no headless import. CSV header is FORMAT_UNVERIFIED (only in Termius' in-app template). Needs a Termius version, import and SSH result recorded by an operator. |
+| CEX-R03 | PARTIAL (GUI user test pending) | Termius output is ssh_config text (Termius' documented import); the real OpenSSH parser resolves the exact endpoint from it (`TERMIUS_SSH_CONFIG_PARSED_BY_REAL_SSH`). CSV is not generated (format unpublished). The Termius GUI import and connection need an operator's Termius version and result. |
 | CEX-R04 | PARTIAL | Windows CI job `putty-windows` (PuTTY 0.85.0 from Chocolatey) PASS at 058b3349: real `reg import`, `reg query` readback (host, port, protocol, user) and `plink -load` reaching the exported endpoint with the SSH protocol. SSH authentication through PuTTY is NOT_RUN. |
 | CEX-R05 | PARTIAL | Unit-level rejection, no secrets, read-only state, CLI parity. Exact-HEAD CI, review and applicable user acceptance still required. |

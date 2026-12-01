@@ -1,7 +1,7 @@
 """Read-only SSH Config Export (roadmap #184, CEX-01..05).
 
-Builds OpenSSH, Termius (CSV) and PuTTY (Saved Sessions .reg) connection
-profiles from the authoritative Managed Services inventory: registered
+Builds OpenSSH, Termius (ssh_config import file) and PuTTY (Saved Sessions
+.reg) connection profiles from the authoritative Managed Services inventory: registered
 service identity, the current public endpoint host and the allocated public
 port. The module never writes to the control plane, never imports or
 overwrites anything on a client, and never emits secrets, private keys,
@@ -9,8 +9,6 @@ tokens or host-key policy directives.
 """
 from __future__ import annotations
 
-import csv
-import io
 import ipaddress
 import re
 from typing import Iterable, List, Optional
@@ -19,14 +17,6 @@ from drlink_control_db import ControlPlaneError
 import drlink_v24 as v24
 
 SUPPORTED_CLIENTS = ("openssh", "termius", "putty")
-
-# Termius publishes its CSV template only inside the application (Hosts >
-# New Host > Import > CSV). This header follows the template layout and is
-# reported as FORMAT_UNVERIFIED until a real import has been recorded.
-TERMIUS_HEADER = (
-    "Groups", "Label", "Tags", "Hostname/IP", "Protocol", "Port",
-    "Username", "Password", "SSH Key",
-)
 
 PUTTY_SESSIONS_KEY = r"HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions"
 
@@ -207,38 +197,44 @@ def _validated(snapshot: Snapshot) -> List[dict]:
     return out
 
 
+def _stanzas(eps: List[dict], user: Optional[str]) -> List[str]:
+    lines: List[str] = []
+    for e in eps:
+        lines += ["", "# %s service=%s status=%s" % (e["profile"], e["service"], e["status"]),
+                  "Host %s" % e["profile"], "    HostName %s" % e["address"], "    Port %d" % e["port"]]
+        if user:
+            lines.append("    User %s" % user)
+    return lines
+
+
+def _stale_note(eps: List[dict]) -> List[str]:
+    if any(e["status"] != "HEALTHY" for e in eps):
+        return ["# Some profiles are not HEALTHY; refresh this file after endpoint changes."]
+    return []
+
+
 def _render_openssh(eps: List[dict], user: Optional[str]) -> str:
     lines = [
         "# DataRelay Link SSH Config Export (openssh)",
         "# Read-only snapshot generated from Managed Services. Review it, then add to ~/.ssh/config:",
         "#   Include ~/.ssh/datarelay-link.conf",
         "# Host-key checking and your existing SSH settings are not modified.",
-    ]
-    if any(e["status"] != "HEALTHY" for e in eps):
-        lines.append("# Some profiles are not HEALTHY; refresh this file after endpoint changes.")
-    for e in eps:
-        lines += ["", "# %s service=%s status=%s" % (e["profile"], e["service"], e["status"]),
-                  "Host %s" % e["profile"], "    HostName %s" % e["address"], "    Port %d" % e["port"]]
-        if user:
-            lines.append("    User %s" % user)
+    ] + _stale_note(eps) + _stanzas(eps, user)
     return "\n".join(lines) + "\n"
 
 
-def _csv_cell(value: str) -> str:
-    if value[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
-        raise ExportError("Refusing to export a CSV cell that spreadsheets would execute.")
-    return value
-
-
 def _render_termius(eps: List[dict], user: Optional[str]) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\r\n")
-    writer.writerow(TERMIUS_HEADER)
-    for e in eps:
-        row = {"Groups": "", "Label": e["profile"], "Tags": "", "Hostname/IP": e["address"],
-               "Protocol": "ssh", "Port": str(e["port"]), "Username": user or "", "Password": "", "SSH Key": ""}
-        writer.writerow([_csv_cell(row[name]) for name in TERMIUS_HEADER])
-    return buf.getvalue()
+    # Termius documents importing an ssh_config file (Hosts > New Host > Import),
+    # so this is the OpenSSH stanza format. Its CSV template is not published
+    # outside the application and is intentionally not generated.
+    lines = [
+        "# DataRelay Link SSH Config Export (termius)",
+        "# Read-only snapshot generated from Managed Services.",
+        "# Import in Termius: Hosts > New Host > Import, choose this ssh_config file, select the hosts.",
+        "# Termius adds them to your Personal vault; nothing is imported automatically.",
+        "# Host-key checking and your existing SSH settings are not modified.",
+    ] + _stale_note(eps) + _stanzas(eps, user)
+    return "\n".join(lines) + "\n"
 
 
 def _render_putty(eps: List[dict], user: Optional[str]) -> str:
