@@ -355,6 +355,8 @@ For the v2.4.0 target, the server-side MCP Bridge is included as part of AI Acce
 
 Stable v2.4.0 qualification is blocked until real ChatGPT owner/UI authentication is proven end to end on a plan/surface that officially supports full MCP at evidence-capture time. The required owner/UI evidence is: OAuth Authorization Code/consent completes through the public MCP endpoint, ChatGPT discovers the exposed tools, one authorized operation succeeds, and one intentionally out-of-scope operation is denied by current AI Access policy. Machine-side SDK/HTTP conformance alone does not satisfy this gate. Because retained owner/UI JSON is external evidence, it is not terminal release authority by itself; stable attestation also requires the independently administered `stable-release-owner-ui` GitHub Environment approval gate.
 
+**Owner-approved next MCP architecture (2026-11-30; PLANNED):** one Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. Existing AI Identity, AI Access, durable state, audit, execution and Agent/FRP contracts remain authoritative. Replace the Python public MCP server and redundant fallback paths only after parity, four-client real E2E and verified state-preserving upgrade/rollback. See [DL-9 Universal MCP WBS](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). This is a target, not a support or release claim.
+
 ## 16. Human, AI, and ConfigurationBundle convergence
 
 Three configuration input styles share the same semantics:

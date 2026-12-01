@@ -6,7 +6,9 @@
 > environment instructions below. Current transport and OAuth contract lives
 > in `SERVER_NATIVE_MCP.md`.
 
-> **Status: proposal, non-normative.** Steps 1 and 2 (incl. 2e) are implemented on draft/merged PRs
+> **Status: historical AUD-21 design and measured evidence, non-normative.** The old Python worker design is not the future Server architecture. For new work use [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30); remove superseded public Server dispatch/fallback only after verified parity. Historical statements below describe the evidence date, not live deployment status.
+>
+> **Original proposal status:** Steps 1 and 2 (incl. 2e) are implemented on draft/merged PRs
 > (see section 5); steps 3 and 4 are not. Nothing is deployed. Each further step needs
 > owner approval. It does not override `PRODUCT_MASTER.md`,
 > `SECURITY.md` or `AI_ACCESS_MCP.md`.

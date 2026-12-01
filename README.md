@@ -239,6 +239,8 @@ Technical capability name: **Controlled Egress**. Normal CLI/resource name: **In
 
 ### AI Access / MCP
 
+The next approved architecture is a Rust-native Universal MCP Bridge & Server with exactly four target clients: ChatGPT Web, Claude Web, Claude Code and Codex. It replaces the Python public MCP server after real-client parity and state-preserving upgrade qualification; the existing Control Plane, Agent and relay contracts remain. See the [roadmap](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). This is planned, not a current support claim.
+
 MCP Bridge is included in the v2.4.0 **target** and must be qualified before any stable release. It is not an already released stable capability. The current release blocker is real ChatGPT owner/UI OAuth/consent acceptance on a currently supported full-MCP plan/surface through the public MCP endpoint; machine-side MCP conformance alone is not sufficient.
 
 ```text

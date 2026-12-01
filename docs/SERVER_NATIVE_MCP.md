@@ -24,9 +24,7 @@ Revoked/expired refresh tokens require a new authorization flow.
 
 A pre-existing ChatGPT connection reporting `oauth_refresh_token_missing`
 cannot be repaired by restarting the server: the host has no refresh token.
-After deploying this fix and refreshing cached tool metadata if needed,
-reconnect that existing app once and complete the normal OAuth/operator
-approval. Do not recreate the app, copy credentials, disable expiry, or
+When this specific client credential failure is confirmed, reconnect the existing app once and complete normal OAuth/operator approval; refresh cached tool metadata only if necessary. A normal compatible Server upgrade does not by itself require reconnecting. Do not recreate the app, copy credentials, disable expiry, or
 silently broaden a registered client's scope. Verify the new connection
 renews after access-token expiry before calling host interoperability fixed.
 
@@ -75,12 +73,14 @@ The combined setup reviews the active managed profile against its exact local fi
   use the OS service manager for persistent services. Inherited output pipes
   are closed with bounded reader cleanup and `output_complete=false` if
   a detached process keeps them open.
-- A Bridge restart ends its in-memory job registry and managed running jobs.
-  Old job IDs are not portable across restarts.
+- A Bridge restart ends its in-memory Server-local job registry and managed running jobs.
+  Old transient job IDs are not portable across restarts. Preserve durable Managed Host job records and audit; drain or cancel affected transient jobs before upgrade, and never automatically replay an interrupted command.
 
 ## Packaging and deployment
 
-Implement in the existing Bridge, native executor, Agent execution path, shared authorization and public CLI/configuration code. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. A legacy rollout helper may remain for compatible historical artifacts only; it is not the target user configuration procedure.
+The planned [Rust Native Universal MCP Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) replaces the Python public Bridge, not native execution policy or Agent/FRP. Keep the existing authority and executor contract, with one authorized internal dispatch path. The current Python source tests below remain applicable until equivalent native regression coverage and actual four-client parity are qualified; retire superseded entry points and rollout helpers only at the verified migration cutover.
+
+For current Python maintenance, implement in the existing Bridge, native executor, Agent execution path, shared authorization and public CLI/configuration code. For UMCP, replace only the public Bridge transport and associated obsolete paths; reuse the same executor and policy contract. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. Historical rollout helpers are not a public configuration path. Retire superseded helpers from the final UMCP candidate and use immutable previous artifacts for qualified rollback; retain only migration or shared helpers with verified current callers.
 
 Use exact-HEAD, reviewed development qualification before rollout. Preserve TLS/OAuth, DB, audit, FRP, unrelated services and existing operator permissions. Back up changed configuration and runtime, verify artifact hashes, apply atomically or restore the previous effective state on failure; report incomplete rollback. No production deployment or permission change is authorized by this document. A current tool/platform denial is binding. Reconnection is required only for actual credential or host tool-discovery changes, not ordinary policy edits.
 
@@ -109,7 +109,7 @@ The Rust server suite exercises the authenticated public HTTP `tools/list` and
 and the isolated Agent claim interface. Python bridge listener tests are retired;
 the Python module remains only as the Control Plane adapter.
 
-Source/loopback tests do not establish actual ChatGPT acceptance. After the
+Source/loopback tests do not establish actual ChatGPT acceptance or the planned Claude Web, Claude Code and Codex acceptance. After the
 qualified candidate is deployed, use the genuine existing Native MCP connection
 to demonstrate hostname/account, file CRUD, shell/argv, Git write/commit/push
 in a disposable repository, process input/output/stop, and the authorized

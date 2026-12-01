@@ -79,3 +79,5 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 4. Post-run owner-selected implementer bugs/rollback cleanup, preserve unrelated product services and protected backups. Never touch DRLink v3 host/linux114, DP OS upgrade, physical Mac exclusions, management SSH/tunnels, or other developers' worktrees.
 
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
+
+For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7 acceptance in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.

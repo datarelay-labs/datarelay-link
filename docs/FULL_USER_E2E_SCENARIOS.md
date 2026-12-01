@@ -542,7 +542,7 @@ When a product defect is found:
 3. perform only the minimum test-environment recovery needed to isolate the failed resource or restore the lane;
 4. continue every independent scenario that can still produce valid evidence;
 5. if shared global state is damaged, recover through documented public product recovery where possible; if that cannot be done without product repair, mark only dependent scenarios blocked and continue other lanes;
-6. collect implementation fixes into a post-run batch for Cursor/engineering workflow.
+6. collect implementation fixes into a post-run batch for the current owner-selected implementer.
 
 A failure may stop only the scenarios whose evidence would be invalid or whose destructive action would escape the designated disposable test environment. Record the visible result and continue unrelated coverage.
 
@@ -1740,6 +1740,8 @@ show ai-access-log identity <IDENTITY>
 For v2.4.0 ChatGPT acceptance, first verify that the Server is in `single443` deployment mode and that `system certificate status`/MCP diagnostics identify the same externally reachable HTTPS MCP hostname. Direct mode is not a valid public-MCP test topology: TCP/443 may be the FRP control listener, so a TLS hostname/certificate alone must never be treated as proof that `/mcp` exists. If Direct mode advertises an MCP URL or permits MCP TLS/certificate activation without requiring `single443`, record a product `FAIL` rather than continuing connector probes.
 
 Then use a currently supported ChatGPT full-MCP owner/UI environment (Business or Enterprise/Edu at the time of this contract) to complete OAuth Authorization Code/consent through the public MCP endpoint and confirm tool discovery. Record the actual ChatGPT plan, surface, and date in run evidence rather than hard-coding a consumer plan name. Machine-side SDK/HTTP conformance remains required evidence but cannot satisfy this owner/UI gate by itself.
+
+For the Rust-native Universal MCP candidate, apply the four-client actual interoperability contract [UMCP-6 and UMCP-7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the existing ChatGPT owner/UI gate. Retain separate source-bound evidence for ChatGPT Web, Claude Web, Claude Code and Codex; an unavailable client is BLOCKED, not PASS. This is an additional acceptance requirement for that candidate, not a new scenario ID or a change to the CLI-only exclusion profile.
 
 From the supported AI/MCP client, verify:
 

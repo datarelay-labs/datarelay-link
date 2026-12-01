@@ -16,6 +16,10 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   max 10 per issue, max 10 active unused, default TTL 1h, max TTL 24h, verifier-only persistence,
   batch revoke by `batch_id`. Bundle enrollment plans issue zero tickets.
 
+### Planned follow-on (not implemented or released)
+
+- Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Retire obsolete Python public Server paths after actual four-client parity and state-preserving upgrade/rollback; preserve current Control Plane, Agent and relay contracts. This is not a new version or support claim.
+
 ## 2.4.0 — development target
 
 ### Candidate target: 2.4.0
