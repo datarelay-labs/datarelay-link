@@ -63,9 +63,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           choco install putty --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dir = Join-Path $env:ProgramFiles 'PuTTY'
-          if (-not (Test-Path (Join-Path $dir 'plink.exe'))) { throw "plink.exe not found under $dir" }
-          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          # Chocolatey puts a shim on PATH; do not assume Program Files.
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
+          $plink = (Get-Command plink.exe -ErrorAction Stop).Source
+          Write-Host "plink resolved to $plink"
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $plink)
       - name: Real PuTTY reg import and plink connection
         shell: bash
         run: |
