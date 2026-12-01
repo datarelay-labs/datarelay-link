@@ -121,3 +121,21 @@ Request tool refresh/reconnection only after implementation and deployment,
 and only if new tool discovery needs it. Keep Desktop Commander until actual
 parity is evidenced. Main merge, stable release and the unrelated whole-product
 E2E roadmap are outside this MCP-only task.
+
+## Isolated HTTPS E2E environment (operator-applied)
+
+`tools/operator-native-mcp-e2e-isolated.py` prepares a separate instance of the exact candidate
+HEAD for real-client authentication without touching the live Server, nginx, frps or the existing
+preview unit:
+
+- `--preflight|--apply --expected-head <40-hex>` builds an immutable snapshot, a private state root
+  (`/var/lib/drlink-e2e-iso`, own control DB), a loopback-only unit on port 16190 and its own control
+  socket. Auto-approval, the Server-self target and Server-local execution stay off; the unit is
+  written but not started.
+- `--tunnel-start --consent-third-party-exposure` starts a Cloudflare quick tunnel to that loopback
+  port for at most four hours and records its HTTPS URL. This is a third-party exposure and needs the
+  owner's explicit flag.
+- `--status`, `--checklist` (evidence checklist for Claude Code, ChatGPT Web and Claude Web, every
+  item `NOT_RUN` until the owner completes it) and `--teardown [--purge-state]`.
+
+The owner-run authentication of the three clients is not performed by this tool.

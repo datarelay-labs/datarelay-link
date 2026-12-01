@@ -8,6 +8,10 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ### Implemented (feature branch)
 
+- Isolated HTTPS E2E environment for the Rust Native MCP server
+  (`tools/operator-native-mcp-e2e-isolated.py`): own unit, loopback port, control socket and
+  state root; never the live Server DB, nginx, frps or the preview unit; auto-approval,
+  Server-self and local execution off; time-limited tunnel only with explicit consent.
 - ConfigurationBundle Change Plan engine (`lib/drlink_configuration_bundle.py`) with public CLI:
   `system export configuration`, `test configuration`, `system diff configuration`,
   `system apply configuration` (file or stdin).

@@ -13,6 +13,7 @@ echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-e2e-isolated-env.py
 python3 tests/test-umcp-oauth-adapter.py
 # Rust endpoint tests replace the retired Python public HTTP/OAuth suite.
 
