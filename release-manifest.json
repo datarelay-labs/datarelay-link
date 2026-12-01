@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "774d00fea04d2c51a71ea6437e192d0ef58e880f",
+  "git_ref": "a8b2d043193e8adc2efab5cd9e8e030a1587fadf",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,17 +66,17 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "f524c74aba2ae86616d33c1e86b2f885725dea12ee77b84cb52fc4debec814f9"
+      "sha256": "7b360f896bfd9b4db354fba46bd312e4d20cf6994361cb2607b10b65cc98cf95"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "4960cdccc345e9bace24d68498049e5306465054a08fb84afef796593552eff7"
+      "sha256": "db36a8164c8f4935b2e4a457d4ff00869911547b2e4a5c2ff053efe4655d5e07"
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "cde367a30bf7121d5fcab12a7ebb7bdfda9248ecc1e419073efaa35b6f28578f"
+      "sha256": "564047bafc60cbb6d341823c03dc384de90a6d330939718e130f1a3de780b536"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -91,22 +91,17 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "0af0ef93bb49bf129380f42a3659c0d47a4c13266b9338d259f4a5c9c266c9a7"
+      "sha256": "640bcaa9839f6890b7a7128c2c65a80a357d5b096702e653fd3a5b45f3336ad4"
     },
-    "bootstrap-server-core-x86_64-unknown-linux-gnu.tar": {
-      "path": "dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar",
-      "url_path": "dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar",
-      "sha256": "09db7a5196331d10d83a240f3f1c915ba6ed1b6bfded6b4542d6c4e0f3f8bc6b"
-    },
-    "bootstrap-server-core-aarch64-unknown-linux-gnu.tar": {
-      "path": "dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar",
-      "url_path": "dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar",
-      "sha256": "50e79652a52fa138ad2c4e989238d53ab934f8be27ad1496450c2b4d933d4480"
+    "bootstrap-server-core.tar": {
+      "path": "dist/bootstrap-server-core.tar",
+      "url_path": "dist/bootstrap-server-core.tar",
+      "sha256": "65ae3a7dcd36a26accea06e760b6b9b59cff444bc481d34d5ce923e0adffac3e"
     }
   },
-  "source_head": "774d00fea04d2c51a71ea6437e192d0ef58e880f",
+  "source_head": "a8b2d043193e8adc2efab5cd9e8e030a1587fadf",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "774d00fea04d2c51a71ea6437e192d0ef58e880f"
+  "immutable_source_ref": "a8b2d043193e8adc2efab5cd9e8e030a1587fadf"
 }

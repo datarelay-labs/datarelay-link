@@ -40,30 +40,18 @@ drlink_online_install() (
     printf '%s  %s\n' "$digest" "$dest" | sha256sum --check --status ||
       fail "SHA256 mismatch: $rel"
   }
-  case "$target" in
-    x86_64-unknown-linux-gnu)
-      core_rel='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar'
-      core_sha='09db7a5196331d10d83a240f3f1c915ba6ed1b6bfded6b4542d6c4e0f3f8bc6b'; core_size='21340160'
-      rows=(
-    "lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server|7a496606e3a5b2566f06136a081398f507e44a98c9eb74e980b7668debef6340|1534552"
-    "lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json|467af5c7e24a93784fb81dc1bd7ffeb2035cf781c844a98d419d40b126c22e78|827"
+  core_rel='dist/bootstrap-server-core.tar'
+  core_sha='65ae3a7dcd36a26accea06e760b6b9b59cff444bc481d34d5ce923e0adffac3e'; core_size='19476480'
+  rows=(
+    "lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server|bd5d5bcb07c46ea6acc855e4369978dbb78f62b8ab932f019c4ec807b77a22f0|1378792"
+    "lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json|1e0525b8d1f281b8af0ac02543fb6a5c9acc9a5cecd4b82d09300846ce3a2255|828"
+    "lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server|f2e233e2a43f4658fc9432b4b54c586715f6f5655818ace254e1dd588b5b6022|1542744"
+    "lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json|d7736be4441c582c3c8d5b4f8478956085017c273631e85fb9f2f54395b620e0|827"
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz|45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6|12680181"
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz|84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716|13932092"
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz|f33c293c275d8fc68c654b6fba8f10b2551d6463d09a9fc9cffb7227eae82266|12375716"
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip|9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f|13933256"
-      ) ;;
-    aarch64-unknown-linux-gnu)
-      core_rel='dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar'
-      core_sha='50e79652a52fa138ad2c4e989238d53ab934f8be27ad1496450c2b4d933d4480'; core_size='21544960'
-      rows=(
-    "lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server|f0025752b3fdc5d4f6a446598598787f79fb339fc91d599c5227765834752da4|1378792"
-    "lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json|08f5eeec3701d8354cf6c636fc4c2be5df903001c33ff80e740e863070a3d79b|828"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz|45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6|12680181"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz|84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716|13932092"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz|f33c293c275d8fc68c654b6fba8f10b2551d6463d09a9fc9cffb7227eae82266|12375716"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip|9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f|13933256"
-      ) ;;
-  esac
+  )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
   fetch "$core_rel" "$core_sha" "$core_size" "$work/core.tar"
   mkdir "$work/core"
@@ -73,17 +61,24 @@ drlink_online_install() (
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
     [[ "$rel" != lib/native/* && "$rel" == *"$native" ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
+  done
+  # Host MCP artifacts first. The other target's pair is not run here; it is
+  # needed only to rebuild the exact offline bundle verified below.
+  for row in "${rows[@]}"; do
+    IFS='|' read -r rel digest size <<< "$row"
+    [[ "$rel" == lib/native/"$target"/* ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
-    [[ "$rel" == lib/native/* ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    [[ "$rel" == lib/native/* && "$rel" != lib/native/"$target"/* ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
     [[ "$rel" != lib/native/* && "$rel" != *"$native" ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   echo 'Reconstructing and verifying the qualified offline installer...'
   bundle="$work/bootstrap-server.sh"
@@ -92,16 +87,16 @@ drlink_online_install() (
     for row in "${rows[@]}"; do
       IFS='|' read -r rel digest size <<< "$row"
       cat "$work/core/part-$index"
-      base64 --wrap=76 "$work/${rel##*/}"
+      base64 --wrap=76 "$work/${rel//\//__}"
       index=$((index + 1))
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' 'cde367a30bf7121d5fcab12a7ebb7bdfda9248ecc1e419073efaa35b6f28578f' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' '564047bafc60cbb6d341823c03dc384de90a6d330939718e130f1a3de780b536' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='cde367a30bf7121d5fcab12a7ebb7bdfda9248ecc1e419073efaa35b6f28578f'
+  export FRP_BUNDLE_SHA256='564047bafc60cbb6d341823c03dc384de90a6d330939718e130f1a3de780b536'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"
