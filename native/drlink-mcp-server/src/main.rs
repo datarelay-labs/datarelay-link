@@ -459,13 +459,58 @@ fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window
     entry.1 > limit
 }
 
+/// Headers a reverse proxy uses to name the real client. They are forwarded to
+/// the Control Plane verbatim so it can resolve the source and refuse the
+/// loopback auto-approval shortcut for any relayed request.
+const PROXY_IDENTITY_HEADERS: [&str; 5] = [
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+];
+
+fn forwarded_header_map(headers: &HeaderMap) -> serde_json::Map<String, Value> {
+    let mut forwarded = serde_json::Map::new();
+    for name in PROXY_IDENTITY_HEADERS {
+        let value = header(headers, name);
+        if !value.is_empty() {
+            forwarded.insert(name.to_string(), json!(value));
+        }
+    }
+    forwarded
+}
+
+/// Rightmost forwarded hop that is not itself a loopback proxy. A proxy appends
+/// the address it observed, so hops to its left are client-controlled and must
+/// never pick the source or rate-limit identity. `None` for an empty chain, an
+/// unparseable hop, or a chain made only of loopback hops.
+fn trusted_forwarded_hop(chain: &str) -> Option<std::net::IpAddr> {
+    for part in chain.rsplit(',') {
+        let ip = part.trim().parse::<std::net::IpAddr>().ok()?;
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        if !ip.is_loopback() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 fn client_source(peer: SocketAddr, headers: &HeaderMap) -> String {
     if peer.ip().is_loopback() {
-        for name in ["X-Forwarded-For", "X-Real-IP"] {
-            let candidate = header(headers, name).split(',').next().unwrap_or("").trim();
-            if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
-                return ip.to_string();
-            }
+        let chain = header(headers, "X-Forwarded-For");
+        let forwarded = if chain.trim().is_empty() {
+            trusted_forwarded_hop(header(headers, "X-Real-IP"))
+        } else {
+            trusted_forwarded_hop(chain)
+        };
+        if let Some(ip) = forwarded {
+            return ip.to_string();
         }
     }
     peer.ip().to_string()
@@ -588,13 +633,7 @@ async fn oauth_authorize(
         );
     }
     let fields = query_fields(&uri);
-    let mut forwarded = serde_json::Map::new();
-    for name in ["X-Forwarded-For", "X-Real-IP"] {
-        let value = header(&headers, name);
-        if !value.is_empty() {
-            forwarded.insert(name.to_string(), json!(value));
-        }
-    }
+    let forwarded = forwarded_header_map(&headers);
     let reply = match control_call(&state, json!({"op":"oauth_authorize","fields":fields,"peer":peer.ip().to_string(),"forwarded_headers":forwarded})).await {
         Ok(value) => value,
         Err(_) => return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", Some("authorization source unavailable")),
@@ -1554,5 +1593,89 @@ mod tests {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{(PROTOCOL_VERSION_META):"future","io.modelcontextprotocol/clientCapabilities":{}}}});
         let headers = modern_headers("tools/list", None);
         assert!(validate_protocol(&body, &headers).is_err());
+    }
+
+    fn peer(addr: &str) -> SocketAddr {
+        format!("{addr}:443")
+            .parse()
+            .unwrap_or_else(|_| format!("[{addr}]:443").parse().unwrap())
+    }
+
+    fn forwarded(name: &'static str, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_str(value).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn client_source_ignores_attacker_supplied_leading_hops() {
+        let headers = forwarded("x-forwarded-for", "127.0.0.1, 203.0.113.9");
+        assert_eq!(client_source(peer("127.0.0.1"), &headers), "203.0.113.9");
+        let headers = forwarded("x-forwarded-for", "198.51.100.1, 203.0.113.9");
+        let other = forwarded("x-forwarded-for", "198.51.100.2, 203.0.113.9");
+        assert_eq!(
+            client_source(peer("127.0.0.1"), &headers),
+            client_source(peer("127.0.0.1"), &other)
+        );
+    }
+
+    #[test]
+    fn client_source_skips_trusted_loopback_hops_from_the_right() {
+        let headers = forwarded(
+            "x-forwarded-for",
+            "198.51.100.7, 203.0.113.9, ::ffff:127.0.0.1, ::1",
+        );
+        assert_eq!(client_source(peer("::1"), &headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn client_source_fails_closed_for_unparseable_or_all_loopback_chains() {
+        let bad = forwarded("x-forwarded-for", "203.0.113.9, garbage");
+        assert_eq!(client_source(peer("127.0.0.1"), &bad), "127.0.0.1");
+        let loopback = forwarded("x-forwarded-for", "127.0.0.1, ::1");
+        assert_eq!(client_source(peer("127.0.0.1"), &loopback), "127.0.0.1");
+    }
+
+    #[test]
+    fn client_source_ignores_forwarding_headers_from_a_non_loopback_peer() {
+        let headers = forwarded("x-forwarded-for", "127.0.0.1");
+        assert_eq!(
+            client_source(peer("198.51.100.23"), &headers),
+            "198.51.100.23"
+        );
+    }
+
+    #[test]
+    fn oauth_control_call_receives_every_proxy_identity_header() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-real-ip", "127.0.0.1"),
+            ("forwarded", "for=127.0.0.1"),
+            ("cf-connecting-ip", "127.0.0.1"),
+            ("true-client-ip", "127.0.0.1"),
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        let map = forwarded_header_map(&headers);
+        for name in [
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "Forwarded",
+            "CF-Connecting-IP",
+            "True-Client-IP",
+        ] {
+            assert!(
+                map.contains_key(name),
+                "{name} must reach the control plane"
+            );
+        }
+        assert!(forwarded_header_map(&HeaderMap::new()).is_empty());
     }
 }

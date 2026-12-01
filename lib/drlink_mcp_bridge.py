@@ -107,13 +107,32 @@ def public_rate_source(peer: str, headers) -> str:
     return text or "unknown"
 
 
-def oauth_auto_approval_allowed(peer: str, source: str) -> bool:
-    """Permit the development shortcut only for a truly loopback OAuth client.
+PROXY_IDENTITY_HEADERS = frozenset(
+    ("x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip")
+)
+
+
+def has_proxy_identity_headers(headers) -> bool:
+    """True when the request carries any header a reverse proxy uses to name the client."""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return False
+    return any(str(k).lower() in PROXY_IDENTITY_HEADERS and str(v).strip() for k, v in items)
+
+
+def oauth_auto_approval_allowed(peer: str, source: str, headers=None) -> bool:
+    """Permit the development shortcut only for a truly direct loopback client.
 
     The Rust listener may sit behind a loopback reverse proxy, so checking its
     bind address or immediate peer alone would accidentally auto-approve a
-    forwarded public client.
+    forwarded public client. A request that carries any proxy identity header
+    was relayed, so it is never auto-approved even when the resolved source
+    looks like loopback (a proxy that does not append the real client would
+    otherwise let the client claim 127.0.0.1 itself).
     """
+    if has_proxy_identity_headers(headers):
+        return False
     try:
         return ipaddress.ip_address(str(peer)).is_loopback and ipaddress.ip_address(str(source)).is_loopback
     except ValueError:

@@ -23,8 +23,57 @@ class OAuthAdapterSourceBoundaryTests(unittest.TestCase):
 
     def test_control_adapter_uses_peer_and_resolved_source_not_bind_defaults(self):
         source = (ROOT / "lib/drlink_mcp_control.py").read_text(encoding="utf-8")
-        self.assertIn("oauth_auto_approval_allowed(peer, source)", source)
+        self.assertIn("oauth_auto_approval_allowed(peer, source, forwarded)", source)
         self.assertNotIn("bridge.listen_host in", source)
+
+
+class SpoofedForwardingTests(unittest.TestCase):
+    """A loopback reverse proxy (nginx, cloudflared) appends the real client;
+    attacker-supplied leading hops must never choose the source identity."""
+
+    def test_attacker_supplied_loopback_hop_does_not_become_the_source(self):
+        headers = {"X-Forwarded-For": "127.0.0.1, 203.0.113.9"}
+        self.assertEqual(bridge.trusted_oauth_source("127.0.0.1", headers), "203.0.113.9")
+
+    def test_rate_limit_bucket_cannot_be_chosen_by_the_client(self):
+        a = bridge.public_rate_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.1, 203.0.113.9"})
+        b = bridge.public_rate_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.2, 203.0.113.9"})
+        self.assertEqual(a, "203.0.113.9")
+        self.assertEqual(a, b)
+
+    def test_trusted_loopback_hops_are_skipped_from_the_right(self):
+        headers = {"X-Forwarded-For": "198.51.100.7, 203.0.113.9, ::ffff:127.0.0.1, ::1"}
+        self.assertEqual(bridge.trusted_oauth_source("::1", headers), "203.0.113.9")
+
+    def test_unparseable_hop_fails_closed_to_the_socket_peer(self):
+        headers = {"X-Forwarded-For": "203.0.113.9, garbage"}
+        self.assertEqual(bridge.trusted_oauth_source("127.0.0.1", headers), "127.0.0.1")
+
+    def test_all_loopback_chain_resolves_to_the_peer(self):
+        headers = {"X-Forwarded-For": "127.0.0.1, ::1"}
+        self.assertEqual(bridge.trusted_oauth_source("127.0.0.1", headers), "127.0.0.1")
+
+    def test_non_loopback_peer_ignores_forwarding_headers(self):
+        headers = {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"}
+        self.assertEqual(bridge.trusted_oauth_source("198.51.100.23", headers), "198.51.100.23")
+
+    def test_auto_approval_is_denied_when_any_proxy_header_is_present(self):
+        allow = bridge.oauth_auto_approval_allowed
+        self.assertTrue(allow("127.0.0.1", "127.0.0.1", {}))
+        self.assertTrue(allow("127.0.0.1", "127.0.0.1", None))
+        for headers in (
+            {"X-Forwarded-For": "127.0.0.1"},
+            {"X-Real-IP": "127.0.0.1"},
+            {"Forwarded": "for=127.0.0.1"},
+            {"CF-Connecting-IP": "127.0.0.1"},
+            {"True-Client-IP": "127.0.0.1"},
+        ):
+            self.assertFalse(allow("127.0.0.1", "127.0.0.1", headers), headers)
+
+    def test_proxy_that_does_not_append_cannot_be_used_to_fake_loopback(self):
+        headers = {"X-Forwarded-For": "127.0.0.1"}
+        source = bridge.trusted_oauth_source("127.0.0.1", headers)
+        self.assertFalse(bridge.oauth_auto_approval_allowed("127.0.0.1", source, headers))
 
 
 if __name__ == "__main__":
