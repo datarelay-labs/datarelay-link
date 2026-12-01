@@ -785,6 +785,19 @@ class ControlPlane:
         invoked by enforcement points (MCP bridge denial, queued-job claim) so a flood of
         denied calls produces a single audit event.
         """
+        if getattr(self, "_read_only", False):
+            # Enforcement points evaluate on a read-only plane. Only the first observation of a
+            # (plane, rule, expiry instant) needs a write, so repeats stay a cheap read.
+            if self.conn.execute(
+                "SELECT 1 FROM rule_expiry_observed WHERE plane = ? AND rule_name = ? AND expires_at = ?",
+                (str(plane), str(rule_name), str(expires_at)),
+            ).fetchone():
+                return False
+            writer = ControlPlane(self.root)
+            try:
+                return writer.record_rule_expiry_observed(plane, rule_name, expires_at, commit=commit)
+            finally:
+                writer.close()
         with self._db_lock:
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO rule_expiry_observed(plane, rule_name, expires_at, observed_at) "

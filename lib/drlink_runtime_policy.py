@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import sys
@@ -169,8 +170,9 @@ def _observe_lapsed(observe) -> None:
     """Best effort: audit that a denial came from an expired Rule; never alters the decision."""
     try:
         observe()
-    except Exception:
-        pass
+    except Exception as exc:
+        # The decision is already made; a failed audit write must be visible, not silently lost.
+        logging.getLogger("drlink.runtime_policy").warning("rule-expiry-observed audit not recorded: %s", exc)
 
 
 def parse_remote_addr(remote_addr: str) -> str:

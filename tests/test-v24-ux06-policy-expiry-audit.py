@@ -103,6 +103,60 @@ class PolicyExpiryAudit(unittest.TestCase):
         self.assertEqual(out["decision"], "DENY")
         self.assertEqual(self._observations(), ["internet-access:temp:expires_at=2026-12-02T12:00:00Z"])
 
+class ProductionReadOnlyWiring(unittest.TestCase):
+    """The access plugin and egress evaluate on ControlPlane(read_only=True) and observe via _observe_lapsed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-ux06-ro-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.writer = ControlPlane(self.tmp)
+        self.addCleanup(self.writer.close)
+        v24.ensure_v2_schema(self.writer.conn)
+        for name, ip in (("office", "198.51.100.9"), ("lan", "192.0.2.77"), ("pub", "8.8.8.8")):
+            v24.set_network_object(self.writer, name, type="ip", value=ip, oneshot=True)
+        v24.set_service_object(self.writer, "ssh", type="tcp", port=22, oneshot=True)
+        for family, dest in (("remote", "lan"), ("internet", "pub")):
+            with mock.patch.object(rx, "utcnow", return_value=T0):
+                v24.set_access_rule(self.writer, family, "temp", mode="whitelist", source="office",
+                                    destination=dest, service="ssh", enabled=True, oneshot=True, expires="24h")
+        self.ro = ControlPlane(self.tmp, read_only=True)
+        self.addCleanup(self.ro.close)
+
+    def _observations(self):
+        check = ControlPlane(self.tmp, read_only=True)
+        try:
+            return [r[0] for r in check.conn.execute(
+                "SELECT entity_type || ':' || entity_id || ':' || after_summary FROM audit_events "
+                "WHERE action = 'rule-expiry-observed'")]
+        finally:
+            check.close()
+
+    def test_remote_denial_on_a_read_only_plane_is_audited_once(self):
+        with mock.patch.object(rx, "utcnow", return_value=LATER):
+            for _ in range(5):
+                rp._observe_lapsed(lambda: self.ro.observe_lapsed_remote_denial("198.51.100.9", "lan", "tcp", 22))
+        self.assertEqual(self._observations(), ["remote-access:temp:expires_at=2026-12-02T12:00:00Z"])
+
+    def test_internet_denial_on_a_read_only_plane_is_audited_once(self):
+        with mock.patch.object(rx, "utcnow", return_value=LATER):
+            for _ in range(5):
+                rp._observe_lapsed(
+                    lambda: self.ro.observe_lapsed_internet_denial("198.51.100.9", "8.8.8.8", 22, "tcp"))
+        self.assertEqual(self._observations(), ["internet-access:temp:expires_at=2026-12-02T12:00:00Z"])
+
+    def test_a_failed_observation_is_logged_not_silently_dropped(self):
+        def boom():
+            raise OSError("db is not writable")
+        with self.assertLogs("drlink.runtime_policy", level="WARNING") as logs:
+            rp._observe_lapsed(boom)
+        self.assertIn("db is not writable", "\n".join(logs.output))
+
+    def test_a_failed_observation_never_changes_the_decision(self):
+        def boom():
+            raise OSError("db is not writable")
+        with self.assertLogs("drlink.runtime_policy", level="WARNING"):
+            self.assertIsNone(rp._observe_lapsed(boom))
+
 
 if __name__ == "__main__":
     unittest.main()
