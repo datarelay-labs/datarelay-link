@@ -368,6 +368,9 @@ def resolve_permission_ref(plane_db, token: str) -> tuple[str, sqlite3.Row]:
 
 def ensure_v2_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(V2_SCHEMA_SQL)
+    import drlink_rule_expiry
+
+    drlink_rule_expiry.ensure_expiry_schema(conn)
     # NULL is a legacy singleton binding, never a wildcard account grant.
     ai_rule_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(ai_policy_rules)")}
     if "execution_json" not in ai_rule_cols:
@@ -3876,6 +3879,41 @@ def _resolve_network_selector(plane_db, token: str, *, plane: str, field: str):
     return kind, ref
 
 
+def _validate_rule_expiry_request(plane_db, plane: str, token: str, *, mode, action, allow_past: bool = False) -> None:
+    """Fail closed before any write: bad token, BLACKLIST policy or deny Rule."""
+    import drlink_rule_expiry
+
+    try:
+        expires_at = drlink_rule_expiry.parse_expires(token, allow_past=allow_past)
+    except ValueError as exc:
+        raise ControlPlaneError("%s\n\nNo changes were applied." % exc) from None
+    if expires_at is None:
+        return  # 'never' only clears; always allowed
+    effective = str(mode or get_access_policy(plane_db, plane).get("mode") or "").lower()
+    if effective == "blacklist":
+        raise ControlPlaneError(
+            "Only a WHITELIST allow Rule can expire; a BLACKLIST Rule cannot.\n\nNo changes were applied."
+        )
+    if action is not None and str(action).lower() == "deny":
+        raise ControlPlaneError("Only an allow Rule can expire.\n\nNo changes were applied.")
+
+
+def _expiry_audit_note(expires_at: Optional[str]) -> str:
+    """Audit text for a committed expiry change: the stored UTC absolute time (or never)."""
+    return "expires_at=%s" % (expires_at or "never")
+
+
+def _apply_rule_expiry(plane_db, table: str, rule_id: str, token: str, *, allow_past: bool = False) -> Optional[str]:
+    """Resolve the relative duration once, inside the committed mutation, to UTC absolute."""
+    import drlink_rule_expiry
+
+    expires_at = drlink_rule_expiry.parse_expires(token, allow_past=allow_past)
+    plane_db.conn.execute(
+        "UPDATE %s SET expires_at = ? WHERE id = ?" % table, (expires_at, rule_id)
+    )
+    return expires_at
+
+
 def set_access_rule(
     plane_db,
     family: str,
@@ -3889,10 +3927,18 @@ def set_access_rule(
     oneshot: bool = False,
     confirm: Optional[bool] = None,
     expected_row_version: Optional[int] = None,
+    expires: Optional[str] = None,
+    expires_restore: bool = False,
 ) -> dict:
     plane = _plane_key(family)
     name = validate_public_name(name, "Rule name")
     existing = plane_db._get_rule(plane, name)
+    if expires is not None:
+        _validate_rule_expiry_request(
+            plane_db, plane, expires, mode=mode,
+            action=(existing["action"] if existing is not None else None),
+            allow_past=expires_restore,
+        )
     # F-011: bind the commit to the rule version the operator reviewed.
     bound_row_version = None
     if existing is not None:
@@ -4028,6 +4074,11 @@ def set_access_rule(
                 (utc_now_iso(), rule_id),
             )
             op = "update"
+        expiry_note = None
+        if expires is not None:
+            expiry_note = _expiry_audit_note(
+                _apply_rule_expiry(plane_db, "policy_rules", rule_id, expires, allow_past=expires_restore)
+            )
         if source is not None:
             kind, ref = _resolve_network_selector(plane_db, source, plane=plane, field="source")
             plane_db.conn.execute("DELETE FROM rule_sources WHERE rule_id = ?", (rule_id,))
@@ -4067,7 +4118,10 @@ def set_access_rule(
                         "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
                         (rule_id, proto, int(member["port"])),
                     )
-        return {"entity": {"type": "%s-access" % plane, "id": rule_id, "name": name}, "operation": op}
+        result = {"entity": {"type": "%s-access" % plane, "id": rule_id, "name": name}, "operation": op}
+        if expiry_note is not None:
+            result["after"] = expiry_note
+        return result
 
     impact = None
     if (
@@ -4504,7 +4558,9 @@ def evaluate_selector_policy(
     for rule_row in plane_db.conn.execute(
         "SELECT * FROM policy_rules WHERE plane = ? ORDER BY name", (plane,)
     ):
-        if not rule_row["enabled"]:
+        import drlink_rule_expiry
+
+        if not drlink_rule_expiry.rule_in_effect(rule_row):
             continue
         view = plane_db._rule_view(rule_row)
         src_ok = False
@@ -4848,11 +4904,17 @@ def set_ai_access_rule(
     enabled: Optional[bool] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    expires: Optional[str] = None,
+    expires_restore: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Rule name")
     existing = plane_db.conn.execute(
         "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
+    if expires is not None:
+        _validate_rule_expiry_request(
+            plane_db, "ai", expires, mode=mode, action=None, allow_past=expires_restore
+        )
     if execution is not None:
         execution = normalize_ai_execution_binding(execution)
     server_target = (destination == SERVER_SELF_TARGET if destination is not None else
@@ -4977,6 +5039,11 @@ def set_ai_access_rule(
             )
         # Omitted paths preserve existing scopes on edit; explicit list (including
         # empty) replaces. Create with omit leaves scopes empty (fail-closed).
+        expiry_note = None
+        if expires is not None:
+            expiry_note = _expiry_audit_note(
+                _apply_rule_expiry(plane_db, "ai_policy_rules", rule_id, expires, allow_past=expires_restore)
+            )
         if paths is not None:
             _replace_ai_policy_path_scopes(plane_db, rule_id, paths)
         if execution is not None:
@@ -4984,7 +5051,10 @@ def set_ai_access_rule(
                 "UPDATE ai_policy_rules SET execution_json=?, row_version=row_version+1, updated_at=? WHERE id=?",
                 (json.dumps(execution, sort_keys=True, separators=(",", ":")), now, rule_id),
             )
-        return {"entity": {"type": "ai-access", "id": rule_id, "name": name}, "operation": op}
+        result = {"entity": {"type": "ai-access", "id": rule_id, "name": name}, "operation": op}
+        if expiry_note is not None:
+            result["after"] = expiry_note
+        return result
 
     impact = None
     if (
@@ -5150,6 +5220,76 @@ def _ai_rule_permissions(plane_db, row) -> set:
     return perms
 
 
+def ai_authorization_valid_until(plane_db, decision) -> Optional[str]:
+    """Latest instant an ALLOW decision stays admissible, or None when it never lapses.
+
+    An AI job that is queued after an ALLOW is re-checked against this value before it
+    starts. A permanent matching Rule (or a BLACKLIST policy) means it never lapses; with
+    overlapping time-limited Rules the job stays admissible until the last one lapses.
+    """
+    import drlink_rule_expiry
+
+    if not decision or str(decision.get("result") or "").upper() != "ALLOW":
+        return None
+    if str(decision.get("mode") or "").lower() != "whitelist":
+        return None
+    latest = None
+    for item in decision.get("matched_rules") or []:
+        name = item.get("name") if isinstance(item, dict) else item
+        row = plane_db.conn.execute(
+            "SELECT expires_at FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (str(name),)
+        ).fetchone()
+        if row is None:
+            continue
+        exp = drlink_rule_expiry.row_expires_at(row)
+        if exp is None:
+            return None
+        if latest is None or exp > latest:
+            latest = exp
+    return latest
+
+
+def lapsed_ai_rules(plane_db, identity: str, destination: str) -> list:
+    """Enabled AI Rules of ``identity`` for ``destination`` whose expiry has passed.
+
+    Pure read; returns ``[(rule_name, expires_at), ...]``. Used only to attribute an
+    admission denial to an expired Rule for audit; it never changes a decision.
+    """
+    import drlink_rule_expiry
+
+    principal = plane_db.get_principal(identity)
+    if not principal:
+        return []
+    rows = [
+        row
+        for row in plane_db.conn.execute("SELECT * FROM ai_policy_rules WHERE enabled = 1 ORDER BY name")
+        if row["source_identity_id"] == principal["id"]
+        and drlink_rule_expiry.row_expires_at(row) is not None
+        and not drlink_rule_expiry.rule_in_effect(row)
+    ]
+    if not rows:
+        return []
+    matcher = None if destination == SERVER_SELF_TARGET else _AiDestinationMatcher(plane_db, rows, destination)
+    out = []
+    for row in rows:
+        if destination == SERVER_SELF_TARGET:
+            if row["destination_ref_kind"] != "server" or row["destination_ref_id"] != SERVER_SELF_REF_ID:
+                continue
+        elif row["destination_ref_kind"] == "server" or not matcher.matches(
+            row["destination_ref_kind"], row["destination_ref_id"]
+        ):
+            continue
+        out.append((row["name"], drlink_rule_expiry.row_expires_at(row)))
+    return out
+
+
+def _rule_expiry_in_effect(row) -> bool:
+    """Admission-time expiry check for one AI Rule row (fail closed)."""
+    import drlink_rule_expiry
+
+    return drlink_rule_expiry.rule_in_effect(row)
+
+
 def evaluate_ai_access_v24(
     plane_db,
     *,
@@ -5187,7 +5327,7 @@ def evaluate_ai_access_v24(
     mine = [
         row
         for row in plane_db.conn.execute("SELECT * FROM ai_policy_rules WHERE enabled = 1 ORDER BY name")
-        if row["source_identity_id"] == principal["id"]
+        if row["source_identity_id"] == principal["id"] and _rule_expiry_in_effect(row)
     ]
     matcher = None if destination == SERVER_SELF_TARGET else _AiDestinationMatcher(plane_db, mine, destination)
     perms_by_ref: dict = {}

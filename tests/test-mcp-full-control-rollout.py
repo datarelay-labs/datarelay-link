@@ -42,7 +42,7 @@ class RolloutTests(unittest.TestCase):
         self.head = "a" * 40
         self.dependencies = {
             "usr/local/lib/drlink/" + name: b"# compatible installed dependency\n"
-            for name in ("drlink_mcp_server_executor.py", "drlink_v24.py")
+            for name in ("drlink_mcp_server_executor.py", "drlink_v24.py", "drlink_rule_expiry.py")
         }
         self.selected = {"head": self.head, "source": str(self.root), "clean": True,
                          "files": self.files, "dependencies": self.dependencies}
@@ -509,7 +509,7 @@ class RolloutTests(unittest.TestCase):
         self.patches[-2].stop()
         source = self.root / "source"
         (source / "lib").mkdir(parents=True)
-        for name in (*rollout.MODULES, "drlink_mcp_server_executor.py", "drlink_v24.py"):
+        for name in (*rollout.MODULES, "drlink_mcp_server_executor.py", "drlink_v24.py", "drlink_rule_expiry.py"):
             (source / "lib" / name).write_text("VALUE = 1\n")
         def git(*args):
             return subprocess.check_output(["git", "-C", str(source), *args], stderr=subprocess.DEVNULL).decode().strip()

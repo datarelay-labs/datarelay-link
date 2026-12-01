@@ -16,6 +16,17 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   max 10 per issue, max 10 active unused, default TTL 1h, max TTL 24h, verifier-only persistence,
   batch revoke by `batch_id`. Bundle enrollment plans issue zero tickets.
 
+### UX-02 / UX-03 / UX-06 (feature branch, owner-approved CLI usability workstream)
+
+- UX-02: the existing Remote Service, Internet Access and AI Access Wizards complete a routine task without
+  an extra Object-menu visit: exact matches are reused, a missing object can be created inline, ambiguous
+  or broader matches are never chosen silently.
+- UX-03: existing `show internet-access`, `show ai-access` and `show remote-service` views report a service
+  level status, the first failing stage and the next action; stages without evidence read `NOT TESTED`.
+- UX-06: optional `expires` on WHITELIST allow Rules of Remote, Internet and AI Access (one-shot field and
+  ConfigurationBundle). Stored in UTC, admission-only, evaluated per new authorization including queued AI
+  jobs, retained when expired, audited without flooding. No new command, menu or resource.
+
 ## 2.4.0 — development target
 
 ### Candidate target: 2.4.0

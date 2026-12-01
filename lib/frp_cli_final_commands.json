@@ -1409,10 +1409,11 @@
     "roles": "server",
     "category": "Remote Access",
     "summary": "Create or edit a Remote Access rule",
-    "detail": "Create or edit a Remote Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
+    "detail": "Create or edit a Remote Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set remote-access <RULE>",
       "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled",
+      "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
       "set remote-access enabled",
       "set remote-access disabled"
     ],
@@ -1439,6 +1440,7 @@
       "source": null,
       "destination": null,
       "service": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }
@@ -1499,10 +1501,11 @@
     "roles": "server",
     "category": "Internet Access",
     "summary": "Create or edit an Internet Access rule",
-    "detail": "Create or edit an Internet Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
+    "detail": "Create or edit an Internet Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set internet-access <RULE>",
       "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled",
+      "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled expires 24h",
       "set internet-access enabled",
       "set internet-access disabled"
     ],
@@ -1528,6 +1531,7 @@
       "source": null,
       "destination": null,
       "service": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }
@@ -1588,12 +1592,13 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; set ai-access enabled/disabled controls the entire policy. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self.",
+    "detail": "Bare set ai-access opens the guided Rule name prompt; set ai-access enabled/disabled controls the entire policy. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
       "set ai-access allow-ops source automation-ai destination production-servers permission operations enabled",
       "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled",
+      "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled expires 24h",
       "set ai-access enabled",
       "set ai-access disabled"
     ],
@@ -1620,6 +1625,7 @@
       "paths": null,
       "accounts": null,
       "default-account": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }

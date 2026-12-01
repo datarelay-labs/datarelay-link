@@ -165,6 +165,14 @@ def cached_generation_status(plane: ControlPlane, plane_name: str, validated_rev
     return generation_status(plane, plane_name, validated_revision=validated_revision)
 
 
+def _observe_lapsed(observe) -> None:
+    """Best effort: audit that a denial came from an expired Rule; never alters the decision."""
+    try:
+        observe()
+    except Exception:
+        pass
+
+
 def parse_remote_addr(remote_addr: str) -> str:
     text = str(remote_addr or "").strip()
     if not text:
@@ -382,6 +390,8 @@ def authorize_remote(
     proto = "tcp"
     evaluation = plane.evaluate_remote_access(result["source_ip"], dest, proto, port)
     action = str(evaluation.get("action") or DECISION_DENY).upper()
+    if action != DECISION_ALLOW:
+        _observe_lapsed(lambda: plane.observe_lapsed_remote_denial(result["source_ip"], dest, proto, port))
     result["decision"] = DECISION_ALLOW if action == DECISION_ALLOW else DECISION_DENY
     if evaluation.get("implicit") and action != DECISION_ALLOW:
         result["reason"] = REASON_IMPLICIT_DENY
@@ -449,6 +459,10 @@ def authorize_internet(
         candidate_ips=candidate_ips,
     )
     action = str(evaluation.get("action") or DECISION_DENY).upper()
+    if action != DECISION_ALLOW:
+        _observe_lapsed(
+            lambda: plane.observe_lapsed_internet_denial(src, hostname, int(port), protocol, candidate_ips=candidate_ips)
+        )
     base["source_ip"] = src
     base["hostname"] = evaluation.get("destination") or hostname
     base["is_ip_literal"] = bool(evaluation.get("is_ip_literal"))

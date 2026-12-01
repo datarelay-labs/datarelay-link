@@ -381,11 +381,13 @@ def _show_internet_status(plane: ControlPlane) -> int:
                 cfg = loaded
         except (OSError, ValueError):
             cfg = {}
+    proxy_error = None
     try:
         host, port = listen_bind(cfg or None)
         proxy = "%s:%s" % (host, port)
     except Exception as exc:
         proxy = "unavailable (%s)" % exc
+        proxy_error = str(exc)
     sys.stdout.write(
         "\n".join(
             [
@@ -402,6 +404,18 @@ def _show_internet_status(plane: ControlPlane) -> int:
             ]
         )
         + "\n"
+    )
+    import drlink_service_diagnosis as diag
+
+    sys.stdout.write(
+        diag.render_diagnosis(
+            diag.internet_access_stages(
+                mode=mode,
+                enforcement=enforcement,
+                enabled_rules=enabled,
+                proxy_error=proxy_error,
+            )
+        ).lstrip("\n")
     )
     return 0
 

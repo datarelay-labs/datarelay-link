@@ -1243,13 +1243,25 @@ class MCPBridge:
         return 404, _jsonrpc_error(req_id, -32601, "Method not found")
 
     def _authorize(self, principal, endpoint: str, capability: str, operand=None) -> dict:
-        return v24.authorize_ai_capability_v24(
+        decision = v24.authorize_ai_capability_v24(
             self.plane,
             identity=principal["name"],
             destination=endpoint,
             capability=capability,
             operand=operand,
         )
+        if str((decision or {}).get("result") or "").upper() == "DENY":
+            self._observe_expired_rules(principal, endpoint)
+        return decision
+
+    def _observe_expired_rules(self, principal, endpoint: str) -> None:
+        """Best effort: attribute a denial to a lapsed Rule in the audit log, once per expiry."""
+        try:
+            for name, expires_at in v24.lapsed_ai_rules(self.plane, principal["name"], endpoint):
+                self.plane.record_rule_expiry_observed("ai-access", name, expires_at)
+        except Exception:
+            # Auditing the observation must never change or delay the (already fail-closed) decision.
+            pass
 
     @staticmethod
     def _rule_name(decision: dict):
@@ -1673,6 +1685,7 @@ class MCPBridge:
                 patterns=patterns,
                 timeout=int(timeout),
                 correlation_id=correlation_id,
+                authz_valid_until=v24.ai_authorization_valid_until(self.plane, decision),
             )
             duration_ms = int((time.monotonic() - start) * 1000)
             op_result = payload.get("result") or "ALLOW"
@@ -1705,7 +1718,7 @@ class MCPBridge:
         return _text_result(json.dumps(safe, indent=2), is_error=is_error)
 
     def _dispatch_endpoint(self, *, principal, client_id, endpoint_object_id, capability, arguments,
-                           patterns, timeout, correlation_id):
+                           patterns, timeout, correlation_id, authz_valid_until=None):
         """Dispatch through the client AI agent job path; return ``(job_id, payload)``."""
         with self._lock:
             job_id = self.plane.enqueue_ai_job(
@@ -1717,6 +1730,7 @@ class MCPBridge:
                 patterns=patterns,
                 timeout=timeout,
                 correlation_id=correlation_id,
+                authz_valid_until=authz_valid_until,
             )
         try:
             return job_id, self._await_job_result(job_id, client_id, capability, arguments,

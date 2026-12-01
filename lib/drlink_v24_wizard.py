@@ -409,9 +409,28 @@ def _inline_network_group(io: WizardIO, plane: ControlPlane, session: WizardSess
     return name
 
 
-def _inline_service_object(io: WizardIO, session: WizardSession) -> str:
-    name = _ask_text(io, "Service Object name", validate=lambda n: None if n else "Name is required.")
-    typ = _ask_choice(io, "Type", ["tcp", "udp", "fixed-tcp"])
+def _inline_service_object(
+    io: WizardIO,
+    session: WizardSession,
+    *,
+    types: tuple = ("tcp", "udp", "fixed-tcp"),
+    existing: tuple = (),
+) -> str:
+    taken = {str(n).lower() for n in existing}
+    taken.update(d.name.lower() for d in session.inline if d.kind in ("service-object", "service-group"))
+
+    def _validate_new_name(n: str) -> Optional[str]:
+        if not n:
+            return "Name is required."
+        if existing and n.lower() in taken:
+            return (
+                "'%s' already exists. Choose it from the Service Object list instead of "
+                "creating a duplicate." % n
+            )
+        return None
+
+    name = _ask_text(io, "Service Object name", validate=_validate_new_name)
+    typ = _ask_choice(io, "Type", list(types))
     port_s = _ask_text(
         io,
         "Port",
@@ -938,6 +957,31 @@ def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession) -
     return choice
 
 
+def _row_expires(row):
+    """expires_at of a stored Rule row, or None (permanent) when absent."""
+    try:
+        return row["expires_at"] if row is not None else None
+    except (IndexError, KeyError):
+        return None
+
+
+def _expiry_review_lines(expires_at, mode, command, *, now=None) -> list[str]:
+    """Read-only Expires line plus the admission-only note; never adds a prompt.
+
+    Only a WHITELIST allow Rule can expire, so a BLACKLIST policy shows nothing.
+    Omitting expiry in the Wizard preserves the stored value (the same as the CLI).
+    """
+    if str(mode or "").lower() == "blacklist":
+        return []
+    import drlink_rule_expiry as rx
+
+    return [
+        "Expires     : %s" % rx.format_expiry(expires_at, now=now),
+        "  Expiry stops NEW access only; sessions and jobs already admitted are not ended.",
+        "  Change it: %s expires 24h | <RFC3339 time with offset> | never" % command,
+    ]
+
+
 def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
     io = _io()
     plane_key = v24._plane_key(family)
@@ -991,7 +1035,11 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                     "",
                     "Effect:",
                     "  %s" % effect,
-                ],
+                ]
+                + _expiry_review_lines(
+                    _row_expires(existing), mode,
+                    "set %s-access %s" % (plane_key, name),
+                ),
             )
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
@@ -1276,6 +1324,13 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             review_lines.insert(0, "Operation   : %s Rule" % ("UPDATE existing" if existing is not None else "CREATE new"))
             if previous_destination is not None and previous_destination != destination:
                 review_lines.insert(4, "Replace destination: %s -> %s (this Rule only)" % (previous_destination, destination))
+            review_lines.extend(
+                _expiry_review_lines(
+                    _row_expires(existing),
+                    v24.get_access_policy(plane, "ai").get("mode"),
+                    "set ai-access %s" % name,
+                )
+            )
             action = _review_menu(
                 io,
                 session,
@@ -1540,6 +1595,26 @@ def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None) -> int:
         return 0
 
 
+def _remote_service_destination_names(plane: ControlPlane) -> list:
+    """Names an operator may type as a Remote Service destination (discovery only)."""
+    names: list = []
+    try:
+        for row in v24.list_network_objects(plane):
+            if row["name"] not in names:
+                names.append(row["name"])
+    except Exception:
+        pass
+    try:
+        for row in plane.conn.execute(
+            "SELECT name FROM agent_object_catalog WHERE kind = 'network-object' ORDER BY name"
+        ):
+            if row["name"] not in names:
+                names.append(row["name"])
+    except Exception:
+        pass
+    return names
+
+
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = plane.conn.execute(
@@ -1561,10 +1636,18 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     )
     try:
         while True:
+            session.inline.clear()
+            known_destinations = _remote_service_destination_names(plane)
             dest = _ask_text(
                 io,
                 "Destination (this-host or Network Object)",
                 default=session.draft.get("destination") or session.before.get("Destination"),
+                help_text=(
+                    "Existing Network Objects: %s. A literal host name or IP address also works."
+                    % ", ".join(known_destinations[:12])
+                    if known_destinations
+                    else "Use this-host or type a host name or IP address."
+                ),
             )
             svc_options = [
                 r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")
@@ -1574,7 +1657,22 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             ):
                 if row["name"] not in svc_options:
                     svc_options.append(row["name"])
-            service = _ask_choice(io, "Service Object", svc_options or ["ssh"])
+            service = _ask_choice(
+                io,
+                "Service Object",
+                svc_options or ["ssh"],
+                allow_create=[("service-object", "+ Create Service Object")],
+            )
+            if service == "+create:service-object":
+                # Remote Services use exactly one TCP/Fixed TCP Service Object. Never
+                # shadow an existing definition; the draft is applied only with the
+                # Remote Service itself in one Change Plan (context-local atomicity).
+                service = _inline_service_object(
+                    io,
+                    session,
+                    types=("tcp", "fixed-tcp"),
+                    existing=tuple(svc_options),
+                )
             enabled = _ask_yes_no(io, "Enabled", default=session.before.get("Enabled", "YES") == "YES")
             session.draft = {"destination": dest, "service": service, "enabled": enabled}
             action = _review_menu(
@@ -1593,15 +1691,19 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             if action == "edit":
                 continue
             reachable = v24.detect_server_reachable(plane)
-            result = v24.set_remote_service_agent(
+            result = _apply_inline_then(
                 plane,
-                name,
-                destination=dest,
-                service=service,
-                enabled=enabled,
-                oneshot=True,
-                root=plane.root,
-                server_reachable=reachable,
+                session,
+                lambda: v24.set_remote_service_agent(
+                    plane,
+                    name,
+                    destination=dest,
+                    service=service,
+                    enabled=enabled,
+                    oneshot=True,
+                    root=plane.root,
+                    server_reachable=reachable,
+                ),
             )
             sys.stdout.write(
                 v24.format_remote_service_view(
