@@ -3138,6 +3138,50 @@
   {
     "path": [
       "show",
+      "ssh-config"
+    ],
+    "roles": "server",
+    "category": "Managed Hosts",
+    "summary": "Export SSH Managed Services as OpenSSH, Termius or PuTTY profiles",
+    "detail": "Read-only. Prints connection profiles for existing SSH Managed Services to standard output using the registered service identity, the current public endpoint host and the allocated public port. Export all eligible services or one Managed Host Group. Optional explicit SSH username. Omitted services are listed on standard error. Nothing is imported, overwritten or changed; no secrets or host-key settings are included.",
+    "examples": [
+      "show ssh-config openssh",
+      "show ssh-config termius group <GROUP>",
+      "show ssh-config putty user <USERNAME>",
+      "show ssh-config openssh group <GROUP> user <USERNAME>"
+    ],
+    "args": [
+      {
+        "name": "CLIENT",
+        "required": true,
+        "complete": [
+          "openssh",
+          "termius",
+          "putty"
+        ]
+      },
+      {
+        "name": "[OPTIONS]",
+        "required": false,
+        "complete": [
+          "group",
+          "user"
+        ]
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
       "managed-hosts"
     ],
     "roles": "server",

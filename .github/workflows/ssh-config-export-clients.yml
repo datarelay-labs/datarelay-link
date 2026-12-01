@@ -1,0 +1,83 @@
+name: ssh-config-export-clients
+# Real-client qualification for SSH Config Export (roadmap #184 CEX-01..05).
+# OpenSSH: real sshd + real ssh on Linux. PuTTY: real reg import + real plink on Windows against a
+# temporary real SSH server (authentication and command execution).
+# Termius imports an ssh_config file through its GUI; that import is a user test and stays NOT_RUN here.
+on:
+  pull_request:
+    paths:
+      - 'lib/drlink_ssh_config_export.py'
+      - 'tests/test-ssh-config-export*.py'
+      - '.github/workflows/ssh-config-export-clients.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  openssh-linux:
+    name: OpenSSH real import and connection (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Setup Python
+        # actions/setup-python@v5.6.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Ensure OpenSSH client and server binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v sshd >/dev/null 2>&1 && [[ ! -x /usr/sbin/sshd ]]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          ssh -V
+      - name: Unit and regression tests
+        shell: bash
+        run: python3 -I tests/test-ssh-config-export.py
+      - name: Real OpenSSH import and connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:/usr/sbin"
+          python3 tests/test-ssh-config-export-openssh-live.py | tee openssh-live.out
+          if grep -q '^NOT_RUN' openssh-live.out; then
+            echo "OpenSSH live qualification did not run"; exit 1
+          fi
+          grep -q 'ALL OPENSSH LIVE CHECKS PASSED' openssh-live.out
+
+  putty-windows:
+    name: PuTTY real import and connection (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Setup Python
+        # actions/setup-python@v5.6.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install PuTTY
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install putty --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Chocolatey puts a shim on PATH; do not assume Program Files.
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
+          $plink = (Get-Command plink.exe -ErrorAction Stop).Source
+          Write-Host "plink resolved to $plink"
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $plink)
+      - name: Install temporary SSH server library
+        shell: bash
+        run: python -m pip install 'asyncssh>=2.14,<3'
+      - name: Real PuTTY reg import, plink authentication and command execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tests/test-ssh-config-export-putty-windows.py | tee putty-live.out
+          if grep -q '^NOT_RUN PUTTY_WINDOWS_QUALIFICATION' putty-live.out; then
+            echo "PuTTY qualification did not run"; exit 1
+          fi
+          grep -q 'ALL PUTTY WINDOWS LIVE CHECKS PASSED' putty-live.out
