@@ -8,6 +8,10 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ### Implemented (feature branch)
 
+- Isolated HTTPS E2E environment for the Rust Native MCP server
+  (`tools/operator-native-mcp-e2e-isolated.py`): own unit, loopback port, control socket and
+  state root; never the live Server DB, nginx, frps or the preview unit; auto-approval,
+  Server-self and local execution off; time-limited tunnel only with explicit consent.
 - ConfigurationBundle Change Plan engine (`lib/drlink_configuration_bundle.py`) with public CLI:
   `system export configuration`, `test configuration`, `system diff configuration`,
   `system apply configuration` (file or stdin).
@@ -15,6 +19,10 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - Bounded Zero-Touch issuance enforced in `issue_bootstrap_ticket` / batch API:
   max 10 per issue, max 10 active unused, default TTL 1h, max TTL 24h, verifier-only persistence,
   batch revoke by `batch_id`. Bundle enrollment plans issue zero tickets.
+
+### Planned follow-on (not implemented or released)
+
+- Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). The candidate on draft PR #332 retires the obsolete Python public Server paths; acceptance still requires actual four-client parity and state-preserving upgrade/rollback evidence. Current Control Plane, Agent and relay contracts are preserved. This is not a new version or support claim.
 
 ## 2.4.0 — development target
 

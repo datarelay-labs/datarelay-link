@@ -11,6 +11,11 @@ git ls-files -z '*.sh' | xargs -0 -r -n 1 bash -n --
 
 echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
+python3 tests/test-umcp-python-baseline.py
+python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-e2e-isolated-env.py
+python3 tests/test-umcp-oauth-adapter.py
+# Rust endpoint tests replace the retired Python public HTTP/OAuth suite.
 
 echo "=== pinned Rust runtime regression ==="
 cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
@@ -18,6 +23,9 @@ cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Carg
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 python3 scripts/verify-native-runtime-assets.py
+cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
+cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
+python3 tests/test-umcp-rust-server.py
 python3 tests/test-native-runtime-package-selection.py
 DRLINK_EGRESS_RUNTIME=rust \
 DRLINK_EGRESS_NATIVE_LIBRARY="$ROOT/native/drlink-egress/target/release/libdrlink_egress.so" \
@@ -39,7 +47,6 @@ DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrl
 python3 tests/test-mcp-server-local-executor.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
-python3 tests/test-ai-access-mcp-e2e.py
 
 echo "=== human E2E finding → fast regression links (supporting only) ==="
 python3 tests/test_persona_findings.py
@@ -169,15 +176,11 @@ python3 tests/test-v24-offline-tombstone-duplicate.py
 
 echo "=== Native MCP full-control regressions ==="
 python3 tests/test-mcp-server-full-control.py
-python3 tests/test-mcp-server-full-control-public.py
-# Real UID and file ownership test requires two actual OS accounts.
-if [[ "$(id -u)" == 0 ]]; then
-  : # The full public suite above already ran this case.
-else
-  sudo -n "$(command -v python3)" -B tests/test-mcp-server-full-control-public.py NativeFullControlPublicTests.test_real_two_account_uid_file_owner_and_job_grant
-fi
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-server-self.py
+python3 tests/test-mcp-operator-rollout.py
+python3 tests/test-mcp-native-direct-upgrade.py
+python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
 python3 tests/test-mcp-bridge-job-metrics.py
@@ -189,12 +192,9 @@ python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
 python3 tests/test-mcp-bridge-held-claim.py
 python3 tests/test-mcp-bridge-workers.py
-python3 tests/test-lperf-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
-python3 tests/test-mcp-agent-dispatch-latency.py
-python3 tests/test-mcp-bridge-concurrent-calls.py
 python3 tests/test-mcp-public-tls-lifecycle.py \
   McpTlsLifecycleTests.test_stopped_frontend_does_not_block_private_ca_or_import_recovery \
   McpTlsLifecycleTests.test_http01_publication_still_denies_unavailable_frontend_worker

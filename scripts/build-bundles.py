@@ -76,6 +76,7 @@ files=[
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/x86_64-unknown-linux-gnu/runtime-build.json',
  'lib/drlink_mcp_bridge.py',
+ 'lib/drlink_mcp_control.py',
  'lib/drlink_mcp_server_executor.py',
  'lib/drlink_mcp_full_control.py',
  'tools/operator-native-mcp-full-control.py',
@@ -109,8 +110,12 @@ files=[
  'server/drlink-egress.service',
  'server/drlink-tcp-egress.service',
  'server/drlink-frontend.service',
- 'server/drlink-mcp-bridge.py',
  'server/drlink-mcp-bridge.service',
+ 'server/drlink-mcp-server',
+ 'lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server',
+ 'lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json',
+ 'lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server',
+ 'lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json',
  'server/drlink-mcp-tls-renew.service',
  'server/drlink-mcp-tls-renew.timer',
  'tools/frp-create-client',
@@ -368,13 +373,27 @@ lines = stage.rstrip('\n').split('\n') + lines
 (dist/'bootstrap-server.sh').write_text('\n'.join(lines)+'\n')
 (dist/'bootstrap-server.sh').chmod(0o755)
 
-# Online transport: compact, verified common payload plus the original
-# compressed platform archives. Reconstruct the exact standalone installer
-# before execution so installed bundle identity remains unchanged.
-binary_rels = [rel for rel in server_rels if '/binaries/' in rel]
+# Online transport uses ONE core shared by every CPU. It is the exact offline
+# installer minus all separately downloaded binaries: the FRP archives and the
+# MCP server binary/provenance of both targets. The host downloads its own
+# artifacts first and the other target's MCP pair afterwards, then rebuilds the
+# byte-identical offline bundle whose SHA256 is verified before execution. One
+# shared core avoids shipping two ~99% identical copies of the installer body.
+def file_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+for stale in dist.glob('bootstrap-server-core-*.tar'):
+    stale.unlink()
+template = (root / 'scripts/bootstrap-server-online.sh').read_text()
+online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
+mcp_rels = [f'lib/native/{target}/{name}'
+            for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+            for name in ('drlink-mcp-server', 'mcp-server-build.json')]
+download_rels = [rel for rel in server_rels
+                 if '/binaries/' in rel or rel in mcp_rels]
 segments = []
 offset = 0
-for rel in binary_rels:
+for rel in download_rels:
     start = lines.index(f"base64 -d >\"$TMP/{rel}\" <<'B64'", offset)
     end = lines.index('B64', start + 1)
     segments.append(('\n'.join(lines[offset:start + 1]) + '\n').encode())
@@ -382,24 +401,18 @@ for rel in binary_rels:
 segments.append(('\n'.join(lines[offset:]) + '\n').encode())
 core = dist / 'bootstrap-server-core.tar'
 # USTAR metadata and uncompressed bytes are platform independent. gzip
-# deflate output differs between Linux and macOS zlib implementations.
+# output varies between Linux and macOS zlib implementations.
 with tarfile.open(core, mode='w', format=tarfile.USTAR_FORMAT) as archive:
     for index, data in enumerate(segments):
         item = tarfile.TarInfo(f'part-{index}')
         item.size, item.mode, item.mtime = len(data), 0o600, 0
         archive.addfile(item, io.BytesIO(data))
-
-def file_sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-template = (root / 'scripts/bootstrap-server-online.sh').read_text()
 rows = '\n'.join(
     f'    "{rel}|{file_sha(root / rel)}|{(root / rel).stat().st_size}"'
-    for rel in binary_rels
+    for rel in download_rels
 )
-online = (template.replace('@CORE_SHA256@', file_sha(core))
+online = (online.replace('@CORE_SHA256@', file_sha(core))
           .replace('@CORE_SIZE@', str(core.stat().st_size))
-          .replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
           .replace('@BINARY_ROWS@', rows))
 (dist / 'bootstrap-server-online.sh').write_text(online)
 (dist / 'bootstrap-server-online.sh').chmod(0o755)

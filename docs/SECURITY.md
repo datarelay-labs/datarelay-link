@@ -252,6 +252,8 @@ Do not reuse an upstream FRP token as a general management or MCP credential.
 
 ## 16. MCP Bridge trust boundary
 
+The approved next architecture is the [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) for ChatGPT Web, Claude Web, Claude Code and Codex. Use one authorization/state authority; no direct alternate DB writer, duplicate policy engine, trusted client-name shortcut, automatic consent or permission widening. Native loopback flexibility is restricted to port changes for an otherwise matching callback at authorization; bind token exchange to the actual authorized URI. Validate issuer/resource, PKCE, client metadata and SSRF defenses. Existing grants, revocation and audit remain authoritative. This planned migration does not establish runtime compliance.
+
 MCP is included in the v2.4.0 target.
 
 Stable v2.4.0 qualification is blocked until real ChatGPT owner/UI user authentication is proven end to end through the public MCP endpoint on a plan/surface that officially supports full MCP at evidence-capture time: OAuth Authorization Code/consent must complete, expected tools must be discovered, one policy-allowed operation must succeed, and one intentionally out-of-scope operation must be denied. Machine-side OAuth/MCP protocol conformance is required evidence but does not clear this real-user authentication gate by itself.
@@ -406,7 +408,7 @@ For file operations, store path, byte count/direction, result, and rule attribut
 
 A new MCP tool call sees current policy.
 
-A command already running is not implicitly killed by a later policy edit unless the operator invokes an explicit cancellation mechanism.
+A previously authorized operation is not terminated solely by an unrelated policy edit. For tracked native Server jobs, loss of the effective grant or account eligibility requires cancellation and denies subsequent input/poll/stop access under the current native execution contract (see [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md)); explicit cancellation and the existing Managed Host lifecycle remain distinct. Never reuse a stale authorization decision for a new invocation.
 
 ## 26. Audit integrity
 

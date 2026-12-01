@@ -24,9 +24,7 @@ Revoked/expired refresh tokens require a new authorization flow.
 
 A pre-existing ChatGPT connection reporting `oauth_refresh_token_missing`
 cannot be repaired by restarting the server: the host has no refresh token.
-After deploying this fix and refreshing cached tool metadata if needed,
-reconnect that existing app once and complete the normal OAuth/operator
-approval. Do not recreate the app, copy credentials, disable expiry, or
+When this specific client credential failure is confirmed, reconnect the existing app once and complete normal OAuth/operator approval; refresh cached tool metadata only if necessary. A normal compatible Server upgrade does not by itself require reconnecting. Do not recreate the app, copy credentials, disable expiry, or
 silently broaden a registered client's scope. Verify the new connection
 renews after access-token expiry before calling host interoperability fixed.
 
@@ -75,12 +73,14 @@ The combined setup reviews the active managed profile against its exact local fi
   use the OS service manager for persistent services. Inherited output pipes
   are closed with bounded reader cleanup and `output_complete=false` if
   a detached process keeps them open.
-- A Bridge restart ends its in-memory job registry and managed running jobs.
-  Old job IDs are not portable across restarts.
+- A Bridge restart ends its in-memory Server-local job registry and managed running jobs.
+  Old transient job IDs are not portable across restarts. Preserve durable Managed Host job records and audit; drain or cancel affected transient jobs before upgrade, and never automatically replay an interrupted command.
 
 ## Packaging and deployment
 
-Implement in the existing Bridge, native executor, Agent execution path, shared authorization and public CLI/configuration code. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. A legacy rollout helper may remain for compatible historical artifacts only; it is not the target user configuration procedure.
+The [Rust Native Universal MCP Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) candidate (draft PR #332) replaces the Python public Bridge, not native execution policy or Agent/FRP. Keep the existing authority and executor contract, with one authorized internal dispatch path. The superseded Python public-listener entry points and their tests are retired in the candidate; `tests/test-umcp-rust-server.py` and the adapter boundary tests replace them. Production cutover still requires actual four-client parity.
+
+For maintenance, implement in the Rust server, the Control Plane adapter, native executor, Agent execution path, shared authorization and public CLI/configuration code. UMCP replaced only the public Bridge transport and associated obsolete paths; the same executor and policy contract is reused. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. Historical rollout helpers are not a public configuration path. Retire superseded helpers from the final UMCP candidate and use immutable previous artifacts for qualified rollback; retain only migration or shared helpers with verified current callers.
 
 Use exact-HEAD, reviewed development qualification before rollout. Preserve TLS/OAuth, DB, audit, FRP, unrelated services and existing operator permissions. Back up changed configuration and runtime, verify artifact hashes, apply atomically or restore the previous effective state on failure; report incomplete rollback. No production deployment or permission change is authorized by this document. A current tool/platform denial is binding. Reconnection is required only for actual credential or host tool-discovery changes, not ordinary policy edits.
 
@@ -90,22 +90,26 @@ Focused source checks:
 
 ```bash
 python3 tests/test-mcp-server-full-control.py
-python3 tests/test-mcp-server-full-control-public.py
 python3 tests/test-mcp-full-control-rollout.py
 bash tests/test-project-file-manifest.sh
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-server-local-executor.py
-python3 tests/test-ai-access-mcp-e2e.py
-python3 tests/test-mcp-remote-connector-interop.py
+python3 tests/test-umcp-python-baseline.py
+python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-umcp-oauth-adapter.py
+cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
+python3 tests/test-umcp-rust-server.py
 ```
 
 The runtime suite includes real temporary Git add/commit/push/clone, file CRUD,
 general commands, prompt/stdin/EOF, output continuation, bounded registry,
 same-group cleanup, account/root opt-in, identity and live-policy denial.
-The public suite exercises authenticated HTTP `tools/list` and `tools/call`;
-internal handlers alone cannot establish discoverability or public dispatch.
+The Rust server suite exercises the authenticated public HTTP `tools/list` and
+`tools/call` endpoints, OAuth DCR/PKCE/token lifecycle, AI Access allow/deny,
+and the isolated Agent claim interface. Python bridge listener tests are retired;
+the Python module remains only as the Control Plane adapter.
 
-Source/loopback tests do not establish actual ChatGPT acceptance. After the
+Source/loopback tests do not establish actual ChatGPT acceptance or the planned Claude Web, Claude Code and Codex acceptance. After the
 qualified candidate is deployed, use the genuine existing Native MCP connection
 to demonstrate hostname/account, file CRUD, shell/argv, Git write/commit/push
 in a disposable repository, process input/output/stop, and the authorized
@@ -117,3 +121,25 @@ Request tool refresh/reconnection only after implementation and deployment,
 and only if new tool discovery needs it. Keep Desktop Commander until actual
 parity is evidenced. Main merge, stable release and the unrelated whole-product
 E2E roadmap are outside this MCP-only task.
+
+## Isolated HTTPS E2E environment (operator-applied)
+
+`tools/operator-native-mcp-e2e-isolated.py` prepares a separate instance of the exact candidate
+HEAD for real-client authentication without touching the live Server, nginx, frps or the existing
+preview unit:
+
+- `--preflight|--apply --expected-head <40-hex>` builds an immutable snapshot, a private state root
+  (`/var/lib/drlink-e2e-iso`, own control DB), a loopback-only unit on port 16190 and its own control
+  socket. Auto-approval, the Server-self target and Server-local execution stay off; the unit is
+  written but not started.
+- `--set-public-origin https://mcp.link.datarelay.run` records the public HTTPS origin and restarts
+  the isolated unit with it. Public HTTPS uses the owner-designated test-only `MCP_SERVER`
+  (SSH alias `mcp-link`) per `docs/E2E_EXECUTION_PROCEDURE.md`; the tool accepts only that exact
+  FQDN and opens no tunnel and no SSH session. Routing the FQDN to loopback port 16190 is the
+  owner's step and needs two prerequisites that this tool does not perform: clearing the `mcp-link`
+  SSH host-key mismatch and confirming test-only ownership. Until both are done no public URL
+  exists and the three real-client authentications stay `NOT_RUN`.
+- `--status`, `--checklist` (evidence checklist for Claude Code, ChatGPT Web and Claude Web, every
+  item `NOT_RUN` until the owner completes it) and `--teardown [--purge-state]`.
+
+The owner-run authentication of the three clients is not performed by this tool.

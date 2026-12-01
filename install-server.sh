@@ -55,7 +55,6 @@ for f in \
   "$BASE_DIR/lib/drlink_mcp_full_control.py" \
   "$BASE_DIR/lib/drlink_mcp_tls.py" \
   "$BASE_DIR/lib/drlink_mcp_tls_renew.py" \
-  "$BASE_DIR/server/drlink-mcp-bridge.py" \
   "$BASE_DIR/server/drlink-mcp-bridge.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="${DRLINK_INSTALL_ROOT:-/usr/local/lib/drlink}"
+case "$(uname -m)" in
+  x86_64) target=x86_64-unknown-linux-gnu ;;
+  aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
+  *) echo "ERROR: unsupported native MCP server architecture" >&2; exit 1 ;;
+esac
+binary="$ROOT/native/$target/drlink-mcp-server"
+if [[ ! -x "$binary" ]]; then
+  echo "ERROR: missing Rust Native MCP server for $target" >&2
+  exit 1
+fi
+exec "$binary" "$@"

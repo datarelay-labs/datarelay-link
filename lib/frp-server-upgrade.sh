@@ -18,18 +18,12 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_upgrade_reconcile.py
   drlink_qualified_artifacts.py
 )
-# Long-running drlink-mcp-bridge import closure. A project update must restart
-# the bridge when any of these files change; the process keeps them in memory.
-# Launcher server/drlink-mcp-bridge.py loads lib/drlink_mcp_bridge.py, which
-# imports drlink_ai_agent, drlink_control_db, drlink_control_plane,
-# frp_client_registry, and drlink_v24. OAuth/MCP request paths in those modules
-# also import drlink_mcp_tls, frp_server_config, drlink_mgmt_sync, and
-# drlink_upgrade_reconcile.
+# Rust native MCP is the only public listener; these modules are retained for
+# the authenticated local Control Plane adapter import closure it invokes.
 FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_mcp_bridge.py
   drlink_mcp_server_executor.py
   drlink_mcp_full_control.py
-  drlink-mcp-bridge.py
   drlink_ai_agent.py
   drlink_control_db.py
   drlink_control_plane.py

@@ -141,17 +141,44 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         core = ROOT / 'dist/bootstrap-server-core.tar'
         assets = list((ROOT/'third_party/frp').glob('*/binaries/*'))
         self.assertEqual(len(assets), 4)
-        self.assertLess(ONLINE.stat().st_size+core.stat().st_size+sum(x.stat().st_size for x in assets),
+        mcp_assets = [ROOT / f'lib/native/{t}/{n}'
+                      for t in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+                      for n in ('drlink-mcp-server', 'mcp-server-build.json')]
+        self.assertLess(ONLINE.stat().st_size+core.stat().st_size+
+                        sum(x.stat().st_size for x in assets + mcp_assets),
                         OFFLINE.stat().st_size*0.8)
+    def test_one_shared_core_replaces_per_architecture_copies(self):
+        self.assertEqual(sorted(p.name for p in (ROOT / 'dist').glob('bootstrap-server-core*')),
+                         ['bootstrap-server-core.tar'])
+        core = ROOT / 'dist/bootstrap-server-core.tar'
+        # The installer body minus every downloadable binary is shared by both
+        # CPUs; it must not carry either target's MCP binary or any FRP archive.
+        data = core.read_bytes()
+        lines = OFFLINE.read_bytes().split(b'\n')
+        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
+            start = ('base64 -d >"$TMP/lib/native/%s/drlink-mcp-server" <<\'B64\'' % target).encode()
+            first_data_line = lines[lines.index(start) + 1]
+            self.assertGreater(len(first_data_line), 60)
+            self.assertIn(start, data)               # part boundary is kept
+            self.assertNotIn(first_data_line, data)  # payload is downloaded, not embedded
+        self.assertLess(core.stat().st_size, OFFLINE.stat().st_size * 0.25)
     def assert_success(self, arch, native):
         result = self.run_installer(arch=arch)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
         requests=self.log.read_text().splitlines()
-        self.assertEqual(len(requests),5)
+        self.assertEqual(len(requests),9)
+        target = 'x86_64-unknown-linux-gnu' if arch == 'x86_64' else 'aarch64-unknown-linux-gnu'
+        other = 'aarch64-unknown-linux-gnu' if target.startswith('x86_64') else 'x86_64-unknown-linux-gnu'
         self.assertEqual(requests[0],'dist/bootstrap-server-core.tar')
         self.assertTrue(requests[1].endswith(native),requests)
-        self.assertEqual(len(set(requests)),5)
+        # Host MCP artifacts first; the other target's pair is still needed to
+        # rebuild the exact offline bundle whose SHA256 is verified afterwards.
+        self.assertEqual(requests[2:4], [f'lib/native/{target}/drlink-mcp-server',
+                                         f'lib/native/{target}/mcp-server-build.json'])
+        self.assertEqual(requests[4:6], [f'lib/native/{other}/drlink-mcp-server',
+                                         f'lib/native/{other}/mcp-server-build.json'])
+        self.assertEqual(len(set(requests)),9)
         self.assertEqual(self.marker.read_text().splitlines(),['--upgrade','--check'])
     def test_amd64(self):
         self.assert_success('x86_64','linux_amd64.tar.gz')

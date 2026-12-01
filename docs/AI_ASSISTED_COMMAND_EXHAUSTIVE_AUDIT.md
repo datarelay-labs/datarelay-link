@@ -334,7 +334,7 @@ MCP_DIRECT_LANE_MUST_NOT_BE_SIMULATED=YES
 AI_GENERATED_CLI_BUNDLE_LANE_CONTINUES=YES
 ~~~
 
-Do not substitute a local mock MCP server and call it real interoperability.
+Do not substitute a local mock MCP server and call it real interoperability. For the planned Rust-native Universal MCP candidate, retain separate actual-client evidence for ChatGPT Web, Claude Web, Claude Code and Codex per [UMCP-6](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30); this audit does not substitute for that qualification or extend client support.
 
 ## 8.1 Runtime contradiction and AI masking rule
 
@@ -426,4 +426,4 @@ At completion update the active `[AI Work]` issue with:
 
 Do not edit product code while this audit is active.
 
-Finish independent AI scenarios, consolidate findings, then hand bounded implementation slices to Cursor. After a product change, re-run affected direct CLI and AI-assisted scenarios on the new exact candidate.
+Finish independent AI scenarios, consolidate findings, then hand bounded implementation slices to the current owner-selected implementer. After a product change, re-run affected direct CLI and AI-assisted scenarios on the new exact candidate.

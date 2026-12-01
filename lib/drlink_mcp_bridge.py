@@ -1,51 +1,36 @@
 #!/usr/bin/env python3
-"""Data Relay Link MCP Bridge (MCP Streamable HTTP).
+"""Private Data Relay Link adapter for the Rust Native MCP server.
 
-Transport: Streamable HTTP POST /mcp (stateless for 2026-07-28; classic
-initialize handshake supported for OpenAI Plugin / older MCP hosts).
-Authentication modes:
-  Static Bearer — operator-issued drk_ tokens bound to an AI Identity
-  OAuth         — built-in OAuth 2.1 authorization server (authorization_code+PKCE
-                  S256 and client_credentials) issuing distinct expiring tokens
-Protected Resource Metadata: RFC 9728
-Authorization uses the canonical v2.4 AI Access model (ai_policy_rules /
-authorize_ai_capability_v24) on every tools/call — the same semantics as
-public ``test ai-access``. Legacy ai_access_rules are not an authority.
+This module connects the private local control socket to the existing Control
+Plane and Agent authority. Public MCP HTTP, OAuth endpoints and consent pages
+are served only by the Rust Native MCP server. Every tool call is authorized
+against current AI Access policy; OAuth identity alone grants no permission.
 """
 from __future__ import annotations
 
-from html import escape as html_escape
 import contextlib
-import functools
 import json
+import ipaddress
 import logging
 import os
 import re
-import shutil
-import signal
-import socket
 import sqlite3
-import tempfile
 import threading
 import time
 import traceback
-from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from socketserver import ThreadingMixIn
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
+from urllib.parse import urlsplit
 
 from drlink_ai_agent import AgentLoop, execute_local
 from drlink_db_watch import DbChangeWatcher, get_watcher
 from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_user
-from drlink_mcp_runtime import DispatchBudget, read_mcp_request_body, write_mcp_response
+from drlink_mcp_runtime import DispatchBudget
 from drlink_control_db import ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
     ControlPlane,
     path_allowed,
-    MCP_AUTH_MODEL,
     OAuthPendingCapacityError,
     OAuthScopeError,
 )
@@ -64,41 +49,22 @@ MCP_TRANSPORT = "streamable-http"
 MCP_SERVER_NAME = "data-relay-link"
 MCP_SERVER_VERSION = "2.4.0"
 MCP_SERVER_TITLE = "Data Relay Link"
-MCP_INSTRUCTIONS = (
-    "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; "
-    "the Server-self target is optional and separately authorized by AI Access. "
-    "OAuth authenticates the AI Identity but never grants permissions. "
-    "DRLink re-evaluates AI Identity and AI Access on each tools/call."
-)
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
-WWW_AUTHENTICATE_META = "mcp/www_authenticate"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 6103
-MAX_WORKERS = 32
-HEADER_MISMATCH = -32020
-UNSUPPORTED_PROTOCOL_VERSION = -32022
-INVALID_PARAMS = -32602
-LOCAL_ORIGINS = ("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost")
 PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPS_META = "io.modelcontextprotocol/clientCapabilities"
-NAME_BEARING = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
 OAUTH_PRIMARY_SCOPE = "drlink.ai"
 OAUTH_OPTIONAL_SCOPES = ("offline_access",)
 OAUTH_SUPPORTED_SCOPES = (OAUTH_PRIMARY_SCOPE,) + OAUTH_OPTIONAL_SCOPES
-# Public linking hints request renewal so a normal connection survives access
-# token expiry. This does not widen AI Access or silently upgrade an explicit
-# primary-only OAuth grant; the authorization flow still honors requested scopes.
-OAUTH_CONNECTION_SCOPE = " ".join(OAUTH_SUPPORTED_SCOPES)
 OAUTH_TOOL_SECURITY_SCHEMES = ({"type": "oauth2", "scopes": list(OAUTH_SUPPORTED_SCOPES)},)
+
+
 # Public MCP/OAuth rate limits and authorize admission key on a trusted source.
 # Peer address is the source unless the TCP peer is loopback, in which case the
 # local reverse proxy's X-Forwarded-For / X-Real-IP is accepted. Those headers
 # must be overwritten by nginx from $remote_addr. Forwarded headers from any
 # other peer are ignored.
-OAUTH_AUTHORIZE_RATE_LIMIT = 12
-OAUTH_AUTHORIZE_RATE_WINDOW_S = 60
-
-
 def trusted_oauth_source(peer: str, headers) -> str:
     """Admission source for public OAuth authorize.
 
@@ -108,17 +74,36 @@ def trusted_oauth_source(peer: str, headers) -> str:
     return str(request_source_ip(peer, headers) or "")
 
 
-def public_rate_source(peer: str, headers) -> str:
-    """Rate-limit identity for public MCP/OAuth surfaces.
+PROXY_IDENTITY_HEADERS = frozenset(
+    ("x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip")
+)
 
-    Same trusted-peer rule as authorize admission. An empty identity falls back
-    to the socket peer so the bucket stays finite.
+
+def has_proxy_identity_headers(headers) -> bool:
+    """True when the request carries any header a reverse proxy uses to name the client."""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return False
+    return any(str(k).lower() in PROXY_IDENTITY_HEADERS and str(v).strip() for k, v in items)
+
+
+def oauth_auto_approval_allowed(peer: str, source: str, headers=None) -> bool:
+    """Permit the development shortcut only for a truly direct loopback client.
+
+    The Rust listener may sit behind a loopback reverse proxy, so checking its
+    bind address or immediate peer alone would accidentally auto-approve a
+    forwarded public client. A request that carries any proxy identity header
+    was relayed, so it is never auto-approved even when the resolved source
+    looks like loopback (a proxy that does not append the real client would
+    otherwise let the client claim 127.0.0.1 itself).
     """
-    source = trusted_oauth_source(peer, headers)
-    if source:
-        return source
-    text = str(peer or "").strip()
-    return text or "unknown"
+    if has_proxy_identity_headers(headers):
+        return False
+    try:
+        return ipaddress.ip_address(str(peer)).is_loopback and ipaddress.ip_address(str(source)).is_loopback
+    except ValueError:
+        return False
 
 
 def oauth_operator_approval_command(plane: ControlPlane, pending_id: str, *, unbound: bool) -> str:
@@ -144,25 +129,6 @@ def oauth_operator_approval_command(plane: ControlPlane, pending_id: str, *, unb
                     and str(principal["credential_status"] or "").lower() in ("verified", "active")):
                 name = principal["name"]
     return "sudo drlink set ai-identity %s approve %s" % (name, pending_id or "<PENDING-ID>")
-
-
-def oauth_pending_approval_page(pending_id: str, command: str, continue_path: str) -> str:
-    """One consistent, copyable operator instruction for initial and pending consent."""
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>Approve MCP connection in DRLink CLI</title></head><body>"
-        "<h1>Approve MCP connection in DRLink CLI</h1>"
-        "<p>Pending request ID:</p><pre>%s</pre>"
-        "<p>Copy this ID. On the DRLink Server, run sudo drlink set ai-identity, "
-        "select or name the Identity and paste it into the Pending request ID prompt. "
-        "Review the request and approve it.</p>"
-        "<p>Alternatively, use the following operator command (replace the Identity placeholder if shown):</p>"
-        "<pre>%s</pre>"
-        "<p>After CLI approval, select Retry to finish the connection.</p>"
-        "<p><a href='%s'>Retry</a></p>"
-        "<p>This is a consent page, not a management UI.</p>"
-        "</body></html>"
-    ) % (html_escape(pending_id), html_escape(command), html_escape(continue_path, quote=True))
 
 
 # name, title, description, props, annotations
@@ -413,20 +379,6 @@ def _server_argument_error(name: str, arguments: dict) -> Optional[str]:
     return None
 
 
-ENDPOINT_TOOLS = frozenset(
-    {
-        "get_system_info",
-        "exec",
-        "read_file",
-        "write_file",
-        "delete_file",
-        "upload_file",
-        "download_file",
-        "list_processes",
-    }
-)
-
-
 def _server_info():
     return {
         "name": MCP_SERVER_NAME,
@@ -441,13 +393,6 @@ def _with_server_meta(result):
     meta[SERVER_INFO_META] = _server_info()
     payload["_meta"] = meta
     return payload
-
-
-def _jsonrpc_error(req_id, code, message, data=None):
-    err = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
 LOG = logging.getLogger("drlink.mcp_bridge")
@@ -526,10 +471,6 @@ def _log_internal_error(exc: BaseException, *, tool: str, correlation_id: Option
     return correlation_id
 
 
-def _jsonrpc_result(req_id, result):
-    return {"jsonrpc": "2.0", "id": req_id, "result": _with_server_meta(result)}
-
-
 def _text_result(text: str, *, is_error: bool = False) -> dict:
     out = {"content": [{"type": "text", "text": text}], "resultType": "complete"}
     if is_error:
@@ -571,49 +512,6 @@ def _tool_descriptor(name: str, title: str, desc: str, props: dict, annotations:
 def _header(headers, name: str) -> str:
     return headers.get(name) or headers.get(name.lower()) or headers.get(name.title()) or ""
 
-
-def _decode_mcp_header(value: str) -> str:
-    text = str(value or "")
-    if text.startswith("=?base64?") and text.endswith("?="):
-        import base64
-
-        try:
-            return base64.b64decode(text[len("=?base64?") : -2]).decode("utf-8")
-        except Exception:
-            return text
-    return text
-
-
-def _requested_protocol(body: dict, headers) -> Optional[str]:
-    """Best-effort protocol version from classic initialize params, _meta, or HTTP header."""
-    params = body.get("params") if isinstance(body.get("params"), dict) else None
-    if isinstance(params, dict):
-        classic = params.get("protocolVersion")
-        if isinstance(classic, str) and classic.strip():
-            return classic.strip()
-        meta = params.get("_meta")
-        if isinstance(meta, dict):
-            modern = meta.get(PROTOCOL_VERSION_META)
-            if isinstance(modern, str) and modern.strip():
-                return modern.strip()
-    hdr = _header(headers, "MCP-Protocol-Version")
-    return hdr.strip() if hdr else None
-
-
-def _is_handshake_version(version: Optional[str]) -> bool:
-    return isinstance(version, str) and version in HANDSHAKE_PROTOCOL_VERSIONS
-
-
-def _is_modern_version(version: Optional[str]) -> bool:
-    return isinstance(version, str) and version == MCP_PROTOCOL_VERSION
-
-
-def _negotiate_handshake_version(requested: Optional[str]) -> Optional[str]:
-    if not requested:
-        return LATEST_HANDSHAKE_VERSION
-    if requested in HANDSHAKE_PROTOCOL_VERSIONS:
-        return requested
-    return None
 
 class SharedRateLimiter:
     """Per-source request budgets shared by the Bridge worker processes (AUD-21 D7).
@@ -701,9 +599,6 @@ class MCPBridge:
         # Production default is False: Managed Host workers claim jobs themselves.
         # auto_agents is a hermetic test seam only (see refresh_local_agents).
         self.auto_agents = auto_agents
-        # Set by serve() in worker processes (AUD-21 D7); a single process keeps these defaults.
-        self.worker_index = 0
-        self.worker_count = 1
         self._shared_rate: Optional[SharedRateLimiter] = None
         # AUD-21 D5: per-process call budget for endpoint (Agent queue) dispatches.
         self.dispatch_budget = _dispatch_budget_from_env()
@@ -732,18 +627,6 @@ class MCPBridge:
             yield
         finally:
             self._dispatch_admission.release()
-
-    def warm_up(self) -> None:
-        """Build lazily created state once, so the first real calls do not pay for it."""
-        try:
-            import drlink_mcp_full_control  # noqa: F401
-
-            with self.plane.request_scope():
-                v24.evaluate_ai_access_v24(self.plane, identity="", destination="", permission="")
-                self.plane.status()
-                self.canonical_resource()
-        except Exception:  # warm-up never decides anything and must not stop a worker
-            logging.getLogger(__name__).debug("warm-up skipped", exc_info=True)
 
     def _full_control_runtime(self, full):
         """The one runtime: in this process, or the shared one when workers are running."""
@@ -951,296 +834,6 @@ class MCPBridge:
 
     def revoke_oauth_credential(self, token: str) -> bool:
         return self.plane.revoke_oauth_credential(token)
-
-    def validate_origin(self, headers) -> Optional[str]:
-        origin = _header(headers, "Origin")
-        if not origin:
-            return None
-        allowed = os.environ.get("DRLINK_MCP_ALLOWED_ORIGINS") or ""
-        extras = [x.strip() for x in allowed.split(",") if x.strip()]
-        host = (_header(headers, "Host") or "").split(":")[0].lower()
-        local_host = host in ("127.0.0.1", "localhost", "::1")
-        if origin.startswith(LOCAL_ORIGINS) or origin in extras:
-            return None
-        # Public MCP: allow HTTPS browser hosts (Cursor/Claude/ChatGPT) and
-        # reject DNS-rebinding Origins against loopback plus plaintext http.
-        if not local_host and origin.startswith("https://"):
-            return None
-        return origin
-
-    def www_authenticate_value(self) -> str:
-        base = self.canonical_public_base()
-        return (
-            'Bearer realm="drlink-mcp", '
-            'resource_metadata="%s/.well-known/oauth-protected-resource", '
-            'scope="%s", '
-            'error="invalid_token", '
-            'error_description="Authentication required"'
-        ) % (base, OAUTH_CONNECTION_SCOPE)
-
-    def www_authenticate_meta(self) -> dict:
-        return {WWW_AUTHENTICATE_META: [self.www_authenticate_value()]}
-
-    def validate_headers(self, body: dict, headers) -> Optional[tuple]:
-        req_id = body.get("id")
-        method = str(body.get("method") or "")
-        params = body.get("params") if isinstance(body.get("params"), dict) else None
-        requested = _requested_protocol(body, headers)
-        mcp_method = _header(headers, "Mcp-Method")
-
-        # Classic initialize / initialized / ping may omit the 2026 _meta envelope.
-        if method == "initialize":
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            # Only classic params.protocolVersion selects the handshake version.
-            # Modern MCP-Protocol-Version / _meta stamps are ignored here so hosts
-            # that probe initialize before discover still negotiate handshake-era.
-            classic = None
-            if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str):
-                classic = params.get("protocolVersion").strip() or None
-            if _is_modern_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version for initialize; use server/discover for %s"
-                    % MCP_PROTOCOL_VERSION,
-                    {
-                        "supported": [LATEST_HANDSHAKE_VERSION],
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            if classic and not _is_handshake_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            return None
-
-        if method in ("notifications/initialized", "ping"):
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            # ping is allowed on both eras; notifications/initialized is handshake-only.
-            if method == "notifications/initialized" and _is_modern_version(requested):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "notifications/initialized is not used on %s; protocol is stateless"
-                    % MCP_PROTOCOL_VERSION,
-                    {"supported": list(HANDSHAKE_PROTOCOL_VERSIONS), "requested": requested},
-                )
-            if requested and not (_is_handshake_version(requested) or _is_modern_version(requested)):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS) + [MCP_PROTOCOL_VERSION],
-                        "requested": requested,
-                    },
-                )
-            return None
-
-        # Handshake-era operational requests: header-based, no 2026 _meta envelope required.
-        if _is_handshake_version(requested) or (
-            not requested and isinstance(params, dict) and not isinstance(params.get("_meta"), dict)
-        ):
-            proto = _header(headers, "MCP-Protocol-Version")
-            if proto and not _is_handshake_version(proto):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {"supported": list(HANDSHAKE_PROTOCOL_VERSIONS), "requested": proto},
-                )
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            name_key = NAME_BEARING.get(method)
-            if name_key is not None:
-                body_value = params.get(name_key) if isinstance(params, dict) else None
-                hdr_name = _decode_mcp_header(_header(headers, "Mcp-Name"))
-                if body_value is not None and hdr_name and hdr_name != body_value:
-                    return 400, _jsonrpc_error(
-                        req_id,
-                        HEADER_MISMATCH,
-                        "Mcp-Name header does not match the request body's %r parameter" % name_key,
-                        {"name": "HeaderMismatch"},
-                    )
-            return None
-
-        # Modern 2026-07-28 streamable-http: require _meta envelope + header parity.
-        meta = params.get("_meta") if isinstance(params, dict) else None
-        if not isinstance(meta, dict):
-            return 400, _jsonrpc_error(
-                req_id,
-                INVALID_PARAMS,
-                "params._meta must be an object carrying the required %r and %r envelope keys"
-                % (PROTOCOL_VERSION_META, CLIENT_CAPS_META),
-            )
-        missing = [key for key in (PROTOCOL_VERSION_META, CLIENT_CAPS_META) if key not in meta]
-        if missing:
-            return 400, _jsonrpc_error(
-                req_id,
-                INVALID_PARAMS,
-                "params._meta is missing the required envelope key(s): %s" % ", ".join(missing),
-            )
-        proto_meta = meta.get(PROTOCOL_VERSION_META)
-        proto = _header(headers, "MCP-Protocol-Version")
-        if not proto or proto != proto_meta:
-            return 400, _jsonrpc_error(
-                req_id,
-                HEADER_MISMATCH,
-                "MCP-Protocol-Version header does not match the request envelope's protocol version",
-                {"name": "HeaderMismatch"},
-            )
-        if mcp_method != method:
-            return 400, _jsonrpc_error(
-                req_id,
-                HEADER_MISMATCH,
-                "Mcp-Method header does not match the request body's method",
-                {"name": "HeaderMismatch"},
-            )
-        name_key = NAME_BEARING.get(method)
-        if name_key is not None:
-            body_value = params.get(name_key) if isinstance(params, dict) else None
-            hdr_name = _decode_mcp_header(_header(headers, "Mcp-Name"))
-            if body_value is not None and hdr_name != body_value:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Name header does not match the request body's %r parameter" % name_key,
-                    {"name": "HeaderMismatch"},
-                )
-            if name_key == "name" and method == "tools/call" and not hdr_name:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Header mismatch: Mcp-Name is required",
-                    {"name": "HeaderMismatch"},
-                )
-        if not isinstance(proto_meta, str) or proto_meta != MCP_PROTOCOL_VERSION:
-            return 400, _jsonrpc_error(
-                req_id,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Unsupported protocol version",
-                {"supported": [MCP_PROTOCOL_VERSION], "requested": proto_meta},
-            )
-        return None
-
-    def handle_rpc(self, body: dict, headers, principal) -> tuple[int, dict]:
-        mismatch = self.validate_headers(body, headers)
-        if mismatch:
-            return mismatch
-        req_id = body.get("id")
-        method = str(body.get("method") or "")
-        params = body.get("params") or {}
-        if method == "initialize":
-            requested = None
-            if isinstance(params, dict):
-                requested = params.get("protocolVersion")
-            negotiated = _negotiate_handshake_version(requested if isinstance(requested, str) else None)
-            if negotiated is None:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": requested,
-                    },
-                )
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": _server_info(),
-                    "instructions": MCP_INSTRUCTIONS,
-                },
-            )
-        if method == "notifications/initialized":
-            # JSON-RPC notification: acknowledge without a result body.
-            return 202, {}
-        if method == "ping":
-            # Compatible empty ping result for both eras.
-            if req_id is None:
-                return 202, {}
-            return 200, _jsonrpc_result(req_id, {"resultType": "complete"})
-        if method == "server/discover":
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "supportedVersions": [MCP_PROTOCOL_VERSION],
-                    "capabilities": {"tools": {}},
-                    "ttlMs": 5000,
-                    "cacheScope": "private",
-                    "resultType": "complete",
-                    "instructions": MCP_INSTRUCTIONS,
-                },
-            )
-        if method == "tools/list":
-            tools = [_tool_descriptor(*entry) for entry in TOOL_DEFS]
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "tools": tools,
-                    "ttlMs": 5000,
-                    "cacheScope": "private",
-                    "resultType": "complete",
-                },
-            )
-        if method == "tools/call":
-            name = (params.get("name") if isinstance(params, dict) else None) or ""
-            args = params.get("arguments") if isinstance(params, dict) else {}
-            try:
-                result = self.call_tool(principal, name, args or {})
-                return 200, _jsonrpc_result(req_id, result)
-            except _DispatchedJobError as exc:
-                # After enqueue the command may have run: never invite a retry (D4).
-                cause = exc.__cause__ or exc
-                correlation_id = _log_internal_error(
-                    cause, tool=name, correlation_id=exc.correlation_id, job_id=exc.job_id
-                )
-                return 200, _jsonrpc_error(
-                    req_id, -32603, "internal error",
-                    {"correlation_id": correlation_id, "job_id": exc.job_id, "retryable": False},
-                )
-            except _BusyError:
-                # Refused before any audit row or job exists, so the caller may retry (D5).
-                return 200, _jsonrpc_error(
-                    req_id, -32001, "busy",
-                    {"retryable": True, "retry_after_ms": BUSY_RETRY_AFTER_MS},
-                )
-            except ControlPlaneError as exc:
-                return 200, _jsonrpc_result(req_id, _text_result("DENY: %s" % exc, is_error=True))
-            except Exception as exc:
-                correlation_id = _log_internal_error(exc, tool=name)
-                return 200, _jsonrpc_error(
-                    req_id, -32603, "internal error", {"correlation_id": correlation_id}
-                )
-        return 404, _jsonrpc_error(req_id, -32601, "Method not found")
 
     def _authorize(self, principal, endpoint: str, capability: str, operand=None) -> dict:
         return v24.authorize_ai_capability_v24(
@@ -1823,816 +1416,18 @@ class MCPBridge:
         return {"result": "TIMEOUT", "error": "agent did not complete the job"}
 
 
-class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-    daemon_threads = True
-    # Python's default of 5 resets bursts of simultaneous connects (AUD-21).
-    request_queue_size = 128
-    allow_reuse_address = True
-
-    def get_request(self):
-        native_accept = getattr(self, "_drlink_native_accept", None)
-        if native_accept is None:
-            return super().get_request()
-        fd = native_accept(self.socket.fileno())
-        if fd is None:
-            return super().get_request()
-        request = socket.socket(fileno=fd)
-        try:
-            client_address = request.getpeername()
-            if self.timeout is not None:
-                request.settimeout(self.timeout)
-            return request, client_address
-        except BaseException:
-            request.close()
-            raise
-
-
-def make_handler(bridge: MCPBridge):
-    def _scoped(method):
-        """Run one HTTP request on its own pooled SQLite connection (AUD-21)."""
-
-        @functools.wraps(method)
-        def wrapper(self, *args, **kwargs):
-            scope = getattr(bridge.plane, "request_scope", None)
-            with (scope() if scope is not None else contextlib.nullcontext()):
-                return method(self, *args, **kwargs)
-
-        return wrapper
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, fmt, *args):
-            return
-
-        def end_headers(self):
-            # Name the worker so operators and tests can tell which process answered.
-            if getattr(bridge, "worker_count", 1) > 1:
-                self.send_header("X-DRLink-Worker", str(bridge.worker_index))
-            super().end_headers()
-
-        def _send(self, code, payload, extra_headers=None, raw=None):
-            if raw is None:
-                raw = b"" if payload == {} and code == 202 else json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            if raw:
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-            else:
-                self.send_header("Content-Length", "0")
-            for k, v in (extra_headers or {}).items():
-                self.send_header(k, v)
-            self.end_headers()
-            if raw:
-                write_mcp_response(self.wfile, raw)
-
-        def _public_cors(self):
-            # Public metadata may be read cross-origin; credentials are never included.
-            return {
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
-                "Access-Control-Max-Age": "600",
-            }
-
-        def _client_addr(self):
-            try:
-                return self.client_address[0]
-            except Exception:
-                return "unknown"
-
-        def _trusted_oauth_source(self) -> str:
-            return trusted_oauth_source(self._client_addr(), self.headers)
-
-        def _rate_limited(
-            self, bucket: str, *, limit: int = 60, window_s: int = 60, source: Optional[str] = None
-        ) -> bool:
-            if source is None:
-                source = public_rate_source(self._client_addr(), self.headers)
-            key = "%s:%s" % (bucket, source)
-            shared = getattr(bridge, "_shared_rate", None)
-            if shared is not None:
-                try:
-                    return shared.limited(key, limit=limit, window_s=window_s)
-                except Exception:
-                    logging.getLogger(__name__).warning(
-                        "shared rate limiter unavailable; this worker counts on its own")
-            now = time.time()
-            with bridge._lock:
-                hits = getattr(bridge, "_rate_hits", None)
-                if hits is None:
-                    bridge._rate_hits = {}
-                    hits = bridge._rate_hits
-                window = hits.get(key)
-                if not window or now - window[0] >= window_s:
-                    hits[key] = [now, 1]
-                    return False
-                window[1] += 1
-                return window[1] > limit
-
-        def _origin_denied(self):
-            bad = bridge.validate_origin(self.headers)
-            if bad:
-                self._send(403, {"error": "invalid origin"})
-                return True
-            return False
-
-        def _www_auth(self):
-            return bridge.www_authenticate_value()
-
-        @_scoped
-        def do_GET(self):
-            if self._origin_denied():
-                return
-            parsed = urlparse(self.path)
-            if parsed.path in ("/healthz", "/health"):
-                st = bridge.plane.status()
-                mcp = "Healthy" if st.get("mcp_configured") else "Not configured"
-                self._send(200, {"status": mcp, "revision": st["revision"]})
-                return
-            if parsed.path in (
-                "/.well-known/oauth-protected-resource",
-                "/.well-known/oauth-protected-resource/mcp",
-            ):
-                self._send(200, bridge.oauth_metadata(self.headers), extra_headers=self._public_cors())
-                return
-            if parsed.path == "/.well-known/oauth-authorization-server":
-                self._send(200, bridge.as_metadata(self.headers), extra_headers=self._public_cors())
-                return
-            if parsed.path == "/oauth/authorize":
-                source = self._trusted_oauth_source()
-                if not source:
-                    self._send(
-                        503,
-                        {
-                            "error": "temporarily_unavailable",
-                            "error_description": "authorization source unavailable",
-                        },
-                    )
-                    return
-                if self._rate_limited(
-                    "authorize",
-                    limit=OAUTH_AUTHORIZE_RATE_LIMIT,
-                    window_s=OAUTH_AUTHORIZE_RATE_WINDOW_S,
-                    source=source,
-                ):
-                    self._send(
-                        429,
-                        {
-                            "error": "temporarily_unavailable",
-                            "error_description": "authorization rate limit exceeded; retry later",
-                        },
-                    )
-                    return
-                qs = parse_qs(parsed.query)
-                fields = {k: (v[0] if v else "") for k, v in qs.items()}
-                requested_scopes = tuple(x for x in str(fields.get("scope") or " ".join(OAUTH_SUPPORTED_SCOPES)).split() if x)
-                if OAUTH_PRIMARY_SCOPE not in requested_scopes or any(x not in OAUTH_SUPPORTED_SCOPES for x in requested_scopes):
-                    self._send(400, {"error": "invalid_scope", "error_description": "supported scopes: %s" % " ".join(OAUTH_SUPPORTED_SCOPES)})
-                    return
-                if str(fields.get("code_challenge_method") or "S256") != "S256":
-                    self._send(400, {"error": "invalid_request", "error_description": "code_challenge_method must be S256"})
-                    return
-                try:
-                    resource = bridge._require_canonical_resource(str(fields.get("resource") or ""))
-                    pending = bridge.plane.create_oauth_pending(
-                        client_id=str(fields.get("client_id") or ""),
-                        redirect_uri=str(fields.get("redirect_uri") or ""),
-                        code_challenge=str(fields.get("code_challenge") or ""),
-                        resource=resource,
-                        state=str(fields.get("state") or ""),
-                        source=source,
-                        scope=" ".join(requested_scopes),
-                    )
-                except OAuthPendingCapacityError as exc:
-                    self._send(
-                        503,
-                        {"error": exc.oauth_error, "error_description": str(exc)},
-                    )
-                    return
-                except OAuthScopeError as exc:
-                    self._send(400, {"error": exc.oauth_error, "error_description": str(exc)})
-                    return
-                except ControlPlaneError as exc:
-                    self._send(400, {"error": "invalid_request", "error_description": str(exc)})
-                    return
-                auto = os.environ.get("DRLINK_OAUTH_AUTO_APPROVE") == "1" and bridge.listen_host in (
-                    "127.0.0.1",
-                    "localhost",
-                    "::1",
-                )
-                if auto and not pending.get("unbound"):
-                    try:
-                        approved = bridge.plane.approve_oauth_pending(
-                            pending["id"], retain_for_browser=False
-                        )
-                    except ControlPlaneError as exc:
-                        self._send(400, {"error": "access_denied", "error_description": str(exc)})
-                        return
-                    loc = approved["redirect_uri"]
-                    sep = "&" if "?" in loc else "?"
-                    query = {"code": approved["code"], "iss": bridge.canonical_public_base()}
-                    if approved.get("state"):
-                        query["state"] = approved["state"]
-                    loc = "%s%s%s" % (loc, sep, urlencode(query))
-                    self.send_response(302)
-                    self.send_header("Location", loc)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                hint = oauth_operator_approval_command(
-                    bridge.plane, pending["id"], unbound=bool(pending.get("unbound")))
-                continue_path = "/oauth/continue?%s" % urlencode({"t": pending["completion_token"]})
-                page = oauth_pending_approval_page(pending["id"], hint, continue_path)
-                raw = page.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-            if parsed.path == "/oauth/continue":
-                qs = parse_qs(parsed.query)
-                token = (qs.get("t") or [""])[0]
-                try:
-                    result = bridge.plane.complete_oauth_pending_browser(token)
-                except ControlPlaneError as exc:
-                    self._send(400, {"error": "invalid_request", "error_description": str(exc)})
-                    return
-                status = result.get("status")
-                if status == "pending":
-                    continue_path = "/oauth/continue?%s" % urlencode({"t": token})
-                    pending_id = str(result.get("id") or "").strip()
-                    approval_hint = oauth_operator_approval_command(
-                        bridge.plane, pending_id, unbound=bool(result.get("unbound", True)))
-                    page = oauth_pending_approval_page(pending_id, approval_hint, continue_path)
-                    raw = page.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-                loc = str(result.get("redirect_uri") or "")
-                if not loc:
-                    self._send(400, {"error": "invalid_request", "error_description": "missing redirect_uri"})
-                    return
-                sep = "&" if "?" in loc else "?"
-                if status == "denied":
-                    query = {
-                        "error": result.get("error") or "access_denied",
-                        "error_description": result.get("error_description") or "denied",
-                        "iss": bridge.canonical_public_base(),
-                    }
-                    if result.get("state"):
-                        query["state"] = result["state"]
-                elif status == "approved":
-                    query = {"code": result["code"], "iss": bridge.canonical_public_base()}
-                    if result.get("state"):
-                        query["state"] = result["state"]
-                else:
-                    self._send(400, {"error": "invalid_request", "error_description": "unexpected status"})
-                    return
-                loc = "%s%s%s" % (loc, sep, urlencode(query))
-                self.send_response(302)
-                self.send_header("Location", loc)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self._send(404, {"error": "not found"})
-
-        @_scoped
-        def do_DELETE(self):
-            # 2026-07-28 removed protocol-level sessions; DELETE is not a session
-            # terminator. Answer 405 so official SDKs fail closed rather than hang.
-            self.send_response(405)
-            self.send_header("Allow", "GET, POST")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        @_scoped
-        def do_OPTIONS(self):
-            parsed = urlparse(self.path)
-            if parsed.path.startswith("/.well-known/") or parsed.path.startswith("/oauth/") or parsed.path in (
-                "/register",
-                "/mcp",
-            ):
-                self._send(204, {}, extra_headers=self._public_cors())
-                return
-            self.send_response(204)
-            self.send_header("Allow", "GET, POST")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        @_scoped
-        def do_POST(self):
-            if self._origin_denied():
-                return
-            parsed = urlparse(self.path)
-            # Agent claim/complete polls ~20Hz per Managed Host. Those POSTs must
-            # not share the public 120/min budget with MCP clients, or official
-            # SDK sessions 429 within a few seconds of bridge start.
-            if not parsed.path.startswith("/agent/v1/") and self._rate_limited(
-                "post", limit=120, window_s=60
-            ):
-                self._send(429, {"error": "rate_limited"})
-                return
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 2_000_000:
-                self._send(413, _jsonrpc_error(None, -32700, "payload too large"))
-                return
-            raw = read_mcp_request_body(self.rfile, length) if length else b"{}"
-            if parsed.path in ("/oauth/register", "/register"):
-                if self._rate_limited("register", limit=20, window_s=60):
-                    self._send(429, {"error": "rate_limited"})
-                    return
-                try:
-                    meta = json.loads(raw.decode("utf-8") or "{}")
-                except Exception:
-                    self._send(400, {"error": "invalid_client_metadata"})
-                    return
-                try:
-                    with bridge._lock:
-                        registered = bridge.register_oauth_client(meta if isinstance(meta, dict) else {})
-                except ControlPlaneError as exc:
-                    self._send(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
-                    return
-                self._send(201, registered, extra_headers=self._public_cors())
-                return
-            if parsed.path == "/oauth/revoke":
-                fields = {}
-                if self.headers.get("Content-Type", "").startswith("application/json"):
-                    try:
-                        fields = json.loads(raw.decode("utf-8") or "{}")
-                    except Exception:
-                        fields = {}
-                else:
-                    qs = parse_qs(raw.decode("utf-8"))
-                    fields = {k: (v[0] if v else "") for k, v in qs.items()}
-                token = str(fields.get("token") or "")
-                with bridge._lock:
-                    bridge.revoke_oauth_credential(token)
-                # RFC 7009: always return 200 whether or not the token existed.
-                self._send(200, {}, extra_headers=self._public_cors())
-                return
-            if parsed.path == "/oauth/token":
-                if self._rate_limited("token", limit=60, window_s=60):
-                    self._send(429, {"error": "rate_limited"})
-                    return
-                fields = {}
-                if self.headers.get("Content-Type", "").startswith("application/json"):
-                    try:
-                        fields = json.loads(raw.decode("utf-8") or "{}")
-                    except Exception:
-                        self._send(400, {"error": "invalid_request"})
-                        return
-                else:
-                    qs = parse_qs(raw.decode("utf-8"))
-                    fields = {k: (v[0] if v else "") for k, v in qs.items()}
-                auth = _header(self.headers, "Authorization")
-                if auth.lower().startswith("basic "):
-                    import base64
-
-                    try:
-                        decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
-                        cid, secret = decoded.split(":", 1)
-                        fields.setdefault("client_id", cid)
-                        fields.setdefault("client_secret", secret)
-                    except Exception:
-                        pass
-                try:
-                    issued = bridge.issue_oauth_token(fields, self.headers)
-                except ControlPlaneError as exc:
-                    self._send(400, {"error": "invalid_request", "error_description": str(exc)})
-                    return
-                if issued is None:
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", self._www_auth())
-                    body = json.dumps({"error": "invalid_client"}).encode("utf-8")
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    for k, v in self._public_cors().items():
-                        self.send_header(k, v)
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self._send(200, issued, extra_headers=self._public_cors())
-                return
-            if parsed.path in ("/agent/v1/claim", "/agent/v1/complete"):
-                client_id = bridge.authenticate_agent(self.headers)
-                if client_id is None:
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", 'Bearer realm="drlink-agent"')
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                try:
-                    body = json.loads(raw.decode("utf-8") or "{}")
-                except Exception:
-                    self._send(400, {"error": "parse error"})
-                    return
-                try:
-                    if parsed.path.endswith("/claim"):
-                        limit = int(body.get("limit") or 4)
-                        wait_ms = clamp_claim_wait_ms(body.get("wait_ms"))
-                        if wait_ms:
-                            # Held claim (AUD-21 step 2): answer the moment a job is
-                            # queued for this host. It must not hold the Bridge lock
-                            # while it waits.
-                            jobs = bridge.plane.claim_ai_jobs_held(client_id, limit, wait_ms)
-                        else:
-                            with bridge._lock:
-                                jobs = bridge.plane.claim_ai_jobs(client_id, limit)
-                        self._send(200, {"jobs": jobs})
-                        return
-                    full = body.get("result") or {}
-                    with bridge._lock:
-                        bridge._job_results[str(body.get("id") or "")] = full
-                        bridge.plane.complete_ai_job(
-                            str(body.get("id") or ""),
-                            client_id,
-                            full,
-                            claim_token=body.get("claim_token"),
-                            attempt_id=body.get("attempt_id"),
-                        )
-                    self._send(200, {"ok": True})
-                    return
-                except ControlPlaneError as exc:
-                    self._send(403, {"error": str(exc)})
-                    return
-            if parsed.path != "/mcp":
-                self._send(404, {"error": "not found"})
-                return
-            try:
-                body = json.loads(raw.decode("utf-8"))
-            except Exception:
-                self._send(400, _jsonrpc_error(None, -32700, "parse error"))
-                return
-            principal = bridge.authenticate(self.headers)
-            if principal is None:
-                if self._rate_limited("authfail", limit=30, window_s=60):
-                    self._send(429, {"error": "rate_limited"})
-                    return
-                err = _jsonrpc_error(body.get("id"), -32001, "unauthorized")
-                err["error"]["data"] = {"_meta": bridge.www_authenticate_meta()}
-                err["_meta"] = bridge.www_authenticate_meta()
-                payload = json.dumps(err).encode("utf-8")
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", self._www_auth())
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            code, result = bridge.handle_rpc(body, self.headers, principal)
-            extra = {}
-            if code == 200:
-                extra["Cache-Control"] = "no-store"
-            self._send(code, result, extra_headers=extra)
-
-    return Handler
-
-
-class _ReusePortServer(ThreadingHTTPServer):
-    """Lets several worker processes listen on one port; the kernel spreads new connections."""
-
-    allow_reuse_port = True
-
-
-def _clamp_workers(value) -> int:
-    try:
-        count = int(value)
-    except (TypeError, ValueError):
-        count = 1
-    return max(1, min(count, MAX_WORKERS))
-
-
-def _worker_memory_limit_bytes() -> int:
-    """Conservative memory ceiling of this process, not the cgroup mount root.
-
-    Resolve /proc/self/cgroup membership through /proc/self/mountinfo, accounting
-    for bind-mounted subtrees and nested parent limits on cgroup v2 and v1.
-    Missing membership/mount evidence fails closed for opt-in auto tuning.
-    """
-    try:
-        memory_kib = next(
-            int(line.split()[1])
-            for line in Path("/proc/meminfo").read_text().splitlines()
-            if line.startswith("MemTotal:")
-        )
-        host_limit = memory_kib * 1024
-        memberships = {}
-        for line in Path("/proc/self/cgroup").read_text().splitlines():
-            hierarchy, controllers, path = line.split(":", 2)
-            if not path.startswith("/") or any(x in (".", "..") for x in path.split("/")):
-                continue
-            if hierarchy == "0" and not controllers:
-                memberships["cgroup2"] = path
-            if "memory" in controllers.split(","):
-                memberships["cgroup"] = path
-        if not memberships:
-            return 0
-        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-    except (OSError, ValueError, IndexError, StopIteration):
-        return 0
-
-    def unescape(value):
-        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
-
-    limits = [host_limit]
-    resolved = False
-    for line in mounts:
-        if " - " not in line:
-            continue
-        pre, post = line.split(" - ", 1)
-        fields, options = pre.split(), post.split()
-        if len(fields) < 5 or len(options) < 3:
-            continue
-        fs_type = options[0]
-        if fs_type not in memberships:
-            continue
-        if fs_type == "cgroup" and "memory" not in options[2].split(","):
-            continue
-        mount_root = unescape(fields[3])
-        mount_point = unescape(fields[4])
-        member = memberships[fs_type]
-        root_parts = tuple(part for part in mount_root.split("/") if part)
-        member_parts = tuple(part for part in member.split("/") if part)
-        if any(part in (".", "..") for part in root_parts) or member_parts[:len(root_parts)] != root_parts:
-            continue
-        base = Path(mount_point)
-        current = base.joinpath(*member_parts[len(root_parts):])
-        name = "memory.max" if fs_type == "cgroup2" else "memory.limit_in_bytes"
-        resolved = True
-        while True:
-            try:
-                value = (current / name).read_text().strip()
-                if value == "max":
-                    pass
-                elif value.isdecimal() and int(value) > 0:
-                    limits.append(int(value))
-                else:
-                    return 0
-            except FileNotFoundError:
-                # The true cgroup v2 hierarchy root may omit memory.max when
-                # the memory controller is not enabled. Missing files on a
-                # service cgroup, bind-mounted subtree, or cgroup v1 mount
-                # leave the effective memory ceiling unknown.
-                if not (fs_type == "cgroup2" and current == base and mount_root == "/"):
-                    return 0
-            except OSError:
-                return 0
-            if current == base:
-                break
-            current = current.parent
-    return min(limits) if resolved else 0
-
-
-def _worker_effective_cpus() -> int:
-    """Conservative effective CPU count from affinity and inherited cgroup quota.
-
-    v2 cpu.max and v1 cpu.cfs_quota_us/period_us are read at each visible
-    ancestor of THIS process's cgroup. Missing/invalid resource facts return
-    one CPU; an explicit worker count always overrides automatic selection.
-    """
-    try:
-        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-        affinity = max(1, int(affinity))
-        memberships = {}
-        for line in Path("/proc/self/cgroup").read_text().splitlines():
-            hierarchy, controllers, membership = line.split(":", 2)
-            if any(x in (".", "..") for x in membership.split("/")) or not membership.startswith("/"):
-                continue
-            if hierarchy == "0" and not controllers:
-                memberships["cgroup2"] = membership
-            if "cpu" in controllers.split(","):
-                memberships["cgroup"] = membership
-        if not memberships:
-            return 1
-        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-    except (OSError, ValueError, IndexError):
-        return 1
-
-    def unescape(value):
-        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
-
-    quota_cores = []
-    observed = False
-    for line in mounts:
-        if " - " not in line:
-            continue
-        pre, post = line.split(" - ", 1)
-        fields, options = pre.split(), post.split()
-        if len(fields) < 5 or len(options) < 3:
-            continue
-        fs_type = options[0]
-        if fs_type not in memberships:
-            continue
-        if fs_type == "cgroup" and "cpu" not in options[2].split(","):
-            continue
-        mount_root = unescape(fields[3])
-        member = memberships[fs_type]
-        root_parts = tuple(x for x in mount_root.split("/") if x)
-        member_parts = tuple(x for x in member.split("/") if x)
-        if any(x in (".", "..") for x in root_parts) or member_parts[:len(root_parts)] != root_parts:
-            continue
-        base = Path(unescape(fields[4]))
-        current = base.joinpath(*member_parts[len(root_parts):])
-        observed = True
-        while True:
-            try:
-                if fs_type == "cgroup2":
-                    record = (current / "cpu.max").read_text().split()
-                    if len(record) != 2:
-                        raise ValueError("invalid cpu.max")
-                    raw_quota, raw_period = record
-                else:
-                    raw_quota = (current / "cpu.cfs_quota_us").read_text().strip()
-                    raw_period = (current / "cpu.cfs_period_us").read_text().strip()
-                if raw_quota not in ("max", "-1"):
-                    quota, period = int(raw_quota), int(raw_period)
-                    if quota <= 0 or period <= 0:
-                        return 1
-                    quota_cores.append(max(1, quota // period))
-            except FileNotFoundError:
-                # Cgroup v2 has no cpu.max at the TRUE hierarchy root.
-                # A bind-mounted subtree root is still a non-root cgroup,
-                # where a missing file must fail closed. Only ignore ENOENT
-                # for a root-mounted v2 hierarchy; never ignore EACCES.
-                if not (fs_type == "cgroup2" and current == base and mount_root == "/"):
-                    return 1
-            except (OSError, ValueError):
-                # Unreadable or malformed non-root quota cannot be proven safe.
-                return 1
-            if current == base:
-                break
-            current = current.parent
-    if not observed:
-        return 1
-    return max(1, min([affinity] + quota_cores))
-
-
-def _worker_count(value) -> int:
-    """Bounded opt-in tuning; legacy default remains exactly one worker.
-
-    LPERF measured 100 synthetic Agents and 30 calls on a 10-logical-CPU lab:
-    6 workers reduced p95 but had a borderline 503ms run; repeated 8-worker
-    runs left margin without changing policy. Auto is *opt-in* and
-    deliberately chooses one worker when CPU/memory resources are unknown.
-    """
-    if isinstance(value, str) and value.strip().lower() == "auto":
-        try:
-            cpus = _worker_effective_cpus()
-        except (OSError, ValueError):
-            cpus = 1
-        memory_bytes = _worker_memory_limit_bytes()
-        if memory_bytes < 2 * 1024 ** 3:
-            return 1
-        # On the measured 10-core lab, 8 worker processes left more p95
-        # margin than 6 under concurrent ALLOW and DENY bursts; keep a
-        # higher memory floor and leave the operator's explicit setting alone.
-        if cpus >= 10 and memory_bytes >= 4 * 1024 ** 3:
-            return min(MAX_WORKERS, 8)
-        return min(MAX_WORKERS, 6 if cpus >= 8 else (2 if cpus >= 4 else 1))
-    return _clamp_workers(value)
-
-
-def _run_worker(host, port, root, index, count, rundir) -> None:
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    bridge = MCPBridge(root=root, auto_agents=False)
-    bridge.listen_host = host
-    bridge.listen_port = int(port)
-    bridge.worker_index = index
-    bridge.worker_count = count
-    bridge._shared_rate = SharedRateLimiter(os.path.join(rundir, "rate.sqlite"))
-    bridge.warm_up()
-    httpd = _ReusePortServer((host, int(port)), make_handler(bridge))
-    httpd._drlink_native_accept = bridge._dispatch_admission.accept
-    httpd.serve_forever()
-
-
-def _run_full_control(path, root) -> None:
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    import drlink_mcp_full_control as full
-
-    full.serve_full_control(path, runtime=full.FullControlRuntime(policy_root=root))
-    threading.Event().wait()
-
-
-def _supervise(host, port, root, count) -> None:
-    """Run ``count`` Bridge workers and the one full-control process; restart what dies.
-
-    Nothing below opens a database, a socket or a thread in this process before it forks,
-    so every child starts clean. SIGTERM/SIGINT stop the children and then this process.
-    """
-    rundir = tempfile.mkdtemp(prefix="drlink-mcp-")
-    os.chmod(rundir, 0o700)
-    full_control_path = os.path.join(rundir, "fullcontrol.sock")
-    os.environ["DRLINK_MCP_FULLCONTROL_SOCKET"] = full_control_path
-    resolved_root = root or resolve_root()
-    slots: dict = {}
-    started: dict = {}
-    state = {"stopping": False}
-
-    def spawn(slot: str) -> None:
-        pid = os.fork()
-        if pid == 0:
-            code = 0
-            try:
-                if slot == "full-control":
-                    _run_full_control(full_control_path, resolved_root)
-                else:
-                    _run_worker(host, port, resolved_root, int(slot), count, rundir)
-            except BaseException:
-                traceback.print_exc()
-                code = 1
-            finally:
-                os._exit(code)
-        slots[slot] = pid
-        started[slot] = time.monotonic()
-
-    def request_stop(_signum, _frame) -> None:
-        state["stopping"] = True
-
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-    try:
-        spawn("full-control")
-        for index in range(count):
-            spawn(str(index))
-        while not state["stopping"]:
-            try:
-                pid, _status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            if pid == 0:
-                time.sleep(0.2)
-                continue
-            slot = next((name for name, child in slots.items() if child == pid), None)
-            if slot is None:
-                continue
-            # At most one restart per second per slot, so a worker that cannot start does not spin.
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - started[slot])))
-            if not state["stopping"]:
-                spawn(slot)
-    finally:
-        for pid in list(slots.values()):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        deadline = time.monotonic() + 5.0
-        for pid in list(slots.values()):
-            while time.monotonic() < deadline:
-                try:
-                    done, _ = os.waitpid(pid, os.WNOHANG)
-                except ChildProcessError:
-                    break
-                if done:
-                    break
-                time.sleep(0.05)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                except OSError:
-                    pass
-        shutil.rmtree(rundir, ignore_errors=True)
-
-
-def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
-    count = _worker_count(os.environ.get("DRLINK_MCP_WORKERS", "1") if workers is None else workers)
-    if count > 1:
-        _supervise(host, int(port), root, count)
-        return
-    # Production bridge never starts Server-local Managed Host impersonation loops.
-    bridge = MCPBridge(root=root, auto_agents=False)
-    bridge.listen_host = host
-    bridge.listen_port = int(port)
-    httpd = ThreadingHTTPServer((host, int(port)), make_handler(bridge))
-    httpd._drlink_native_accept = bridge._dispatch_admission.accept
-    httpd.serve_forever()
+def serve(*args, **kwargs):
+    del args, kwargs
+    raise RuntimeError(
+        "the Python MCP public transport has been retired; run the Rust native MCP server"
+    )
 
 
 def main(argv=None):
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Data Relay Link MCP Bridge")
-    parser.add_argument("--listen", default=os.environ.get("DRLINK_MCP_LISTEN", DEFAULT_LISTEN))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("DRLINK_MCP_PORT", DEFAULT_PORT)))
-    parser.add_argument(
-        "--workers",
-        type=str,
-        default=os.environ.get("DRLINK_MCP_WORKERS", "1"),
-        help="Bridge worker processes (1..32 or opt-in auto; default 1)",
+    del argv
+    raise SystemExit(
+        "the Python MCP public transport has been retired; run the Rust native MCP server"
     )
-    args = parser.parse_args(argv)
-    serve(args.listen, args.port, workers=args.workers)
 
 
 if __name__ == "__main__":

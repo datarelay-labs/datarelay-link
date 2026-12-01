@@ -56,9 +56,8 @@ def _save(path: Path, data: bytes, mode=0o600):
 
 def _unit_sha(unit: str) -> str:
     matches = re.findall(
-        r"^ExecStart=/usr/bin/python3 " + re.escape(str(preview.ROOT_INSTALL)) +
-        r"/([0-9a-f]{40})/lib/drlink_mcp_bridge\.py --listen 127\.0\.0\.1 --port " +
-        str(preview.PORT) + "$",
+        r"^ExecStart=" + re.escape(str(preview.ROOT_INSTALL)) +
+        r"/([0-9a-f]{40})/" + re.escape(preview.SERVER_RELATIVE.as_posix()) + "$",
         unit,
         re.M,
     )

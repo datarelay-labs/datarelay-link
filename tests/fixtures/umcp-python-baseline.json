@@ -1,0 +1,62 @@
+{
+  "source": "lib/drlink_mcp_bridge.py",
+  "python_mcp_version": "2.4.0",
+  "transport": "streamable-http",
+  "current_protocol_version": "2026-07-28",
+  "classic_handshake_versions": [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25"
+  ],
+  "routes": {
+    "GET": [
+      "/healthz",
+      "/health",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+      "/.well-known/oauth-authorization-server",
+      "/oauth/authorize",
+      "/oauth/continue"
+    ],
+    "POST": [
+      "/oauth/register",
+      "/register",
+      "/oauth/revoke",
+      "/oauth/token",
+      "/agent/v1/claim",
+      "/agent/v1/complete",
+      "/mcp"
+    ],
+    "DELETE": ["* -> 405"],
+    "OPTIONS": ["/.well-known/*", "/oauth/*", "/register", "/mcp"]
+  },
+  "tools": [
+    "get_server",
+    "server_read_file",
+    "server_write_file",
+    "server_delete_file",
+    "server_git",
+    "server_run",
+    "server_exec",
+    "server_job_poll",
+    "server_job_input",
+    "server_job_stop",
+    "list_hosts",
+    "get_host",
+    "get_system_info",
+    "exec",
+    "read_file",
+    "write_file",
+    "delete_file",
+    "upload_file",
+    "download_file",
+    "list_processes"
+  ],
+  "identity_and_authority": {
+    "oauth_authenticates_ai_identity": true,
+    "oauth_grants_ai_access": false,
+    "authorization_rechecked_each_tools_call": true,
+    "durable_authority": "Python ControlPlane and SQLite"
+  }
+}

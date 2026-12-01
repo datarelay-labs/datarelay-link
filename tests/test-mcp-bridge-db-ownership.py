@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """AUD-21 step 1: the MCP Bridge must not share one SQLite connection across threads.
 
-Every request thread used to run on the single connection opened by
-ControlPlane.__init__, which produced SQLITE_MISUSE and interleaved cursors under
-concurrent calls. `ControlPlane.request_scope()` now lends each request a pooled,
-lightweight connection of its own; the listener backlog is raised so a burst of
-simultaneous connects is not reset.
+ControlPlane.request_scope() lends each concurrent adapter request its own pooled
+connection and preserves read-only settings, nested scope identity, rollback and pool bounds.
 
 Disposable temp roots only; no service or credential is touched.
 """
@@ -18,8 +15,6 @@ import sys
 import tempfile
 import threading
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +22,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import BUSY_TIMEOUT_MS  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
-from drlink_mcp_bridge import MCPBridge, ThreadingHTTPServer, make_handler  # noqa: E402
 
 
 class _Capture(logging.Handler):
@@ -170,41 +164,6 @@ class InjectedConnectionTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-class BridgeIntegrationTests(unittest.TestCase):
-    def test_listener_backlog_is_large_enough_for_a_burst_of_connects(self):
-        self.assertGreaterEqual(ThreadingHTTPServer.request_queue_size, 128)
-
-    def test_every_http_method_runs_inside_a_request_scope(self):
-        tmp = tempfile.mkdtemp(prefix="drlink-db-own-http-")
-        plane = ControlPlane(tmp)
-        bridge = MCPBridge(root=tmp, plane=plane, auto_agents=False)
-        entered = {"count": 0}
-        original = plane.request_scope
-
-        def counting_scope():
-            entered["count"] += 1
-            return original()
-
-        plane.request_scope = counting_scope
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(bridge))
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        base = "http://127.0.0.1:%s" % httpd.server_address[1]
-        try:
-            for method, path in (("GET", "/mcp"), ("POST", "/mcp"), ("DELETE", "/mcp"), ("OPTIONS", "/mcp")):
-                request = urllib.request.Request(base + path, data=b"{}" if method == "POST" else None, method=method)
-                try:
-                    urllib.request.urlopen(request, timeout=10).read()
-                except urllib.error.HTTPError:
-                    pass  # status is irrelevant; the handler must have run in a scope
-            self.assertEqual(entered["count"], 4)
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=5)
-            bridge.close()
-            plane.close()
-            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

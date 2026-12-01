@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import sqlite3
 import subprocess
@@ -29,6 +30,14 @@ PORT = 16106
 ROOT_INSTALL = Path("/opt/drlink-native-mcp-preview/releases")
 DB = Path("/var/lib/drlink/drlink.db")
 PUBLIC = "https://access.xdr.ooo/mcp"
+NATIVE_TARGET = {
+    ("x86_64", "Linux"): "x86_64-unknown-linux-gnu",
+    ("aarch64", "Linux"): "aarch64-unknown-linux-gnu",
+}.get((platform.machine().lower(), platform.system()))
+if NATIVE_TARGET is None:
+    raise RuntimeError("Native MCP preview requires a packaged Linux x86_64 or aarch64 target")
+SERVER_RELATIVE = Path("lib/native") / NATIVE_TARGET / "drlink-mcp-server"
+RUNTIME_RELATIVE = Path("lib/native") / NATIVE_TARGET / "libdrlink_mcp_runtime.so"
 
 
 def command(args: list[str], *, check: bool = True, capture: bool = True):
@@ -50,12 +59,13 @@ def source_integrity(expected: str):
                         "-C", str(SOURCE), *cmd], check=False)
         if code.returncode:
             raise RuntimeError("Candidate worktree has uncommitted tracked changes")
-    expected_content = (SOURCE / "lib/drlink_mcp_server_executor.py").read_bytes()
-    committed = subprocess.check_output(["git", "-c", f"safe.directory={SOURCE}",
-                                         "-C", str(SOURCE), "show",
-                                         expected + ":lib/drlink_mcp_server_executor.py"])
-    if expected_content != committed:
-        raise RuntimeError("Executor source does not match exact candidate HEAD")
+    for relative in (Path("lib/drlink_mcp_server_executor.py"), SERVER_RELATIVE, RUNTIME_RELATIVE):
+        expected_content = (SOURCE / relative).read_bytes()
+        committed = subprocess.check_output(["git", "-c", f"safe.directory={SOURCE}",
+                                             "-C", str(SOURCE), "show",
+                                             expected + ":" + relative.as_posix()])
+        if expected_content != committed:
+            raise RuntimeError(f"Native MCP candidate asset does not match exact HEAD: {relative}")
     print(f"SOURCE_HEAD_PASS={actual}")
 
 
@@ -136,11 +146,14 @@ def immutable_snapshot(expected: str) -> Path:
             tf.extractall(temp, filter="data")
         if not (temp / "lib/drlink_mcp_server_executor.py").is_file():
             raise RuntimeError("Server executor absent from immutable snapshot")
-        if not (temp / "lib/drlink_mcp_bridge.py").is_file():
-            raise RuntimeError("MCP Bridge absent from immutable snapshot")
+        if not (temp / "lib/drlink_mcp_control.py").is_file():
+            raise RuntimeError("Private Control Plane adapter absent from immutable snapshot")
+        for relative in (SERVER_RELATIVE, RUNTIME_RELATIVE):
+            if not (temp / relative).is_file():
+                raise RuntimeError(f"Rust MCP runtime asset absent from immutable snapshot: {relative}")
         for file in temp.rglob("*"):
             if file.is_file():
-                file.chmod(0o644)
+                file.chmod(0o755 if file.relative_to(temp) == SERVER_RELATIVE else 0o644)
             elif file.is_dir():
                 file.chmod(0o755)
         os.replace(temp, dest)
@@ -162,6 +175,9 @@ def backup_db() -> Path:
 
 
 def unit_content(release: Path) -> str:
+    server = release / SERVER_RELATIVE
+    runtime = release / RUNTIME_RELATIVE
+    control_socket = "/run/drlink-mcp-native-preview/mcp-control.sock"
     return f"""# Managed by operator-native-mcp-preview.py; isolated dev-only preview
 [Unit]
 Description=Data Relay Link v2.4 Server Native MCP preview
@@ -173,10 +189,19 @@ Type=simple
 User=root
 Group=root
 UMask=0077
-Environment=DRLINK_MCP_PUBLIC_URL={PUBLIC}
+RuntimeDirectory=drlink-mcp-native-preview
+RuntimeDirectoryMode=0700
+Environment=DRLINK_MCP_NATIVE_PUBLIC_URL={PUBLIC}
+Environment=DRLINK_MCP_ROOT=/var/lib/drlink
+Environment=DRLINK_MCP_CONTROL_SOCKET={control_socket}
+Environment=DRLINK_MCP_CONTROL_PROGRAM={release}/lib/drlink_mcp_control.py
+Environment=DRLINK_MCP_NATIVE_LIBRARY={runtime}
+Environment=DRLINK_MCP_RUNTIME=rust
+Environment=DRLINK_MCP_LISTEN=127.0.0.1
+Environment=DRLINK_MCP_PORT={PORT}
 Environment=DRLINK_MCP_SERVER_SELF_ENABLED=1
 Environment=DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0
-ExecStart=/usr/bin/python3 {release}/lib/drlink_mcp_bridge.py --listen 127.0.0.1 --port {PORT}
+ExecStart={server}
 Restart=on-failure
 RestartSec=4
 NoNewPrivileges=true
@@ -224,8 +249,8 @@ def local_probe():
 def wait_ready(timeout_seconds: float = 15.0):
     """Wait for the newly started service to bind its loopback MCP port.
 
-    systemd Type=simple considers ExecStart successful before Python finishes
-    importing modules, initializing SQLite and binding the HTTP listener.
+    systemd Type=simple considers ExecStart successful before Rust starts the
+    private Control Plane adapter and binds its HTTP listener.
     Only connection failures are retried; authentication/metadata errors fail.
     """
     deadline = time.monotonic() + timeout_seconds
@@ -287,11 +312,12 @@ def resume(expected: str):
         raise RuntimeError("Expected root-owned immutable preview snapshot is missing")
     if UNIT.read_text(encoding="utf-8") != unit_content(snapshot):
         raise RuntimeError("Preview unit differs from the verified managed definition")
-    for relative in ("lib/drlink_mcp_bridge.py", "lib/drlink_mcp_server_executor.py",
-                     "lib/drlink_control_plane.py", "lib/drlink_v24.py", "VERSION"):
+    for relative in (Path("lib/drlink_mcp_control.py"), Path("lib/drlink_mcp_bridge.py"),
+                     Path("lib/drlink_mcp_server_executor.py"), Path("lib/drlink_control_plane.py"),
+                     Path("lib/drlink_v24.py"), Path("VERSION"), SERVER_RELATIVE, RUNTIME_RELATIVE):
         source_bytes = subprocess.check_output(
             ["git", "-c", f"safe.directory={SOURCE}", "-C", str(SOURCE),
-             "show", f"{expected}:{relative}"]
+             "show", f"{expected}:{relative.as_posix()}"]
         )
         dest = snapshot / relative
         if not dest.is_file() or dest.is_symlink() or dest.read_bytes() != source_bytes:

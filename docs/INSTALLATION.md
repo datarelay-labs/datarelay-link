@@ -219,6 +219,8 @@ Those prerequisites remain operator/environment responsibility unless an explici
 
 ## 9. Installation validation
 
+For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss. This requirement does not describe the currently installed Python Bridge.
+
 A production candidate is not considered installed/qualified merely because bootstrap exits successfully.
 
 At minimum verify:
