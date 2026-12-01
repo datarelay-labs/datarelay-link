@@ -373,43 +373,47 @@ lines = stage.rstrip('\n').split('\n') + lines
 (dist/'bootstrap-server.sh').write_text('\n'.join(lines)+'\n')
 (dist/'bootstrap-server.sh').chmod(0o755)
 
-# Online transport uses an architecture-specific core and downloads only that
-# host's MCP binary/provenance. The other target remains in the core so both
-# variants reconstruct the exact standalone installer.
+# Online transport uses ONE core shared by every CPU. It is the exact offline
+# installer minus all separately downloaded binaries: the FRP archives and the
+# MCP server binary/provenance of both targets. The host downloads its own
+# artifacts first and the other target's MCP pair afterwards, then rebuilds the
+# byte-identical offline bundle whose SHA256 is verified before execution. One
+# shared core avoids shipping two ~99% identical copies of the installer body.
 def file_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+for stale in dist.glob('bootstrap-server-core-*.tar'):
+    stale.unlink()
 template = (root / 'scripts/bootstrap-server-online.sh').read_text()
 online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
-for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
-    mcp_rels = [f'lib/native/{target}/{name}'
-                for name in ('drlink-mcp-server', 'mcp-server-build.json')]
-    download_rels = [rel for rel in server_rels
-                     if '/binaries/' in rel or rel in mcp_rels]
-    segments = []
-    offset = 0
-    for rel in download_rels:
-        start = lines.index(f"base64 -d >\"$TMP/{rel}\" <<'B64'", offset)
-        end = lines.index('B64', start + 1)
-        segments.append(('\n'.join(lines[offset:start + 1]) + '\n').encode())
-        offset = end
-    segments.append(('\n'.join(lines[offset:]) + '\n').encode())
-    core = dist / f'bootstrap-server-core-{target}.tar'
-    # USTAR metadata and uncompressed bytes are platform independent. gzip
-    # output varies between Linux and macOS zlib implementations.
-    with tarfile.open(core, mode='w', format=tarfile.USTAR_FORMAT) as archive:
-        for index, data in enumerate(segments):
-            item = tarfile.TarInfo(f'part-{index}')
-            item.size, item.mode, item.mtime = len(data), 0o600, 0
-            archive.addfile(item, io.BytesIO(data))
-    rows = '\n'.join(
-        f'    "{rel}|{file_sha(root / rel)}|{(root / rel).stat().st_size}"'
-        for rel in download_rels
-    )
-    prefix = 'X86' if target.startswith('x86_64') else 'ARM'
-    online = (online.replace(f'@{prefix}_CORE_SHA256@', file_sha(core))
-              .replace(f'@{prefix}_CORE_SIZE@', str(core.stat().st_size))
-              .replace(f'@{prefix}_BINARY_ROWS@', rows))
+mcp_rels = [f'lib/native/{target}/{name}'
+            for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+            for name in ('drlink-mcp-server', 'mcp-server-build.json')]
+download_rels = [rel for rel in server_rels
+                 if '/binaries/' in rel or rel in mcp_rels]
+segments = []
+offset = 0
+for rel in download_rels:
+    start = lines.index(f"base64 -d >\"$TMP/{rel}\" <<'B64'", offset)
+    end = lines.index('B64', start + 1)
+    segments.append(('\n'.join(lines[offset:start + 1]) + '\n').encode())
+    offset = end
+segments.append(('\n'.join(lines[offset:]) + '\n').encode())
+core = dist / 'bootstrap-server-core.tar'
+# USTAR metadata and uncompressed bytes are platform independent. gzip
+# output varies between Linux and macOS zlib implementations.
+with tarfile.open(core, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+    for index, data in enumerate(segments):
+        item = tarfile.TarInfo(f'part-{index}')
+        item.size, item.mode, item.mtime = len(data), 0o600, 0
+        archive.addfile(item, io.BytesIO(data))
+rows = '\n'.join(
+    f'    "{rel}|{file_sha(root / rel)}|{(root / rel).stat().st_size}"'
+    for rel in download_rels
+)
+online = (online.replace('@CORE_SHA256@', file_sha(core))
+          .replace('@CORE_SIZE@', str(core.stat().st_size))
+          .replace('@BINARY_ROWS@', rows))
 (dist / 'bootstrap-server-online.sh').write_text(online)
 (dist / 'bootstrap-server-online.sh').chmod(0o755)
 

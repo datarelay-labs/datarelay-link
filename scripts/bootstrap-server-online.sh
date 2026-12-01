@@ -40,20 +40,11 @@ drlink_online_install() (
     printf '%s  %s\n' "$digest" "$dest" | sha256sum --check --status ||
       fail "SHA256 mismatch: $rel"
   }
-  case "$target" in
-    x86_64-unknown-linux-gnu)
-      core_rel='dist/bootstrap-server-core-x86_64-unknown-linux-gnu.tar'
-      core_sha='@X86_CORE_SHA256@'; core_size='@X86_CORE_SIZE@'
-      rows=(
-@X86_BINARY_ROWS@
-      ) ;;
-    aarch64-unknown-linux-gnu)
-      core_rel='dist/bootstrap-server-core-aarch64-unknown-linux-gnu.tar'
-      core_sha='@ARM_CORE_SHA256@'; core_size='@ARM_CORE_SIZE@'
-      rows=(
-@ARM_BINARY_ROWS@
-      ) ;;
-  esac
+  core_rel='dist/bootstrap-server-core.tar'
+  core_sha='@CORE_SHA256@'; core_size='@CORE_SIZE@'
+  rows=(
+@BINARY_ROWS@
+  )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
   fetch "$core_rel" "$core_sha" "$core_size" "$work/core.tar"
   mkdir "$work/core"
@@ -63,17 +54,24 @@ drlink_online_install() (
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
     [[ "$rel" != lib/native/* && "$rel" == *"$native" ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
+  done
+  # Host MCP artifacts first. The other target's pair is not run here; it is
+  # needed only to rebuild the exact offline bundle verified below.
+  for row in "${rows[@]}"; do
+    IFS='|' read -r rel digest size <<< "$row"
+    [[ "$rel" == lib/native/"$target"/* ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
-    [[ "$rel" == lib/native/* ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    [[ "$rel" == lib/native/* && "$rel" != lib/native/"$target"/* ]] || continue
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   for row in "${rows[@]}"; do
     IFS='|' read -r rel digest size <<< "$row"
     [[ "$rel" != lib/native/* && "$rel" != *"$native" ]] || continue
-    fetch "$rel" "$digest" "$size" "$work/${rel##*/}"
+    fetch "$rel" "$digest" "$size" "$work/${rel//\//__}"
   done
   echo 'Reconstructing and verifying the qualified offline installer...'
   bundle="$work/bootstrap-server.sh"
@@ -82,7 +80,7 @@ drlink_online_install() (
     for row in "${rows[@]}"; do
       IFS='|' read -r rel digest size <<< "$row"
       cat "$work/core/part-$index"
-      base64 --wrap=76 "$work/${rel##*/}"
+      base64 --wrap=76 "$work/${rel//\//__}"
       index=$((index + 1))
     done
     cat "$work/core/part-$index"
