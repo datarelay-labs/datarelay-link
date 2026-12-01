@@ -3,12 +3,14 @@
 
 The environment must never share a listener, state directory, control socket or
 unit with the live Server, the existing Native MCP preview, nginx or frps, and
-the third-party tunnel exposure must need an explicit operator flag.
+the public origin is limited to the owner-designated mcp-link FQDN (no third-party tunnel).
 """
 from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -46,7 +48,7 @@ class IsolatedUnitTests(unittest.TestCase):
         self.assertIn("Environment=DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0\n", self.unit)
         self.assertNotRegex(self.unit, r"AUTO_APPROVE")
 
-    def test_public_url_comes_from_the_tunnel_env_file_not_the_unit(self):
+    def test_public_url_comes_from_the_env_file_not_the_unit(self):
         self.assertIn("EnvironmentFile=%s\n" % self.tool.ENV_FILE, self.unit)
         self.assertNotIn("access.xdr.ooo", self.unit)
 
@@ -67,33 +69,53 @@ class GuardTests(unittest.TestCase):
             self.tool.validate_isolation(service="drlink-mcp-native-preview.service")
         self.tool.validate_isolation()
 
-    def test_tunnel_needs_explicit_third_party_consent(self):
-        with self.assertRaises(RuntimeError):
-            self.tool.require_consent(False)
-        self.tool.require_consent(True)
+    def test_public_origin_is_limited_to_the_designated_mcp_link_fqdn(self):
+        self.assertEqual(self.tool.MCP_LINK_HOST, "mcp.link.datarelay.run")
+        for ok in ("https://mcp.link.datarelay.run", "https://mcp.link.datarelay.run/"):
+            self.assertEqual(self.tool.public_mcp_url(ok), "https://mcp.link.datarelay.run/mcp", ok)
+        for bad in (
+            "http://mcp.link.datarelay.run",
+            "https://evil.example.com",
+            "https://mcp.link.datarelay.run.evil.example",
+            "https://evil.example.com/mcp.link.datarelay.run",
+            "https://mcp.link.datarelay.run@evil.example.com",
+            "https://user:pw@mcp.link.datarelay.run",
+            "https://mcp.link.datarelay.run:8443",
+            "https://mcp.link.datarelay.run/other",
+            "https://mcp.link.datarelay.run/?x=1",
+            "https://mcp.link.datarelay.run/#frag",
+            "",
+        ):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.tool.public_mcp_url(bad)
 
-    def test_tunnel_url_parser_accepts_only_https_trycloudflare(self):
-        log = "INF |  https://quiet-river-1234.trycloudflare.com  |\n"
-        self.assertEqual(self.tool.parse_tunnel_url(log), "https://quiet-river-1234.trycloudflare.com")
-        for bad in ("http://a.trycloudflare.com", "https://evil.example.com", "no url here",
-                    "https://a.trycloudflare.com.evil.example"):
-            self.assertIsNone(self.tool.parse_tunnel_url(bad), bad)
+    def test_tool_has_no_third_party_tunnel_surface(self):
+        for name in ("tunnel_start", "require_consent", "parse_tunnel_url", "CLOUDFLARED", "TUNNEL_UNIT"):
+            self.assertFalse(hasattr(self.tool, name), name)
+        source = (ROOT / "tools/operator-native-mcp-e2e-isolated.py").read_text(encoding="utf-8").lower()
+        for needle in ("cloudflare", "trycloudflare", "--tunnel-start", "third-party-exposure"):
+            self.assertNotIn(needle, source, needle)
 
-    def test_public_mcp_url_is_the_tunnel_origin_plus_mcp(self):
-        self.assertEqual(
-            self.tool.public_mcp_url("https://quiet-river-1234.trycloudflare.com"),
-            "https://quiet-river-1234.trycloudflare.com/mcp",
-        )
-        with self.assertRaises(RuntimeError):
-            self.tool.public_mcp_url("http://quiet-river-1234.trycloudflare.com")
+    def test_cli_modes_exclude_tunnel_and_reject_a_foreign_public_origin(self):
+        script = ROOT / "tools/operator-native-mcp-e2e-isolated.py"
+        for argv in (["--tunnel-start"], ["--consent-third-party-exposure", "--status"]):
+            result = subprocess.run([sys.executable, "-I", str(script), *argv], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, argv)  # argparse usage error, nothing executed
+            self.assertNotIn("E2E_ISOLATED_ERROR", result.stderr, argv)
+            self.assertNotIn("--tunnel-start", result.stderr.split("error:")[0], argv)
+        for origin in ("https://evil.example.com", ""):
+            result = subprocess.run([sys.executable, "-I", str(script), "--set-public-origin", origin],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, origin)
+            self.assertIn("E2E_ISOLATED_ERROR=RuntimeError", result.stderr, origin)
 
 
 class ChecklistTests(unittest.TestCase):
     def test_checklist_covers_the_three_user_clients_without_secrets(self):
-        text = load().checklist("https://quiet-river-1234.trycloudflare.com/mcp")
+        text = load().checklist("https://mcp.link.datarelay.run/mcp")
         for client in ("Claude Code", "ChatGPT Web", "Claude Web"):
             self.assertIn(client, text)
-        self.assertIn("https://quiet-river-1234.trycloudflare.com/mcp", text)
+        self.assertIn("https://mcp.link.datarelay.run/mcp", text)
         self.assertIn("NOT_RUN", text)
         self.assertIsNone(re.search(r"(?i)(secret|token|password)\s*[:=]\s*\S{6,}", text))
 

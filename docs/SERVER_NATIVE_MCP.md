@@ -132,9 +132,13 @@ preview unit:
   (`/var/lib/drlink-e2e-iso`, own control DB), a loopback-only unit on port 16190 and its own control
   socket. Auto-approval, the Server-self target and Server-local execution stay off; the unit is
   written but not started.
-- `--tunnel-start --consent-third-party-exposure` starts a Cloudflare quick tunnel to that loopback
-  port for at most four hours and records its HTTPS URL. This is a third-party exposure and needs the
-  owner's explicit flag.
+- `--set-public-origin https://mcp.link.datarelay.run` records the public HTTPS origin and restarts
+  the isolated unit with it. Public HTTPS uses the owner-designated test-only `MCP_SERVER`
+  (SSH alias `mcp-link`) per `docs/E2E_EXECUTION_PROCEDURE.md`; the tool accepts only that exact
+  FQDN and opens no tunnel and no SSH session. Routing the FQDN to loopback port 16190 is the
+  owner's step and needs two prerequisites that this tool does not perform: clearing the `mcp-link`
+  SSH host-key mismatch and confirming test-only ownership. Until both are done no public URL
+  exists and the three real-client authentications stay `NOT_RUN`.
 - `--status`, `--checklist` (evidence checklist for Claude Code, ChatGPT Web and Claude Web, every
   item `NOT_RUN` until the owner completes it) and `--teardown [--purge-state]`.
 

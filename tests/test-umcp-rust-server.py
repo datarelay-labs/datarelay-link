@@ -367,6 +367,14 @@ class RustNativeMcpE2E(unittest.TestCase):
                 callback = urllib.parse.urlparse(headers["Location"])
                 query = urllib.parse.parse_qs(callback.query)
                 self.assertEqual(query["state"], ["umcp-state"])
+                # The completion token is single use: replay must be rejected and must never re-issue a code.
+                status, replay_headers, replay_body = open_request(
+                    "/oauth/continue?t=" + completion, redirects=False
+                )
+                self.assertGreaterEqual(status, 400, status)
+                self.assertLess(status, 500, status)
+                self.assertNotIn("code=", replay_headers.get("Location", ""))
+                self.assertNotIn(query["code"][0].encode(), replay_body)
 
                 def token_request(fields):
                     return open_request(
@@ -434,6 +442,13 @@ class RustNativeMcpE2E(unittest.TestCase):
                 cimd_callback = urllib.parse.urlparse(cimd_headers["Location"])
                 cimd_query = urllib.parse.parse_qs(cimd_callback.query)
                 self.assertEqual(cimd_query["state"], ["cimd-flow"])
+                status, cimd_replay_headers, cimd_replay_body = open_request(
+                    "/oauth/continue?t=" + cimd_completion, redirects=False
+                )
+                self.assertGreaterEqual(status, 400, status)
+                self.assertLess(status, 500, status)
+                self.assertNotIn("code=", cimd_replay_headers.get("Location", ""))
+                self.assertNotIn(cimd_query["code"][0].encode(), cimd_replay_body)
                 status, _, cimd_token_body = token_request({
                     "grant_type": "authorization_code", "code": cimd_query["code"][0],
                     "redirect_uri": "http://127.0.0.1:4301/callback", "client_id": cimd_client_id,

@@ -6,8 +6,10 @@ Isolation contract (enforced by validate_isolation and tests/test-e2e-isolated-e
   * never the live Server DB (/var/lib/drlink), nginx, frps, or the existing
     Native MCP preview unit, which this tool does not read, stop or modify;
   * auto-approval, the Server-self target and Server-local execution stay off;
-  * public HTTPS is a time-limited Cloudflare quick tunnel that exposes only this
-    loopback port, and starting it needs --consent-third-party-exposure.
+  * public HTTPS is the owner-designated test-only MCP_SERVER (SSH alias mcp-link, FQDN
+    mcp.link.datarelay.run); this tool opens no tunnel and no SSH session. It only records that
+    origin with --set-public-origin after the owner has cleared the host-key check and the
+    test-only ownership confirmation and has routed the origin to this loopback port.
 
 The tool writes no tokens or credentials. Real user authentication for Claude
 Code, ChatGPT Web and Claude Web is performed by the owner (see --checklist).
@@ -18,7 +20,6 @@ import argparse
 import io
 import os
 import platform
-import re
 import shutil
 import socket
 import subprocess
@@ -27,20 +28,19 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent.parent
 SERVICE = "drlink-e2e-isolated.service"
-TUNNEL_UNIT = "drlink-e2e-tunnel"
 PORT = 16190
 STATE_ROOT = Path("/var/lib/drlink-e2e-iso")
 ENV_FILE = Path("/etc/drlink-e2e-isolated/public.env")
 UNIT_PATH = Path("/etc/systemd/system") / SERVICE
 ROOT_INSTALL = Path("/opt/drlink-e2e-isolated/releases")
 RUN_DIR = "drlink-e2e-isolated"
-CLOUDFLARED = Path("/usr/local/bin/cloudflared")
-TUNNEL_MAX_SECONDS = 4 * 3600
+MCP_LINK_HOST = "mcp.link.datarelay.run"
 FORBIDDEN_PORTS = frozenset({80, 443, 7000, 16105, 16106})
 FORBIDDEN_SERVICES = frozenset({
     "drlink-server.service", "drlink-mcp-native-preview.service", "drlink-mcp-bridge.service",
@@ -53,7 +53,6 @@ NATIVE_TARGET = {
 }.get((platform.machine().lower(), platform.system()))
 SERVER_RELATIVE = Path("lib/native") / (NATIVE_TARGET or "unsupported") / "drlink-mcp-server"
 RUNTIME_RELATIVE = Path("lib/native") / (NATIVE_TARGET or "unsupported") / "libdrlink_mcp_runtime.so"
-TUNNEL_URL = re.compile(r"https://([a-z0-9][a-z0-9-]*)\.trycloudflare\.com(?![A-Za-z0-9.\-])")
 
 
 def validate_isolation(port: int = PORT, state_root: Path = STATE_ROOT, service: str = SERVICE) -> None:
@@ -66,22 +65,16 @@ def validate_isolation(port: int = PORT, state_root: Path = STATE_ROOT, service:
         raise RuntimeError(f"service {service} is not an isolated E2E unit")
 
 
-def require_consent(flag: bool) -> None:
-    if not flag:
-        raise RuntimeError(
-            "starting the public tunnel sends traffic through a third party (Cloudflare "
-            "quick tunnel); pass --consent-third-party-exposure to proceed")
-
-
-def parse_tunnel_url(text: str):
-    match = TUNNEL_URL.search(text)
-    return match.group(0) if match else None
-
-
 def public_mcp_url(origin: str) -> str:
-    if not origin.startswith("https://"):
+    """Return the /mcp URL for the designated mcp-link origin; anything else is refused."""
+    parts = urllib.parse.urlsplit(origin)
+    if parts.scheme != "https":
         raise RuntimeError("public E2E origin must be https")
-    return origin.rstrip("/") + "/mcp"
+    if parts.hostname != MCP_LINK_HOST or parts.username or parts.password or parts.port:
+        raise RuntimeError(f"public E2E origin must be exactly https://{MCP_LINK_HOST}")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise RuntimeError("public E2E origin must not carry a path, query or fragment")
+    return f"https://{MCP_LINK_HOST}/mcp"
 
 
 def unit_content(release: Path) -> str:
@@ -279,39 +272,21 @@ def wait_ready(seconds: float = 20.0) -> None:
             time.sleep(0.25)
 
 
-def tunnel_start(consent: bool) -> None:
-    require_consent(consent)
+def set_public_origin(origin: str) -> None:
+    """Record the owner-routed mcp-link origin and restart the isolated unit with it."""
+    url = public_mcp_url(origin)
     if os.geteuid() != 0 or not UNIT_PATH.exists():
         raise RuntimeError("run --apply as root first")
-    if not CLOUDFLARED.is_file():
-        raise RuntimeError(f"{CLOUDFLARED} is not installed")
-    command(["systemctl", "start", SERVICE])
-    wait_ready()
-    command(["systemd-run", f"--unit={TUNNEL_UNIT}", f"--property=RuntimeMaxSec={TUNNEL_MAX_SECONDS}",
-             "--property=Restart=no", str(CLOUDFLARED), "tunnel", "--no-autoupdate",
-             "--url", f"http://127.0.0.1:{PORT}"])
-    origin = None
-    for _ in range(60):
-        logs = command(["journalctl", "-u", TUNNEL_UNIT, "-o", "cat", "--no-pager"], check=False).stdout
-        origin = parse_tunnel_url(logs)
-        if origin:
-            break
-        time.sleep(0.5)
-    if not origin:
-        command(["systemctl", "stop", TUNNEL_UNIT], check=False)
-        raise RuntimeError("tunnel did not publish an https URL; tunnel stopped")
-    ENV_FILE.write_text(f"DRLINK_MCP_NATIVE_PUBLIC_URL={public_mcp_url(origin)}\n", encoding="utf-8")
+    ENV_FILE.write_text(f"DRLINK_MCP_NATIVE_PUBLIC_URL={url}\n", encoding="utf-8")
     ENV_FILE.chmod(0o600)
     command(["systemctl", "restart", SERVICE])
     wait_ready()
-    print(f"E2E_PUBLIC_MCP_URL={public_mcp_url(origin)}")
-    print(f"TUNNEL_EXPIRES_IN_SECONDS={TUNNEL_MAX_SECONDS}\nTUNNEL_START=PASS")
+    print(f"E2E_PUBLIC_MCP_URL={url}\nSET_PUBLIC_ORIGIN=PASS")
 
 
 def status() -> None:
-    for unit in (SERVICE, TUNNEL_UNIT + ".service"):
-        state = command(["systemctl", "is-active", unit], check=False).stdout.strip() or "unknown"
-        print(f"{unit}={state}")
+    state = command(["systemctl", "is-active", SERVICE], check=False).stdout.strip() or "unknown"
+    print(f"{SERVICE}={state}")
     print(f"LISTENER_{PORT}={'FREE' if port_free(PORT) else 'IN_USE'}")
     if ENV_FILE.exists():
         print(ENV_FILE.read_text(encoding="utf-8").strip().replace("DRLINK_MCP_NATIVE_PUBLIC_URL=", "E2E_PUBLIC_MCP_URL="))
@@ -321,7 +296,6 @@ def teardown(purge_state: bool) -> None:
     if os.geteuid() != 0:
         raise RuntimeError("--teardown requires direct operator root execution")
     validate_isolation()
-    command(["systemctl", "stop", TUNNEL_UNIT], check=False)
     command(["systemctl", "stop", SERVICE], check=False)
     command(["systemctl", "disable", SERVICE], check=False)
     if UNIT_PATH.exists() and "isolated E2E only" in UNIT_PATH.read_text(encoding="utf-8"):
@@ -338,12 +312,12 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     for flag in ("--preflight", "--apply"):
         mode.add_argument(flag, action="store_true")
-    mode.add_argument("--tunnel-start", action="store_true")
+    mode.add_argument("--set-public-origin", default=None, metavar="ORIGIN",
+                      help=f"record https://{MCP_LINK_HOST} after the owner routed it here")
     mode.add_argument("--status", action="store_true")
     mode.add_argument("--checklist", action="store_true")
     mode.add_argument("--teardown", action="store_true")
     parser.add_argument("--expected-head", default="")
-    parser.add_argument("--consent-third-party-exposure", action="store_true")
     parser.add_argument("--purge-state", action="store_true")
     args = parser.parse_args()
     try:
@@ -351,12 +325,12 @@ def main() -> int:
             if len(args.expected_head) != 40:
                 raise RuntimeError("--expected-head requires a full 40-character commit")
             (apply if args.apply else preflight)(args.expected_head)
-        elif args.tunnel_start:
-            tunnel_start(args.consent_third_party_exposure)
+        elif args.set_public_origin is not None:
+            set_public_origin(args.set_public_origin)
         elif args.status:
             status()
         elif args.checklist:
-            url = ENV_FILE.read_text(encoding="utf-8").split("=", 1)[1].strip() if ENV_FILE.exists() else "<run --tunnel-start first>"
+            url = ENV_FILE.read_text(encoding="utf-8").split("=", 1)[1].strip() if ENV_FILE.exists() else "<run --set-public-origin first>"
             print(checklist(url))
         else:
             teardown(args.purge_state)
