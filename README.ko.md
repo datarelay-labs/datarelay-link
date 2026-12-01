@@ -504,3 +504,8 @@ automatic firewall / DNS management
 **Data Relay Link는 source available이며 open source가 아닙니다.**
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
+
+<!-- UAG-20261201 -->
+## 향후 개발: Unified Access Gateway (미구현)
+
+공통 TLS/443 접속점에 등록된 서비스 이름으로 Web, 표준 SSH(설정/헬퍼), 표준 RD Gateway, 범용 TCP를 연결하고 선택적 접속 포털과 브라우저 SSH/RDP를 제공합니다. 기존 개별 포트 및 접근 제어는 유지합니다. [제품 설계 계약](docs/PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01), [개발 로드맵](docs/DATA_RELAY_ROADMAP.md#unified-access-gateway-uag--required-future-feature) 참조. 현재 v2.4 지원 기능 또는 릴리즈 완료를 의미하지 않습니다.

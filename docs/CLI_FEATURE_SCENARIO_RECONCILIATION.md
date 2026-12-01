@@ -1455,3 +1455,10 @@ Do not turn findings into pauses during an individual audit run. Record them and
 For a **standalone CLI reconciliation request**, a clean result **in its selected profile** completes this trigger; FCS_CLI_ONLY never promotes to the full FCS release gate; it does not itself authorize state-changing FULL_USER_E2E. When the current owner intent / active Work Packet is **release-quality closure**, the scheduler must next resolve `docs/FULL_USER_E2E_SCENARIOS.md`, read that entire current contract before any E2E action, and execute its separate closed loop until clean. Only after both required release-quality gates converge on the same exact HEAD may candidate freeze / release qualification begin.
 
 Do not perform product-state mutation, host discovery, installation, upgrade, uninstall, restart, pause/resume, synchronization, rollback/restore, platform qualification, CI waiting, or release-candidate preparation as part of this CLI trigger.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG inventory reconciles every shipped operation with actual CLI/help/menu/completion, AI guidance and public docs; check exact alias/endpoint status, safe export, wrong-context errors and legacy behavior. This remains non-destructive; actual traffic/changes belong in User E2E. Do not alter v2.4 ledger or claim future functions exist.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

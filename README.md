@@ -361,3 +361,8 @@ automatic firewall / DNS management
 **Data Relay Link is source available, not open source.**
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
+
+<!-- UAG-20261201 -->
+## Planned: Unified Access Gateway (not available yet)
+
+Owner-approved future named access via configured common TLS/443: browser Web, standard SSH with helper/config, native RD Gateway, registered TCP, optional portal and browser SSH/RDP. Existing direct endpoints and security boundaries remain supported. See [product contract](docs/PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01) and [roadmap](docs/DATA_RELAY_ROADMAP.md#unified-access-gateway-uag--required-future-feature). Not a current v2.4 feature or release claim.

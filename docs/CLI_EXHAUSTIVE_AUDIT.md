@@ -569,3 +569,10 @@ Rules:
 ## 8. Historical evidence is not a substitute
 
 A prior audit report may be used to select regression targets, but it never counts as a current PASS. Every explicit trigger starts a fresh run against the current candidate.
+
+<!-- UAG-20261201 -->
+## Future UAG compatibility boundary (2026-12-01)
+
+**Planned / not implemented; current v2.4 contract unchanged.** Future UAG audit enumerates actual named-service discovery, diagnostics, lifecycle and safe export CLI in addition to existing commands. Preserve current command set, Agent vs Server context and unqualified-feature labeling; register new scenario IDs before candidate qualification.
+
+Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
