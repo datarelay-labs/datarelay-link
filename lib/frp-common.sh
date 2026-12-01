@@ -412,6 +412,25 @@ frp_git_head_source_ref() {
   return 1
 }
 
+frp_archive_stamp_source_ref() {
+  # Exact commit recorded by `git archive` (export-subst) in SOURCE_STAMP.
+  # A .git-less candidate cannot ask git, and its release-manifest names the
+  # qualified content parent, so this stamp is the only self-identifying signal.
+  # An unexpanded template (plain checkout) is not a SHA and is ignored.
+  local source="${1:-}" line="" ref=""
+  [[ -n "$source" && -f "${source}/SOURCE_STAMP" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      SOURCE_HEAD=*) ref="${line#SOURCE_HEAD=}"; break ;;
+    esac
+  done <"${source}/SOURCE_STAMP"
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  return 1
+}
+
 frp_infer_expected_source_ref_from_git_source() {
   # Local --source / worktree installs: prefer exact HEAD SHA over a premature
   # release-line tag so Zero-Touch URLs remain fetchable before the tag exists.
@@ -432,7 +451,10 @@ frp_infer_expected_source_ref_from_git_source() {
       return 0
     fi
   fi
-  if ref="$(frp_git_head_source_ref "$source")"; then
+  # Precedence: explicit env (above) > live git HEAD > archive stamp. The
+  # release-manifest is consulted later and only fills what is still unset.
+  if ref="$(frp_git_head_source_ref "$source")" \
+    || ref="$(frp_archive_stamp_source_ref "$source")"; then
     FRP_EXPECTED_SOURCE_REF="$ref"
     export FRP_EXPECTED_SOURCE_REF
     FRP_EXPECTED_SOURCE_HEAD="$ref"

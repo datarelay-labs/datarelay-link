@@ -198,6 +198,29 @@ Rule detail uses `Service` for the selected Service Object or Service Group name
 which can be reused in `test` or an edit. `Service details` shows its expanded
 protocol/port values; those values do not replace the named selector.
 
+### Optional Rule expiry (WHITELIST allow Rules)
+
+Remote Access, Internet Access and AI Access Rules accept one optional trailing field. There is no new
+command, resource or menu; omit it and nothing changes.
+
+```text
+set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
+set internet-access allow-update source office destination updates.example.com expires 2026-12-31T09:00:00+09:00
+set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
+```
+
+- `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
+  absolute time. `expires <RFC3339 with offset>` is stored as that instant in UTC. `expires never` clears it.
+- A new Rule is permanent. Editing a Rule without `expires` keeps its current value.
+- Only an allow Rule in a WHITELIST can expire. A BLACKLIST Rule or a deny Rule is rejected with no change.
+- An expired Rule is kept and shown as `expired`, which is different from `disabled`. Setting a later
+  `expires` (or `never`) on an enabled expired Rule reactivates it after the normal review.
+- When the last Rule of a WHITELIST expires the plane keeps its mode: access is denied, never opened.
+- Expiry is checked for every new connection, request or job (including AI jobs that were queued before
+  they start). It does not end sessions or jobs that were already admitted.
+- Creating or changing an expiry is audited with the absolute time. The first time an expired Rule causes a
+  denial, one `rule-expiry-observed` audit event is written; repeated denials do not add more.
+
 Internet Access:
 
 ```text

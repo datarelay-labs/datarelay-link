@@ -24,6 +24,8 @@ FILES = (
     "drlink_control_db.py",
     "drlink_control_plane.py",
     "drlink_v24.py",
+    "drlink_rule_expiry.py",
+    "drlink_expiry_relay.py",
     "drlink_runtime_policy.py",
 )
 

@@ -128,6 +128,7 @@ done
 ./tests/test-server-install-config.sh
 ./tests/test-qualified-artifacts.sh
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-qualified-artifacts.py
 ./tests/test-install-config-hardening.sh
 ./tests/test-install-server-help.sh
@@ -362,6 +363,18 @@ python3 tests/test-v24-status-parity.py
 python3 tests/test-v24-reference-delete-upsert-race.py
 python3 tests/test-v24-bootstrap-catalog-convergence.py
 python3 tests/test-v24-managed-host-policy.py
+python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-ux03-service-diagnosis.py
+python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
+python3 tests/test-v24-ux06-rule-expiry.py
+python3 tests/test-v24-ux06-oneshot-expiry.py
+python3 tests/test-v24-ux06-queued-ai-job-expiry.py
+python3 tests/test-v24-ux06-bundle-expiry.py
+python3 tests/test-v24-ux06-wizard-expiry.py
+python3 tests/test-v24-ux06-show-expiry.py
+python3 tests/test-v24-ux06-expiry-audit.py
+python3 tests/test-v24-ux06-policy-expiry-audit.py
+python3 tests/test-v24-ux06-expiry-persistence.py
 python3 tests/test-v24-runtime-allocator.py
 python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-doctor-agent-runtime-projection.py

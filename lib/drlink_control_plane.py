@@ -9,6 +9,7 @@ import base64
 import contextlib
 import hashlib
 import ipaddress
+import drlink_rule_expiry as _rule_expiry
 import json
 import logging
 import os
@@ -412,8 +413,12 @@ class ControlPlane:
         conn: Optional[sqlite3.Connection] = None,
         *,
         read_only: bool = False,
+        expiry_relay: Optional[str] = None,
     ):
         self.root = root
+        # Unprivileged enforcement points cannot write the Control DB; they hand the first observation of a
+        # lapsed Rule to the root relay at this socket path instead (see drlink_expiry_relay).
+        self._expiry_relay = expiry_relay
         # Resolve the live DB once: db_path() probes several host marker files and used to run three times
         # per request plane (db_file, runtime_dir, read-only connect). runtime_dir() is db_path().parent/runtime.
         self.db_file = db_path(root)
@@ -732,6 +737,113 @@ class ControlPlane:
                 "configuration snapshots%s" % (int(revision), detail)
             )
         return text
+
+    def _record_lapsed_winner(self, plane_key: str, alt: dict) -> list:
+        """Attribute a denial to the Rule that would have admitted it had it not lapsed."""
+        if str(alt.get("action") or "").upper() != "ALLOW":
+            return []
+        names = []
+        winner = alt.get("winner")
+        if isinstance(winner, dict) and winner.get("name"):
+            names.append(str(winner["name"]))
+        for item in alt.get("matched_rules") or []:
+            name = item.get("name") if isinstance(item, dict) else item
+            if name and str(name) not in names:
+                names.append(str(name))
+        recorded = []
+        for name in names:
+            row = self.conn.execute(
+                "SELECT * FROM policy_rules WHERE plane = ? AND name = ? COLLATE NOCASE", (plane_key, name)
+            ).fetchone()
+            if row is None or _rule_expiry.row_expires_at(row) is None or _rule_expiry.rule_in_effect(row):
+                continue
+            self.record_rule_expiry_observed("%s-access" % plane_key, row["name"], _rule_expiry.row_expires_at(row))
+            recorded.append(row["name"])
+        return recorded
+
+    def observe_lapsed_remote_denial(self, source_ip: str, destination: str, protocol: str, port: int) -> list:
+        """Audit (once per Rule and expiry instant) a Remote Access denial caused by a lapsed Rule.
+
+        Called by enforcement points after a DENY; it re-evaluates with expiry ignored only to
+        name the lapsed Rule and never changes the decision.
+        """
+        if str(self.evaluate_remote_access(source_ip, destination, protocol, port).get("action")).upper() == "ALLOW":
+            return []
+        alt = self.evaluate_remote_access(source_ip, destination, protocol, port, _ignore_expiry=True)
+        return self._record_lapsed_winner("remote", alt)
+
+    def observe_lapsed_internet_denial(
+        self, source_ip: str, destination: str, port: int, protocol: str, *, candidate_ips=None
+    ) -> list:
+        """Internet Access counterpart of :meth:`observe_lapsed_remote_denial`."""
+        args = (source_ip, destination, port, protocol)
+        if str(self.evaluate_internet_access(*args, candidate_ips=candidate_ips).get("action")).upper() == "ALLOW":
+            return []
+        alt = self.evaluate_internet_access(*args, candidate_ips=candidate_ips, _ignore_expiry=True)
+        return self._record_lapsed_winner("internet", alt)
+
+    def record_rule_expiry_observed_if_lapsed(self, plane: str, rule_name: str, expires_at: str) -> bool:
+        """Relay entry point: record only if this exact Rule is enabled and its stored expiry has passed.
+
+        The caller is not trusted, so the Rule is re-read here instead of believing the request.
+        """
+        family = {"remote-access": "remote", "internet-access": "internet"}.get(str(plane))
+        if family is None:
+            return False
+        row = self.conn.execute(
+            "SELECT * FROM policy_rules WHERE plane = ? AND name = ? COLLATE NOCASE", (family, str(rule_name))
+        ).fetchone()
+        stored = _rule_expiry.row_expires_at(row) if row is not None else None
+        if row is None or not row["enabled"] or stored is None or stored != str(expires_at):
+            return False
+        if not _rule_expiry.is_expired(stored):
+            return False
+        return self.record_rule_expiry_observed(str(plane), row["name"], stored)
+
+    def record_rule_expiry_observed(self, plane: str, rule_name: str, expires_at: str, *, commit: bool = True) -> bool:
+        """Audit, once per (plane, rule, expiry instant), that an expired Rule was observed.
+
+        Returns True only for the first observation. Evaluators never call this; it is
+        invoked by enforcement points (MCP bridge denial, queued-job claim) so a flood of
+        denied calls produces a single audit event.
+        """
+        if getattr(self, "_read_only", False):
+            # Enforcement points evaluate on a read-only plane. Only the first observation of a
+            # (plane, rule, expiry instant) needs a write, so repeats stay a cheap read.
+            if self.conn.execute(
+                "SELECT 1 FROM rule_expiry_observed WHERE plane = ? AND rule_name = ? AND expires_at = ?",
+                (str(plane), str(rule_name), str(expires_at)),
+            ).fetchone():
+                return False
+            if self._expiry_relay:
+                import drlink_expiry_relay
+
+                return drlink_expiry_relay.observe(self._expiry_relay, plane, rule_name, expires_at)
+            writer = ControlPlane(self.root)
+            try:
+                return writer.record_rule_expiry_observed(plane, rule_name, expires_at, commit=commit)
+            finally:
+                writer.close()
+        with self._db_lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO rule_expiry_observed(plane, rule_name, expires_at, observed_at) "
+                "VALUES (?, ?, ?, ?)",
+                (str(plane), str(rule_name), str(expires_at), utc_now_iso()),
+            )
+            if cur.rowcount != 1:
+                return False
+            self._audit(
+                revision=self.current_revision(),
+                action="rule-expiry-observed",
+                entity_type="%s" % plane,
+                entity_id=str(rule_name),
+                operation="expiry-observed",
+                after="expires_at=%s" % expires_at,
+                impact=_rule_expiry.DISCLOSURE,
+            )
+            if commit:
+                self.commit_if_autonomous()
+            return True
 
     def _audit(
         self,
@@ -2923,6 +3035,38 @@ class ControlPlane:
 
         return self._mutate("set %s-access description" % plane, "set description", write)
 
+    def set_rule_expires(self, plane: str, name: str, token: str) -> dict:
+        """Set (24h / RFC3339 offset) or clear (never) the optional Rule expiry.
+
+        WHITELIST allow Rules only. A relative duration is resolved once, here, to a
+        UTC absolute time; nothing else about the Rule changes.
+        """
+        rule = self._require_rule(plane, name)
+        expires_at = _rule_expiry.parse_expires(token)  # ValueError -> nothing changes
+        import drlink_v24 as v24
+
+        if expires_at is not None:
+            if str(rule["action"]).lower() not in ("allow", "match"):
+                raise ControlPlaneError(
+                    "Only an allow Rule can expire. Use 'expires never' or change the action first."
+                )
+            if str(v24.get_access_policy(self, plane).get("mode") or "").lower() == "blacklist":
+                raise ControlPlaneError("A Rule in a BLACKLIST policy cannot expire.")
+
+        def write():
+            self.conn.execute(
+                "UPDATE policy_rules SET expires_at = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
+                (expires_at, utc_now_iso(), rule["id"]),
+            )
+            return {
+                "entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name},
+                "operation": "expires",
+                "before": _rule_expiry.row_expires_at(rule) or "permanent",
+                "after": expires_at or "permanent",
+            }
+
+        return self._mutate("set %s-access expires" % plane, "set rule expiry", write)
+
     def set_rule_enabled(
         self, plane: str, name: str, enabled: bool, *, confirm: Optional[bool] = None
     ) -> dict:
@@ -3069,6 +3213,7 @@ class ControlPlane:
             "destinations": dests,
             "services": services,
             "row_version": row["row_version"],
+            "expires_at": _rule_expiry.row_expires_at(row),
         }
 
     def _ref_name(self, kind: str, ref_id: str) -> str:
@@ -3168,6 +3313,12 @@ class ControlPlane:
             "Position : #%s" % rule["display_position"],
             "Action   : %s" % rule["action"].upper(),
             "Enabled  : %s" % ("yes" if rule["enabled"] else "no"),
+            *(
+                ["Expires  : %s" % _rule_expiry.format_expiry(rule["expires_at"]),
+                 "           %s" % _rule_expiry.DISCLOSURE]
+                if rule.get("expires_at")
+                else []
+            ),
             "Source   : %s" % (", ".join(rule["sources"]) or "-"),
             "Dest     : %s" % (", ".join(rule["destinations"]) or "-"),
             "Service  : %s" % (", ".join(rule["services"]) or "-"),
@@ -3367,7 +3518,9 @@ class ControlPlane:
                 names.append(obj["name"])
         return names
 
-    def evaluate_remote_access(self, source_ip: str, destination: str, protocol: str, port: int) -> dict:
+    def evaluate_remote_access(
+        self, source_ip: str, destination: str, protocol: str, port: int, *, _ignore_expiry: bool = False
+    ) -> dict:
         from drlink_v24 import effective_policy_result, get_access_policy, rule_matches_service
 
         proto = str(protocol).lower()
@@ -3412,7 +3565,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"
         ):
-            if not rule_row["enabled"]:
+            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
                 continue
             view = self._rule_view(rule_row)
             src_ok = False
@@ -3567,6 +3720,7 @@ class ControlPlane:
         protocol: str,
         *,
         candidate_ips: Optional[list[str]] = None,
+        _ignore_expiry: bool = False,
     ) -> dict:
         from drlink_v24 import effective_policy_result, get_access_policy, rule_matches_service
 
@@ -3631,7 +3785,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'internet' ORDER BY name"
         ):
-            if not rule_row["enabled"]:
+            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
                 continue
             rule_rows.append(rule_row)
 
@@ -5320,6 +5474,7 @@ class ControlPlane:
         patterns: list[str],
         timeout: Optional[int],
         correlation_id: Optional[str] = None,
+        authz_valid_until: Optional[str] = None,
     ) -> str:
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
@@ -5335,6 +5490,8 @@ class ControlPlane:
             "timeout": timeout_seconds,
             "deadline_at": deadline_at,
         }
+        if authz_valid_until:
+            payload["authz_valid_until"] = authz_valid_until
         self.conn.execute(
             "INSERT INTO ai_jobs(id, principal_id, endpoint_object_id, capability, payload_json, "
             "status, result_json, created_at, updated_at, timeout_seconds, client_id, deadline_at, "
@@ -5565,6 +5722,19 @@ class ControlPlane:
             if len(claimed) >= take:
                 break
             payload = json.loads(row["payload_json"] or "{}")
+            valid_until = payload.get("authz_valid_until")
+            if valid_until and _rule_expiry.is_expired(valid_until):
+                # The Rule that admitted this job lapsed while it waited: fail closed,
+                # never start it. Jobs that already started are not touched here.
+                cur = self.conn.execute(
+                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (now, json.dumps({"error": "AI Access Rule expired before execution"}), row["id"]),
+                )
+                if cur.rowcount == 1:
+                    # One audit event per distinct expiry instant, not per queued job.
+                    self.record_rule_expiry_observed("ai-access", "queued-ai-jobs", valid_until, commit=False)
+                continue
             claim_token = "atk_" + secrets.token_urlsafe(24)
             attempt_id = _new_id("att")
             self.conn.execute(

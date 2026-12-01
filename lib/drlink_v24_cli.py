@@ -10,6 +10,7 @@ from typing import Optional
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_rule_expiry as rx
 
 try:
     import frp_server_config as _scfg
@@ -1067,6 +1068,19 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "  show remote-service %s\n"
                 "  show status\n" % row["name"]
             )
+        import drlink_service_diagnosis as diag
+
+        sys.stdout.write(
+            diag.render_diagnosis(
+                diag.remote_service_stages(
+                    row,
+                    runtime_level=runtime_level,
+                    management_verified=management_verified,
+                    effective_status=effective_status,
+                    paused=load_lifecycle_intent(plane.root) == 'paused',
+                )
+            )
+        )
         return 0
     return None
 
@@ -1139,7 +1153,7 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
         sys.stdout.write("\nRules:\n")
         rows = list(
             plane.conn.execute(
-                "SELECT name, enabled FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
+                "SELECT name, enabled, expires_at FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
             )
         )
         if not rows:
@@ -1148,7 +1162,7 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             for row in rows:
                 sys.stdout.write(
                     "  %s (%s)\n"
-                    % (row["name"], "enabled" if row["enabled"] else "disabled")
+                    % (row["name"], rx.list_status(row["enabled"], row["expires_at"]))
                 )
         return 0
     rule = plane._get_rule(family, rest[1])
@@ -1168,6 +1182,8 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             "YES" if view["enabled"] else "NO",
         )
     )
+    for line in rx.detail_lines(rule["expires_at"] if "expires_at" in rule.keys() else None):
+        sys.stdout.write(line + "\n")
     return 0
 
 
@@ -1197,18 +1213,30 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         if recovery:
             sys.stdout.write("Recovery    : %s\n" % recovery)
         sys.stdout.write("\nRules:\n")
-        rows = list(plane.conn.execute("SELECT name, enabled FROM ai_policy_rules ORDER BY name"))
+        rows = list(plane.conn.execute("SELECT name, enabled, expires_at FROM ai_policy_rules ORDER BY name"))
         if not rows:
             sys.stdout.write("  No rules configured.\n")
         else:
             for row in rows:
                 sys.stdout.write(
                     "  %s (%s)\n"
-                    % (row["name"], "enabled" if row["enabled"] else "disabled")
+                    % (row["name"], rx.list_status(row["enabled"], row["expires_at"]))
                 )
         archived = plane.conn.execute("SELECT COUNT(*) FROM ai_access_rules").fetchone()[0]
         if archived:
             sys.stdout.write("Retained pre-v2.4 records: %s (not effective AI Access rules; review before recreating in current policy).\n" % archived)
+        import drlink_service_diagnosis as diag
+
+        sys.stdout.write(
+            diag.render_diagnosis(
+                diag.ai_access_stages(
+                    mode=pol["mode"],
+                    enforcement=pol["enforcement"],
+                    enabled_rules=diag.enabled_rule_count(plane, "ai_policy_rules"),
+                    executor_readiness=diag.collect_executor_readiness(plane),
+                )
+            )
+        )
         return 0
     row = plane.conn.execute(
         "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (rest[1],)
@@ -1231,6 +1259,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         ),
         "Enabled     : %s" % ("YES" if row["enabled"] else "NO"),
     ]
+    lines.extend(rx.detail_lines(row["expires_at"], pad=True))
     binding = v24.ai_rule_execution(row)
     if binding:
         lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
@@ -1305,7 +1334,7 @@ def _show_identity_access(plane, principal) -> None:
             matched_hosts = [host for host in hosts if v24._ref_name_match(
                 plane, row["destination_ref_kind"], row["destination_ref_id"], host)]
             authorized.update(matched_hosts)
-        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], "enabled" if row["enabled"] else "disabled"))
+        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], rx.list_status(row["enabled"], row["expires_at"])))
         sys.stdout.write("    Destination: %s\n    Permission: %s\n    Capabilities: %s\n    Paths: %s\n" % (
             destination, permission, ", ".join(sorted(capabilities)) or "-", ", ".join(paths) or "-"))
         sys.stdout.write("    Policy-matched current trusted Managed Hosts: %s\n" % (", ".join(matched_hosts) or "none"))
@@ -1605,9 +1634,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         title = "Remote Access" if res == "remote-access" else "Internet Access"
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"mode", "source", "destination", "service", "enabled"},
+            allowed={"mode", "source", "destination", "service", "enabled", "expires"},
             resource=title,
-            allowed_hint="source, destination, service, mode, enabled|disabled",
+            allowed_hint="source, destination, service, mode, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1625,6 +1654,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             service=kv.get("service"),
             enabled=enabled,
             oneshot=True,
+            expires=kv.get("expires"),
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
@@ -1642,9 +1672,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "ai-access", name)
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "enabled"},
+            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "enabled", "expires"},
             resource="AI Access",
-            allowed_hint="source, destination, permission, paths, accounts, default-account, enabled|disabled",
+            allowed_hint="source, destination, permission, paths, accounts, default-account, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1673,6 +1703,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             execution=execution,
             enabled=enabled,
             oneshot=True,
+            expires=kv.get("expires"),
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1

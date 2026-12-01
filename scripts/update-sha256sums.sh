@@ -7,7 +7,7 @@
 # METADATA_PATHS set in scripts/generate-sbom.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|release-manifest\.json|dist/sbom\.spdx\.json)$'
+RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json)$'
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 git ls-files -z | grep -zvE "$RELEASE_METADATA_RE" | sort -z | xargs -0 sha256sum | LC_ALL=C sort -k2 >"$tmp"

@@ -139,12 +139,14 @@ python3 tests/test-short-url-qualified-provenance.py
 python3 tests/test-short-url-derived-installer.py
 python3 tests/test-legacy-backup-migration.py
 python3 tests/test-egress-runtime-no-list-permission.py
+python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-agent-catalog-progress.py
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-fresh-client-trust-bootstrap.py
 python3 tests/test-zero-touch-windows-pin.py
 python3 tests/test-v24-final-closure.py

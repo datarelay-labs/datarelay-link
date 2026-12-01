@@ -64,9 +64,11 @@ PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
 REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "state"})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
-ACCESS_RULE_KEYS = frozenset({"name", "source", "destination", "service", "enabled", "state", "mode"})
+ACCESS_RULE_KEYS = frozenset(
+    {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
+)
 AI_RULE_KEYS = frozenset(
-    {"name", "source", "destination", "permission", "paths", "execution", "enabled", "state", "mode"}
+    {"name", "source", "destination", "permission", "paths", "execution", "enabled", "state", "mode", "expires"}
 )
 
 
@@ -378,6 +380,32 @@ def _validate_remote_service_item(item: dict) -> dict:
     return out
 
 
+def _normalize_bundle_expires(name: str, value: Any) -> str:
+    """Validate a Rule ``expires`` value; return the token to apply.
+
+    ``never`` / null clear the expiry, ``24h`` style durations resolve once at the
+    committed mutation, and an RFC3339 timestamp with offset is kept (a past one is
+    accepted so an exported, already-expired Rule restores as expired).
+    """
+    import datetime as _dt
+
+    import drlink_rule_expiry as rx
+
+    if value is None:
+        return "never"
+    if isinstance(value, _dt.datetime):
+        if value.tzinfo is None:
+            _bundle_error("Rule '%s' expires needs a UTC offset (RFC3339), 24h style duration or never." % name)
+        value = value.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not isinstance(value, str):
+        _bundle_error("Rule '%s' expires must be 24h, an RFC3339 timestamp with offset, or never." % name)
+    try:
+        rx.parse_expires(value, allow_past=True)
+    except ValueError as exc:
+        _bundle_error("Rule '%s': %s" % (name, exc))
+    return value
+
+
 def _validate_access_rule(item: dict, *, family: str) -> dict:
     keys = AI_RULE_KEYS if family == "ai" else ACCESS_RULE_KEYS
     item = _require_mapping(item, "%s rule" % family)
@@ -402,6 +430,8 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
     if item.get("mode") is not None:
         out["mode"] = _parse_mode(item.get("mode"), family=family)
+    if "expires" in item:
+        out["expires"] = _normalize_bundle_expires(name, item.get("expires"))
     if family == "ai":
         perm = item.get("permission")
         if not isinstance(perm, str) or not perm.strip():
@@ -574,6 +604,7 @@ def _ai_rule_view(plane: ControlPlane, row) -> dict:
         "destination": dest,
         "permission": perm,
         "enabled": bool(row["enabled"]),
+        "expires_at": row["expires_at"] if "expires_at" in row.keys() else None,
         "destination_kind": kind,
         "permission_kind": pkind,
         "paths": v24.list_ai_policy_path_scopes(plane, row["name"]),
@@ -603,6 +634,8 @@ def _materialize_existing_access_rule_patch(
         for field in ("source", "destination", "permission", "enabled", "paths", "execution"):
             if field not in out and view[field] is not None:
                 out[field] = copy.deepcopy(view[field])
+        if "expires" not in out and view.get("expires_at"):
+            out["expires"] = view["expires_at"]
         return out
 
     existing = plane._get_rule(family, name)
@@ -617,6 +650,8 @@ def _materialize_existing_access_rule_patch(
         out["destination"] = destinations[0]
     if "enabled" not in out:
         out["enabled"] = bool(view["enabled"])
+    if "expires" not in out and view.get("expires_at"):
+        out["expires"] = view["expires_at"]
     if "service" not in out:
         ref = plane.conn.execute(
             "SELECT ref_kind, ref_id FROM rule_service_refs WHERE rule_id = ?",
@@ -637,9 +672,23 @@ def _materialize_existing_access_rule_patch(
     return out
 
 
+def _expiry_matches(existing_at: Optional[str], desired: dict) -> bool:
+    """Omitted keeps the stored value; a relative duration always re-resolves (a change)."""
+    import drlink_rule_expiry as rx
+
+    if "expires" not in desired:
+        return True
+    token = desired["expires"]
+    if rx.is_relative(token):
+        return False
+    return rx.parse_expires(token, allow_past=True) == (existing_at or None)
+
+
 def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: dict) -> bool:
     if family == "ai":
         view = _ai_rule_view(plane, existing)
+        if not _expiry_matches(view.get("expires_at"), desired):
+            return False
         if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
             return False
         if str(view["source"] or "").lower() != str(desired.get("source") or "").lower():
@@ -655,6 +704,8 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
             return False
         return True
     view = plane._rule_view(existing)
+    if not _expiry_matches(view.get("expires_at"), desired):
+        return False
     if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
         return False
     src = (view.get("sources") or [None])[0]
@@ -2151,6 +2202,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
+                    expires=item.get("expires"),
+                    expires_restore=True,
                 )
             else:
                 v24.set_access_rule(
@@ -2164,6 +2217,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
+                    expires=item.get("expires"),
+                    expires_restore=True,
                 )
     elif kind == "remote-service":
         reachable = (v24.detect_server_reachable(plane, plane.root)
@@ -2482,6 +2537,7 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                         "destination": _export_selector_union(plane, body, view.get("destinations") or []),
                         "service": svc,
                         "enabled": bool(view["enabled"]),
+                        **({"expires": view["expires_at"]} if view.get("expires_at") else {}),
                     }
                 )
             body[key] = {
@@ -2503,6 +2559,8 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                 }
                 # Always export path scopes so same-state reapply is NO CHANGE.
                 rule_doc["paths"] = list(view.get("paths") or [])
+                if view.get("expires_at"):
+                    rule_doc["expires"] = view["expires_at"]
                 if view["execution"] is not None:
                     rule_doc["execution"] = view["execution"]
                 rules.append(rule_doc)

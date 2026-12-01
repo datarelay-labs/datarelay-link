@@ -1146,6 +1146,24 @@ One reviewed wizard selects the default OS user, additional users and explicit r
 
 ---
 
+## 20.4 Optional Rule expiry
+
+Only an enabled WHITELIST allow Rule of Remote Access, Internet Access or AI Access can carry an expiry.
+It is an optional property of the existing Rule, set with the one-shot tail field
+`expires 24h | expires <RFC3339 with offset> | expires never` and shown in the Wizard review and in
+`show ... <RULE>` as the absolute time plus remaining time.
+
+- New Rules are permanent and an edit that omits `expires` preserves the stored value.
+- The value is stored in UTC. A relative duration is resolved once at the committed mutation and never on
+  preview, replay, restart or restore.
+- `expired` and `disabled` are distinct states. Expired Rules are retained; a reviewed later `expires` or
+  `never` reactivates an enabled expired Rule. No timer deletes or disables anything.
+- Evaluation reads the clock for every new authorization, including a queued AI job before it starts, and
+  fails closed on an unreadable value. When the last Rule expires the WHITELIST still denies; Remote Access
+  does not fall back to the no-policy ALLOW.
+- Expiry is admission-only: connections, sessions and jobs already admitted are not terminated. The Wizard
+  review and `help` say so.
+
 # 21. Human Rule Wizard
 
 Example:
