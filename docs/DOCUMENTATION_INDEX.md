@@ -151,9 +151,7 @@ CLI와 AI 지원 명령 전수 감사
 
 CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. AI-only requests execute `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`. FULL_USER_E2E remains responsible for live state-changing journeys.
 
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
+<!-- SDC-20261201 -->
+## Future SDC references
 
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG intent: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); execution: [DATA_RELAY_ROADMAP.md](DATA_RELAY_ROADMAP.md#unified-access-gateway-uag--required-future-feature) / #184; verification: [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release). Current v2.4 support claims remain distinct. Cross-reference CLI, security, operations, user acceptance and client docs without competing specifications.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+[SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [versioned roadmap](DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release). Future design only. Prior UAG gateway proposal withdrawn.

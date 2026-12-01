@@ -142,10 +142,3 @@ This table is a policy planning record, not a forged owner-signature or confirma
 For the **documentation-only draft**, acceptance means: 116 unique unchanged IDs, traceable contract headings, no removals/downgraded tests, no source changes, no silent release-gate relaxation, no active-run mutation, no unauthorized production action, and a separate draft PR for review.
 
 Track: mandatory requirement coverage; platform-specific mandatory coverage; unverified high-risk cells; genuine external traffic/negative evidence rate; unresolved major regressions; environment/tool blockers; harness false-PASS/false-FAIL; flaky attempts; per-lane elapsed time and duplicated runs. Do not fabricate targets or outcomes.
-
-<!-- UAG-20261201 -->
-## Future UAG regression boundary (2026-12-01)
-
-**Planned / not implemented; current scope unchanged.** Future UAG evidence must independently cover disabled/legacy and enabled named-service paths, actual native and browser clients, same-topology performance and adversarial authorization. This does not approve any separate test-method proposal or change current RUN_IDs, existing gates or existing acceptance.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

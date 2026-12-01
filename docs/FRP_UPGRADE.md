@@ -292,10 +292,3 @@ groups/tags unchanged
 Access unchanged
 no v2.4-only Egress state invented as v2.3 input
 ```
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** For future UAG, engine upgrades additionally qualify chosen vhost/TCPMUX/adapter, Direct/single443/WSS, trusted source ACL, isolation, full-duplex/half-close claims, long sessions and same-load performance. Keep official pinned FRP; upstream examples are not product evidence. UAG-R01/R02/R04/R09/R12/R13.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

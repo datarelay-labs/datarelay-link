@@ -71,10 +71,3 @@ retained and must be released explicitly on the server with:
 ```bash
 unset managed-host <HOST>
 ```
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** Future access-side helper/native SSH/RDP compatibility must be separately qualified from Apple Silicon Agent support. Preserve enrollment, launchd, identity and direct traffic; verify signed/integrity-verified helper and safe user config lifecycle.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

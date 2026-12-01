@@ -427,10 +427,3 @@ At completion update the active `[AI Work]` issue with:
 Do not edit product code while this audit is active.
 
 Finish independent AI scenarios, consolidate findings, then hand bounded implementation slices to Cursor. After a product change, re-run affected direct CLI and AI-assisted scenarios on the new exact candidate.
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** Future AI guidance may name only actual qualified UAG commands, preserving user/AI authorization and safe config/connection instructions. No invented hostname, port, credentials or command; verify real discovery/deny parity under UAG-R11/R14.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

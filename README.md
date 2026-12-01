@@ -362,7 +362,7 @@ automatic firewall / DNS management
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
 
-<!-- UAG-20261201 -->
-## Planned: Unified Access Gateway (not available yet)
+<!-- SDC-20261201 -->
+## Planned: Service Discovery & Connection Catalog
 
-Owner-approved future named access via configured common TLS/443: browser Web, standard SSH with helper/config, native RD Gateway, registered TCP, optional portal and browser SSH/RDP. Existing direct endpoints and security boundaries remain supported. See [product contract](docs/PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01) and [roadmap](docs/DATA_RELAY_ROADMAP.md#unified-access-gateway-uag--required-future-feature). Not a current v2.4 feature or release claim.
+Future convenience improvement: search existing endpoints and export SSH connection profiles for OpenSSH, Termius and PuTTY only. Existing ports, FRP and access policies remain unchanged; no additional DRLink client, proxy or gateway. [Roadmap](docs/DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature). Not a current feature.

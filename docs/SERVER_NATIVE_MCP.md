@@ -117,10 +117,3 @@ Request tool refresh/reconnection only after implementation and deployment,
 and only if new tool discovery needs it. Keep Desktop Commander until actual
 parity is evidenced. Main merge, stable release and the unrelated whole-product
 E2E roadmap are outside this MCP-only task.
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG cannot alter existing native Server execution or Managed Host authorization/OS account boundaries. Preserve MCP listener, issuer/origin, certificate and per-call checks; UAG-R02/R04/R11/R12.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

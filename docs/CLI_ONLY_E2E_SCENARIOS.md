@@ -2370,9 +2370,7 @@ Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 Refer to docs/CLI_ONLY_E2E_BLOCKER_AUDIT.md for a per-contract assessment of
 real prerequisites versus artificial test-start restrictions.
 
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
+<!-- SDC-20261201 -->
+## Future SDC applicability (not implemented)
 
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG adds applicable non-AI/MCP named discovery/config, legacy and named traffic, lifecycle, denial and performance from UAG-R01..R14; exclude only AI/MCP for this profile, do not misrepresent CLI-only as portal/full-user acceptance. Preserve 100 original IDs and current contract. Register new IDs/counts before first UAG candidate.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+Add non-AI SDC search/export/import/SSH scenarios when the feature is implemented. Keep all current 100 IDs and test profile unchanged until then; actual three-client imports must be observed. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

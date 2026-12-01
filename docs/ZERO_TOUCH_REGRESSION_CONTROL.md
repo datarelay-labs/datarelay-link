@@ -109,10 +109,3 @@ real-environment acceptance requirements.
 ## Disposition / known remaining work
 
 PR #305 is historical tracking for the original remediation; use the current exact Main or designated qualification candidate, not the historical PR, for new acceptance evidence. Source tests and live Server/Agent upgrades and public :6001 end-to-end acceptance remain separate. The connected DRLink MCP exposes Managed Hosts and, only when AI Access separately authorizes it, the Server itself (Server-self target, PR #237). Whether it can mutate Server-only Network Objects or perform Server deployment depends on that authorization and the execution profile in effect; record the actual capability from receipts, not from this document. A service intentionally not listening on LAN :443 must not be marked an HTTPS relay regression. Mark these outcomes `NOT_RUN`, `BLOCKED_TOOLING`, or `FAIL` from actual receipts; never PASS from a code review.
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG 443 changes must preserve eight-character entry, allocator origin, private/public trust, artifact downloads, identity, first claim and existing target reservations. Run existing Zero-Touch matrix plus concurrent named traffic under UAG-R02/R12; no root-path interception, wrong SAN or credential leakage.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

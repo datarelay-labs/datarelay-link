@@ -342,10 +342,3 @@ Release qualification must retain real interoperability evidence for every host 
 ### Upgrade data retention
 
 Pre-v2.4 capability/action records are not an effective authorization source and are retained for recovery and audit. The current CLI shows their count separately; it never lists them as active rules, completes their names or edits/deletes them through the current rule command. Recreate an explicitly reviewed current rule only when needed. Existing canonical rules and saved credentials remain unchanged. No old allow/deny order is automatically translated into a broader WHITELIST grant.
-
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
-
-**Planned / not implemented; current v2.4 contract unchanged.** Future named human access and portal identity are separate from AI Identity and AI Access. Discovery returns only authorized metadata; no automatic capability or human credential grant. Preserve single443 prerequisite, MCP origin, OAuth discovery/registration/token endpoints and TLS trust. UAG-R02/R04/R11/R12.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).

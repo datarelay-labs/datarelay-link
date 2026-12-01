@@ -5350,9 +5350,7 @@ runtime activation, verification, audit, and final state.
 
 This is the canonical CLI and AI-configuration behavior for Data Relay Link v2.4.
 
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
+<!-- SDC-20261201 -->
+## Future SDC extension boundary (not implemented)
 
-**Planned / not implemented; current v2.4 contract unchanged.** Current v2.4 freeze remains unchanged. Future UAG extends public command/role and ConfigurationBundle contracts: Server owns publication metadata, Agent owns target, same immutable IDs and policy. Freeze explicit grammar/schema before implementation; update all operator/AI surfaces together, UAG-R11/R14.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+The v2.4 freeze remains unchanged. SDC reuses the current Server read-only Managed Services inventory and group semantics, preserves Agent ownership and public ports, and adds only search/connection information and three SSH profile exports. Freeze exact additive grammar and output contracts before implementation, including authorized AI-assisted discovery; never invent commands or grant connectivity. [SDC product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

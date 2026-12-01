@@ -4386,9 +4386,7 @@ On a trigger, the minimum startup sequence is:
 
 No additional planning document, old audit document, historical evidence review, Cursor run, or human host-selection step is a prerequisite.
 
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
+<!-- SDC-20261201 -->
+## Future SDC applicability (not implemented)
 
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG requires real Direct and AI-assisted user scenarios for applicable UAG-R01..R14, actual native/browser sessions, policy negatives, lifecycle and concurrency. Before first UAG implementation candidate, register new scenario IDs and update inventory/runner counts consistently. Preserve existing 116 IDs, active RUN_ID and acceptance requirements; legacy port scenarios remain mandatory.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+Before first SDC candidate add explicit scenario IDs for applicable SDC-R01..R08, including actual OpenSSH, Termius and PuTTY import and SSH traffic, collision/reimport and unchanged legacy access. Preserve all original 116 IDs and active RUN_IDs. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).

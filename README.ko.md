@@ -505,7 +505,7 @@ automatic firewall / DNS management
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
 
-<!-- UAG-20261201 -->
-## 향후 개발: Unified Access Gateway (미구현)
+<!-- SDC-20261201 -->
+## 향후 개발: Service Discovery & Connection Catalog
 
-공통 TLS/443 접속점에 등록된 서비스 이름으로 Web, 표준 SSH(설정/헬퍼), 표준 RD Gateway, 범용 TCP를 연결하고 선택적 접속 포털과 브라우저 SSH/RDP를 제공합니다. 기존 개별 포트 및 접근 제어는 유지합니다. [제품 설계 계약](docs/PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01), [개발 로드맵](docs/DATA_RELAY_ROADMAP.md#unified-access-gateway-uag--required-future-feature) 참조. 현재 v2.4 지원 기능 또는 릴리즈 완료를 의미하지 않습니다.
+기존 서비스 검색 및 접속 정보 제공, OpenSSH·Termius·PuTTY의 SSH 접속 설정 파일 내보내기만 지원할 계획입니다. 기존 포트·FRP·접근 정책을 유지하고 별도의 DRLink 클라이언트, 프록시, 게이트웨이는 개발하지 않습니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#service-discovery--connection-catalog-sdc--required-future-feature). 현재 지원 기능은 아닙니다.

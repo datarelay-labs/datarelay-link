@@ -678,24 +678,18 @@ PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
 
-<!-- UAG-20261201 -->
-## Unified Access Gateway (UAG) — required future feature
+<!-- SDC-20261201 -->
+## Service Discovery & Connection Catalog (SDC) — required future feature
 
-**QUEUED_REQUIRED / NOT_STARTED**, P1, additive post-v2.4 feature release (version under VERSION_POLICY). Single execution queue [#184](https://github.com/datarelay-labs/datarelay-link/issues/184); existing P0/exclusive UI sequence intact. [Product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+**QUEUED_REQUIRED / NOT_STARTED**, P1, additive future feature, version under VERSION_POLICY. Replaces the withdrawn UAG proposal; no competing backlog. Existing P0/exclusive UI and release gates unchanged. [Canonical queue #184](https://github.com/datarelay-labs/datarelay-link/issues/184). [Product contract](PRODUCT_MASTER.md#29-service-discovery--connection-catalog-sdc--future-usability-feature); [regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
 
-All required in dependency order; no design-only closure:
-- [ ] UAG-01 ingress inventory/PoC, license review, numeric performance budget, threat model, migration, 443 coexistence; freeze actual CLI/schema/authority and test IDs.
-- [ ] UAG-02 persistent service registry/alias lifecycle.
-- [ ] UAG-03 DNS/TLS, imported/private trust, optional ACME renewal.
-- [ ] UAG-04 native Web passthrough and verified re-encryption.
-- [ ] UAG-05 named SSH with standard client/helper and host-key trust.
-- [ ] UAG-06 native RD Gateway and client compatibility.
-- [ ] UAG-07 authenticated registered-service TCP.
-- [ ] UAG-08 optional authenticated access portal.
-- [ ] UAG-09 browser SSH/RDP (optional deployment, required delivery).
-- [ ] UAG-10 verified cross-platform helper and native launch.
-- [ ] UAG-11 CLI/AI/MCP/portal and ConfigurationBundle parity.
-- [ ] UAG-12 reversible lifecycle, old endpoints and ingress preservation.
-- [ ] UAG-13 automated UAG-R01..R14, real client/traffic, CI, full release gates.
+- [ ] SDC-01 existing inventory search/filter.
+- [ ] SDC-02 group reuse and completion/disambiguation.
+- [ ] SDC-03 accurate connection information and copyable commands/URLs.
+- [ ] SDC-04 existing authorized CLI/eligible Web inventory catalog, no new portal/listener.
+- [ ] SDC-05 OpenSSH config export.
+- [ ] SDC-06 Termius supported import export (CSV candidate, actual validation).
+- [ ] SDC-07 PuTTY Saved Sessions export (.reg candidate, actual validation).
+- [ ] SDC-08 deterministic/actual client import and SSH tests, safe repeat import, exact-HEAD CI, Surface Reconciliation and applicable Full User E2E; no design-only closure.
 
-Next eligible action: UAG-01 in isolated lab. Preserve active workers and production. Old browser terminal/RDP exclusions apply to current v2.4/existing UI, not this future feature.
+Next eligible action: inventory/CLI audit, verify actual three-client import formats and supported versions, freeze grammar and test cases. No other client export formats. Keep existing FRP, ports, DNS/TLS and policies intact.

@@ -1456,9 +1456,7 @@ For a **standalone CLI reconciliation request**, a clean result **in its selecte
 
 Do not perform product-state mutation, host discovery, installation, upgrade, uninstall, restart, pause/resume, synchronization, rollback/restore, platform qualification, CI waiting, or release-candidate preparation as part of this CLI trigger.
 
-<!-- UAG-20261201 -->
-## Future UAG compatibility boundary (2026-12-01)
+<!-- SDC-20261201 -->
+## Future SDC applicability (not implemented)
 
-**Planned / not implemented; current v2.4 contract unchanged.** Future UAG inventory reconciles every shipped operation with actual CLI/help/menu/completion, AI guidance and public docs; check exact alias/endpoint status, safe export, wrong-context errors and legacy behavior. This remains non-destructive; actual traffic/changes belong in User E2E. Do not alter v2.4 ledger or claim future functions exist.
-
-Authority: [UAG product contract](PRODUCT_MASTER.md#29-unified-access-gateway--future-named-service-access-contract-uag-2026-12-01); [UAG regression matrix](RELEASE_VALIDATION.md#uag-regression-qualification-contract-future-release).
+When SDC ships, reconcile actual search/filters/completion, connection information and the three SSH export adapters against canonical grammar, existing read-only roles and AI guidance. Preserve current FCS contract; no speculative commands, no product mutation during FCS. [SDC regression matrix](RELEASE_VALIDATION.md#sdc-regression-qualification-contract-future-release).
