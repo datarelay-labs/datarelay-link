@@ -142,8 +142,6 @@ class ServerSelfMCPTest(unittest.TestCase):
                              "https://native.xdr.ooo")
             self.assertEqual(self.bridge.as_metadata()["authorization_endpoint"],
                              "https://native.xdr.ooo/oauth/authorize")
-            self.assertIn("https://native.xdr.ooo/.well-known/oauth-protected-resource",
-                          self.bridge.www_authenticate_value())
             self.assertEqual(self.plane.mcp_public_url(), "Not configured")
         with patch.dict(os.environ, {
             "DRLINK_MCP_NATIVE_PUBLIC_URL": "https://mcp.link.xdr.ooo/mcp",
@@ -159,8 +157,6 @@ class ServerSelfMCPTest(unittest.TestCase):
                              "https://mcp.link.xdr.ooo")
             self.assertEqual(self.bridge.as_metadata()["authorization_endpoint"],
                              "https://mcp.link.xdr.ooo/oauth/authorize")
-            self.assertIn("https://mcp.link.xdr.ooo/.well-known/oauth-protected-resource",
-                          self.bridge.www_authenticate_value())
         for bad_url in (
             "http://native.xdr.ooo/mcp",
             "https://native.xdr.ooo/",

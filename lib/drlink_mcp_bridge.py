@@ -18,21 +18,19 @@ import sqlite3
 import threading
 import time
 import traceback
-from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from drlink_ai_agent import AgentLoop, execute_local
 from drlink_db_watch import DbChangeWatcher, get_watcher
 from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_user
-from drlink_mcp_runtime import DispatchBudget, read_mcp_request_body, write_mcp_response
+from drlink_mcp_runtime import DispatchBudget
 from drlink_control_db import ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
     ControlPlane,
     path_allowed,
-    MCP_AUTH_MODEL,
     OAuthPendingCapacityError,
     OAuthScopeError,
 )
@@ -51,40 +49,22 @@ MCP_TRANSPORT = "streamable-http"
 MCP_SERVER_NAME = "data-relay-link"
 MCP_SERVER_VERSION = "2.4.0"
 MCP_SERVER_TITLE = "Data Relay Link"
-MCP_INSTRUCTIONS = (
-    "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; "
-    "the Server-self target is optional and separately authorized by AI Access. "
-    "OAuth authenticates the AI Identity but never grants permissions. "
-    "DRLink re-evaluates AI Identity and AI Access on each tools/call."
-)
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
-WWW_AUTHENTICATE_META = "mcp/www_authenticate"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 6103
-HEADER_MISMATCH = -32020
-UNSUPPORTED_PROTOCOL_VERSION = -32022
-INVALID_PARAMS = -32602
-LOCAL_ORIGINS = ("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost")
 PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPS_META = "io.modelcontextprotocol/clientCapabilities"
-NAME_BEARING = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
 OAUTH_PRIMARY_SCOPE = "drlink.ai"
 OAUTH_OPTIONAL_SCOPES = ("offline_access",)
 OAUTH_SUPPORTED_SCOPES = (OAUTH_PRIMARY_SCOPE,) + OAUTH_OPTIONAL_SCOPES
-# Public linking hints request renewal so a normal connection survives access
-# token expiry. This does not widen AI Access or silently upgrade an explicit
-# primary-only OAuth grant; the authorization flow still honors requested scopes.
-OAUTH_CONNECTION_SCOPE = " ".join(OAUTH_SUPPORTED_SCOPES)
 OAUTH_TOOL_SECURITY_SCHEMES = ({"type": "oauth2", "scopes": list(OAUTH_SUPPORTED_SCOPES)},)
+
+
 # Public MCP/OAuth rate limits and authorize admission key on a trusted source.
 # Peer address is the source unless the TCP peer is loopback, in which case the
 # local reverse proxy's X-Forwarded-For / X-Real-IP is accepted. Those headers
 # must be overwritten by nginx from $remote_addr. Forwarded headers from any
 # other peer are ignored.
-OAUTH_AUTHORIZE_RATE_LIMIT = 12
-OAUTH_AUTHORIZE_RATE_WINDOW_S = 60
-
-
 def trusted_oauth_source(peer: str, headers) -> str:
     """Admission source for public OAuth authorize.
 
@@ -92,19 +72,6 @@ def trusted_oauth_source(peer: str, headers) -> str:
     TCP peer is loopback. Any other peer is the source itself.
     """
     return str(request_source_ip(peer, headers) or "")
-
-
-def public_rate_source(peer: str, headers) -> str:
-    """Rate-limit identity for public MCP/OAuth surfaces.
-
-    Same trusted-peer rule as authorize admission. An empty identity falls back
-    to the socket peer so the bucket stays finite.
-    """
-    source = trusted_oauth_source(peer, headers)
-    if source:
-        return source
-    text = str(peer or "").strip()
-    return text or "unknown"
 
 
 PROXY_IDENTITY_HEADERS = frozenset(
@@ -412,20 +379,6 @@ def _server_argument_error(name: str, arguments: dict) -> Optional[str]:
     return None
 
 
-ENDPOINT_TOOLS = frozenset(
-    {
-        "get_system_info",
-        "exec",
-        "read_file",
-        "write_file",
-        "delete_file",
-        "upload_file",
-        "download_file",
-        "list_processes",
-    }
-)
-
-
 def _server_info():
     return {
         "name": MCP_SERVER_NAME,
@@ -440,13 +393,6 @@ def _with_server_meta(result):
     meta[SERVER_INFO_META] = _server_info()
     payload["_meta"] = meta
     return payload
-
-
-def _jsonrpc_error(req_id, code, message, data=None):
-    err = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
 LOG = logging.getLogger("drlink.mcp_bridge")
@@ -525,10 +471,6 @@ def _log_internal_error(exc: BaseException, *, tool: str, correlation_id: Option
     return correlation_id
 
 
-def _jsonrpc_result(req_id, result):
-    return {"jsonrpc": "2.0", "id": req_id, "result": _with_server_meta(result)}
-
-
 def _text_result(text: str, *, is_error: bool = False) -> dict:
     out = {"content": [{"type": "text", "text": text}], "resultType": "complete"}
     if is_error:
@@ -570,49 +512,6 @@ def _tool_descriptor(name: str, title: str, desc: str, props: dict, annotations:
 def _header(headers, name: str) -> str:
     return headers.get(name) or headers.get(name.lower()) or headers.get(name.title()) or ""
 
-
-def _decode_mcp_header(value: str) -> str:
-    text = str(value or "")
-    if text.startswith("=?base64?") and text.endswith("?="):
-        import base64
-
-        try:
-            return base64.b64decode(text[len("=?base64?") : -2]).decode("utf-8")
-        except Exception:
-            return text
-    return text
-
-
-def _requested_protocol(body: dict, headers) -> Optional[str]:
-    """Best-effort protocol version from classic initialize params, _meta, or HTTP header."""
-    params = body.get("params") if isinstance(body.get("params"), dict) else None
-    if isinstance(params, dict):
-        classic = params.get("protocolVersion")
-        if isinstance(classic, str) and classic.strip():
-            return classic.strip()
-        meta = params.get("_meta")
-        if isinstance(meta, dict):
-            modern = meta.get(PROTOCOL_VERSION_META)
-            if isinstance(modern, str) and modern.strip():
-                return modern.strip()
-    hdr = _header(headers, "MCP-Protocol-Version")
-    return hdr.strip() if hdr else None
-
-
-def _is_handshake_version(version: Optional[str]) -> bool:
-    return isinstance(version, str) and version in HANDSHAKE_PROTOCOL_VERSIONS
-
-
-def _is_modern_version(version: Optional[str]) -> bool:
-    return isinstance(version, str) and version == MCP_PROTOCOL_VERSION
-
-
-def _negotiate_handshake_version(requested: Optional[str]) -> Optional[str]:
-    if not requested:
-        return LATEST_HANDSHAKE_VERSION
-    if requested in HANDSHAKE_PROTOCOL_VERSIONS:
-        return requested
-    return None
 
 class SharedRateLimiter:
     """Per-source request budgets shared by the Bridge worker processes (AUD-21 D7).
@@ -728,18 +627,6 @@ class MCPBridge:
             yield
         finally:
             self._dispatch_admission.release()
-
-    def warm_up(self) -> None:
-        """Build lazily created state once, so the first real calls do not pay for it."""
-        try:
-            import drlink_mcp_full_control  # noqa: F401
-
-            with self.plane.request_scope():
-                v24.evaluate_ai_access_v24(self.plane, identity="", destination="", permission="")
-                self.plane.status()
-                self.canonical_resource()
-        except Exception:  # warm-up never decides anything and must not stop a worker
-            logging.getLogger(__name__).debug("warm-up skipped", exc_info=True)
 
     def _full_control_runtime(self, full):
         """The one runtime: in this process, or the shared one when workers are running."""
@@ -947,296 +834,6 @@ class MCPBridge:
 
     def revoke_oauth_credential(self, token: str) -> bool:
         return self.plane.revoke_oauth_credential(token)
-
-    def validate_origin(self, headers) -> Optional[str]:
-        origin = _header(headers, "Origin")
-        if not origin:
-            return None
-        allowed = os.environ.get("DRLINK_MCP_ALLOWED_ORIGINS") or ""
-        extras = [x.strip() for x in allowed.split(",") if x.strip()]
-        host = (_header(headers, "Host") or "").split(":")[0].lower()
-        local_host = host in ("127.0.0.1", "localhost", "::1")
-        if origin.startswith(LOCAL_ORIGINS) or origin in extras:
-            return None
-        # Public MCP: allow HTTPS browser hosts (Cursor/Claude/ChatGPT) and
-        # reject DNS-rebinding Origins against loopback plus plaintext http.
-        if not local_host and origin.startswith("https://"):
-            return None
-        return origin
-
-    def www_authenticate_value(self) -> str:
-        base = self.canonical_public_base()
-        return (
-            'Bearer realm="drlink-mcp", '
-            'resource_metadata="%s/.well-known/oauth-protected-resource", '
-            'scope="%s", '
-            'error="invalid_token", '
-            'error_description="Authentication required"'
-        ) % (base, OAUTH_CONNECTION_SCOPE)
-
-    def www_authenticate_meta(self) -> dict:
-        return {WWW_AUTHENTICATE_META: [self.www_authenticate_value()]}
-
-    def validate_headers(self, body: dict, headers) -> Optional[tuple]:
-        req_id = body.get("id")
-        method = str(body.get("method") or "")
-        params = body.get("params") if isinstance(body.get("params"), dict) else None
-        requested = _requested_protocol(body, headers)
-        mcp_method = _header(headers, "Mcp-Method")
-
-        # Classic initialize / initialized / ping may omit the 2026 _meta envelope.
-        if method == "initialize":
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            # Only classic params.protocolVersion selects the handshake version.
-            # Modern MCP-Protocol-Version / _meta stamps are ignored here so hosts
-            # that probe initialize before discover still negotiate handshake-era.
-            classic = None
-            if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str):
-                classic = params.get("protocolVersion").strip() or None
-            if _is_modern_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version for initialize; use server/discover for %s"
-                    % MCP_PROTOCOL_VERSION,
-                    {
-                        "supported": [LATEST_HANDSHAKE_VERSION],
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            if classic and not _is_handshake_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            return None
-
-        if method in ("notifications/initialized", "ping"):
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            # ping is allowed on both eras; notifications/initialized is handshake-only.
-            if method == "notifications/initialized" and _is_modern_version(requested):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "notifications/initialized is not used on %s; protocol is stateless"
-                    % MCP_PROTOCOL_VERSION,
-                    {"supported": list(HANDSHAKE_PROTOCOL_VERSIONS), "requested": requested},
-                )
-            if requested and not (_is_handshake_version(requested) or _is_modern_version(requested)):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS) + [MCP_PROTOCOL_VERSION],
-                        "requested": requested,
-                    },
-                )
-            return None
-
-        # Handshake-era operational requests: header-based, no 2026 _meta envelope required.
-        if _is_handshake_version(requested) or (
-            not requested and isinstance(params, dict) and not isinstance(params.get("_meta"), dict)
-        ):
-            proto = _header(headers, "MCP-Protocol-Version")
-            if proto and not _is_handshake_version(proto):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {"supported": list(HANDSHAKE_PROTOCOL_VERSIONS), "requested": proto},
-                )
-            if mcp_method and mcp_method != method:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Method header does not match the request body's method",
-                    {"name": "HeaderMismatch"},
-                )
-            name_key = NAME_BEARING.get(method)
-            if name_key is not None:
-                body_value = params.get(name_key) if isinstance(params, dict) else None
-                hdr_name = _decode_mcp_header(_header(headers, "Mcp-Name"))
-                if body_value is not None and hdr_name and hdr_name != body_value:
-                    return 400, _jsonrpc_error(
-                        req_id,
-                        HEADER_MISMATCH,
-                        "Mcp-Name header does not match the request body's %r parameter" % name_key,
-                        {"name": "HeaderMismatch"},
-                    )
-            return None
-
-        # Modern 2026-07-28 streamable-http: require _meta envelope + header parity.
-        meta = params.get("_meta") if isinstance(params, dict) else None
-        if not isinstance(meta, dict):
-            return 400, _jsonrpc_error(
-                req_id,
-                INVALID_PARAMS,
-                "params._meta must be an object carrying the required %r and %r envelope keys"
-                % (PROTOCOL_VERSION_META, CLIENT_CAPS_META),
-            )
-        missing = [key for key in (PROTOCOL_VERSION_META, CLIENT_CAPS_META) if key not in meta]
-        if missing:
-            return 400, _jsonrpc_error(
-                req_id,
-                INVALID_PARAMS,
-                "params._meta is missing the required envelope key(s): %s" % ", ".join(missing),
-            )
-        proto_meta = meta.get(PROTOCOL_VERSION_META)
-        proto = _header(headers, "MCP-Protocol-Version")
-        if not proto or proto != proto_meta:
-            return 400, _jsonrpc_error(
-                req_id,
-                HEADER_MISMATCH,
-                "MCP-Protocol-Version header does not match the request envelope's protocol version",
-                {"name": "HeaderMismatch"},
-            )
-        if mcp_method != method:
-            return 400, _jsonrpc_error(
-                req_id,
-                HEADER_MISMATCH,
-                "Mcp-Method header does not match the request body's method",
-                {"name": "HeaderMismatch"},
-            )
-        name_key = NAME_BEARING.get(method)
-        if name_key is not None:
-            body_value = params.get(name_key) if isinstance(params, dict) else None
-            hdr_name = _decode_mcp_header(_header(headers, "Mcp-Name"))
-            if body_value is not None and hdr_name != body_value:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Mcp-Name header does not match the request body's %r parameter" % name_key,
-                    {"name": "HeaderMismatch"},
-                )
-            if name_key == "name" and method == "tools/call" and not hdr_name:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    HEADER_MISMATCH,
-                    "Header mismatch: Mcp-Name is required",
-                    {"name": "HeaderMismatch"},
-                )
-        if not isinstance(proto_meta, str) or proto_meta != MCP_PROTOCOL_VERSION:
-            return 400, _jsonrpc_error(
-                req_id,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Unsupported protocol version",
-                {"supported": [MCP_PROTOCOL_VERSION], "requested": proto_meta},
-            )
-        return None
-
-    def handle_rpc(self, body: dict, headers, principal) -> tuple[int, dict]:
-        mismatch = self.validate_headers(body, headers)
-        if mismatch:
-            return mismatch
-        req_id = body.get("id")
-        method = str(body.get("method") or "")
-        params = body.get("params") or {}
-        if method == "initialize":
-            requested = None
-            if isinstance(params, dict):
-                requested = params.get("protocolVersion")
-            negotiated = _negotiate_handshake_version(requested if isinstance(requested, str) else None)
-            if negotiated is None:
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": requested,
-                    },
-                )
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": _server_info(),
-                    "instructions": MCP_INSTRUCTIONS,
-                },
-            )
-        if method == "notifications/initialized":
-            # JSON-RPC notification: acknowledge without a result body.
-            return 202, {}
-        if method == "ping":
-            # Compatible empty ping result for both eras.
-            if req_id is None:
-                return 202, {}
-            return 200, _jsonrpc_result(req_id, {"resultType": "complete"})
-        if method == "server/discover":
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "supportedVersions": [MCP_PROTOCOL_VERSION],
-                    "capabilities": {"tools": {}},
-                    "ttlMs": 5000,
-                    "cacheScope": "private",
-                    "resultType": "complete",
-                    "instructions": MCP_INSTRUCTIONS,
-                },
-            )
-        if method == "tools/list":
-            tools = [_tool_descriptor(*entry) for entry in TOOL_DEFS]
-            return 200, _jsonrpc_result(
-                req_id,
-                {
-                    "tools": tools,
-                    "ttlMs": 5000,
-                    "cacheScope": "private",
-                    "resultType": "complete",
-                },
-            )
-        if method == "tools/call":
-            name = (params.get("name") if isinstance(params, dict) else None) or ""
-            args = params.get("arguments") if isinstance(params, dict) else {}
-            try:
-                result = self.call_tool(principal, name, args or {})
-                return 200, _jsonrpc_result(req_id, result)
-            except _DispatchedJobError as exc:
-                # After enqueue the command may have run: never invite a retry (D4).
-                cause = exc.__cause__ or exc
-                correlation_id = _log_internal_error(
-                    cause, tool=name, correlation_id=exc.correlation_id, job_id=exc.job_id
-                )
-                return 200, _jsonrpc_error(
-                    req_id, -32603, "internal error",
-                    {"correlation_id": correlation_id, "job_id": exc.job_id, "retryable": False},
-                )
-            except _BusyError:
-                # Refused before any audit row or job exists, so the caller may retry (D5).
-                return 200, _jsonrpc_error(
-                    req_id, -32001, "busy",
-                    {"retryable": True, "retry_after_ms": BUSY_RETRY_AFTER_MS},
-                )
-            except ControlPlaneError as exc:
-                return 200, _jsonrpc_result(req_id, _text_result("DENY: %s" % exc, is_error=True))
-            except Exception as exc:
-                correlation_id = _log_internal_error(exc, tool=name)
-                return 200, _jsonrpc_error(
-                    req_id, -32603, "internal error", {"correlation_id": correlation_id}
-                )
-        return 404, _jsonrpc_error(req_id, -32601, "Method not found")
 
     def _authorize(self, principal, endpoint: str, capability: str, operand=None) -> dict:
         return v24.authorize_ai_capability_v24(

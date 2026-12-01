@@ -24,6 +24,29 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
+from drlink_mcp_control import invoke_tool  # noqa: E402
+
+
+def rpc_call(bridge, principal, name, arguments, req_id=9):
+    """Run one tool call through the production Control Plane mapping.
+
+    The result is shaped like the JSON-RPC reply the Rust listener builds from the Control
+    Plane response (busy -> -32001, internal -> -32603), so assertions read the same
+    status/body pair a public client sees.
+    """
+    response = invoke_tool(bridge, principal, name, arguments)
+    if response.get("ok"):
+        return 200, {"jsonrpc": "2.0", "id": req_id, "result": response["result"]}
+    kind = response.get("kind")
+    if kind == "busy":
+        error = {"code": -32001, "message": "busy",
+                 "data": {"retryable": True, "retry_after_ms": response["retry_after_ms"]}}
+    elif kind == "internal":
+        data = {key: response[key] for key in ("correlation_id", "job_id", "retryable") if key in response}
+        error = {"code": -32603, "message": "internal error", "data": data}
+    else:
+        raise AssertionError("unexpected Control Plane response kind: %r" % (response,))
+    return 200, {"jsonrpc": "2.0", "id": req_id, "error": error}
 
 MACHINE = "dddddddddddddddddddddddddddddddd"
 HOST = "agent-d"
@@ -88,9 +111,7 @@ class DispatchFixture(unittest.TestCase):
             agent_plane.close()
 
     def rpc_exec(self, command="echo ok"):
-        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                "params": {"name": "exec", "arguments": {"endpoint": HOST, "command": command}}}
-        return self.bridge.handle_rpc(body, {}, self.principal)
+        return rpc_call(self.bridge, self.principal, "exec", {"endpoint": HOST, "command": command})
 
     def activity(self):
         rows = self.plane.conn.execute(

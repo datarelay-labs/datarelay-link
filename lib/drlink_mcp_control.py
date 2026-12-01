@@ -38,6 +38,31 @@ def _peer_uid(connection: socket.socket) -> int:
     return uid
 
 
+def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
+    """Run one authenticated tool call and map its outcome to a Control Plane response.
+
+    This is the only place that turns tool-call exceptions into the response the public
+    Rust listener relays, so behaviour tests exercise exactly what production returns.
+    """
+    try:
+        return {"ok": True, "result": bridge.call_tool(principal, name, arguments)}
+    except bridge_module._BusyError:
+        return {"ok": False, "kind": "busy", "retry_after_ms": bridge_module.BUSY_RETRY_AFTER_MS}
+    except bridge_module._DispatchedJobError as exc:
+        cause = exc.__cause__ or exc
+        correlation_id = bridge_module._log_internal_error(
+            cause, tool=name, correlation_id=exc.correlation_id,
+            job_id=exc.job_id, what="dispatched job error",
+        )
+        return {"ok": False, "kind": "internal", "correlation_id": correlation_id,
+                "job_id": exc.job_id, "retryable": False}
+    except ControlPlaneError as exc:
+        return {"ok": True, "result": bridge_module._text_result("DENY: %s" % exc, is_error=True)}
+    except Exception as exc:
+        correlation_id = bridge_module._log_internal_error(exc, tool=name)
+        return {"ok": False, "kind": "internal", "correlation_id": correlation_id}
+
+
 def _dispatch(bridge, request: dict) -> dict:
     op = request.get("op")
     if op == "health":
@@ -187,23 +212,7 @@ def _dispatch(bridge, request: dict) -> dict:
     principal = bridge.authenticate({"Authorization": "Bearer " + token})
     if principal is None:
         return {"ok": False, "kind": "unauthorized"}
-    try:
-        return {"ok": True, "result": bridge.call_tool(principal, name, arguments)}
-    except bridge_module._BusyError:
-        return {"ok": False, "kind": "busy", "retry_after_ms": bridge_module.BUSY_RETRY_AFTER_MS}
-    except bridge_module._DispatchedJobError as exc:
-        cause = exc.__cause__ or exc
-        correlation_id = bridge_module._log_internal_error(
-            cause, tool=name, correlation_id=exc.correlation_id,
-            job_id=exc.job_id, what="dispatched job error",
-        )
-        return {"ok": False, "kind": "internal", "correlation_id": correlation_id,
-                "job_id": exc.job_id, "retryable": False}
-    except ControlPlaneError as exc:
-        return {"ok": True, "result": bridge_module._text_result("DENY: %s" % exc, is_error=True)}
-    except Exception as exc:
-        correlation_id = bridge_module._log_internal_error(exc, tool=name)
-        return {"ok": False, "kind": "internal", "correlation_id": correlation_id}
+    return invoke_tool(bridge, principal, name, arguments)
 
 
 def serve_control_socket(path: str, root: str | None = None) -> None:

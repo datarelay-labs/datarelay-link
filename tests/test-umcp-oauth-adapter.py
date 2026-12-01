@@ -36,9 +36,9 @@ class SpoofedForwardingTests(unittest.TestCase):
         headers = {"X-Forwarded-For": "127.0.0.1, 203.0.113.9"}
         self.assertEqual(bridge.trusted_oauth_source("127.0.0.1", headers), "203.0.113.9")
 
-    def test_rate_limit_bucket_cannot_be_chosen_by_the_client(self):
-        a = bridge.public_rate_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.1, 203.0.113.9"})
-        b = bridge.public_rate_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.2, 203.0.113.9"})
+    def test_source_identity_cannot_be_chosen_by_the_client(self):
+        a = bridge.trusted_oauth_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.1, 203.0.113.9"})
+        b = bridge.trusted_oauth_source("127.0.0.1", {"X-Forwarded-For": "198.51.100.2, 203.0.113.9"})
         self.assertEqual(a, "203.0.113.9")
         self.assertEqual(a, b)
 
