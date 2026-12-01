@@ -281,3 +281,8 @@ application certificates
 ```
 
 Distinguish product failure from environment prerequisites before weakening product security.
+
+
+## Planned Rust Native Universal MCP diagnostics
+
+For the Universal MCP candidate only, use the existing MCP Server Settings and diagnostics entry point to distinguish HTTPS routing/certificate, OAuth metadata/redirect, operator consent, identity verification, AI Access denial, and execution failures. Validate the actual negotiated client version and canonical issuer/resource; do not disable TLS, broaden permissions, reset credentials or switch to a retired Python public server to mask a failure. Follow [UMCP-5–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).

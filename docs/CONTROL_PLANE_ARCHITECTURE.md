@@ -76,7 +76,7 @@ Canonical sentence for network policy timing:
 
 > **Policy changes apply immediately to new connections.**
 
-For AI operations, each new MCP tool invocation is authorized against the current policy revision. A policy edit does not implicitly kill a command that was already running.
+For AI operations, each new MCP tool invocation is authorized against the current policy revision. An unrelated policy edit does not implicitly kill a command that was already running; loss of a tracked native Server job's effective grant follows the native execution cancellation contract.
 
 ## 3. Product planes
 
@@ -795,10 +795,10 @@ Raw secret material must not be exposed through normal `show`, audit, completion
 
 MCP is part of the v2.4.0 target architecture.
 
-The server hosts a small MCP bridge/control component. Internal endpoints do not each run a separate MCP server.
+The current server hosts a Python MCP bridge with bounded Rust helpers; the planned replacement is one Rust-native MCP service, retaining the existing Control Plane and Agent contracts. Internal endpoints do not each run a separate MCP server.
 
 ```text
-ChatGPT / Claude / Cursor / MCP Host (target examples until host E2E is evidenced)
+ChatGPT Web / Claude Web / Claude Code / Codex (target; actual-client E2E required)
                 │
           MCP over HTTPS
                 │
@@ -845,7 +845,8 @@ Examples:
 ```text
 chatgpt-support
 claude-ops
-cursor-dev
+claude-code-dev
+codex-dev
 ```
 
 Conceptual fields:
@@ -941,7 +942,7 @@ Canonical rule:
 
 > **Policy changes apply immediately to new operations.**
 
-A long-running tool operation already authorized is not implicitly terminated by a later policy edit unless an explicit cancellation mechanism is invoked.
+A long-running operation is not terminated solely because an unrelated policy edit occurs. Tracked native Server jobs must be cancelled upon loss of effective grant/account eligibility under [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md); subsequent calls reauthorize. Managed Host operations retain their existing cancellation/lifecycle contract. This is an authorization boundary, not a general OS process sandbox.
 
 ## 42. AI audit
 
@@ -984,7 +985,7 @@ Requirements:
 - Rate/resource limits.
 - Audit attribution to the effective AI Identity.
 
-Exact OAuth/OIDC/token mechanics are selected during implementation after verifying current MCP host support for ChatGPT, Claude, Cursor, and other supported clients.
+The four mandatory clients are ChatGPT Web, Claude Web, Claude Code and Codex. The Rust-native MCP transport/OAuth HTTP layer must use the existing sole Control Plane authority for durable identity, consent, credentials, authorization, jobs and audit; see the [Universal MCP roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Do not create a parallel authorization database or claim additional clients supported.
 
 Authorization-server strategy (v2.4.0 MCP public-endpoint closure):
 
@@ -1029,10 +1030,10 @@ OAuth             Data Relay Link is both the built-in OAuth 2.1
 `client_credentials` exists for machine/API MCP clients that can present
 `client_id` plus the AI Identity's Static Bearer as `client_secret` and receive a
 short-lived resource-bound `drauth_` access token. That access token is not the
-Static Bearer token. Cursor typically uses Static Bearer headers.
-Claude/ChatGPT custom connectors are expected to use authorization_code+PKCE,
+Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
+ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
-sessions. DCR/CIMD clients remain unbound until an operator approves OAuth
+sessions; verify each actual client. DCR/CIMD clients remain unbound until an operator approves OAuth
 consent against a concrete AI Identity. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
 Issuer, resource, authorization endpoint, token endpoint, registration

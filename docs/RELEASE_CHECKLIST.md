@@ -223,7 +223,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] exec timeout/resource handling.
 - [ ] true read-only policy requires `exec=false` in tests/docs.
 - [ ] each new tool call evaluates current policy.
-- [ ] running operation not implicitly killed by policy edit.
+- [ ] unrelated policy edits do not implicitly kill running operations; tracked native Server jobs are cancelled on loss of effective grant/account eligibility, with subsequent calls denied; Managed Host lifecycle remains unchanged.
 - [ ] AI activity audit attributable to principal/target/rule/revision.
 - [ ] real ChatGPT owner/UI on a currently supported full-MCP plan/surface OAuth Authorization Code / consent completes through the public MCP endpoint.
 - [ ] ChatGPT owner/UI tool discovery succeeds after authentication.
@@ -239,8 +239,8 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] protected owner/UI approval is bound to the exact prevalidated owner/UI evidence SHA256; digest mismatch fails closed.
 - [ ] `stable-release-owner-ui` has at least one required reviewer and administrator bypass is disabled.
 - [ ] denied, cancelled, skipped, or unconfigured protected owner/UI review fails closed before stable attestation proceeds.
-- [ ] Claude interoperability tested if claimed supported.
-- [ ] Cursor interoperability tested if claimed supported.
+- [ ] Existing candidate support claims have actual-client evidence (Claude Web where claimed); the UMCP candidate must satisfy the mandatory four-client item below.
+- [ ] For the Rust-native Universal MCP candidate, ChatGPT Web, Claude Web, Claude Code and Codex each pass actual-client OAuth, discovery, allowed/denied calls, reconnect/refresh/revoke and applicable operation parity. Other clients are out of scope; no inferred support. Complete UMCP-1–7 including removal of obsolete Python public MCP paths and package/upgrade/rollback evidence. See [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
 
 Evidence:
 

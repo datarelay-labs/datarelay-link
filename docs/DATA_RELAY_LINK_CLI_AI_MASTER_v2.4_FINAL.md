@@ -806,7 +806,7 @@ set ai-identity
 set ai-identity <NAME>
 ```
 
-The guided menu is AI Access → Connect or manage AI Identity. Select ChatGPT, Claude, Other remote MCP client, or supported Automation. Review the actual pending request and complete the verified OAuth exchange. After verification, the optional Access Rule wizard preselects the verified Identity. No permission is granted by authentication.
+The guided menu is AI Access → Connect or manage AI Identity. Select ChatGPT, Claude, Other remote MCP client, or supported Automation in the current implementation. The approved next MCP onboarding target is ChatGPT Web, Claude Web, Claude Code and Codex; remove obsolete or duplicate client-specific choices at native-server cutover, preserving separately scoped Automation authentication. See the [Universal MCP roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Review the actual pending request and complete the verified OAuth exchange. After verification, the optional Access Rule wizard preselects the verified Identity. No permission is granted by authentication.
 
 Interactive AI:
 
