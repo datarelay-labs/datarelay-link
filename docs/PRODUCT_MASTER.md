@@ -642,3 +642,16 @@ Before adding a feature, ask:
 Then preserve:
 
 > **Simple to deploy. Simple to understand. Safe to operate. Lightweight by design.**
+
+<!-- CONFIG_EXPORT_20261201 -->
+## 29. SSH Config Export (planned)
+
+**QUEUED_REQUIRED / NOT IMPLEMENTED.** Export connection profiles for **OpenSSH, Termius and PuTTY only**, generated from the existing authoritative Managed Services inventory. Use the registered SSH service identity, current public hostname/IP and allocated public port. Support all eligible SSH services or an existing Managed Host Group. Use deterministic unique profile names and an optional explicitly supplied SSH username. Determine SSH eligibility from the authoritative service definition, not the port number alone.
+
+- **OpenSSH:** standalone SSH config with Host, HostName, Port and optional User; user-controlled import or Include.
+- **Termius:** supported SSH profile import format (CSV candidate; verify current format and supported versions).
+- **PuTTY:** supported Saved Sessions import format (.reg candidate; verify current format and supported versions).
+
+Exports are read-only snapshots under existing inventory authorization. Omit released, disabled and unresolved services; report stale/degraded records accurately and advise refreshing profiles after endpoint changes. Do not include secrets, private keys or tokens, disable host-key validation, automatically import, or overwrite user configuration. Escape or reject unsafe fields, use a consistent snapshot and document collision/reimport behavior. Preserve existing product state, CLI behavior and access policy. Freeze the additive CLI contract before implementation. Actual import and authorized SSH connection in each supported client are required for acceptance.
+
+[Roadmap #184](https://github.com/datarelay-labs/datarelay-link/issues/184) · [Regression criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).

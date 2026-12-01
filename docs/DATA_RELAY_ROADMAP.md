@@ -677,3 +677,16 @@ weaken any global E2E/security/release requirement, or authorize release.
 PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
+
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export
+
+**QUEUED_REQUIRED / NOT_STARTED.** [Execution queue #184](https://github.com/datarelay-labs/datarelay-link/issues/184). Preserve current project priorities and acceptance requirements.
+
+- [ ] CEX-01 — Implement read-only SSH Config Export from existing Managed Services, all eligible or existing group; freeze exact CLI grammar and verify supported client import formats.
+- [ ] CEX-02 — OpenSSH config export.
+- [ ] CEX-03 — Termius profile export.
+- [ ] CEX-04 — PuTTY Saved Sessions export.
+- [ ] CEX-05 — Validate safe deterministic output, actual client import/reimport and SSH connections, unchanged existing product behavior, exact-HEAD CI and applicable user acceptance.
+
+[Product contract](PRODUCT_MASTER.md#29-ssh-config-export-planned) · [Regression criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).

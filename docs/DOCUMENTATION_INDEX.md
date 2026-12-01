@@ -150,3 +150,8 @@ CLI와 AI 지원 명령 전수 감사
 `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, and equivalent wording execute `FULL_USER_E2E_SCENARIOS.md` immediately. Resolve `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md` deterministically, use the active-worktree pointer first, do not broad-search unrelated repositories, and execute the full `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL` profile unless the user explicitly narrows scope. Findings accumulate while all independent lanes continue; the active Work Packet is updated once after the run is exhausted.
 
 CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. AI-only requests execute `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`. FULL_USER_E2E remains responsible for live state-changing journeys.
+
+<!-- CONFIG_EXPORT_20261201 -->
+## Planned SSH Config Export
+
+[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned); [roadmap](DATA_RELAY_ROADMAP.md#ssh-config-export); [qualification criteria](RELEASE_VALIDATION.md#ssh-config-export-qualification).

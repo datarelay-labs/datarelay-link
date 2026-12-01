@@ -876,3 +876,18 @@ REAL_ARM_SYSTEMD=NOT_TESTED
 REAL_OPENSSL_1_0_2_TLS_ENROLLMENT=NOT_TESTED
 ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 ```
+
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export qualification
+
+Applies to candidates implementing SSH Config Export. Retain existing release gates, scenario IDs and active runs; assign additional test cases before implementation.
+
+| ID | Required evidence |
+|---|---|
+| CEX-R01 | Export all eligible or existing group SSH services using actual allocated endpoint, authorized inventory and consistent snapshot; deterministic unique names; exclude released/disabled/unresolved records and correctly report stale/degraded status. |
+| CEX-R02 | Actual OpenSSH config import/Include and authorized SSH connection; user config and host-key checks preserved. |
+| CEX-R03 | Actual supported Termius import and authorized SSH connection; supported versions, format, duplicate/reimport behavior and field escaping verified. |
+| CEX-R04 | Actual supported PuTTY Saved Sessions import and authorized SSH connection; verify naming/collision/reimport and preserve unrelated settings. |
+| CEX-R05 | Reject malicious names/fields, unsafe directives, CSV formula/control character and registry injection; no secrets, automatic import or overwrite; read-only product state and existing CLI/access behavior preserved. Exact-HEAD CI, review, Surface Reconciliation and applicable Full User E2E required. |
+
+File generation alone is not client acceptance; record actual supported client versions, import and SSH results. Unexecuted tests are not PASS.

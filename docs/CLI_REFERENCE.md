@@ -629,3 +629,8 @@ implicit default-DENY-only policy model
 ```
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
+
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export (planned)
+
+[SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) will provide read-only export of existing SSH service profiles for OpenSSH, Termius and PuTTY. Exact additive CLI grammar will be defined before implementation. Existing commands remain unchanged.

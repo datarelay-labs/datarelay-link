@@ -5349,3 +5349,8 @@ runtime activation, verification, audit, and final state.
 ```
 
 This is the canonical CLI and AI-configuration behavior for Data Relay Link v2.4.
+
+<!-- CONFIG_EXPORT_20261201 -->
+## SSH Config Export (planned)
+
+Future additive [SSH Config Export](PRODUCT_MASTER.md#29-ssh-config-export-planned) uses existing authorized Managed Services records and public endpoint assignments. Freeze exact command grammar and output before implementation; current CLI contract remains unchanged.
