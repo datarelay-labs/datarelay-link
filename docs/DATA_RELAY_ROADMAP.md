@@ -683,7 +683,7 @@ deferred.
 
 **IN_PROGRESS (draft PR #334).** [Execution queue #184](https://github.com/datarelay-labs/datarelay-link/issues/184). Preserve current project priorities and acceptance requirements.
 
-Implementation status (boxes stay unchecked until the evidence below is complete): `show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]` is implemented, server-only and read-only; unit/regression tests and a real OpenSSH import and connection qualification pass; real PuTTY import runs in Windows CI; **the Termius GUI import (user test) is NOT_RUN**. Termius output is ssh_config text for its documented ssh_config import; the unverified CSV format is not generated.
+Implementation status (boxes stay unchecked until the evidence below is complete): `show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]` is implemented, server-only and read-only; unit/regression tests and a real OpenSSH import and connection qualification pass; real PuTTY import, authentication and remote command execution against a temporary SSH server pass in Windows CI; **the Termius GUI import (user test) is NOT_RUN**. Termius output is ssh_config text for its documented ssh_config import; the unverified CSV format is not generated.
 
 - [ ] CEX-01 — Implement read-only SSH Config Export from existing Managed Services, all eligible or existing group; freeze exact CLI grammar and verify supported client import formats.
 - [ ] CEX-02 — OpenSSH config export.

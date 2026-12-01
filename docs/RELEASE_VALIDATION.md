@@ -896,8 +896,8 @@ File generation alone is not client acceptance; record actual supported client v
 
 | ID | Status | Evidence / gap |
 |---|---|---|
-| CEX-R01 | PASS (unit, real ControlPlane DB) | `tests/test-ssh-config-export.py` (29 cases). |
+| CEX-R01 | PASS (unit, real ControlPlane DB) | `tests/test-ssh-config-export.py` (30 cases). |
 | CEX-R02 | PASS (real client) | `tests/test-ssh-config-export-openssh-live.py`: real user-mode sshd and ssh; import, host-key checks preserved, authorized connection, reimport identical, stale profile detected by failure. Also run in CI job `openssh-linux`. |
 | CEX-R03 | PARTIAL (GUI user test pending) | Termius output is ssh_config text (Termius' documented import); the real OpenSSH parser resolves the exact endpoint from it (`TERMIUS_SSH_CONFIG_PARSED_BY_REAL_SSH`). CSV is not generated (format unpublished). The Termius GUI import and connection need an operator's Termius version and result. |
-| CEX-R04 | PARTIAL | Windows CI job `putty-windows` (PuTTY 0.85.0 from Chocolatey) PASS at 058b3349: real `reg import`, `reg query` readback (host, port, protocol, user) and `plink -load` reaching the exported endpoint with the SSH protocol. SSH authentication through PuTTY is NOT_RUN. |
+| CEX-R04 | PASS (Windows CI, real client) | Windows CI job `putty-windows` (PuTTY 0.85.0 from Chocolatey, temporary loopback asyncssh server with random password and ed25519 host key) PASS at 4fd6d4c0: real `reg import`, `reg query` readback (host, port, protocol, user), idempotent reimport, unrelated Saved Session preserved, `plink -load` host-key mismatch and wrong-password rejection, successful authentication with the imported session and username, and the remote command executed (`PUTTY_REMOTE_COMMAND_EXECUTED`). Interactive PuTTY GUI use is not part of this evidence. |
 | CEX-R05 | PARTIAL | Unit-level rejection, no secrets, read-only state, CLI parity. Exact-HEAD CI, review and applicable user acceptance still required. |
