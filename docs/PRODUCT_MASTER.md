@@ -646,7 +646,7 @@ Then preserve:
 <!-- CONFIG_EXPORT_20261201 -->
 ## 29. SSH Config Export (planned)
 
-**QUEUED_REQUIRED / NOT IMPLEMENTED.** Export connection profiles for **OpenSSH, Termius and PuTTY only**, generated from the existing authoritative Managed Services inventory. Use the registered SSH service identity, current public hostname/IP and allocated public port. Support all eligible SSH services or an existing Managed Host Group. Use deterministic unique profile names and an optional explicitly supplied SSH username. Determine SSH eligibility from the authoritative service definition, not the port number alone.
+**IMPLEMENTED IN DRAFT PR #334; client qualification incomplete (see Release Validation).** Command: `show ssh-config openssh|termius|putty [group <GROUP>] [user <USERNAME>]` (Server only, read-only; profile text on stdout, omission notes on stderr prefixed `# `). Export connection profiles for **OpenSSH, Termius and PuTTY only**, generated from the existing authoritative Managed Services inventory. Use the registered SSH service identity, current public hostname/IP and allocated public port. Support all eligible SSH services or an existing Managed Host Group. Use deterministic unique profile names and an optional explicitly supplied SSH username. Determine SSH eligibility from the authoritative service definition, not the port number alone.
 
 - **OpenSSH:** standalone SSH config with Host, HostName, Port and optional User; user-controlled import or Include.
 - **Termius:** supported SSH profile import format (CSV candidate; verify current format and supported versions).
