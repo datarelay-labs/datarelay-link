@@ -198,6 +198,8 @@ function Get-FrpUnclaimedWindowsCaResidue {
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Verbose "Residue protected: reparse point $($entry.Name)"; return }
                 if ($dir.Name -eq 'state') {
                     if ($entry.Name -eq 'client-id' -and -not $entry.PSIsContainer) { continue }
+                    # Current releases keep the management lock as a persistent file.
+                    if ($entry.Name -eq 'client-manage.lock' -and -not $entry.PSIsContainer) { continue }
                     if ($entry.Name -eq 'client-manage.lock' -and $entry.PSIsContainer) {
                         $children = @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)
                         if ($children.Count -eq 1 -and $children[0].Name -eq 'pid' -and

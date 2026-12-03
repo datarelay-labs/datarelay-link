@@ -3,14 +3,16 @@
 # apply, discard, sync, update, and uninstall on one host. Read-only commands
 # (status/info/list/doctor) must not take this lock.
 #
-# Directory mkdir lock with PID reclaim. Re-entrant for the same process so
-# apply can call internal helpers that also enter the lock.
+# Exclusive OS file handle (FileShare.None) on a persistent lock file.
+# Re-entrant for the same process so apply can call internal helpers that also
+# enter the lock.
 
 if ((Test-Path variable:script:FrpLockLoaded) -and $script:FrpLockLoaded) { return }
 $script:FrpLockLoaded = $true
 $script:FrpClientLockDepth = 0
 $script:FrpClientLockOwner = $null
 $script:FrpClientLockPath = $null
+$script:FrpClientLockStream = $null
 
 function Get-FrpClientLockPath {
     Join-Path (Get-FrpStateDir) 'client-manage.lock'
@@ -51,25 +53,32 @@ function Enter-FrpClientLock {
     }
     Initialize-FrpDirectories
     $lock = Get-FrpClientLockPath
-    if (Test-Path -LiteralPath $lock) {
+    $busy = 'ERROR: another Data Relay Link Agent management operation is already running.'
+    # Releases before this one kept the lock as a directory with a PID file.
+    # Honour a live legacy owner; reclaim the directory of a dead one.
+    if (Test-Path -LiteralPath $lock -PathType Container) {
         $pidPath = Join-Path $lock 'pid'
         $old = ''
         if (Test-Path -LiteralPath $pidPath) {
             try { $old = ([string](Get-Content -LiteralPath $pidPath -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim() } catch { $old = '' }
         }
         if (Test-FrpLockPidAlive -ProcessId $old -PidPath $pidPath) {
-            Write-Host 'ERROR: another Data Relay Link Agent management operation is already running.'
+            Write-Host $busy
             return $false
         }
         Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue
     }
+    # Ownership is an OS-level exclusive handle on a persistent file: it is
+    # granted atomically, is released by the OS when the owner dies, and needs
+    # no PID bookkeeping that a second process could discard mid-publication.
     try {
-        New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null
+        $stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     } catch {
-        Write-Host 'ERROR: another Data Relay Link Agent management operation is already running.'
+        Write-Host $busy
         return $false
     }
-    Set-Content -LiteralPath (Join-Path $lock 'pid') -Value ([string]$PID)
+    $script:FrpClientLockStream = $stream
     $script:FrpClientLockDepth = 1
     $script:FrpClientLockOwner = $PID
     $script:FrpClientLockPath = $lock
@@ -81,11 +90,11 @@ function Exit-FrpClientLock {
         $script:FrpClientLockDepth--
         return
     }
-    $lock = $script:FrpClientLockPath
-    if (-not $lock) { $lock = Get-FrpClientLockPath }
-    if ($lock -and (Test-Path -LiteralPath $lock)) {
-        Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue
+    # Release only a lock this process owns, and leave the file in place.
+    if ($script:FrpClientLockStream -and [string]$script:FrpClientLockOwner -eq [string]$PID) {
+        try { $script:FrpClientLockStream.Dispose() } catch { }
     }
+    $script:FrpClientLockStream = $null
     $script:FrpClientLockDepth = 0
     $script:FrpClientLockOwner = $null
     $script:FrpClientLockPath = $null

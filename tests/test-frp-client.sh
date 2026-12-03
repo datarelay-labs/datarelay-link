@@ -734,18 +734,23 @@ flock -u "$LOCKFD"
 exec {LOCKFD}>&-
 pass "draft mutation lock; read-only status unlocked"
 
-# flock-based release must remove the lock file; doctor treats leftovers as stale.
+# flock-based release keeps the lock inode (peers may already hold it open) but
+# leaves no owner marker and no held lock; doctor judges the lock by flock.
 rm -f "$TREE/etc/frp/client-manage.lock" "$TREE/etc/frp/client-manage.lock.pid"
 rm -rf "$TREE/etc/frp/client-manage.lock"
 unset FRP_CLIENT_LOCK_FD || true
 frp_acquire_client_lock
 lock_path="$(frp_client_lock_dir)"
-[[ -e "$lock_path" || -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
+[[ -e "$lock_path" && -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
 frp_release_client_lock
-if [[ -e "$lock_path" || -f "${lock_path}.pid" ]]; then
-  fail "lock release left $lock_path"
-fi
-pass "lock release leaves no stale lock file"
+[[ ! -e "${lock_path}.pid" ]] || fail "lock release left the owner marker"
+[[ -f "$lock_path" ]] || fail "lock release removed the stable lock inode"
+python3 - "$lock_path" <<'PY' || fail "released lock is still held"
+import fcntl, sys
+with open(sys.argv[1], 'a') as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+pass "lock release keeps the inode without holding it"
 
 # Existing install refuses re-enrollment via the installer
 fp_before="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"

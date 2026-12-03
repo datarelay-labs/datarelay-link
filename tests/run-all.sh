@@ -162,6 +162,7 @@ python3 tests/test-control-state-global-lock.py
 python3 tests/test-restore-preflight.py
 python3 tests/test-restore-readiness.py
 ./tests/test-frp-client.sh
+./tests/test-client-lock-ownership.sh
 ./tests/test-release-service-client-state-reconcile.sh
 ./tests/test-client-sync-reconcile.sh
 ./tests/test-source-arg.sh

@@ -193,6 +193,24 @@ def openssl_bin():
     return shutil.which('openssl')
 
 
+def _flock_file_held(path):
+    """True when another process holds the flock on the management lock file."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        with open(str(path), 'rb') as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except (IOError, OSError):
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return True
+
+
 def _doctor_is_darwin():
     forced = str(os.environ.get('FRP_TEST_UNAME_S') or '').strip()
     if forced:
@@ -1687,13 +1705,17 @@ def check_backups_and_locks(report, paths, role):
     lock = paths.p('/etc/frp/client-manage.lock')
     pid = None
     lock_exists = lock.exists()
+    held_by_flock = False
     if lock.is_dir():
         pid_path = lock / 'pid'
         if pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     elif lock.is_file():
+        # The flock lock file is a persistent inode: it exists whether or not
+        # anyone holds it. Only a held lock is reported.
+        held_by_flock = lock_exists = _flock_file_held(lock)
         pid_path = Path(str(lock) + '.pid')
-        if pid_path.is_file():
+        if lock_exists and pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     if lock_exists:
         alive = False
@@ -1703,8 +1725,8 @@ def check_backups_and_locks(report, paths, role):
                 alive = True
             except OSError:
                 alive = False
-        if alive:
-            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % pid, '', 'state')
+        if alive or held_by_flock:
+            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % (pid or 'unknown'), '', 'state')
         else:
             report.add(
                 'stale_lock', WARN,
