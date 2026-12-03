@@ -2972,14 +2972,13 @@ def set_service_object(
                 # rematerialize every Remote/Internet rule that references this object
                 # (directly or via a Service Group).
                 rematerialize_dependent_rules_for_service_object(plane_db, existing["id"])
-                try:
-                    from drlink_upgrade_reconcile import (
-                        rematerialize_published_targets_for_service_object,
-                    )
+                # A failed publication refresh must abort the whole edit: _mutate rolls
+                # the object change back so object and published target never diverge.
+                from drlink_upgrade_reconcile import (
+                    rematerialize_published_targets_for_service_object,
+                )
 
-                    rematerialize_published_targets_for_service_object(plane_db, existing["id"])
-                except Exception:
-                    pass
+                rematerialize_published_targets_for_service_object(plane_db, existing["id"])
                 return {"entity": {"type": "service-object", "id": existing["id"], "name": name}, "operation": "update"}
 
             return plane_db._mutate(

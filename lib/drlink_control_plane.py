@@ -1671,16 +1671,15 @@ class ControlPlane:
                 "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (utc_now_iso(), obj["id"]),
             )
-            try:
-                from drlink_upgrade_reconcile import (
-                    rematerialize_fixed_tcp_for_object,
-                    rematerialize_published_targets_for_destination_name,
-                )
+            # Dependent projections refresh in the same transaction; a failure rolls
+            # the value change back instead of leaving stale published targets.
+            from drlink_upgrade_reconcile import (
+                rematerialize_fixed_tcp_for_object,
+                rematerialize_published_targets_for_destination_name,
+            )
 
-                rematerialize_published_targets_for_destination_name(self, obj["name"])
-                rematerialize_fixed_tcp_for_object(self, obj["id"])
-            except Exception:
-                pass
+            rematerialize_published_targets_for_destination_name(self, obj["name"])
+            rematerialize_fixed_tcp_for_object(self, obj["id"])
             return {
                 "entity": {"type": "object", "id": obj["id"], "name": obj["name"]},
                 "operation": "replace-value",
@@ -2289,12 +2288,9 @@ class ControlPlane:
             (object_id,),
         ).fetchone()
         if link and link["client_id"]:
-            try:
-                from drlink_upgrade_reconcile import rematerialize_published_targets_for_managed_host
+            from drlink_upgrade_reconcile import rematerialize_published_targets_for_managed_host
 
-                rematerialize_published_targets_for_managed_host(self, link["client_id"])
-            except Exception:
-                pass
+            rematerialize_published_targets_for_managed_host(self, link["client_id"])
 
     def set_endpoint_addresses(self, endpoint: str, addresses: list[dict]) -> dict:
         obj = self.require_object(endpoint)
