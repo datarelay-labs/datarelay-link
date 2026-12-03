@@ -7779,8 +7779,9 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         _demote_agent_runtime_for_reverification(plane_db)
 
     updated = 0
-    # Defer runtime restarts to a single apply at the end of this synchronize.
-    with plane_db.batch():
+    # Defer runtime restarts to a single apply at the end of this synchronize. The scope is held
+    # across network I/O, so it must not own a SQLite write transaction.
+    with plane_db.batch(transactional=False):
         # Process delete_pending tombstones
         for row in list(
             plane_db.conn.execute("SELECT * FROM agent_remote_services WHERE delete_pending = 1")

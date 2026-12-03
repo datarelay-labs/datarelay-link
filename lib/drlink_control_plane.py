@@ -412,6 +412,12 @@ def coherent_read(function):
 LOG = logging.getLogger("drlink.control_plane")
 
 
+
+def _is_operation_result(result) -> bool:
+    """An `operate()` result: operational or observed state, never a Configuration change."""
+    return isinstance(result, dict) and result.get("kind") == "operation"
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -1080,22 +1086,44 @@ class ControlPlane:
         self._commit_open_transaction()
 
     @contextlib.contextmanager
-    def batch(self, *, isolated: bool = False):
-        """Re-entrant batch scope: writes defer commit and activation to the outermost caller.
+    def batch(self, *, isolated: bool = False, transactional: bool = True):
+        """Re-entrant batch scope that owns the transaction when no outer scope does.
 
-        Replaces hand-written ``_batch_mode`` save/restore pairs. The previous mode and result
-        list are restored on every exit path, including exceptions. A nested ``batch()`` joins
-        the enclosing scope and shares its result list, so nothing a nested writer recorded is
-        lost. ``isolated=True`` starts a private result list instead (used when the scope is
-        rolled back or compared on its own, such as a scratch preview or a savepoint
-        applyability check); the enclosing list is restored on exit. Yields the active list.
+        Writes inside a batch defer commit and activation to the outermost owner. When the
+        caller has no open transaction, the outermost batch begins one, so a failure anywhere
+        inside leaves nothing behind (F-17). On success it records exactly one Revision if a
+        Configuration writer ran inside, and none otherwise (F-18, owner decision O6).
+        Activation stays with the caller. A nested batch, or one entered while the caller
+        already holds a transaction, joins that scope and shares its result list.
+        ``isolated=True`` starts a private result list (scratch preview, applyability check);
+        the enclosing list is restored on exit. The previous mode is restored on every path.
+        ``transactional=False`` is a deferral scope only: it owns no SQLite transaction and
+        records no Revision. It exists for synchronization paths that hold the scope across
+        network I/O and write observed/operation state with their own short commits; a
+        configuration change must never be made there.
+        Yields the active result list.
         """
         previous = (self._batch_mode, self._batch_results)
+        owns = bool(transactional and not self._batch_mode and self.conn is not None
+                    and not self.conn.in_transaction)
+        if owns:
+            self.conn.execute("BEGIN IMMEDIATE")
         if not (self._batch_mode and not isolated):
             self._batch_results = []
         self._batch_mode = True
         try:
             yield self._batch_results
+            if owns:
+                configuration = [r for r in self._batch_results if not _is_operation_result(r)]
+                if configuration:
+                    self._write_revision(
+                        "batch", "%d configuration change(s)" % len(configuration),
+                        snapshot={"summary": "batch"})
+                self._commit_open_transaction()
+        except BaseException:
+            if owns:
+                self._rollback_open_transaction()
+            raise
         finally:
             self._batch_mode, self._batch_results = previous
 
@@ -1136,6 +1164,8 @@ class ControlPlane:
         """
         if self._batch_mode:
             result = writer()
+            if isinstance(result, dict):
+                result.setdefault("kind", "operation")
             self._batch_results.append(result)
             return result
         self.conn.execute("BEGIN IMMEDIATE")

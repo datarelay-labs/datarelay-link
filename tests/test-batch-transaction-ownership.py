@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""plane.batch() owns the transaction when no outer scope does (design v2 common part 2).
+
+F-17: a failure inside a batch must leave nothing behind.
+F-18: a batch that changes Configuration records exactly one Revision.
+Both were defects of the same root: batch() only flipped a flag, so every write inside it
+committed on its own.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_v24 as v24  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+
+
+class Boom(RuntimeError):
+    pass
+
+
+class BatchTransactionOwnership(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        os.environ["DRLINK_CONFIRM"] = "yes"
+        self.addCleanup(os.environ.pop, "DRLINK_CONFIRM", None)
+        self.plane = ControlPlane(self._tmp.name)
+        self.addCleanup(self.plane.close)
+        v24.ensure_v2_schema(self.plane.conn)
+
+    def _service_names(self):
+        return [r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
+
+    def _revision_count(self):
+        return self.plane.conn.execute("SELECT COUNT(*) FROM config_revisions").fetchone()[0]
+
+    def _create(self, name):
+        v24.set_service_object(self.plane, name, type="tcp", port=2200, oneshot=True)
+
+    def test_failure_inside_batch_leaves_nothing_behind(self):
+        revisions = self._revision_count()
+        with self.assertRaises(Boom):
+            with self.plane.batch():
+                self._create("orphan")
+                raise Boom()
+        self.assertNotIn("orphan", self._service_names())
+        self.assertEqual(self._revision_count(), revisions)
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too(self):
+        with self.assertRaises(Boom):
+            with self.plane.batch():
+                with self.plane.batch():
+                    self._create("inner")
+                raise Boom()
+        self.assertNotIn("inner", self._service_names())
+
+    def test_configuration_change_in_a_batch_records_one_revision(self):
+        revisions = self._revision_count()
+        with self.plane.batch():
+            self._create("alpha")
+            self._create("beta")
+        self.assertTrue({"alpha", "beta"} <= set(self._service_names()))
+        self.assertEqual(self._revision_count(), revisions + 1)
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_batch_without_configuration_change_records_no_revision(self):
+        revisions = self._revision_count()
+        with self.plane.batch():
+            pass
+        self.assertEqual(self._revision_count(), revisions)
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_batch_inside_an_outer_transaction_leaves_ownership_to_the_outer_scope(self):
+        revisions = self._revision_count()
+        self.plane.conn.execute("BEGIN IMMEDIATE")
+        with self.plane.batch():
+            self._create("outer-owned")
+        self.assertTrue(self.plane.conn.in_transaction)
+        self.plane.conn.execute("ROLLBACK")
+        self.assertNotIn("outer-owned", self._service_names())
+        self.assertEqual(self._revision_count(), revisions)
+
+    def test_mode_and_results_are_restored_after_a_failed_batch(self):
+        with self.assertRaises(Boom):
+            with self.plane.batch():
+                raise Boom()
+        self.assertFalse(self.plane._batch_mode)
+        self.assertEqual(self.plane._batch_results, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -375,6 +375,7 @@ python3 tests/test-session-expiry-admission-only.py
 python3 tests/test-v24-ai-claim-revalidation.py
 python3 tests/test-v24-central-queue-lifecycle.py
 python3 tests/test-central-queue-operation-state.py
+python3 tests/test-batch-transaction-ownership.py
 python3 tests/test-v24-file-executor-safety.py
 python3 tests/test-v24-mgmt-response-integrity.py
 python3 tests/test-v24-ux03-service-diagnosis.py
