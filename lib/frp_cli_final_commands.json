@@ -3084,10 +3084,12 @@
     ],
     "roles": "server",
     "category": "Managed Hosts",
-    "summary": "Add a Managed Host to a Managed Host Group",
-    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports.",
+    "summary": "Manage a Managed Host's Group membership or Remote Services",
+    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services.",
     "examples": [
-      "set managed-host ubuntu-prod group edge"
+      "set managed-host ubuntu-prod group edge",
+      "set managed-host ubuntu-prod remote-service https",
+      "set managed-host ubuntu-prod remote-service https destination this-host service https enabled"
     ],
     "args": [
       {
@@ -3096,14 +3098,15 @@
         "required": true
       },
       {
-        "name": "group",
+        "name": "group|remote-service",
         "complete": [
-          "group"
+          "group",
+          "remote-service"
         ],
         "required": true
       },
       {
-        "name": "<GROUP>",
+        "name": "<GROUP|NAME>",
         "complete": "groups",
         "required": true
       }
@@ -3213,10 +3216,11 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Remove a Managed Host or remove its Managed Host Group membership",
-    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form.",
+    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form. The remote-service form queues deletion of exactly one owned Remote Service, with confirmation; it never retires the Managed Host.",
     "examples": [
       "unset managed-host ubuntu-prod",
-      "unset managed-host ubuntu-prod group edge"
+      "unset managed-host ubuntu-prod group edge",
+      "unset managed-host ubuntu-prod remote-service https"
     ],
     "args": [
       {
@@ -3225,14 +3229,15 @@
         "required": true
       },
       {
-        "name": "group",
+        "name": "group|remote-service",
         "complete": [
-          "group"
+          "group",
+          "remote-service"
         ],
         "required": false
       },
       {
-        "name": "<GROUP>",
+        "name": "<GROUP|NAME>",
         "complete": "groups",
         "required": false
       }

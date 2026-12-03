@@ -234,6 +234,31 @@ CREATE TABLE IF NOT EXISTS agent_remote_services (
   updated_at TEXT NOT NULL
 );
 
+-- Server operator requests are typed, host-bound and never executable shell input.
+CREATE TABLE IF NOT EXISTS managed_remote_service_requests (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  name TEXT NOT NULL COLLATE NOCASE,
+  operation TEXT NOT NULL CHECK(operation IN ('set','delete')),
+  desired_json TEXT NOT NULL,
+  expected_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('PENDING','APPLIED','FAILED')),
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_managed_remote_service
+  ON managed_remote_service_requests(client_id, name) WHERE status = 'PENDING';
+
+-- A receipt is saved before application. Lost acknowledgements must not replay
+-- an old operator request over a later local edit.
+CREATE TABLE IF NOT EXISTS agent_remote_service_request_receipts (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL CHECK(status IN ('STARTED','APPLIED','FAILED')),
+  reason TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS agent_object_catalog (
   kind TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -6778,6 +6803,262 @@ def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -
             close()
 
 
+def _managed_remote_service_definition(plane, client_id: str, name: str) -> Optional[dict]:
+    row = plane.conn.execute(
+        "SELECT s.name,s.enabled,s.public_port,m.destination_name,o.name AS service "
+        "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id=s.id "
+        "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+        "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
+        (client_id, name),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"destination": row["destination_name"], "service": row["service"],
+            "enabled": bool(row["enabled"]), "endpoint_port": row["public_port"]}
+
+
+def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool = False) -> list[dict]:
+    where = " AND status='PENDING'" if pending_only else ""
+    order = " ORDER BY rowid LIMIT 8" if pending_only else " ORDER BY rowid DESC LIMIT 100"
+    rows = plane.conn.execute(
+        "SELECT * FROM managed_remote_service_requests WHERE client_id=?" + where + order,
+        (client_id,),
+    )
+    return [{"id": r["id"], "client_id": r["client_id"], "name": r["name"],
+             "operation": r["operation"], "desired": json.loads(r["desired_json"]),
+             "expected": json.loads(r["expected_json"]), "status": r["status"],
+             "reason": r["reason"], "created_at": r["created_at"],
+             "completed_at": r["completed_at"]} for r in rows]
+
+
+_UNREVIEWED_REMOTE_SERVICE = object()
+
+
+def queue_managed_remote_service(plane, host: str, name: str, *,
+                                 destination: Optional[str] = None,
+                                 service: Optional[str] = None,
+                                 enabled: Optional[bool] = None,
+                                 delete: bool = False,
+                                 expected_definition=_UNREVIEWED_REMOTE_SERVICE) -> dict:
+    """Queue an explicit Server operator request, without claiming Agent activation."""
+    from drlink_mgmt_sync import _require_managed_host
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+
+    if detect_cli_role(plane.root) == "agent":
+        raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
+    name = validate_public_name(name, "Remote Service name")
+    client = plane.require_client(host)
+    client_id = client["id"]
+
+    def write():
+        _require_managed_host(plane, client_id)
+        if plane.conn.execute(
+            "SELECT 1 FROM managed_remote_service_requests "
+            "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",
+            (client_id, name),
+        ).fetchone():
+            raise ControlPlaneError("A Remote Service request is already pending for this host and name.")
+        existing = _managed_remote_service_definition(plane, client_id, name)
+        if expected_definition is not _UNREVIEWED_REMOTE_SERVICE and existing != expected_definition:
+            raise ControlPlaneError("Remote Service changed after review. No changes were applied.")
+        if existing and (not existing["destination"] or not existing["service"]):
+            raise ControlPlaneError("Existing publication lacks a synchronized Remote Service definition.")
+        if delete:
+            if existing is None:
+                raise ControlPlaneError("Remote Service not found on this Managed Host.")
+            desired = {}
+        else:
+            if existing is None and (destination is None or service is None or enabled is None):
+                raise ControlPlaneError("New Remote Service requires destination, service and enabled|disabled.")
+            desired = {
+                "destination": destination if destination is not None else existing["destination"],
+                "service": service if service is not None else existing["service"],
+                "enabled": enabled if enabled is not None else existing["enabled"],
+            }
+            if not isinstance(desired["enabled"], bool):
+                raise ControlPlaneError("Invalid Remote Service enabled state.")
+            target = resolve_authoritative_remote_target(
+                plane, destination=desired["destination"], owner_client_id=client_id,
+                service_name=desired["service"])
+            if existing:
+                old = plane.conn.execute("SELECT type FROM service_objects WHERE name=? COLLATE NOCASE",
+                                         (existing["service"],)).fetchone()
+                if old and old["type"] != target["service_object"]["type"]:
+                    raise ControlPlaneError("Changing TCP pool type requires deleting and recreating the Remote Service.")
+        request_id = _new_id("rsreq")
+        plane.conn.execute(
+            "INSERT INTO managed_remote_service_requests(id,client_id,name,operation,desired_json,"
+            "expected_json,status,created_at) VALUES(?,?,?,?,?,?,'PENDING',?)",
+            (request_id, client_id, name, "delete" if delete else "set",
+             json.dumps(desired, sort_keys=True), json.dumps(existing, sort_keys=True), utc_now_iso()),
+        )
+        return {"id": request_id, "status": "PENDING",
+                "entity": {"type": "managed-remote-service-request", "id": request_id, "name": name},
+                "operation": "queue-delete" if delete else "queue-set",
+                "after": "host %s Remote Service %s pending Agent application" % (client_id, name)}
+
+    return plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
+                         write, compile_runtime=False)
+
+
+def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> None:
+    """Accept only receipts for the authenticated host; verify Server publication evidence."""
+    if not isinstance(results, list) or len(results) > 8:
+        raise ControlPlaneError("Invalid Remote Service request receipts.")
+    for result in results:
+        if not isinstance(result, dict) or result.get("status") not in ("APPLIED", "FAILED"):
+            raise ControlPlaneError("Invalid Remote Service request receipt.")
+        rid = result.get("id")
+        if not isinstance(rid, str) or not re.fullmatch(r"rsreq_[0-9a-f]{16}", rid):
+            raise ControlPlaneError("Invalid Remote Service request receipt identity.")
+        row = plane.conn.execute(
+            "SELECT * FROM managed_remote_service_requests WHERE id=? AND client_id=?",
+            (rid, client_id),
+        ).fetchone()
+        if row is None:
+            raise ControlPlaneError("Unknown Remote Service request for this Managed Host.")
+        if row["status"] != "PENDING":
+            continue
+
+        def write():
+            status = result["status"]
+            reason = str(result.get("reason") or "")
+            if reason not in ("", "CONFLICT", "INTERRUPTED", "APPLY_FAILED"):
+                reason = "APPLY_FAILED"
+            current = _managed_remote_service_definition(plane, client_id, row["name"])
+            desired = json.loads(row["desired_json"])
+            expected = json.loads(row["expected_json"])
+            if status == "APPLIED":
+                valid = current is None if row["operation"] == "delete" else False
+                if row["operation"] == "set" and current is not None:
+                    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+                    try:
+                        want = resolve_authoritative_remote_target(
+                            plane, destination=desired["destination"], owner_client_id=client_id,
+                            service_name=desired["service"])
+                        have = resolve_authoritative_remote_target(
+                            plane, destination=current["destination"], owner_client_id=client_id,
+                            service_name=current["service"])
+                        publication = plane.conn.execute(
+                            "SELECT target_mode,target_host,target_port FROM published_services "
+                            "WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                            (client_id, row["name"]),
+                        ).fetchone()
+                        valid = (publication is not None and
+                                 all(publication[k] == want[k] for k in ("target_mode", "target_host", "target_port")) and
+                                 current["endpoint_port"] is not None and
+                                 (expected is None or current["endpoint_port"] == expected["endpoint_port"]) and
+                                 current["enabled"] == desired["enabled"] and
+                                 have["service_object"]["id"] == want["service_object"]["id"] and
+                                 all(have.get(k) == want.get(k) for k in (
+                                     "target_mode", "target_host", "target_port", "destination_client_id")))
+                    except ControlPlaneError:
+                        valid = False
+                if not valid:
+                    status, reason = "FAILED", "PUBLICATION_MISMATCH"
+            changed = plane.conn.execute(
+                "UPDATE managed_remote_service_requests SET status=?,reason=?,completed_at=? "
+                "WHERE id=? AND client_id=? AND status='PENDING'",
+                (status, reason, utc_now_iso(), rid, client_id),
+            ).rowcount
+            if changed != 1:
+                raise ControlPlaneError("Remote Service request changed; retry acknowledgement.")
+            return {"entity": {"type": "managed-remote-service-request", "id": rid, "name": row["name"]},
+                    "operation": "acknowledge", "after": status + (" " + reason if reason else "")}
+
+        plane._mutate("mgmt remote-service request acknowledgement", "Agent Remote Service request result",
+                      write, compile_runtime=False)
+
+
+def apply_managed_remote_service_requests(plane, requests: list, *, root: Optional[str] = None) -> dict:
+    """Apply authenticated typed requests through the ordinary local Remote Service operations."""
+    import drlink_mgmt_sync as mgmt
+    import drlink_v24_runtime as runtime
+    from frp_control_locks import ExclusiveFileLock, LockTimeout
+
+    actual_root = root if root is not None else getattr(plane, "root", None)
+    if not _agent_synchronize_lock_held():
+        lock_path = runtime._client_state_path(actual_root).with_name("client-synchronize.lock")
+        try:
+            with ExclusiveFileLock(lock_path, timeout=float(os.environ.get("DRLINK_SYNCHRONIZE_LOCK_TIMEOUT") or 180)):
+                previous_depth = _agent_synchronize_lock_enter()
+                try:
+                    return apply_managed_remote_service_requests(plane, requests, root=actual_root)
+                finally:
+                    _agent_synchronize_lock_restore(previous_depth)
+        except LockTimeout:
+            return {"status": "DEFERRED", "updated": 0, "results": []}
+    if not isinstance(requests, list) or len(requests) > 8 or not mgmt._load_response_mac(actual_root):
+        raise ControlPlaneError("Remote Service requests require enrolled management response authentication.")
+    if getattr(plane, "_batch_mode", False) or plane.conn.in_transaction:
+        raise ControlPlaneError("Remote Service requests require an autonomous Agent transaction.")
+    machine_id = load_agent_identity(actual_root).get("machine_id")
+    results = []
+    for request in requests:
+        if not isinstance(request, dict) or request.get("client_id") != machine_id:
+            raise ControlPlaneError("Remote Service request does not target this Agent.")
+        rid = request.get("id")
+        if not isinstance(rid, str) or not re.fullmatch(r"rsreq_[0-9a-f]{16}", rid):
+            raise ControlPlaneError("Invalid Remote Service request identity.")
+        name = validate_public_name(request.get("name"), "Remote Service name")
+        operation = request.get("operation")
+        if operation not in ("set", "delete") or "expected" not in request:
+            raise ControlPlaneError("Unsupported Remote Service request operation.")
+        receipt = plane.conn.execute("SELECT status,reason FROM agent_remote_service_request_receipts WHERE id=?",
+                                     (rid,)).fetchone()
+        if receipt is not None:
+            status, reason = receipt["status"], receipt["reason"]
+            if status == "STARTED":
+                status, reason = "FAILED", "INTERRUPTED"
+        else:
+            current = plane.conn.execute(
+                "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+            ).fetchone()
+            current_def = None if current is None else {
+                "destination": current["destination"], "service": current["service_object"],
+                "enabled": bool(current["enabled"]), "endpoint_port": current["endpoint_port"],
+            }
+            plane.conn.execute("INSERT INTO agent_remote_service_request_receipts(id,status) VALUES(?,'STARTED')",
+                               (rid,))
+            plane.conn.commit()
+            status, reason = "FAILED", "CONFLICT"
+            if current_def == request.get("expected") and not (current and current["delete_pending"]):
+                try:
+                    if operation == "delete":
+                        unset_remote_service_agent(plane, name, root=actual_root, server_reachable=True)
+                    else:
+                        desired = request["desired"]
+                        if not isinstance(desired, dict) or set(desired) != {"destination", "service", "enabled"} \
+                                or not isinstance(desired["enabled"], bool):
+                            raise ControlPlaneError("Invalid typed Remote Service request.")
+                        applied = set_remote_service_agent(
+                            plane, name, destination=desired["destination"], service=desired["service"],
+                            enabled=desired["enabled"], oneshot=True, root=actual_root, server_reachable=True)
+                        if applied.get("activation_failed"):
+                            raise ControlPlaneError("Agent activation failed.")
+                    saved = plane.conn.execute(
+                        "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+                    ).fetchone()
+                    if operation == "delete":
+                        if saved is not None:
+                            raise ControlPlaneError("Agent deletion is not synchronized.")
+                    elif (saved is None or saved["pending_allocation"] or saved["delete_pending"]
+                          or saved["endpoint_port"] is None):
+                        raise ControlPlaneError("Agent publication is not synchronized.")
+                    status, reason = "APPLIED", ""
+                except Exception:
+                    # Do not return raw exception text or arbitrary Agent data to the Server.
+                    status, reason = "FAILED", "APPLY_FAILED"
+        plane.conn.execute("UPDATE agent_remote_service_request_receipts SET status=?,reason=? WHERE id=?",
+                           (status, reason, rid))
+        plane.conn.commit()
+        results.append({"id": rid, "status": status, "reason": reason})
+    if results:
+        mgmt.report_agent_lifecycle_on_server(root=actual_root, remote_service_results=results)
+    return {"status": "DEGRADED" if any(r["status"] != "APPLIED" for r in results) else "SYNCHRONIZED",
+            "updated": sum(r["status"] == "APPLIED" for r in results), "results": results}
+
+
 def synchronize_agent_remote_services(plane_db, *, root: Optional[str] = None,
                                       force_runtime: bool = False,
                                       server_verification_only: bool = False) -> dict:
@@ -8478,6 +8759,20 @@ def _probe_tcp(host: str, port: int, timeout: float = 0.2) -> bool:
 
 def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = None, server_reachable: bool = True) -> dict:
     name = validate_public_name(name, "Remote Service name")
+    if not getattr(plane_db, "_batch_mode", False) and not _agent_synchronize_lock_held():
+        import drlink_v24_runtime as runtime
+        from frp_control_locks import ExclusiveFileLock, LockTimeout
+        actual_root = root if root is not None else getattr(plane_db, "root", None)
+        try:
+            with ExclusiveFileLock(runtime._client_state_path(actual_root).with_name("client-synchronize.lock"),
+                                   timeout=float(os.environ.get("DRLINK_SYNCHRONIZE_LOCK_TIMEOUT") or 180)):
+                depth = _agent_synchronize_lock_enter()
+                try:
+                    return unset_remote_service_agent(plane_db, name, root=root, server_reachable=server_reachable)
+                finally:
+                    _agent_synchronize_lock_restore(depth)
+        except LockTimeout as exc:
+            raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()

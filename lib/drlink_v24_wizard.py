@@ -1723,6 +1723,51 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
         return 0
 
 
+def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str) -> int:
+    """Server-side reviewed Remote Service request using existing wizard controls."""
+    if not wizard_available():
+        raise ControlPlaneError("Interactive Remote Service wizard requires a TTY session.")
+    client = plane.require_client(host)
+    name = v24.validate_public_name(name, "Remote Service name")
+    existing = v24._managed_remote_service_definition(plane, client["id"], name)
+    io = _io()
+    session = WizardSession("remote-service", name, "edit" if existing else "create",
+                            before=existing or {})
+    try:
+        while True:
+            destination = _ask_text(io, "Destination (this-host or Network Object)",
+                                    default=session.draft.get("destination") or
+                                    (existing or {}).get("destination") or "this-host")
+            services = [r["name"] for r in plane.conn.execute(
+                "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
+            if not services:
+                raise ControlPlaneError("No TCP Service Object. Use set service-object <NAME> first.")
+            service = _ask_choice(io, "Service Object", services)
+            enabled = _ask_yes_no(io, "Enabled", default=(existing or {}).get("enabled", True))
+            session.draft = {"destination": destination, "service": service, "enabled": enabled}
+            action = _review_menu(io, session, [
+                "Managed Host : %s" % (client["label"] or client["id"]),
+                "Name         : %s" % name,
+                "Destination  : %s" % destination,
+                "Service      : %s" % service,
+                "Enabled      : %s" % ("YES" if enabled else "NO"),
+                "Apply        : queued for owning Agent; no access policy change",
+            ])
+            if action == "cancel":
+                sys.stdout.write(_cancel_message())
+                return 0
+            if action == "edit":
+                continue
+            result = v24.queue_managed_remote_service(
+                plane, client["id"], name, destination=destination, service=service,
+                enabled=enabled, expected_definition=existing)
+            sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n" % result["id"])
+            return 0
+    except (WizardCancelled, KeyboardInterrupt, EOFError):
+        sys.stdout.write(_cancel_message())
+        return 0
+
+
 WIZARDS = {
     "network-object": run_network_object_wizard,
     "network-group": run_network_group_wizard,

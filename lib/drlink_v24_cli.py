@@ -768,13 +768,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 (client["id"],),
             ).fetchall()
             if not services:
-                sys.stdout.write(
-                    "No Remote Services reported for this Managed Host.\n"
-                    "On the Agent Host, inspect: show remote-services\n"
-                    "To configure a service on the Agent Host: set remote-service <NAME>\n"
-                )
-                return 0
-            sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
+                sys.stdout.write("No Remote Services reported for this Managed Host.\n")
+            else:
+                sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
             for s in services:
                 sobj = None
                 if s["service_object_id"]:
@@ -811,6 +807,16 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                         status,
                     )
                 )
+            latest = {}
+            for request in v24.managed_remote_service_requests(plane, client["id"]):
+                latest.setdefault(request["name"].lower(), request)
+            if latest:
+                sys.stdout.write("\nRemote Service requests (latest per name):\n")
+                for request in latest.values():
+                    sys.stdout.write("  %s  %s  %s  %s%s\n" % (
+                        request["id"], request["name"], request["operation"], request["status"],
+                        (" (" + request["reason"] + ")") if request["reason"] else ""))
+            sys.stdout.write("\nNext: set managed-host %s remote-service <NAME>\n" % client["id"])
             return 0
         if view == "agent":
             host_label = client["label"] or client["hostname"] or client["id"][:8]
@@ -1400,6 +1406,25 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
+    if res == "managed-host":
+        _require_server(plane, "Managed Hosts")
+        if len(rest) < 3 or rest[2] != "remote-service":
+            raise ControlPlaneError("Usage: set managed-host <HOST> group <GROUP> | remote-service <NAME>")
+        if len(rest) < 4:
+            raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
+        host, name = rest[1], rest[3]
+        if len(rest) == 4:
+            from drlink_v24_wizard import run_managed_remote_service_wizard
+            return run_managed_remote_service_wizard(plane, host, name)
+        kv = v24.parse_kv_tokens(
+            rest[4:], allowed={"destination", "service", "enabled"},
+            resource="Remote Service", allowed_hint="destination, service, enabled|disabled")
+        enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
+        result = v24.queue_managed_remote_service(
+            plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled)
+        sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
+                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
+        return 0
     # Policy enable/disable without rule name
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) == 2 and rest[1] in ("enabled", "disabled"):
         _require_server(plane, _policy_resource_label(res))
@@ -1884,6 +1909,25 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_server(plane, "Managed Hosts")
         if len(rest) < 2:
             raise ControlPlaneError("Usage: unset managed-host <HOST>")
+        if len(rest) > 2:
+            if len(rest) != 4 or rest[2] != "remote-service":
+                raise ControlPlaneError("Usage: unset managed-host <HOST> remote-service <NAME>")
+            from drlink_control_cli import _confirm_from_stdin
+            host = plane.require_client(rest[1])
+            name = v24.validate_public_name(rest[3], "Remote Service name")
+            existing = v24._managed_remote_service_definition(plane, host["id"], name)
+            if existing is None:
+                raise ControlPlaneError("Remote Service not found on this Managed Host.")
+            if not _confirm_from_stdin(
+                "Delete Remote Service %s on %s (endpoint port %s)? "
+                "The Agent will remove its configuration and release the endpoint. Continue? [y/N]:"
+                % (name, host["label"] or host["id"], existing["endpoint_port"])):
+                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                return 1
+            result = v24.queue_managed_remote_service(plane, host["id"], name, delete=True,
+                                                      expected_definition=existing)
+            sys.stdout.write("Remote Service deletion request: %s (PENDING Agent application)\n" % result["id"])
+            return 0
         from drlink_control_cli import _confirm_from_stdin
         from drlink_control_plane import ConfirmationRequired
 

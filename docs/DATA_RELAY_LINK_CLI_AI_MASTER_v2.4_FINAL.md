@@ -96,7 +96,7 @@ AI Access Log
 Server-side configuration/revision/audit operations
 ```
 
-The Server may inspect Agent and Remote Service state, but it does not perform Agent lifecycle operations.
+The Server may inspect Agent and Remote Service state and request an owning Agent to create, edit or delete a Remote Service; it does not perform Agent lifecycle operations.
 
 ---
 
@@ -114,7 +114,7 @@ Agent-local diagnostics
 Agent-local ConfigurationBundle
 ```
 
-Remote Service mutation happens on the Agent Host that owns the Remote Service.
+Remote Service mutation happens on the Agent Host that owns the Remote Service, including authenticated, typed Server-operator requests.
 
 If the Remote Service destination is another host, the current Agent Host acts as the Relay Host.
 
@@ -2154,11 +2154,9 @@ This is ordinary validation and prevents duplicate public endpoints for an ident
 
 ---
 
-# 43. Server visibility of Remote Services
+# 43. Server management of Remote Services
 
-Remote Service mutation is Agent-local.
-
-The Server can inspect Remote Service state.
+Remote Service mutation remains Agent-local. The Server can inspect Remote Service state and queue a host-bound typed request for a compatible Agent to apply using its existing local operation.
 
 Example:
 
@@ -2185,7 +2183,25 @@ NAME                  DESTINATION   SERVICE    ENDPOINT                 STATUS
 internal-db-postgres  internal-db   postgres   drlink.example:6102      DEGRADED
 ```
 
-The Server does not use these read commands to mutate Agent-local Remote Service configuration.
+The read commands remain read-only. Server-side operator mutations use:
+
+~~~text
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> disabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+The named form opens a reviewed wizard; deletion requires confirmation. Tab
+after the host selector offers group and remote-service. Requests are durable
+and host-bound, authenticated by the existing management channel, and
+acknowledged with publication evidence. PENDING never means active. An old
+receipt must not reapply an operation; a conflicting local definition fails
+rather than being overwritten. The Agent remains the local configuration
+authority, and the Server remains the endpoint and access-policy authority.
+The same-pool endpoint is preserved. No policy grant is created by this
+command. Initial implementation targets the Python lifecycle worker; Windows
+PowerShell Agent support and real-network E2E remain outstanding.
 
 ---
 

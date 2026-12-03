@@ -815,7 +815,8 @@ def report_remote_service_status_on_server(
 
 
 def report_agent_lifecycle_on_server(
-    *, root: Optional[str] = None, state: str = "connected"
+    *, root: Optional[str] = None, state: str = "connected",
+    remote_service_results: Optional[list] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -827,9 +828,10 @@ def report_agent_lifecycle_on_server(
     lifecycle = str(state or "").strip().lower()
     if lifecycle not in ("connected", "disconnected"):
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
-    return _request_json(
-        "POST", base + "/v1/agent-lifecycle", {"state": lifecycle}, root=root
-    )
+    body = {"state": lifecycle}
+    if remote_service_results is not None:
+        body["remote_service_results"] = remote_service_results
+    return _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
 
 
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
@@ -1828,6 +1830,16 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "SELECT agent_heartbeat_at, agent_lifecycle_state FROM clients WHERE id = ?",
         (machine_id,),
     ).fetchone()
+    # Only an enrolled, MAC-authenticated host receives typed control requests.
+    # Legacy Agents ignore this additive response field; no Server publication
+    # changes until the Agent executes the ordinary authenticated service API.
+    requests = []
+    if state == "connected" and auth.client.get("mgmt_mac_key"):
+        if "remote_service_results" in body:
+            v24.acknowledge_managed_remote_service_requests(plane, machine_id, body["remote_service_results"])
+        requests = v24.managed_remote_service_requests(plane, machine_id, pending_only=True)
+    elif "remote_service_results" in body:
+        raise MgmtAuthError("Remote Service request receipts require enrolled authentication")
     # Presence can remain fresh while Server verification is lost during
     # reconciliation. A locally HEALTHY Agent otherwise skips synchronization
     # forever. Request a new runtime report without treating heartbeat as proof.
@@ -1846,6 +1858,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "reconcile_required": bool(
             state == "connected" and (not was_fresh or verification_missing)
         ),
+        "remote_service_requests": requests,
     }
 
 

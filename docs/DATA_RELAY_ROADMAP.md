@@ -590,6 +590,19 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
 
 **Real-environment verification (2026-12-01, installed Server + Agent, candidate 3cf561da; CI wiring fix 183beb50):** F1a and F1b are resolved without widening the egress DB permission: the first lapsed-Rule denial writes exactly one `rule-expiry-observed` audit event for Remote (real Agent destination) and Internet (egress relays through the drlink-access private socket; a regression found while verifying — egress could not import `drlink_expiry_relay` from the non-listable lib dir and failed Internet Access closed — is fixed and covered by `tests/test-egress-runtime-no-list-permission.py`). Executed on the real product: Remote allow ×2 / lapsed deny ×3 / one audit event; Internet allow / out-of-rule deny / expiry (`EXPIRED`) with one audit event; upgrade state preservation (f92d774b and c97f35eb → candidates); Server reboot continuity (state, Rules, audit, relay socket recreated, Agent reconnect); Zero-Touch enrollment through the guided TTY flow (ticket issued, one-time command never recorded; the earlier stall was a test-driver error, not a product defect); UX-03 `show remote-service` on the real Agent — baseline HEALTHY, target stopped (status stays HEALTHY and reports `Target reachability = NOT TESTED`, by design), Agent tunnel stopped (`DEGRADED`, first failing stage `Tunnel/Agent`, next action), disabled, restored; U-002/U-005 HTTP, HTTPS, Custom TCP and Fixed TCP allow plus deny after Rule removal, Fixed endpoint unchanged across Agent restart; AI Access real MCP bridge allow (audited) and deny (`NO_COMPLETE_EXECUTION_GRANT`, audited). NOT_RUN/BLOCKED: AI Access new-identity provisioning and Rule expiry through the real bridge (OAuth user consent), Termius GUI (user), and the remaining Full User E2E IDs that need two independently assigned Servers, persona receipts and clean-room gates. Details: Issue #45 `[Claude]` comment and the validation ledger.
 
+### Owner feedback — central Remote Service management (2026-12-03)
+
+- [ ] **Server managed-host Remote Service lifecycle.** Extend existing host
+  selection with remote-service Tab completion, reviewed wizard, one-shot
+  create/edit/enable/disable and confirmed deletion. Use the authenticated
+  Agent lifecycle exchange; preserve Agent ownership, endpoint reservation and
+  access policy. Queue and acknowledge typed requests, reject stale definitions,
+  prevent replay, and display pending/failed separately from runtime health.
+  Initial implementation targets the Python lifecycle worker; Windows support,
+  exact-candidate CI and native Server/Agent traffic acceptance remain required
+  before claiming complete cross-platform delivery. User acceptance precedes
+  Full User E2E.
+
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI/AI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
 
 ## 19. Stable non-goals
