@@ -23,4 +23,6 @@
 
 ## Next action
 
-Commit and push the retro manifest plus this checkpoint on the existing branch, then verify the remote HEAD and query exact-HEAD CI. Resolve the workflow-policy failure only within owner scope; rerun the full fast gate after its blocker is resolved. Continue remaining native platform and real user validation only when the approved environments are available.
+The retro manifest and checkpoint were committed as `889fdc1b8237e77a02b36fee47cae4a07dc08784` and pushed to the existing branch. `git ls-remote` confirmed the remote branch resolves to that exact SHA. The GitHub workflow-run query for the push returned no runs, and there is no PR on this branch. The shell remote lookup resolved after push.
+
+Next: resolve or formally disposition the pre-existing workflow trigger checker mismatch within owner scope, then rerun the full fast gate. Continue native Windows/macOS qualification and public-surface/user validation only when approved native environments and actors are available. The current exact HEAD has passing focused tests, manifest validation, and structural lint; full fast regression and native/user qualification remain incomplete.
