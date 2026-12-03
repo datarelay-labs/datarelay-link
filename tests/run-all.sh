@@ -421,6 +421,7 @@ python3 tests/test-v24-network-mutation-atomicity.py
 python3 tests/test-v24-oneshot-strict-partial-edit.py
 python3 tests/test-v24-real-managed-host-executor.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py
+python3 tests/test-v24-wizard-draft-fidelity.py
 python3 tests/test-projection-refresh-atomicity.py
 python3 tests/test-pki-key-pairing.py
 python3 tests/test-sbom-dependency-inventory.py

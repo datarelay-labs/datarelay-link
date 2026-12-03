@@ -312,13 +312,33 @@ def _validate_network_value(typ: str, value: str) -> Optional[str]:
     return None
 
 
-def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Callable[[], Any]) -> Any:
-    """Apply inline drafts then the primary mutation in one batch Change Plan."""
+def _reachable_drafts(session: WizardSession, roots) -> list[DraftObject]:
+    """Drafts the reviewed result depends on, in creation order (members before groups)."""
+    needed: set[str] = set()
+    pending = [str(root).casefold() for root in roots]
+    while pending:
+        name = pending.pop()
+        if name in needed:
+            continue
+        needed.add(name)
+        for draft in session.inline:
+            if draft.name.casefold() == name:
+                pending.extend(str(member).casefold() for member in draft.fields.get("members") or [])
+    return [draft for draft in session.inline if draft.name.casefold() in needed]
+
+
+def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Callable[[], Any],
+                       roots=None) -> Any:
+    """Apply inline drafts then the primary mutation in one batch Change Plan.
+
+    With ``roots`` only the drafts the final reviewed selection depends on are applied; a
+    draft the operator abandoned in Review/Edit is never committed.
+    """
     prev = plane._batch_mode
     plane._batch_mode = True
     plane._batch_results = []
     try:
-        for draft in session.inline:
+        for draft in (session.inline if roots is None else _reachable_drafts(session, roots)):
             if draft.kind == "network-object":
                 v24.set_network_object(
                     plane,
@@ -369,8 +389,40 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
         plane._batch_results = []
 
 
-def _inline_network_object(io: WizardIO, session: WizardSession) -> str:
-    name = _ask_text(io, "Network Object name", validate=lambda n: None if n else "Name is required.")
+def _taken_names(plane, session: WizardSession, *, network: bool, extra=()) -> set[str]:
+    """Names an inline create must not reuse: stored objects/groups and drafts of this Wizard."""
+    kinds = ("network-object", "network-group") if network else ("service-object", "service-group")
+    taken = {str(n).casefold() for n in extra}
+    taken.update(d.name.casefold() for d in session.inline if d.kind in kinds)
+    if plane is not None:
+        if network:
+            taken.update(str(r["name"]).casefold() for r in v24.list_network_objects(plane))
+            tables = ("object_groups",)
+        else:
+            tables = ("service_objects", "service_groups")
+        for table in tables:
+            taken.update(str(r["name"]).casefold() for r in plane.conn.execute("SELECT name FROM %s" % table))
+    return taken
+
+
+def _new_name_validator(taken: set[str], label: str):
+    def validate(name: str) -> Optional[str]:
+        if not name:
+            return "Name is required."
+        if name.casefold() in taken:
+            return (
+                "'%s' already exists. Choose it from the %s list instead of creating a "
+                "duplicate; an existing definition is never replaced from here." % (name, label)
+            )
+        return None
+    return validate
+
+
+def _inline_network_object(io: WizardIO, session: WizardSession, plane=None) -> str:
+    name = _ask_text(
+        io, "Network Object name",
+        validate=_new_name_validator(_taken_names(plane, session, network=True), "Network Object"),
+    )
     typ = _ask_choice(io, "Type", ["ip", "cidr", "fqdn"])
     value = _ask_text(
         io,
@@ -383,7 +435,10 @@ def _inline_network_object(io: WizardIO, session: WizardSession) -> str:
 
 
 def _inline_network_group(io: WizardIO, plane: ControlPlane, session: WizardSession) -> str:
-    name = _ask_text(io, "Network Group name", validate=lambda n: None if n else "Name is required.")
+    name = _ask_text(
+        io, "Network Group name",
+        validate=_new_name_validator(_taken_names(plane, session, network=True), "Network Object"),
+    )
     members: list[str] = []
     while True:
         existing = [r["name"] for r in v24.list_network_objects(plane)]
@@ -397,7 +452,7 @@ def _inline_network_group(io: WizardIO, plane: ControlPlane, session: WizardSess
         if choice == "(done)":
             break
         if choice.startswith("+create:"):
-            members.append(_inline_network_object(io, session))
+            members.append(_inline_network_object(io, session, plane))
         else:
             members.append(choice)
         if not _ask_yes_no(io, "Add another member?", default=False):
@@ -415,21 +470,10 @@ def _inline_service_object(
     *,
     types: tuple = ("tcp", "udp", "fixed-tcp"),
     existing: tuple = (),
+    plane=None,
 ) -> str:
-    taken = {str(n).lower() for n in existing}
-    taken.update(d.name.lower() for d in session.inline if d.kind in ("service-object", "service-group"))
-
-    def _validate_new_name(n: str) -> Optional[str]:
-        if not n:
-            return "Name is required."
-        if existing and n.lower() in taken:
-            return (
-                "'%s' already exists. Choose it from the Service Object list instead of "
-                "creating a duplicate." % n
-            )
-        return None
-
-    name = _ask_text(io, "Service Object name", validate=_validate_new_name)
+    taken = _taken_names(plane, session, network=False, extra=existing)
+    name = _ask_text(io, "Service Object name", validate=_new_name_validator(taken, "Service Object"))
     typ = _ask_choice(io, "Type", list(types))
     port_s = _ask_text(
         io,
@@ -446,7 +490,10 @@ def _inline_service_object(
 
 
 def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSession) -> str:
-    name = _ask_text(io, "Service Group name", validate=lambda n: None if n else "Name is required.")
+    name = _ask_text(
+        io, "Service Group name",
+        validate=_new_name_validator(_taken_names(plane, session, network=False), "Service Object"),
+    )
     existing = [r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
     existing += [d.name for d in session.inline if d.kind == "service-object"]
     members: list[str] = []
@@ -460,7 +507,7 @@ def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSess
         if choice == "(done)":
             break
         if choice.startswith("+create:"):
-            members.append(_inline_service_object(io, session))
+            members.append(_inline_service_object(io, session, plane=plane))
         else:
             members.append(choice)
         if not _ask_yes_no(io, "Add another member?", default=False):
@@ -650,7 +697,7 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
                 if choice == "(done)":
                     break
                 if choice == "+create:network-object":
-                    members.append(_inline_network_object(io, session))
+                    members.append(_inline_network_object(io, session, plane))
                 elif choice == "+create:network-group":
                     members.append(_inline_network_group(io, plane, session))
                 else:
@@ -796,7 +843,7 @@ def run_service_group_wizard(plane: ControlPlane, name: str) -> int:
                 if choice == "(done)":
                     break
                 if choice.startswith("+create:"):
-                    members.append(_inline_service_object(io, session))
+                    members.append(_inline_service_object(io, session, plane=plane))
                 else:
                     members.append(choice)
                 if not _ask_yes_no(io, "Add another member?", default=False):
@@ -918,7 +965,7 @@ def _select_network_selector(
             ],
         )
         if choice == "+create:network-object":
-            return _inline_network_object(io, session)
+            return _inline_network_object(io, session, plane)
         if choice == "+create:network-group":
             return _inline_network_group(io, plane, session)
         if internet_dest:
@@ -951,7 +998,7 @@ def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession) -
         ],
     )
     if choice == "+create:service-object":
-        return _inline_service_object(io, session)
+        return _inline_service_object(io, session, plane=plane)
     if choice == "+create:service-group":
         return _inline_service_group(io, plane, session)
     return choice
@@ -982,6 +1029,62 @@ def _expiry_review_lines(expires_at, mode, command, *, now=None) -> list[str]:
     ]
 
 
+def _row_enabled(row):
+    """Stored Enabled state of a Rule row, or None when there is no stored Rule."""
+    try:
+        return bool(row["enabled"]) if row is not None else None
+    except (IndexError, KeyError):
+        return None
+
+
+def _enabled_default(session: WizardSession, existing) -> bool:
+    """Default for the Enabled question: the drafted value, else the stored one, else YES.
+
+    Pressing Enter must never silently re-enable a disabled Rule or discard a draft the
+    operator chose with `no`; only a Rule with no earlier state starts enabled.
+    """
+    drafted = session.draft.get("Enabled")
+    if drafted is not None:
+        return drafted == "YES"
+    stored = _row_enabled(existing)
+    return True if stored is None else stored
+
+
+def _expiry_applies(mode) -> bool:
+    return str(mode or "").lower() != "blacklist"
+
+
+def _ask_expires(io: WizardIO, *, previous: str = "") -> str:
+    """Optional Expires field: Enter keeps the stored value ("" is returned)."""
+    import drlink_rule_expiry as rx
+
+    def validate(raw: str) -> Optional[str]:
+        if not raw:
+            return None
+        try:
+            rx.parse_expires(raw)
+        except ValueError as exc:
+            return str(exc)
+        return None
+
+    return _ask_text(
+        io,
+        "Expires (Enter keeps the current value; 24h, an RFC3339 time with offset, or never)",
+        default=previous,
+        validate=validate,
+        help_text="Optional. Expiry stops NEW access only; admitted sessions and jobs are not ended.",
+    )
+
+
+def _expiry_after_choice(stored, choice: str):
+    """Expiry the Review shows: the stored one, or the one the operator just chose."""
+    if not choice:
+        return stored
+    import drlink_rule_expiry as rx
+
+    return rx.parse_expires(choice)
+
+
 def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
     io = _io()
     plane_key = v24._plane_key(family)
@@ -994,6 +1097,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
         before={},
     )
     title = "Remote Access" if plane_key == "remote" else "Internet Access"
+    reedit = False
+    expires_choice = ""
     try:
         while True:
             if pol["mode"] is None and session.policy_mode is None:
@@ -1010,7 +1115,11 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 io, plane, session, "Destination", internet_dest=(plane_key == "internet")
             )
             service = _select_service(io, plane, session)
-            enabled = _ask_yes_no(io, "Enabled", default=True)
+            enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
+            # Expiry is an optional field of the Edit path (UX-06): shown when the Rule already
+            # has an expiry or the operator came back through Edit; a plain create is unchanged.
+            if _expiry_applies(mode) and (reedit or _row_expires(existing) is not None):
+                expires_choice = _ask_expires(io, previous=expires_choice)
             session.draft = {
                 "Source": source,
                 "Destination": destination,
@@ -1037,7 +1146,7 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                     "  %s" % effect,
                 ]
                 + _expiry_review_lines(
-                    _row_expires(existing), mode,
+                    _expiry_after_choice(_row_expires(existing), expires_choice), mode,
                     "set %s-access %s" % (plane_key, name),
                 ),
             )
@@ -1045,6 +1154,7 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 sys.stdout.write(_cancel_message())
                 return 0
             if action == "edit":
+                reedit = True
                 continue
 
             def apply_fn():
@@ -1058,12 +1168,14 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                     service=service,
                     enabled=enabled,
                     oneshot=True,
+                    expires=expires_choice or None,
                 )
 
             plane._mutate(
                 "set %s %s" % (family, name),
                 "wizard access rule",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                lambda: _apply_inline_then(plane, session, apply_fn,
+                                           roots=(source, destination, service)),
             )
             from drlink_v24_cli import _access_rule_activation_result
             return _access_rule_activation_result(plane, family, name)
@@ -1298,7 +1410,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 _emit(io, "Read-only executor: " + reader + " (no command execution)")
             if "command-exec" in capabilities:
                 _emit(io, "Command execution uses the target OS account and is not a filesystem sandbox. Review the target execution controls.")
-            enabled = _ask_yes_no(io, "Enabled", default=True)
+            enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
             session.draft = {
                 "Source": source,
                 "Destination": destination,
@@ -1359,7 +1471,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             plane._mutate(
                 "set ai-access %s" % name,
                 "wizard ai access",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                lambda: _apply_inline_then(plane, session, apply_fn, roots=(permission,)),
             )
             sys.stdout.write("AI Access rule set: %s\n" % name)
             return 0
@@ -1673,7 +1785,15 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     types=("tcp", "fixed-tcp"),
                     existing=tuple(svc_options),
                 )
-            enabled = _ask_yes_no(io, "Enabled", default=session.before.get("Enabled", "YES") == "YES")
+            enabled = _ask_yes_no(
+                io,
+                "Enabled",
+                default=(
+                    bool(session.draft["enabled"])
+                    if "enabled" in session.draft
+                    else session.before.get("Enabled", "YES") == "YES"
+                ),
+            )
             session.draft = {"destination": dest, "service": service, "enabled": enabled}
             action = _review_menu(
                 io,
@@ -1743,7 +1863,15 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
             if not services:
                 raise ControlPlaneError("No TCP Service Object. Use set service-object <NAME> first.")
             service = _ask_choice(io, "Service Object", services)
-            enabled = _ask_yes_no(io, "Enabled", default=(existing or {}).get("enabled", True))
+            enabled = _ask_yes_no(
+                io,
+                "Enabled",
+                default=(
+                    bool(session.draft["enabled"])
+                    if "enabled" in session.draft
+                    else bool((existing or {}).get("enabled", True))
+                ),
+            )
             session.draft = {"destination": destination, "service": service, "enabled": enabled}
             action = _review_menu(io, session, [
                 "Managed Host : %s" % (client["label"] or client["id"]),
