@@ -834,6 +834,11 @@ def find(tokens, role=None, include_aliases=False):
             "Services and public ports are unchanged. The explicit command "
             "is sufficient approval; no additional confirmation is required."
         )
+        # The shared row advertises group|remote-service; this leaf is the group form only.
+        group_args = list(best["args"])
+        group_args[1] = dict(group_args[1], name="group", complete=["group"])
+        group_args[2] = dict(group_args[2], name="<GROUP>")
+        best["args"] = tuple(group_args)
         best["help_args"] = tuple(dict(arg, required=True) for arg in best["args"])
         best["examples"] = ("unset managed-host ubuntu-prod group edge",)
     if best is not None and best["path"] == ("set", "ai-identity") and len(tokens) >= 4:

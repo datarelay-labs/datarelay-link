@@ -768,7 +768,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 (client["id"],),
             ).fetchall()
             if not services:
-                sys.stdout.write("No Remote Services reported for this Managed Host.\n")
+                sys.stdout.write(
+                    "No Remote Services reported for this Managed Host.\n"
+                    "On the Agent Host, inspect: show remote-services\n"
+                )
             else:
                 sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
             for s in services:
