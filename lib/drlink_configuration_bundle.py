@@ -107,6 +107,24 @@ class BundleError(ControlPlaneError):
     """ConfigurationBundle validation/apply failure."""
 
 
+# A ConfigurationBundle is a hand-written declaration, not a data transfer. The
+# bound is enforced where text enters (file, stdin, parser) so an oversized or
+# hostile input is refused before it is parsed.
+MAX_BUNDLE_BYTES = 1024 * 1024
+
+
+def bundle_too_large_error() -> BundleError:
+    return BundleError(
+        "ERROR:\nConfiguration input is too large (limit %d bytes).\n\n"
+        "No changes were applied." % MAX_BUNDLE_BYTES
+    )
+
+
+def check_bundle_size(text: str) -> None:
+    if len(text.encode("utf-8", "replace")) > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
+
+
 @dataclass
 class PlannedChange:
     op: str  # CREATE|UPDATE|DELETE|REORDER|ENABLE|DISABLE|NO_CHANGE|CLIENT_ACTION_REQUIRED
@@ -198,7 +216,13 @@ def _load_yaml_reject_duplicate_keys(text: str) -> Any:
                     ) from None
             return super().construct_mapping(node, deep=deep)
 
-    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    try:
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except RecursionError:
+        raise BundleError(
+            "ERROR:\nConfiguration input is nested too deeply.\n\n"
+            "No changes were applied."
+        ) from None
 
 
 def _public_yaml_error_detail(exc: Exception) -> str:
@@ -282,6 +306,7 @@ def bundle_content_hash(raw_text: str) -> str:
 
 
 def parse_bundle(raw_text: str) -> dict:
+    check_bundle_size(raw_text)
     data = _safe_load_yaml(raw_text)
     if data is None:
         raise BundleError("Empty ConfigurationBundle")
@@ -340,11 +365,14 @@ def read_bundle_from_path_or_stdin(source: str, stdin_text: Optional[str] = None
         if stdin_text is None:
             import sys
 
-            stdin_text = sys.stdin.read()
+            stdin_text = sys.stdin.read(MAX_BUNDLE_BYTES + 1)
+        check_bundle_size(stdin_text)
         return stdin_text, "stdin"
     path = Path(source)
     if not path.is_file():
         raise BundleError("Configuration file not found: %s" % source)
+    if path.stat().st_size > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
     return path.read_text(encoding="utf-8"), "file"
 
 

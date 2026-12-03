@@ -27,6 +27,9 @@ from drlink_control_plane import (
 )
 from drlink_configuration_bundle import (
     BundleError,
+    MAX_BUNDLE_BYTES,
+    bundle_too_large_error,
+    check_bundle_size,
     _load_yaml_reject_duplicate_keys,
     _public_yaml_error_detail,
 )
@@ -82,7 +85,69 @@ def _require_mapping(item: Any, label: str) -> dict:
     return item
 
 
+def _require_string_keys(mapping: dict, label: str) -> None:
+    bad = [k for k in mapping if not isinstance(k, str)]
+    if bad:
+        _bundle_error(
+            "%s contains non-string field name(s): %s.\n\nField names must be text."
+            % (label, ", ".join(repr(k) for k in bad))
+        )
+
+
+# Section shapes. null (or an omitted section) means "not declared" and leaves
+# that part of the configuration unchanged; only `state: absent` removes or
+# resets, so a malformed or empty value can never widen or clear policy.
+_LIST_SECTIONS = frozenset(
+    {"networkObjects", "networkGroups", "serviceObjects", "serviceGroups",
+     "permissionObjects", "permissionGroups", "remoteServices"}
+)
+_ACCESS_SECTIONS = frozenset({"remoteAccess", "internetAccess", "aiAccess"})
+
+
+def _validate_bundle_shape(body: dict) -> None:
+    _require_string_keys(body, "configurationBundle")
+    for key, value in body.items():
+        if value is None:
+            continue
+        if key in _LIST_SECTIONS and not isinstance(value, list):
+            _bundle_error(
+                "%s must be a list of mappings.\n\nUse null or omit the section to leave it unchanged."
+                % key
+            )
+        if key in _ACCESS_SECTIONS and not isinstance(value, dict):
+            _bundle_error(
+                "%s must be a mapping.\n\nUse null or omit the section to leave it unchanged."
+                % key
+            )
+
+
+def _check_state_value(item: dict, label: str) -> None:
+    state = item.get("state")
+    if state is None:
+        return
+    if not isinstance(state, str) or state.lower() not in ("present", "absent"):
+        _bundle_error(
+            "%s has invalid state %r.\n\nAccepted values: present, absent." % (label, state)
+        )
+
+
+def _parse_port(value: Any, name: str) -> int:
+    if isinstance(value, bool) or isinstance(value, float):
+        _bundle_error("Service Object '%s' port must be an integer." % name)
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        port = int(value.strip())
+    else:
+        _bundle_error("Service Object '%s' port must be an integer." % name)
+        raise AssertionError("unreachable")
+    if port < 1 or port > 65535:
+        _bundle_error("Service Object '%s' port must be between 1 and 65535." % name)
+    return port
+
+
 def _reject_unknown_keys(item: dict, allowed: frozenset, label: str) -> None:
+    _require_string_keys(item, label)
     unknown = sorted(set(item.keys()) - set(allowed))
     if unknown:
         _bundle_error(
@@ -129,8 +194,6 @@ def _materialize_enabled(item: dict, existing_enabled: Optional[bool]) -> bool:
 
 
 def _parse_enforcement(value: Any) -> str:
-    if value is None:
-        return "enabled"
     if not isinstance(value, str):
         _bundle_error("enforcement must be the string 'enabled' or 'disabled'.")
     token = value.strip().lower()
@@ -204,7 +267,7 @@ def _validate_network_object_item(item: dict) -> dict:
         _bundle_error(
             "Network Object '%s' is missing required field 'value'." % name
         )
-    if not isinstance(value, (str, int)):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
         _bundle_error("Network Object '%s' value must be a string." % name)
     return {"name": name, "type": ntype, "value": str(value).strip()}
 
@@ -222,15 +285,7 @@ def _validate_service_object_item(item: dict) -> dict:
             "Service Object '%s' has invalid type '%s'.\n\nAccepted: tcp, udp, fixed-tcp."
             % (name, item.get("type"))
         )
-    port = item.get("port")
-    try:
-        port_i = int(port)
-    except (TypeError, ValueError):
-        _bundle_error("Service Object '%s' port must be an integer." % name)
-        raise AssertionError("unreachable")
-    if port_i < 1 or port_i > 65535:
-        _bundle_error("Service Object '%s' port must be between 1 and 65535." % name)
-    return {"name": name, "type": stype, "port": port_i}
+    return {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
 
 
 def _validate_group_item(item: dict, *, kind: str, keys: frozenset, member_field: str = "members") -> dict:
@@ -475,6 +530,7 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
 def _validate_access_section(section: Any, *, key: str, family: str) -> dict:
     section = _require_mapping(section, key)
     _reject_unknown_keys(section, ACCESS_SECTION_KEYS, key)
+    _check_state_value(section, key)
     if str(section.get("state") or "").lower() == "absent":
         extras = {k for k in section.keys() if k not in ("state",)}
         if extras:
@@ -483,8 +539,8 @@ def _validate_access_section(section: Any, *, key: str, family: str) -> dict:
     out: dict[str, Any] = {}
     if "mode" in section:
         out["mode"] = _parse_mode(section.get("mode"), family=family)
-    if "enforcement" in section:
-        out["enforcement"] = _parse_enforcement(section.get("enforcement"))
+    if section.get("enforcement") is not None:
+        out["enforcement"] = _parse_enforcement(section["enforcement"])
     if "rules" in section:
         if not isinstance(section["rules"], list):
             _bundle_error("%s.rules must be a list." % key)
@@ -1190,6 +1246,7 @@ def _reject_markdown_prose(text: str) -> None:
 
 
 def parse_v24_bundle(raw_text: str) -> dict:
+    check_bundle_size(raw_text)
     text = _strip_end_terminator(raw_text)
     _reject_markdown_prose(text)
     yaml = _yaml()
@@ -1237,6 +1294,7 @@ def parse_v24_bundle(raw_text: str) -> dict:
 
 
 def _absent_and_present_fields(item: dict) -> None:
+    _check_state_value(item, "Resource '%s'" % item.get("name", "?"))
     if str(item.get("state") or "").strip().lower() != "absent":
         return
     extras = {k for k in item.keys() if k not in ("name", "state")}
@@ -1251,6 +1309,7 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
     parsed = parse_v24_bundle(raw_text)
     context = parsed["context"]
     body = parsed["body"]
+    _validate_bundle_shape(body)
     role = role or v24.detect_cli_role(plane.root)
     if context == "server" and role == "agent":
         raise BundleError(
@@ -2584,11 +2643,16 @@ def read_bundle_stdin_with_end(stdin_text: Optional[str] = None) -> str:
     )
     sys.stdout.flush()
     lines = []
+    size = 0
     while True:
-        line = sys.stdin.readline()
+        # Bounded read: a single unterminated line cannot exhaust memory.
+        line = sys.stdin.readline(MAX_BUNDLE_BYTES + 1)
         if line == "":
             break
         if line.rstrip("\r\n") == ":end":
             break
+        size += len(line.encode("utf-8", "replace"))
+        if size > MAX_BUNDLE_BYTES:
+            raise bundle_too_large_error()
         lines.append(line)
     return "".join(lines)
