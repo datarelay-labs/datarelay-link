@@ -1000,6 +1000,9 @@ function Invoke-FrpClientUninstallLocked {
         Write-Host ("WARNING: could not update the system PATH: {0}" -f $_.Exception.Message)
     }
     $root = Get-FrpWindowsRoot
+    # The management lock is an open exclusive handle on a file inside $root, and Windows cannot
+    # delete an open file. Close the handle (the lock stays logically held until the caller exits).
+    Close-FrpClientLockHandle
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }

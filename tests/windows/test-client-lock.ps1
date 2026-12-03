@@ -33,6 +33,17 @@ try {
     $probe = [System.IO.File]::Open($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     $probe.Dispose()
 
+    # Uninstall deletes the product root, which contains this lock file. Windows cannot delete a file
+    # that another handle holds open, so the owner must be able to close its OS handle while it is
+    # still inside the critical section, and the later release must stay harmless.
+    Assert-FrpTrue (Enter-FrpClientLock) 'acquire lock before closing its handle'
+    Close-FrpClientLockHandle
+    $probe = [System.IO.File]::Open($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $probe.Dispose()
+    Exit-FrpClientLock
+    Assert-FrpTrue (Enter-FrpClientLock) 'lock is acquirable after its handle was closed and released'
+    Exit-FrpClientLock
+
     # AUD-15: concurrent acquisition by real processes. Exactly one may win.
     $libDir = $script:WindowsLib
     $childCode = @"

@@ -85,15 +85,24 @@ function Enter-FrpClientLock {
     return $true
 }
 
+# Close this process's OS handle on the lock file while it is still inside the critical section.
+# Windows cannot delete a file that a handle holds open, so an operation that removes the directory
+# containing the lock file (uninstall) must close the handle first. Only a handle this process owns
+# is closed; the later Exit-FrpClientLock is then a harmless no-op for the stream.
+function Close-FrpClientLockHandle {
+    if ($script:FrpClientLockStream -and [string]$script:FrpClientLockOwner -eq [string]$PID) {
+        try { $script:FrpClientLockStream.Dispose() } catch { }
+        $script:FrpClientLockStream = $null
+    }
+}
+
 function Exit-FrpClientLock {
     if ($script:FrpClientLockDepth -gt 1 -and [string]$script:FrpClientLockOwner -eq [string]$PID) {
         $script:FrpClientLockDepth--
         return
     }
     # Release only a lock this process owns, and leave the file in place.
-    if ($script:FrpClientLockStream -and [string]$script:FrpClientLockOwner -eq [string]$PID) {
-        try { $script:FrpClientLockStream.Dispose() } catch { }
-    }
+    Close-FrpClientLockHandle
     $script:FrpClientLockStream = $null
     $script:FrpClientLockDepth = 0
     $script:FrpClientLockOwner = $null
