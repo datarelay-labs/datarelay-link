@@ -1917,8 +1917,13 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 2:
             raise ControlPlaneError("Usage: unset managed-host <HOST>")
         if len(rest) > 2:
+            if len(rest) == 4 and rest[2] == "remote-service-request":
+                result = v24.cancel_managed_remote_service_request(plane, rest[1], rest[3])
+                sys.stdout.write("Remote Service request cancelled: %s\n" % result["id"])
+                return 0
             if len(rest) != 4 or rest[2] != "remote-service":
-                raise ControlPlaneError("Usage: unset managed-host <HOST> remote-service <NAME>")
+                raise ControlPlaneError(
+                    "Usage: unset managed-host <HOST> remote-service <NAME> | remote-service-request <NAME>")
             from drlink_control_cli import _confirm_from_stdin
             host = plane.require_client(rest[1])
             name = v24.validate_public_name(rest[3], "Remote Service name")

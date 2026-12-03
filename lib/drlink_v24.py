@@ -3153,6 +3153,20 @@ def service_object_references(plane_db, name: str) -> list[dict]:
                 "display": "%s / %s" % (host, meta["name"]),
             }
         )
+    for pending in plane_db.conn.execute(
+        "SELECT client_id, name, desired_json FROM managed_remote_service_requests "
+        "WHERE status='PENDING' AND operation='set'"
+    ):
+        if str(json.loads(pending["desired_json"]).get("service") or "").lower() != obj["name"].lower():
+            continue
+        refs.append(
+            {
+                "kind": "remote-service-request",
+                "name": pending["name"],
+                "section": "Remote Services",
+                "display": "Pending Remote Service request: %s / %s" % (pending["client_id"], pending["name"]),
+            }
+        )
     for local in plane_db.conn.execute(
         "SELECT name FROM agent_remote_services WHERE service_object = ? COLLATE NOCASE",
         (name,),
@@ -6836,6 +6850,33 @@ def _managed_remote_service_duplicate(plane, client_id: str, name: str, destinat
     return row["name"] if row else None
 
 
+def _pending_remote_service_duplicate(plane, client_id: str, name: str, destination: str,
+                                      service: str, destination_client_id: str = "") -> Optional[str]:
+    """Name of another PENDING request that already claims destination+service."""
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+
+    for row in plane.conn.execute(
+        "SELECT name, desired_json FROM managed_remote_service_requests "
+        "WHERE client_id=? AND status='PENDING' AND operation='set' AND name != ? COLLATE NOCASE",
+        (client_id, name),
+    ):
+        other = json.loads(row["desired_json"])
+        if str(other.get("service") or "").lower() != service.lower():
+            continue
+        if str(other.get("destination") or "").lower() == destination.lower():
+            return row["name"]
+        if destination_client_id:
+            try:
+                bound = resolve_authoritative_remote_target(
+                    plane, destination=other.get("destination"), owner_client_id=client_id,
+                    service_name=other.get("service")).get("destination_client_id") or ""
+            except ControlPlaneError:
+                bound = ""
+            if bound == destination_client_id:
+                return row["name"]
+    return None
+
+
 def _duplicate_remote_service_message(host: str, destination: str, service: str, existing: str) -> str:
     return (
         "ERROR:\nA Remote Service already exists for:\n\n"
@@ -6858,6 +6899,8 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
         return "The Remote Service changed on the Agent after this request was queued. Review it, then set it again."
     if reason == "INTERRUPTED":
         return "The Agent stopped before applying this request. Set it again."
+    if reason == "CANCELLED":
+        return "The Server operator cancelled this request before the Agent applied it."
     desired = request.get("desired") or {}
     destination, service = desired.get("destination"), desired.get("service")
     if request.get("operation") == "set" and destination and service:
@@ -6877,12 +6920,16 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
 
 
 def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool = False) -> list[dict]:
-    where = " AND status='PENDING'" if pending_only else ""
-    order = " ORDER BY rowid LIMIT 8" if pending_only else " ORDER BY rowid DESC LIMIT 100"
-    rows = plane.conn.execute(
-        "SELECT * FROM managed_remote_service_requests WHERE client_id=?" + where + order,
-        (client_id,),
-    )
+    if pending_only:
+        rows = plane.conn.execute(
+            "SELECT * FROM managed_remote_service_requests WHERE client_id=? AND status='PENDING' "
+            "ORDER BY rowid LIMIT 8", (client_id,))
+    else:
+        rows = plane.conn.execute(
+            "SELECT * FROM managed_remote_service_requests WHERE client_id=? AND (status='PENDING' "
+            "OR rowid IN (SELECT rowid FROM managed_remote_service_requests WHERE client_id=? "
+            "AND status!='PENDING' ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid DESC",
+            (client_id, client_id))
     return [{"id": r["id"], "client_id": r["client_id"], "name": r["name"],
              "operation": r["operation"], "desired": json.loads(r["desired_json"]),
              "expected": json.loads(r["expected_json"]), "status": r["status"],
@@ -6945,6 +6992,14 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
             if duplicate:
                 raise ControlPlaneError(_duplicate_remote_service_message(
                     client_id, desired["destination"], desired["service"], duplicate))
+            duplicate = _pending_remote_service_duplicate(
+                plane, client_id, name, desired["destination"], desired["service"],
+                target.get("destination_client_id") or "")
+            if duplicate:
+                raise ControlPlaneError(
+                    "ERROR:\nRemote Service request '%s' already claims Destination '%s' + Service '%s'.\n\n"
+                    "Cancel it first: unset managed-host %s remote-service-request %s\n\nNo changes were applied."
+                    % (duplicate, desired["destination"], desired["service"], client_id, duplicate))
             if existing:
                 old = plane.conn.execute("SELECT type FROM service_objects WHERE name=? COLLATE NOCASE",
                                          (existing["service"],)).fetchone()
@@ -6967,6 +7022,33 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
     # with GENERATION_MISMATCH.
     return plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
                          write)
+
+
+def cancel_managed_remote_service_request(plane, host: str, name: str) -> dict:
+    """Cancel a Server operator request that the Agent has not applied yet."""
+    if detect_cli_role(plane.root) == "agent":
+        raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
+    name = validate_public_name(name, "Remote Service name")
+    client_id = plane.require_client(host)["id"]
+
+    def write():
+        row = plane.conn.execute(
+            "SELECT id FROM managed_remote_service_requests "
+            "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",
+            (client_id, name),
+        ).fetchone()
+        if row is None:
+            raise ControlPlaneError("No pending Remote Service request for this host and name.")
+        plane.conn.execute(
+            "UPDATE managed_remote_service_requests SET status='FAILED', reason='CANCELLED', "
+            "completed_at=? WHERE id=? AND status='PENDING'", (utc_now_iso(), row["id"]))
+        return {"id": row["id"], "status": "FAILED", "reason": "CANCELLED",
+                "entity": {"type": "managed-remote-service-request", "id": row["id"], "name": name},
+                "operation": "cancel",
+                "after": "host %s Remote Service request %s cancelled" % (client_id, name)}
+
+    return plane._mutate("cancel managed-host remote-service request",
+                         "Cancel Managed Host Remote Service request", write)
 
 
 def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> None:
