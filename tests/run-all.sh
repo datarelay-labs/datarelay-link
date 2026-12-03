@@ -436,6 +436,8 @@ python3 tests/test-v24-remote-service-distributed-atomicity.py
 # Structural-violation ratchet: new violations and unremoved fixed entries both fail.
 python3 tools/structure_lint.py --check
 python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tools/retro_detect.py --verify-manifest
 python3 tests/test-v24-wizard-draft-fidelity.py
 python3 tests/test-projection-refresh-atomicity.py
 python3 tests/test-pki-key-pairing.py

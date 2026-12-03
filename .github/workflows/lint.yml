@@ -6,6 +6,7 @@ on:
     tags:
       - 'v*'
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -70,6 +71,25 @@ jobs:
         run: |
           python3 ./scripts/generate-sbom.py -o dist/sbom.spdx.json
           ./scripts/verify-sbom.sh
+
+  # Behavioural proof for the structural baseline: every registered defect must have a verifier
+  # that FAILS by violating its expected invariant on the commit before the fix and PASSES on the
+  # fix. Timeouts, import errors and unrelated crashes are not credited. The tool exits non-zero
+  # unless every entry is DETECTED (or carries a written waiver), so this job is a real gate.
+  retro-detection:
+    name: Retro-detection (verifiers fail on the defective commit)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Retro-detection manifest
+        run: python3 tools/retro_detect.py --verify-manifest
+      - name: Retro-detection (defective commit vs fix)
+        run: python3 tools/retro_detect.py --timeout 900
 
   # Full functional PR CI for the v2.4 integration target or explicitly
   # requested qualification/ branches targeting main. This is

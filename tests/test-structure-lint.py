@@ -16,10 +16,13 @@ sl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sl)
 
 
-def scan(src: str):
-    s = sl.Scanner("sample.py")
-    s.visit(ast.parse(src))
-    return [f["rule"] for f in s.found]
+def scan(src: str, keep_s2: bool = False):
+    """Rules found in `src`. S2 (write outside a writer scope) is tested on its own so that the
+    S1/S3 shape tests stay about one rule each (rules-v2 covers S2 and S7 in detail)."""
+    tree = ast.parse(src)
+    s = sl.Scanner("sample.py", sl._writer_names(tree))
+    s.visit(tree)
+    return [f["rule"] for f in s.found if keep_s2 or f["rule"] != "S2"]
 
 
 class StructureLintRules(unittest.TestCase):
@@ -30,7 +33,7 @@ class StructureLintRules(unittest.TestCase):
         self.assertEqual(scan("def f(c):\n c.execute('UPDATE t SET note = ? WHERE id = ?', (1, 2))\n"), [])
 
     def test_s2_module_level_write(self):
-        self.assertEqual(scan("c.execute('INSERT INTO t(a) VALUES (1)')\n"), ["S2"])
+        self.assertEqual(scan("c.execute('INSERT INTO t(a) VALUES (1)')\n", keep_s2=True), ["S2"])
 
     def test_s3_guarded_update_discarded(self):
         src = "def f(c):\n c.execute(\"UPDATE t SET note = 1 WHERE id = ? AND status = 'A'\", (1,))\n"

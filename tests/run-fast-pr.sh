@@ -12,6 +12,18 @@ git ls-files -z '*.sh' | xargs -0 -r -n 1 bash -n --
 echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 
+echo "=== structural ratchet and retro-detection manifest ==="
+# New structural violations, unremoved fixed entries, an uncovered closure and a manifest entry
+# without a runnable verifier all fail the PR. The slow behavioural proof (verifiers fail on the
+# defective commit) runs in lint.yml `retro-detection` on main/tags and on demand.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tools/retro_detect.py --verify-manifest
+if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+  python3 tools/structure_lint.py --check --against "$(git merge-base HEAD origin/main)"
+fi
+
 echo "=== pinned Rust runtime regression ==="
 cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml

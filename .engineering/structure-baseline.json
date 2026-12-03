@@ -1,7 +1,13 @@
 {
+ "analyzer_version": 2,
  "closed_rules": [
   "S4"
  ],
+ "closure_evidence": {
+  "S4": [
+   "F-17/18"
+  ]
+ },
  "entries": {
   "S1:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
    "cause": "status changed without transition validation",
@@ -213,6 +219,13 @@
    "rule": "S1",
    "step": "2/3"
   },
+  "S1:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 8836,
+   "rule": "S1",
+   "step": "2/3"
+  },
   "S1:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
@@ -240,6 +253,643 @@
    "line": 1225,
    "rule": "S1",
    "step": "2/3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_sources",
+   "line": 1545,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_destinations",
+   "line": 1546,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 1547,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_cli.py:_set.write:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=enrollments",
+   "line": 975,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_cli.py:_unset:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=enrollments",
+   "line": 1184,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:ensure_ai_jobs_safety_schema:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_jobs",
+   "line": 870,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1053,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1057,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1061,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1065,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:4": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=runtime_generations",
+   "line": 1074,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:5": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1096,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:6": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1100,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 672,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 680,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 684,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_tls.py:_audit:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=audit_events",
+   "line": 719,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_tls.py:save_state:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 624,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1232,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1250,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1269,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1278,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1814,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1818,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1819,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=fixed_tcp",
+   "line": 589,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 784,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 813,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 818,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_apply_health:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1270,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_apply_legacy_client_metadata:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 284,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_import_legacy_service:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1226,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1235,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1240,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1245,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1868,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1874,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_fixed_tcp_for_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=fixed_tcp",
+   "line": 768,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 855,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 873,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 884,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 910,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 928,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 939,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_service_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 797,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=?",
+   "line": 3966,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6764,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_invalidate_agent_remote_service_runtime_verification:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6746,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_mark_dependency_degraded:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6430,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_mark_legacy_requests_delivered:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=managed_remote_service_requests",
+   "line": 397,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_reconcile_agent_from_server_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6673,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_policy_path_scopes",
+   "line": 5479,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_policy_path_scopes",
+   "line": 5481,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 7745,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9852,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9862,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:allocate_endpoint_port:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 8095,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_enrolled_service_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=service_objects",
+   "line": 9528,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_policy_mode:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 2540,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_v2_schema:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 441,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_v2_schema:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=service_objects",
+   "line": 457,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6841,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9669,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9703,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3031,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3041,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3051,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9794,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 8836,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:set_remote_service_agent:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9017,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 6127,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 6144,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 139,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_codes",
+   "line": 140,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_tokens",
+   "line": 141,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_clients",
+   "line": 142,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:4": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_sessions",
+   "line": 143,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:5": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 144,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 99,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 108,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_clients",
+   "line": 121,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 272,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 299,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 856,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1021,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1196,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1215,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1225,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:calculate_restore_access_security_impact:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 1355,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:post_restore_reconcile:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=clients",
+   "line": 852,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:post_restore_reconcile:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 853,
+   "rule": "S2",
+   "step": "3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",

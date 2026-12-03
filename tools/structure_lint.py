@@ -7,12 +7,20 @@ the registered baseline `.engineering/structure-baseline.json`.
 Rules
   S1  `SET status =` written by a literal SQL statement outside the audited writer
       (state changes must go through the transition table).
-  S2  Write SQL (UPDATE/INSERT/DELETE literal) executed at module level.
+  S2  Write SQL (UPDATE/INSERT/DELETE, literal or built with f-string/format/concatenation, or
+      executescript) executed outside a writer scope: a function handed to _mutate/operate/
+      transition, a `with ...batch()` block, or the owner modules (control plane, transitions).
   S3  Conditional UPDATE (status/version guard in WHERE) whose result is discarded,
       so a lost race or a skipped row is silent.
   S4  Manual `_batch_mode` assignment (use the re-entrant batch context).
   S5  Raw `commit()` / `rollback()` call outside the connection owner.
   S6  Broad `except` whose body only passes/continues (swallowed failure).
+  S7  UPDATE/DELETE whose cursor is bound to a name that is never read (rowcount unchecked).
+
+A rule is only widened by raising ANALYZER_VERSION; `--adopt` then records the newly visible
+legacy findings once (the baseline never grows otherwise). Closing a rule needs behavioural
+evidence: baseline `closure_evidence` maps each closed rule to retro-detection ids whose
+verifier fails on the defective tree. A clean AST scan alone is never a closure.
 
 Baseline entries are keyed `rule:file:qualname:ordinal` and carry the line, the SQL
 target or statement summary, the cause, and the step that removes it. The check fails
@@ -25,6 +33,7 @@ Usage
   tools/structure_lint.py --list [--rule S1]
   tools/structure_lint.py --init            (first baseline only; refuses to add later)
   tools/structure_lint.py --prune           (drop fixed entries, refresh line numbers)
+  tools/structure_lint.py --adopt           (after an ANALYZER_VERSION bump: record new findings once)
 """
 from __future__ import annotations
 
@@ -41,16 +50,21 @@ BASELINE = ROOT / ".engineering" / "structure-baseline.json"
 
 RULES = {
     "S1": "SET status literal outside the audited transition writer",
-    "S2": "write SQL executed at module level",
+    "S2": "write SQL executed outside a writer scope",
     "S3": "conditional UPDATE result discarded (rowcount unchecked)",
     "S4": "manual _batch_mode assignment",
     "S5": "raw commit/rollback outside the connection owner",
     "S6": "broad except that swallows the failure",
+    "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
+ANALYZER_VERSION = 2
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
 ALLOWED["S4"] = ("lib/drlink_control_plane.py:ControlPlane.batch",)  # the one place that owns the scope
+# S2: the owner modules are the writer layer itself.
+ALLOWED["S2"] = ("lib/drlink_control_plane.py:", "lib/drlink_transitions.py:")
+WRITER_CALLS = ("_mutate", "operate", "transition")  # a function passed to these runs in a writer scope
 
 SET_STATUS = re.compile(r"\bSET\s+status\s*=", re.I)
 WRITE_SQL = re.compile(r"^\s*(UPDATE|INSERT|DELETE)\b", re.I)
@@ -58,18 +72,59 @@ GUARDED_UPDATE = re.compile(r"^\s*UPDATE\b.*\bWHERE\b.*\b(status|row_version|rev
 TABLE = re.compile(r"^\s*(?:UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM)\s+([A-Za-z_][A-Za-z0-9_]*)", re.I)
 
 # Step that is planned to remove each rule's findings (v2 design section 6).
-REMOVAL_STEP = {"S1": "2/3", "S2": "3", "S3": "2/3", "S4": "1", "S5": "2/3", "S6": "3"}
+REMOVAL_STEP = {"S1": "2/3", "S2": "3", "S3": "2/3", "S4": "1", "S5": "2/3", "S6": "3", "S7": "3"}
 
 
-def _sql_arg(call: ast.Call):
-    if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-        return call.args[0].value
+def _static_sql(node) -> str | None:
+    """Static text of a SQL argument: literal, f-string, `+`/`%` concatenation or `.format`.
+
+    Dynamic parts become `?` so the statement keyword and the SET/WHERE shape stay visible."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "?" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        left = _static_sql(node.left)
+        right = _static_sql(node.right) if isinstance(node.op, ast.Add) else ""
+        if left is not None:
+            return left + (right if right is not None else "?")
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"):
+        return _static_sql(node.func.value)
     return None
 
 
+def _sql_arg(call: ast.Call):
+    return _static_sql(call.args[0]) if call.args else None
+
+
+def _writer_names(tree) -> set[str]:
+    """Names of functions handed to a writer entry point (`_mutate(write)`, `operate(..., writer)`)."""
+    names: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            f = n.func
+            fname = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+            if fname in WRITER_CALLS:
+                for a in list(n.args) + [k.value for k in n.keywords]:
+                    if isinstance(a, ast.Name):
+                        names.add(a.id)
+    return names
+
+
+def _writes_sql(sql: str, call_name: str) -> bool:
+    if WRITE_SQL.match(sql):
+        return True
+    return call_name == "executescript" and bool(re.search(r"\b(UPDATE|INSERT|DELETE)\b", sql, re.I))
+
+
 class Scanner(ast.NodeVisitor):
-    def __init__(self, rel: str):
+    def __init__(self, rel: str, writers: set[str] | None = None):
         self.rel = rel
+        self.writers = writers or set()
+        self.writer_stack: list[bool] = []
+        self.in_batch = 0
+        self.func_stack: list[ast.AST] = []
+        self._seen: set[int] = set()
         self.stack: list[str] = []
         self.found: list[dict] = []
         self.ordinals: dict[tuple[str, str], int] = {}
@@ -98,11 +153,26 @@ class Scanner(ast.NodeVisitor):
         self.generic_visit(node)
         self.stack.pop()
 
+    def in_writer_scope(self) -> bool:
+        return bool(self.in_batch or (self.writer_stack and any(self.writer_stack)))
+
+    def visit_With(self, node):
+        batch = any(isinstance(i.context_expr, ast.Call) and isinstance(i.context_expr.func, ast.Attribute)
+                    and i.context_expr.func.attr == "batch" for i in node.items)
+        self.in_batch += int(batch)
+        self.generic_visit(node)
+        self.in_batch -= int(batch)
+
     def visit_ClassDef(self, node):
         self._scoped(node, node.name)
 
     def visit_FunctionDef(self, node):
+        self.writer_stack.append(node.name in self.writers or (bool(self.writer_stack) and self.writer_stack[-1]))
+        self.func_stack.append(node)
+        self._check_unread_results(node)
         self._scoped(node, node.name)
+        self.func_stack.pop()
+        self.writer_stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -116,17 +186,42 @@ class Scanner(ast.NodeVisitor):
         name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
         if name in ("commit", "rollback") and isinstance(fn, ast.Attribute):
             self.add("S5", node, f".{name}()", "transaction boundary owned by the caller, not the connection owner")
-        if name in ("execute", "executemany"):
+        if name in ("execute", "executemany", "executescript"):
             sql = _sql_arg(node)
             if sql:
                 table = (TABLE.match(sql) or [None, "?"])[1]
                 if SET_STATUS.search(sql):
                     self.add("S1", node, f"table={table}", "status changed without transition validation")
-                if WRITE_SQL.match(sql) and not self.stack:
-                    self.add("S2", node, f"table={table}", "write at import time, outside any caller transaction")
+                if _writes_sql(sql, name) and not self.in_writer_scope():
+                    self.add("S2", node, f"table={table}", "write outside a writer scope (transition/operate/_mutate/batch)")
                 if GUARDED_UPDATE.match(sql) and id(node) in self._discarded:
                     self.add("S3", node, f"table={table}", "guarded UPDATE result discarded; lost race is silent")
         self.generic_visit(node)
+
+    def _check_unread_results(self, fn):
+        """S7: `cur = conn.execute("UPDATE|DELETE ...")` where `cur` is never read afterwards."""
+        for stmt in ast.walk(fn):
+            if not (isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            f = call.func
+            if not (isinstance(f, ast.Attribute) and f.attr in ("execute", "executemany")):
+                continue
+            if id(stmt) in self._seen:
+                continue
+            self._seen.add(id(stmt))
+            sql = _sql_arg(call)
+            if not sql or not re.match(r"^\s*(UPDATE|DELETE)\b", sql, re.I):
+                continue
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    loads = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == t.id
+                             and isinstance(n.ctx, ast.Load)]
+                    if not loads:
+                        table = (TABLE.match(sql) or [None, "?"])[1]
+                        self.stack.append(fn.name)
+                        self.add("S7", stmt, f"table={table}", "write result bound but never read; a skipped row is silent")
+                        self.stack.pop()
 
     def visit_Assign(self, node):
         for t in node.targets:
@@ -168,7 +263,7 @@ def scan() -> list[dict]:
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
         except SyntaxError as exc:
             raise SystemExit(f"structure-lint: cannot parse {rel}: {exc}")
-        s = Scanner(rel)
+        s = Scanner(rel, _writer_names(tree))
         s.visit(tree)
         out.extend(s.found)
     return out
@@ -177,7 +272,7 @@ def scan() -> list[dict]:
 def load_baseline(text: str | None = None) -> dict:
     if text is None:
         if not BASELINE.exists():
-            return {"phase": "ratchet", "closed_rules": [], "entries": {}}
+            return {"phase": "ratchet", "analyzer_version": ANALYZER_VERSION, "closed_rules": [], "closure_evidence": {}, "entries": {}}
         text = BASELINE.read_text(encoding="utf-8")
     return json.loads(text)
 
@@ -202,6 +297,12 @@ def cmd_check(against: str | None) -> int:
     stale = sorted(set(entries) - set(cur))
     closed = [r for r in base.get("closed_rules", []) if any(e["rule"] == r for e in cur.values())]
     bad = 0
+    if int(base.get("analyzer_version", 1)) < ANALYZER_VERSION:
+        print(f"ANALYZER-VERSION baseline {base.get('analyzer_version', 1)} < {ANALYZER_VERSION}; run --adopt once")
+        bad += 1
+    for msg in _closure_problems(base, cur):
+        print(msg)
+        bad += 1
     for k in new:
         f = cur[k]
         print(f"NEW   {k} line {f['line']} ({f['detail']}): {f['cause']}")
@@ -216,9 +317,14 @@ def cmd_check(against: str | None) -> int:
         try:
             old_text = subprocess.run(["git", "show", f"{against}:.engineering/structure-baseline.json"],
                                       cwd=ROOT, capture_output=True, text=True, check=True).stdout
-            old = counts(load_baseline(old_text)["entries"])
+            old_base = load_baseline(old_text)
+            if int(old_base.get("analyzer_version", 1)) != ANALYZER_VERSION:
+                print(f"structure-lint: {against} used analyzer {old_base.get('analyzer_version', 1)}; "
+                      f"counts are not comparable, skipped")
+                old_base = None
+            old = counts(old_base["entries"]) if old_base else None
             now = counts(entries)
-            for r in RULES:
+            for r in (RULES if old else ()):
                 if now[r] > old[r]:
                     print(f"GREW  {r}: {old[r]} -> {now[r]} versus {against}")
                     bad += 1
@@ -227,6 +333,45 @@ def cmd_check(against: str | None) -> int:
     c = counts(cur)
     print("structure-lint:", "FAIL" if bad else "OK", "findings", json.dumps(c, sort_keys=True))
     return 1 if bad else 0
+
+
+def _retro_ids() -> set[str]:
+    path = ROOT / ".engineering" / "retro-detection.json"
+    try:
+        return {d["id"] for d in json.loads(path.read_text(encoding="utf-8"))["defects"]}
+    except (OSError, ValueError, KeyError):
+        return set()
+
+
+def _closure_problems(base: dict, cur: dict) -> list[str]:
+    """A closed rule needs behavioural evidence, not only a clean AST scan."""
+    problems = []
+    evidence = base.get("closure_evidence", {})
+    known = _retro_ids()
+    for r in base.get("closed_rules", []):
+        ids = evidence.get(r) or []
+        if not ids:
+            problems.append(f"CLOSED-RULE {r} has no closure_evidence (retro-detection ids)")
+        for i in ids:
+            if i not in known:
+                problems.append(f"CLOSED-RULE {r}: evidence id {i} is not in the retro-detection manifest")
+    return problems
+
+
+def cmd_adopt():
+    base = load_baseline()
+    if int(base.get("analyzer_version", 1)) >= ANALYZER_VERSION:
+        raise SystemExit("structure-lint: --adopt needs a higher ANALYZER_VERSION than the baseline")
+    cur = {f["key"]: f for f in scan()}
+    added = 0
+    for k, f in cur.items():
+        if k not in base["entries"]:
+            base["entries"][k] = {kk: f[kk] for kk in ("rule", "line", "detail", "cause", "step")}
+            added += 1
+    base["analyzer_version"] = ANALYZER_VERSION
+    write_baseline(base)
+    print(f"structure-lint: adopted {added} finding(s) at analyzer version {ANALYZER_VERSION}",
+          json.dumps(counts(base["entries"]), sort_keys=True))
 
 
 def cmd_list(rule: str | None):
@@ -239,7 +384,8 @@ def cmd_init():
     if BASELINE.exists() and load_baseline()["entries"]:
         raise SystemExit("structure-lint: baseline exists; --init refuses to add entries (ratchet)")
     entries = {f["key"]: {k: f[k] for k in ("rule", "line", "detail", "cause", "step")} for f in scan()}
-    write_baseline({"phase": "ratchet", "closed_rules": [], "entries": entries})
+    write_baseline({"phase": "ratchet", "analyzer_version": ANALYZER_VERSION, "closed_rules": [],
+                    "closure_evidence": {}, "entries": entries})
     print("structure-lint: baseline", json.dumps(counts(entries), sort_keys=True))
 
 
@@ -260,6 +406,7 @@ def main(argv=None) -> int:
     g.add_argument("--list", action="store_true")
     g.add_argument("--init", action="store_true")
     g.add_argument("--prune", action="store_true")
+    g.add_argument("--adopt", action="store_true")
     ap.add_argument("--rule", choices=sorted(RULES))
     ap.add_argument("--against", help="git ref whose baseline counts must not be exceeded")
     a = ap.parse_args(argv)
@@ -270,6 +417,9 @@ def main(argv=None) -> int:
         return 0
     if a.init:
         cmd_init()
+        return 0
+    if a.adopt:
+        cmd_adopt()
         return 0
     cmd_prune()
     return 0
