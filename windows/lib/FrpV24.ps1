@@ -342,6 +342,9 @@ function Update-FrpV24RuntimeStatus {
     return $allAcknowledged
 }
 function Invoke-FrpV24LifecycleSync {
+    # A healthy acknowledged status must not hide an outstanding local delete intent: a
+    # queued Server release is completed only by the explicit synchronization.
+    if (@(Get-FrpV24PendingDeletes).Count -gt 0) { return (Invoke-FrpV24Synchronize) }
     if (Update-FrpV24RuntimeStatus) { return 0 }
     return (Invoke-FrpV24Synchronize)
 }
@@ -534,6 +537,11 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
                     $saved = Get-FrpV24RemoteRecord -Name $name
                     if ($operation -eq 'delete') {
                         if ($null -ne $saved) { throw 'Agent deletion is not synchronized' }
+                        # A delete whose Server release is only queued (Server unreachable) is a
+                        # local intent, not a synchronized completion; the queue stays retryable.
+                        if (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0) {
+                            throw 'Agent deletion is queued but not synchronized with the Server'
+                        }
                     } elseif ($null -eq $saved -or $saved.pending_allocation -eq $true -or -not $saved.remote_port) {
                         throw 'Agent publication is not synchronized'
                     }

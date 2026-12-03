@@ -14,6 +14,7 @@ try {
     $script:unsetCalls = New-Object System.Collections.ArrayList
     $script:reported = New-Object System.Collections.ArrayList
     $script:failApply = $false
+    $script:queueDelete = $false
     function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
     function Invoke-FrpV24SetRemoteService {
         param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null,
@@ -33,6 +34,8 @@ try {
         [void]$script:unsetCalls.Add([pscustomobject]@{Name=$Name; NoConfirm=[bool]$NoConfirm})
         if ($script:failApply) { throw 'ERROR: simulated delete failure' }
         foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { $script:map.Remove($k) } }
+        # Offline Server: the real unset removes the local record and queues the Server release.
+        if ($script:queueDelete) { Add-FrpV24PendingDelete -Name $Name }
         return 0
     }
     function Invoke-FrpAgentLifecycle {
@@ -44,7 +47,7 @@ try {
         param([string]$Id, [string]$Op, [string]$Name, $Desired, $Expected)
         return [pscustomobject]@{ id=$Id; client_id=$machine; name=$Name; operation=$Op; desired=$Desired; expected=$Expected }
     }
-    function Reset-Run { $script:setCalls.Clear(); $script:unsetCalls.Clear(); $script:reported.Clear(); $script:failApply = $false }
+    function Reset-Run { $script:setCalls.Clear(); $script:unsetCalls.Clear(); $script:reported.Clear(); $script:failApply = $false; $script:queueDelete = $false }
     function Expect-Throw { param([scriptblock]$Action, [string]$Label)
         $threw = $false
         try { & $Action | Out-Null } catch { $threw = $true }
@@ -186,6 +189,21 @@ try {
     Expect-Throw { Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000010' 'set' 'ok' $d $null)) } 'unenrolled response authentication rejected'
     Assert-FrpEqual 0 $script:setCalls.Count 'no apply without response authentication'
     [System.IO.File]::WriteAllText((Get-FrpIdentityMacPath), 'macsecret')
+
+    # 11. F-13: a delete whose Server release is only queued locally (Server unreachable) is a
+    # local delete intent, not a synchronized completion: never report APPLIED, keep the
+    # pending delete so `system synchronize` can finish it.
+    Reset-Run
+    $script:map['qdel'] = [pscustomobject]@{name='qdel'; destination='this-host'; service_object='ssh'; enabled=$true
+        v24_remote_service=$true; remote_port=6001; pending_allocation=$false}
+    $script:queueDelete = $true
+    $expDel = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001}
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000c1' 'delete' 'qdel' $null $expDel))
+    Assert-FrpEqual 1 $rc 'queued-only delete is not a success'
+    Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'queued-only delete is reported FAILED'
+    Assert-FrpEqual 'APPLY_FAILED' $script:reported[0][0].reason 'queued-only delete reason'
+    Assert-FrpTrue (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq 'qdel' }).Count -eq 1) 'pending Server release is retained'
+    Remove-FrpV24PendingDelete -Name 'qdel'
 
     Write-FrpTestPass 'v24-managed-remote-service-requests'
 } finally { Remove-FrpWindowsTestRoot }
