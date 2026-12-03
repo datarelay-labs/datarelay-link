@@ -88,6 +88,27 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
                                          destination='this-host', service='https', enabled=True)
         self.assertEqual(self._apply_pending()['results'][0]['status'], 'APPLIED')
 
+    def test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted(self):
+        """IA-06/AUD-01: a saved-but-inactive request must not stay FAILED once the Agent heals."""
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'late-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        with mock.patch('drlink_v24_runtime.apply_agent_runtime',
+                        return_value={'ok': False, 'error': 'controlled runtime failure'}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual((result['results'][0]['status'], result['results'][0]['reason']),
+                         ('FAILED', 'ACTIVATION_PENDING'))
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']),
+                         (queued['id'], 'FAILED', 'ACTIVATION_PENDING'))
+        self.assertIn('retr', v24.managed_remote_service_failure_explanation(self.server, MACHINE, row).lower())
+        # The Agent keeps its saved definition and later reconciles it to HEALTHY.
+        v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp, force_runtime=True)
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('APPLIED', ''))
+        self.assertEqual(self._server_pub('late-https')['target_port'], 443)
+
     def test_server_rejects_duplicate_destination_service_with_actionable_error(self):
         self._publish_central_https()
         before = len(v24.managed_remote_service_requests(self.server, MACHINE))

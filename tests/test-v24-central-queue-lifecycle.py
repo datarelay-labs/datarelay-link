@@ -115,6 +115,30 @@ class CentralQueueLifecycle(unittest.TestCase):
         self.assertIn("cancelled", out.getvalue().lower())
         self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE, pending_only=True), [])
 
+    # IA-05: a restored backup must not resurrect an unapplied request.
+    def test_restore_terminalizes_pending_requests(self):
+        queued = self._queue()
+        backup = self.server.backup(os.path.join(self.root, "backup.tar"))
+        self.server.restore(backup)
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE, pending_only=True), [])
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row["id"], row["status"], row["reason"]), (queued["id"], "FAILED", "RESTORED"))
+        self.assertIn("restor", v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, row).lower())
+        self._queue()
+
+    def test_restore_tool_post_reconcile_terminalizes_pending_requests(self):
+        import runpy
+        queued = self._queue()
+        restore = runpy.run_path(str(ROOT / "tools" / "frp-restore"))
+        self.server.conn.commit()
+        try:
+            restore["post_restore_reconcile"](Path(self.root), previous_revision=self.server.current_revision())
+        except restore["RestoreError"]:
+            pass  # No forensic client inventory in this fixture; the DB reconciliation already ran.
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row["id"], row["status"], row["reason"]), (queued["id"], "FAILED", "RESTORED"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

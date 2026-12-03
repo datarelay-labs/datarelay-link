@@ -6899,6 +6899,11 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
         return "The Remote Service changed on the Agent after this request was queued. Review it, then set it again."
     if reason == "INTERRUPTED":
         return "The Agent stopped before applying this request. Set it again."
+    if reason == "ACTIVATION_PENDING":
+        return ("The Agent saved this request but could not activate it yet. "
+                "The Agent keeps retrying; check: show remote-service %s" % name)
+    if reason == "RESTORED":
+        return "The Server was restored from a backup before the Agent applied this request. Set it again."
     if reason == "CANCELLED":
         return "The Server operator cancelled this request before the Agent applied it."
     desired = request.get("desired") or {}
@@ -7051,6 +7056,74 @@ def cancel_managed_remote_service_request(plane, host: str, name: str) -> dict:
                          "Cancel Managed Host Remote Service request", write)
 
 
+def _managed_request_publication_valid(plane, client_id: str, row) -> bool:
+    """Server-side evidence that the Agent publication satisfies a queued request."""
+    current = _managed_remote_service_definition(plane, client_id, row["name"])
+    desired = json.loads(row["desired_json"])
+    expected = json.loads(row["expected_json"])
+    valid = current is None if row["operation"] == "delete" else False
+    if row["operation"] == "set" and current is not None:
+        from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+        try:
+            want = resolve_authoritative_remote_target(
+                plane, destination=desired["destination"], owner_client_id=client_id,
+                service_name=desired["service"])
+            have = resolve_authoritative_remote_target(
+                plane, destination=current["destination"], owner_client_id=client_id,
+                service_name=current["service"])
+            publication = plane.conn.execute(
+                "SELECT target_mode,target_host,target_port FROM published_services "
+                "WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                (client_id, row["name"]),
+            ).fetchone()
+            valid = (publication is not None and
+                     all(publication[k] == want[k] for k in ("target_mode", "target_host", "target_port")) and
+                     current["endpoint_port"] is not None and
+                     (expected is None or current["endpoint_port"] == expected["endpoint_port"]) and
+                     current["enabled"] == desired["enabled"] and
+                     have["service_object"]["id"] == want["service_object"]["id"] and
+                     all(have.get(k) == want.get(k) for k in (
+                         "target_mode", "target_host", "target_port", "destination_client_id")))
+        except ControlPlaneError:
+            valid = False
+    return valid
+
+
+def promote_activation_pending_requests(plane, client_id: str) -> int:
+    """Promote ACTIVATION_PENDING receipts once the Agent healed and Server evidence matches."""
+    promoted = 0
+    for row in plane.conn.execute(
+        "SELECT * FROM managed_remote_service_requests WHERE client_id=? AND status='FAILED' "
+        "AND reason='ACTIVATION_PENDING' ORDER BY rowid LIMIT 8", (client_id,)
+    ).fetchall():
+        newer = plane.conn.execute(
+            "SELECT 1 FROM managed_remote_service_requests WHERE client_id=? AND name=? COLLATE NOCASE "
+            "AND rowid > (SELECT rowid FROM managed_remote_service_requests WHERE id=?)",
+            (client_id, row["name"], row["id"])).fetchone()
+        if newer is not None or not _managed_request_publication_valid(plane, client_id, row):
+            continue
+        if row["operation"] == "set" and json.loads(row["desired_json"]).get("enabled"):
+            verified = plane.conn.execute(
+                "SELECT COALESCE(m.runtime_verified,0) AS v FROM published_services p "
+                "JOIN remote_service_meta m ON m.service_id=p.id "
+                "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+                (client_id, row["name"])).fetchone()
+            if verified is None or not verified["v"]:
+                continue
+
+        def write(request_id=row["id"], name=row["name"]):
+            changed = plane.conn.execute(
+                "UPDATE managed_remote_service_requests SET status='APPLIED', reason='', completed_at=? "
+                "WHERE id=? AND status='FAILED' AND reason='ACTIVATION_PENDING'",
+                (utc_now_iso(), request_id)).rowcount
+            return {"entity": {"type": "managed-remote-service-request", "id": request_id, "name": name},
+                    "operation": "acknowledge", "after": "APPLIED"}
+
+        plane._mutate("mgmt remote-service request promotion", "Agent Remote Service request result", write)
+        promoted += 1
+    return promoted
+
+
 def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> None:
     """Accept only receipts for the authenticated host; verify Server publication evidence."""
     if not isinstance(results, list) or len(results) > 8:
@@ -7073,37 +7146,10 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
         def write():
             status = result["status"]
             reason = str(result.get("reason") or "")
-            if reason not in ("", "CONFLICT", "INTERRUPTED", "APPLY_FAILED"):
+            if reason not in ("", "CONFLICT", "INTERRUPTED", "APPLY_FAILED", "ACTIVATION_PENDING"):
                 reason = "APPLY_FAILED"
-            current = _managed_remote_service_definition(plane, client_id, row["name"])
-            desired = json.loads(row["desired_json"])
-            expected = json.loads(row["expected_json"])
             if status == "APPLIED":
-                valid = current is None if row["operation"] == "delete" else False
-                if row["operation"] == "set" and current is not None:
-                    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
-                    try:
-                        want = resolve_authoritative_remote_target(
-                            plane, destination=desired["destination"], owner_client_id=client_id,
-                            service_name=desired["service"])
-                        have = resolve_authoritative_remote_target(
-                            plane, destination=current["destination"], owner_client_id=client_id,
-                            service_name=current["service"])
-                        publication = plane.conn.execute(
-                            "SELECT target_mode,target_host,target_port FROM published_services "
-                            "WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
-                            (client_id, row["name"]),
-                        ).fetchone()
-                        valid = (publication is not None and
-                                 all(publication[k] == want[k] for k in ("target_mode", "target_host", "target_port")) and
-                                 current["endpoint_port"] is not None and
-                                 (expected is None or current["endpoint_port"] == expected["endpoint_port"]) and
-                                 current["enabled"] == desired["enabled"] and
-                                 have["service_object"]["id"] == want["service_object"]["id"] and
-                                 all(have.get(k) == want.get(k) for k in (
-                                     "target_mode", "target_host", "target_port", "destination_client_id")))
-                    except ControlPlaneError:
-                        valid = False
+                valid = _managed_request_publication_valid(plane, client_id, row)
                 if not valid:
                     status, reason = "FAILED", "PUBLICATION_MISMATCH"
             changed = plane.conn.execute(
@@ -7173,6 +7219,7 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                                (rid,))
             plane.conn.commit()
             status, reason = "FAILED", "CONFLICT"
+            activation_pending = False
             if current_def == request.get("expected") and not (current and current["delete_pending"]):
                 try:
                     if operation == "delete":
@@ -7185,18 +7232,20 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                         applied = set_remote_service_agent(
                             plane, name, destination=desired["destination"], service=desired["service"],
                             enabled=desired["enabled"], oneshot=True, root=actual_root, server_reachable=True)
-                        if applied.get("activation_failed"):
-                            raise ControlPlaneError("Agent activation failed.")
+                        activation_pending = bool(applied.get("activation_failed"))
                     saved = plane.conn.execute(
                         "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
                     ).fetchone()
                     if operation == "delete":
                         if saved is not None:
                             raise ControlPlaneError("Agent deletion is not synchronized.")
-                    elif (saved is None or saved["pending_allocation"] or saved["delete_pending"]
-                          or saved["endpoint_port"] is None):
+                    elif saved is None or saved["delete_pending"]:
                         raise ControlPlaneError("Agent publication is not synchronized.")
-                    status, reason = "APPLIED", ""
+                    elif activation_pending:
+                        pass
+                    elif saved["pending_allocation"] or saved["endpoint_port"] is None:
+                        raise ControlPlaneError("Agent publication is not synchronized.")
+                    status, reason = ("FAILED", "ACTIVATION_PENDING") if activation_pending else ("APPLIED", "")
                 except Exception:
                     # Do not return raw exception text or arbitrary Agent data to the Server.
                     status, reason = "FAILED", "APPLY_FAILED"

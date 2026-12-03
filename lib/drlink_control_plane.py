@@ -674,6 +674,18 @@ class ControlPlane:
         )
         return int(cursor.rowcount or 0)
 
+    def terminalize_restored_remote_service_requests(self) -> int:
+        """Requests still PENDING in a restored database were never applied against it.
+
+        Replaying them would resurrect stale operator intent, so they end as
+        FAILED/RESTORED and the operator sets them again.
+        """
+        changed = self.conn.execute(
+            "UPDATE managed_remote_service_requests SET status='FAILED', reason='RESTORED', "
+            "completed_at=? WHERE status='PENDING'", (utc_now_iso(),)).rowcount
+        self.conn.commit()
+        return changed
+
     def advance_restored_revision(self, previous_revision: int) -> int:
         """Restore data, never a reusable optimistic-concurrency token.
 
@@ -7270,6 +7282,7 @@ class ControlPlane:
         try:
             self._restore_db_only(src)
             self.advance_restored_revision(previous_revision)
+            self.terminalize_restored_remote_service_requests()
             if self._forced_restore_failure():
                 raise ControlPlaneError("simulated restore activation failure")
             self.compile_runtime()
