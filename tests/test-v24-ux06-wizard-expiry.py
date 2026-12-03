@@ -45,6 +45,7 @@ def _capture_review(runner):
             mock.patch.object(wiz, "_select_service", side_effect=lambda *a, **k: (count("ssh"))()), \
             mock.patch.object(wiz, "_ask_yes_no", side_effect=lambda *a, **k: (count(True))()), \
             mock.patch.object(wiz, "_ask_choice", side_effect=lambda *a, **k: (count("whitelist"))()), \
+            mock.patch.object(wiz, "_ask_expires", side_effect=lambda *a, **k: seen.__setitem__("expires_asked", seen.get("expires_asked", 0) + 1) or ""), \
             mock.patch.object(wiz, "_io", return_value=wiz.ScriptedIO([])), \
             mock.patch.object(rx, "utcnow", return_value=T0):
         with mock.patch("sys.stdout"):
@@ -82,6 +83,11 @@ class WizardExpiryReview(unittest.TestCase):
         self.assertIn("1d 0h 0m remaining", text)
         self.assertIn("already admitted", text)
         self.assertIn("expires 24h", text)  # the existing one-shot grammar, not a new command
+
+    def test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry(self):
+        # Enter keeps the stored expiry; a rule without one is not asked (create stays unchanged).
+        self.assertEqual(self._review("temp").get("expires_asked"), 1)
+        self.assertIsNone(self._review("perm").get("expires_asked"))
 
     def test_review_shows_permanent_for_a_rule_without_expiry(self):
         text = "\n".join(self._review("perm")["lines"])

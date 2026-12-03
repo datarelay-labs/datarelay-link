@@ -7,13 +7,14 @@ Inline Object drafts are part of the same Change Plan as the parent Wizard.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from drlink_control_db import ControlPlaneError
+from drlink_control_db import ControlPlaneError, NoOpMutation
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
 
@@ -389,6 +390,33 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
         plane._batch_results = []
 
 
+def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,
+                   apply_fn: Callable[[], Any], roots=None) -> Any:
+    """One atomic Change Plan for a Wizard Apply; an unchanged Apply writes no revision (F-09).
+
+    The inline drafts and the primary write share one transaction. When no draft is applied
+    and the primary write reports that the stored definition is already current, the
+    transaction is rolled back with the control plane's own no-op signal, so a re-confirmed
+    unchanged Object or Group leaves the revision, audit and runtime untouched.
+    """
+    unchanged: dict = {}
+
+    def writer():
+        result = _apply_inline_then(plane, session, apply_fn, roots=roots)
+        drafts = session.inline if roots is None else _reachable_drafts(session, roots)
+        if not drafts and isinstance(result, dict) and result.get("operation") in ("noop", "no_change"):
+            unchanged["result"] = result
+            raise NoOpMutation("%s already current" % command)
+        return result
+
+    try:
+        return plane._mutate(command, summary, writer)
+    except NoOpMutation:
+        if "result" not in unchanged:
+            raise
+        return unchanged["result"]
+
+
 def _taken_names(plane, session: WizardSession, *, network: bool, extra=()) -> set[str]:
     """Names an inline create must not reuse: stored objects/groups and drafts of this Wizard."""
     kinds = ("network-object", "network-group") if network else ("service-object", "service-group")
@@ -464,6 +492,51 @@ def _inline_network_group(io: WizardIO, plane: ControlPlane, session: WizardSess
     return name
 
 
+SUPPORTED_ACCESS_SERVICE_TYPES = ("tcp", "fixed-tcp")
+
+
+def _supported_service_object_names(plane) -> list[str]:
+    """Service Objects Remote Access, Internet Access and Remote Services accept.
+
+    Only TCP and Fixed TCP qualify. The effective type is the synchronized Server
+    definition when one exists (it takes precedence over a local copy on an Agent),
+    otherwise the local definition.
+    """
+    types = {str(r["name"]): str(r["type"] or "").lower()
+             for r in plane.conn.execute("SELECT name, type FROM service_objects")}
+    for row in plane.conn.execute(
+        "SELECT name, payload FROM agent_object_catalog WHERE kind = 'service-object'"
+    ):
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for local in [n for n in types if n.casefold() == str(row["name"]).casefold()]:
+            del types[local]
+        types[str(row["name"])] = str(payload.get("type") or "").lower()
+    return sorted(n for n, t in types.items() if t in SUPPORTED_ACCESS_SERVICE_TYPES)
+
+
+def _supported_service_group_names(plane) -> list[str]:
+    """Service Groups whose every member is a supported (TCP / Fixed TCP) Service Object."""
+    supported = {n.casefold() for n in _supported_service_object_names(plane)}
+    groups = []
+    for grp in plane.conn.execute("SELECT id, name FROM service_groups ORDER BY name"):
+        members = [
+            str(r["name"]).casefold()
+            for r in plane.conn.execute(
+                "SELECT s.name FROM service_group_members m "
+                "JOIN service_objects s ON s.id = m.service_object_id WHERE m.group_id = ?",
+                (grp["id"],),
+            )
+        ]
+        if members and all(m in supported for m in members):
+            groups.append(str(grp["name"]))
+    return groups
+
+
 def _inline_service_object(
     io: WizardIO,
     session: WizardSession,
@@ -489,12 +562,19 @@ def _inline_service_object(
     return name
 
 
-def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSession) -> str:
+def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSession,
+                          *, supported_only: bool = False) -> str:
     name = _ask_text(
         io, "Service Group name",
         validate=_new_name_validator(_taken_names(plane, session, network=False), "Service Object"),
     )
-    existing = [r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
+    if supported_only:
+        # A Group used by Remote/Internet Access may only hold TCP / Fixed TCP members.
+        existing = _supported_service_object_names(plane)
+        create_types = SUPPORTED_ACCESS_SERVICE_TYPES
+    else:
+        existing = [r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
+        create_types = ("tcp", "udp", "fixed-tcp")
     existing += [d.name for d in session.inline if d.kind == "service-object"]
     members: list[str] = []
     while True:
@@ -507,7 +587,7 @@ def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSess
         if choice == "(done)":
             break
         if choice.startswith("+create:"):
-            members.append(_inline_service_object(io, session, plane=plane))
+            members.append(_inline_service_object(io, session, types=create_types, plane=plane))
         else:
             members.append(choice)
         if not _ask_yes_no(io, "Add another member?", default=False):
@@ -664,10 +744,12 @@ def run_network_object_wizard(plane: ControlPlane, name: str) -> int:
                     plane, name, type=typ, value=value, oneshot=True
                 )
 
-            result = plane._mutate(
+            result = _wizard_mutate(
+                plane,
                 "set network-object %s" % name,
                 "wizard network object",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                session,
+                apply_fn,
             )
             sys.stdout.write("Network Object %s: %s\n" % (result.get("operation", "set"), name))
             return 0
@@ -689,17 +771,13 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
                     io,
                     "Members",
                     available + (["(done)"] if members else []),
-                    allow_create=[
-                        ("network-object", "+ Create Network Object"),
-                        ("network-group", "+ Create Network Group"),
-                    ],
+                    # A Network Group holds Network Objects only (F-07).
+                    allow_create=[("network-object", "+ Create Network Object")],
                 )
                 if choice == "(done)":
                     break
                 if choice == "+create:network-object":
                     members.append(_inline_network_object(io, session, plane))
-                elif choice == "+create:network-group":
-                    members.append(_inline_network_group(io, plane, session))
                 else:
                     members.append(choice)
                 if not _ask_yes_no(io, "Add another member?", default=len(members) == 0):
@@ -717,10 +795,12 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
             def apply_fn():
                 return v24.set_network_group(plane, name, members=members, oneshot=True)
 
-            plane._mutate(
+            _wizard_mutate(
+                plane,
                 "set network-group %s" % name,
                 "wizard network group",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                session,
+                apply_fn,
             )
             sys.stdout.write("Network Group set: %s\n" % name)
             return 0
@@ -859,10 +939,12 @@ def run_service_group_wizard(plane: ControlPlane, name: str) -> int:
             def apply_fn():
                 return v24.set_service_group(plane, name, members=members, oneshot=True)
 
-            plane._mutate(
+            _wizard_mutate(
+                plane,
                 "set service-group %s" % name,
                 "wizard service group",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                session,
+                apply_fn,
             )
             sys.stdout.write("Service Group set: %s\n" % name)
             return 0
@@ -934,10 +1016,12 @@ def run_permission_group_wizard(plane: ControlPlane, name: str) -> int:
             def apply_fn():
                 return v24.set_permission_group(plane, name, members=members, oneshot=True)
 
-            plane._mutate(
+            _wizard_mutate(
+                plane,
                 "set permission-group %s" % name,
                 "wizard permission group",
-                lambda: _apply_inline_then(plane, session, apply_fn),
+                session,
+                apply_fn,
             )
             sys.stdout.write("Permission Group set: %s\n" % name)
             return 0
@@ -981,8 +1065,9 @@ def _select_network_selector(
 
 
 def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession) -> str:
-    options = [r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
-    options += [r["name"] for r in plane.conn.execute("SELECT name FROM service_groups ORDER BY name")]
+    # Only what Apply accepts: TCP / Fixed TCP objects and Groups made of them (never UDP).
+    options = _supported_service_object_names(plane)
+    options += _supported_service_group_names(plane)
     options += [d.name for d in session.inline if d.kind in ("service-object", "service-group")]
     # Built-in presets referenced by one-shot tests
     for builtin in ("ssh", "http", "https", "postgres"):
@@ -998,9 +1083,9 @@ def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession) -
         ],
     )
     if choice == "+create:service-object":
-        return _inline_service_object(io, session, plane=plane)
+        return _inline_service_object(io, session, types=SUPPORTED_ACCESS_SERVICE_TYPES, plane=plane)
     if choice == "+create:service-group":
-        return _inline_service_group(io, plane, session)
+        return _inline_service_group(io, plane, session, supported_only=True)
     return choice
 
 
@@ -1761,14 +1846,8 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     else "Use this-host or type a host name or IP address."
                 ),
             )
-            svc_options = [
-                r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")
-            ]
-            for row in plane.conn.execute(
-                "SELECT name FROM agent_object_catalog WHERE kind = 'service-object' ORDER BY name"
-            ):
-                if row["name"] not in svc_options:
-                    svc_options.append(row["name"])
+            # TCP / Fixed TCP only, judged by the effective type (Server definition first).
+            svc_options = _supported_service_object_names(plane)
             service = _ask_choice(
                 io,
                 "Service Object",
@@ -1783,7 +1862,11 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     io,
                     session,
                     types=("tcp", "fixed-tcp"),
-                    existing=tuple(svc_options),
+                    existing=tuple(svc_options) + tuple(
+                        r["name"] for r in plane.conn.execute(
+                            "SELECT name FROM service_objects UNION "
+                            "SELECT name FROM agent_object_catalog WHERE kind = 'service-object'")),
+                    plane=plane,
                 )
             enabled = _ask_yes_no(
                 io,

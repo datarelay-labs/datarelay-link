@@ -367,6 +367,8 @@ python3 tests/test-v24-bootstrap-catalog-convergence.py
 python3 tests/test-v24-managed-host-policy.py
 python3 tests/test-v24-ux02-remote-service-wizard.py
 python3 tests/test-v24-managed-remote-service-wizard.py
+python3 tests/test-v24-wizard-supported-service-choices.py
+python3 tests/test-v24-wizard-group-and-noop.py
 python3 tests/test-v24-ux03-service-diagnosis.py
 python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
 python3 tests/test-v24-ux06-rule-expiry.py
