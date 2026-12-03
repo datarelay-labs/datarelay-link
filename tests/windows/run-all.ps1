@@ -51,6 +51,7 @@ $tests = @(
     'test-v24-binding-uniqueness.ps1',
     'test-v24-managed-remote-service-requests.ps1',
     'test-v24-lifecycle-sync-pending-delete.ps1',
+    'test-v24-bundle-partial-rollback.ps1',
     'test-v24-managed-lifecycle-wire.ps1',
     'test-v24-bundle-yaml-indentation.ps1',
     'test-v24-bundle-schema-parity.ps1',

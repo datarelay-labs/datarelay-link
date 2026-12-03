@@ -1281,6 +1281,9 @@ function Invoke-FrpV24AgentBundleApply {
     $applied = New-Object System.Collections.ArrayList
     try {
         foreach ($c in @($mutating | Where-Object { $_.op -eq 'DELETE' }) + @($mutating | Where-Object { $_.op -ne 'DELETE' })) {
+            # Register before applying: an operation that fails after it changed local state
+            # must be compensated too (the restore is idempotent for an untouched record).
+            [void]$applied.Add($c)
             if ($c.op -eq 'DELETE') {
                 Invoke-FrpV24UnsetRemoteService -Name ([string]$c.name) -NoConfirm -SkipRuntime -Quiet | Out-Null
             } else {
@@ -1294,7 +1297,6 @@ function Invoke-FrpV24AgentBundleApply {
                 }
                 Invoke-FrpV24SetRemoteService @args | Out-Null
             }
-            [void]$applied.Add($c)
         }
         Update-FrpV24Runtime
     } catch {
