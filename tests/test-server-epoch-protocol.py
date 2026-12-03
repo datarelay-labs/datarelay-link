@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +110,36 @@ class ServerEpochProtocol(unittest.TestCase):
             [{"id": queued["id"], "status": "FAILED", "reason": "APPLY_FAILED", "epoch": epoch}])
         self.assertEqual([o["disposition"] for o in outcomes], ["RECORDED"])
         self.assertEqual(tuple(self._row(queued["id"])[:2]), ("FAILED", "APPLY_FAILED"))
+
+    def test_epoch_rotation_at_ack_write_boundary_does_not_accept_old_receipt(self):
+        queued = self._queue()
+        epoch = v24.deliver_pending_remote_service_requests(self.server, MACHINE)[0]["epoch"]
+        original = self.server.operate
+        def interleave(command, summary, writer):
+            if command == "mgmt remote-service request acknowledgement":
+                v24.rotate_server_epoch(self.server)
+            return original(command, summary, writer)
+        with patch.object(self.server, "operate", side_effect=interleave):
+            outcome = v24.acknowledge_managed_remote_service_requests(
+                self.server, MACHINE, [{"id": queued["id"], "status": "FAILED",
+                    "reason": "APPLY_FAILED", "epoch": epoch}])
+        self.assertEqual(outcome[0]["disposition"], "STALE_EPOCH")
+        self.assertEqual(tuple(self._row(queued["id"])[:2]), ("PENDING", ""))
+        self.assertEqual(json.loads(self._row(queued["id"])[2])[0]["epoch"], epoch)
+
+    def test_dependency_edit_before_first_delivery_rejects_unexecuted_request(self):
+        queued = self._queue()
+        v24.set_service_object(self.server, "https", type="tcp", port=8443, oneshot=True)
+        before = self.server.current_revision()
+        self.assertEqual(v24.deliver_pending_remote_service_requests(self.server, MACHINE), [])
+        self.assertEqual(tuple(self._row(queued["id"])[:2]), ("FAILED", "CONFLICT"))
+        self.assertEqual(self.server.current_revision(), before)
+
+    def test_unrelated_configuration_edit_does_not_invalidate_delivery(self):
+        queued = self._queue()
+        v24.set_service_object(self.server, "unrelated", type="tcp", port=8443, oneshot=True)
+        self.assertEqual([r["id"] for r in
+            v24.deliver_pending_remote_service_requests(self.server, MACHINE)], [queued["id"]])
 
     def test_an_old_agent_without_an_epoch_keeps_the_legacy_behaviour(self):
         queued = self._queue()

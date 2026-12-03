@@ -167,14 +167,30 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         with self.assertRaises(ControlPlaneError):
             v24.queue_managed_remote_service(self.server, MACHINE, 'conflict',
                                             destination='this-host', service='ssh', enabled=True)
+        # Receive the request before the local edit to exercise the Agent's
+        # independent conflict guard; earlier edits are rejected at delivery.
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual(len(requests), 1)
         v24.set_remote_service_agent(self.agent, 'conflict', destination='this-host',
                                     service='ssh', enabled=True, oneshot=True, root=self.agent_tmp)
-        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
         result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
         self.assertEqual(result['results'][0]['status'], 'FAILED')
         self.assertEqual(self._server_pub('conflict')['target_port'], 22)
         self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'FAILED')
         self.assertEqual(request['status'], 'PENDING')
+
+    def test_conflict_before_delivery_is_rejected_without_agent_mutation(self):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, 'early-conflict',
+            destination='this-host', service='https', enabled=True)
+        v24.set_remote_service_agent(self.agent, 'early-conflict', destination='this-host',
+            service='ssh', enabled=True, oneshot=True, root=self.agent_tmp)
+        revision = self.server.current_revision()
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertEqual(response['remote_service_requests'], [])
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']), (queued['id'], 'FAILED', 'CONFLICT'))
+        self.assertEqual(self._server_pub('early-conflict')['target_port'], 22)
+        self.assertEqual(self.server.current_revision(), revision)
 
     def _apply_pending(self):
         requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']

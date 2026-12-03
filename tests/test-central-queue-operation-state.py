@@ -169,6 +169,28 @@ class CentralQueueOperationState(unittest.TestCase):
         self.assertEqual(v24.promote_activation_pending_requests(self.server, MACHINE), 1)
         self.assertEqual(tuple(self._row(promotable)), ("APPLIED", ""))
 
+    def test_promotion_rechecks_supersession_under_write_lock(self):
+        pending = self._insert(1, "superseded", "FAILED", "ACTIVATION_PENDING", operation="delete")
+        original = self.server.operate
+        def interleave(command, summary, writer):
+            if command == "mgmt remote-service request promotion":
+                self._queue("superseded", "ssh")
+            return original(command, summary, writer)
+        with patch.object(self.server, "operate", side_effect=interleave):
+            self.assertEqual(v24.promote_activation_pending_requests(self.server, MACHINE), 0)
+        self.assertEqual(self._row(pending)[0], "FAILED")
+        self.assertEqual(self._row(pending)[1], "SUPERSEDED")
+
+    def test_late_receipts_with_distinct_epochs_are_distinct_history(self):
+        queued = self._queue()
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, "central-https")
+        for epoch in ("old-one", "old-two", "old-one"):
+            v24.acknowledge_managed_remote_service_requests(self.server, MACHINE,
+                [{"id": queued["id"], "status": "APPLIED", "reason": "", "epoch": epoch}])
+        history = json.loads(self.server.conn.execute(
+            "SELECT agent_history FROM managed_remote_service_requests WHERE id=?", (queued["id"],)).fetchone()[0])
+        self.assertEqual([r["epoch"] for r in history], ["old-one", "old-two"])
+
     # Acknowledgements are never dropped silently.
     def test_receipt_for_a_request_that_is_no_longer_pending_reports_its_disposition(self):
         queued = self._queue()

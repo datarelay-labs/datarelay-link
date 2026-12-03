@@ -7,6 +7,7 @@ registered here (rule S1 of tools/structure_lint.py).
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Optional
 
@@ -26,6 +27,7 @@ REQUEST_EDGES = frozenset({
     ("PENDING", "*", "APPLIED"),
     ("PENDING", "*", "FAILED"),
     ("FAILED", "ACTIVATION_PENDING", "APPLIED"),
+    ("FAILED", "ACTIVATION_PENDING", "FAILED"),
 })
 
 # Agent-side receipt of a request: written STARTED before applying, then final once.
@@ -54,7 +56,8 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     """Move one row from `frm` to `to`; raise unless exactly that row was in `frm`."""
     if table not in EDGES:
         raise IllegalTransition("No transition table is registered for %s." % table)
-    if not is_legal(table, frm, frm_reason, to):
+    if (not is_legal(table, frm, frm_reason, to)
+            or (frm == to and reason != "SUPERSEDED")):
         raise IllegalTransition(
             "%s: %s%s -> %s is not a legal transition." % (
                 table, frm, "/" + frm_reason if frm_reason else "", to))
@@ -84,3 +87,13 @@ def record_managed_request_effect(conn: sqlite3.Connection, request_id: str) -> 
         "WHERE id=? AND status='PENDING'", (utc_now_iso(), request_id)).rowcount
     if changed != 1:
         raise TransitionLost("Managed Remote Service request changed during publication.")
+
+def append_managed_request_history(conn: sqlite3.Connection, request_id: str, history: list) -> None:
+    """Store receipt evidence under the same lock used to read its previous history."""
+    if not conn.in_transaction:
+        raise IllegalTransition("Managed request history requires a write transaction.")
+    changed = conn.execute(
+        "UPDATE managed_remote_service_requests SET agent_history=? WHERE id=?",
+        (json.dumps(history, separators=(",", ":")), request_id)).rowcount
+    if changed != 1:
+        raise TransitionLost("Managed request history target disappeared.")
