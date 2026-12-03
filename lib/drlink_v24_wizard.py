@@ -1855,14 +1855,23 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                             before=existing or {})
     try:
         while True:
+            session.inline.clear()
             destination = _ask_text(io, "Destination (this-host or Network Object)",
                                     default=session.draft.get("destination") or
                                     (existing or {}).get("destination") or "this-host")
             services = [r["name"] for r in plane.conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
-            if not services:
-                raise ControlPlaneError("No TCP Service Object. Use set service-object <NAME> first.")
-            service = _ask_choice(io, "Service Object", services)
+            service = _ask_choice(
+                io, "Service Object", services,
+                allow_create=[("service-object", "+ Create Service Object")])
+            if service == "+create:service-object":
+                # Same inline creation as the local wizard: TCP / Fixed TCP only, never shadowing
+                # any existing Service Object name. The draft is committed only together with the
+                # queued request in one Change Plan, so Cancel or a refused request leaves nothing.
+                service = _inline_service_object(
+                    io, session, types=("tcp", "fixed-tcp"),
+                    existing=tuple(r["name"] for r in plane.conn.execute("SELECT name FROM service_objects")),
+                    plane=plane)
             enabled = _ask_yes_no(
                 io,
                 "Enabled",
@@ -1886,9 +1895,19 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 return 0
             if action == "edit":
                 continue
-            result = v24.queue_managed_remote_service(
-                plane, client["id"], name, destination=destination, service=service,
-                enabled=enabled, expected_definition=existing)
+            def queue():
+                return v24.queue_managed_remote_service(
+                    plane, client["id"], name, destination=destination, service=service,
+                    enabled=enabled, expected_definition=existing)
+
+            if session.inline:
+                # One Change Plan: the draft Service Object(s) and the queued request commit
+                # together or not at all (a refused request never leaves a stray object).
+                result = plane._mutate(
+                    "set managed-host remote-service request", "Queue Managed Host Remote Service",
+                    lambda: _apply_inline_then(plane, session, queue))
+            else:
+                result = queue()
             sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n" % result["id"])
             return 0
     except (WizardCancelled, KeyboardInterrupt, EOFError):
