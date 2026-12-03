@@ -6897,8 +6897,11 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                 "operation": "queue-delete" if delete else "queue-set",
                 "after": "host %s Remote Service %s pending Agent application" % (client_id, name)}
 
+    # The revision advances with this commit, so the runtime generation must
+    # advance with it (compiled before commit) or live traffic fails closed
+    # with GENERATION_MISMATCH.
     return plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
-                         write, compile_runtime=False)
+                         write)
 
 
 def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> None:
@@ -6966,8 +6969,9 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
             return {"entity": {"type": "managed-remote-service-request", "id": rid, "name": row["name"]},
                     "operation": "acknowledge", "after": status + (" " + reason if reason else "")}
 
+        # Same rule as queueing: keep the generation coherent with the new revision.
         plane._mutate("mgmt remote-service request acknowledgement", "Agent Remote Service request result",
-                      write, compile_runtime=False)
+                      write)
 
 
 def apply_managed_remote_service_requests(plane, requests: list, *, root: Optional[str] = None) -> dict:

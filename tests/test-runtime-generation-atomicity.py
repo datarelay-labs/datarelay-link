@@ -72,6 +72,31 @@ class GenerationAtomicity(unittest.TestCase):
                 observer.close()
                 plane.close()
 
+    def test_managed_remote_service_request_queue_and_ack_keep_generation_coherent(self):
+        # Queueing and acknowledging a Server-managed Remote Service request
+        # advance the Server revision.  Live traffic fails closed with
+        # GENERATION_MISMATCH unless the runtime generation advances with it.
+        machine = 'aabbccddeeff00112233445566778899'
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'DRLINK_SKIP_ACTIVATION': '0'}):
+            plane = ControlPlane(root)
+            try:
+                v24.ensure_v2_schema(plane.conn)
+                v24.set_service_object(plane, 'https', type='tcp', port=443, oneshot=True)
+                plane.upsert_client(machine, label='gen-host', hostname='gen-host')
+                plane.compile_runtime()
+                self.assertFalse(plane.status()['mismatch'])
+                queued = v24.queue_managed_remote_service(
+                    plane, machine, 'gen-check', destination='this-host', service='https', enabled=True)
+                after_queue = plane.status()
+                self.assertFalse(after_queue['mismatch'], after_queue)
+                v24.acknowledge_managed_remote_service_requests(
+                    plane, machine, [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CONFLICT'}])
+                after_ack = plane.status()
+                self.assertFalse(after_ack['mismatch'], after_ack)
+                self.assertEqual(after_ack['revision'], plane.current_revision())
+            finally:
+                plane.close()
+
     def test_status_is_pinned_across_a_concurrent_healthy_commit(self):
         with tempfile.TemporaryDirectory() as root:
             writer = ControlPlane(root)
