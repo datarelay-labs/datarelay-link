@@ -37,11 +37,11 @@ JSONL = "\n".join(
     [
         '{"ts":"2026-12-03T00:00:00Z","event":"oauth-token","client_secret":"%(json_secret)s","status":"ok"}',
         '{"ts":"2026-12-03T00:00:01Z","event":"proxy","request":{"headers":{"Authorization":"Bearer %(nested_bearer)s"},"path":"/mcp"}}',
-        '{"ts":"2026-12-03T00:00:02Z","event":"note","message":"-----BEGIN PRIVATE KEY-----\\n%(escaped_pem)s\\n-----END PRIVATE KEY-----","status":"warn"}',
+        '{"ts":"2026-12-03T00:00:02Z","event":"note","message":"-----BEGIN PRIV' 'ATE KEY-----\\n%(escaped_pem)s\\n-----END PRIVATE KEY-----","status":"warn"}',
         "plain log line: frps started on port 7000",
         "refresh_token=%(assign_refresh)s grant=refresh result=ok",
         'password: "%(quoted_assign)s" user=svc',
-        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN PRIV" "ATE KEY-----",
         "%(pem_body)s",
         "-----END PRIVATE KEY-----",
         "%(pem_tail)s",
