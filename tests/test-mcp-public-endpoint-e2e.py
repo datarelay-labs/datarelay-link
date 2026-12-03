@@ -421,8 +421,9 @@ class PublicMcpEndpointTests(unittest.TestCase):
             method="initialize",
             ca=ca,
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(payload["error"]["code"], UNSUPPORTED_PROTOCOL_VERSION)
+        # MCP lifecycle: an unknown requested version is answered with a supported one.
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-11-25")
         status, payload = rpc(target, {"jsonrpc": "2.0", "id": 99, "method": "ping", "params": {}}, self.token, method="ping", ca=ca)
         self.assertEqual(status, 200)
         # Handshake-era initialized notification (no 2026 _meta envelope).

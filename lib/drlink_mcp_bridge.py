@@ -613,7 +613,9 @@ def _negotiate_handshake_version(requested: Optional[str]) -> Optional[str]:
         return LATEST_HANDSHAKE_VERSION
     if requested in HANDSHAKE_PROTOCOL_VERSIONS:
         return requested
-    return None
+    # MCP lifecycle: when the requested version is not supported the server answers with a
+    # version it does support (the latest) and the client decides whether to continue.
+    return LATEST_HANDSHAKE_VERSION
 
 class SharedRateLimiter:
     """Per-source request budgets shared by the Bridge worker processes (AUD-21 D7).
@@ -1011,17 +1013,6 @@ class MCPBridge:
                     % MCP_PROTOCOL_VERSION,
                     {
                         "supported": [LATEST_HANDSHAKE_VERSION],
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            if classic and not _is_handshake_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
                         "modern": [MCP_PROTOCOL_VERSION],
                         "requested": classic,
                     },

@@ -98,6 +98,11 @@ BACKUP_REQUIRED_TABLES = (
     "published_services",
 )
 OAUTH_UNBOUND_PRINCIPAL = "__oauth_unbound__"
+OAUTH_REDIRECT_BLOCKED_SCHEMES = frozenset((
+    "javascript", "data", "file", "vbscript", "blob", "about", "ftp", "ftps", "ws", "wss",
+    "mailto", "tel", "sms", "http", "https",
+))
+
 OAUTH_ACCESS_TTL = 3600
 OAUTH_REFRESH_TTL = 30 * 24 * 3600
 OAUTH_PENDING_TTL = 600
@@ -4327,10 +4332,51 @@ class ControlPlane:
             if not self._oauth_loopback_http_host(host):
                 raise ControlPlaneError("OAuth redirect URI must be https or loopback http")
             return text
-        raise ControlPlaneError("OAuth redirect URI must be https or loopback http")
+        # RFC 8252 section 7.1: a native app may use a private-use URI scheme (Cursor registers
+        # cursor://...). Matching stays exact; PKCE S256 and operator approval still gate the code.
+        if (
+            scheme
+            and scheme not in OAUTH_REDIRECT_BLOCKED_SCHEMES
+            and re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme)
+            and not any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text)
+            and parsed.username is None
+            and parsed.password is None
+            and text[len(scheme) + 1:].lstrip("/")
+        ):
+            return text
+        raise ControlPlaneError("OAuth redirect URI must be https, loopback http or a private-use scheme")
 
     def _redirect_uris_list(self, raw: str) -> list[str]:
         return [p for p in str(raw or "").split("\n") if p]
+
+    def _redirect_uri_registered(self, requested: str, registered: list[str]) -> bool:
+        """Registered-redirect match (OAuth 2.1 exact match + RFC 8252 section 7.3).
+
+        A native client's loopback redirect (``http`` to 127.0.0.0/8, ``::1`` or localhost) is
+        matched on scheme, host, path and query only: the port is chosen at request time, so any
+        port is accepted. Everything else, including every https redirect, stays an exact match.
+        """
+        if requested in registered:
+            return True
+        from urllib.parse import urlparse
+
+        try:
+            req = urlparse(requested)
+            if req.scheme != "http" or not self._oauth_loopback_http_host(req.hostname or ""):
+                return False
+            for item in registered:
+                reg = urlparse(item)
+                if (
+                    reg.scheme == "http"
+                    and (reg.hostname or "").lower() == (req.hostname or "").lower()
+                    and reg.path == req.path
+                    and reg.query == req.query
+                    and reg.params == req.params
+                ):
+                    return True
+        except ValueError:
+            return False
+        return False
 
     def _lookup_oauth_client(self, client_id: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -4612,7 +4658,7 @@ class ControlPlane:
         static = self._lookup_oauth_client(client_id)
         if static is not None:
             allowed = self._redirect_uris_list(static["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             principal = self.conn.execute(
                 "SELECT * FROM ai_principals WHERE id = ? AND enabled = 1", (static["principal_id"],)
@@ -4631,7 +4677,7 @@ class ControlPlane:
         dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             return {
                 "client_id": client_id,
@@ -4649,7 +4695,7 @@ class ControlPlane:
             if not isinstance(redirects, list):
                 raise ControlPlaneError("CIMD redirect_uris must be a list")
             allowed = [self._validate_oauth_redirect_uri(str(x)) for x in redirects]
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             now = utc_now_iso()
             cimd_scope = str(doc.get("scope") or "drlink.ai offline_access").strip()
