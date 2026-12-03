@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import io
+import json
 import ssl
 import urllib.error
 import tempfile
@@ -144,6 +145,57 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertIsNone(self._server_pub('cancel-before-publish'))
         self.assertIsNone(self.agent.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name='cancel-before-publish'").fetchone())
+
+    def test_cancel_during_runtime_apply_preserves_committed_effect_and_result(self):
+        import drlink_v24_runtime as runtime
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-after-effect', destination='this-host',
+            service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = runtime.apply_agent_runtime
+        cancelled = []
+
+        def cancel_after_publication(*args, **kwargs):
+            if not cancelled:
+                effect = self.server.conn.execute(
+                    "SELECT effect_applied_at FROM managed_remote_service_requests WHERE id=?",
+                    (queued["id"],)).fetchone()[0]
+                self.assertTrue(effect)
+                outcome = v24.cancel_managed_remote_service_request(
+                    self.server, MACHINE, 'cancel-after-effect')
+                self.assertEqual(outcome["status"], "PENDING")
+                cancelled.append(outcome)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(runtime, "apply_agent_runtime", side_effect=cancel_after_publication):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual((result["results"][0]["status"], result["results"][0]["reason"]), ("APPLIED", ""))
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row["id"], row["status"], row["reason"]), (queued["id"], "APPLIED", ""))
+        self.assertTrue(row["cancel_requested"])
+        self.assertEqual(self._server_pub('cancel-after-effect')["status"], "HEALTHY")
+
+    def test_cancelled_receipt_cannot_claim_no_effect_after_server_publication(self):
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-contradiction', destination='this-host',
+            service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        # Preserve the successful publication but lose the receipt delivery.
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', return_value={}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, 'cancel-contradiction')
+        receipt = dict(result['results'][0], status='FAILED', reason='CANCELLED')
+        v24.acknowledge_managed_remote_service_requests(self.server, MACHINE, [receipt])
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('FAILED', 'CANCEL_AFTER_EFFECT'))
+        self.assertEqual(self._server_pub('cancel-contradiction')['status'], 'HEALTHY')
+        self.assertIn('verify', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, row).lower())
+        history = self.server.conn.execute(
+            "SELECT agent_history FROM managed_remote_service_requests WHERE id=?", (queued['id'],)).fetchone()[0]
+        self.assertEqual(json.loads(history)[-1]['reason'], 'CANCELLED')
 
     def test_reference_edit_after_delivery_blocks_stale_request(self):
         v24.queue_managed_remote_service(self.server, MACHINE, 'stale-ref',

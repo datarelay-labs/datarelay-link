@@ -7011,6 +7011,9 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
         return "The Server was restored from a backup before this request completed. Set it again."
     if reason == "CANCELLED":
         return "The Server operator cancelled this request before the Agent applied it."
+    if reason == "CANCEL_AFTER_EFFECT":
+        return ("The Agent reported cancellation after a Server publication change. "
+                "Verify the Remote Service and reconcile its runtime before retrying.")
     desired = request.get("desired") or {}
     destination, service = desired.get("destination"), desired.get("service")
     if request.get("operation") == "set" and destination and service:
@@ -7482,6 +7485,10 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
                     status, reason = "FAILED", "PUBLICATION_MISMATCH"
                 elif not _managed_request_runtime_verified(plane, client_id, row):
                     status, reason = "FAILED", "ACTIVATION_PENDING"
+            if status == "FAILED" and reason == "CANCELLED" and row["effect_applied_at"]:
+                # A committed publication cannot truthfully be reported as never applied.
+                _record_agent_history(plane, row, entity, result)
+                reason = "CANCEL_AFTER_EFFECT"
             _transitions.transition(plane.conn, "managed_remote_service_requests", rid,
                                     frm="PENDING", to=status, reason=reason, client_id=client_id)
             outcome["disposition"] = "RECORDED"
