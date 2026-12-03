@@ -255,6 +255,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_pending_managed_remote_service
 
 -- The Server epoch identifies one lifetime of the Server database. A restore rotates it, so a
 -- request id an Agent still holds from an earlier lifetime can be recognised and kept as history.
+CREATE TABLE IF NOT EXISTS managed_remote_service_agent_capabilities (
+  client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+  capabilities_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS server_epoch (
   id INTEGER PRIMARY KEY CHECK(id = 1),
   epoch TEXT NOT NULL
@@ -7022,6 +7027,42 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
                     "Edit that service, or run: unset managed-host %s remote-service %s"
                     % (destination, service, existing, client_id, existing))
     return ("The Agent rejected this request. On the Agent, run: show remote-service %s" % name)
+
+
+MANAGED_REQUEST_CAPABILITIES = ("ack_v1", "cancel_v1", "epoch_v1")
+
+
+def managed_request_capabilities(plane, client_id: str) -> list[str]:
+    row = plane.conn.execute(
+        "SELECT capabilities_json FROM managed_remote_service_agent_capabilities WHERE client_id=?",
+        (client_id,)).fetchone()
+    return json.loads(row[0]) if row else []
+
+
+def record_managed_request_capabilities(plane, client_id: str, advertised) -> list[str]:
+    """Record last authenticated protocol advertisement, never an authorization grant."""
+    if (not isinstance(advertised, list) or len(advertised) > 32
+            or any(not isinstance(c, str) or len(c) > 64 for c in advertised)):
+        raise ControlPlaneError("Invalid Remote Service protocol capabilities.")
+    negotiated = [c for c in MANAGED_REQUEST_CAPABILITIES if c in advertised]
+    if managed_request_capabilities(plane, client_id) == negotiated:
+        return negotiated
+
+    def writer():
+        if managed_request_capabilities(plane, client_id) == negotiated:
+            raise NoOpMutation("Remote Service capabilities unchanged")
+        plane.conn.execute(
+            "INSERT INTO managed_remote_service_agent_capabilities(client_id,capabilities_json) "
+            "VALUES(?,?) ON CONFLICT(client_id) DO UPDATE SET capabilities_json=excluded.capabilities_json",
+            (client_id, json.dumps(negotiated)))
+        return {"entity": {"type": "managed-host", "id": client_id},
+                "operation": "protocol-observed", "after": ",".join(negotiated) or "legacy"}
+
+    try:
+        plane.operate("mgmt remote-service capabilities", "Observe Agent protocol support", writer)
+    except NoOpMutation:
+        pass
+    return negotiated
 
 
 def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool = False) -> list[dict]:

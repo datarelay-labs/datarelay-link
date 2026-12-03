@@ -1476,7 +1476,7 @@ function Invoke-FrpAgentLifecycle {
     $uri = [Uri]$allocatorUrl
     $path = '/v1/agent-lifecycle'
     $url = ('{0}://{1}{2}' -f $uri.Scheme, $uri.Authority, $path)
-    $bodyObject = [ordered]@{ state = $State }
+    $bodyObject = [ordered]@{ state = $State; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1') }
     # Results of Server-managed Remote Service requests ride in the signed body.
     if (@($RemoteServiceResults).Count -gt 0) { $bodyObject['remote_service_results'] = @($RemoteServiceResults) }
     $body = Get-FrpCanonicalJson -Object $bodyObject
@@ -1503,6 +1503,17 @@ function Invoke-FrpAgentLifecycle {
     $expected = Get-FrpHmacHex -Secret (Read-FrpIdentityMac) -Message (Get-FrpCanonicalJson -Object $copy)
     if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
         throw 'ERROR: lifecycle response HMAC verification failed'
+    }
+    if (@($copy['remote_service_negotiated']) -contains 'epoch_v1') {
+        $epoch = $copy['server_epoch']
+        if ($epoch -isnot [string] -or -not $epoch -or -not $copy.Contains('remote_service_requests')) {
+            throw 'ERROR: missing negotiated lifecycle delivery epoch'
+        }
+        foreach ($request in @($copy['remote_service_requests'])) {
+            if ($request -isnot [System.Collections.IDictionary] -or $request['epoch'] -cne $epoch) {
+                throw 'ERROR: Remote Service delivery epoch does not match the authenticated response'
+            }
+        }
     }
     return $copy
 }

@@ -823,6 +823,12 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                         plane, client["id"], request)
                     if explanation:
                         sys.stdout.write("      %s\n" % explanation)
+            capabilities = v24.managed_request_capabilities(plane, client["id"])
+            if "epoch_v1" not in capabilities:
+                sys.stdout.write("\nLast reported protocol: legacy or unknown; epoch protection not guaranteed.\n")
+            else:
+                sys.stdout.write("\nLast reported protocol: %s (not proof of earlier deliveries).\n" %
+                                 ", ".join(capabilities))
             sys.stdout.write("\nNext: set managed-host %s remote-service <NAME>\n" % client["id"])
             return 0
         if view == "agent":

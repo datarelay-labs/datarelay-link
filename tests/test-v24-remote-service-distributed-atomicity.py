@@ -44,6 +44,36 @@ def _fixture_probe_tcp(host, port, timeout=0.2):
 
 
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
+    def test_lifecycle_negotiates_capabilities_and_discloses_legacy_agent(self):
+        import contextlib
+        import drlink_control_cli as cli
+        before = self.server.current_revision()
+        legacy = mgmt._request_json("POST", self.base_url + "/v1/agent-lifecycle",
+                                    {"state": "connected"}, root=self.agent_tmp)
+        self.assertEqual(legacy["remote_service_negotiated"], [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        self.assertIn("epoch protection not guaranteed", out.getvalue())
+        modern = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertEqual(set(modern["remote_service_negotiated"]), {"ack_v1", "cancel_v1", "epoch_v1"})
+        self.assertEqual(modern["server_epoch"], v24.current_server_epoch(self.server))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        self.assertIn("epoch_v1", out.getvalue())
+        self.assertEqual(self.server.current_revision(), before)
+
+    def test_negotiated_epoch_rejects_inconsistent_delivery_envelope(self):
+        from unittest import mock
+        response = {"remote_service_negotiated": ["epoch_v1"], "server_epoch": "current",
+                    "remote_service_requests": [{"epoch": "old"}]}
+        with mock.patch.object(mgmt, "_request_json", return_value=response):
+            with self.assertRaises(ControlPlaneError):
+                mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+
     def test_agent_receipt_echoes_the_epoch_the_request_was_delivered_in(self):
         # O9: the receipt names the Server epoch of the delivery, so the Server can recognise a
         # receipt that belongs to an earlier lifetime of its database.

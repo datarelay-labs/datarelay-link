@@ -29,9 +29,12 @@ try {
         return ($wire | ConvertTo-Json -Depth 8 -Compress)
     }
 
-    # Heartbeat without results keeps the exact legacy body.
+    # Additive request capabilities remain compatible with an older response.
     $hb = Invoke-FrpAgentLifecycle -State 'connected'
-    Assert-FrpEqual '{"state":"connected"}' $script:bodies[0] 'legacy heartbeat body is unchanged'
+    $advertised = $script:bodies[0] | ConvertFrom-Json
+    Assert-FrpEqual 'connected' $advertised.state 'legacy state field retained'
+    Assert-FrpEqual 3 @($advertised.remote_service_capabilities).Count 'advertise three capabilities'
+    Assert-FrpTrue ($advertised.remote_service_capabilities -contains 'epoch_v1') 'advertise epoch support'
     Assert-FrpEqual 1 @($hb['remote_service_requests']).Count 'verified response exposes the queued request'
     $req = @($hb['remote_service_requests'])[0]
     Assert-FrpTrue ($req -is [System.Collections.IDictionary]) 'production request shape is a dictionary'
@@ -56,6 +59,9 @@ try {
     try { Invoke-FrpAgentLifecycle -State 'connected' | Out-Null } catch { $rejected = $_.Exception.Message -match 'HMAC' }
     Assert-FrpTrue $rejected 'response with a mismatching HMAC is rejected'
 
+    # A negotiated envelope must carry matching epoch even with a valid HMAC.
+    $script:payload.remote_service_negotiated = @('epoch_v1')
+    $script:payload.server_epoch = 'different-epoch'
     # Dictionary-shaped request from the verified response applies end to end.
     function Invoke-FrpHttpsJson {
         param([string]$Method, [string]$Url, $Body, $Headers)
@@ -65,6 +71,10 @@ try {
         $wire['response_hmac'] = Get-FrpHmacHex -Secret 'macsecret' -Message (Get-FrpCanonicalJson -Object $script:payload)
         return ($wire | ConvertTo-Json -Depth 8 -Compress)
     }
+    $rejected = $false
+    try { Invoke-FrpAgentLifecycle -State 'connected' | Out-Null } catch { $rejected = $_.Exception.Message -match 'epoch' }
+    Assert-FrpTrue $rejected 'valid HMAC with inconsistent epoch is rejected'
+    $script:payload.server_epoch = 'e0a1b2c3d4e5f607'
     $script:map = [ordered]@{}
     function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
     function Invoke-FrpV24SetRemoteService {

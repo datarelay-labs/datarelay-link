@@ -850,10 +850,17 @@ def report_agent_lifecycle_on_server(
     lifecycle = str(state or "").strip().lower()
     if lifecycle not in ("connected", "disconnected"):
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
-    body = {"state": lifecycle}
+    body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES)}
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
-    return _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
+    response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
+    if "epoch_v1" in response.get("remote_service_negotiated", []):
+        epoch = response.get("server_epoch")
+        requests = response.get("remote_service_requests")
+        if (not isinstance(epoch, str) or not epoch or not isinstance(requests, list)
+                or any(not isinstance(r, dict) or r.get("epoch") != epoch for r in requests)):
+            raise MgmtSyncError("Remote Service delivery epoch does not match the authenticated response.")
+    return response
 
 
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
@@ -1917,7 +1924,10 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     # changes until the Agent executes the ordinary authenticated service API.
     requests = []
     acknowledgements = []
+    negotiated = []
     if state == "connected" and auth.client.get("mgmt_mac_key"):
+        negotiated = v24.record_managed_request_capabilities(
+            plane, machine_id, body.get("remote_service_capabilities", []))
         if "remote_service_results" in body:
             acknowledgements = v24.acknowledge_managed_remote_service_requests(
                 plane, machine_id, body["remote_service_results"])
@@ -1948,7 +1958,10 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         ),
         "remote_service_requests": requests,
         "remote_service_acks": acknowledgements,
-        "remote_service_capabilities": ["ack_v1", "cancel_v1", "epoch_v1"],
+        "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES),
+        "remote_service_negotiated": negotiated,
+        "server_epoch": (requests[0]["epoch"] if requests else v24.current_server_epoch(plane))
+                        if "epoch_v1" in negotiated else None,
     }
 
 
