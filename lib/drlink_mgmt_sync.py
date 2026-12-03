@@ -1858,7 +1858,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         if "remote_service_results" in body:
             v24.acknowledge_managed_remote_service_requests(plane, machine_id, body["remote_service_results"])
         v24.promote_activation_pending_requests(plane, machine_id)
-        requests = v24.managed_remote_service_requests(plane, machine_id, pending_only=True)
+        requests = v24.deliver_pending_remote_service_requests(plane, machine_id)
     elif "remote_service_results" in body:
         raise MgmtAuthError("Remote Service request receipts require enrolled authentication")
     # Presence can remain fresh while Server verification is lost during

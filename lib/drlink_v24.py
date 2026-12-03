@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import drlink_transitions as _transitions
 from drlink_control_db import ControlPlaneError, utc_now_iso
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
@@ -391,6 +392,13 @@ def resolve_permission_ref(plane_db, token: str) -> tuple[str, sqlite3.Row]:
     raise ControlPlaneError(cli_error("Permission '%s' was not found." % token))
 
 
+def _mark_legacy_requests_delivered(conn: sqlite3.Connection) -> int:
+    """Delivery was not tracked before: a request already pending may be at the Agent."""
+    return conn.execute(
+        "UPDATE managed_remote_service_requests SET delivered_at='LEGACY' WHERE status='PENDING'"
+    ).rowcount
+
+
 def ensure_v2_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(V2_SCHEMA_SQL)
     import drlink_rule_expiry
@@ -417,6 +425,12 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
         )
     if "enrollment_seed" not in agent_cols:
         conn.execute("ALTER TABLE agent_remote_services ADD COLUMN enrollment_seed INTEGER NOT NULL DEFAULT 0")
+    request_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(managed_remote_service_requests)")}
+    if "delivered_at" not in request_cols:
+        conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN delivered_at TEXT")
+        _mark_legacy_requests_delivered(conn)
+    if "cancel_requested_at" not in request_cols:
+        conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN cancel_requested_at TEXT")
     now = utc_now_iso()
     for plane in POLICY_PLANES:
         row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
@@ -6970,7 +6984,32 @@ def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool
              "operation": r["operation"], "desired": json.loads(r["desired_json"]),
              "expected": json.loads(r["expected_json"]), "status": r["status"],
              "reason": r["reason"], "created_at": r["created_at"],
-             "completed_at": r["completed_at"]} for r in rows]
+             "completed_at": r["completed_at"], "delivered": bool(r["delivered_at"]),
+             "cancel_requested": bool(r["cancel_requested_at"])} for r in rows]
+
+
+def deliver_pending_remote_service_requests(plane, client_id: str) -> list[dict]:
+    """Hand the pending requests to the Agent and record that they left the Server.
+
+    A delivered request may already be applying, so it can no longer be cancel-completed
+    (owner decision O1); the Agent also sees `cancel_requested` before it starts.
+    """
+    requests = managed_remote_service_requests(plane, client_id, pending_only=True)
+    fresh = [r["id"] for r in requests if not r["delivered"]]
+    if fresh:
+        def write():
+            now = utc_now_iso()
+            marked = 0
+            for request_id in fresh:
+                marked += plane.conn.execute(
+                    "UPDATE managed_remote_service_requests SET delivered_at=? "
+                    "WHERE id=? AND status='PENDING' AND delivered_at IS NULL",
+                    (now, request_id)).rowcount
+            return {"entity": {"type": "managed-remote-service-request", "id": ",".join(fresh)},
+                    "operation": "deliver", "after": "%d request(s) delivered" % marked}
+
+        plane.operate("mgmt remote-service request delivery", "Deliver Remote Service requests", write)
+    return requests
 
 
 _UNREVIEWED_REMOTE_SERVICE = object()
@@ -7080,21 +7119,32 @@ def cancel_managed_remote_service_request(plane, host: str, name: str) -> dict:
 
     def write():
         row = plane.conn.execute(
-            "SELECT id FROM managed_remote_service_requests "
+            "SELECT id, delivered_at FROM managed_remote_service_requests "
             "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",
             (client_id, name),
         ).fetchone()
         if row is None:
             raise ControlPlaneError("No pending Remote Service request for this host and name.")
-        plane.conn.execute(
-            "UPDATE managed_remote_service_requests SET status='FAILED', reason='CANCELLED', "
-            "completed_at=? WHERE id=? AND status='PENDING'", (utc_now_iso(), row["id"]))
-        return {"id": row["id"], "status": "FAILED", "reason": "CANCELLED",
-                "entity": {"type": "managed-remote-service-request", "id": row["id"], "name": name},
-                "operation": "cancel",
-                "after": "host %s Remote Service request %s cancelled" % (client_id, name)}
+        entity = {"type": "managed-remote-service-request", "id": row["id"], "name": name}
+        if row["delivered_at"] is None:
+            _transitions.transition(plane.conn, "managed_remote_service_requests", row["id"],
+                                    frm="PENDING", to="FAILED", reason="CANCELLED")
+            return {"id": row["id"], "status": "FAILED", "reason": "CANCELLED", "entity": entity,
+                    "operation": "cancel",
+                    "after": "host %s Remote Service request %s cancelled" % (client_id, name)}
+        # The Agent already holds this request and may be applying it: record the wish and let
+        # the Agent's receipt decide, instead of overwriting a result that is still to come.
+        marked = plane.conn.execute(
+            "UPDATE managed_remote_service_requests SET cancel_requested_at=COALESCE(cancel_requested_at,?) "
+            "WHERE id=? AND status='PENDING'", (utc_now_iso(), row["id"])).rowcount
+        if marked != 1:
+            raise _transitions.TransitionLost("Remote Service request changed; retry the cancel.")
+        return {"id": row["id"], "status": "PENDING", "cancel_requested": True, "entity": entity,
+                "operation": "cancel-requested",
+                "after": "host %s Remote Service request %s cancel requested; the Agent already "
+                         "received it and will report the result" % (client_id, name)}
 
-    return plane._mutate("cancel managed-host remote-service request",
+    return plane.operate("cancel managed-host remote-service request",
                          "Cancel Managed Host Remote Service request", write)
 
 
@@ -7132,17 +7182,19 @@ def _managed_request_publication_valid(plane, client_id: str, row) -> bool:
 
 
 def promote_activation_pending_requests(plane, client_id: str) -> int:
-    """Promote ACTIVATION_PENDING receipts once the Agent healed and Server evidence matches."""
+    """Promote ACTIVATION_PENDING receipts once the Agent healed and Server evidence matches.
+
+    Rows superseded by a newer request for the same name are excluded in SQL, so they can never
+    starve a promotable row behind a scan limit.
+    """
     promoted = 0
     for row in plane.conn.execute(
-        "SELECT * FROM managed_remote_service_requests WHERE client_id=? AND status='FAILED' "
-        "AND reason='ACTIVATION_PENDING' ORDER BY rowid LIMIT 8", (client_id,)
+        "SELECT r.* FROM managed_remote_service_requests r WHERE r.client_id=? AND r.status='FAILED' "
+        "AND r.reason='ACTIVATION_PENDING' AND NOT EXISTS ("
+        "SELECT 1 FROM managed_remote_service_requests n WHERE n.client_id=r.client_id "
+        "AND n.name=r.name COLLATE NOCASE AND n.rowid>r.rowid) ORDER BY r.rowid", (client_id,)
     ).fetchall():
-        newer = plane.conn.execute(
-            "SELECT 1 FROM managed_remote_service_requests WHERE client_id=? AND name=? COLLATE NOCASE "
-            "AND rowid > (SELECT rowid FROM managed_remote_service_requests WHERE id=?)",
-            (client_id, row["name"], row["id"])).fetchone()
-        if newer is not None or not _managed_request_publication_valid(plane, client_id, row):
+        if not _managed_request_publication_valid(plane, client_id, row):
             continue
         if row["operation"] == "set" and json.loads(row["desired_json"]).get("enabled"):
             verified = plane.conn.execute(
@@ -7154,22 +7206,28 @@ def promote_activation_pending_requests(plane, client_id: str) -> int:
                 continue
 
         def write(request_id=row["id"], name=row["name"]):
-            changed = plane.conn.execute(
-                "UPDATE managed_remote_service_requests SET status='APPLIED', reason='', completed_at=? "
-                "WHERE id=? AND status='FAILED' AND reason='ACTIVATION_PENDING'",
-                (utc_now_iso(), request_id)).rowcount
+            _transitions.transition(plane.conn, "managed_remote_service_requests", request_id,
+                                    frm="FAILED", frm_reason="ACTIVATION_PENDING", to="APPLIED")
             return {"entity": {"type": "managed-remote-service-request", "id": request_id, "name": name},
-                    "operation": "acknowledge", "after": "APPLIED"}
+                    "operation": "promote", "after": "APPLIED"}
 
-        plane._mutate("mgmt remote-service request promotion", "Agent Remote Service request result", write)
+        try:
+            plane.operate("mgmt remote-service request promotion", "Agent Remote Service request result", write)
+        except _transitions.TransitionLost:
+            continue  # another promoter or a cancel won the row; nothing to count
         promoted += 1
     return promoted
 
 
-def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> None:
-    """Accept only receipts for the authenticated host; verify Server publication evidence."""
+def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> list[dict]:
+    """Accept only receipts for the authenticated host; verify Server publication evidence.
+
+    Returns one disposition per receipt: RECORDED, or ALREADY_FINAL when the request had
+    already left PENDING (a contradicting late receipt is audited, never dropped silently).
+    """
     if not isinstance(results, list) or len(results) > 8:
         raise ControlPlaneError("Invalid Remote Service request receipts.")
+    outcomes = []
     for result in results:
         if not isinstance(result, dict) or result.get("status") not in ("APPLIED", "FAILED"):
             raise ControlPlaneError("Invalid Remote Service request receipt.")
@@ -7182,31 +7240,35 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
         ).fetchone()
         if row is None:
             raise ControlPlaneError("Unknown Remote Service request for this Managed Host.")
+        entity = {"type": "managed-remote-service-request", "id": rid, "name": row["name"]}
         if row["status"] != "PENDING":
+            if result["status"] != row["status"]:
+                plane.operate(
+                    "mgmt remote-service request receipt", "Late Remote Service request receipt",
+                    lambda: {"entity": entity, "operation": "receipt-after-final",
+                             "after": "receipt %s ignored; recorded %s %s" % (
+                                 result["status"], row["status"], row["reason"])})
+            outcomes.append({"id": rid, "disposition": "ALREADY_FINAL",
+                             "status": row["status"], "reason": row["reason"]})
             continue
 
         def write():
             status = result["status"]
             reason = str(result.get("reason") or "")
-            if reason not in ("", "CONFLICT", "INTERRUPTED", "APPLY_FAILED", "ACTIVATION_PENDING"):
+            if reason not in ("", "CONFLICT", "INTERRUPTED", "APPLY_FAILED", "ACTIVATION_PENDING", "CANCELLED"):
                 reason = "APPLY_FAILED"
             if status == "APPLIED":
                 valid = _managed_request_publication_valid(plane, client_id, row)
                 if not valid:
                     status, reason = "FAILED", "PUBLICATION_MISMATCH"
-            changed = plane.conn.execute(
-                "UPDATE managed_remote_service_requests SET status=?,reason=?,completed_at=? "
-                "WHERE id=? AND client_id=? AND status='PENDING'",
-                (status, reason, utc_now_iso(), rid, client_id),
-            ).rowcount
-            if changed != 1:
-                raise ControlPlaneError("Remote Service request changed; retry acknowledgement.")
-            return {"entity": {"type": "managed-remote-service-request", "id": rid, "name": row["name"]},
-                    "operation": "acknowledge", "after": status + (" " + reason if reason else "")}
+            _transitions.transition(plane.conn, "managed_remote_service_requests", rid,
+                                    frm="PENDING", to=status, reason=reason, client_id=client_id)
+            return {"entity": entity, "operation": "acknowledge",
+                    "after": status + (" " + reason if reason else "")}
 
-        # Same rule as queueing: keep the generation coherent with the new revision.
-        plane._mutate("mgmt remote-service request acknowledgement", "Agent Remote Service request result",
-                      write)
+        plane.operate("mgmt remote-service request acknowledgement", "Agent Remote Service request result", write)
+        outcomes.append({"id": rid, "disposition": "RECORDED"})
+    return outcomes
 
 
 def _recover_started_remote_service_request(plane, request: dict, name: str, operation: str) -> tuple:
@@ -7245,6 +7307,21 @@ def _recover_started_remote_service_request(plane, request: dict, name: str, ope
     return ("FAILED", "ACTIVATION_PENDING") if in_place else ("FAILED", "INTERRUPTED")
 
 
+def _write_agent_request_receipt(plane, rid: str, status: str, reason: str, *, insert: bool) -> None:
+    """Record an Agent receipt as an operation-state write (no Revision, own transaction)."""
+    def writer():
+        if insert:
+            plane.conn.execute(
+                "INSERT INTO agent_remote_service_request_receipts(id,status,reason) VALUES(?,?,?)",
+                (rid, status, reason))
+        else:
+            _transitions.transition(plane.conn, "agent_remote_service_request_receipts", rid,
+                                    frm="STARTED", to=status, reason=reason)
+        return {"entity": {"type": "remote_service_request_receipt", "id": rid},
+                "operation": "receipt", "after": status}
+    plane.operate("remote-service-request-receipt", rid, writer)
+
+
 def apply_managed_remote_service_requests(plane, requests: list, *, root: Optional[str] = None) -> dict:
     """Apply authenticated typed requests through the ordinary local Remote Service operations."""
     import drlink_mgmt_sync as mgmt
@@ -7281,10 +7358,18 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
             raise ControlPlaneError("Unsupported Remote Service request operation.")
         receipt = plane.conn.execute("SELECT status,reason FROM agent_remote_service_request_receipts WHERE id=?",
                                      (rid,)).fetchone()
+        stored_status = "STARTED"
         if receipt is not None:
             status, reason = receipt["status"], receipt["reason"]
+            stored_status = status
             if status == "STARTED":
                 status, reason = _recover_started_remote_service_request(plane, request, name, operation)
+        elif request.get("cancel_requested") is True:
+            # F-16: the Server cancelled after delivery. Nothing was started
+            # here, so record a final receipt and do not apply the request.
+            status, reason = "FAILED", "CANCELLED"
+            _write_agent_request_receipt(plane, rid, status, reason, insert=True)
+            stored_status = status
         else:
             current = plane.conn.execute(
                 "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
@@ -7293,9 +7378,7 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                 "destination": current["destination"], "service": current["service_object"],
                 "enabled": bool(current["enabled"]), "endpoint_port": current["endpoint_port"],
             }
-            plane.conn.execute("INSERT INTO agent_remote_service_request_receipts(id,status) VALUES(?,'STARTED')",
-                               (rid,))
-            plane.conn.commit()
+            _write_agent_request_receipt(plane, rid, "STARTED", "", insert=True)
             status, reason = "FAILED", "CONFLICT"
             activation_pending = False
             if current_def == request.get("expected") and not (current and current["delete_pending"]):
@@ -7327,9 +7410,8 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                 except Exception:
                     # Do not return raw exception text or arbitrary Agent data to the Server.
                     status, reason = "FAILED", "APPLY_FAILED"
-        plane.conn.execute("UPDATE agent_remote_service_request_receipts SET status=?,reason=? WHERE id=?",
-                           (status, reason, rid))
-        plane.conn.commit()
+        if stored_status == "STARTED" and status != "STARTED":
+            _write_agent_request_receipt(plane, rid, status, reason, insert=False)
         results.append({"id": rid, "status": status, "reason": reason})
     if results:
         mgmt.report_agent_lifecycle_on_server(root=actual_root, remote_service_results=results)

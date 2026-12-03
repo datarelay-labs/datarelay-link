@@ -1919,7 +1919,12 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) > 2:
             if len(rest) == 4 and rest[2] == "remote-service-request":
                 result = v24.cancel_managed_remote_service_request(plane, rest[1], rest[3])
-                sys.stdout.write("Remote Service request cancelled: %s\n" % result["id"])
+                if result.get("cancel_requested"):
+                    sys.stdout.write(
+                        "Remote Service request %s was already delivered to the Agent. Cancel requested; "
+                        "the Agent reports whether it was applied.\n" % result["id"])
+                else:
+                    sys.stdout.write("Remote Service request cancelled: %s\n" % result["id"])
                 return 0
             if len(rest) != 4 or rest[2] != "remote-service":
                 raise ControlPlaneError(

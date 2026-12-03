@@ -868,7 +868,7 @@ class ControlPlane:
     def _audit(
         self,
         *,
-        revision: int,
+        revision: Optional[int],
         action: str,
         entity_type: str,
         entity_id: str,
@@ -1119,6 +1119,35 @@ class ControlPlane:
                 "No changes were applied."
             )
         return value
+
+    def operate(self, command: str, summary: str, writer: Callable[[], Any]) -> Any:
+        """Record an operation or observed state change (design v2, owner decision O6).
+
+        Unlike `_mutate` this is not a Configuration change: no Revision, snapshot or runtime
+        generation is created. The write and its audit row (revision NULL) commit together,
+        or neither does. Inside `batch()` the caller's transaction owns both.
+        """
+        if self._batch_mode:
+            result = writer()
+            self._batch_results.append(result)
+            return result
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = writer()
+            entity = (result.get("entity") if isinstance(result, dict) else None) or {}
+            self._audit(
+                revision=None,
+                action=command,
+                entity_type=str(entity.get("type") or "control"),
+                entity_id=str(entity.get("id") or entity.get("name") or ""),
+                operation=str((result.get("operation") if isinstance(result, dict) else None) or command),
+                after=str((result.get("after") if isinstance(result, dict) else None) or summary),
+            )
+            self._commit_open_transaction()
+            return result
+        except BaseException:
+            self._rollback_open_transaction()
+            raise
 
     def _mutate(
         self,

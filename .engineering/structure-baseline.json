@@ -6,112 +6,112 @@
   "S1:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5625,
+   "line": 5654,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane._mark_generation_failed:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6702,
+   "line": 6731,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane._terminalize_expired_queued_ai_jobs:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5603,
+   "line": 5632,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_oauth_pending",
-   "line": 5077,
+   "line": 5106,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:1": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_oauth_pending",
-   "line": 5102,
+   "line": 5131,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5812,
+   "line": 5841,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:1": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5822,
+   "line": 5851,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:2": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5832,
+   "line": 5861,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:3": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5843,
+   "line": 5872,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.compile_runtime:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6641,
+   "line": 6670,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 6031,
+   "line": 6060,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.deny_oauth_pending:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_oauth_pending",
-   "line": 5151,
+   "line": 5180,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 7200,
+   "line": 7229,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.refresh_agent_lifecycle:0": {
    "cause": "status changed without transition validation",
    "detail": "table=remote_service_meta",
-   "line": 5724,
+   "line": 5753,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.remove_client.write:0": {
    "cause": "status changed without transition validation",
    "detail": "table=objects",
-   "line": 2448,
+   "line": 2477,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
    "cause": "status changed without transition validation",
    "detail": "table=ai_jobs",
-   "line": 5968,
+   "line": 5997,
    "rule": "S1",
    "step": "2/3"
   },
@@ -125,7 +125,7 @@
   "S1:lib/drlink_control_plane.py:ControlPlane.upsert_client.write:0": {
    "cause": "status changed without transition validation",
    "detail": "table=objects",
-   "line": 2248,
+   "line": 2277,
    "rule": "S1",
    "step": "2/3"
   },
@@ -167,84 +167,56 @@
   "S1:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 6747,
+   "line": 6761,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_mark_dependency_degraded:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 6413,
+   "line": 6427,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 7644,
+   "line": 7723,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:1": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 7690,
+   "line": 7769,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:2": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 7765,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:acknowledge_managed_remote_service_requests.write:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=managed_remote_service_requests",
-   "line": 7197,
+   "line": 7844,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 9750,
+   "line": 9829,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 9760,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:apply_managed_remote_service_requests:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_service_request_receipts",
-   "line": 7330,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:cancel_managed_remote_service_request.write:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=managed_remote_service_requests",
-   "line": 7089,
+   "line": 9839,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 6824,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:promote_activation_pending_requests.write:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=managed_remote_service_requests",
-   "line": 7157,
+   "line": 6838,
    "rule": "S1",
    "step": "2/3"
   },
@@ -279,70 +251,63 @@
   "S3:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5625,
+   "line": 5654,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane._terminalize_expired_queued_ai_jobs:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5603,
+   "line": 5632,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_oauth_pending",
-   "line": 5077,
+   "line": 5106,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5812,
+   "line": 5841,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:1": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5822,
+   "line": 5851,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:2": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5843,
+   "line": 5872,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 6031,
+   "line": 6060,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 7200,
+   "line": 7229,
    "rule": "S3",
    "step": "2/3"
   },
   "S3:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=ai_jobs",
-   "line": 5968,
-   "rule": "S3",
-   "step": "2/3"
-  },
-  "S3:lib/drlink_v24.py:cancel_managed_remote_service_request.write:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=managed_remote_service_requests",
-   "line": 7089,
+   "line": 5997,
    "rule": "S3",
    "step": "2/3"
   },
@@ -356,14 +321,14 @@
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 7519,
+   "line": 7548,
    "rule": "S5",
    "step": "2/3"
   },
   "S5:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 7206,
+   "line": 7235,
    "rule": "S5",
    "step": "2/3"
   },
@@ -419,21 +384,7 @@
   "S5:lib/drlink_v24.py:_commit_if_autonomous:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 461,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24.py:apply_managed_remote_service_requests:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 7298,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24.py:apply_managed_remote_service_requests:1": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 7332,
+   "line": 475,
    "rule": "S5",
    "step": "2/3"
   },
@@ -524,14 +475,14 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7520,
+   "line": 7549,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._cimd_https_get_pinned:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 4574,
+   "line": 4603,
    "rule": "S6",
    "step": "3"
   },
@@ -545,21 +496,21 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6844,
+   "line": 6873,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7133,
+   "line": 7162,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6870,
+   "line": 6899,
    "rule": "S6",
    "step": "3"
   },
@@ -678,28 +629,28 @@
   "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7658,
+   "line": 7737,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:format_show_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 9893,
+   "line": 9972,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8125,
+   "line": 8204,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8419,
+   "line": 8498,
    "rule": "S6",
    "step": "3"
   },

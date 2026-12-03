@@ -899,5 +899,25 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
                 ).fetchone())
 
 
+    def test_agent_does_not_apply_request_cancelled_after_delivery(self):
+        # F-16: the Server marks cancel_requested on a delivered request; the
+        # Agent must answer FAILED/CANCELLED and must not publish the service.
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-me', destination='this-host',
+            service='https', enabled=True)
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        requests = response['remote_service_requests']
+        self.assertEqual([r['id'] for r in requests], [queued['id']])
+        cancelled = dict(requests[0], cancel_requested=True)
+        result = v24.apply_managed_remote_service_requests(self.agent, [cancelled], root=self.agent_tmp)
+        self.assertEqual(result['results'], [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CANCELLED'}])
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='cancel-me'").fetchone())
+        self.assertIsNone(self._server_pub('cancel-me'))
+        row = self.server.conn.execute(
+            "SELECT status,reason FROM managed_remote_service_requests WHERE id=?", (queued['id'],)).fetchone()
+        self.assertEqual((row['status'], row['reason']), ('FAILED', 'CANCELLED'))
+
+
 if __name__ == "__main__":
     unittest.main()

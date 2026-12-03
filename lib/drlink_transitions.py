@@ -1,0 +1,75 @@
+"""The single writer of persisted state transitions (design v2, common part 1).
+
+Every state-bearing table lists its legal edges once. A transition is one conditional UPDATE
+whose row count is checked, so a lost race or a skipped row is an error the caller must
+handle, never a silent no-op. Status literals are not written anywhere else for the tables
+registered here (rule S1 of tools/structure_lint.py).
+"""
+from __future__ import annotations
+
+import sqlite3
+from typing import Optional
+
+from drlink_control_db import ControlPlaneError, utc_now_iso
+
+
+class IllegalTransition(ControlPlaneError):
+    """The requested edge is not in the table; nothing was written."""
+
+
+class TransitionLost(ControlPlaneError):
+    """The row was not in the expected state any more; nothing was written."""
+
+
+# (from status, from reason or "*", to status). "*" matches any recorded reason.
+REQUEST_EDGES = frozenset({
+    ("PENDING", "*", "APPLIED"),
+    ("PENDING", "*", "FAILED"),
+    ("FAILED", "ACTIVATION_PENDING", "APPLIED"),
+})
+
+# Agent-side receipt of a request: written STARTED before applying, then final once.
+RECEIPT_EDGES = frozenset({
+    ("STARTED", "*", "APPLIED"),
+    ("STARTED", "*", "FAILED"),
+})
+
+EDGES = {
+    "managed_remote_service_requests": REQUEST_EDGES,
+    "agent_remote_service_request_receipts": RECEIPT_EDGES,
+}
+
+# Tables that carry no completion timestamp column.
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts"})
+
+
+def is_legal(table: str, frm: str, frm_reason: Optional[str], to: str) -> bool:
+    edges = EDGES[table]
+    return (frm, "*", to) in edges or (frm, frm_reason or "", to) in edges
+
+
+def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, to: str,
+               reason: str = "", frm_reason: Optional[str] = None,
+               client_id: Optional[str] = None, completed_at: Optional[str] = None) -> None:
+    """Move one row from `frm` to `to`; raise unless exactly that row was in `frm`."""
+    if table not in EDGES:
+        raise IllegalTransition("No transition table is registered for %s." % table)
+    if not is_legal(table, frm, frm_reason, to):
+        raise IllegalTransition(
+            "%s: %s%s -> %s is not a legal transition." % (
+                table, frm, "/" + frm_reason if frm_reason else "", to))
+    if table in NO_COMPLETED_AT:
+        sql = "UPDATE %s SET status=?, reason=? WHERE id=? AND status=?" % table
+        params = [to, reason, row_id, frm]
+    else:
+        sql = "UPDATE %s SET status=?, reason=?, completed_at=? WHERE id=? AND status=?" % table
+        params = [to, reason, completed_at or utc_now_iso(), row_id, frm]
+    if frm_reason is not None:
+        sql += " AND reason=?"
+        params.append(frm_reason)
+    if client_id is not None:
+        sql += " AND client_id=?"
+        params.append(client_id)
+    if conn.execute(sql, params).rowcount != 1:
+        raise TransitionLost(
+            "%s %s was not %s any more; no change was recorded." % (table, row_id, frm))
