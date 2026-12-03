@@ -79,6 +79,81 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'FAILED')
         self.assertEqual(request['status'], 'PENDING')
 
+    def _apply_pending(self):
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        return v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+
+    def _publish_central_https(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'central-https',
+                                         destination='this-host', service='https', enabled=True)
+        self.assertEqual(self._apply_pending()['results'][0]['status'], 'APPLIED')
+
+    def test_server_rejects_duplicate_destination_service_with_actionable_error(self):
+        self._publish_central_https()
+        before = len(v24.managed_remote_service_requests(self.server, MACHINE))
+        with self.assertRaises(ControlPlaneError) as ctx:
+            v24.queue_managed_remote_service(self.server, MACHINE, 'second-https',
+                                             destination='this-host', service='https', enabled=True)
+        text = str(ctx.exception)
+        for needle in ('already exists', 'Destination : this-host', 'Service     : https',
+                       'central-https', 'unset managed-host', 'No changes were applied'):
+            self.assertIn(needle, text)
+        self.assertNotIn('APPLY_FAILED', text)
+        self.assertEqual(len(v24.managed_remote_service_requests(self.server, MACHINE)), before)
+        # Editing the existing owner of the mapping is not a duplicate.
+        v24.queue_managed_remote_service(self.server, MACHINE, 'central-https', enabled=False)
+
+    def test_duplicate_check_is_per_owning_host(self):
+        self._publish_central_https()
+        other = "11223344556677889900aabbccddeeff"
+        self.server.upsert_client(other, label="other", hostname="other")
+        queued = v24.queue_managed_remote_service(self.server, other, 'other-https',
+                                                  destination='this-host', service='https', enabled=True)
+        self.assertEqual(queued['status'], 'PENDING')
+
+    def test_failed_request_explanation_names_cause_and_existing_service(self):
+        self._publish_central_https()
+        base = {'id': 'rsreq_0123456789abcdef', 'name': 'second-https', 'operation': 'set',
+                'status': 'FAILED', 'reason': 'APPLY_FAILED',
+                'desired': {'destination': 'this-host', 'service': 'https', 'enabled': True}}
+        text = v24.managed_remote_service_failure_explanation(self.server, MACHINE, base)
+        self.assertIn('central-https', text)
+        self.assertIn('already used', text)
+        other = dict(base, desired={'destination': 'this-host', 'service': 'ssh', 'enabled': True})
+        text = v24.managed_remote_service_failure_explanation(self.server, MACHINE, other)
+        self.assertNotIn('central-https', text)
+        self.assertIn('show remote-service second-https', text)
+        self.assertIn('changed', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='CONFLICT')))
+        self.assertIn('stopped', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='INTERRUPTED')))
+        self.assertIsNone(v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, status='APPLIED', reason='')))
+
+    def test_show_managed_host_explains_failed_request(self):
+        import contextlib
+        import json as _json
+        import drlink_control_cli as cli
+        self._publish_central_https()
+        self.server.conn.execute(
+            "INSERT INTO managed_remote_service_requests(id,client_id,name,operation,desired_json,"
+            "expected_json,status,reason,created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ('rsreq_0123456789abcdef', MACHINE, 'second-https', 'set',
+             _json.dumps({'destination': 'this-host', 'service': 'https', 'enabled': True}),
+             'null', 'FAILED', 'APPLY_FAILED', '2026-12-03T00:00:00Z', '2026-12-03T00:00:01Z'))
+        self.server.conn.commit()
+        out = io.StringIO()
+        import drlink_v24_cli
+        from unittest import mock
+        with contextlib.redirect_stdout(out), mock.patch.object(
+                drlink_v24_cli, "_public_endpoint_host", lambda *_a, **_k: "203.0.113.10"):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        text = out.getvalue()
+        self.assertIn('second-https  set  FAILED (APPLY_FAILED)', text)
+        self.assertIn('already used by Remote Service', text)
+        self.assertIn('central-https', text)
+
     def test_server_managed_cli_and_tab(self):
         import contextlib
         import drlink_control_cli as cli

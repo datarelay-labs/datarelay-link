@@ -6817,6 +6817,65 @@ def _managed_remote_service_definition(plane, client_id: str, name: str) -> Opti
             "enabled": bool(row["enabled"]), "endpoint_port": row["public_port"]}
 
 
+def _managed_remote_service_duplicate(plane, client_id: str, name: str, destination: str,
+                                      service: str, destination_client_id: str = "") -> Optional[str]:
+    """Name of another Remote Service on this host that already owns destination+service.
+
+    A bound destination is compared by Managed Host id, so aliases such as
+    ``this-host`` match the stored destination name.
+    """
+    row = plane.conn.execute(
+        "SELECT s.name FROM published_services s "
+        "JOIN remote_service_meta m ON m.service_id=s.id "
+        "JOIN service_objects o ON o.id=m.service_object_id "
+        "WHERE s.client_id=? AND s.released=0 AND s.name != ? COLLATE NOCASE "
+        "AND o.name=? COLLATE NOCASE "
+        "AND (m.destination_name=? COLLATE NOCASE OR (?!='' AND m.destination_client_id=?)) LIMIT 1",
+        (client_id, name, service, destination, destination_client_id or "", destination_client_id or ""),
+    ).fetchone()
+    return row["name"] if row else None
+
+
+def _duplicate_remote_service_message(host: str, destination: str, service: str, existing: str) -> str:
+    return (
+        "ERROR:\nA Remote Service already exists for:\n\n"
+        "  Destination : %s\n"
+        "  Service     : %s\n\n"
+        "Existing Remote Service:\n  %s\n\n"
+        "Edit the existing service, or remove it first:\n"
+        "  unset managed-host %s remote-service %s\n\n"
+        "No changes were applied." % (destination, service, existing, host, existing)
+    )
+
+
+def managed_remote_service_failure_explanation(plane, client_id: str, request: dict) -> Optional[str]:
+    """One-line operator explanation for a FAILED Server-managed request."""
+    if request.get("status") != "FAILED":
+        return None
+    reason = request.get("reason") or ""
+    name = request.get("name") or ""
+    if reason == "CONFLICT":
+        return "The Remote Service changed on the Agent after this request was queued. Review it, then set it again."
+    if reason == "INTERRUPTED":
+        return "The Agent stopped before applying this request. Set it again."
+    desired = request.get("desired") or {}
+    destination, service = desired.get("destination"), desired.get("service")
+    if request.get("operation") == "set" and destination and service:
+        try:
+            from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+            bound = resolve_authoritative_remote_target(
+                plane, destination=destination, owner_client_id=client_id,
+                service_name=service).get("destination_client_id") or ""
+        except ControlPlaneError:
+            bound = ""
+        existing = _managed_remote_service_duplicate(plane, client_id, name, destination, service, bound)
+        if existing:
+            return ("Destination '%s' + Service '%s' is already used by Remote Service '%s'. "
+                    "Edit that service, or run: unset managed-host %s remote-service %s"
+                    % (destination, service, existing, client_id, existing))
+    return ("The Agent rejected this request. On the Agent, run: show remote-service %s" % name)
+
+
 def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool = False) -> list[dict]:
     where = " AND status='PENDING'" if pending_only else ""
     order = " ORDER BY rowid LIMIT 8" if pending_only else " ORDER BY rowid DESC LIMIT 100"
@@ -6880,6 +6939,12 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
             target = resolve_authoritative_remote_target(
                 plane, destination=desired["destination"], owner_client_id=client_id,
                 service_name=desired["service"])
+            duplicate = _managed_remote_service_duplicate(
+                plane, client_id, name, desired["destination"], desired["service"],
+                target.get("destination_client_id") or "")
+            if duplicate:
+                raise ControlPlaneError(_duplicate_remote_service_message(
+                    client_id, desired["destination"], desired["service"], duplicate))
             if existing:
                 old = plane.conn.execute("SELECT type FROM service_objects WHERE name=? COLLATE NOCASE",
                                          (existing["service"],)).fetchone()

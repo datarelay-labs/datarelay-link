@@ -819,6 +819,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     sys.stdout.write("  %s  %s  %s  %s%s\n" % (
                         request["id"], request["name"], request["operation"], request["status"],
                         (" (" + request["reason"] + ")") if request["reason"] else ""))
+                    explanation = v24.managed_remote_service_failure_explanation(
+                        plane, client["id"], request)
+                    if explanation:
+                        sys.stdout.write("      %s\n" % explanation)
             sys.stdout.write("\nNext: set managed-host %s remote-service <NAME>\n" % client["id"])
             return 0
         if view == "agent":
