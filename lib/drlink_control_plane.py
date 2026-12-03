@@ -5980,12 +5980,18 @@ class ControlPlane:
             raise ControlPlaneError("AI job does not belong to this client")
         expected_token = str(row["claim_token"] or "")
         provided_token = str(claim_token or "")
-        if not expected_token or provided_token != expected_token:
+        # Compare the claim secret and attempt id in constant time (IA-17).
+        # compare_digest on text rejects non-ASCII, so compare the UTF-8 bytes.
+        if not expected_token or not secrets.compare_digest(
+            provided_token.encode("utf-8"), expected_token.encode("utf-8")
+        ):
             raise ControlPlaneError("AI job claim token mismatch")
         expected_attempt = str(row["attempt_id"] or "")
         if attempt_id is not None:
             provided_attempt = str(attempt_id or "")
-            if expected_attempt and provided_attempt != expected_attempt:
+            if expected_attempt and not secrets.compare_digest(
+                provided_attempt.encode("utf-8"), expected_attempt.encode("utf-8")
+            ):
                 raise ControlPlaneError("AI job attempt mismatch")
         full = dict(result or {})
         self._store_ai_job_result_blob(job_id, full)
