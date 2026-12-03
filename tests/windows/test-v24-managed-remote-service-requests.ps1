@@ -205,5 +205,16 @@ try {
     Assert-FrpTrue (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq 'qdel' }).Count -eq 1) 'pending Server release is retained'
     Remove-FrpV24PendingDelete -Name 'qdel'
 
+    # F-16: a request the Server cancelled after delivery is answered FAILED/CANCELLED and never applied.
+    Reset-Run
+    $cancelReq = New-Req 'rsreq_00000000000000d1' 'set' 'cancelme' $d $null
+    $cancelReq | Add-Member -NotePropertyName cancel_requested -NotePropertyValue $true
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @($cancelReq)
+    Assert-FrpEqual 1 $rc 'cancelled request is not a success'
+    Assert-FrpEqual 0 $script:setCalls.Count 'cancelled request applies nothing'
+    Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'cancelled status'
+    Assert-FrpEqual 'CANCELLED' $script:reported[0][0].reason 'cancelled reason'
+    Assert-FrpTrue ($null -eq (Get-FrpV24RemoteRecord -Name 'cancelme')) 'cancelled request creates no service'
+
     Write-FrpTestPass 'v24-managed-remote-service-requests'
 } finally { Remove-FrpWindowsTestRoot }

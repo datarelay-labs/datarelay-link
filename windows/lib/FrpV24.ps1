@@ -515,6 +515,10 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
             if ($status -eq 'STARTED') {
                 $status, $reason = Resolve-FrpV24StartedManagedRequest -Request $request -Name $name -Operation $operation
             }
+        } elseif ((Get-FrpV24ManagedField $request 'cancel_requested') -eq $true) {
+            # The Server cancelled after delivery. Nothing was started, so record a final
+            # receipt and do not apply the request.
+            $status = 'FAILED'; $reason = 'CANCELLED'
         } else {
             $current = Get-FrpV24RemoteRecord -Name $name
             $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current
