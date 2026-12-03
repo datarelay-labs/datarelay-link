@@ -709,3 +709,34 @@ weaken any global E2E/security/release requirement, or authorize release.
 PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
+
+## Independent full audit — integrated defect list and fix priority (2026-12-03, Issue #45, audited HEAD `caed4587`)
+
+Claude and ChatGPT audited the same HEAD independently; the merged result is
+IA-01…IA-22 in Issue #45 (comment 7366748139) and on dev-drlink
+`/home/aella/audit/AUDIT-INTEGRATED-20261203-caed4587.md`. This entry records
+priorities only. It does not convert any NOT_RUN item to PASS, lower the MCP
+mixed-load p95 ceiling (500 ms preferred / 550 ms max), exclude any test, or
+authorize merge, deployment or release. The full audit is not complete; the
+UNVERIFIED list in the report remains open.
+
+- [ ] **P0 — AI Access claim-time re-evaluation (IA-01/02/03).** A queued AI job
+  must be re-authorized against current Rules, identity and path operand when it
+  is claimed; temporary-Rule expiry must not be masked by an unrelated permanent
+  Rule; an empty stored `expires_at` must fail closed.
+- [ ] **P0 — Restore and pending-intent integrity (IA-05, IA-04).** Restore must
+  reconcile Server-managed Remote Service requests the way it reconciles AI jobs,
+  and a pending request must protect the Service Object it references.
+- [ ] **P1 — Remote Service request lifecycle (IA-08, IA-06, IA-07, IA-09, IA-10, IA-12).**
+  Cancel/withdraw/expire for PENDING, consistent state after transient catalog
+  failure, rollback that accounts for queued requests, duplicate destination
+  rejection, accurate INTERRUPTED reporting, status/retention without silent loss.
+- [ ] **P2 — Management response MAC and upgrade restart coverage (IA-14, IA-15, IA-18),
+  MCP mixed-load performance root cause (IA-19), central wizard create/edit (IA-13).**
+  IA-19 stays a release gate: find the bridge/transport root cause and fix the
+  code; the LPERF harness and the owner ceiling are unchanged.
+- [ ] **P3 — IA-11, IA-16, IA-17, IA-20, IA-21, IA-22** (messages, insecure-TLS env
+  guard, constant-time token compare, apple-silicon gating, expiry-relay failure
+  handling, documentation consistency).
+- Recorded design decision, not a defect: the fixed Zero-Touch entry uses
+  `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.
