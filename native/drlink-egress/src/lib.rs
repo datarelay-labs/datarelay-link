@@ -83,8 +83,8 @@ fn relay(
         let wait = until_check.min(until_idle).min(Duration::from_secs(1));
         let millis = wait.as_millis().min(i32::MAX as u128) as i32;
         let mut fds = [
-            pollfd { fd: if c_events == 0 { -1 } else { client }, events: c_events as i16, revents: 0 },
-            pollfd { fd: if u_events == 0 { -1 } else { upstream }, events: u_events as i16, revents: 0 },
+            pollfd { fd: if c_events == 0 { -1 } else { client }, events: c_events, revents: 0 },
+            pollfd { fd: if u_events == 0 { -1 } else { upstream }, events: u_events, revents: 0 },
         ];
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) };
         if ready < 0 {
@@ -141,6 +141,13 @@ fn relay(
 /// Relay two already-authorized TCP sockets. The caller owns both descriptors.
 /// Return values: 0 client close, 1 upstream close, 2 idle timeout, 3 policy
 /// revoked/control failure, 4 socket/runtime error.
+///
+/// # Safety
+/// `client_fd` and `upstream_fd` must be open descriptors owned by the caller that stay
+/// open for the whole call. `upstream_bytes` and `downstream_bytes` must each point to a
+/// writable, aligned `u64` (null is rejected with an I/O error). `reauthorize`, when
+/// present, must be safe to call with `context` from the calling thread, and `context`
+/// must remain valid until this function returns.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_relay_bidirectional(
     client_fd: c_int,

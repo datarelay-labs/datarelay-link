@@ -164,6 +164,11 @@ pub extern "C" fn drlink_mcp_accept(listener_fd: libc::c_int) -> libc::c_int {
 
 /// Create a persistent macOS process-exit watcher. Python owns its lifetime
 /// across timeout/retry drain calls and closes it after final EOF or failure.
+///
+/// # Safety
+/// `pid` must identify a child process the caller may observe. A non-negative result is a
+/// descriptor owned by the caller and must be released exactly once with
+/// `drlink_mcp_process_watch_free`.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_process_watch_new(pid: libc::pid_t) -> libc::c_int {
     #[cfg(target_os = "macos")]
@@ -188,6 +193,11 @@ pub unsafe extern "C" fn drlink_mcp_process_watch_new(pid: libc::pid_t) -> libc:
     { let _ = pid; -1 }
 }
 
+/// Release a process-exit watcher created by `drlink_mcp_process_watch_new`.
+///
+/// # Safety
+/// `queue` must be negative or a descriptor returned by `drlink_mcp_process_watch_new`
+/// that has not been freed; it must not be used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_process_watch_free(queue: libc::c_int) {
     #[cfg(target_os = "macos")]
@@ -376,6 +386,10 @@ pub unsafe extern "C" fn drlink_mcp_output_page(
 }
 
 /// Free a bounded stream window after all readers have stopped.
+///
+/// # Safety
+/// `output` must be null or a pointer returned by `drlink_mcp_output_new` that has not
+/// been freed, with no concurrent readers or writers; it must not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_output_free(output: *mut BoundedOutput) {
     if !output.is_null() {
@@ -422,6 +436,12 @@ pub unsafe extern "C" fn drlink_mcp_write_chunks(
 /// Read exactly one bounded HTTP request body through the caller-owned reader.
 /// Python retains socket/TLS ownership; this helper limits native read chunks
 /// and refuses bodies above the public 2 MB request limit.
+///
+/// # Safety
+/// `output` may be null only when `len` is 0; otherwise it must be valid for `len`
+/// writable bytes for the whole call. `callback`, when present, must write no more than
+/// the capacity it is given and be safe to call with `context`, which must remain valid
+/// until this function returns.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_read_request_body(
     output: *mut u8,
@@ -557,12 +577,12 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
         let mut fds = [
             libc::pollfd {
                 fd: if stdout_open { stdout_fd } else { -1 },
-                events: (libc::POLLIN | libc::POLLHUP) as i16,
+                events: libc::POLLIN | libc::POLLHUP,
                 revents: 0,
             },
             libc::pollfd {
                 fd: if stderr_open { stderr_fd } else { -1 },
-                events: (libc::POLLIN | libc::POLLHUP) as i16,
+                events: libc::POLLIN | libc::POLLHUP,
                 revents: 0,
             },
         ];
@@ -615,6 +635,11 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
 }
 
 /// Backward-compatible entry point for callers without persistent exit state.
+///
+/// # Safety
+/// Same contract as `drlink_mcp_drain_child_stateful`: `pid` must identify a live child
+/// owned by the caller, both pipe descriptors must be open read ends that remain valid
+/// for this call, and `callback` must be valid and safe to call with `context`.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_drain_child(
     pid: libc::pid_t,
