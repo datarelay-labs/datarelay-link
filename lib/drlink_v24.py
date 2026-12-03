@@ -7029,6 +7029,17 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                          write)
 
 
+def pending_managed_remote_service_request_lines(plane) -> list[str]:
+    """Operator lines for every unapplied Server request (they are not Configuration)."""
+    return [
+        "%s  %s  %s  (cancel: unset managed-host %s remote-service-request %s)"
+        % (r["id"], r["client_id"], r["name"], r["client_id"], r["name"])
+        for r in plane.conn.execute(
+            "SELECT id, client_id, name FROM managed_remote_service_requests "
+            "WHERE status='PENDING' ORDER BY rowid LIMIT 50")
+    ]
+
+
 def cancel_managed_remote_service_request(plane, host: str, name: str) -> dict:
     """Cancel a Server operator request that the Agent has not applied yet."""
     if detect_cli_role(plane.root) == "agent":

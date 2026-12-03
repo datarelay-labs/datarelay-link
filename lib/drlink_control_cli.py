@@ -1363,6 +1363,11 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     plan = prepare_v24_plan(plane, rollback_text)
     sys.stdout.write("Rollback target: revision %s\n" % revision)
     sys.stdout.write(format_v24_plan(plan).replace("No changes were applied.\n", ""))
+    from drlink_v24 import pending_managed_remote_service_request_lines
+    pending = pending_managed_remote_service_request_lines(plane)
+    if pending:
+        sys.stdout.write("Pending Remote Service requests are not part of the configuration and stay queued:\n")
+        sys.stdout.write("".join("  %s\n" % line for line in pending))
     if plan.no_change:
         sys.stdout.write("Rollback result: NO CHANGE\n")
         return 0

@@ -139,6 +139,22 @@ class CentralQueueLifecycle(unittest.TestCase):
         row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
         self.assertEqual((row["id"], row["status"], row["reason"]), (queued["id"], "FAILED", "RESTORED"))
 
+    # IA-07: a configuration-only rollback must account for unapplied requests.
+    def test_rollback_no_change_reports_pending_requests(self):
+        import contextlib
+        import io
+        import drlink_control_cli as cli
+        before = self.server.current_revision()
+        queued = self._queue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.dispatch(["system", "rollback", str(before)], plane=self.server)
+        text = out.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertIn(queued["id"], text)
+        self.assertIn("remote-service-request", text)
+        self.assertEqual(len(v24.managed_remote_service_requests(self.server, MACHINE, pending_only=True)), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
