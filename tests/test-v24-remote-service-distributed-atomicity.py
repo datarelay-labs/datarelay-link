@@ -163,6 +163,13 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
             self.server, MACHINE, dict(base, reason='CONFLICT')))
         self.assertIn('stopped', v24.managed_remote_service_failure_explanation(
             self.server, MACHINE, dict(base, reason='INTERRUPTED')))
+        # IA-11: an Agent-applied request the Server cannot verify was not "rejected".
+        mismatch = v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='PUBLICATION_MISMATCH'))
+        self.assertIn('reported this request as applied', mismatch)
+        self.assertIn('show remote-service second-https', mismatch)
+        self.assertNotIn('rejected', mismatch)
+        self.assertNotIn('central-https', mismatch)
         self.assertIsNone(v24.managed_remote_service_failure_explanation(
             self.server, MACHINE, dict(base, status='APPLIED', reason='')))
 

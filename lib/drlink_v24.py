@@ -6929,6 +6929,10 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
     if reason == "ACTIVATION_PENDING":
         return ("The Agent saved this request but could not activate it yet. "
                 "The Agent keeps retrying; check: show remote-service %s" % name)
+    if reason == "PUBLICATION_MISMATCH":
+        return ("The Agent reported this request as applied, but the Server's published definition does not "
+                "match it, so it is not marked applied. Review it with: show remote-service %s, then set it again."
+                % name)
     if reason == "RESTORED":
         return "The Server was restored from a backup before the Agent applied this request. Set it again."
     if reason == "CANCELLED":
