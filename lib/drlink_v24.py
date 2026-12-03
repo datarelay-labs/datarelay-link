@@ -431,6 +431,9 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
         _mark_legacy_requests_delivered(conn)
     if "cancel_requested_at" not in request_cols:
         conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN cancel_requested_at TEXT")
+    if "agent_history" not in request_cols:
+        # O3: what the Agent reported after the Server had already finalized the request.
+        conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN agent_history TEXT")
     now = utc_now_iso()
     for plane in POLICY_PLANES:
         row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
@@ -7219,6 +7222,26 @@ def promote_activation_pending_requests(plane, client_id: str) -> int:
     return promoted
 
 
+def _record_agent_history(plane, row, entity: dict, result: dict) -> None:
+    """Keep a contradicting late receipt as history; the request's own status stays as recorded."""
+    reason = str(result.get("reason") or "")
+    entry = {"status": result["status"], "reason": reason}
+    history = json.loads(row["agent_history"] or "[]")
+    if any(h.get("status") == entry["status"] and h.get("reason") == reason for h in history):
+        return
+
+    def writer():
+        entry["at"] = utc_now_iso()
+        plane.conn.execute(
+            "UPDATE managed_remote_service_requests SET agent_history=? WHERE id=?",
+            (json.dumps(history + [entry], separators=(",", ":")), row["id"]))
+        return {"entity": entity, "operation": "receipt-after-final",
+                "after": "receipt %s ignored; recorded %s %s" % (
+                    result["status"], row["status"], row["reason"])}
+
+    plane.operate("mgmt remote-service request receipt", "Late Remote Service request receipt", writer)
+
+
 def acknowledge_managed_remote_service_requests(plane, client_id: str, results: list) -> list[dict]:
     """Accept only receipts for the authenticated host; verify Server publication evidence.
 
@@ -7243,11 +7266,7 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
         entity = {"type": "managed-remote-service-request", "id": rid, "name": row["name"]}
         if row["status"] != "PENDING":
             if result["status"] != row["status"]:
-                plane.operate(
-                    "mgmt remote-service request receipt", "Late Remote Service request receipt",
-                    lambda: {"entity": entity, "operation": "receipt-after-final",
-                             "after": "receipt %s ignored; recorded %s %s" % (
-                                 result["status"], row["status"], row["reason"])})
+                _record_agent_history(plane, row, entity, result)
             outcomes.append({"id": rid, "disposition": "ALREADY_FINAL",
                              "status": row["status"], "reason": row["reason"]})
             continue

@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import ipaddress
 import drlink_rule_expiry as _rule_expiry
+import drlink_transitions as _transitions
 import json
 import logging
 import os
@@ -688,11 +689,17 @@ class ControlPlane:
         Replaying them would resurrect stale operator intent, so they end as
         FAILED/RESTORED and the operator sets them again.
         """
-        changed = self.conn.execute(
-            "UPDATE managed_remote_service_requests SET status='FAILED', reason='RESTORED', "
-            "completed_at=? WHERE status='PENDING'", (utc_now_iso(),)).rowcount
-        self.conn.commit()
-        return changed
+        pending = self.conn.execute(
+            "SELECT id, name FROM managed_remote_service_requests WHERE status='PENDING'").fetchall()
+        for rid, name in pending:
+            def writer(rid=rid, name=name):
+                _transitions.transition(
+                    self.conn, "managed_remote_service_requests", rid,
+                    frm="PENDING", to="FAILED", reason="RESTORED")
+                return {"entity": {"type": "managed-remote-service-request", "id": rid, "name": name},
+                        "operation": "restore-terminalize", "after": "FAILED/RESTORED"}
+            self.operate("restore", "Terminalize pending Remote Service request", writer)
+        return len(pending)
 
     def advance_restored_revision(self, previous_revision: int) -> int:
         """Restore data, never a reusable optimistic-concurrency token.

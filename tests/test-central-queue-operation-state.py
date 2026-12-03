@@ -9,6 +9,7 @@ request that was no longer pending was dropped without any disposition.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -153,6 +154,41 @@ class CentralQueueOperationState(unittest.TestCase):
         outcome = v24.acknowledge_managed_remote_service_requests(
             self.server, MACHINE, [{"id": queued["id"], "status": "FAILED", "reason": "CONFLICT"}])
         self.assertEqual([(o["id"], o["disposition"]) for o in outcome], [(queued["id"], "RECORDED")])
+
+    # O3: past execution history (agent_history) stays separate from the current configuration state.
+    def test_restore_terminalization_is_an_operation_not_a_configuration_change(self):
+        queued = self._queue()
+        before = self._config_state()
+        audits = self._operation_audits()
+        self.assertEqual(self.server.terminalize_restored_remote_service_requests(), 1)
+        self.assertEqual(tuple(self._row(queued["id"])), ("FAILED", "RESTORED"))
+        self.assertEqual(self._config_state(), before)
+        self.assertEqual(self._operation_audits(), audits + 1)
+
+    def test_late_applied_receipt_after_restore_stays_history_and_never_flips_status(self):
+        queued = self._queue()
+        self.server.terminalize_restored_remote_service_requests()
+        before = self._config_state()
+        outcome = v24.acknowledge_managed_remote_service_requests(
+            self.server, MACHINE, [{"id": queued["id"], "status": "APPLIED", "reason": ""}])
+        self.assertEqual([(o["id"], o["disposition"]) for o in outcome], [(queued["id"], "ALREADY_FINAL")])
+        self.assertEqual(tuple(self._row(queued["id"])), ("FAILED", "RESTORED"))
+        history = json.loads(self.server.conn.execute(
+            "SELECT agent_history FROM managed_remote_service_requests WHERE id=?",
+            (queued["id"],)).fetchone()[0])
+        self.assertEqual([(h["status"], h["reason"]) for h in history], [("APPLIED", "")])
+        self.assertEqual(self._config_state(), before)
+
+    def test_repeated_late_receipt_is_not_recorded_twice(self):
+        queued = self._queue()
+        self.server.terminalize_restored_remote_service_requests()
+        receipt = [{"id": queued["id"], "status": "APPLIED", "reason": ""}]
+        v24.acknowledge_managed_remote_service_requests(self.server, MACHINE, receipt)
+        v24.acknowledge_managed_remote_service_requests(self.server, MACHINE, receipt)
+        history = json.loads(self.server.conn.execute(
+            "SELECT agent_history FROM managed_remote_service_requests WHERE id=?",
+            (queued["id"],)).fetchone()[0])
+        self.assertEqual(len(history), 1)
 
     def test_receipt_for_an_unknown_request_is_still_refused(self):
         with self.assertRaises(ControlPlaneError):
