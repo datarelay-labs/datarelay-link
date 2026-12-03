@@ -431,6 +431,9 @@ python3 tests/test-v24-network-mutation-atomicity.py
 python3 tests/test-v24-oneshot-strict-partial-edit.py
 python3 tests/test-v24-real-managed-host-executor.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py
+# Structural-violation ratchet: new violations and unremoved fixed entries both fail.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
 python3 tests/test-v24-wizard-draft-fidelity.py
 python3 tests/test-projection-refresh-atomicity.py
 python3 tests/test-pki-key-pairing.py

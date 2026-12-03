@@ -1,0 +1,112 @@
+{
+ "defects": [
+  {
+   "id": "IA-04/08/09/12",
+   "fix": "e142185db05a67e926cf8a597bef957558de081f"
+  },
+  {
+   "id": "IA-05/06",
+   "fix": "09b0e25fb7c3af921ecb7aed7fc48050c4dbd1d1"
+  },
+  {
+   "id": "IA-07",
+   "fix": "0fb297ad155587c339923db50cc73cd9b1eb628a"
+  },
+  {
+   "id": "IA-01/02/03/26",
+   "fix": "9c494dbfb147416a1384a6576e09a94c6a80b2c3"
+  },
+  {
+   "id": "IA-25/27/35",
+   "fix": "c4b70e05efb08948242ca33149642af3725c866c"
+  },
+  {
+   "id": "IA-14/15",
+   "fix": "d7cd51c37e2e80288f2ff32d7e53aecd34220eca"
+  },
+  {
+   "id": "IA-28",
+   "fix": "976fb20acadd1cfaebd086e9da0fee1e8157b024"
+  },
+  {
+   "id": "IA-24",
+   "fix": "44e88d0d187f6b15cf8e80814f630602a1ec6ae4"
+  },
+  {
+   "id": "IA-29/36",
+   "fix": "83812f07bcdb4c84a0ba745853382222338558d7"
+  },
+  {
+   "id": "IA-30",
+   "fix": "5eaee9de2a2a953f52a4dbf63c515e29de1c8f49"
+  },
+  {
+   "id": "IA-32",
+   "fix": "e10e0d297243deabff633116a8728ba41e3a3c9b"
+  },
+  {
+   "id": "IA-24b",
+   "fix": "9266817b4facce506f1085458bb3a5e1171c8b21"
+  },
+  {
+   "id": "IA-31",
+   "fix": "d59cec29ec2f8d47ca925698cb9f9908ac543398"
+  },
+  {
+   "id": "IA-33",
+   "fix": "f70c96cda957f83f5995a8e0fdc5bc8b48a6ef3f"
+  },
+  {
+   "id": "IA-34",
+   "fix": "cdbef0d7bb922674967a2f33833f915c56c0ebc2"
+  },
+  {
+   "id": "IA-18",
+   "fix": "a27f650809023297bf45dea12f0aa565224b65ca"
+  },
+  {
+   "id": "IA-10",
+   "fix": "37513e73f8565424a9783249997d00431ec0dd5d"
+  },
+  {
+   "id": "F-01/03/04/05/08",
+   "fix": "704dc4c8f9758f1097b68a1ddcb51a59a8957dcf"
+  },
+  {
+   "id": "F-06",
+   "fix": "1288606e82cbdff354915d12a2eb5775611bae1c"
+  },
+  {
+   "id": "F-13/15",
+   "fix": "67cf11baee583a15c8a90d9c222815226a8eb190"
+  },
+  {
+   "id": "F-14",
+   "fix": "0fa6caf31c97c4d8aa90e2a42cad6ac246a7e0a3"
+  },
+  {
+   "id": "F-12",
+   "fix": "e589a8c7fd403624bcb12f2fe1ac3017fc42a011"
+  },
+  {
+   "id": "F-10/11",
+   "fix": "e85baf77f7824bf58f17f42602500a119510661b"
+  },
+  {
+   "id": "IA-17",
+   "fix": "a10edd5574023f0aae2b7a76badead94bdab61c9"
+  },
+  {
+   "id": "IA-11",
+   "fix": "36f9fab70494523c3258efcf5f7cc6cb92ffab0c"
+  },
+  {
+   "id": "IA-13",
+   "fix": "8ed57aea4623e56e0b5e6f0c54a051374187f633"
+  },
+  {
+   "id": "F-02/07/09",
+   "fix": "d67d7a5793b68d46b346de66c63e114bc1a9a7f7"
+  }
+ ]
+}

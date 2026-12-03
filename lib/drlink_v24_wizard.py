@@ -335,10 +335,7 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
     With ``roots`` only the drafts the final reviewed selection depends on are applied; a
     draft the operator abandoned in Review/Edit is never committed.
     """
-    prev = plane._batch_mode
-    plane._batch_mode = True
-    plane._batch_results = []
-    try:
+    with plane.batch(isolated=True):
         for draft in (session.inline if roots is None else _reachable_drafts(session, roots)):
             if draft.kind == "network-object":
                 v24.set_network_object(
@@ -385,9 +382,6 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
                     plane, draft.name, members=list(draft.fields.get("members") or []), oneshot=True
                 )
         return apply_fn()
-    finally:
-        plane._batch_mode = prev
-        plane._batch_results = []
 
 
 def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,

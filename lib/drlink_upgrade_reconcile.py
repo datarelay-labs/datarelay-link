@@ -1898,9 +1898,7 @@ def apply_upgrade_reconciliation(
         return {"ok": True, "applied": False, "skipped": True, "plan": plan}
 
     def write():
-        nested = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():
@@ -2083,8 +2081,6 @@ def apply_upgrade_reconciliation(
                 "entity": {"type": "upgrade-reconcile", "id": "control-plane", "name": "control-plane"},
                 "operation": "reconcile",
             }
-        finally:
-            plane._batch_mode = nested
 
     result = plane._mutate(
         "system upgrade reconcile",

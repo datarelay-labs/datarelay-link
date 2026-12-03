@@ -1072,6 +1072,26 @@ class ControlPlane:
             return
         self._commit_open_transaction()
 
+    @contextlib.contextmanager
+    def batch(self, *, isolated: bool = False):
+        """Re-entrant batch scope: writes defer commit and activation to the outermost caller.
+
+        Replaces hand-written ``_batch_mode`` save/restore pairs. The previous mode and result
+        list are restored on every exit path, including exceptions. A nested ``batch()`` joins
+        the enclosing scope and shares its result list, so nothing a nested writer recorded is
+        lost. ``isolated=True`` starts a private result list instead (used when the scope is
+        rolled back or compared on its own, such as a scratch preview or a savepoint
+        applyability check); the enclosing list is restored on exit. Yields the active list.
+        """
+        previous = (self._batch_mode, self._batch_results)
+        if not (self._batch_mode and not isolated):
+            self._batch_results = []
+        self._batch_mode = True
+        try:
+            yield self._batch_results
+        finally:
+            self._batch_mode, self._batch_results = previous
+
     def _public_expected_revision(self) -> Optional[int]:
         """Return an operator-supplied direct-mutation revision precondition.
 

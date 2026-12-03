@@ -1173,38 +1173,33 @@ def _validate_plan_applyability(
         return
 
     savepoint = "drlink_bundle_applyability"
-    previous_batch = plane._batch_mode
-    previous_results = plane._batch_results
     plane.conn.execute("SAVEPOINT %s" % savepoint)
-    plane._batch_mode = True
-    plane._batch_results = []
-    try:
-        for change in ordered:
-            _apply_one(plane, change, server_reachable_override=False if agent else None,
-                       local_validation=agent)
-            if agent and change.get('kind') == 'remote-service' and change.get('op') == 'DELETE':
-                # Preview models the final desired local state, without RPC.
-                # Offline deletion tombstones belong to execution/reconnect,
-                # and must not falsely conflict with an online replacement.
-                plane.conn.execute(
-                    'DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND delete_pending = 1',
-                    (change.get('name'),))
-    except ControlPlaneError as exc:
-        if agent:
-            raise BundleError(str(exc)) from exc
-        raise
-    finally:
-        # _apply_one() uses batch-aware control-plane mutations for local
-        # Bundle resources, so the savepoint remains valid on ordinary
-        # validation failures. Be defensive if an unexpected path ended the
-        # transaction.
-        if plane.conn.in_transaction:
-            try:
-                plane.conn.execute("ROLLBACK TO SAVEPOINT %s" % savepoint)
-            finally:
-                plane.conn.execute("RELEASE SAVEPOINT %s" % savepoint)
-        plane._batch_mode = previous_batch
-        plane._batch_results = previous_results
+    with plane.batch(isolated=True):
+        try:
+            for change in ordered:
+                _apply_one(plane, change, server_reachable_override=False if agent else None,
+                           local_validation=agent)
+                if agent and change.get('kind') == 'remote-service' and change.get('op') == 'DELETE':
+                    # Preview models the final desired local state, without RPC.
+                    # Offline deletion tombstones belong to execution/reconnect,
+                    # and must not falsely conflict with an online replacement.
+                    plane.conn.execute(
+                        'DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND delete_pending = 1',
+                        (change.get('name'),))
+        except ControlPlaneError as exc:
+            if agent:
+                raise BundleError(str(exc)) from exc
+            raise
+        finally:
+            # _apply_one() uses batch-aware control-plane mutations for local
+            # Bundle resources, so the savepoint remains valid on ordinary
+            # validation failures. Be defensive if an unexpected path ended the
+            # transaction.
+            if plane.conn.in_transaction:
+                try:
+                    plane.conn.execute("ROLLBACK TO SAVEPOINT %s" % savepoint)
+                finally:
+                    plane.conn.execute("RELEASE SAVEPOINT %s" % savepoint)
 
 
 def _strip_end_terminator(text: str) -> str:
@@ -2024,15 +2019,9 @@ def apply_v24_plan(
                 # artifacts from before another writer's successful commit.
                 runtime_checkpoint = plane._runtime_activation_snapshot()
 
-            prev_batch = plane._batch_mode
-            plane._batch_mode = True
-            plane._batch_results = []
-            try:
+            with plane.batch(isolated=True):
                 for c in _ordered_v24_changes(fresh.mutating_changes):
                     _apply_one(plane, c)
-            finally:
-                plane._batch_mode = prev_batch
-                plane._batch_results = []
 
             revision_snapshot = {"summary": summary}
             if snapshot_meta:

@@ -7679,9 +7679,7 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
 
     updated = 0
     # Defer runtime restarts to a single apply at the end of this synchronize.
-    prev_batch = bool(getattr(plane_db, "_batch_mode", False))
-    plane_db._batch_mode = True
-    try:
+    with plane_db.batch():
         # Process delete_pending tombstones
         for row in list(
             plane_db.conn.execute("SELECT * FROM agent_remote_services WHERE delete_pending = 1")
@@ -7772,8 +7770,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                 )
                 _commit_if_autonomous(plane_db)
             updated += 1
-    finally:
-        plane_db._batch_mode = prev_batch
 
     # C-014: an otherwise valid signed catalog response can race Server
     # catalog mutation and temporarily omit the Service Object backing an
@@ -7871,21 +7867,18 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         # send those verified claims to Server; only after the authenticated
         # Server ACK succeeds commit Agent HEALTHY. External read-only clients
         # therefore see DEGRADED until Server is already HEALTHY.
-        previous_batch = bool(getattr(plane_db, "_batch_mode", False))
         plane_db.conn.execute("BEGIN IMMEDIATE")
-        plane_db._batch_mode = True
-        try:
-            runtime.mark_runtime_status(plane_db, ok=True)
-            _push_agent_remote_service_status(
-                plane_db, root=root, require_ack=True
-            )
-            plane_db.conn.execute("COMMIT")
-        except Exception:
-            if plane_db.conn.in_transaction:
-                plane_db.conn.execute("ROLLBACK")
-            raise
-        finally:
-            plane_db._batch_mode = previous_batch
+        with plane_db.batch():
+            try:
+                runtime.mark_runtime_status(plane_db, ok=True)
+                _push_agent_remote_service_status(
+                    plane_db, root=root, require_ack=True
+                )
+                plane_db.conn.execute("COMMIT")
+            except Exception:
+                if plane_db.conn.in_transaction:
+                    plane_db.conn.execute("ROLLBACK")
+                raise
     except Exception as exc:
         # Runtime may already be serving traffic, but HEALTHY is a cross-surface
         # claim. If the authoritative Server cannot acknowledge it after the
@@ -8592,9 +8585,7 @@ def set_remote_service_agent(
             raise StaleReconciliation("Remote Service changed during synchronization")
         # Nested helpers (set_published_service) also call _mutate; run them as batch
         # participants of this outer transaction.
-        nested_prev = getattr(plane_db, "_batch_mode", False)
-        plane_db._batch_mode = True
-        try:
+        with plane_db.batch():
             if (
                 server_reachable
                 and not live_mgmt
@@ -8676,8 +8667,6 @@ def set_remote_service_agent(
                     ),
                 )
             return {"entity": {"type": "remote-service", "id": name, "name": name}, "operation": "set"}
-        finally:
-            plane_db._batch_mode = nested_prev
 
     try:
         result = plane_db._mutate("set remote-service %s" % name, "set remote service", write_all)

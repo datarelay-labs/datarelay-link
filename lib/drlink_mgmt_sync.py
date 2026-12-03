@@ -1605,14 +1605,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             # Test/local path without a live Allocator instance. Keep its port
             # reservation inside this outer publication transaction so a later
             # activation failure can roll back the complete mutation.
-            allocation_batch_prev = getattr(plane, "_batch_mode", False)
-            plane._batch_mode = True
-            try:
+            with plane.batch():
                 endpoint_port = v24.allocate_endpoint_port(
                     plane, client["id"], name, pool_class
                 )
-            finally:
-                plane._batch_mode = allocation_batch_prev
 
         if enabled and runtime_verified and endpoint_port is not None:
             try:
@@ -1679,9 +1675,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 status, reason = stored_state
                 publication = _publication_receipt(current_pub)
                 raise NoOpMutation("Remote Service %s already current" % name)
-        nested_prev = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             plane.set_published_service(
                 client["id"],
                 name,
@@ -1725,8 +1719,6 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 "operation": "set",
                 "after": "agent %s remote-service %s" % (machine_id, name),
             }
-        finally:
-            plane._batch_mode = nested_prev
 
     try:
         _mutate_publication(plane, auth,
@@ -2002,9 +1994,7 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
 
     def write():
         nonlocal changed
-        nested_prev = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -2153,8 +2143,6 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 "operation": "status",
                 "after": "agent %s status %s" % (machine_id, len(updated)),
             }
-        finally:
-            plane._batch_mode = nested_prev
 
     # Runtime status, temporary reachability, and endpoint health are
     # operational projections, not desired configuration. Do not advance
