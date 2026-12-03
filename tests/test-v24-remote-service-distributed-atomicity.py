@@ -28,6 +28,21 @@ MACHINE = "aabbccddeeff00112233445566778899"
 HOST = "branch-gateway"
 
 
+# The fixture publishes loopback services (ssh/https/fixed-tcp) that do not
+# exist on a disposable root. Target-health probes must therefore not depend on
+# whether the host running the test happens to listen on 22/443/1521.
+# Every other endpoint (for example this test's own management server on an
+# ephemeral port) keeps using the real probe.
+FIXTURE_SERVICE_PORTS = {22, 443, 1521}
+_REAL_PROBE_TCP = v24._probe_tcp
+
+
+def _fixture_probe_tcp(host, port, timeout=0.2):
+    if str(host) in ("127.0.0.1", "::1", "localhost") and int(port) in FIXTURE_SERVICE_PORTS:
+        return True
+    return _REAL_PROBE_TCP(host, port, timeout=timeout)
+
+
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
     def test_server_managed_remote_service_create_edit_delete(self):
         queued = v24.queue_managed_remote_service(
@@ -296,6 +311,9 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         os.environ.pop("DRLINK_FAULT_ACTIVATION", None)
         os.environ.pop("DRLINK_MGMT_TOKEN", None)
         os.environ.pop("DRLINK_SERVER_REACHABLE", None)
+        probe = mock.patch.object(v24, "_probe_tcp", side_effect=_fixture_probe_tcp)
+        probe.start()
+        self.addCleanup(probe.stop)
         self.server = ControlPlane(self.server_tmp)
         v24.ensure_v2_schema(self.server.conn)
         self.agent = ControlPlane(self.agent_tmp)
@@ -611,28 +629,26 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(int(pub["enabled"]), 0)
 
     def test_successful_create_update_delete_unchanged(self):
-        # This test isolates distributed atomicity from target reachability.
-        # The disposable fixture does not run real listeners on ports 22/443;
-        # target-health behavior is covered separately.
-        with mock.patch.object(v24, "_probe_tcp", return_value=True):
-            created = self._create("svc-ok")
-            port = int(created["view"]["endpoint_port"])
-            self.assertEqual(created["view"]["status"], "HEALTHY")
-            self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 22)
+        # Target reachability is hermetic (see _fixture_probe_tcp); target-health
+        # behavior is covered separately.
+        created = self._create("svc-ok")
+        port = int(created["view"]["endpoint_port"])
+        self.assertEqual(created["view"]["status"], "HEALTHY")
+        self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 22)
 
-            updated = v24.set_remote_service_agent(
-                self.agent,
-                "svc-ok",
-                destination="this-host",
-                service="https",
-                enabled=True,
-                oneshot=True,
-                root=self.agent_tmp,
-                server_reachable=True,
-            )
-            self.assertEqual(updated["view"]["status"], "HEALTHY")
-            self.assertEqual(int(updated["view"]["endpoint_port"]), port)
-            self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 443)
+        updated = v24.set_remote_service_agent(
+            self.agent,
+            "svc-ok",
+            destination="this-host",
+            service="https",
+            enabled=True,
+            oneshot=True,
+            root=self.agent_tmp,
+            server_reachable=True,
+        )
+        self.assertEqual(updated["view"]["status"], "HEALTHY")
+        self.assertEqual(int(updated["view"]["endpoint_port"]), port)
+        self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 443)
 
         v24.unset_remote_service_agent(
             self.agent, "svc-ok", root=self.agent_tmp, server_reachable=True
