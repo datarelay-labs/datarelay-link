@@ -598,9 +598,10 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
   Agent lifecycle exchange; preserve Agent ownership, endpoint reservation and
   access policy. Queue and acknowledge typed requests, reject stale definitions,
   prevent replay, and display pending/failed separately from runtime health.
-  Initial implementation targets the Python lifecycle worker; Windows support,
-  exact-candidate CI and native Server/Agent traffic acceptance remain required
-  before claiming complete cross-platform delivery. User acceptance precedes
+  The Python lifecycle worker (Linux/macOS) and the PowerShell lifecycle worker
+  (Windows) both apply the typed requests; exact-candidate CI and native
+  Server/Agent traffic acceptance remain required before claiming complete
+  cross-platform delivery. User acceptance precedes
   Full User E2E.
 
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI/AI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.

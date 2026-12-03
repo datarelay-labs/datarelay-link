@@ -302,8 +302,9 @@ configuration changes reject the queued edit instead of overwriting them.
 Existing Service Objects are selected in the wizard. Existing access policies
 remain unchanged; test the appropriate policy and real traffic independently.
 Deletion requires confirmation, and same-pool edits preserve the existing
-endpoint. The current implementation uses the Python lifecycle worker; Windows
-PowerShell Agent support is not yet implemented.
+endpoint. Linux/macOS Agents apply requests in the Python lifecycle worker and
+Windows Agents in the PowerShell lifecycle worker, under the same local lock and
+with the same stale-definition, replay and result rules.
 
 ## 6. Server unset commands
 

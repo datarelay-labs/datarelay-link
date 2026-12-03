@@ -49,6 +49,8 @@ $tests = @(
     'test-support-source-provenance.ps1',
     'test-bundle-stdin-reader.ps1',
     'test-v24-binding-uniqueness.ps1',
+    'test-v24-managed-remote-service-requests.ps1',
+    'test-v24-managed-lifecycle-wire.ps1',
     'test-v24-bundle-yaml-indentation.ps1',
     'test-v24-bundle-schema-parity.ps1',
     'test-lifecycle-status-intent.ps1',

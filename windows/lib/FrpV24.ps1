@@ -345,6 +345,184 @@ function Invoke-FrpV24LifecycleSync {
     if (Update-FrpV24RuntimeStatus) { return 0 }
     return (Invoke-FrpV24Synchronize)
 }
+function Get-FrpV24ManagedRequestReceiptPath {
+    return (Join-Path (Get-FrpStateDir) 'v24-managed-request-receipts.json')
+}
+function Read-FrpV24ManagedRequestReceipts {
+    $store = [ordered]@{}
+    $path = Get-FrpV24ManagedRequestReceiptPath
+    if (-not (Test-Path -LiteralPath $path)) { return $store }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $store }
+        $parsed = $raw | ConvertFrom-Json
+        foreach ($p in $parsed.PSObject.Properties) {
+            $store[[string]$p.Name] = [ordered]@{ status = [string]$p.Value.status; reason = [string]$p.Value.reason }
+        }
+    } catch {
+        throw 'ERROR: managed Remote Service request receipts are unreadable'
+    }
+    return $store
+}
+function Save-FrpV24ManagedRequestReceipts {
+    param([Parameter(Mandatory=$true)]$Store)
+    Initialize-FrpDirectories
+    $path = Get-FrpV24ManagedRequestReceiptPath
+    $tmp = $path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($Store | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
+    Restrict-FrpFileAcl -Path $tmp
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Restrict-FrpFileAcl -Path $path
+}
+# Requests arrive as hashtables from the verified lifecycle response; tests and
+# other callers may pass objects. Read both shapes the same way.
+function Get-FrpV24ManagedFieldNames {
+    param($Object)
+    if ($Object -is [System.Collections.IDictionary]) { return @($Object.Keys | ForEach-Object { [string]$_ }) }
+    return @($Object.PSObject.Properties | ForEach-Object { [string]$_.Name })
+}
+function Get-FrpV24ManagedField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+function ConvertTo-FrpV24ManagedDefinition {
+    param($Record)
+    if ($null -eq $Record) { return $null }
+    $port = $null
+    if ($Record.remote_port) { $port = [int64]$Record.remote_port }
+    return [ordered]@{
+        destination = [string]$Record.destination
+        service = [string]$Record.service_object
+        enabled = ([bool]($Record.enabled -ne $false))
+        endpoint_port = $port
+    }
+}
+function Test-FrpV24ManagedDefinitionEqual {
+    param($Current, $Expected)
+    if ($null -eq $Current -or $null -eq $Expected) { return ($null -eq $Current -and $null -eq $Expected) }
+    $names = @(Get-FrpV24ManagedFieldNames $Expected | Sort-Object)
+    if (($names -join ',') -ne 'destination,enabled,endpoint_port,service') { return $false }
+    foreach ($key in @('destination', 'service')) {
+        $want = Get-FrpV24ManagedField $Expected $key
+        if ($want -isnot [string] -or $want -cne [string]$Current[$key]) { return $false }
+    }
+    $enabled = Get-FrpV24ManagedField $Expected 'enabled'
+    if ($enabled -isnot [bool] -or $enabled -ne [bool]$Current['enabled']) { return $false }
+    $port = Get-FrpV24ManagedField $Expected 'endpoint_port'
+    if ($null -eq $port -or $null -eq $Current['endpoint_port']) { return ($null -eq $port -and $null -eq $Current['endpoint_port']) }
+    if ($port -is [bool] -or $port -isnot [ValueType]) { return $false }
+    return ([int64]$port -eq [int64]$Current['endpoint_port'])
+}
+function Assert-FrpV24ManagedRequest {
+    param($Request, [string]$MachineId)
+    if ($null -eq $Request -or $Request -is [string] -or $Request -is [ValueType]) {
+        throw 'ERROR: invalid Remote Service request'
+    }
+    $names = @(Get-FrpV24ManagedFieldNames $Request)
+    if ([string](Get-FrpV24ManagedField $Request 'client_id') -cne $MachineId) {
+        throw 'ERROR: Remote Service request does not target this Agent'
+    }
+    $rid = Get-FrpV24ManagedField $Request 'id'
+    if ($rid -isnot [string] -or $rid -cnotmatch '^rsreq_[0-9a-f]{16}\z') {
+        throw 'ERROR: invalid Remote Service request identity'
+    }
+    $name = Get-FrpV24ManagedField $Request 'name'
+    if ($name -isnot [string] -or $name -cnotmatch '^[A-Za-z][A-Za-z0-9._-]{0,63}\z' -or
+        $name -iin @('enabled', 'disabled', 'policy')) {
+        throw 'ERROR: invalid Remote Service name'
+    }
+    $operation = Get-FrpV24ManagedField $Request 'operation'
+    if ($operation -isnot [string] -or $operation -cnotin @('set', 'delete') -or $names -notcontains 'expected') {
+        throw 'ERROR: unsupported Remote Service request operation'
+    }
+    if ($operation -eq 'set') {
+        $desired = Get-FrpV24ManagedField $Request 'desired'
+        if ($null -eq $desired -or $desired -is [string] -or $desired -is [ValueType] -or
+            (@(Get-FrpV24ManagedFieldNames $desired | Sort-Object) -join ',') -ne 'destination,enabled,service') {
+            throw 'ERROR: invalid typed Remote Service request'
+        }
+        foreach ($key in @('destination', 'service')) {
+            $value = Get-FrpV24ManagedField $desired $key
+            if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { throw 'ERROR: invalid typed Remote Service request' }
+        }
+        if ((Get-FrpV24ManagedField $desired 'enabled') -isnot [bool]) { throw 'ERROR: invalid typed Remote Service request' }
+    }
+}
+function Invoke-FrpV24ManagedRemoteServiceRequests {
+    <#
+    .SYNOPSIS
+      Apply Server-queued typed Remote Service requests through the ordinary
+      local set/unset operations (caller holds the client lock). Mirrors the
+      Linux/macOS Agent: a STARTED receipt is saved before applying so a lost
+      acknowledgement can never replay an old request over a later local edit.
+    #>
+    param([Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Requests)
+    if (-not (Test-Path -LiteralPath (Get-FrpIdentityMacPath))) {
+        throw 'ERROR: Remote Service requests require enrolled management response authentication'
+    }
+    $items = @($Requests)
+    if ($items.Count -gt 8) { throw 'ERROR: too many Remote Service requests' }
+    $machineId = [string](Read-FrpClientState).machine_id
+    if (-not $machineId) { throw 'ERROR: management identity is incomplete' }
+    # Validate the whole batch before any request can change local state.
+    foreach ($request in $items) { Assert-FrpV24ManagedRequest -Request $request -MachineId $machineId }
+
+    $store = Read-FrpV24ManagedRequestReceipts
+    $results = New-Object System.Collections.ArrayList
+    foreach ($request in $items) {
+        $rid = [string](Get-FrpV24ManagedField $request 'id')
+        $name = [string](Get-FrpV24ManagedField $request 'name')
+        $operation = [string](Get-FrpV24ManagedField $request 'operation')
+        if ($store.Contains($rid)) {
+            $status = [string]$store[$rid].status
+            $reason = [string]$store[$rid].reason
+            if ($status -eq 'STARTED') { $status = 'FAILED'; $reason = 'INTERRUPTED' }
+        } else {
+            $current = Get-FrpV24RemoteRecord -Name $name
+            $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current
+            $queuedDelete = (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0)
+            $store[$rid] = [ordered]@{ status = 'STARTED'; reason = '' }
+            Save-FrpV24ManagedRequestReceipts -Store $store
+            $status = 'FAILED'; $reason = 'CONFLICT'
+            if ((Test-FrpV24ManagedDefinitionEqual -Current $currentDef -Expected (Get-FrpV24ManagedField $request 'expected')) -and -not $queuedDelete) {
+                try {
+                    if ($operation -eq 'delete') {
+                        Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -Quiet | Out-Null
+                    } else {
+                        $desired = Get-FrpV24ManagedField $request 'desired'
+                        Invoke-FrpV24SetRemoteService -Name $name `
+                            -Destination ([string](Get-FrpV24ManagedField $desired 'destination')) `
+                            -Service ([string](Get-FrpV24ManagedField $desired 'service')) `
+                            -Enabled ([bool](Get-FrpV24ManagedField $desired 'enabled')) `
+                            -RequireServer -Quiet | Out-Null
+                    }
+                    $saved = Get-FrpV24RemoteRecord -Name $name
+                    if ($operation -eq 'delete') {
+                        if ($null -ne $saved) { throw 'Agent deletion is not synchronized' }
+                    } elseif ($null -eq $saved -or $saved.pending_allocation -eq $true -or -not $saved.remote_port) {
+                        throw 'Agent publication is not synchronized'
+                    }
+                    $status = 'APPLIED'; $reason = ''
+                } catch {
+                    # Never return raw exception text or local paths to the Server.
+                    $status = 'FAILED'; $reason = 'APPLY_FAILED'
+                }
+            }
+        }
+        $store[$rid] = [ordered]@{ status = $status; reason = $reason }
+        Save-FrpV24ManagedRequestReceipts -Store $store
+        [void]$results.Add([ordered]@{ id = $rid; status = $status; reason = $reason })
+    }
+    if ($results.Count -gt 0) {
+        Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results) | Out-Null
+    }
+    foreach ($r in $results) { if ([string]$r.status -ne 'APPLIED') { return 1 } }
+    return 0
+}
 function Update-FrpV24Runtime {
     if (-not (Test-Path -LiteralPath (Get-FrpTomlPath))) {
         throw 'ERROR: frpc.toml is missing; cannot activate Remote Service runtime'

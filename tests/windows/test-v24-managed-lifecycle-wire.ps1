@@ -1,0 +1,108 @@
+. (Join-Path $PSScriptRoot '_import.ps1')
+# Wire-level and worker routing checks for Server-managed Remote Service
+# requests: the signed lifecycle body carries results, the verified response
+# carries requests, and the worker applies them under the client lock.
+try {
+    function Test-FrpIsEnrolled { return $true }
+    function Read-FrpClientState { return [pscustomobject]@{machine_id='agent-id'; allocator_url='https://srv.example.test:8443'} }
+    function Read-FrpIdentityKey { return 'pem' }
+    function Protect-FrpSignMessage { param($PrivatePem, $Message) return 'sig' }
+    function Read-FrpIdentityMac { return 'macsecret' }
+    [System.IO.File]::WriteAllText((Get-FrpIdentityMacPath), 'macsecret')
+
+    $script:bodies = New-Object System.Collections.ArrayList
+    $script:payload = [ordered]@{
+        status = 'ok'
+        remote_service_requests = @(
+            [ordered]@{
+                id = 'rsreq_00000000000000a1'; client_id = 'agent-id'; name = 'web'; operation = 'set'
+                desired = [ordered]@{ destination = 'this-host'; service = 'ssh'; enabled = $true }
+                expected = $null
+            })
+    }
+    function Invoke-FrpHttpsJson {
+        param([string]$Method, [string]$Url, $Body, $Headers)
+        [void]$script:bodies.Add([string]$Body)
+        $wire = [ordered]@{}
+        foreach ($k in $script:payload.Keys) { $wire[$k] = $script:payload[$k] }
+        $wire['response_hmac'] = Get-FrpHmacHex -Secret 'macsecret' -Message (Get-FrpCanonicalJson -Object $script:payload)
+        return ($wire | ConvertTo-Json -Depth 8 -Compress)
+    }
+
+    # Heartbeat without results keeps the exact legacy body.
+    $hb = Invoke-FrpAgentLifecycle -State 'connected'
+    Assert-FrpEqual '{"state":"connected"}' $script:bodies[0] 'legacy heartbeat body is unchanged'
+    Assert-FrpEqual 1 @($hb['remote_service_requests']).Count 'verified response exposes the queued request'
+    $req = @($hb['remote_service_requests'])[0]
+    Assert-FrpTrue ($req -is [System.Collections.IDictionary]) 'production request shape is a dictionary'
+    Assert-FrpTrue $req.Contains('expected') 'a null expected definition keeps its key'
+
+    # Results ride in the signed body as canonical JSON.
+    $res = @([ordered]@{ id = 'rsreq_00000000000000a1'; status = 'APPLIED'; reason = '' })
+    Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults $res | Out-Null
+    $sent = $script:bodies[1] | ConvertFrom-Json
+    Assert-FrpEqual 'connected' $sent.state 'state still reported with results'
+    Assert-FrpEqual 1 @($sent.remote_service_results).Count 'one result reported'
+    Assert-FrpEqual 'APPLIED' $sent.remote_service_results[0].status 'result status on the wire'
+    Assert-FrpEqual 'rsreq_00000000000000a1' $sent.remote_service_results[0].id 'result id on the wire'
+
+    # A tampered response is rejected before any request can be applied.
+    $good = Get-FrpHmacHex -Secret 'macsecret' -Message (Get-FrpCanonicalJson -Object ([ordered]@{status='ok'}))
+    function Invoke-FrpHttpsJson {
+        param([string]$Method, [string]$Url, $Body, $Headers)
+        return ('{"status":"ok","remote_service_requests":[{"id":"rsreq_00000000000000a1"}],"response_hmac":"' + $good + '"}')
+    }
+    $rejected = $false
+    try { Invoke-FrpAgentLifecycle -State 'connected' | Out-Null } catch { $rejected = $_.Exception.Message -match 'HMAC' }
+    Assert-FrpTrue $rejected 'response with a mismatching HMAC is rejected'
+
+    # Dictionary-shaped request from the verified response applies end to end.
+    function Invoke-FrpHttpsJson {
+        param([string]$Method, [string]$Url, $Body, $Headers)
+        [void]$script:bodies.Add([string]$Body)
+        $wire = [ordered]@{}
+        foreach ($k in $script:payload.Keys) { $wire[$k] = $script:payload[$k] }
+        $wire['response_hmac'] = Get-FrpHmacHex -Secret 'macsecret' -Message (Get-FrpCanonicalJson -Object $script:payload)
+        return ($wire | ConvertTo-Json -Depth 8 -Compress)
+    }
+    $script:map = [ordered]@{}
+    function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
+    function Invoke-FrpV24SetRemoteService {
+        param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null, [switch]$SkipRuntime, [switch]$Quiet, [switch]$RequireServer)
+        $script:map[$Name.ToLowerInvariant()] = [pscustomobject]@{name=$Name; destination=$Destination; service_object=$Service; enabled=[bool]$Enabled; remote_port=6001; pending_allocation=$false}
+        return 0
+    }
+    $before = $script:bodies.Count
+    $hb = Invoke-FrpAgentLifecycle -State 'connected'
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @($hb['remote_service_requests'])
+    Assert-FrpEqual 0 $rc 'dictionary-shaped request applies'
+    Assert-FrpTrue ($script:map.Contains('web')) 'service created from the verified response'
+    $lastBody = $script:bodies[$script:bodies.Count - 1] | ConvertFrom-Json
+    Assert-FrpEqual 'APPLIED' $lastBody.remote_service_results[0].status 'applied result reported on the next lifecycle POST'
+    Assert-FrpEqual ($before + 2) $script:bodies.Count 'one heartbeat plus one result report'
+
+    # Worker routing: requests present => apply under the lock; absent => ordinary sync.
+    $script:applied = 0; $script:synced = 0; $script:managedRc = 0
+    $script:heartbeat = @{ remote_service_requests = @(@{id='rsreq_00000000000000b1'}) }
+    function Invoke-FrpAgentLifecycle { param([string]$State = 'connected', $RemoteServiceResults = $null) return $script:heartbeat }
+    function Invoke-FrpV24ManagedRemoteServiceRequests { param($Requests) $script:applied += @($Requests).Count; return $script:managedRc }
+    function Invoke-FrpV24LifecycleSync { $script:synced++; return 0 }
+    $cycle = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 1 $script:applied 'worker applies the heartbeat requests'
+    Assert-FrpEqual 0 $script:synced 'worker skips the ordinary sync while requests are applied'
+    Assert-FrpEqual 'SYNC_OK' $cycle.Lifecycle 'worker lifecycle class on success'
+    $script:managedRc = 1
+    $cycle = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 'SYNC_FAILED' $cycle.Lifecycle 'a failed managed apply is reported as a failed sync'
+    $script:applied = 0
+    $script:heartbeat = @{ remote_service_requests = @() }
+    $cycle = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 0 $script:applied 'no requests: nothing applied'
+    Assert-FrpEqual 1 $script:synced 'no requests: ordinary sync runs'
+    $script:heartbeat = $null
+    $cycle = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 2 $script:synced 'legacy heartbeat without a response body still syncs'
+    Assert-FrpEqual 'SYNC_OK' $cycle.Lifecycle 'legacy heartbeat lifecycle class'
+
+    Write-FrpTestPass 'v24-managed-lifecycle-wire'
+} finally { Remove-FrpWindowsTestRoot }
