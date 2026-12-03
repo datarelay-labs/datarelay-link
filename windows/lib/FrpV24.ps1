@@ -988,13 +988,71 @@ function ConvertTo-FrpV24YamlScalar {
     return "'" + $v.Replace("'", "''") + "'"
 }
 
+# Reject a repeated key inside any JSON object. ConvertFrom-Json keeps the last
+# value silently, while the Python parser rejects the document (F-10).
+function Assert-FrpV24JsonUniqueKeys {
+    param([string]$Text)
+    $stack = New-Object System.Collections.ArrayList
+    $i = 0
+    $n = $Text.Length
+    while ($i -lt $n) {
+        $ch = $Text[$i]
+        if ($ch -eq '"') {
+            $j = $i + 1
+            while ($j -lt $n) {
+                if ($Text[$j] -eq '\') { $j += 2; continue }
+                if ($Text[$j] -eq '"') { break }
+                $j++
+            }
+            $raw = $Text.Substring($i + 1, [Math]::Max(0, [Math]::Min($j, $n) - $i - 1))
+            $top = $(if ($stack.Count -gt 0) { $stack[$stack.Count - 1] } else { $null })
+            if ($null -ne $top -and $top.type -eq 'obj' -and $top.expectKey) {
+                $key = $raw
+                try { $key = [regex]::Unescape($raw) } catch { $key = $raw }
+                if ($top.keys.Contains($key)) { throw ('ERROR: duplicate key in ConfigurationBundle: {0}' -f $key) }
+                [void]$top.keys.Add($key)
+                $top.expectKey = $false
+            }
+            $i = $j + 1
+            continue
+        }
+        if ($ch -eq '{') { [void]$stack.Add(@{ type='obj'; keys=(New-Object 'System.Collections.Generic.HashSet[string]'); expectKey=$true }) }
+        elseif ($ch -eq '[') { [void]$stack.Add(@{ type='arr' }) }
+        elseif (($ch -eq '}' -or $ch -eq ']') -and $stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+        elseif ($ch -eq ',' -and $stack.Count -gt 0 -and $stack[$stack.Count - 1].type -eq 'obj') { $stack[$stack.Count - 1].expectKey = $true }
+        $i++
+    }
+}
+
+# sourceRevision follows the Python rule: absent/null/empty means "not supplied";
+# otherwise a non-negative integer (a quoted integer is accepted; booleans,
+# floats and other types are rejected). A Windows Agent has no local revision
+# counter, so the value is validated and carried but never compared (F-11).
+function ConvertTo-FrpV24SourceRevision {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string] -and $Value -eq '') { return $null }
+    $message = 'ERROR: configurationBundle.sourceRevision must be a non-negative integer.'
+    if ($Value -is [bool]) { throw $message }
+    if ($Value -is [int] -or $Value -is [long]) {
+        if ([long]$Value -lt 0) { throw $message }
+        return [long]$Value
+    }
+    if ($Value -isnot [string]) { throw $message }
+    $parsed = [long]0
+    if ($Value.Trim() -cnotmatch '^[+-]?[0-9]+$' -or -not [long]::TryParse($Value.Trim(), [System.Globalization.NumberStyles]::AllowLeadingSign, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -or $parsed -lt 0) { throw $message }
+    return $parsed
+}
+
 function ConvertTo-FrpV24ValidatedAgentBundle {
     param($Body)
     if ($null -eq $Body -or $Body -isnot [pscustomobject]) { throw 'ERROR: configurationBundle must be a mapping' }
-    if ([string]$Body.context -ne 'agent') { throw 'ERROR: ConfigurationBundle context must be agent on a Windows Agent Host' }
+    if (([string]$Body.context).Trim() -ne 'agent') { throw 'ERROR: ConfigurationBundle context must be agent on a Windows Agent Host' }
     foreach ($field in @($Body.PSObject.Properties.Name)) {
         if ($field -cnotin @('context','sourceRevision','remoteServices')) { throw ('ERROR: unknown Agent Bundle section: {0}' -f $field) }
     }
+    $revision = $null
+    if ('sourceRevision' -cin @($Body.PSObject.Properties.Name)) { $revision = ConvertTo-FrpV24SourceRevision -Value $Body.sourceRevision }
     $items = @()
     if ($null -ne $Body.remoteServices) {
         if ($Body.remoteServices -isnot [array]) { throw 'ERROR: remoteServices must be a list' }
@@ -1032,7 +1090,9 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
             throw 'ERROR: invalid enabled value; expected true or false'
         }
     }
-    return [pscustomobject]@{context='agent';remoteServices=$items}
+    $result = [pscustomobject]@{context='agent';remoteServices=$items}
+    if ($null -ne $revision) { $result | Add-Member -NotePropertyName sourceRevision -NotePropertyValue $revision }
+    return $result
 }
 
 function Read-FrpV24AgentBundle {
@@ -1051,12 +1111,21 @@ function Read-FrpV24AgentBundle {
     if ([string]::IsNullOrWhiteSpace($text)) { throw 'ERROR: ConfigurationBundle is empty' }
     $trim = $text.TrimStart()
     if ($trim.StartsWith('{')) {
+        Assert-FrpV24JsonUniqueKeys -Text $text
         $doc = $text | ConvertFrom-Json
+        $rootNames = @($doc.PSObject.Properties.Name)
+        if ('configurationBundle' -cnotin $rootNames) { throw 'ERROR: configurationBundle root is required' }
+        if ($rootNames.Count -ne 1) { throw 'ERROR: ConfigurationBundle must contain only the top-level key configurationBundle' }
         $body = $doc.configurationBundle
         if ($null -eq $body) { throw 'ERROR: configurationBundle root is required' }
         return ConvertTo-FrpV24ValidatedAgentBundle -Body $body
     }
+    $rootSeen = $false
+    $contextSeen = $false
+    $revisionSeen = $false
+    $remoteSeen = $false
     $context = $null
+    $revisionText = $null
     $items = New-Object System.Collections.ArrayList
     $current = $null
     $inRemote = $false
@@ -1065,42 +1134,70 @@ function Read-FrpV24AgentBundle {
         $line = $rawLine
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line.TrimStart().StartsWith('#')) { continue }
-        if ($line -match '^[ ]*configurationBundle:[ ]*$') { continue }
+        if ($line -match '^configurationBundle:[ ]*$') {
+            if ($rootSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: configurationBundle' }
+            $rootSeen = $true
+            continue
+        }
+        if (-not $rootSeen) { throw 'ERROR: configurationBundle root is required' }
         if ($line -match '^[ ]{2}context:[ ]*(.+?)[ ]*$') {
+            if ($contextSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: context' }
+            $contextSeen = $true
             $context = [string](ConvertFrom-FrpV24YamlScalar -Text $Matches[1])
+            if ($null -ne $current) { [void]$items.Add([pscustomobject]$current); $current = $null }
+            $inRemote = $false
             continue
         }
-        if ($line -match '^[ ]{2}remoteServices:[ ]*\[\][ ]*$') {
-            $inRemote = $true
+        if ($line -match '^[ ]{2}sourceRevision:[ ]*(?<value>.*?)[ ]*$') {
+            if ($revisionSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: sourceRevision' }
+            $revisionSeen = $true
+            $revisionText = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($revisionText -is [string] -and $revisionText -in @('null','~')) { $revisionText = $null }
+            if ($null -ne $current) { [void]$items.Add([pscustomobject]$current); $current = $null }
+            $inRemote = $false
             continue
         }
-        if ($line -match '^[ ]{2}remoteServices:[ ]*$') {
+        if ($line -match '^[ ]{2}remoteServices:[ ]*(\[\])?[ ]*$') {
+            if ($remoteSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: remoteServices' }
+            $remoteSeen = $true
             $inRemote = $true
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
-        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+name:[ ]*(?<value>.+?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
             $itemIndent = $Matches['indent'].Length
             if ($null -ne $sequenceIndent -and $sequenceIndent -ne $itemIndent) {
                 throw 'ERROR: remoteServices sequence items must use the same indentation'
             }
             $sequenceIndent = $itemIndent
             if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
-            $current = [ordered]@{ name = [string](ConvertFrom-FrpV24YamlScalar -Text $Matches['value']) }
+            $current = [ordered]@{}
+            $field = $Matches['field']
+            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($field -eq 'name') { $value = [string]$value }
+            $current[$field] = $value
             continue
         }
-        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
-            if ($null -eq $current) { throw 'ERROR: remoteServices item must start with name' }
+        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state|name):[ ]*(?<value>.*?)[ ]*$') {
+            if ($null -eq $current) { throw 'ERROR: remoteServices item must start with a list entry' }
             if ($Matches['indent'].Length -ne ($sequenceIndent + 2)) {
-                throw 'ERROR: remoteServices fields must align with their item name'
+                throw 'ERROR: remoteServices fields must align with their item'
             }
-            $current[$Matches['field']] = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $field = $Matches['field']
+            if ($current.Contains($field)) { throw ('ERROR: duplicate key in Remote Service: {0}' -f $field) }
+            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($field -eq 'name') { $value = [string]$value }
+            $current[$field] = $value
             continue
         }
         throw ('ERROR: unsupported ConfigurationBundle YAML line: {0}' -f $line.Trim())
     }
     if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
-    return ConvertTo-FrpV24ValidatedAgentBundle -Body ([pscustomobject]@{context=$context;remoteServices=@($items)})
+    if (-not $rootSeen) { throw 'ERROR: configurationBundle root is required' }
+    $body = [ordered]@{ context = $context }
+    if ($revisionSeen) { $body['sourceRevision'] = $revisionText }
+    $body['remoteServices'] = @($items)
+    return ConvertTo-FrpV24ValidatedAgentBundle -Body ([pscustomobject]$body)
 }
 function Export-FrpV24AgentBundleText {
     $lines = New-Object System.Collections.ArrayList
