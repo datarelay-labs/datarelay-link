@@ -362,7 +362,12 @@ function Read-FrpV24ManagedRequestReceipts {
         if ([string]::IsNullOrWhiteSpace($raw)) { return $store }
         $parsed = $raw | ConvertFrom-Json
         foreach ($p in $parsed.PSObject.Properties) {
-            $store[[string]$p.Name] = [ordered]@{ status = [string]$p.Value.status; reason = [string]$p.Value.reason }
+            $entry = [ordered]@{ status = [string]$p.Value.status; reason = [string]$p.Value.reason }
+            foreach ($key in @('epoch','desired_hash','acked_at')) {
+                $prop = $p.Value.PSObject.Properties[$key]
+                if ($null -ne $prop) { $entry[$key] = $prop.Value }
+            }
+            $store[[string]$p.Name] = $entry
         }
     } catch {
         throw 'ERROR: managed Remote Service request receipts are unreadable'
@@ -489,6 +494,58 @@ function Resolve-FrpV24StartedManagedRequest {
     }
     return @('FAILED', 'INTERRUPTED')
 }
+function Get-FrpV24ManagedRequestDigest {
+    param($Request)
+    $intent = [ordered]@{}
+    foreach ($key in @('id','client_id','name','operation','desired','expected')) {
+        $intent[$key] = Get-FrpV24ManagedField $Request $key
+    }
+    return (Get-FrpSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes((Get-FrpCanonicalJson -Object $intent))))
+}
+function Confirm-FrpV24ManagedReceiptAcks {
+    param($Store, [object[]]$Sent, $Response)
+    if ($null -eq $Response -or -not ((Get-FrpV24ManagedFieldNames $Response) -contains 'remote_service_acks')) { return }
+    $acks = @(Get-FrpV24ManagedField $Response 'remote_service_acks')
+    if ($acks.Count -gt $Sent.Count) { throw 'ERROR: invalid managed receipt acknowledgement count' }
+    $confirmed = @{}
+    foreach ($ack in $acks) {
+        $rid = [string](Get-FrpV24ManagedField $ack 'id')
+        $transmitted = @($Sent | Where-Object { $_.id -ceq $rid })
+        if ($transmitted.Count -ne 1 -or $confirmed.ContainsKey($rid) -or
+            (Get-FrpV24ManagedField $ack 'epoch') -cne (Get-FrpV24ManagedField $transmitted[0] 'epoch') -or
+            (Get-FrpV24ManagedField $ack 'disposition') -notin @('RECORDED','ALREADY_FINAL','STALE_EPOCH')) {
+            throw 'ERROR: invalid managed receipt acknowledgement identity'
+        }
+        $confirmed[$rid] = $transmitted[0]
+    }
+    $changed = $false
+    foreach ($rid in $confirmed.Keys) {
+        if (-not $Store.Contains($rid)) { continue }
+        $entry = $Store[$rid]; $receipt = $confirmed[$rid]
+        if ($entry.epoch -ceq (Get-FrpV24ManagedField $receipt 'epoch') -and
+            $entry.status -ceq $receipt.status -and $entry.reason -ceq $receipt.reason -and -not $entry.acked_at) {
+            $entry['acked_at'] = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $changed = $true
+        }
+    }
+    if ($changed) { Save-FrpV24ManagedRequestReceipts -Store $Store }
+}
+function Retry-FrpV24ManagedRequestReceipts {
+    $store = Read-FrpV24ManagedRequestReceipts
+    $results = New-Object System.Collections.ArrayList
+    foreach ($rid in $store.Keys) {
+        $entry = $store[$rid]
+        if ($entry.status -in @('APPLIED','FAILED') -and $entry.epoch -and -not $entry.acked_at) {
+            [void]$results.Add([ordered]@{id=$rid; status=$entry.status; reason=$entry.reason; epoch=$entry.epoch})
+            if ($results.Count -ge 8) { break }
+        }
+    }
+    if ($results.Count -eq 0) { return $null }
+    $response = Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results)
+    Confirm-FrpV24ManagedReceiptAcks -Store $store -Sent @($results) -Response $response
+    return $response
+}
+
 function Invoke-FrpV24ManagedRemoteServiceRequests {
     <#
     .SYNOPSIS
@@ -515,6 +572,17 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
         $name = [string](Get-FrpV24ManagedField $request 'name')
         $operation = [string](Get-FrpV24ManagedField $request 'operation')
         $requestEpoch = Get-FrpV24ManagedField $request 'epoch'
+        if ($null -ne $requestEpoch -and $requestEpoch -isnot [string]) { throw 'ERROR: invalid managed request epoch' }
+        $digest = Get-FrpV24ManagedRequestDigest -Request $request
+        $receiptEpoch = $requestEpoch
+        $ackedAt = $null
+        if ($store.Contains($rid)) {
+            $receiptEpoch = $store[$rid].epoch
+            $ackedAt = $store[$rid].acked_at
+            if ($store[$rid].desired_hash -and $store[$rid].desired_hash -cne $digest) {
+                throw 'ERROR: managed request identity was reused with different intent'
+            }
+        }
         $requestContext = @{}
         if ($requestEpoch -is [string] -and $requestEpoch) {
             $requestContext['ManagedRequest'] = @{id=$rid; epoch=$requestEpoch}
@@ -533,7 +601,7 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
             $current = Get-FrpV24RemoteRecord -Name $name
             $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current
             $queuedDelete = (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0)
-            $store[$rid] = [ordered]@{ status = 'STARTED'; reason = '' }
+            $store[$rid] = [ordered]@{ status = 'STARTED'; reason = ''; epoch = $receiptEpoch; desired_hash = $digest; acked_at = $null }
             Save-FrpV24ManagedRequestReceipts -Store $store
             $status = 'FAILED'; $reason = 'CONFLICT'
             if ((Test-FrpV24ManagedDefinitionEqual -Current $currentDef -Expected (Get-FrpV24ManagedField $request 'expected')) -and -not $queuedDelete) {
@@ -568,16 +636,15 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
                 }
             }
         }
-        $store[$rid] = [ordered]@{ status = $status; reason = $reason }
+        $store[$rid] = [ordered]@{ status = $status; reason = $reason; epoch = $receiptEpoch; desired_hash = $digest; acked_at = $ackedAt }
         Save-FrpV24ManagedRequestReceipts -Store $store
         $receiptResult = [ordered]@{ id = $rid; status = $status; reason = $reason }
-        # O9: name the Server epoch of the delivery; a Server that restored since ignores it.
-        $requestEpoch = Get-FrpV24ManagedField $Request 'epoch'
-        if ($requestEpoch -is [string] -and $requestEpoch) { $receiptResult['epoch'] = $requestEpoch }
+        if ($receiptEpoch -is [string] -and $receiptEpoch) { $receiptResult['epoch'] = $receiptEpoch }
         [void]$results.Add($receiptResult)
     }
     if ($results.Count -gt 0) {
-        Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results) | Out-Null
+        $response = Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results)
+        Confirm-FrpV24ManagedReceiptAcks -Store $store -Sent @($results) -Response $response
     }
     foreach ($r in $results) { if ([string]$r.status -ne 'APPLIED') { return 1 } }
     return 0

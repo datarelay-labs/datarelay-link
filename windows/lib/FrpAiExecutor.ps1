@@ -686,6 +686,14 @@ function Invoke-FrpLifecycleWorkerCycle {
                 $managedRequests = @($heartbeat['remote_service_requests'])
             }
             $rc = Invoke-FrpWithClientLock {
+                if ($heartbeat -is [System.Collections.IDictionary] -and
+                    @($heartbeat['remote_service_capabilities']) -contains 'ack_v1') {
+                    $retried = Retry-FrpV24ManagedRequestReceipts
+                    if ($null -ne $retried) {
+                        $managedRequests = @($retried['remote_service_requests'])
+                        $forceReconcile = ($forceReconcile -or $retried['reconcile_required'] -eq $true)
+                    }
+                }
                 if ($managedRequests.Count -gt 0) { Invoke-FrpV24ManagedRemoteServiceRequests -Requests $managedRequests }
                 else { Invoke-FrpV24LifecycleSync -ForceReconcile:$forceReconcile }
             }

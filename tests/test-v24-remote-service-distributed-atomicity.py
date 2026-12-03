@@ -55,6 +55,43 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(result['results'][0]['epoch'], requests[0]['epoch'])
         self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
 
+    def test_receipt_replay_keeps_original_epoch_not_redelivery_epoch(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'epoch-replay',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = requests[0]['epoch']
+        v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        replacement = v24.rotate_server_epoch(self.server)
+        requests[0]['epoch'] = replacement
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('replay')):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['epoch'], original)
+
+    def test_lost_ack_response_is_reconciled_without_request_redelivery(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'lost-ack',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original_report = mgmt.report_agent_lifecycle_on_server
+        def lose_ack(*args, **kwargs):
+            response = original_report(*args, **kwargs)
+            if kwargs.get('remote_service_results'):
+                raise OSError('lost response after Server commit')
+            return response
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', side_effect=lose_ack):
+            with self.assertRaises(OSError):
+                v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
+        before = self.agent.conn.execute(
+            'SELECT acked_at FROM agent_remote_service_request_receipts WHERE id=?', (requests[0]['id'],)).fetchone()
+        self.assertIsNone(before[0])
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('replay')):
+            response = v24.retry_managed_remote_service_receipts(self.agent, root=self.agent_tmp)
+        self.assertEqual(response['remote_service_requests'], [])
+        self.assertEqual(response['remote_service_acks'][0]['disposition'], 'ALREADY_FINAL')
+        after = self.agent.conn.execute(
+            'SELECT acked_at FROM agent_remote_service_request_receipts WHERE id=?', (requests[0]['id'],)).fetchone()
+        self.assertTrue(after[0])
+
     def test_stale_delivered_request_cannot_publish_after_epoch_rotation(self):
         v24.queue_managed_remote_service(self.server, MACHINE, 'stale-epoch',
             destination='this-host', service='https', enabled=True)

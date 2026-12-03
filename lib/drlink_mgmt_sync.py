@@ -1916,9 +1916,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     # Legacy Agents ignore this additive response field; no Server publication
     # changes until the Agent executes the ordinary authenticated service API.
     requests = []
+    acknowledgements = []
     if state == "connected" and auth.client.get("mgmt_mac_key"):
         if "remote_service_results" in body:
-            v24.acknowledge_managed_remote_service_requests(plane, machine_id, body["remote_service_results"])
+            acknowledgements = v24.acknowledge_managed_remote_service_requests(
+                plane, machine_id, body["remote_service_results"])
+            epochs = {r["id"]: r.get("epoch") for r in body["remote_service_results"]}
+            for ack in acknowledgements:
+                ack["epoch"] = epochs[ack["id"]]
         v24.promote_activation_pending_requests(plane, machine_id)
         requests = v24.deliver_pending_remote_service_requests(plane, machine_id)
     elif "remote_service_results" in body:
@@ -1942,6 +1947,8 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             state == "connected" and (not was_fresh or verification_missing)
         ),
         "remote_service_requests": requests,
+        "remote_service_acks": acknowledgements,
+        "remote_service_capabilities": ["ack_v1", "cancel_v1", "epoch_v1"],
     }
 
 

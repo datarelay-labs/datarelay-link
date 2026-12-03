@@ -84,6 +84,20 @@ try {
     Assert-FrpEqual 'e0a1b2c3d4e5f607' $lastBody.remote_service_results[0].epoch 'receipt echoes the Server epoch of the delivery (O9)'
     Assert-FrpEqual ($before + 2) $script:bodies.Count 'one heartbeat plus one result report'
 
+    # The original receipt epoch is immutable and lost ACKs can be retried without application.
+    $store = Read-FrpV24ManagedRequestReceipts
+    Assert-FrpEqual 'e0a1b2c3d4e5f607' $store['rsreq_00000000000000a1'].epoch 'original epoch persisted'
+    Assert-FrpTrue (-not $store['rsreq_00000000000000a1'].acked_at) 'no implicit ACK'
+    $script:payload.remote_service_acks = @([ordered]@{
+        id='rsreq_00000000000000a1'; epoch='e0a1b2c3d4e5f607'; disposition='ALREADY_FINAL'
+    })
+    $script:payload.remote_service_requests = @()
+    $retry = Retry-FrpV24ManagedRequestReceipts
+    Assert-FrpEqual 'ALREADY_FINAL' $retry['remote_service_acks'][0]['disposition'] 'lost ACK explicitly reconciled'
+    $store = Read-FrpV24ManagedRequestReceipts
+    Assert-FrpTrue ([bool]$store['rsreq_00000000000000a1'].acked_at) 'ACK persisted'
+    Assert-FrpTrue ($null -eq (Retry-FrpV24ManagedRequestReceipts)) 'confirmed receipt not retried'
+
     # Worker routing: requests present => apply under the lock; absent => ordinary sync.
     $script:applied = 0; $script:synced = 0; $script:managedRc = 0
     $script:heartbeat = @{ remote_service_requests = @(@{id='rsreq_00000000000000b1'}) }

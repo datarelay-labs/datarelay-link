@@ -6,6 +6,7 @@ Public nouns and semantics in this module override legacy aliases.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -445,6 +446,10 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN ref_versions TEXT")
     if "effect_applied_at" not in request_cols:
         conn.execute("ALTER TABLE managed_remote_service_requests ADD COLUMN effect_applied_at TEXT")
+    receipt_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(agent_remote_service_request_receipts)")}
+    for col in ("epoch", "desired_hash", "acked_at"):
+        if col not in receipt_cols:
+            conn.execute("ALTER TABLE agent_remote_service_request_receipts ADD COLUMN " + col + " TEXT")
     now = utc_now_iso()
     for plane in POLICY_PLANES:
         row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
@@ -7440,19 +7445,80 @@ def _recover_started_remote_service_request(plane, request: dict, name: str, ope
     return ("FAILED", "ACTIVATION_PENDING") if in_place else ("FAILED", "INTERRUPTED")
 
 
-def _write_agent_request_receipt(plane, rid: str, status: str, reason: str, *, insert: bool) -> None:
-    """Record an Agent receipt as an operation-state write (no Revision, own transaction)."""
+def managed_request_digest(request: dict) -> str:
+    """Hash immutable intent; delivery and cancellation may legitimately change."""
+    intent = {key: request.get(key) for key in
+              ("id", "client_id", "name", "operation", "desired", "expected")}
+    return hashlib.sha256(json.dumps(intent, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _write_agent_request_receipt(plane, rid: str, status: str, reason: str, *, insert: bool,
+                                 epoch: Optional[str] = None, desired_hash: Optional[str] = None) -> None:
+    """Record an Agent receipt as operation state, including the original delivery identity."""
     def writer():
         if insert:
             plane.conn.execute(
-                "INSERT INTO agent_remote_service_request_receipts(id,status,reason) VALUES(?,?,?)",
-                (rid, status, reason))
+                "INSERT INTO agent_remote_service_request_receipts(id,status,reason,epoch,desired_hash) "
+                "VALUES(?,?,?,?,?)", (rid, status, reason, epoch, desired_hash))
         else:
             _transitions.transition(plane.conn, "agent_remote_service_request_receipts", rid,
                                     frm="STARTED", to=status, reason=reason)
         return {"entity": {"type": "remote_service_request_receipt", "id": rid},
                 "operation": "receipt", "after": status}
     plane.operate("remote-service-request-receipt", rid, writer)
+
+
+def _accept_managed_receipt_acks(plane, sent: list, response: dict) -> None:
+    """Only mark a persisted, transmitted receipt acknowledged on an explicit Server response."""
+    if not isinstance(response, dict) or "remote_service_acks" not in response:
+        return  # legacy Server: retain receipts, do not infer confirmation
+    transmitted = {r["id"]: r for r in sent}
+    acks = response["remote_service_acks"]
+    if not isinstance(acks, list) or len(acks) > len(sent):
+        raise ControlPlaneError("Invalid Remote Service receipt acknowledgement.")
+    confirmed = set()
+    for ack in acks:
+        if not isinstance(ack, dict) or ack.get("id") not in transmitted:
+            raise ControlPlaneError("Unexpected Remote Service receipt acknowledgement.")
+        rid = ack["id"]
+        if (rid in confirmed or ack.get("epoch") != transmitted[rid].get("epoch")
+                or ack.get("disposition") not in ("RECORDED", "ALREADY_FINAL", "STALE_EPOCH")):
+            raise ControlPlaneError("Invalid Remote Service receipt acknowledgement identity.")
+        confirmed.add(rid)
+    if not confirmed:
+        return
+    def writer():
+        changed = 0
+        for rid in confirmed:
+            receipt = transmitted[rid]
+            changed += plane.conn.execute(
+                "UPDATE agent_remote_service_request_receipts SET acked_at=? "
+                "WHERE id=? AND epoch IS ? AND status=? AND reason=? AND acked_at IS NULL",
+                (utc_now_iso(), rid, receipt.get("epoch"), receipt["status"], receipt["reason"])).rowcount
+        if not changed:
+            raise NoOpMutation("Receipts already acknowledged")
+        return {"entity": {"type": "remote_service_request_receipt", "id": ",".join(sorted(confirmed))},
+                "operation": "acknowledged", "after": "%d receipt(s) acknowledged" % changed}
+    try:
+        plane.operate("remote-service-receipt-ack", "Confirm Agent receipts", writer)
+    except NoOpMutation:
+        pass
+
+
+def retry_managed_remote_service_receipts(plane, *, root: Optional[str] = None) -> Optional[dict]:
+    """Re-report completed receipts, even when the Server no longer delivers their request."""
+    import drlink_mgmt_sync as mgmt
+    rows = plane.conn.execute(
+        "SELECT id,status,reason,epoch FROM agent_remote_service_request_receipts "
+        "WHERE acked_at IS NULL AND status IN ('APPLIED','FAILED') AND epoch IS NOT NULL "
+        "ORDER BY rowid LIMIT 8").fetchall()
+    if not rows:
+        return None
+    results = [dict(r) for r in rows]
+    response = mgmt.report_agent_lifecycle_on_server(root=root, remote_service_results=results)
+    _accept_managed_receipt_acks(plane, results, response)
+    return response
 
 
 def apply_managed_remote_service_requests(plane, requests: list, *, root: Optional[str] = None) -> dict:
@@ -7489,8 +7555,16 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
         operation = request.get("operation")
         if operation not in ("set", "delete") or "expected" not in request:
             raise ControlPlaneError("Unsupported Remote Service request operation.")
-        receipt = plane.conn.execute("SELECT status,reason FROM agent_remote_service_request_receipts WHERE id=?",
-                                     (rid,)).fetchone()
+        request_epoch = request.get("epoch")
+        if request_epoch is not None and not isinstance(request_epoch, str):
+            raise ControlPlaneError("Invalid Remote Service request epoch.")
+        digest = managed_request_digest(request)
+        receipt = plane.conn.execute(
+            "SELECT status,reason,epoch,desired_hash FROM agent_remote_service_request_receipts WHERE id=?",
+            (rid,)).fetchone()
+        receipt_epoch = receipt["epoch"] if receipt is not None else request_epoch
+        if receipt is not None and receipt["desired_hash"] is not None and receipt["desired_hash"] != digest:
+            raise ControlPlaneError("Remote Service request identity was reused with different intent.")
         stored_status = "STARTED"
         if receipt is not None:
             status, reason = receipt["status"], receipt["reason"]
@@ -7501,7 +7575,8 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
             # F-16: the Server cancelled after delivery. Nothing was started
             # here, so record a final receipt and do not apply the request.
             status, reason = "FAILED", "CANCELLED"
-            _write_agent_request_receipt(plane, rid, status, reason, insert=True)
+            _write_agent_request_receipt(plane, rid, status, reason, insert=True,
+                                         epoch=receipt_epoch, desired_hash=digest)
             stored_status = status
         else:
             current = plane.conn.execute(
@@ -7511,7 +7586,8 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                 "destination": current["destination"], "service": current["service_object"],
                 "enabled": bool(current["enabled"]), "endpoint_port": current["endpoint_port"],
             }
-            _write_agent_request_receipt(plane, rid, "STARTED", "", insert=True)
+            _write_agent_request_receipt(plane, rid, "STARTED", "", insert=True,
+                                         epoch=receipt_epoch, desired_hash=digest)
             status, reason = "FAILED", "CONFLICT"
             activation_pending = False
             if current_def == request.get("expected") and not (current and current["delete_pending"]):
@@ -7549,12 +7625,13 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
         if stored_status == "STARTED" and status != "STARTED":
             _write_agent_request_receipt(plane, rid, status, reason, insert=False)
         receipt_result = {"id": rid, "status": status, "reason": reason}
-        if isinstance(request.get("epoch"), str):
-            # O9: name the Server epoch of the delivery; a Server that restored since ignores it.
-            receipt_result["epoch"] = request["epoch"]
+        if isinstance(receipt_epoch, str):
+            # A replay reports the original delivery, never the new delivery's epoch.
+            receipt_result["epoch"] = receipt_epoch
         results.append(receipt_result)
     if results:
-        mgmt.report_agent_lifecycle_on_server(root=actual_root, remote_service_results=results)
+        response = mgmt.report_agent_lifecycle_on_server(root=actual_root, remote_service_results=results)
+        _accept_managed_receipt_acks(plane, results, response)
     return {"status": "DEGRADED" if any(r["status"] != "APPLIED" for r in results) else "SYNCHRONIZED",
             "updated": sum(r["status"] == "APPLIED" for r in results), "results": results}
 
