@@ -534,8 +534,11 @@ class PolicyCache:
         protocol: str,
         method=None,
         candidate_ips=None,
+        admitted: bool = False,
     ) -> dict:
         """Authorize on a request-private SQLite connection. Fail closed.
+
+        ``admitted=True`` re-authorizes a live session (expiry is admission-only).
 
         The cached plane is shared and is only safe while the cache lock is
         held. authorize_internet runs SQL; using that plane after the lock
@@ -577,6 +580,7 @@ class PolicyCache:
                 protocol=protocol,
                 candidate_ips=candidate_ips,
                 validated_revision=int(isolated._validated_revision),
+                admitted=admitted,
             )
             if decision.get("decision") == self._RP.DECISION_ALLOW:
                 decision["decision"] = EG.DECISION_ALLOW
@@ -638,6 +642,7 @@ def session_still_authorized(
         protocol=session["protocol"],
         method=session.get("method"),
         candidate_ips=[peer],
+        admitted=True,
     )
     if decision.get("decision") != EG.DECISION_ALLOW:
         return False

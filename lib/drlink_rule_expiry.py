@@ -113,11 +113,15 @@ def row_expires_at(row) -> Optional[str]:
         return None
 
 
-def rule_in_effect(row, *, now: Optional[datetime] = None) -> bool:
-    """enabled AND not expired. Used at every new authorization (no cleanup timer)."""
+def rule_in_effect(row, *, now: Optional[datetime] = None, ignore_expiry: bool = False) -> bool:
+    """enabled AND not expired. Used at every new authorization (no cleanup timer).
+
+    ``ignore_expiry`` re-checks an already admitted session: expiry is admission-only,
+    but a disabled Rule is still an explicit revocation.
+    """
     if not row["enabled"]:
         return False
-    return not is_expired(row_expires_at(row), now=now)
+    return ignore_expiry or not is_expired(row_expires_at(row), now=now)
 
 
 def format_expiry(expires_at: Optional[str], *, now: Optional[datetime] = None) -> str:

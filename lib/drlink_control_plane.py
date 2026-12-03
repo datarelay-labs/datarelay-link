@@ -3585,7 +3585,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"
         ):
-            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
+            if not _rule_expiry.rule_in_effect(rule_row, ignore_expiry=_ignore_expiry):
                 continue
             view = self._rule_view(rule_row)
             src_ok = False
@@ -3805,7 +3805,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'internet' ORDER BY name"
         ):
-            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
+            if not _rule_expiry.rule_in_effect(rule_row, ignore_expiry=_ignore_expiry):
                 continue
             rule_rows.append(rule_row)
 

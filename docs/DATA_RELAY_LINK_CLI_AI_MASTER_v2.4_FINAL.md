@@ -1163,6 +1163,8 @@ It is an optional property of the existing Rule, set with the one-shot tail fiel
   does not fall back to the no-policy ALLOW.
 - Expiry is admission-only: connections, sessions and jobs already admitted are not terminated. The Wizard
   review and `help` say so.
+- A live Internet Access or Fixed TCP session is re-authorized against the address it is actually connected to.
+  Disabling, removing or changing the Rule ends it; a lapsed expiry does not.
 
 # 21. Human Rule Wizard
 
