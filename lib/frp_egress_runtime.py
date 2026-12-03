@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import ctypes
+import ipaddress
 import json
 import os
 import platform
@@ -604,14 +605,31 @@ class PolicyCache:
                     pass
 
 
+def normalize_ip(value) -> str:
+    """Canonical compressed form of an IP literal, or "" when not an IP."""
+    try:
+        return ipaddress.ip_address(str(value or "").strip()).compressed
+    except ValueError:
+        return ""
+
+
 def session_still_authorized(
     *,
     cache: PolicyCache,
     session: dict,
     update_generation: Optional[Callable[[str, int], None]] = None,
 ) -> bool:
-    """Option B: re-authorize against current canonical Internet Access policy."""
+    """Option B: re-authorize the live peer against current Internet Access policy.
+
+    The session is bound to the address the gateway actually connected to
+    (``connected_ip``). Another still-authorized candidate address must never
+    keep a session alive once its own peer lost authorization, and a session
+    that does not record its peer fails closed.
+    """
     if not hasattr(cache, "authorize"):
+        return False
+    peer = normalize_ip(session.get("connected_ip"))
+    if not peer:
         return False
     decision = cache.authorize(
         source_ip=session["source_ip"],
@@ -619,23 +637,19 @@ def session_still_authorized(
         port=int(session["port"]),
         protocol=session["protocol"],
         method=session.get("method"),
-        candidate_ips=session.get("authorized_candidates") or session.get("candidate_ips"),
+        candidate_ips=[peer],
     )
-    if decision.get("decision") == EG.DECISION_ALLOW:
-        # Mid-session: require the previously authorized set to remain eligible.
-        prev = list(session.get("authorized_candidates") or [])
-        now = list(decision.get("authorized_candidates") or [])
-        if prev and not set(prev).intersection(now):
-            return False
-        gen = decision.get("policy_generation")
-        if gen is not None:
-            if update_generation is not None:
-                update_generation(session["session_id"], int(gen))
-            session["policy_generation"] = int(gen)
-        if now:
-            session["authorized_candidates"] = now
-        return True
-    return False
+    if decision.get("decision") != EG.DECISION_ALLOW:
+        return False
+    now = {normalize_ip(ip) for ip in decision.get("authorized_candidates") or []}
+    if peer not in now:
+        return False
+    gen = decision.get("policy_generation")
+    if gen is not None:
+        if update_generation is not None:
+            update_generation(session["session_id"], int(gen))
+        session["policy_generation"] = int(gen)
+    return True
 
 
 def relay_bidirectional(
