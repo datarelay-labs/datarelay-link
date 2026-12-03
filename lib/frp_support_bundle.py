@@ -191,6 +191,26 @@ def sanitize_json_value(value: Any) -> Any:
     return value
 
 
+def sanitize_log_text(text: str) -> str:
+    """Sanitize a log tail: free-text redaction first (it also removes multi-line
+    private keys), then every line that is a JSON document is rewritten with its
+    secret-named fields removed, so field-name based secrets in structured logs
+    never depend on the value's shape."""
+    out: List[str] = []
+    for line in redact_text(text).splitlines():
+        stripped = line.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                doc = json.loads(stripped)
+            except ValueError:
+                out.append(line)
+                continue
+            out.append(json.dumps(sanitize_json_value(doc), ensure_ascii=False, separators=(",", ":")))
+        else:
+            out.append(line)
+    return "\n".join(out) + ("\n" if out else "")
+
+
 def write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     sanitized = redact_text(text)
@@ -803,7 +823,7 @@ class BundleBuilder:
                         data = path.read_bytes()
                         if len(data) > 100_000:
                             data = data[-100_000:]
-                        text = data.decode("utf-8", errors="replace")
+                        text = sanitize_log_text(data.decode("utf-8", errors="replace"))
                         self.stage_write("logs/%s" % name, text)
                         self.add_section("logs")
                         seen.add(name)

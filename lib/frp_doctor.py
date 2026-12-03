@@ -71,6 +71,52 @@ SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Secrets in free-form log text. SECRET_RE only matches a few product-specific
+# shapes; logs also carry generic credentials (JSON fields, headers, assignments,
+# multi-line private keys), so these patterns redact the value and keep the key.
+_PEM_BLOCK_RE = re.compile(
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)',
+    re.DOTALL,
+)
+# A tail-truncated log can start inside a key body, leaving an END marker with no
+# BEGIN. Key body lines are whitespace-free tokens, so the run of such lines right
+# before the stray END is key material; ordinary log lines (which contain
+# whitespace) stop the run and are kept.
+_PEM_END_RE = re.compile(r'-----END [A-Z ]*PRIVATE KEY-----')
+
+
+def _redact_orphan_key_ends(text):
+    # Linear single pass: a regex over the whole text would backtrack
+    # quadratically on long runs of whitespace-free lines.
+    if '-----END ' not in text:
+        return text
+    out = []
+    for line in text.split('\n'):
+        if _PEM_END_RE.search(line):
+            while out and out[-1].strip() and not re.search(r'\s', out[-1].strip()):
+                out.pop()
+            out.append('[redacted private key]')
+        else:
+            out.append(line)
+    return '\n'.join(out)
+_SECRET_FIELD = (
+    r'(?:client[_-]?secret|(?:access|refresh|id|auth|api|session|bootstrap|bearer)[_-]?token|'
+    r'secret|password|passwd|api[_-]?key|private[_-]?key|mgmt[_-]?mac[_-]?key)'
+)
+_AUTH_HEADER_RE = re.compile(
+    r'((?:proxy-)?authorization["\']?\s*[:=]\s*["\']?)(?:(?:bearer|basic|token)\s+)?[^\s"\',;}]+',
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r'\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}', re.IGNORECASE)
+_FIELD_QUOTED_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
+    re.IGNORECASE,
+)
+_FIELD_BARE_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?!\[redacted\]|<redacted>)[^\s"\',;&}\]]+',
+    re.IGNORECASE,
+)
+
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 SUPPORTED_DISTRO_IDS = {
     'ubuntu', 'rocky', 'almalinux', 'amzn', 'centos', 'rhel', 'debian', 'fedora',
@@ -139,6 +185,12 @@ def redact(text):
     if not text:
         return ''
     text = str(text)
+    text = _PEM_BLOCK_RE.sub('[redacted private key]', text)
+    text = _redact_orphan_key_ends(text)
+    text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + '[redacted]', text)
+    text = _BEARER_RE.sub(lambda m: m.group(1) + ' [redacted]', text)
+    text = _FIELD_QUOTED_RE.sub(lambda m: m.group(1) + '"[redacted]"', text)
+    text = _FIELD_BARE_RE.sub(lambda m: m.group(1) + '[redacted]', text)
     # Preserve /i/<redacted> shape for short-URL path logs.
     text = re.sub(r'(/i/)[^/?\s#]+', r'\1<redacted>', text, flags=re.IGNORECASE)
     text = re.sub('((?:https://[^/\\s]+|GET |HEAD )/)([A-Za-z0-9_-]{6,8})(?=[?\\s\\"\\\'#$|)]|$)', lambda m: m.group(1)+'<redacted>' if m.group(2).lower() not in ('enroll','zt0000','zt000000','healthz') else m.group(0), text)
