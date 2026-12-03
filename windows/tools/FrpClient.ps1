@@ -830,10 +830,15 @@ function Invoke-FrpClientUpdate {
         'client-state.json' = (Get-FrpStatePath)
         'version'           = (Get-FrpVersionPath)
     }
+    # Record which files did not exist before the update: a rollback must remove what the failed
+    # update created, not only restore what it replaced.
+    $absentBefore = New-Object System.Collections.ArrayList
     foreach ($name in @($snapshotMap.Keys)) {
         $src = $snapshotMap[$name]
         if (Test-Path -LiteralPath $src) {
             Copy-FrpProtectedFile -Source $src -Destination (Join-Path $backupRoot $name) | Out-Null
+        } else {
+            [void]$absentBefore.Add($name)
         }
     }
     $wasRunning = $false
@@ -866,8 +871,15 @@ function Invoke-FrpClientUpdate {
         try {
             foreach ($name in @('frpc.exe', 'frpc.toml', 'client-state.json', 'version')) {
                 $bak = Join-Path $backupRoot $name
-                if (-not (Test-Path -LiteralPath $bak)) { continue }
                 $dest = $snapshotMap[$name]
+                if ($absentBefore -contains $name) {
+                    if (Test-Path -LiteralPath $dest) {
+                        Remove-Item -LiteralPath $dest -Force
+                    }
+                    if (Test-Path -LiteralPath $dest) { throw ('could not remove {0} created by the failed update' -f $name) }
+                    continue
+                }
+                if (-not (Test-Path -LiteralPath $bak)) { continue }
                 $destDir = Split-Path -Parent $dest
                 if (-not (Test-Path -LiteralPath $destDir)) {
                     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
