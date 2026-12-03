@@ -590,14 +590,26 @@ def _load_response_mac(root: Optional[str] = None) -> str:
         return ""
 
 
-def _verify_response_mac(data: dict, root: Optional[str] = None) -> dict:
-    """Verify existing management response HMAC when the Agent has a MAC key."""
+def _verify_response_mac(
+    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None
+) -> dict:
+    """Authenticate a management response and bind it to the request that produced it.
+
+    An enrolled Agent always has client-identity.mac, so a missing, empty or unreadable key is a
+    repair failure, never "accept unsigned". Only hermetic test fixtures (DRLINK_TEST_ROOT) run
+    without a key. The Server signs ``request_nonce`` (the nonce of the authenticated request)
+    inside the response, so a response recorded for another request cannot be replayed here.
+    """
     mac = _load_response_mac(root)
     if not mac:
-        # Test fixtures without enrollment MAC rely on TLS. Production enrolled
-        # Agents always have client-identity.mac.
-        data.pop("response_hmac", None)
-        return data
+        if os.environ.get("DRLINK_TEST_ROOT"):
+            data.pop("response_hmac", None)
+            data.pop("request_nonce", None)
+            return data
+        raise MgmtSyncError(
+            "ERROR:\nThis Managed Host has no usable management response key.\n\n"
+            "Re-enroll or repair the Agent. No changes were applied."
+        )
     received = str(data.pop("response_hmac", "") or "").strip()
     if not received:
         raise MgmtSyncError(
@@ -608,6 +620,12 @@ def _verify_response_mac(data: dict, root: Optional[str] = None) -> dict:
     if not hmac.compare_digest(received, expected):
         raise MgmtSyncError(
             "ERROR:\nThe DRLink Server management response failed integrity verification.\n\n"
+            "No changes were applied."
+        )
+    bound = data.pop("request_nonce", None)
+    if request_nonce is None or not isinstance(bound, str) or not hmac.compare_digest(bound, request_nonce):
+        raise MgmtSyncError(
+            "ERROR:\nThe DRLink Server management response does not belong to this request.\n\n"
             "No changes were applied."
         )
     return data
@@ -725,7 +743,7 @@ def _request_json(
             % str(data.get("error")).strip()
         )
     try:
-        return _verify_response_mac(data, root=root)
+        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
     except MgmtSyncError as exc:
         if mutating:
             raise MgmtAmbiguousWriteError(
@@ -1068,7 +1086,11 @@ class InMemoryMgmtVerifier:
 def _authenticate_mgmt_api(verifier, headers, body, *, op, method, path) -> MgmtAuthContext:
     if verifier is None:
         raise MgmtAuthError("management authentication required")
-    return verifier.authenticate(headers, body, op=op, method=method, path=path)
+    auth = verifier.authenticate(headers, body, op=op, method=method, path=path)
+    # IA-14: a Managed Host without a response key cannot verify any answer, so refuse
+    # before the request mutates anything instead of replying unsigned.
+    _require_response_key(auth)
+    return auth
 
 
 def _commit_auth_nonce(verifier, auth: MgmtAuthContext) -> None:
@@ -1077,11 +1099,17 @@ def _commit_auth_nonce(verifier, auth: MgmtAuthContext) -> None:
         raise MgmtAuthError(error)
 
 
-def _with_response_mac(payload: dict, auth: MgmtAuthContext) -> dict:
+def _require_response_key(auth: MgmtAuthContext) -> str:
     mac = str(auth.client.get("mgmt_mac_key") or "").strip()
     if not mac:
-        return payload
+        raise MgmtAuthError("management response authentication is not available")
+    return mac
+
+
+def _with_response_mac(payload: dict, auth: MgmtAuthContext) -> dict:
+    mac = _require_response_key(auth)
     out = dict(payload)
+    out["request_nonce"] = auth.nonce
     out["response_hmac"] = MGMT.hmac_hex(mac, MGMT.canonical_json(out))
     return out
 

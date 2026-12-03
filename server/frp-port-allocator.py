@@ -3381,6 +3381,8 @@ class Allocator:
             'registry_service_ids': registry_service_ids,
         }
         response_payload['public_hostname'] = cfg_public_hostname(self.cfg)
+        # Bind the signed response to the authenticated request that produced it.
+        response_payload['request_nonce'] = str(headers.get('X-Mgmt-Nonce') or '').strip().lower()
         response_payload['response_hmac'] = MGMT.hmac_hex(
             response_mac_key, canonical_json(response_payload)
         )
@@ -3813,6 +3815,9 @@ class Allocator:
                     'management response authentication is not available',
                     'SERVER_MUTATION_FAILED',
                 )
+            response_payload['request_nonce'] = str(
+                headers.get('X-Mgmt-Nonce') or ''
+            ).strip().lower()
             response_payload['response_hmac'] = MGMT.hmac_hex(
                 mac_secret, canonical_json(response_payload)
             )
