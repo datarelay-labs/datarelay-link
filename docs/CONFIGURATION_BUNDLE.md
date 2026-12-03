@@ -191,6 +191,18 @@ configurationBundle:
 
 This fails validation and applies no change.
 
+### 6.1 Input types, null and size bounds
+
+A malformed Bundle is refused whole with the canonical `No changes were applied.` error. Nothing is coerced or partially read.
+
+- List sections (`networkObjects`, `networkGroups`, `serviceObjects`, `serviceGroups`, `permissionObjects`, `permissionGroups`, `remoteServices`) must be lists of mappings. Access sections (`remoteAccess`, `internetAccess`, `aiAccess`) must be mappings. A boolean, number or text value is rejected.
+- `null` or an omitted section means "not declared" and leaves that part of the configuration unchanged. Only `state: absent` removes a resource or resets a policy.
+- Access `mode: null` and `enforcement: null` mean "not declared", never a value. `expires: null` and `paths: null` keep their documented meaning (clear the expiry, clear the path scopes); the plan reports them as a security impact.
+- `state` accepts only `present` or `absent`, case-insensitive. Any other value is rejected.
+- A service `port` is an integer from 1 to 65535. A quoted decimal integer is accepted. Booleans, floats and other text are rejected instead of being truncated.
+- Field names must be text.
+- Input is limited to 1 MiB (file, standard input and parser) and to a bounded nesting depth.
+
 ## 7. Exact-list fields
 
 When these list fields are supplied, they represent the exact desired list for that resource:

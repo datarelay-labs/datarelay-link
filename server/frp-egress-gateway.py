@@ -1130,30 +1130,14 @@ def _read_and_validate_client_hello(
 
 
 def _session_still_authorized(gw: GatewayState, session: dict) -> bool:
-    """Option B: re-authorize against current SQLite Internet Access policy only."""
-    if not hasattr(gw.cache, "authorize"):
-        return False
-    decision = gw.cache.authorize(
-        source_ip=session["source_ip"],
-        hostname=session["hostname"],
-        port=int(session["port"]),
-        protocol=session["protocol"],
-        method=session.get("method") or "CONNECT",
-        candidate_ips=session.get("authorized_candidates") or session.get("candidate_ips"),
+    """Option B: re-authorize the connected peer against current policy."""
+    if not session.get("method"):
+        session["method"] = "CONNECT"
+    return RT.session_still_authorized(
+        cache=gw.cache,
+        session=session,
+        update_generation=gw.update_session_generation,
     )
-    if decision.get("decision") == EG.DECISION_ALLOW:
-        prev = list(session.get("authorized_candidates") or [])
-        now = list(decision.get("authorized_candidates") or [])
-        if prev and not set(prev).intersection(now):
-            return False
-        gen = decision.get("policy_generation")
-        if gen is not None:
-            gw.update_session_generation(session["session_id"], int(gen))
-            session["policy_generation"] = int(gen)
-        if now:
-            session["authorized_candidates"] = now
-        return True
-    return False
 
 
 def _relay_bidirectional(
@@ -1458,6 +1442,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "policy_generation": int(decision.get("policy_generation") or 0),
             "candidate_ips": list(decision.get("candidate_ips") or []),
             "authorized_candidates": list(decision.get("authorized_candidates") or []),
+            "connected_ip": RT.normalize_ip(upstream.getpeername()[0]),
             "start_time": time.time(),
         }
         gw.register_session(session)

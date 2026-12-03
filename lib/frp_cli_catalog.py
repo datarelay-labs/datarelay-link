@@ -808,6 +808,21 @@ def find(tokens, role=None, include_aliases=False):
             if len(path) > best_len:
                 best = cmd
                 best_len = len(path)
+    if best is not None and best["path"] in (("set", "managed-host"), ("unset", "managed-host")) \
+            and len(tokens) >= 4 and tokens[3] == "remote-service":
+        setting = best["path"][0] == "set"
+        args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
+                _arg("<NAME>", C_CLIENT_SERVICE))
+        best = dict(best, args=args, tail="any" if setting else None,
+                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
+                    confirmation="none" if setting else "y_n",
+                    summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
+                    detail="The request is applied by the authenticated owning Agent. "
+                           "PENDING is not active. Remote Access policy is unchanged.",
+                    examples=(("set managed-host ubuntu-prod remote-service https",
+                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                              if setting else ("unset managed-host ubuntu-prod remote-service https",)))
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
         # This positional leaf removes inventory membership, not the Host.
@@ -819,6 +834,11 @@ def find(tokens, role=None, include_aliases=False):
             "Services and public ports are unchanged. The explicit command "
             "is sufficient approval; no additional confirmation is required."
         )
+        # The shared row advertises group|remote-service; this leaf is the group form only.
+        group_args = list(best["args"])
+        group_args[1] = dict(group_args[1], name="group", complete=["group"])
+        group_args[2] = dict(group_args[2], name="<GROUP>")
+        best["args"] = tuple(group_args)
         best["help_args"] = tuple(dict(arg, required=True) for arg in best["args"])
         best["examples"] = ("unset managed-host ubuntu-prod group edge",)
     if best is not None and best["path"] == ("set", "ai-identity") and len(tokens) >= 4:
@@ -1474,6 +1494,8 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
+            "  set managed-host <HOST> remote-service <NAME>\n"
+            "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
             "  show managed-host <HOST> addresses\n"
             "  set enrollment\n"
@@ -1557,7 +1579,10 @@ def domain_help(topic, role):
                 "Remote Services are owned by Agent Hosts.\n\n"
                 "On the Server:\n"
                 "  show managed-services\n"
-                "  show managed-host <HOST> remote-services\n\n"
+                "  show managed-host <HOST> remote-services\n"
+                "  set managed-host <HOST> remote-service <NAME>\n"
+                "  unset managed-host <HOST> remote-service <NAME>\n"
+                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"

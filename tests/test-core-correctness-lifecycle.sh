@@ -240,7 +240,7 @@ pass "DUAL_ROLE_SERVER_UNINSTALL_PRESERVES_CLIENT_LIBS"
 # shellcheck source=lib/frp-server-upgrade.sh
 . "$ROOT/lib/frp-server-upgrade.sh"
 for need in frp_mgmt_auth.py frp_pki.py frp_client_registry.py \
-  frp_enrollment_lifecycle.py frp_zero_touch.py frp_audit.py; do
+  frp_enrollment_lifecycle.py frp_zero_touch.py frp_audit.py drlink_v24.py; do
   found=0
   for rel in "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     [[ "$rel" == "$need" ]] && found=1

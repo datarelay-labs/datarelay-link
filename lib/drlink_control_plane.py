@@ -98,6 +98,11 @@ BACKUP_REQUIRED_TABLES = (
     "published_services",
 )
 OAUTH_UNBOUND_PRINCIPAL = "__oauth_unbound__"
+OAUTH_REDIRECT_BLOCKED_SCHEMES = frozenset((
+    "javascript", "data", "file", "vbscript", "blob", "about", "ftp", "ftps", "ws", "wss",
+    "mailto", "tel", "sms", "http", "https",
+))
+
 OAUTH_ACCESS_TTL = 3600
 OAUTH_REFRESH_TTL = 30 * 24 * 3600
 OAUTH_PENDING_TTL = 600
@@ -231,9 +236,12 @@ def _ai_job_deadline_iso(now_iso: str, timeout_seconds: int) -> str:
 
 
 def _ai_job_deadline_passed(deadline_at: Optional[str], *, now_iso: Optional[str] = None) -> bool:
+    """True once the deadline passed. A missing deadline never expires; an unreadable one is expired."""
+    if not str(deadline_at or "").strip():
+        return False
     deadline = _parse_ai_job_ts(deadline_at)
     if deadline is None:
-        return False
+        return True
     now = _parse_ai_job_ts(now_iso) if now_iso else datetime.now(timezone.utc)
     if now is None:
         now = datetime.now(timezone.utc)
@@ -673,6 +681,18 @@ class ControlPlane:
             (keep_last,),
         )
         return int(cursor.rowcount or 0)
+
+    def terminalize_restored_remote_service_requests(self) -> int:
+        """Requests still PENDING in a restored database were never applied against it.
+
+        Replaying them would resurrect stale operator intent, so they end as
+        FAILED/RESTORED and the operator sets them again.
+        """
+        changed = self.conn.execute(
+            "UPDATE managed_remote_service_requests SET status='FAILED', reason='RESTORED', "
+            "completed_at=? WHERE status='PENDING'", (utc_now_iso(),)).rowcount
+        self.conn.commit()
+        return changed
 
     def advance_restored_revision(self, previous_revision: int) -> int:
         """Restore data, never a reusable optimistic-concurrency token.
@@ -1651,16 +1671,15 @@ class ControlPlane:
                 "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (utc_now_iso(), obj["id"]),
             )
-            try:
-                from drlink_upgrade_reconcile import (
-                    rematerialize_fixed_tcp_for_object,
-                    rematerialize_published_targets_for_destination_name,
-                )
+            # Dependent projections refresh in the same transaction; a failure rolls
+            # the value change back instead of leaving stale published targets.
+            from drlink_upgrade_reconcile import (
+                rematerialize_fixed_tcp_for_object,
+                rematerialize_published_targets_for_destination_name,
+            )
 
-                rematerialize_published_targets_for_destination_name(self, obj["name"])
-                rematerialize_fixed_tcp_for_object(self, obj["id"])
-            except Exception:
-                pass
+            rematerialize_published_targets_for_destination_name(self, obj["name"])
+            rematerialize_fixed_tcp_for_object(self, obj["id"])
             return {
                 "entity": {"type": "object", "id": obj["id"], "name": obj["name"]},
                 "operation": "replace-value",
@@ -2269,12 +2288,9 @@ class ControlPlane:
             (object_id,),
         ).fetchone()
         if link and link["client_id"]:
-            try:
-                from drlink_upgrade_reconcile import rematerialize_published_targets_for_managed_host
+            from drlink_upgrade_reconcile import rematerialize_published_targets_for_managed_host
 
-                rematerialize_published_targets_for_managed_host(self, link["client_id"])
-            except Exception:
-                pass
+            rematerialize_published_targets_for_managed_host(self, link["client_id"])
 
     def set_endpoint_addresses(self, endpoint: str, addresses: list[dict]) -> dict:
         obj = self.require_object(endpoint)
@@ -3565,7 +3581,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"
         ):
-            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
+            if not _rule_expiry.rule_in_effect(rule_row, ignore_expiry=_ignore_expiry):
                 continue
             view = self._rule_view(rule_row)
             src_ok = False
@@ -3785,7 +3801,7 @@ class ControlPlane:
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'internet' ORDER BY name"
         ):
-            if not _ignore_expiry and not _rule_expiry.rule_in_effect(rule_row):
+            if not _rule_expiry.rule_in_effect(rule_row, ignore_expiry=_ignore_expiry):
                 continue
             rule_rows.append(rule_row)
 
@@ -4312,10 +4328,51 @@ class ControlPlane:
             if not self._oauth_loopback_http_host(host):
                 raise ControlPlaneError("OAuth redirect URI must be https or loopback http")
             return text
-        raise ControlPlaneError("OAuth redirect URI must be https or loopback http")
+        # RFC 8252 section 7.1: a native app may use a private-use URI scheme (Cursor registers
+        # cursor://...). Matching stays exact; PKCE S256 and operator approval still gate the code.
+        if (
+            scheme
+            and scheme not in OAUTH_REDIRECT_BLOCKED_SCHEMES
+            and re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme)
+            and not any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text)
+            and parsed.username is None
+            and parsed.password is None
+            and text[len(scheme) + 1:].lstrip("/")
+        ):
+            return text
+        raise ControlPlaneError("OAuth redirect URI must be https, loopback http or a private-use scheme")
 
     def _redirect_uris_list(self, raw: str) -> list[str]:
         return [p for p in str(raw or "").split("\n") if p]
+
+    def _redirect_uri_registered(self, requested: str, registered: list[str]) -> bool:
+        """Registered-redirect match (OAuth 2.1 exact match + RFC 8252 section 7.3).
+
+        A native client's loopback redirect (``http`` to 127.0.0.0/8, ``::1`` or localhost) is
+        matched on scheme, host, path and query only: the port is chosen at request time, so any
+        port is accepted. Everything else, including every https redirect, stays an exact match.
+        """
+        if requested in registered:
+            return True
+        from urllib.parse import urlparse
+
+        try:
+            req = urlparse(requested)
+            if req.scheme != "http" or not self._oauth_loopback_http_host(req.hostname or ""):
+                return False
+            for item in registered:
+                reg = urlparse(item)
+                if (
+                    reg.scheme == "http"
+                    and (reg.hostname or "").lower() == (req.hostname or "").lower()
+                    and reg.path == req.path
+                    and reg.query == req.query
+                    and reg.params == req.params
+                ):
+                    return True
+        except ValueError:
+            return False
+        return False
 
     def _lookup_oauth_client(self, client_id: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -4597,7 +4654,7 @@ class ControlPlane:
         static = self._lookup_oauth_client(client_id)
         if static is not None:
             allowed = self._redirect_uris_list(static["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             principal = self.conn.execute(
                 "SELECT * FROM ai_principals WHERE id = ? AND enabled = 1", (static["principal_id"],)
@@ -4616,7 +4673,7 @@ class ControlPlane:
         dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             return {
                 "client_id": client_id,
@@ -4634,7 +4691,7 @@ class ControlPlane:
             if not isinstance(redirects, list):
                 raise ControlPlaneError("CIMD redirect_uris must be a list")
             allowed = [self._validate_oauth_redirect_uri(str(x)) for x in redirects]
-            if redirect_uri not in allowed:
+            if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
             now = utc_now_iso()
             cimd_scope = str(doc.get("scope") or "drlink.ai offline_access").strip()
@@ -5475,7 +5532,13 @@ class ControlPlane:
         timeout: Optional[int],
         correlation_id: Optional[str] = None,
         authz_valid_until: Optional[str] = None,
+        authz_context: Optional[dict] = None,
     ) -> str:
+        """Queue one AI job.
+
+        ``authz_context`` (the operand that was authorized) makes ``claim_ai_jobs`` re-evaluate the
+        CURRENT AI Access policy before the job starts; the MCP Bridge always passes it.
+        """
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
         now = utc_now_iso()
@@ -5492,6 +5555,8 @@ class ControlPlane:
         }
         if authz_valid_until:
             payload["authz_valid_until"] = authz_valid_until
+        if authz_context is not None:
+            payload["authz"] = dict(authz_context)
         self.conn.execute(
             "INSERT INTO ai_jobs(id, principal_id, endpoint_object_id, capability, payload_json, "
             "status, result_json, created_at, updated_at, timeout_seconds, client_id, deadline_at, "
@@ -5722,6 +5787,24 @@ class ControlPlane:
             if len(claimed) >= take:
                 break
             payload = json.loads(row["payload_json"] or "{}")
+            if _ai_job_deadline_passed(row["deadline_at"], now_iso=now):
+                # Not caught by the SQL comparison above when the stored deadline is unreadable.
+                self.conn.execute(
+                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (now, json.dumps({"error": "AI job deadline passed before execution"}), row["id"]),
+                )
+                continue
+            lapse = self._queued_ai_job_authorization_lapse(row, payload)
+            if lapse is not None:
+                # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
+                # expired, or the AI Identity was disabled): fail closed, never start it.
+                self.conn.execute(
+                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (now, json.dumps({"error": "AI Access no longer authorizes this job: %s" % lapse}), row["id"]),
+                )
+                continue
             valid_until = payload.get("authz_valid_until")
             if valid_until and _rule_expiry.is_expired(valid_until):
                 # The Rule that admitted this job lapsed while it waited: fail closed,
@@ -5758,6 +5841,15 @@ class ControlPlane:
                 )
         self.commit_if_autonomous()
         return claimed
+
+    def _queued_ai_job_authorization_lapse(self, row, payload: dict) -> Optional[str]:
+        """Reason the CURRENT AI policy no longer authorizes a queued job, or None while it still does."""
+        context = payload.get("authz")
+        if not isinstance(context, dict):
+            return None
+        import drlink_v24 as v24
+
+        return v24.queued_ai_job_authorization_lapse(self, row, context)
 
     def claim_ai_jobs_held(self, client_id: str, limit: int = 4, wait_ms: int = 0) -> list[dict]:
         """Claim like ``claim_ai_jobs``, but hold an empty claim for ``wait_ms``.
@@ -5888,12 +5980,18 @@ class ControlPlane:
             raise ControlPlaneError("AI job does not belong to this client")
         expected_token = str(row["claim_token"] or "")
         provided_token = str(claim_token or "")
-        if not expected_token or provided_token != expected_token:
+        # Compare the claim secret and attempt id in constant time (IA-17).
+        # compare_digest on text rejects non-ASCII, so compare the UTF-8 bytes.
+        if not expected_token or not secrets.compare_digest(
+            provided_token.encode("utf-8"), expected_token.encode("utf-8")
+        ):
             raise ControlPlaneError("AI job claim token mismatch")
         expected_attempt = str(row["attempt_id"] or "")
         if attempt_id is not None:
             provided_attempt = str(attempt_id or "")
-            if expected_attempt and provided_attempt != expected_attempt:
+            if expected_attempt and not secrets.compare_digest(
+                provided_attempt.encode("utf-8"), expected_attempt.encode("utf-8")
+            ):
                 raise ControlPlaneError("AI job attempt mismatch")
         full = dict(result or {})
         self._store_ai_job_result_blob(job_id, full)
@@ -7270,6 +7368,7 @@ class ControlPlane:
         try:
             self._restore_db_only(src)
             self.advance_restored_revision(previous_revision)
+            self.terminalize_restored_remote_service_requests()
             if self._forced_restore_failure():
                 raise ControlPlaneError("simulated restore activation failure")
             self.compile_runtime()

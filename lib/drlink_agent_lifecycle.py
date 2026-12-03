@@ -151,6 +151,10 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
     plane = ControlPlane(root)
     try:
         ensure_v2_schema(plane.conn)
+        requests = (heartbeat or {}).get("remote_service_requests") or []
+        if requests:
+            from drlink_v24 import apply_managed_remote_service_requests
+            return apply_managed_remote_service_requests(plane, requests, root=root)
         local_reconciliation_needed = reconciliation_needed(plane)
         local_verification_retry = (
             not local_reconciliation_needed

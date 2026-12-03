@@ -120,6 +120,8 @@ set server bootstrap-hostname <FQDN>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -286,11 +288,32 @@ Remote Access disabled enforcement means ALLOW ALL.
 
 There is no public rule-order command and no per-rule `allow|deny` action field.
 
+### Managed Host Remote Service (Server)
+
+The Server operator can create or edit a compatible Agent's Remote Service using the
+reviewed wizard or one-shot command above, and can disable/enable it using the
+same named command with only `disabled` or `enabled`. The owning Agent receives
+the typed request on its authenticated lifecycle exchange and uses its existing
+local mutation and synchronization logic. `show managed-host <HOST> remote-services`
+lists the request result (`PENDING`, `APPLIED`, or `FAILED`) separately from runtime
+health. A queued request is not a working endpoint. A disconnected or older
+Agent may leave a request pending; do not assume success. Concurrent local
+configuration changes reject the queued edit instead of overwriting them.
+Existing TCP/Fixed TCP Service Objects and Groups are selected in the wizard (UDP and
+other unsupported choices are not offered), and a missing Service Object can be
+created inline. An Apply that changes nothing writes no revision. Existing access policies
+remain unchanged; test the appropriate policy and real traffic independently.
+Deletion requires confirmation, and same-pool edits preserve the existing
+endpoint. Linux/macOS Agents apply requests in the Python lifecycle worker and
+Windows Agents in the PowerShell lifecycle worker, under the same local lock and
+with the same stale-definition, replay and result rules.
+
 ## 6. Server unset commands
 
 ```text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 

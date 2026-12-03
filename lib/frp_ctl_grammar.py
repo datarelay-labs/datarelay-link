@@ -111,6 +111,8 @@ def read_only_completion_inventory(role, root=""):
                     (CATALOG.C_AI_RULE, "ai_policy_rules"),
                 )
             }
+            result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name")]
@@ -4679,6 +4681,11 @@ def _catalog_candidates(
                 pos += 1
                 continue
             if pos + 1 == len(tail):
+                if tuple(cmd["path"]) == ("set", "managed-host") and probe[3] == "remote-service":
+                    if field == "destination":
+                        return _filter(["this-host"] + list((inventory or {}).get(CATALOG.C_OBJECT, [])), prefix)
+                    if field == "service":
+                        return _filter(list((inventory or {}).get("service-objects", [])), prefix)
                 if isinstance(choices, list):
                     return _filter(choices, prefix)
                 return []

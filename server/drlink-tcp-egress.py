@@ -222,7 +222,9 @@ def _new_ids() -> tuple[str, str]:
 
 
 
-def _authorize_fixed_tcp_isolated(state: TcpEgressState, relay_id: str, source_ip: str) -> tuple[dict, dict]:
+def _authorize_fixed_tcp_isolated(
+    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False
+) -> tuple[dict, dict]:
     """Return the decision and audit config from one isolated authorization.
 
     Never expose the shared SQLite connection to TCP workers. Do not overwrite
@@ -256,6 +258,7 @@ def _authorize_fixed_tcp_isolated(state: TcpEgressState, relay_id: str, source_i
         result = RP.authorize_fixed_tcp(
             plane, relay_id=relay_id, source_ip=source_ip,
             validated_revision=plane._validated_revision,
+            admitted=admitted,
         )
         return result, cfg
     except Exception:
@@ -502,7 +505,7 @@ def _session_still_authorized(state: TcpEgressState, session: dict) -> bool:
     # Revalidation shares the same isolated authorization path as initial
     # admission; concurrent session checks must never reuse one SQLite cursor.
     decision, _cfg = _authorize_fixed_tcp_isolated(
-        state, session.get("relay_id") or "", session["source_ip"],
+        state, session.get("relay_id") or "", session["source_ip"], admitted=True,
     )
     if decision.get("decision") != RP.DECISION_ALLOW:
         return False

@@ -670,8 +670,10 @@ class MCPBridgeE2ETests(unittest.TestCase):
             self.chatgpt,
             method="initialize",
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(payload.get("error", {}).get("code"), -32022)
+        # MCP lifecycle: an unknown requested version is negotiated down to a
+        # version the server supports (the latest), not rejected.
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-11-25")
         status, payload = rpc(
             self.url,
             {"jsonrpc": "2.0", "id": 19, "method": "ping", "params": {}},

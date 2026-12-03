@@ -317,6 +317,41 @@ class AiJobSafetyTests(unittest.TestCase):
         )
         self.assertEqual(self.plane.get_ai_job(job_id)["status"], "done")
 
+    def test_claim_token_and_attempt_use_constant_time_compare(self):
+        """IA-17: the claim secret is never compared with a short-circuit ``!=``."""
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
+        token = claimed[0]["claim_token"]
+        attempt = claimed[0]["attempt_id"]
+        import drlink_control_plane as cp
+
+        calls = []
+        real = cp.secrets.compare_digest
+
+        def spy(a, b):
+            calls.append((bytes(a), bytes(b)))
+            return real(a, b)
+
+        # A non-ASCII token must be an ordinary mismatch, not a TypeError.
+        with mock.patch.object(cp.secrets, "compare_digest", side_effect=spy):
+            with self.assertRaises(ControlPlaneError):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"result": "ALLOW"},
+                    claim_token="atk_\u00e9", attempt_id=attempt,
+                )
+            with self.assertRaises(ControlPlaneError):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"result": "ALLOW"},
+                    claim_token=token, attempt_id="att_\u00e9",
+                )
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, {"result": "ALLOW", "ok": True},
+                claim_token=token, attempt_id=attempt,
+            )
+        self.assertIn((token.encode(), token.encode()), calls)
+        self.assertIn((attempt.encode(), attempt.encode()), calls)
+        self.assertEqual(self.plane.get_ai_job(job_id)["status"], "done")
+
     def test_worker_crash_after_claim_not_replayed(self):
         target = self.agent_a_root / "ambiguous.txt"
         job_id = self._enqueue_with_timeout(

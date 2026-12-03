@@ -818,6 +818,19 @@ run_json "$LOCK" "$WORKDIR/lock.json" || true
 [[ -d "$LOCK/etc/frp/client-manage.lock" ]] || fail "doctor removed lock"
 pass "STALE_LOCK"
 
+# The flock lock file is a persistent inode: unheld is no lock at all, held is INFO.
+LOCK2="$WORKDIR/flock-file-lock"
+cp -a "$CL" "$LOCK2"
+: >"$LOCK2/etc/frp/client-manage.lock"
+run_json "$LOCK2" "$WORKDIR/lock-file-free.json" || true
+[[ "$(check_status "$WORKDIR/lock-file-free.json" stale_lock)" == "PASS" ]] || fail "unheld persistent lock file must not be stale"
+exec {DOCTOR_LOCKFD}>>"$LOCK2/etc/frp/client-manage.lock"
+flock -n "$DOCTOR_LOCKFD"
+run_json "$LOCK2" "$WORKDIR/lock-file-held.json" || true
+exec {DOCTOR_LOCKFD}>&-
+[[ "$(check_status "$WORKDIR/lock-file-held.json" stale_lock)" == "INFO" ]] || fail "held persistent lock file must be reported as held"
+pass "PERSISTENT_LOCK_FILE"
+
 # Backup retention
 BAK="$WORKDIR/backups"
 cp -a "$CL" "$BAK"

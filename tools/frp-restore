@@ -852,6 +852,7 @@ def post_restore_reconcile(
         plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
         plane.conn.execute("UPDATE remote_service_meta SET runtime_verified = 0, status = 'DEGRADED', reason = 'Awaiting Agent runtime verification after restore' WHERE status != 'DISABLED'")
         plane.conn.commit()
+        plane.terminalize_restored_remote_service_requests()
         plane.reconcile_ai_jobs_after_disaster_recovery()
         plane.compile_runtime()
         try:

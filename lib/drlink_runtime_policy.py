@@ -434,8 +434,13 @@ def authorize_internet(
     protocol: str,
     candidate_ips: Optional[list[str]] = None,
     validated_revision: Optional[int] = None,
+    admitted: bool = False,
 ) -> dict:
     """Authorize outbound Internet Access using canonical ordered rules.
+
+    ``admitted=True`` re-authorizes a session that was already admitted: Rule
+    expiry is admission-only (drlink_rule_expiry), so a lapsed expiry does not
+    end it, while a disabled, removed or changed Rule still does.
 
     When ``candidate_ips`` is provided (runtime path), policy is evaluated at
     candidate granularity and only authorized candidates may be connected.
@@ -474,9 +479,10 @@ def authorize_internet(
         int(port),
         protocol,
         candidate_ips=candidate_ips,
+        _ignore_expiry=admitted,
     )
     action = str(evaluation.get("action") or DECISION_DENY).upper()
-    if action != DECISION_ALLOW:
+    if action != DECISION_ALLOW and not admitted:
         _observe_lapsed(
             lambda: plane.observe_lapsed_internet_denial(src, hostname, int(port), protocol, candidate_ips=candidate_ips)
         )
@@ -537,6 +543,7 @@ def authorize_fixed_tcp(
     relay_id: str,
     source_ip: str,
     validated_revision: Optional[int] = None,
+    admitted: bool = False,
 ) -> dict:
     gen = generation_status(plane, "internet", validated_revision=validated_revision)
     result = {
@@ -602,6 +609,7 @@ def authorize_fixed_tcp(
         port=result["port"],
         protocol="tcp",
         validated_revision=validated_revision,
+        admitted=admitted,
     )
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]

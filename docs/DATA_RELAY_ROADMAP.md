@@ -590,6 +590,22 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
 
 **Real-environment verification (2026-12-01, installed Server + Agent, candidate 3cf561da; CI wiring fix 183beb50):** F1a and F1b are resolved without widening the egress DB permission: the first lapsed-Rule denial writes exactly one `rule-expiry-observed` audit event for Remote (real Agent destination) and Internet (egress relays through the drlink-access private socket; a regression found while verifying — egress could not import `drlink_expiry_relay` from the non-listable lib dir and failed Internet Access closed — is fixed and covered by `tests/test-egress-runtime-no-list-permission.py`). Executed on the real product: Remote allow ×2 / lapsed deny ×3 / one audit event; Internet allow / out-of-rule deny / expiry (`EXPIRED`) with one audit event; upgrade state preservation (f92d774b and c97f35eb → candidates); Server reboot continuity (state, Rules, audit, relay socket recreated, Agent reconnect); Zero-Touch enrollment through the guided TTY flow (ticket issued, one-time command never recorded; the earlier stall was a test-driver error, not a product defect); UX-03 `show remote-service` on the real Agent — baseline HEALTHY, target stopped (status stays HEALTHY and reports `Target reachability = NOT TESTED`, by design), Agent tunnel stopped (`DEGRADED`, first failing stage `Tunnel/Agent`, next action), disabled, restored; U-002/U-005 HTTP, HTTPS, Custom TCP and Fixed TCP allow plus deny after Rule removal, Fixed endpoint unchanged across Agent restart; AI Access real MCP bridge allow (audited) and deny (`NO_COMPLETE_EXECUTION_GRANT`, audited). NOT_RUN/BLOCKED: AI Access new-identity provisioning and Rule expiry through the real bridge (OAuth user consent), Termius GUI (user), and the remaining Full User E2E IDs that need two independently assigned Servers, persona receipts and clean-room gates. Details: Issue #45 `[Claude]` comment and the validation ledger.
 
+**Server-managed Remote Service verification (2026-12-03, Server + Linux Agent, candidate 27198375; PR #337, Issue #45):** a real-traffic check found that queueing and acknowledging a Managed Host Remote Service request advanced the config revision without advancing the runtime generation, so live user traffic failed closed with `GENERATION_MISMATCH` after every request; both mutations now recompile the runtime in the same commit (regression `tests/test-runtime-generation-atomicity.py`), and `drlink_v24.py` is now an allocator runtime helper so an upgrade restarts the long-running allocator when it changes (`tests/test-core-correctness-lifecycle.sh`). Executed on the real product: Server-initiated add, edit, disable, enable and delete of an Agent-owned Remote Service with HTTP/HTTPS/TCP/SSH traffic probes after each step, other services and public ports unchanged, a re-created service regains its previous public port, offline queue stays `PENDING` and the reconnecting Agent reports `CONFLICT` for a diverged local edit, and a duplicate destination+Service Object request fails closed with no change. A duplicate destination+Service Object is now rejected at queue time by the Server CLI with the existing Remote Service name and the `unset managed-host <HOST> remote-service <NAME>` resolution (no request is created), and `show managed-host <HOST> remote-services` adds a one-line cause and resolution under each `FAILED` request (`APPLY_FAILED`, `CONFLICT`, `INTERRUPTED`) instead of only the reason code (`tests/test-v24-remote-service-distributed-atomicity.py`). Also executed on the real product with the upgraded candidate: the allocator restarted automatically during the upgrade (PID changed, no manual step), and the Server CLI wizard create (Apply), edit (Before/After review, disable) and cancel (Ctrl-C and Cancel menu) with real traffic after each step. NOT_RUN: macOS real host, Full E2E (owner feedback pending).
+
+### Owner feedback — central Remote Service management (2026-12-03)
+
+- [ ] **Server managed-host Remote Service lifecycle.** Extend existing host
+  selection with remote-service Tab completion, reviewed wizard, one-shot
+  create/edit/enable/disable and confirmed deletion. Use the authenticated
+  Agent lifecycle exchange; preserve Agent ownership, endpoint reservation and
+  access policy. Queue and acknowledge typed requests, reject stale definitions,
+  prevent replay, and display pending/failed separately from runtime health.
+  The Python lifecycle worker (Linux/macOS) and the PowerShell lifecycle worker
+  (Windows) both apply the typed requests; exact-candidate CI and native
+  Server/Agent traffic acceptance remain required before claiming complete
+  cross-platform delivery. User acceptance precedes
+  Full User E2E.
+
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI/AI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
 
 ## 19. Stable non-goals
@@ -693,3 +709,41 @@ weaken any global E2E/security/release requirement, or authorize release.
 PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
+
+## Independent full audit — integrated defect list and fix priority (2026-12-03, Issue #45, audited HEAD `caed4587`)
+
+Claude and ChatGPT audited the same HEAD independently; the merged result is
+IA-01…IA-22 in Issue #45 (comment 7366748139) and on dev-drlink
+`/home/aella/audit/AUDIT-INTEGRATED-20261203-caed4587.md`. This entry records
+priorities only. It does not convert any NOT_RUN item to PASS, lower the MCP
+mixed-load p95 ceiling (500 ms preferred / 550 ms max), exclude any test, or
+authorize merge, deployment or release. The full audit is not complete; the
+UNVERIFIED list in the report remains open.
+
+- [ ] **P0 — AI Access claim-time re-evaluation (IA-01/02/03).** A queued AI job
+  must be re-authorized against current Rules, identity and path operand when it
+  is claimed; temporary-Rule expiry must not be masked by an unrelated permanent
+  Rule; an empty stored `expires_at` must fail closed.
+- [ ] **P0 — Restore and pending-intent integrity (IA-05, IA-04).** Restore must
+  reconcile Server-managed Remote Service requests the way it reconciles AI jobs,
+  and a pending request must protect the Service Object it references.
+- [ ] **P1 — Remote Service request lifecycle (IA-08, IA-06, IA-07, IA-09, IA-10, IA-12).**
+  Cancel/withdraw/expire for PENDING, consistent state after transient catalog
+  failure, rollback that accounts for queued requests, duplicate destination
+  rejection, accurate INTERRUPTED reporting, status/retention without silent loss.
+- [ ] **P2 — Management response MAC and upgrade restart coverage (IA-14, IA-15, IA-18),
+  central wizard create/edit (IA-13).**
+- IA-19 (MCP mixed-load p95) is withdrawn as a defect. The audit first ran the
+  gate without `SCALE_AGENT_PROCS=8 SCALE_SERVER_PROCS=2 SCALE_BRIDGE_PROCS=8`
+  (one process, one GIL: ~2.5 s, the harness-configuration failure recorded
+  above). With the documented topology the shared-plane gate passes (p95 436 ms,
+  90/90 jobs, 20/20 acks, 21 audit IDs, 0 forbidden connects). Targets and tests
+  are unchanged. Open LOW observation: the standalone single-host worst case
+  measured 507 ms once against its retained 500 ms assertion (unregistered
+  characterization); repeat it before any decision, and consider a runner
+  default or warning for the topology variables.
+- [ ] **P3 — IA-11, IA-16, IA-17, IA-20, IA-21, IA-22** (messages, insecure-TLS env
+  guard, constant-time token compare, apple-silicon gating, expiry-relay failure
+  handling, documentation consistency).
+- Recorded design decision, not a defect: the fixed Zero-Touch entry uses
+  `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.

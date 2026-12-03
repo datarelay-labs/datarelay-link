@@ -116,7 +116,10 @@ def _parent_fd(root: Path, parts: tuple[str, ...]) -> int:
 
 
 def _regular_fd(parent: int, leaf: str) -> int:
-    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    # O_NONBLOCK: opening a FIFO must never wait for a writer; the type is
+    # decided on the descriptor, not on a path that can change underneath.
+    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                 dir_fd=parent)
     mode = os.fstat(fd).st_mode
     if not stat.S_ISREG(mode):
         os.close(fd)
@@ -130,7 +133,11 @@ def _read(path: str) -> dict:
     try:
         fd = _regular_fd(parent, parts[-1])
         try:
-            if os.fstat(fd).st_size > MAX_BYTES:
+            info = os.fstat(fd)
+            if info.st_nlink != 1:
+                # A hard link can alias a file outside the allowed roots.
+                raise ExecutorDenied("Hard-linked file denied")
+            if info.st_size > MAX_BYTES:
                 raise ExecutorDenied("File exceeds maximum size")
             data = os.read(fd, MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
@@ -144,8 +151,10 @@ def _read(path: str) -> dict:
             "content_b64": base64.b64encode(data).decode("ascii")}
 
 
-def _write(path: str, content: str) -> dict:
-    data = str(content).encode("utf-8")
+def _write(path: str, content: object) -> dict:
+    if not isinstance(content, str):
+        raise ExecutorDenied("Content must be text")
+    data = content.encode("utf-8")
     if len(data) > MAX_BYTES:
         raise ExecutorDenied("Content exceeds maximum size")
     root, parts = _locate(path)
@@ -358,7 +367,7 @@ def worker_dispatch(request: dict) -> dict:
     if action == "read_file":
         return _read(request.get("path") or "")
     if action == "write_file":
-        return _write(request.get("path") or "", request.get("content") or "")
+        return _write(request.get("path") or "", request.get("content"))
     if action == "delete_file":
         return _delete(request.get("path") or "")
     if action == "run_git":

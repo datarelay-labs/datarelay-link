@@ -2023,6 +2023,23 @@ Verify:
 - TCP <-> Fixed TCP in-place cross-pool edit is rejected;
 - delete eventually releases endpoint reservation.
 
+Server-managed Remote Service substep (compatible Agent):
+
+~~~text
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+show managed-host <HOST> remote-services
+set managed-host <HOST> remote-service <NAME> disabled
+set managed-host <HOST> remote-service <NAME> enabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
+Agent application, PENDING versus APPLIED/FAILED, same-pool endpoint
+preservation, unchanged access policy, actual HTTPS traffic and confirmed
+deletion/release. Verify that conflicting local changes are not overwritten
+and another Agent cannot receive or acknowledge the host's request.
+Record any unsupported Agent implementation explicitly; do not count it as PASS.
+
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
 
 With synchronized local metadata, make the Server temporarily unreachable.

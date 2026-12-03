@@ -216,6 +216,7 @@ Agent Host
 ```
 
 Remote Service supports TCP and Fixed TCP Service Objects. UDP Remote Service is not supported.
+The Remote Service wizards offer only supported (TCP/Fixed TCP) Service Objects and Groups and may create a missing Service Object inline. The Network Group wizard offers Network Objects only (no nested Group creation), and a wizard Apply that changes nothing writes no revision, audit record, or runtime change. The Windows Agent wizard uses free-text prompts without contextual choices; unsupported values are rejected at apply time.
 
 ### v2.4 Custom TCP half-close limitation
 

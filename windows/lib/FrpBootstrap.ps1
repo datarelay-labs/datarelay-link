@@ -198,6 +198,8 @@ function Get-FrpUnclaimedWindowsCaResidue {
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Verbose "Residue protected: reparse point $($entry.Name)"; return }
                 if ($dir.Name -eq 'state') {
                     if ($entry.Name -eq 'client-id' -and -not $entry.PSIsContainer) { continue }
+                    # Current releases keep the management lock as a persistent file.
+                    if ($entry.Name -eq 'client-manage.lock' -and -not $entry.PSIsContainer) { continue }
                     if ($entry.Name -eq 'client-manage.lock' -and $entry.PSIsContainer) {
                         $children = @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)
                         if ($children.Count -eq 1 -and $children[0].Name -eq 'pid' -and
@@ -1462,7 +1464,10 @@ function Invoke-FrpAgentLifecycle {
     .SYNOPSIS
       Report signed Agent lifecycle presence to the v2.4 management API.
     #>
-    param([ValidateSet('connected','disconnected')][string]$State = 'connected')
+    param(
+        [ValidateSet('connected','disconnected')][string]$State = 'connected',
+        [object[]]$RemoteServiceResults = @()
+    )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent Host is not enrolled' }
     $client = Read-FrpClientState
     $machineId = [string]$client.machine_id
@@ -1471,7 +1476,10 @@ function Invoke-FrpAgentLifecycle {
     $uri = [Uri]$allocatorUrl
     $path = '/v1/agent-lifecycle'
     $url = ('{0}://{1}{2}' -f $uri.Scheme, $uri.Authority, $path)
-    $body = Get-FrpCanonicalJson -Object ([ordered]@{ state = $State })
+    $bodyObject = [ordered]@{ state = $State }
+    # Results of Server-managed Remote Service requests ride in the signed body.
+    if (@($RemoteServiceResults).Count -gt 0) { $bodyObject['remote_service_results'] = @($RemoteServiceResults) }
+    $body = Get-FrpCanonicalJson -Object $bodyObject
     $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
     $nonce = New-FrpNonce
     $message = Get-FrpSignedMessage -MachineId $machineId -Body $body -Timestamp $ts -Nonce $nonce `
