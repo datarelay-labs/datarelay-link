@@ -7205,6 +7205,42 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
                       write)
 
 
+def _recover_started_remote_service_request(plane, request: dict, name: str, operation: str) -> tuple:
+    """Resolve a STARTED receipt (apply began, result never recorded) from the Agent's real state.
+
+    The request is never re-applied, so a lost acknowledgement cannot replay over a later local
+    edit. The result must still match what the Agent actually holds: a crash after the effect was
+    saved must not be reported as INTERRUPTED. A deletion that is in place is APPLIED. A set whose
+    definition is in place is ACTIVATION_PENDING because runtime activation was not recorded; the
+    Server promotes it once its own publication evidence is verified. Anything else is INTERRUPTED.
+    """
+    saved = plane.conn.execute(
+        "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+    ).fetchone()
+    if operation == "delete":
+        return ("APPLIED", "") if saved is None else ("FAILED", "INTERRUPTED")
+    desired = request.get("desired")
+    if (saved is None or saved["delete_pending"] or not isinstance(desired, dict)
+            or saved["pending_allocation"] or saved["endpoint_port"] is None):
+        return "FAILED", "INTERRUPTED"
+    # A self destination is stored under the Agent's own host name, while the request may carry
+    # the this-host/self alias; both name the same destination.
+    identity = load_agent_identity(getattr(plane, "root", None))
+    self_names = {"this-host", "this_host", "self",
+                  str(identity.get("hostname") or identity.get("label") or "").casefold()} - {""}
+
+    def _destination_key(value) -> str:
+        text = str(value).casefold()
+        return "this-host" if text in self_names else text
+
+    in_place = (
+        _destination_key(saved["destination"]) == _destination_key(desired.get("destination"))
+        and str(saved["service_object"]).casefold() == str(desired.get("service")).casefold()
+        and bool(saved["enabled"]) == desired.get("enabled")
+    )
+    return ("FAILED", "ACTIVATION_PENDING") if in_place else ("FAILED", "INTERRUPTED")
+
+
 def apply_managed_remote_service_requests(plane, requests: list, *, root: Optional[str] = None) -> dict:
     """Apply authenticated typed requests through the ordinary local Remote Service operations."""
     import drlink_mgmt_sync as mgmt
@@ -7244,7 +7280,7 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
         if receipt is not None:
             status, reason = receipt["status"], receipt["reason"]
             if status == "STARTED":
-                status, reason = "FAILED", "INTERRUPTED"
+                status, reason = _recover_started_remote_service_request(plane, request, name, operation)
         else:
             current = plane.conn.execute(
                 "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)

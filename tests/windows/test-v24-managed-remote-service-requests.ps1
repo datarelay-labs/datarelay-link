@@ -92,8 +92,10 @@ try {
     Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'replay re-reports the recorded APPLIED'
     Assert-FrpEqual 0 $rc 'replay of APPLIED is success'
 
-    # 5. STARTED receipt (crash after start, before result) is reported INTERRUPTED and not retried.
+    # 5. STARTED receipt (crash after start, before result) whose effect is NOT in place is
+    # reported INTERRUPTED and not retried.
     Reset-Run
+    $script:map['web'].enabled = $false
     $receiptPath = Get-FrpV24ManagedRequestReceiptPath
     $store = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
     $started = [ordered]@{}
@@ -104,6 +106,31 @@ try {
     Assert-FrpEqual 0 $script:setCalls.Count 'interrupted request is never retried'
     Assert-FrpEqual 'INTERRUPTED' $script:reported[0][0].reason 'interrupted reason'
     Assert-FrpEqual 1 $rc 'interrupted is failure'
+    $script:map['web'].enabled = $true
+
+    # 5b. STARTED receipt whose effect was already saved (crash after apply, before the result)
+    # reports the real outcome and is still never re-applied; a delete that is gone is APPLIED.
+    Reset-Run
+    $script:map['web'] = [pscustomobject]@{name='web'; destination='this-host'; service_object='ssh'; enabled=$true
+        v24_remote_service=$true; remote_port=6001; pending_allocation=$false}
+    $store = Read-FrpV24ManagedRequestReceipts
+    $store['rsreq_00000000000000b1'] = [ordered]@{status='STARTED'; reason=''}
+    Save-FrpV24ManagedRequestReceipts -Store $store
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000b1' 'set' 'web' $d3 $exp))
+    Assert-FrpEqual 0 $script:setCalls.Count 'recovered request is never re-applied'
+    Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'saved effect is reported APPLIED, not INTERRUPTED'
+    Assert-FrpEqual '' $script:reported[0][0].reason 'recovered reason is empty'
+    Assert-FrpEqual 0 $rc 'recovered request is success'
+    Reset-Run
+    $store = Read-FrpV24ManagedRequestReceipts
+    $store['rsreq_00000000000000b2'] = [ordered]@{status='STARTED'; reason=''}
+    Save-FrpV24ManagedRequestReceipts -Store $store
+    $script:map.Remove('web')
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000b2' 'delete' 'web' $null $exp))
+    Assert-FrpEqual 0 $script:unsetCalls.Count 'recovered delete is never re-applied'
+    Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'completed delete is reported APPLIED'
+    $script:map['web'] = [pscustomobject]@{name='web'; destination='this-host'; service_object='ssh'; enabled=$true
+        v24_remote_service=$true; remote_port=6001; pending_allocation=$false}
 
     # 6. delete with matching expected removes the service through ordinary unset (no prompt).
     Reset-Run

@@ -452,6 +452,35 @@ function Assert-FrpV24ManagedRequest {
         if ((Get-FrpV24ManagedField $desired 'enabled') -isnot [bool]) { throw 'ERROR: invalid typed Remote Service request' }
     }
 }
+function Resolve-FrpV24StartedManagedRequest {
+    <#
+    .SYNOPSIS
+      Resolve a STARTED receipt (apply began, result never recorded) from the real
+      local state. The request is never re-applied; a crash after the effect was
+      saved is reported as it is, anything else as INTERRUPTED. Returns status, reason.
+    #>
+    param($Request, [string]$Name, [string]$Operation)
+    $saved = Get-FrpV24RemoteRecord -Name $Name
+    if ($Operation -eq 'delete') {
+        if ($null -eq $saved) { return @('APPLIED', '') }
+        return @('FAILED', 'INTERRUPTED')
+    }
+    $desired = Get-FrpV24ManagedField $Request 'desired'
+    if ($null -eq $saved -or $null -eq $desired -or $saved.pending_allocation -eq $true -or -not $saved.remote_port -or
+        (Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $Name })) {
+        return @('FAILED', 'INTERRUPTED')
+    }
+    $selfAliases = @('this-host', 'this_host', 'self')
+    $savedDest = [string]$saved.destination
+    $wantDest = [string](Get-FrpV24ManagedField $desired 'destination')
+    $sameDest = ($savedDest -ieq $wantDest) -or
+        (($selfAliases -contains $savedDest.ToLowerInvariant()) -and ($selfAliases -contains $wantDest.ToLowerInvariant()))
+    if ($sameDest -and ([string]$saved.service_object -ieq [string](Get-FrpV24ManagedField $desired 'service')) -and
+        ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled'))) {
+        return @('APPLIED', '')
+    }
+    return @('FAILED', 'INTERRUPTED')
+}
 function Invoke-FrpV24ManagedRemoteServiceRequests {
     <#
     .SYNOPSIS
@@ -480,7 +509,9 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
         if ($store.Contains($rid)) {
             $status = [string]$store[$rid].status
             $reason = [string]$store[$rid].reason
-            if ($status -eq 'STARTED') { $status = 'FAILED'; $reason = 'INTERRUPTED' }
+            if ($status -eq 'STARTED') {
+                $status, $reason = Resolve-FrpV24StartedManagedRequest -Request $request -Name $name -Operation $operation
+            }
         } else {
             $current = Get-FrpV24RemoteRecord -Name $name
             $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current

@@ -281,6 +281,70 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertIsNone(self.agent.conn.execute("SELECT name FROM agent_remote_services WHERE name='ambiguous-ssh'").fetchone())
         self.assertEqual(self.agent.current_revision(), before)
 
+    def _queue_and_apply(self, name, **kwargs):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, name, **kwargs)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual([r['id'] for r in requests], [queued['id']])
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        return queued, requests, result
+
+    def _receipt(self, rid):
+        return self.agent.conn.execute(
+            "SELECT status,reason FROM agent_remote_service_request_receipts WHERE id=?", (rid,)).fetchone()
+
+    def _redeliver_as_started(self, rid):
+        """A crash after the effect was saved but before the result was recorded."""
+        self.agent.conn.execute(
+            "UPDATE agent_remote_service_request_receipts SET status='STARTED',reason='' WHERE id=?", (rid,))
+        self.agent.conn.commit()
+
+    def _recover(self, requests):
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('never re-applied')), \
+                mock.patch.object(v24, 'unset_remote_service_agent', side_effect=AssertionError('never re-applied')):
+            return v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+
+    def test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted(self):
+        queued, requests, result = self._queue_and_apply('recover-https', destination='this-host',
+                                                         service='https', enabled=True)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertNotEqual(recovered['reason'], 'INTERRUPTED')
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'ACTIVATION_PENDING'))
+        self.assertEqual(tuple(self._receipt(queued['id'])), ('FAILED', 'ACTIVATION_PENDING'))
+        self.assertIsNotNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='recover-https'").fetchone())
+
+    def test_started_receipt_with_delete_effect_in_place_is_reported_applied(self):
+        self._queue_and_apply('recover-gone', destination='this-host', service='https', enabled=True)
+        queued, requests, result = self._queue_and_apply('recover-gone', delete=True)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('APPLIED', ''))
+        self.assertEqual(tuple(self._receipt(queued['id'])), ('APPLIED', ''))
+
+    def test_started_receipt_without_effect_is_still_interrupted_and_not_retried(self):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, 'recover-none', destination='this-host',
+                                                  service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.agent.conn.execute(
+            "INSERT INTO agent_remote_service_request_receipts(id,status) VALUES(?,'STARTED')", (queued['id'],))
+        self.agent.conn.commit()
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'INTERRUPTED'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='recover-none'").fetchone())
+
+    def test_started_receipt_with_a_different_local_definition_is_interrupted(self):
+        queued, requests, _ = self._queue_and_apply('recover-edit', destination='this-host',
+                                                    service='https', enabled=True)
+        self.agent.conn.execute("UPDATE agent_remote_services SET enabled=0 WHERE name='recover-edit'")
+        self.agent.conn.commit()
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'INTERRUPTED'))
+
     def setUp(self):
         self.server_tmp = tempfile.mkdtemp(prefix="drlink-rs-atom-srv-")
         self.agent_tmp = tempfile.mkdtemp(prefix="drlink-rs-atom-agt-")
