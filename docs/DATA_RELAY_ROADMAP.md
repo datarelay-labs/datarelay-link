@@ -732,9 +732,16 @@ UNVERIFIED list in the report remains open.
   failure, rollback that accounts for queued requests, duplicate destination
   rejection, accurate INTERRUPTED reporting, status/retention without silent loss.
 - [ ] **P2 — Management response MAC and upgrade restart coverage (IA-14, IA-15, IA-18),
-  MCP mixed-load performance root cause (IA-19), central wizard create/edit (IA-13).**
-  IA-19 stays a release gate: find the bridge/transport root cause and fix the
-  code; the LPERF harness and the owner ceiling are unchanged.
+  central wizard create/edit (IA-13).**
+- IA-19 (MCP mixed-load p95) is withdrawn as a defect. The audit first ran the
+  gate without `SCALE_AGENT_PROCS=8 SCALE_SERVER_PROCS=2 SCALE_BRIDGE_PROCS=8`
+  (one process, one GIL: ~2.5 s, the harness-configuration failure recorded
+  above). With the documented topology the shared-plane gate passes (p95 436 ms,
+  90/90 jobs, 20/20 acks, 21 audit IDs, 0 forbidden connects). Targets and tests
+  are unchanged. Open LOW observation: the standalone single-host worst case
+  measured 507 ms once against its retained 500 ms assertion (unregistered
+  characterization); repeat it before any decision, and consider a runner
+  default or warning for the topology variables.
 - [ ] **P3 — IA-11, IA-16, IA-17, IA-20, IA-21, IA-22** (messages, insecure-TLS env
   guard, constant-time token compare, apple-silicon gating, expiry-relay failure
   handling, documentation consistency).
