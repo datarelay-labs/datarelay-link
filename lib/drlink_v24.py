@@ -7354,6 +7354,18 @@ def _managed_request_publication_valid(plane, client_id: str, row) -> bool:
     return valid
 
 
+def _managed_request_runtime_verified(plane, client_id: str, row) -> bool:
+    """Enabled publications need verified HEALTHY runtime, not just saved intent."""
+    if row["operation"] != "set" or not json.loads(row["desired_json"]).get("enabled"):
+        return True
+    meta = plane.conn.execute(
+        "SELECT m.runtime_verified,m.status FROM published_services p "
+        "JOIN remote_service_meta m ON m.service_id=p.id "
+        "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+        (client_id, row["name"])).fetchone()
+    return bool(meta is not None and meta["runtime_verified"] and meta["status"] == "HEALTHY")
+
+
 def promote_activation_pending_requests(plane, client_id: str) -> int:
     """Promote ACTIVATION_PENDING receipts once the Agent healed and Server evidence matches.
 
@@ -7369,14 +7381,8 @@ def promote_activation_pending_requests(plane, client_id: str) -> int:
     ).fetchall():
         if not _managed_request_publication_valid(plane, client_id, row):
             continue
-        if row["operation"] == "set" and json.loads(row["desired_json"]).get("enabled"):
-            verified = plane.conn.execute(
-                "SELECT COALESCE(m.runtime_verified,0) AS v FROM published_services p "
-                "JOIN remote_service_meta m ON m.service_id=p.id "
-                "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
-                (client_id, row["name"])).fetchone()
-            if verified is None or not verified["v"]:
-                continue
+        if not _managed_request_runtime_verified(plane, client_id, row):
+            continue
 
         def write(request_id=row["id"], name=row["name"]):
             latest = plane.conn.execute(
@@ -7386,13 +7392,8 @@ def promote_activation_pending_requests(plane, client_id: str) -> int:
                 "AND n.name=r.name COLLATE NOCASE AND n.rowid>r.rowid)", (request_id,)).fetchone()
             if latest is None or not _managed_request_publication_valid(plane, client_id, latest):
                 raise NoOpMutation("Remote Service promotion evidence changed")
-            if latest["operation"] == "set" and json.loads(latest["desired_json"]).get("enabled"):
-                verified = plane.conn.execute(
-                    "SELECT m.runtime_verified FROM published_services p JOIN remote_service_meta m "
-                    "ON m.service_id=p.id WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
-                    (client_id, name)).fetchone()
-                if verified is None or not verified[0]:
-                    raise NoOpMutation("Remote Service runtime no longer verified")
+            if not _managed_request_runtime_verified(plane, client_id, latest):
+                raise NoOpMutation("Remote Service runtime no longer verified")
             _transitions.transition(plane.conn, "managed_remote_service_requests", request_id,
                                     frm="FAILED", frm_reason="ACTIVATION_PENDING", to="APPLIED")
             return {"entity": {"type": "managed-remote-service-request", "id": request_id, "name": name},
@@ -7476,8 +7477,11 @@ def acknowledge_managed_remote_service_requests(plane, client_id: str, results: 
                 raise NoOpMutation("Remote Service receipt already recorded")
             status = result["status"]
             reason = _managed_receipt_reason(result)
-            if status == "APPLIED" and not _managed_request_publication_valid(plane, client_id, row):
-                status, reason = "FAILED", "PUBLICATION_MISMATCH"
+            if status == "APPLIED":
+                if not _managed_request_publication_valid(plane, client_id, row):
+                    status, reason = "FAILED", "PUBLICATION_MISMATCH"
+                elif not _managed_request_runtime_verified(plane, client_id, row):
+                    status, reason = "FAILED", "ACTIVATION_PENDING"
             _transitions.transition(plane.conn, "managed_remote_service_requests", rid,
                                     frm="PENDING", to=status, reason=reason, client_id=client_id)
             outcome["disposition"] = "RECORDED"

@@ -252,6 +252,33 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual((row['status'], row['reason']), ('APPLIED', ''))
         self.assertEqual(self._server_pub('late-https')['target_port'], 443)
 
+    def test_applied_receipt_requires_current_server_runtime_verification(self):
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'proof-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        # Lose the receipt transmission, not the Agent's successful service activation.
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', return_value={}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'PENDING')
+        service_id = self.server.conn.execute(
+            "SELECT id FROM published_services WHERE client_id=? AND name='proof-https'", (MACHINE,)).fetchone()[0]
+        # Server runtime evidence was invalidated before the delayed receipt arrived.
+        self.server.conn.execute(
+            "UPDATE remote_service_meta SET runtime_verified=0,status='DEGRADED' WHERE service_id=?",
+            (service_id,))
+        self.server.conn.commit()
+        self.assertEqual(v24.acknowledge_managed_remote_service_requests(
+            self.server, MACHINE, result['results'])[0]['disposition'], 'RECORDED')
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']),
+                         (queued['id'], 'FAILED', 'ACTIVATION_PENDING'))
+        self.assertEqual(v24.promote_activation_pending_requests(self.server, MACHINE), 0)
+        v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp, force_runtime=True)
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('APPLIED', ''))
+
     def test_server_rejects_duplicate_destination_service_with_actionable_error(self):
         self._publish_central_https()
         before = len(v24.managed_remote_service_requests(self.server, MACHINE))
