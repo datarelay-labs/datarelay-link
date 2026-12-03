@@ -57,7 +57,7 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     if table not in EDGES:
         raise IllegalTransition("No transition table is registered for %s." % table)
     if (not is_legal(table, frm, frm_reason, to)
-            or (frm == to and reason != "SUPERSEDED")):
+            or (frm == to and reason not in ("SUPERSEDED", "RESTORED"))):
         raise IllegalTransition(
             "%s: %s%s -> %s is not a legal transition." % (
                 table, frm, "/" + frm_reason if frm_reason else "", to))

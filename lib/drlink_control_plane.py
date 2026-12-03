@@ -690,22 +690,34 @@ class ControlPlane:
         return int(cursor.rowcount or 0)
 
     def terminalize_restored_remote_service_requests(self) -> int:
-        """Requests still PENDING in a restored database were never applied against it.
+        """Retire unfinished requests in a restored database as one operation batch.
 
-        Replaying them would resurrect stale operator intent, so they end as
-        FAILED/RESTORED and the operator sets them again.
+        A restored pending activation is just as stale as an undelivered request:
+        runtime evidence in the restored lifetime cannot complete the old intent.
         """
-        pending = self.conn.execute(
-            "SELECT id, name FROM managed_remote_service_requests WHERE status='PENDING'").fetchall()
-        for rid, name in pending:
-            def writer(rid=rid, name=name):
-                _transitions.transition(
-                    self.conn, "managed_remote_service_requests", rid,
-                    frm="PENDING", to="FAILED", reason="RESTORED")
-                return {"entity": {"type": "managed-remote-service-request", "id": rid, "name": name},
-                        "operation": "restore-terminalize", "after": "FAILED/RESTORED"}
-            self.operate("restore", "Terminalize pending Remote Service request", writer)
+        with self.batch():
+            pending = self.conn.execute(
+                "SELECT id,name,status,reason FROM managed_remote_service_requests "
+                "WHERE status='PENDING' OR (status='FAILED' AND reason='ACTIVATION_PENDING') "
+                "ORDER BY rowid").fetchall()
+            for row in pending:
+                def writer(row=row):
+                    _transitions.transition(
+                        self.conn, "managed_remote_service_requests", row["id"],
+                        frm=row["status"], frm_reason=row["reason"], to="FAILED", reason="RESTORED")
+                    return {"entity": {"type": "managed-remote-service-request",
+                                       "id": row["id"], "name": row["name"]},
+                            "operation": "restore-terminalize",
+                            "after": "%s/%s -> FAILED/RESTORED" % (row["status"], row["reason"])}
+                self.operate("restore", "Terminalize unfinished Remote Service request", writer)
         return len(pending)
+
+    def reconcile_restored_remote_service_requests(self) -> int:
+        """Fence the previous epoch and retire unfinished requests atomically."""
+        import drlink_v24 as _v24
+        with self.batch():
+            _v24.rotate_server_epoch(self)
+            return self.terminalize_restored_remote_service_requests()
 
     def advance_restored_revision(self, previous_revision: int) -> int:
         """Restore data, never a reusable optimistic-concurrency token.
@@ -7463,9 +7475,7 @@ class ControlPlane:
         try:
             self._restore_db_only(src)
             self.advance_restored_revision(previous_revision)
-            import drlink_v24 as _v24
-            _v24.rotate_server_epoch(self)
-            self.terminalize_restored_remote_service_requests()
+            self.reconcile_restored_remote_service_requests()
             if self._forced_restore_failure():
                 raise ControlPlaneError("simulated restore activation failure")
             self.compile_runtime()

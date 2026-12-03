@@ -7008,7 +7008,7 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
                 "match it, so it is not marked applied. Review it with: show remote-service %s, then set it again."
                 % name)
     if reason == "RESTORED":
-        return "The Server was restored from a backup before the Agent applied this request. Set it again."
+        return "The Server was restored from a backup before this request completed. Set it again."
     if reason == "CANCELLED":
         return "The Server operator cancelled this request before the Agent applied it."
     desired = request.get("desired") or {}

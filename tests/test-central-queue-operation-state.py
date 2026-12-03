@@ -207,6 +207,60 @@ class CentralQueueOperationState(unittest.TestCase):
         self.assertEqual([(o["id"], o["disposition"]) for o in outcome], [(queued["id"], "RECORDED")])
 
     # O3: past execution history (agent_history) stays separate from the current configuration state.
+    def test_restore_terminalization_rolls_back_every_request_and_audit_on_failure(self):
+        first = self._queue("first", "https")
+        second = self._queue("second", "ssh")
+        before, audits = self._config_state(), self._operation_audits()
+        import drlink_transitions as transitions
+        original = transitions.transition
+
+        def fail_second(conn, table, rid, **kwargs):
+            if rid == second["id"]:
+                raise RuntimeError("injected second transition failure")
+            return original(conn, table, rid, **kwargs)
+
+        with patch.object(transitions, "transition", side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "injected second transition failure"):
+                self.server.terminalize_restored_remote_service_requests()
+        self.assertEqual(tuple(self._row(first["id"])), ("PENDING", ""))
+        self.assertEqual(tuple(self._row(second["id"])), ("PENDING", ""))
+        self.assertEqual(self._operation_audits(), audits)
+        self.assertEqual(self._config_state(), before)
+
+    def test_restore_epoch_and_queue_retirement_share_one_transaction(self):
+        first = self._queue("first", "https")
+        second = self._queue("second", "ssh")
+        epoch = v24.current_server_epoch(self.server)
+        before, audits = self._config_state(), self._operation_audits()
+        import drlink_transitions as transitions
+        original = transitions.transition
+
+        def fail_second(conn, table, rid, **kwargs):
+            if rid == second["id"]:
+                raise RuntimeError("injected second transition failure")
+            return original(conn, table, rid, **kwargs)
+
+        with patch.object(transitions, "transition", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                self.server.reconcile_restored_remote_service_requests()
+        self.assertEqual(v24.current_server_epoch(self.server), epoch)
+        self.assertEqual(tuple(self._row(first["id"])), ("PENDING", ""))
+        self.assertEqual(tuple(self._row(second["id"])), ("PENDING", ""))
+        self.assertEqual(self._operation_audits(), audits)
+        self.assertEqual(self._config_state(), before)
+        self.assertEqual(self.server.reconcile_restored_remote_service_requests(), 2)
+        self.assertNotEqual(v24.current_server_epoch(self.server), epoch)
+        self.assertEqual(tuple(self._row(first["id"])), ("FAILED", "RESTORED"))
+        self.assertEqual(tuple(self._row(second["id"])), ("FAILED", "RESTORED"))
+        self.assertEqual(self._config_state(), before)
+
+    def test_restore_fences_activation_pending_requests_from_later_promotion(self):
+        rid = self._insert(1, "gone", "FAILED", "ACTIVATION_PENDING", operation="delete")
+        backup = self.server.backup(os.path.join(self._tmp.name, "pending.tar"))
+        self.server.restore(backup)
+        self.assertEqual(v24.promote_activation_pending_requests(self.server, MACHINE), 0)
+        self.assertEqual(tuple(self._row(rid)), ("FAILED", "RESTORED"))
+
     def test_restore_terminalization_is_an_operation_not_a_configuration_change(self):
         queued = self._queue()
         before = self._config_state()
