@@ -425,6 +425,7 @@ python3 tests/test-projection-refresh-atomicity.py
 python3 tests/test-pki-key-pairing.py
 python3 tests/test-sbom-dependency-inventory.py
 python3 tests/test-v24-bundle-strict-schema.py
+python3 tests/test-upgrade-restart-closure.py
 python3 tests/test-v24-offline-tombstone-duplicate.py
 python3 tests/test-v24-restore-atomic-cutover.py
 python3 tests/test-v24-unified-disaster-recovery.py
