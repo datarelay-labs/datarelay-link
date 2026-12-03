@@ -1686,6 +1686,7 @@ class MCPBridge:
                 timeout=int(timeout),
                 correlation_id=correlation_id,
                 authz_valid_until=v24.ai_authorization_valid_until(self.plane, decision),
+                authz_context={"operand": operand},
             )
             duration_ms = int((time.monotonic() - start) * 1000)
             op_result = payload.get("result") or "ALLOW"
@@ -1718,7 +1719,8 @@ class MCPBridge:
         return _text_result(json.dumps(safe, indent=2), is_error=is_error)
 
     def _dispatch_endpoint(self, *, principal, client_id, endpoint_object_id, capability, arguments,
-                           patterns, timeout, correlation_id, authz_valid_until=None):
+                           patterns, timeout, correlation_id, authz_valid_until=None,
+                           authz_context=None):
         """Dispatch through the client AI agent job path; return ``(job_id, payload)``."""
         with self._lock:
             job_id = self.plane.enqueue_ai_job(
@@ -1731,6 +1733,7 @@ class MCPBridge:
                 timeout=timeout,
                 correlation_id=correlation_id,
                 authz_valid_until=authz_valid_until,
+                authz_context=authz_context,
             )
         try:
             return job_id, self._await_job_result(job_id, client_id, capability, arguments,

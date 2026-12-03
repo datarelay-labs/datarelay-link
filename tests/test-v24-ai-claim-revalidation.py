@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""IA-01/02/03/26: a queued AI job is re-authorized against the CURRENT AI policy when it is
+claimed, and malformed expiry / deadline values fail closed.
+
+The tests drive the real ControlPlane + v24 rules; nothing about authorization is mocked
+except the wall clock used by the expiry helper.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_ai_agent as agent  # noqa: E402
+import drlink_control_plane as cp  # noqa: E402
+import drlink_rule_expiry as rx  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+
+T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+MACHINE, HOST = "m-claim", "host-claim"
+
+
+class ClaimRevalidation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-ai-claim-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        p = self.plane = ControlPlane(self.tmp)
+        self.addCleanup(p.close)
+        v24.ensure_v2_schema(p.conn)
+        p.upsert_client(MACHINE, label=HOST, hostname=HOST)
+        p.set_ai_principal("ops", enabled=True)
+        p.conn.execute(
+            "UPDATE ai_principals SET credential_status='active', enabled=1 WHERE name='ops'"
+        )
+        p.commit_if_autonomous()
+        v24.set_permission_object(p, "run", permissions=["command-exec"], oneshot=True)
+        v24.set_permission_object(p, "rd", permissions=["file-read"], oneshot=True)
+        ready = mock.patch.object(ControlPlane, "client_effectively_connected", return_value=True)
+        ready.start()
+        self.addCleanup(ready.stop)
+
+    # -- helpers -------------------------------------------------------------------------
+    def _rule(self, name, permission="run", paths=None, expires=None):
+        v24.set_ai_access_rule(self.plane, name, mode="whitelist", source="ops", destination=HOST,
+                               permission=permission, paths=paths, enabled=True, oneshot=True,
+                               expires=expires)
+
+    def _enqueue(self, capability="exec", operand=None, arguments=None):
+        """Enqueue exactly the way the MCP Bridge does after an ALLOW decision."""
+        principal = self.plane.get_principal("ops")
+        decision = v24.authorize_ai_capability_v24(
+            self.plane, identity="ops", destination=HOST, capability=capability, operand=operand)
+        self.assertEqual(decision["result"], "ALLOW", decision)
+        ep = decision["endpoint_row"]
+        args = arguments if arguments is not None else (
+            {"command": operand} if capability == "exec" else {"path": operand})
+        return self.plane.enqueue_ai_job(
+            principal_id=principal["id"], endpoint_object_id=ep["id"], client_id=MACHINE,
+            capability=capability, arguments=args, patterns=list(decision.get("patterns") or []),
+            timeout=30, authz_context={"operand": operand},
+        )
+
+    def _status(self, job_id):
+        return self.plane.conn.execute("SELECT status FROM ai_jobs WHERE id=?", (job_id,)).fetchone()[0]
+
+    def _claim_ids(self):
+        return [c["id"] for c in self.plane.claim_ai_jobs(MACHINE)]
+
+    # -- IA-01: current grant revalidation ---------------------------------------------------
+    def test_still_authorized_job_is_claimed(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        self.assertEqual(self._claim_ids(), [job])
+
+    def test_removed_rule_stops_a_queued_job(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        v24.unset_ai_access_rule(self.plane, "allow-run", confirm=True)
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_disabled_rule_stops_a_queued_job(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        v24.set_ai_access_rule(self.plane, "allow-run", enabled=False, oneshot=True, confirm=True)
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_disabled_ai_identity_stops_a_queued_job(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        self.plane.conn.execute("UPDATE ai_principals SET enabled=0 WHERE name='ops'")
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_denial_reason_is_recorded_on_the_job(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        v24.unset_ai_access_rule(self.plane, "allow-run", confirm=True)
+        self._claim_ids()
+        result = json.loads(self.plane.conn.execute(
+            "SELECT result_json FROM ai_jobs WHERE id=?", (job,)).fetchone()[0])
+        self.assertIn("no longer authorizes", result["error"])
+
+    def test_already_running_job_is_not_touched_by_a_later_revocation(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        self.assertEqual(self._claim_ids(), [job])
+        v24.unset_ai_access_rule(self.plane, "allow-run", confirm=True)
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "running")
+
+    # -- IA-02: operand-specific validity -------------------------------------------------
+    def test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path(self):
+        with mock.patch.object(rx, "utcnow", return_value=T0):
+            self._rule("temp-a", permission="rd", paths=["/srv/a/*"], expires="1h")
+            self._rule("perm-b", permission="rd", paths=["/srv/b/*"])
+            job = self._enqueue(capability="read_file", operand="/srv/a/data.txt")
+        with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
+            self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_permanent_rule_for_the_same_path_keeps_the_job_admissible(self):
+        with mock.patch.object(rx, "utcnow", return_value=T0):
+            self._rule("temp-a", permission="rd", paths=["/srv/a/*"], expires="1h")
+            self._rule("perm-a", permission="rd", paths=["/srv/a/*"])
+            job = self._enqueue(capability="read_file", operand="/srv/a/data.txt")
+        with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
+            self.assertEqual(self._claim_ids(), [job])
+
+    # -- IA-03: blank / malformed expiry is never "permanent" -----------------------------------
+    def test_blank_stored_expiry_is_expired(self):
+        self.assertTrue(rx.is_expired(""))
+        self.assertTrue(rx.is_expired("   "))
+        self.assertTrue(rx.is_expired("not-a-time"))
+
+    def test_null_stored_expiry_is_permanent(self):
+        self.assertFalse(rx.is_expired(None))
+
+    def test_blank_expiry_rule_does_not_authorize(self):
+        self._rule("allow-run")
+        self.plane.conn.execute("UPDATE ai_policy_rules SET expires_at='' WHERE name='allow-run'")
+        self.plane.commit_if_autonomous()
+        decision = v24.authorize_ai_capability_v24(
+            self.plane, identity="ops", destination=HOST, capability="exec", operand="true")
+        self.assertEqual(decision["result"], "DENY")
+
+    def test_blank_expiry_is_reported_as_invalid_not_permanent(self):
+        self.assertNotEqual(rx.format_expiry(""), "permanent")
+        self.assertIn("EXPIRED", rx.list_status(True, ""))
+
+    # -- IA-26: an unreadable deadline is a passed deadline ---------------------------------------
+    def test_control_plane_treats_unparseable_deadline_as_passed(self):
+        self.assertTrue(cp._ai_job_deadline_passed("garbage"))
+        self.assertFalse(cp._ai_job_deadline_passed(None))
+        self.assertFalse(cp._ai_job_deadline_passed(""))
+
+    def test_agent_treats_unparseable_deadline_as_passed(self):
+        self.assertTrue(agent._deadline_passed("garbage"))
+        self.assertFalse(agent._deadline_passed(None))
+        self.assertFalse(agent._deadline_passed(""))
+
+    def test_queued_job_with_unparseable_deadline_is_not_claimed(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        self.plane.conn.execute("UPDATE ai_jobs SET deadline_at='zzzz-not-a-time' WHERE id=?", (job,))
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+
+if __name__ == "__main__":
+    unittest.main()

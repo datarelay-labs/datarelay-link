@@ -33,7 +33,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
             text = text[:-1] + "+00:00"
         deadline = datetime.fromisoformat(text)
     except ValueError:
-        return False
+        # An unreadable deadline must stop the job, never let it run unbounded.
+        return True
     now = datetime.now(timezone.utc)
     if deadline.tzinfo is None:
         deadline = deadline.replace(tzinfo=timezone.utc)

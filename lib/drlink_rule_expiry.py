@@ -94,8 +94,11 @@ def _stored_moment(expires_at: str) -> Optional[datetime]:
 
 
 def is_expired(expires_at: Optional[str], *, now: Optional[datetime] = None) -> bool:
-    """True when the Rule must not admit new authorizations (fail closed)."""
-    if expires_at is None or expires_at == "":
+    """True when the Rule must not admit new authorizations (fail closed).
+
+    Only NULL means permanent. A blank or otherwise unreadable stored value is expired.
+    """
+    if expires_at is None:
         return False
     moment = _stored_moment(expires_at)
     if moment is None:
@@ -118,7 +121,7 @@ def rule_in_effect(row, *, now: Optional[datetime] = None) -> bool:
 
 
 def format_expiry(expires_at: Optional[str], *, now: Optional[datetime] = None) -> str:
-    if expires_at is None or expires_at == "":
+    if expires_at is None:
         return "permanent"
     moment = _stored_moment(expires_at)
     if moment is None:
@@ -144,7 +147,7 @@ def list_status(enabled, expires_at: Optional[str], *, now: Optional[datetime] =
     ``disabled`` (an operator choice) and ``EXPIRED`` (the clock) are shown separately.
     """
     base = "enabled" if enabled else "disabled"
-    if expires_at is None or expires_at == "":
+    if expires_at is None:
         return base
     if is_expired(expires_at, now=now):
         return "%s, EXPIRED" % base
@@ -153,7 +156,7 @@ def list_status(enabled, expires_at: Optional[str], *, now: Optional[datetime] =
 
 def detail_lines(expires_at: Optional[str], *, pad: bool = False, now: Optional[datetime] = None) -> list:
     """Detail-view lines for a limited Rule; nothing for a permanent Rule (output unchanged)."""
-    if expires_at is None or expires_at == "":
+    if expires_at is None:
         return []
     keys = ("Expires     : ", "Note        : ") if pad else ("Expires: ", "Note: ")
     return [keys[0] + format_expiry(expires_at, now=now), keys[1] + DISCLOSURE]

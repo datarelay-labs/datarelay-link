@@ -5288,6 +5288,34 @@ def ai_authorization_valid_until(plane_db, decision) -> Optional[str]:
     return latest
 
 
+def queued_ai_job_authorization_lapse(plane_db, job, context: dict) -> Optional[str]:
+    """Why a queued AI job is no longer authorized, or None while the CURRENT policy still allows it.
+
+    The job is evaluated again exactly like a fresh call: same AI Identity, Managed Host, capability
+    and operand it was admitted with. Anything unresolvable (Identity or host gone) is a lapse.
+    """
+    principal = plane_db.conn.execute(
+        "SELECT name FROM ai_principals WHERE id = ?", (job["principal_id"],)
+    ).fetchone()
+    endpoint = plane_db.conn.execute(
+        "SELECT name FROM objects WHERE id = ?", (job["endpoint_object_id"],)
+    ).fetchone()
+    if principal is None or endpoint is None:
+        return "AI Identity or Managed Host no longer exists"
+    decision = authorize_ai_capability_v24(
+        plane_db,
+        identity=principal["name"],
+        destination=endpoint["name"],
+        capability=job["capability"],
+        operand=context.get("operand"),
+    )
+    if str(decision.get("result") or "").upper() == "ALLOW":
+        return None
+    for name, expires_at in lapsed_ai_rules(plane_db, principal["name"], endpoint["name"]):
+        plane_db.record_rule_expiry_observed("ai-access", name, expires_at, commit=False)
+    return str(decision.get("reason") or "denied")
+
+
 def lapsed_ai_rules(plane_db, identity: str, destination: str) -> list:
     """Enabled AI Rules of ``identity`` for ``destination`` whose expiry has passed.
 

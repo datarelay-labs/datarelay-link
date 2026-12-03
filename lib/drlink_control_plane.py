@@ -231,9 +231,12 @@ def _ai_job_deadline_iso(now_iso: str, timeout_seconds: int) -> str:
 
 
 def _ai_job_deadline_passed(deadline_at: Optional[str], *, now_iso: Optional[str] = None) -> bool:
+    """True once the deadline passed. A missing deadline never expires; an unreadable one is expired."""
+    if not str(deadline_at or "").strip():
+        return False
     deadline = _parse_ai_job_ts(deadline_at)
     if deadline is None:
-        return False
+        return True
     now = _parse_ai_job_ts(now_iso) if now_iso else datetime.now(timezone.utc)
     if now is None:
         now = datetime.now(timezone.utc)
@@ -5487,7 +5490,13 @@ class ControlPlane:
         timeout: Optional[int],
         correlation_id: Optional[str] = None,
         authz_valid_until: Optional[str] = None,
+        authz_context: Optional[dict] = None,
     ) -> str:
+        """Queue one AI job.
+
+        ``authz_context`` (the operand that was authorized) makes ``claim_ai_jobs`` re-evaluate the
+        CURRENT AI Access policy before the job starts; the MCP Bridge always passes it.
+        """
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
         now = utc_now_iso()
@@ -5504,6 +5513,8 @@ class ControlPlane:
         }
         if authz_valid_until:
             payload["authz_valid_until"] = authz_valid_until
+        if authz_context is not None:
+            payload["authz"] = dict(authz_context)
         self.conn.execute(
             "INSERT INTO ai_jobs(id, principal_id, endpoint_object_id, capability, payload_json, "
             "status, result_json, created_at, updated_at, timeout_seconds, client_id, deadline_at, "
@@ -5734,6 +5745,24 @@ class ControlPlane:
             if len(claimed) >= take:
                 break
             payload = json.loads(row["payload_json"] or "{}")
+            if _ai_job_deadline_passed(row["deadline_at"], now_iso=now):
+                # Not caught by the SQL comparison above when the stored deadline is unreadable.
+                self.conn.execute(
+                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (now, json.dumps({"error": "AI job deadline passed before execution"}), row["id"]),
+                )
+                continue
+            lapse = self._queued_ai_job_authorization_lapse(row, payload)
+            if lapse is not None:
+                # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
+                # expired, or the AI Identity was disabled): fail closed, never start it.
+                self.conn.execute(
+                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (now, json.dumps({"error": "AI Access no longer authorizes this job: %s" % lapse}), row["id"]),
+                )
+                continue
             valid_until = payload.get("authz_valid_until")
             if valid_until and _rule_expiry.is_expired(valid_until):
                 # The Rule that admitted this job lapsed while it waited: fail closed,
@@ -5770,6 +5799,15 @@ class ControlPlane:
                 )
         self.commit_if_autonomous()
         return claimed
+
+    def _queued_ai_job_authorization_lapse(self, row, payload: dict) -> Optional[str]:
+        """Reason the CURRENT AI policy no longer authorizes a queued job, or None while it still does."""
+        context = payload.get("authz")
+        if not isinstance(context, dict):
+            return None
+        import drlink_v24 as v24
+
+        return v24.queued_ai_job_authorization_lapse(self, row, context)
 
     def claim_ai_jobs_held(self, client_id: str, limit: int = 4, wait_ms: int = 0) -> list[dict]:
         """Claim like ``claim_ai_jobs``, but hold an empty claim for ``wait_ms``.
