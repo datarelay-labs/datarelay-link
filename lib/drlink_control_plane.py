@@ -1162,13 +1162,9 @@ class ControlPlane:
         generation is created. The write and its audit row (revision NULL) commit together,
         or neither does. Inside `batch()` the caller's transaction owns both.
         """
-        if self._batch_mode:
-            result = writer()
-            if isinstance(result, dict):
-                result.setdefault("kind", "operation")
-            self._batch_results.append(result)
-            return result
-        self.conn.execute("BEGIN IMMEDIATE")
+        owns = not self.conn.in_transaction
+        if owns:
+            self.conn.execute("BEGIN IMMEDIATE")
         try:
             result = writer()
             entity = (result.get("entity") if isinstance(result, dict) else None) or {}
@@ -1180,10 +1176,16 @@ class ControlPlane:
                 operation=str((result.get("operation") if isinstance(result, dict) else None) or command),
                 after=str((result.get("after") if isinstance(result, dict) else None) or summary),
             )
-            self._commit_open_transaction()
+            if owns:
+                self._commit_open_transaction()
+            if self._batch_mode:
+                if isinstance(result, dict):
+                    result.setdefault("kind", "operation")
+                self._batch_results.append(result)
             return result
         except BaseException:
-            self._rollback_open_transaction()
+            if owns:
+                self._rollback_open_transaction()
             raise
 
     def _mutate(
@@ -1920,6 +1922,9 @@ class ControlPlane:
                     "display": "Remote Service: %s (Agent %s)" % (row["name"], owner),
                 }
             )
+        import drlink_v24 as v24
+        if obj["type"] != "managed_endpoint":
+            refs.extend(v24.pending_remote_service_references(self, "object", obj["id"], obj["name"]))
         if obj["type"] == "managed_endpoint":
             for row in self.conn.execute(
                 "SELECT r.name FROM ai_rule_targets t JOIN ai_access_rules r ON r.id = t.rule_id "
@@ -1954,6 +1959,7 @@ class ControlPlane:
             ).fetchone()
             bound_cid = link["client_id"] if link and link["client_id"] else None
             if bound_cid:
+                refs.extend(v24.pending_remote_service_references(self, "client", bound_cid, obj["name"]))
                 for row in self.conn.execute(
                     "SELECT s.name AS service_name, c.label AS owner_label, c.hostname AS owner_hostname, "
                     "c.id AS owner_id "
@@ -2592,6 +2598,9 @@ class ControlPlane:
         cleanup_preview.append("client trust/inventory %s" % (client["id"][:8],))
 
         def write():
+            # Queueing and dependency changes may race the earlier impact preview.
+            if ep and self.object_references(ep["name"]):
+                raise ControlPlaneError("Managed Host is still referenced. No changes were applied.")
             self._retire_client_owned_state(client["id"])
             if ep:
                 self.conn.execute(
@@ -7454,6 +7463,8 @@ class ControlPlane:
         try:
             self._restore_db_only(src)
             self.advance_restored_revision(previous_revision)
+            import drlink_v24 as _v24
+            _v24.rotate_server_epoch(self)
             self.terminalize_restored_remote_service_requests()
             if self._forced_restore_failure():
                 raise ControlPlaneError("simulated restore activation failure")

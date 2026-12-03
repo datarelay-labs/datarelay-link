@@ -26,5 +26,15 @@ try {
     $rc = Invoke-FrpV24LifecycleSync
     Assert-FrpEqual 1 $script:syncCalls 'unacknowledged status falls back to synchronization'
 
+    # F-23: the authenticated Server explicitly requests a new reconciliation.
+    $script:statusResult = $true
+    $script:syncCalls = 0
+    function Test-FrpIsEnrolled { return $true }
+    function Invoke-FrpAgentLifecycle { return @{reconcile_required=$true; remote_service_requests=@()} }
+    function Invoke-FrpWithClientLock { param([scriptblock]$Action) & $Action }
+    $cycle = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 'SYNC_OK' $cycle.Lifecycle 'requested reconciliation succeeds'
+    Assert-FrpEqual 1 $script:syncCalls 'Server reconcile_required cannot be skipped by healthy local status'
+
     Write-FrpTestPass 'v24-lifecycle-sync-pending-delete'
 } finally { Remove-FrpWindowsTestRoot }

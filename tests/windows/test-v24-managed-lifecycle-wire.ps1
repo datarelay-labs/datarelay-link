@@ -15,7 +15,7 @@ try {
         status = 'ok'
         remote_service_requests = @(
             [ordered]@{
-                id = 'rsreq_00000000000000a1'; client_id = 'agent-id'; name = 'web'; operation = 'set'
+                id = 'rsreq_00000000000000a1'; client_id = 'agent-id'; name = 'web'; operation = 'set'; epoch = 'e0a1b2c3d4e5f607'
                 desired = [ordered]@{ destination = 'this-host'; service = 'ssh'; enabled = $true }
                 expected = $null
             })
@@ -68,7 +68,9 @@ try {
     $script:map = [ordered]@{}
     function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
     function Invoke-FrpV24SetRemoteService {
-        param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null, [switch]$SkipRuntime, [switch]$Quiet, [switch]$RequireServer)
+        param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null, [switch]$SkipRuntime, [switch]$Quiet, [switch]$RequireServer, $ManagedRequest)
+        Assert-FrpEqual 'rsreq_00000000000000a1' $ManagedRequest.id 'publication carries request id'
+        Assert-FrpEqual 'e0a1b2c3d4e5f607' $ManagedRequest.epoch 'publication carries delivery epoch'
         $script:map[$Name.ToLowerInvariant()] = [pscustomobject]@{name=$Name; destination=$Destination; service_object=$Service; enabled=[bool]$Enabled; remote_port=6001; pending_allocation=$false}
         return 0
     }
@@ -79,6 +81,7 @@ try {
     Assert-FrpTrue ($script:map.Contains('web')) 'service created from the verified response'
     $lastBody = $script:bodies[$script:bodies.Count - 1] | ConvertFrom-Json
     Assert-FrpEqual 'APPLIED' $lastBody.remote_service_results[0].status 'applied result reported on the next lifecycle POST'
+    Assert-FrpEqual 'e0a1b2c3d4e5f607' $lastBody.remote_service_results[0].epoch 'receipt echoes the Server epoch of the delivery (O9)'
     Assert-FrpEqual ($before + 2) $script:bodies.Count 'one heartbeat plus one result report'
 
     # Worker routing: requests present => apply under the lock; absent => ordinary sync.

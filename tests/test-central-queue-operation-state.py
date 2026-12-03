@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,10 +98,38 @@ class CentralQueueOperationState(unittest.TestCase):
         self.assertEqual(tuple(self._row(request_id)), ("APPLIED", ""))
         self.assertEqual(self._config_state(), before)
 
-    def test_queueing_a_request_is_still_a_configuration_revision(self):
-        before = self._config_state()
+    def test_queueing_a_request_is_not_a_configuration_revision(self):
+        before, audits = self._config_state(), self._operation_audits()
         self._queue()
-        self.assertGreater(self._config_state()[0], before[0])
+        self.assertEqual(self._config_state(), before)
+        self.assertEqual(self._operation_audits(), audits + 1)
+
+    def test_batched_request_operation_audit_commits_atomically(self):
+        before, audits = self._config_state(), self._operation_audits()
+        with self.server.batch():
+            self._queue()
+        self.assertEqual(self._config_state(), before)
+        self.assertEqual(self._operation_audits(), audits + 1)
+        with self.assertRaises(RuntimeError):
+            with self.server.batch():
+                self._queue("rolled-back", "ssh")
+                raise RuntimeError("injected failure")
+        self.assertEqual(self._operation_audits(), audits + 1)
+        self.assertFalse(any(r["name"] == "rolled-back" for r in
+                             v24.managed_remote_service_requests(self.server, MACHINE)))
+
+    def test_delivery_does_not_return_request_cancelled_before_write_lock(self):
+        queued = self._queue()
+        v24.current_server_epoch(self.server)
+        original = self.server.operate
+        def interleave(command, summary, writer):
+            if command == "mgmt remote-service request delivery":
+                v24.cancel_managed_remote_service_request(self.server, MACHINE, "central-https")
+            return original(command, summary, writer)
+        with patch.object(self.server, "operate", side_effect=interleave):
+            delivered = v24.deliver_pending_remote_service_requests(self.server, MACHINE)
+        self.assertEqual(tuple(self._row(queued["id"])), ("FAILED", "CANCELLED"))
+        self.assertEqual(delivered, [])
 
     # O1 / F-16: only a request confirmed NOT executed may be cancel-completed.
     def test_cancel_after_delivery_does_not_overwrite_a_request_the_agent_may_apply(self):

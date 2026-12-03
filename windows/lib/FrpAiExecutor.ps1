@@ -681,12 +681,13 @@ function Invoke-FrpLifecycleWorkerCycle {
             # Server-managed Remote Service requests arrive in the signed heartbeat
             # response and are applied under the same client lock as local edits.
             $managedRequests = @()
+            $forceReconcile = ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat['reconcile_required'] -is [bool] -and $heartbeat['reconcile_required'])
             if ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat.Contains('remote_service_requests')) {
                 $managedRequests = @($heartbeat['remote_service_requests'])
             }
             $rc = Invoke-FrpWithClientLock {
                 if ($managedRequests.Count -gt 0) { Invoke-FrpV24ManagedRemoteServiceRequests -Requests $managedRequests }
-                else { Invoke-FrpV24LifecycleSync }
+                else { Invoke-FrpV24LifecycleSync -ForceReconcile:$forceReconcile }
             }
             $result.Lifecycle = if ($rc -eq 0) { 'SYNC_OK' } else { 'SYNC_FAILED' }
         } catch {

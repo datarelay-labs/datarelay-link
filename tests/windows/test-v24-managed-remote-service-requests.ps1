@@ -121,9 +121,9 @@ try {
     Save-FrpV24ManagedRequestReceipts -Store $store
     $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000b1' 'set' 'web' $d3 $exp))
     Assert-FrpEqual 0 $script:setCalls.Count 'recovered request is never re-applied'
-    Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'saved effect is reported APPLIED, not INTERRUPTED'
-    Assert-FrpEqual '' $script:reported[0][0].reason 'recovered reason is empty'
-    Assert-FrpEqual 0 $rc 'recovered request is success'
+    Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'saved set requires runtime evidence before APPLIED'
+    Assert-FrpEqual 'ACTIVATION_PENDING' $script:reported[0][0].reason 'saved set awaits runtime evidence'
+    Assert-FrpEqual 1 $rc 'recovered set awaits verification'
     Reset-Run
     $store = Read-FrpV24ManagedRequestReceipts
     $store['rsreq_00000000000000b2'] = [ordered]@{status='STARTED'; reason=''}
@@ -134,6 +134,19 @@ try {
     Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'completed delete is reported APPLIED'
     $script:map['web'] = [pscustomobject]@{name='web'; destination='this-host'; service_object='ssh'; enabled=$true
         v24_remote_service=$true; remote_port=6001; pending_allocation=$false}
+
+    # F-21: the record can be gone while the release remains queued after a crash.
+    Reset-Run
+    $store = Read-FrpV24ManagedRequestReceipts
+    $store['rsreq_00000000000000b3'] = [ordered]@{status='STARTED'; reason=''}
+    Save-FrpV24ManagedRequestReceipts -Store $store
+    Add-FrpV24PendingDelete -Name 'recover-delete'
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000b3' 'delete' 'recover-delete' $null $exp))
+    Assert-FrpEqual 1 $rc 'pending release must not report completion'
+    Assert-FrpEqual 'ACTIVATION_PENDING' $script:reported[0][0].reason 'recovery remains pending until Server release evidence'
+    Assert-FrpEqual 0 $script:unsetCalls.Count 'recovery does not replay delete'
+    Assert-FrpTrue (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq 'recover-delete' }).Count -eq 1) 'queued release retained'
+    Remove-FrpV24PendingDelete -Name 'recover-delete'
 
     # 6. delete with matching expected removes the service through ordinary unset (no prompt).
     Reset-Run
@@ -201,7 +214,7 @@ try {
     $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_00000000000000c1' 'delete' 'qdel' $null $expDel))
     Assert-FrpEqual 1 $rc 'queued-only delete is not a success'
     Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'queued-only delete is reported FAILED'
-    Assert-FrpEqual 'APPLY_FAILED' $script:reported[0][0].reason 'queued-only delete reason'
+    Assert-FrpEqual 'ACTIVATION_PENDING' $script:reported[0][0].reason 'queued-only delete remains promotable'
     Assert-FrpTrue (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq 'qdel' }).Count -eq 1) 'pending Server release is retained'
     Remove-FrpV24PendingDelete -Name 'qdel'
 

@@ -342,6 +342,8 @@ function Update-FrpV24RuntimeStatus {
     return $allAcknowledged
 }
 function Invoke-FrpV24LifecycleSync {
+    param([switch]$ForceReconcile)
+    if ($ForceReconcile) { return (Invoke-FrpV24Synchronize) }
     # A healthy acknowledged status must not hide an outstanding local delete intent: a
     # queued Server release is completed only by the explicit synchronization.
     if (@(Get-FrpV24PendingDeletes).Count -gt 0) { return (Invoke-FrpV24Synchronize) }
@@ -465,6 +467,9 @@ function Resolve-FrpV24StartedManagedRequest {
     param($Request, [string]$Name, [string]$Operation)
     $saved = Get-FrpV24RemoteRecord -Name $Name
     if ($Operation -eq 'delete') {
+        if (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $Name }).Count -gt 0) {
+            return @('FAILED', 'ACTIVATION_PENDING')
+        }
         if ($null -eq $saved) { return @('APPLIED', '') }
         return @('FAILED', 'INTERRUPTED')
     }
@@ -480,7 +485,7 @@ function Resolve-FrpV24StartedManagedRequest {
         (($selfAliases -contains $savedDest.ToLowerInvariant()) -and ($selfAliases -contains $wantDest.ToLowerInvariant()))
     if ($sameDest -and ([string]$saved.service_object -ieq [string](Get-FrpV24ManagedField $desired 'service')) -and
         ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled'))) {
-        return @('APPLIED', '')
+        return @('FAILED', 'ACTIVATION_PENDING')
     }
     return @('FAILED', 'INTERRUPTED')
 }
@@ -509,6 +514,11 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
         $rid = [string](Get-FrpV24ManagedField $request 'id')
         $name = [string](Get-FrpV24ManagedField $request 'name')
         $operation = [string](Get-FrpV24ManagedField $request 'operation')
+        $requestEpoch = Get-FrpV24ManagedField $request 'epoch'
+        $requestContext = @{}
+        if ($requestEpoch -is [string] -and $requestEpoch) {
+            $requestContext['ManagedRequest'] = @{id=$rid; epoch=$requestEpoch}
+        }
         if ($store.Contains($rid)) {
             $status = [string]$store[$rid].status
             $reason = [string]$store[$rid].reason
@@ -529,14 +539,14 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
             if ((Test-FrpV24ManagedDefinitionEqual -Current $currentDef -Expected (Get-FrpV24ManagedField $request 'expected')) -and -not $queuedDelete) {
                 try {
                     if ($operation -eq 'delete') {
-                        Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -Quiet | Out-Null
+                        Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -Quiet @requestContext | Out-Null
                     } else {
                         $desired = Get-FrpV24ManagedField $request 'desired'
                         Invoke-FrpV24SetRemoteService -Name $name `
                             -Destination ([string](Get-FrpV24ManagedField $desired 'destination')) `
                             -Service ([string](Get-FrpV24ManagedField $desired 'service')) `
                             -Enabled ([bool](Get-FrpV24ManagedField $desired 'enabled')) `
-                            -RequireServer -Quiet | Out-Null
+                            -RequireServer -Quiet @requestContext | Out-Null
                     }
                     $saved = Get-FrpV24RemoteRecord -Name $name
                     if ($operation -eq 'delete') {
@@ -544,12 +554,14 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
                         # A delete whose Server release is only queued (Server unreachable) is a
                         # local intent, not a synchronized completion; the queue stays retryable.
                         if (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0) {
-                            throw 'Agent deletion is queued but not synchronized with the Server'
+                            $status = 'FAILED'; $reason = 'ACTIVATION_PENDING'
+                        } else {
+                            $status = 'APPLIED'; $reason = ''
                         }
                     } elseif ($null -eq $saved -or $saved.pending_allocation -eq $true -or -not $saved.remote_port) {
                         throw 'Agent publication is not synchronized'
                     }
-                    $status = 'APPLIED'; $reason = ''
+                    if ($operation -ne 'delete') { $status = 'APPLIED'; $reason = '' }
                 } catch {
                     # Never return raw exception text or local paths to the Server.
                     $status = 'FAILED'; $reason = 'APPLY_FAILED'
@@ -558,7 +570,11 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
         }
         $store[$rid] = [ordered]@{ status = $status; reason = $reason }
         Save-FrpV24ManagedRequestReceipts -Store $store
-        [void]$results.Add([ordered]@{ id = $rid; status = $status; reason = $reason })
+        $receiptResult = [ordered]@{ id = $rid; status = $status; reason = $reason }
+        # O9: name the Server epoch of the delivery; a Server that restored since ignores it.
+        $requestEpoch = Get-FrpV24ManagedField $Request 'epoch'
+        if ($requestEpoch -is [string] -and $requestEpoch) { $receiptResult['epoch'] = $requestEpoch }
+        [void]$results.Add($receiptResult)
     }
     if ($results.Count -gt 0) {
         Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results) | Out-Null
@@ -764,7 +780,8 @@ function Invoke-FrpV24SetRemoteService {
         $Enabled = $null,
         [switch]$SkipRuntime,
         [switch]$Quiet,
-        [switch]$RequireServer
+        [switch]$RequireServer,
+        $ManagedRequest = $null
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $existing = Get-FrpV24RemoteRecord -Name $Name
@@ -797,11 +814,12 @@ function Invoke-FrpV24SetRemoteService {
     }
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
+    if ($null -ne $ManagedRequest) { $body['managed_request'] = $ManagedRequest }
 
     try {
         $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/remote-services' -Body $body
     } catch {
-        if ($RequireServer -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($RequireServer -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         $state = Read-FrpClientState
         $ack = [pscustomobject]@{
             name = $Name
@@ -846,7 +864,8 @@ function Invoke-FrpV24UnsetRemoteService {
         [Parameter(Mandatory=$true)][string]$Name,
         [switch]$NoConfirm,
         [switch]$SkipRuntime,
-        [switch]$Quiet
+        [switch]$Quiet,
+        $ManagedRequest = $null
     )
     $existing = Get-FrpV24RemoteRecord -Name $Name
     if ($null -eq $existing) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
@@ -859,10 +878,14 @@ function Invoke-FrpV24UnsetRemoteService {
     $escaped = [Uri]::EscapeDataString($Name)
     $queued = $false
     try {
-        Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
+        if ($null -ne $ManagedRequest) {
+            Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) -Body @{managed_request=$ManagedRequest} | Out-Null
+        } else {
+            Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
+        }
         Remove-FrpV24PendingDelete -Name $Name
     } catch {
-        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         Add-FrpV24PendingDelete -Name $Name
         $queued = $true
     }

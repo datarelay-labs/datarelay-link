@@ -62,6 +62,31 @@ class CentralQueueLifecycle(unittest.TestCase):
             v24.unset_service_object(self.server, "https", confirm=True)
         self.assertIsNotNone(v24.get_service_object(self.server, "https"))
 
+    def test_pending_request_protects_network_destination(self):
+        v24.set_network_object(self.server, 'fixture-target', type='ip', value='192.0.2.45', oneshot=True)
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, 'network-ref',
+            destination='fixture-target', service='https', enabled=True)
+        self.assertTrue(any(r['kind'] == 'remote-service-request'
+                            for r in self.server.object_references('fixture-target')))
+        with self.assertRaises(ControlPlaneError):
+            v24.unset_network_object(self.server, 'fixture-target', confirm=True)
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, 'network-ref')
+        self.assertIsNotNone(self.server.get_object('fixture-target'))
+        v24.unset_network_object(self.server, 'fixture-target', confirm=True)
+        self.assertIsNone(self.server.get_object('fixture-target'))
+
+    def test_pending_request_protects_cross_host_destination(self):
+        target = '11223344556677889900aabbccddeeff'
+        self.server.upsert_client(target, label='fixture-target', hostname='fixture-target',
+            addresses=[{'address': '192.0.2.46', 'active': True}])
+        v24.queue_managed_remote_service(self.server, MACHINE, 'host-ref',
+            destination='fixture-target', service='https', enabled=True)
+        self.assertTrue(any(r['kind'] == 'remote-service-request'
+                            for r in self.server.object_references('fixture-target')))
+        with self.assertRaises(ControlPlaneError):
+            self.server.unset_managed_host(target, confirm=True)
+        self.assertIsNotNone(self.server.get_client(target))
+
     def test_terminal_request_does_not_block_service_object_delete(self):
         self._queue(name="gone", service="ssh")
         self.server.conn.execute(

@@ -39,6 +39,7 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+from drlink_transitions import record_managed_request_effect
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
 
@@ -792,6 +793,7 @@ def upsert_remote_service_on_server(
     preserve_endpoint_port: Optional[int] = None,
     runtime_verified: bool = False,
     destination_client_id: Optional[str] = None,
+    managed_request: Optional[dict] = None,
 ) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:
@@ -814,6 +816,8 @@ def upsert_remote_service_on_server(
         body["destination_client_id"] = str(destination_client_id)
     if preserve_endpoint_port is not None:
         body["preserve_endpoint_port"] = int(preserve_endpoint_port)
+    if managed_request is not None:
+        body["managed_request"] = managed_request
     return _request_json("POST", base + "/v1/remote-services", body, root=root)
 
 
@@ -853,19 +857,21 @@ def report_agent_lifecycle_on_server(
 
 
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
-                                    expected_publication: Optional[dict] = None) -> dict:
+                                    expected_publication: Optional[dict] = None,
+                                    managed_request: Optional[dict] = None) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:
         raise MgmtSyncError(
             "ERROR:\nNo Server management URL is configured for Remote Service delete.\n\n"
             "No changes were applied."
         )
-    return _request_json(
-        "DELETE",
-        base + "/v1/remote-services/" + quote(name, safe=""),
-        body={"expected_publication": expected_publication} if expected_publication is not None else None,
-        root=root,
-    )
+    body = {}
+    if expected_publication is not None:
+        body["expected_publication"] = expected_publication
+    if managed_request is not None:
+        body["managed_request"] = managed_request
+    return _request_json("DELETE", base + "/v1/remote-services/" + quote(name, safe=""),
+                         body=body or None, root=root)
 
 
 # Mirrors drlink_control_plane.MAX_CLAIM_WAIT_MS (the Server clamps again).
@@ -1389,6 +1395,54 @@ def _mutate_publication(plane, auth, *args, **kwargs):
         return plane._mutate(*args, **kwargs)
 
 
+def _validate_managed_publication(plane, client_id, name, operation, context, *, target=None, enabled=None):
+    """Fence a managed request at the Server write boundary, before allocator effects.
+
+    A normal Agent-local operation has no context and retains its existing contract.
+    Managed requests must match current epoch, ownership, operation, reviewed definition
+    and relevant object versions. Once the first publication commits, only its same
+    desired state can be verified again; a later cancel cannot pretend it never ran.
+    """
+    if context is None:
+        return None
+    if (not isinstance(context, dict) or set(context) != {"id", "epoch"}
+            or not isinstance(context["id"], str) or not isinstance(context["epoch"], str)):
+        raise MgmtSyncError("Invalid managed Remote Service request context.")
+    epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if epoch is None or epoch[0] != context["epoch"]:
+        raise MgmtSyncError("Managed Remote Service request belongs to an old Server epoch.")
+    row = plane.conn.execute(
+        "SELECT * FROM managed_remote_service_requests WHERE id=? AND client_id=? AND name=? COLLATE NOCASE",
+        (context["id"], client_id, name)).fetchone()
+    if (row is None or row["status"] != "PENDING" or row["operation"] != operation
+            or row["delivered_at"] is None):
+        raise MgmtSyncError("Managed Remote Service request is no longer pending for this operation.")
+    if row["cancel_requested_at"] and not row["effect_applied_at"]:
+        raise MgmtSyncError("Managed Remote Service request was cancelled before publication.")
+    current = v24._managed_remote_service_definition(plane, client_id, name)
+    if row["effect_applied_at"]:
+        if not v24._managed_request_publication_valid(plane, client_id, row):
+            raise MgmtSyncError("Managed Remote Service publication changed after the request was applied.")
+    elif current != json.loads(row["expected_json"]):
+        raise MgmtSyncError("Managed Remote Service changed after the request was reviewed.")
+    if operation == "set":
+        desired = json.loads(row["desired_json"])
+        try:
+            from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+            refs = v24.managed_request_reference_versions(plane, client_id, desired)
+            want = resolve_authoritative_remote_target(plane, destination=desired["destination"],
+                owner_client_id=client_id, service_name=desired["service"])
+        except ControlPlaneError as exc:
+            raise MgmtSyncError("Managed Remote Service request dependency no longer resolves.") from exc
+        if row["ref_versions"] is not None and refs != json.loads(row["ref_versions"]):
+            raise MgmtSyncError("Managed Remote Service request dependency changed after review.")
+        if (desired["enabled"] != enabled or target["service_object"]["id"] != want["service_object"]["id"]
+                or any(target.get(k) != want.get(k) for k in
+                       ("target_mode", "target_host", "target_port", "destination_client_id"))):
+            raise MgmtSyncError("Managed Remote Service publication does not match the reviewed request.")
+    return row["id"]
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
     name = str(body.get("name") or "").strip()
@@ -1475,6 +1529,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 "Remote Service dependency changed during publication. "
                 "Synchronize the catalog and retry. No changes were applied."
             ) from exc
+        managed_id = _validate_managed_publication(plane, client["id"], name, "set",
+            body.get("managed_request"), target=latest_target, enabled=enabled)
         latest_object = latest_target["service_object"]
         if (
             str(latest_object["id"]) != str(sobj["id"])
@@ -1714,6 +1770,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     "VALUES (?, ?, ?, ?, 0, ?)",
                     (endpoint_port, client["id"], pub["id"], name, utc_now_iso()),
                 )
+            if managed_id is not None:
+                record_managed_request_effect(plane.conn, managed_id)
             return {
                 "entity": {"type": "remote-service", "id": name, "name": name},
                 "operation": "set",
@@ -1763,7 +1821,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
 
 def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
-                                 expected_publication: Optional[dict] = None) -> dict:
+                                 expected_publication: Optional[dict] = None,
+                                 managed_request: Optional[dict] = None) -> dict:
     machine_id = auth.machine_id
     client = _require_managed_host(plane, machine_id)
     if expected_publication is not None and (
@@ -1776,6 +1835,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
 
     outcome = {"status": "ABSENT", "name": name}
     def write():
+        managed_id = _validate_managed_publication(plane, client["id"], name, "delete", managed_request)
         # Compare under the same write lock used by upsert/allocator changes.
         pub = plane.conn.execute(
             "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
@@ -1820,6 +1880,8 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
             (utc_now_iso(), pub["id"]),
         )
+        if managed_id is not None:
+            record_managed_request_effect(plane.conn, managed_id)
         outcome.update(status="DELETED", released_port=pub["public_port"])
         return {"entity": {"type": "remote-service", "id": name, "name": name},
                 "operation": "unset", "after": "agent %s remote-service %s" % (machine_id, name)}
@@ -2320,7 +2382,8 @@ def handle_allocator_http(
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
             result = server_delete_remote_service(plane, auth, name,
-                                                 expected_publication=data.get("expected_publication"))
+                                                 expected_publication=data.get("expected_publication"),
+                                                 managed_request=data.get("managed_request"))
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/ai-jobs/claim":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}

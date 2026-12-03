@@ -44,6 +44,51 @@ def _fixture_probe_tcp(host, port, timeout=0.2):
 
 
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
+    def test_agent_receipt_echoes_the_epoch_the_request_was_delivered_in(self):
+        # O9: the receipt names the Server epoch of the delivery, so the Server can recognise a
+        # receipt that belongs to an earlier lifetime of its database.
+        v24.queue_managed_remote_service(
+            self.server, MACHINE, 'epoch-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual(requests[0]['epoch'], v24.current_server_epoch(self.server))
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['epoch'], requests[0]['epoch'])
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
+
+    def test_stale_delivered_request_cannot_publish_after_epoch_rotation(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'stale-epoch',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.rotate_server_epoch(self.server)
+        self.server.terminalize_restored_remote_service_requests()
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('stale-epoch'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='stale-epoch'").fetchone())
+
+    def test_cancel_after_delivery_before_publication_blocks_stale_copy(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'cancel-before-publish',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, 'cancel-before-publish')
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('cancel-before-publish'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='cancel-before-publish'").fetchone())
+
+    def test_reference_edit_after_delivery_blocks_stale_request(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'stale-ref',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.set_service_object(self.server, 'https', type='tcp', port=8443, oneshot=True)
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('stale-ref'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='stale-ref'").fetchone())
+
     def test_server_managed_remote_service_create_edit_delete(self):
         queued = v24.queue_managed_remote_service(
             self.server, MACHINE, 'central-https', destination='this-host',
@@ -910,7 +955,9 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual([r['id'] for r in requests], [queued['id']])
         cancelled = dict(requests[0], cancel_requested=True)
         result = v24.apply_managed_remote_service_requests(self.agent, [cancelled], root=self.agent_tmp)
-        self.assertEqual(result['results'], [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CANCELLED'}])
+        # The receipt also names the Server epoch of the delivery (O9, additive field).
+        self.assertEqual([{k: v for k, v in r.items() if k != 'epoch'} for r in result['results']],
+                         [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CANCELLED'}])
         self.assertIsNone(self.agent.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name='cancel-me'").fetchone())
         self.assertIsNone(self._server_pub('cancel-me'))

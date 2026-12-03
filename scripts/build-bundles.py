@@ -56,6 +56,7 @@ files=[
  'lib/frp_cli_final_commands.json',
  'lib/drlink_control_db.py',
  'lib/drlink_control_plane.py',
+ 'lib/drlink_transitions.py',
  'lib/drlink_control_cli.py',
  'lib/drlink_mgmt_sync.py',
  'lib/drlink_v24.py',

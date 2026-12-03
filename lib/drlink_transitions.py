@@ -73,3 +73,14 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     if conn.execute(sql, params).rowcount != 1:
         raise TransitionLost(
             "%s %s was not %s any more; no change was recorded." % (table, row_id, frm))
+
+
+def record_managed_request_effect(conn: sqlite3.Connection, request_id: str) -> None:
+    """Record the first effect in the same transaction as the publication."""
+    if not conn.in_transaction:
+        raise IllegalTransition("Managed publication effect requires a write transaction.")
+    changed = conn.execute(
+        "UPDATE managed_remote_service_requests SET effect_applied_at=COALESCE(effect_applied_at,?) "
+        "WHERE id=? AND status='PENDING'", (utc_now_iso(), request_id)).rowcount
+    if changed != 1:
+        raise TransitionLost("Managed Remote Service request changed during publication.")
