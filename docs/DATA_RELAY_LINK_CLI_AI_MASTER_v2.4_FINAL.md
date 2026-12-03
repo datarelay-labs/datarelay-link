@@ -2202,8 +2202,13 @@ receipt must not reapply an operation; a conflicting local definition fails
 rather than being overwritten. The Agent remains the local configuration
 authority, and the Server remains the endpoint and access-policy authority.
 The same-pool endpoint is preserved. No policy grant is created by this
-command. Initial implementation targets the Python lifecycle worker; Windows
-PowerShell Agent support and real-network E2E remain outstanding.
+command. The Linux/macOS Python lifecycle worker and the Windows PowerShell
+Agent apply the request through the same local `set`/`unset remote-service`
+path under the client lock. Linux behavior is covered by automated tests;
+native Windows/macOS execution and the real-network E2E are separate
+verification items that have not been run for this change. The wizard offers
+only TCP/Fixed TCP Service Objects and Groups, may create a missing Service
+Object inline, and an Apply that changes nothing writes no revision.
 
 ---
 

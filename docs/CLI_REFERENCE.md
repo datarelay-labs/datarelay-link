@@ -299,7 +299,9 @@ lists the request result (`PENDING`, `APPLIED`, or `FAILED`) separately from run
 health. A queued request is not a working endpoint. A disconnected or older
 Agent may leave a request pending; do not assume success. Concurrent local
 configuration changes reject the queued edit instead of overwriting them.
-Existing Service Objects are selected in the wizard. Existing access policies
+Existing TCP/Fixed TCP Service Objects and Groups are selected in the wizard (UDP and
+other unsupported choices are not offered), and a missing Service Object can be
+created inline. An Apply that changes nothing writes no revision. Existing access policies
 remain unchanged; test the appropriate policy and real traffic independently.
 Deletion requires confirmation, and same-pool edits preserve the existing
 endpoint. Linux/macOS Agents apply requests in the Python lifecycle worker and
