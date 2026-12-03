@@ -17,6 +17,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_mgmt_sync.py
+  drlink_v24.py
   drlink_upgrade_reconcile.py
   drlink_qualified_artifacts.py
 )
