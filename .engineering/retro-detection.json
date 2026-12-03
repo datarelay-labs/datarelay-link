@@ -182,6 +182,36 @@
    ],
    "expect": "AssertionError|FAIL:",
    "note": "Agent history is kept apart from the restored request state (O3)"
+  },
+  {
+   "id": "S2d-runtime-proof-ack",
+   "class": "C1",
+   "fix": "d248aa42",
+   "tests": [
+    "tests/test-v24-remote-service-distributed-atomicity.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "APPLIED requires current runtime verification before Server acknowledgement"
+  },
+  {
+   "id": "S2e-atomic-restore-fence",
+   "class": "C1",
+   "fix": "a45c93d2",
+   "tests": [
+    "tests/test-central-queue-operation-state.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "Restore epoch rotation and pending request retirement share one transaction"
+  },
+  {
+   "id": "S2f-cancel-after-effect",
+   "class": "C1",
+   "fix": "cc809f47",
+   "tests": [
+    "tests/test-v24-remote-service-distributed-atomicity.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "Cancellation after committed publication preserves effect and reports it accurately"
   }
  ]
 }
