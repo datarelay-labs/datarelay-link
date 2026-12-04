@@ -18,22 +18,22 @@
 
 ## Validation
 
-Observed on source commit `4e838339` with final writer follow-up `04d0b564`, which advances initial policy mode and Managed Host endpoint rename versions:
+Observed on final source commit `482d6a6d0eb92197d887951df930896dbc8a2770`; the writer follow-up `04d0b564` advances initial policy mode and Managed Host endpoint rename versions:
 
 - `tests/test-v24-ai-claim-revalidation.py`: 24/24; includes row-version races, AI Rule reference-field edits, initial policy mode and Managed Host endpoint rename writers, malformed references, deadline/expiry behavior, and legacy internal queue compatibility.
 - `tests/test-ai-access-eval-equivalence.py`: 3/3; the public evaluator keeps its existing result shape.
 - AI reference integrity: 11/11, including nested Network Group ownership; Service Policy: 8/8; network/remote references: 5/5; delete serialization: 1/1; central queue: 29/29.
 - Structure lint: 13/13 plus 10/10; strict structure scan S1–S7 all zero; retro-detection manifest 34/34 valid.
-- `tests/run-fast-pr.sh` reached the final derived artifact closure check. All preceding tests passed; its first closure attempt found SHA256SUMS omitted the two new tracked files because checksums were generated before they were staged. After checksum refresh and the `04d0b564` writer follow-up, `tests/test-change-closure-artifacts.sh` passed on exact HEAD `979cdca6`: bundle parity, SHA256SUMS parity, release manifest provenance, and release artifact ordering.
+- `bash tests/run-fast-pr.sh` completed with `FAST_PR=PASS` on source HEAD `482d6a6d0eb92197d887951df930896dbc8a2770`. This run included the final writer follow-up, complete deterministic product regression matrix, derived artifact closure, secret scan, and public metadata scan. Artifact closure reported bundle parity, SHA256SUMS parity, release manifest provenance, and release artifact ordering as PASS. The build-stamped bundle source commit is `c0fd04d3`, earlier than the docs-only commits at HEAD; artifact provenance accepted the stamped source lineage.
 - `python3 scripts/build-bundles.py`, `scripts/update-sha256sums.sh`, `scripts/verify-sha256sums.sh`, Python compile, shell syntax, and `git diff --check` passed.
-- Platform-specific Apple Silicon runtime qualification was skipped by the host guard. Native Claude/ChatGPT UI E2E reports `NOT_RUN`; the frozen candidate's owner E2E remains separate and untouched. No PASS is claimed for those runs.
+- Platform-specific Apple Silicon runtime qualification was skipped by the host guard. Native Claude/ChatGPT UI E2E reports `NOT_RUN`; the frozen candidate's owner E2E remains separate and untouched. No PASS is claimed for those runs. The run included explicitly skipped guarded tests; their skips are not counted as passes.
 
 ## Exact residual IDs
 
 - Original baseline IDs: none reopened (244/244 remain in the ledger; counts S1=35, S2=91, S3=10, S4=0, S5=17, S6=91, S7=0).
 - Phase 3 IDs: none residual; `REF-TYPED-SNAPSHOT`, `REF-DELETION-INVENTORY`, and `AI-QUEUE-USE-REVALIDATION` have focused behavioral regressions and current source evidence.
-- Native ChatGPT/Claude UI E2E, macOS runtime qualification, and owner's frozen-candidate E2E are residual external qualifications and are not claimed as PASS.
+- Native ChatGPT/Claude UI E2E, Apple Silicon runtime qualification, and owner's frozen-candidate E2E are residual external qualifications and are not claimed as PASS. The final Fast PR deterministic gate is PASS on `482d6a6d`.
 
 ## Next action
 
-Push the verified feature branch through existing draft PR #339 coordination, then verify the exact remote SHA and CI state. No merge or release is authorized.
+Verify the exact remote PR #339 SHA and current CI state after recording final gate evidence. No merge or release is authorized.
