@@ -55,10 +55,16 @@ EDGES = {
         ("running", "*", "timeout"),
         ("running", "*", "recovery_required"),
     }),
+    "ai_oauth_pending": frozenset({
+        ("pending", "*", "approved"),
+        ("pending", "*", "denied"),
+        ("approved", "*", "denied"),
+    }),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending"})
+NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending"})
 
 # Additional assignments are deliberately table-specific. Callers cannot use
 # the transition writer to update arbitrary columns while claiming an edge.
@@ -69,6 +75,7 @@ TRANSITION_COLUMNS = {
         "updated_at", "result_json", "claim_token", "attempt_id", "claimed_at",
         "queue_ms", "run_ms", "total_ms",
     }),
+    "ai_oauth_pending": frozenset({"decision_at", "code_plain", "principal_id"}),
 }
 
 
@@ -95,9 +102,9 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     extra = dict(updates or {})
     if not set(extra).issubset(TRANSITION_COLUMNS[table]):
         raise IllegalTransition("Unregistered transition columns for %s." % table)
-    if table == "ai_jobs":
+    if table in NO_REASON:
         assignments = ["status=?"] + ["%s=?" % col for col in sorted(extra)]
-        sql = "UPDATE ai_jobs SET %s WHERE id=? AND status=?" % ", ".join(assignments)
+        sql = "UPDATE %s SET %s WHERE id=? AND status=?" % (table, ", ".join(assignments))
         params = [to] + [extra[col] for col in sorted(extra)] + [row_id, frm]
     elif table in NO_COMPLETED_AT:
         sql = "UPDATE %s SET status=?, reason=? WHERE id=? AND status=?" % table

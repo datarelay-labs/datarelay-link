@@ -12,42 +12,21 @@
   "S1:lib/drlink_control_plane.py:ControlPlane._mark_generation_failed:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6807,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_oauth_pending",
-   "line": 5164,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:1": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_oauth_pending",
-   "line": 5189,
+   "line": 6819,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.compile_runtime:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6746,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.deny_oauth_pending:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_oauth_pending",
-   "line": 5238,
+   "line": 6758,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_control_plane.py:ControlPlane.refresh_agent_lifecycle:0": {
    "cause": "status changed without transition validation",
    "detail": "table=remote_service_meta",
-   "line": 5817,
+   "line": 5829,
    "rule": "S1",
    "step": "2/3"
   },
@@ -828,13 +807,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S3:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=ai_oauth_pending",
-   "line": 5164,
-   "rule": "S3",
-   "step": "2/3"
-  },
   "S3:tools/frp-restore:post_restore_reconcile:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=remote_service_meta",
@@ -845,7 +817,7 @@
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 7624,
+   "line": 7636,
    "rule": "S5",
    "step": "2/3"
   },
@@ -985,7 +957,7 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7625,
+   "line": 7637,
    "rule": "S6",
    "step": "3"
   },
@@ -1006,21 +978,21 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6949,
+   "line": 6961,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7238,
+   "line": 7250,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6975,
+   "line": 6987,
    "rule": "S6",
    "step": "3"
   },

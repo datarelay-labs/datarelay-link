@@ -5045,6 +5045,13 @@ class ControlPlane:
     def approve_oauth_pending(
         self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
     ) -> dict:
+        with self.batch():
+            return self._approve_oauth_pending_in_batch(
+                pending_id, principal_name, retain_for_browser=retain_for_browser)
+
+    def _approve_oauth_pending_in_batch(
+        self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
+    ) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
         if row is None:
             raise ControlPlaneError("OAuth request not found")
@@ -5161,11 +5168,15 @@ class ControlPlane:
                     "AND used_at IS NULL",
                     (str(prior["value"]), principal_id),
                 )
-                self.conn.execute(
-                    "UPDATE ai_oauth_pending SET status = 'denied', decision_at = ?, code_plain = '' "
-                    "WHERE principal_id = ? AND status = 'approved' AND consumed_at = ''",
-                    (now, principal_id),
-                )
+                stale_approvals = self.conn.execute(
+                    "SELECT id, client_id FROM ai_oauth_pending WHERE principal_id = ? "
+                    "AND status = 'approved' AND consumed_at = ''", (principal_id,)
+                ).fetchall()
+                for stale in stale_approvals:
+                    _transitions.transition(
+                        self.conn, "ai_oauth_pending", stale["id"], frm="approved", to="denied",
+                        client_id=stale["client_id"],
+                        updates={"decision_at": now, "code_plain": ""})
             self.conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
                 (bootstrap_key, digest),
@@ -5186,10 +5197,10 @@ class ControlPlane:
             ),
         )
         if retain_for_browser:
-            self.conn.execute(
-                "UPDATE ai_oauth_pending SET status = 'approved', decision_at = ?, code_plain = ?, principal_id = ? "
-                "WHERE id = ?",
-                (now, code, principal_id, pending_id),
+            _transitions.transition(
+                self.conn, "ai_oauth_pending", pending_id, frm="pending", to="approved",
+                client_id=row["client_id"],
+                updates={"decision_at": now, "code_plain": code, "principal_id": principal_id},
             )
             # Browser /oauth/continue is the sole production delivery boundary for the raw code.
             return {
@@ -5235,10 +5246,11 @@ class ControlPlane:
             self._expire_oauth_pending_row(row)
             raise ControlPlaneError("OAuth request expired")
         now = utc_now_iso()
-        self.conn.execute(
-            "UPDATE ai_oauth_pending SET status = 'denied', decision_at = ?, code_plain = '' WHERE id = ?",
-            (now, pending_id),
-        )
+        with self.batch():
+            _transitions.transition(
+                self.conn, "ai_oauth_pending", pending_id, frm="pending", to="denied",
+                client_id=row["client_id"],
+                updates={"decision_at": now, "code_plain": ""})
         return {
             "status": "denied",
             "redirect_uri": row["redirect_uri"],
