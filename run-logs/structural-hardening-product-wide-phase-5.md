@@ -26,7 +26,7 @@
 - Focused registry contract: 2/2 tests pass; all 55 edges traversed.
 - Runtime-generation atomicity: 7/7; Agent status/policy generation: 6/6.
 - Strict structural scan: all seven rules zero; retro manifest: 35 entries valid.
-- Fast PR was run at source commit `4ca2e988` and stopped at derived artifact closure after product tests because tracked SHA256SUMS was stale following addition of the regression test. The sandboxed refresh rebuilt bundles, refreshed 945 checksums and 7 release-manifest artifact hashes, and `verify-sha256sums.sh` passed. `test-change-closure-artifacts.sh` requires a temporary Git worktree; its sandbox attempt was denied while creating shared worktree metadata and was retried only through the ordinary scoped approval path.
+- Fast PR was first run at source commit `4ca2e988` and stopped at derived artifact closure after product tests because tracked SHA256SUMS was stale following addition of the regression test. Development bundles were rebuilt and SHA256SUMS refreshed. The exact candidate `46d34c6beccc8cd3e1155d0a5c9268ff1520592d` then passed `tests/test-change-closure-artifacts.sh`: derived bundle parity, SHA256SUMS parity, release-manifest provenance, and release artifact ordering. `verify-sha256sums.sh` passed over 946 tracked files. The closure test's temporary Git worktree requires shared Git metadata access and passed through the ordinary scoped approval path.
 - Fast PR output explicitly reports ChatGPT and Claude real UI E2E as `NOT_RUN`; Apple Silicon native qualification is skipped on this non-Apple-Silicon host. Neither result is represented as PASS.
 
 ## Exact residuals and next action
@@ -34,4 +34,4 @@
 - Original baseline IDs: **none open or reopened; all 244 retained**.
 - Retro waivers: **IA-24b and F-06 remain** with the rationale above.
 - External qualifications not run: ChatGPT/Claude user UI E2E and Apple Silicon native runtime. Owner's frozen-candidate E2E remains on the separate frozen candidate.
-- Next action: finish artifact-closure validation, record its result, refresh hashes for the phase report, run Fast PR again on the final documentation/artifact HEAD, push the feature branch, then verify PR #339 and exact-HEAD GitHub CI. No merge, release, or production action is authorized.
+- Next action: run Fast PR and the applicable non-Docker integration suite on the final documentation/artifact HEAD, then push the feature branch and verify PR #339 and exact-HEAD GitHub CI. No merge, release, or production action is authorized.
