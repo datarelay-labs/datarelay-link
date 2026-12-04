@@ -212,90 +212,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_upgrade_reconcile.py:_apply_legacy_client_metadata:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=system_meta",
-   "line": 285,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:_import_legacy_service:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=port_reservations",
-   "line": 1222,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=port_reservations",
-   "line": 1231,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 1236,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 1885,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 1891,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_fixed_tcp_for_object:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=fixed_tcp",
-   "line": 769,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 872,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 883,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 924,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 935,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_service_object:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 798,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=?",
@@ -810,14 +726,14 @@
   "S6:lib/drlink_upgrade_reconcile.py:reconcile_from_allocator:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2166,
+   "line": 2164,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_upgrade_reconcile.py:validate_restore_mgmt_identity_consistency:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2542,
+   "line": 2540,
    "rule": "S6",
    "step": "3"
   },

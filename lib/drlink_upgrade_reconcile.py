@@ -282,10 +282,11 @@ def _apply_legacy_client_metadata(plane: ControlPlane, plan: dict) -> None:
             ).fetchone()
             if member is None:
                 plane.set_client_group_member(group_name, cid)
-    plane.conn.execute(
-        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
-        (LEGACY_CLIENT_METADATA_MARKER,),
-    )
+    with plane.batch():
+        plane.conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
+            (LEGACY_CLIENT_METADATA_MARKER,),
+        )
 
 
 def _managed_host_row(plane: ControlPlane, client_id: str):
@@ -766,11 +767,12 @@ def rematerialize_fixed_tcp_for_object(plane: ControlPlane, object_id: str) -> i
     if not vals:
         return 0
     host = vals[0]
-    cur = plane.conn.execute(
-        "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, updated_at = ? "
-        "WHERE destination_object_id = ? AND (dest_host IS NULL OR dest_host != ?)",
-        (host, utc_now_iso(), object_id, host),
-    )
+    with plane.batch():
+        cur = plane.conn.execute(
+            "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, updated_at = ? "
+            "WHERE destination_object_id = ? AND (dest_host IS NULL OR dest_host != ?)",
+            (host, utc_now_iso(), object_id, host),
+        )
     return int(cur.rowcount or 0)
 
 
@@ -795,10 +797,11 @@ def rematerialize_published_targets_for_service_object(plane: ControlPlane, sobj
             current = 0
         if current == port:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_port = ?, updated_at = ? WHERE id = ?",
-            (port, utc_now_iso(), row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_port = ?, updated_at = ? WHERE id = ?",
+                (port, utc_now_iso(), row["id"]),
+            )
         changed += 1
     return changed
 
@@ -869,21 +872,17 @@ def rematerialize_published_targets_for_destination_name(
         )
         if same_target and same_bind:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
-            "updated_at = ? WHERE id = ?",
-            (
-                expected["target_host"],
-                int(expected["target_port"]),
-                expected["target_mode"],
-                utc_now_iso(),
-                row["id"],
-            ),
-        )
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
-            (expect_cid, row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
+                "updated_at = ? WHERE id = ?",
+                (expected["target_host"], int(expected["target_port"]),
+                 expected["target_mode"], utc_now_iso(), row["id"]),
+            )
+            plane.conn.execute(
+                "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
+                (expect_cid, row["id"]),
+            )
         changed += 1
     return changed
 
@@ -921,21 +920,17 @@ def rematerialize_published_targets_for_managed_host(
         )
         if same_target and same_bind:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
-            "updated_at = ? WHERE id = ?",
-            (
-                expected["target_host"],
-                int(expected["target_port"]),
-                expected["target_mode"],
-                utc_now_iso(),
-                row["id"],
-            ),
-        )
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
-            (expect_cid, row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
+                "updated_at = ? WHERE id = ?",
+                (expected["target_host"], int(expected["target_port"]),
+                 expected["target_mode"], utc_now_iso(), row["id"]),
+            )
+            plane.conn.execute(
+                "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
+                (expect_cid, row["id"]),
+            )
         changed += 1
     return changed
 
@@ -1219,28 +1214,30 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
     if remote_port is not None:
         pub = _published_for(plane, client_id, str(sid).strip().lower())
         if pub is not None:
-            plane.conn.execute(
-                "INSERT OR REPLACE INTO port_reservations"
-                "(public_port, client_id, service_id, service_name, released, created_at) "
-                "VALUES (?, ?, ?, ?, 0, ?)",
-                (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
-            )
+            with plane.batch():
+                plane.conn.execute(
+                    "INSERT OR REPLACE INTO port_reservations"
+                    "(public_port, client_id, service_id, service_name, released, created_at) "
+                    "VALUES (?, ?, ?, ?, 0, ?)",
+                    (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
+                )
 
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
-    plane.conn.execute(
-        "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
-        (port,),
-    )
-    if pub is not None:
+    with plane.batch():
         plane.conn.execute(
-            "UPDATE published_services SET public_port = NULL, updated_at = ? WHERE id = ?",
-            (utc_now_iso(), pub["id"]),
+            "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
+            (port,),
         )
-        if meta is not None:
-            _transition_server_service(
-                plane, pub["id"], "DEGRADED", reason or "Stale endpoint reservation released.",
-                updates={"pending_allocation": 1, "runtime_verified": 0})
+        if pub is not None:
+            plane.conn.execute(
+                "UPDATE published_services SET public_port = NULL, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), pub["id"]),
+            )
+            if meta is not None:
+                _transition_server_service(
+                    plane, pub["id"], "DEGRADED", reason or "Stale endpoint reservation released.",
+                    updates={"pending_allocation": 1, "runtime_verified": 0})
 
 
 def _apply_health(plane: ControlPlane, pub, meta, status: str, reason: str) -> None:
@@ -1882,16 +1879,17 @@ def apply_legacy_enrolled_lan_projection_repairs(
             or plane._object_values(obj["id"]) != [normalized]
         ):
             raise ControlPlaneError("Legacy bootstrap target name collision; no repair applied")
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_name=?, "
-            "destination_client_id=NULL, status='DEGRADED', runtime_verified=0, "
-            "reason='Reverify routed enrollment after upgrade.' WHERE service_id=?",
-            (target_ref, service_id),
-        )
-        plane.conn.execute(
-            "UPDATE published_services SET target_mode='routed', updated_at=? "
-            "WHERE id=?", (utc_now_iso(), service_id),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE remote_service_meta SET destination_name=?, "
+                "destination_client_id=NULL, status='DEGRADED', runtime_verified=0, "
+                "reason='Reverify routed enrollment after upgrade.' WHERE service_id=?",
+                (target_ref, service_id),
+            )
+            plane.conn.execute(
+                "UPDATE published_services SET target_mode='routed', updated_at=? "
+                "WHERE id=?", (utc_now_iso(), service_id),
+            )
         repaired += 1
     return repaired
 
