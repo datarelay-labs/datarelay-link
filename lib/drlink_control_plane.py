@@ -2712,7 +2712,10 @@ class ControlPlane:
                 (client["id"],),
             ).fetchone()
             if ep and label and NAME_RE.fullmatch(label) and not self.get_object(label):
-                self.conn.execute("UPDATE objects SET name = ?, updated_at = ? WHERE id = ?", (label, utc_now_iso(), ep["id"]))
+                self.conn.execute(
+                    "UPDATE objects SET name = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
+                    (label, utc_now_iso(), ep["id"]),
+                )
             return {"entity": {"type": "client", "id": client["id"]}, "operation": "label"}
 
         return self._mutate("set client %s label" % selector, "set label", write)

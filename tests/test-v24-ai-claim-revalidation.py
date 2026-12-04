@@ -129,6 +129,31 @@ class ClaimRevalidation(unittest.TestCase):
         self.assertEqual(self._claim_ids(), [])
         self.assertEqual(self._status(job), "expired")
 
+    def test_initial_access_policy_mode_advances_version(self):
+        before = self.plane.conn.execute(
+            "SELECT row_version FROM access_policies WHERE plane='ai'"
+        ).fetchone()[0]
+        v24.ensure_policy_mode(self.plane, "ai", "whitelist", oneshot=False)
+        after = self.plane.conn.execute(
+            "SELECT row_version FROM access_policies WHERE plane='ai'"
+        ).fetchone()[0]
+        self.assertGreater(after, before)
+
+    def test_managed_host_label_rename_advances_endpoint_reference_version(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        endpoint = self.plane.conn.execute(
+            "SELECT o.id,o.row_version FROM objects o "
+            "JOIN managed_endpoints e ON e.object_id=o.id WHERE e.client_id=?", (MACHINE,)
+        ).fetchone()
+        self.plane.set_client_label(MACHINE, "renamed-claim-host")
+        updated = self.plane.conn.execute(
+            "SELECT row_version FROM objects WHERE id=?", (endpoint["id"],)
+        ).fetchone()[0]
+        self.assertGreater(updated, endpoint["row_version"])
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
     def test_rule_version_race_between_allow_and_snapshot_fails_closed(self):
         self._rule("allow-run")
         decision = v24.authorize_ai_capability_v24(

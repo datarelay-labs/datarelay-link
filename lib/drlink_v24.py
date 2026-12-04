@@ -2557,7 +2557,7 @@ def ensure_policy_mode(plane_db, family: str, mode: Optional[str], *, oneshot: b
             raise ControlPlaneError("Policy mode is required")
         with plane_db.batch():
             plane_db.conn.execute(
-                "UPDATE access_policies SET mode = ?, updated_at = ? WHERE plane = ?",
+                "UPDATE access_policies SET mode = ?, row_version = row_version + 1, updated_at = ? WHERE plane = ?",
                 (wanted, utc_now_iso(), plane),
             )
         return wanted
