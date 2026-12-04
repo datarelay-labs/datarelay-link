@@ -280,8 +280,8 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 
 | ID | Domain | Disposition | Required invariant | Tests / evidence | Commit | Evidence |
 |---|---|---|---|---|---|---|
-| A1 | MCP OAuth error handling | OPEN | Malformed Basic auth returns controlled OAuth error, no credential logging; refresh test seam is correctly scoped | HTTP negative tests pending | — | — |
-| A2 | Shared transaction primitive | OPEN | Nested writer rollback is isolated; outer transaction ownership and schema DDL behavior are explicit | nested/fault + schema boundary regressions pending | — | — |
+| A1 | MCP OAuth error handling | FIXED_PENDING_COMMIT | Malformed Basic auth returns controlled OAuth error, no credential logging; refresh test seam is correctly scoped | HTTP negative tests pending | — | — |
+| A2 | Shared transaction primitive | FIXED_PENDING_COMMIT | Nested writer rollback is isolated; outer transaction ownership and schema DDL behavior are explicit | nested/fault + schema boundary regressions pending | — | — |
 | A3 | Structural analyzer | OPEN | SQL status writes/COMMIT and exception swallowing are detected; test-seam dispositions are explicit and behavior-proven | analyzer AST regressions pending | — | — |
 | A4 | Evidence provenance | OPEN | Implementation commit and verifier commit are distinct and source-file bindings are accurate for all 244 rows | provenance audit pending | — | — |
 | A5 | Retro verifier | OPEN | Every verifier exists and current-HEAD RED/GREEN evidence is invariant-specific | retro runner + verifier audit pending | — | — |
@@ -290,10 +290,10 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 | A8 | AI policy dependency closure | OPEN | Permission-group member dependencies are captured and revalidated transitively | equivalent/effective member edits pending | — | — |
 | A9 | AI rule decision identity | OPEN | Admission retains the winning rule identity/version and requires a fresh admission after replacement | rule replacement regression pending | — | — |
 | A10 | Managed publication references | OPEN | Stored dependency key/ID/version set is exact; only explicit legacy NULL is accepted | malformed and changed snapshot cases pending | — | — |
-| A11 | Restore lifecycle | FIXED_PENDING_COMMIT | Restore and rollback share the scoped transition registry binding | `python3 tests/test-v24-restore-client-inventory.py` RED 7/17; after import fix GREEN 17/17 | — | Current worktree |
-| A12 | Managed Host retirement | FIXED_PENDING_COMMIT | Retirement imports shared reference guard and blocks foreign dependents | `python3 tests/test-v24-managed-host-retirement.py` RED 10/12; after import fix exposed A14; current after A14 fix GREEN 12/12 | — | Current worktree |
+| A11 | Restore lifecycle | FIXED | Restore and rollback share the scoped transition registry binding | `python3 tests/test-v24-restore-client-inventory.py` RED 7/17; after import fix GREEN 17/17 | — | Current worktree |
+| A12 | Managed Host retirement | FIXED | Retirement imports shared reference guard and blocks foreign dependents | `python3 tests/test-v24-managed-host-retirement.py` RED 10/12; after import fix exposed A14; current after A14 fix GREEN 12/12 | — | Current worktree |
 | A13 | Enrollment retention display | OPEN | Configured retention is reported accurately; unreadable configuration is explicit, not replaced silently | non-default CLI fixture pending | — | — |
-| A14 | Managed Host self-target dependency | FIXED_PENDING_COMMIT | Same-host services retire atomically; cross-host incoming services continue to block retirement | `tests/test-v24-managed-host-retirement.py` covers same-host cleanup, foreign port ownership, and retirement; GREEN 12/12 | — | Current worktree |
+| A14 | Managed Host self-target dependency | FIXED | Same-host services retire atomically; cross-host incoming services continue to block retirement | `tests/test-v24-managed-host-retirement.py` covers same-host cleanup, foreign port ownership, and retirement; GREEN 12/12 | — | Current worktree |
 | A15 | Schema migration boundaries | OPEN | Migration DDL cannot implicitly commit caller-owned transactions; autonomous boundary is explicit | three schema sentinel rollback regressions pending | — | — |
 | MHJ-0 | Managed Host long jobs | OPEN | Existing sync exec contract preserved; capability negotiation and bounded async start added | acceptance pending | — | — |
 | MHJ-1 | Managed Host long jobs | OPEN | Polling exposes bounded output cursors, input/EOF, and negotiated PTY only | acceptance pending | — | — |
@@ -319,3 +319,6 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 - A11 RED: `python3 tests/test-v24-restore-client-inventory.py` failed 7/17 due to undefined `transitions` in restore reconciliation/rollback. After importing in the consuming restore scope: PASS 17/17.
 - A12 RED: `python3 tests/test-v24-managed-host-retirement.py` errored 10/12 due to undefined `assert_unreferenced`. Importing the shared guard exposed A14's incorrect self-owned dependency classification.
 - A14 GREEN: reference inventory now excludes only a service whose owning and destination Managed Host IDs are identical; foreign-host references remain dependencies. After this change, `python3 tests/test-v24-managed-host-retirement.py`: PASS 12/12, including same-host cleanup and reused foreign port preservation.
+
+- A1 RED→GREEN: loopback HTTP regression `tests/test-mcp-public-endpoint-e2e.py -k malformed_basic` reproduced `UnboundLocalError`/RemoteDisconnected before the fix; after the fix it passed 1/1 with `401 invalid_client` and no application warning log.
+- A2 RED→GREEN: owner/Claude isolated SQLite probe reproduced nested write leakage; new `test_connection_writer_nested_failure_rolls_back_only_its_savepoint` verifies nested rollback, retained outer transaction, and outer sentinel persistence. `python3 tests/test-batch-transaction-ownership.py`: PASS 10/10.

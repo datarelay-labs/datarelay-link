@@ -268,6 +268,31 @@ class PublicMcpEndpointTests(unittest.TestCase):
             else:
                 self.fail("nginx /mcp not ready: %s" % last)
 
+    def test_malformed_basic_oauth_credentials_get_controlled_error(self):
+        # Invalid Basic data must not escape the HTTP handler or disclose the
+        # credential payload in application logs.
+        import logging
+        request = urllib.request.Request(
+            self.loopback + "/oauth/token",
+            data=b"grant_type=client_credentials",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": "Basic " + base64.b64encode(b"client-id:do-not-log-this").decode("ascii")[:-2] + "!",
+            },
+            method="POST",
+        )
+        with self.assertNoLogs("drlink.mcp_bridge", level=logging.WARNING):
+            status, payload = None, None
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+                    payload = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                payload = json.loads(exc.read().decode("utf-8"))
+        self.assertEqual(status, 401)
+        self.assertEqual(payload.get("error"), "invalid_client")
+
     def tearDown(self):
         failures = []
         alive = stop_endpoint_workers(

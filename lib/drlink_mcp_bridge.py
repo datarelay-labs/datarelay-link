@@ -2210,8 +2210,15 @@ def make_handler(bridge: MCPBridge):
                         cid, secret = decoded.split(":", 1)
                         fields.setdefault("client_id", cid)
                         fields.setdefault("client_secret", secret)
-                    except Exception as exc:
-                        LOG.warning("AI Agent loop failed for %s (%s)", cid[:8], type(exc).__name__)
+                    except (binascii.Error, UnicodeError, ValueError):
+                        # Malformed Basic credentials cannot identify a client.
+                        # Reject them without echoing or logging credential data.
+                        self._send(
+                            401,
+                            {"error": "invalid_client"},
+                            extra_headers={"WWW-Authenticate": self._www_auth(), **self._public_cors()},
+                        )
+                        return
                 try:
                     issued = bridge.issue_oauth_token(fields, self.headers)
                 except ControlPlaneError as exc:

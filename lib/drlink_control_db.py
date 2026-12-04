@@ -7,6 +7,7 @@ Runtime JSON is derived state only.
 from __future__ import annotations
 
 import json
+import itertools
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
 READ_BUSY_TIMEOUT_MS = 500
+_CONNECTION_WRITER_SAVEPOINT_IDS = itertools.count(1)
 
 
 class ConnectionWriter:
@@ -31,14 +33,26 @@ class ConnectionWriter:
     @contextmanager
     def batch(self):
         owns = not self.conn.in_transaction
+        savepoint = None
         if owns:
             self.conn.execute("BEGIN IMMEDIATE")
+        else:
+            savepoint = "drlink_writer_%d" % next(_CONNECTION_WRITER_SAVEPOINT_IDS)
+            self.conn.execute("SAVEPOINT " + savepoint)
         try:
             yield
             if owns:
                 self.conn.execute("COMMIT")
+            else:
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
         except BaseException:
-            if owns and self.conn.in_transaction:
+            if savepoint is not None and self.conn.in_transaction:
+                try:
+                    self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
+                    self.conn.execute("RELEASE SAVEPOINT " + savepoint)
+                except sqlite3.Error:
+                    pass
+            elif owns and self.conn.in_transaction:
                 try:
                     self.conn.execute("ROLLBACK")
                 except sqlite3.Error:

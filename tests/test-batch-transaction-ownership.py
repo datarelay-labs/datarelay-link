@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_db import ConnectionWriter  # noqa: E402
 
 
 class Boom(RuntimeError):
@@ -75,6 +76,23 @@ class BatchTransactionOwnership(unittest.TestCase):
         self.assertNotIn("partial-inner", names)
         self.assertIn("outer-survives", names)
         self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_connection_writer_nested_failure_rolls_back_only_its_savepoint(self):
+        conn = self.plane.conn
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO system_meta(key, value) VALUES ('outer-sentinel', 'kept')")
+        try:
+            with self.assertRaises(Boom):
+                with ConnectionWriter(conn).batch():
+                    conn.execute("INSERT INTO system_meta(key, value) VALUES ('inner-sentinel', 'removed')")
+                    raise Boom("injected nested writer failure")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        self.assertTrue(conn.in_transaction)
+        self.assertEqual(conn.execute("SELECT value FROM system_meta WHERE key='outer-sentinel'").fetchone()[0], "kept")
+        self.assertIsNone(conn.execute("SELECT value FROM system_meta WHERE key='inner-sentinel'").fetchone())
+        conn.execute("COMMIT")
 
     def test_operation_write_and_audit_roll_back_together_inside_outer_transaction(self):
         self.plane.conn.execute("BEGIN IMMEDIATE")
