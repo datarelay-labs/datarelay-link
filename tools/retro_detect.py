@@ -85,9 +85,15 @@ def run_tests(tree: Path, tests: list[str], timeout: int) -> dict:
         except subprocess.TimeoutExpired:
             return {"ok": False, "kind": "TIMEOUT", "test": t, "output": "timeout %ss" % timeout}
         if p.returncode != 0:
-            return {"ok": False, "kind": "FAILED", "test": t, "output": ANSI.sub("", (p.stderr or "") + (p.stdout or "")),
+            return {"ok": False, "kind": "FAILED", "test": t,
+                    "output": failure_output(p.stderr, p.stdout),
                     "returncode": p.returncode}
     return {"ok": True, "kind": "PASS", "output": ""}
+
+
+def failure_output(stderr: str | None, stdout: str | None) -> str:
+    """Retain both streams: assertions can be on stdout while setup logs use stderr."""
+    return ANSI.sub("", (stderr or "") + (stdout or ""))
 
 
 def classify_failure(result: dict, expect: str | None) -> str:
@@ -128,8 +134,22 @@ def tail(result: dict | None) -> str:
         return "verifier missing on tree"
     if result["ok"]:
         return "pass"
-    lines = [ln for ln in result["output"].strip().splitlines() if ln.strip()]
-    return "%s %s: %s" % (result["kind"], result.get("test", ""), (lines[-1] if lines else "")[:140])
+    # Keep enough failure context to diagnose why a historical verifier is
+    # unusable. A single final line often loses the failing assertion and makes
+    # unrelated setup failures look indistinguishable from product regressions.
+    lines = [ln.rstrip() for ln in result["output"].strip().splitlines() if ln.strip()]
+    detail = diagnostic_tail(lines)
+    exit_code = result.get("returncode")
+    exit_detail = " exit=%s" % exit_code if exit_code is not None else ""
+    return "%s%s %s: %s" % (result["kind"], exit_detail, result.get("test", ""), detail)
+
+
+def diagnostic_tail(lines: list[str]) -> str:
+    """Prioritize failure markers while retaining the ending context."""
+    failure_lines = [line for line in lines if re.search(
+        r"(?i)(AssertionError|ASSERT:|\bFAIL\b|\bfailed\b|expected=|not recognized|exception)", line)]
+    selected = list(dict.fromkeys(failure_lines[-3:] + lines[-4:]))
+    return " | ".join(selected)[-900:]
 
 
 def evaluate(d: dict, verifier_ref: str, timeout: int) -> dict:

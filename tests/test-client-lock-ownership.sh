@@ -5,7 +5,24 @@
 #    already hold open, otherwise two owners can overlap on different inodes.
 #  - no-flock (macOS) branch: a freshly created lock whose owner PID is not yet
 #    published must not be stolen; a dead owner must still be reclaimed.
-set -euo pipefail
+set -Eeuo pipefail
+
+on_unexpected_error() {
+  local status=$?
+  trap - ERR
+  printf 'FAIL test-client-lock-ownership: line %s: %s (exit %s)\n' \
+    "$LINENO" "$BASH_COMMAND" "$status" >&2
+  exit "$status"
+}
+trap on_unexpected_error ERR
+on_exit() {
+  local status=$?
+  if (( status != 0 )); then
+    printf 'FAIL test-client-lock-ownership exited at line %s (exit %s)\n' \
+      "$LINENO" "$status" >&2
+  fi
+}
+trap on_exit EXIT
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"

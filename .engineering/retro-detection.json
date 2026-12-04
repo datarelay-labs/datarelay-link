@@ -43,7 +43,13 @@
   {
    "id": "IA-29/36",
    "fix": "83812f07bcdb4c84a0ba745853382222338558d7",
-   "class": "C5"
+   "class": "C5",
+   "verifier_ref": "HEAD",
+   "tests": [
+    "tests/test-client-lock-ownership.sh"
+   ],
+   "expect": "release removed the lock inode",
+   "note": "Run the isolated lock-ownership regression with explicit unexpected-error diagnostics."
   },
   {
    "id": "IA-30",
@@ -111,7 +117,8 @@
   {
    "id": "F-14",
    "fix": "0fa6caf31c97c4d8aa90e2a42cad6ac246a7e0a3",
-   "class": "C2"
+   "class": "C2",
+   "expect": "ASSERT: rollback removes the engine file that did not exist before"
   },
   {
    "id": "F-12",
