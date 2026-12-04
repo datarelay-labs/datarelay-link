@@ -57,7 +57,7 @@ RULES = {
     "S6": "broad except that swallows the failure",
     "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
-ANALYZER_VERSION = 2
+ANALYZER_VERSION = 3
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
@@ -67,6 +67,7 @@ ALLOWED["S2"] = ("lib/drlink_control_plane.py:", "lib/drlink_transitions.py:")
 WRITER_CALLS = ("_mutate", "operate", "transition")  # a function passed to these runs in a writer scope
 
 SET_STATUS = re.compile(r"\bSET\s+status\s*=", re.I)
+STATUS_ASSIGNMENT = re.compile(r"(?:^|,)\s*status\s*=", re.I)
 WRITE_SQL = re.compile(r"^\s*(UPDATE|INSERT|DELETE)\b", re.I)
 GUARDED_UPDATE = re.compile(r"^\s*UPDATE\b.*\bWHERE\b.*\b(status|row_version|revision)\b", re.I | re.S)
 TABLE = re.compile(r"^\s*(?:UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM)\s+([A-Za-z_][A-Za-z0-9_]*)", re.I)
@@ -95,6 +96,12 @@ def _static_sql(node) -> str | None:
 
 def _sql_arg(call: ast.Call):
     return _static_sql(call.args[0]) if call.args else None
+
+
+def _sets_status(sql: str) -> bool:
+    """Detect status writes anywhere in a comma-separated SET assignment list."""
+    match = re.search(r"\bSET\b(.*?)(?:\bWHERE\b|$)", sql, re.I | re.S)
+    return bool(match and STATUS_ASSIGNMENT.search(match.group(1)))
 
 
 def _writer_names(tree) -> set[str]:
@@ -190,7 +197,7 @@ class Scanner(ast.NodeVisitor):
             sql = _sql_arg(node)
             if sql:
                 table = (TABLE.match(sql) or [None, "?"])[1]
-                if SET_STATUS.search(sql):
+                if _sets_status(sql):
                     self.add("S1", node, f"table={table}", "status changed without transition validation")
                 if _writes_sql(sql, name) and not self.in_writer_scope():
                     self.add("S2", node, f"table={table}", "write outside a writer scope (transition/operate/_mutate/batch)")

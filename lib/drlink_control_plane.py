@@ -6921,10 +6921,11 @@ class ControlPlane:
                         "Runtime generation %s changed during metadata update." % plane)
 
     def force_generation_mismatch(self, plane: str = "internet") -> None:
+        """Test seam: create a stale mismatch using the registered transition path."""
         rev = self.current_revision()
-        self.conn.execute(
-            "UPDATE runtime_generations SET generation = ?, status = 'mismatch', error = 'compile/activation failure' WHERE plane = ?",
-            (max(rev - 1, 0), plane),
+        self._write_runtime_generation_state(
+            plane, "mismatch", rev, generation=max(rev - 1, 0),
+            error="compile/activation failure",
         )
 
     @coherent_read

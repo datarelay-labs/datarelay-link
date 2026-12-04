@@ -59,6 +59,14 @@ class StructureLintDetects(unittest.TestCase):
     def test_s1_status_set_outside_transition(self):
         self.assertEqual(findings('def f(db):\n    db.execute("UPDATE r SET status = ?", ("DONE",))\n').get("S1"), 1)
 
+    def test_s1_status_after_other_set_assignments_is_detected(self):
+        src = 'def f(db):\n    db.execute("UPDATE r SET updated_at = ?, status = ? WHERE id = ?", (1, 2, 3))\n'
+        self.assertEqual(findings(src).get("S1"), 1)
+
+    def test_s1_status_inside_case_expression_does_not_match_a_column_name(self):
+        src = 'def f(db):\n    db.execute("UPDATE r SET note = CASE WHEN x = ? THEN status ELSE note END WHERE id = ?", (1, 2))\n'
+        self.assertIsNone(findings(src).get("S1"))
+
     def test_s6_swallowed_failure(self):
         src = 'def f():\n    try:\n        x()\n    except Exception:\n        pass\n'
         self.assertEqual(findings(src).get("S6"), 1)

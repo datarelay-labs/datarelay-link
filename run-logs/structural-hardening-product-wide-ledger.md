@@ -280,9 +280,9 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 
 | ID | Domain | Disposition | Required invariant | Tests / evidence | Commit | Evidence |
 |---|---|---|---|---|---|---|
-| A1 | MCP OAuth error handling | FIXED_PENDING_COMMIT | Malformed Basic auth returns controlled OAuth error, no credential logging; refresh test seam is correctly scoped | HTTP negative tests pending | — | — |
-| A2 | Shared transaction primitive | FIXED_PENDING_COMMIT | Nested writer rollback is isolated; outer transaction ownership and schema DDL behavior are explicit | nested/fault + schema boundary regressions pending | — | — |
-| A3 | Structural analyzer | OPEN | SQL status writes/COMMIT and exception swallowing are detected; test-seam dispositions are explicit and behavior-proven | analyzer AST regressions pending | — | — |
+| A1 | MCP OAuth error handling | FIXED | Malformed Basic auth returns controlled OAuth error, no credential logging; refresh test seam is correctly scoped | HTTP negative tests pending | — | — |
+| A2 | Shared transaction primitive | FIXED | Nested writer rollback is isolated; outer transaction ownership and schema DDL behavior are explicit | `tests/test-batch-transaction-ownership.py` PASS 10/10, including injected nested rollback and outer sentinel ownership | `4396e513` | pushed to PR #339 branch; schema DDL (A15) remains separately OPEN |
+| A3 | Structural analyzer | IN_PROGRESS | SQL status writes anywhere in SET lists are detected; SQL COMMIT and unsafe exception swallowing detection plus all newly visible candidates are resolved behaviorally | analyzer v3 catches 7 adopted S1 candidates; synthetic multi-assignment test PASS; analyzer v3 S1 repair scan pending | current uncommitted analyzer batch | Analyzer version adoption retained all seven findings; no allowlist expansion or baseline rewrite |
 | A4 | Evidence provenance | OPEN | Implementation commit and verifier commit are distinct and source-file bindings are accurate for all 244 rows | provenance audit pending | — | — |
 | A5 | Retro verifier | OPEN | Every verifier exists and current-HEAD RED/GREEN evidence is invariant-specific | retro runner + verifier audit pending | — | — |
 | A6 | ControlPlane nested mutation | OPEN | Each mutation is atomic inside a batch and revision/audit state agrees with effects | permission-group partial write regression pending | — | — |
@@ -322,3 +322,15 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 
 - A1 RED→GREEN: loopback HTTP regression `tests/test-mcp-public-endpoint-e2e.py -k malformed_basic` reproduced `UnboundLocalError`/RemoteDisconnected before the fix; after the fix it passed 1/1 with `401 invalid_client` and no application warning log.
 - A2 RED→GREEN: owner/Claude isolated SQLite probe reproduced nested write leakage; new `test_connection_writer_nested_failure_rolls_back_only_its_savepoint` verifies nested rollback, retained outer transaction, and outer sentinel persistence. `python3 tests/test-batch-transaction-ownership.py`: PASS 10/10.
+
+### A3 newly exposed S1 dispositions (analyzer v3)
+
+| Candidate ID | Source/domain | Disposition | Invariant | Tests | Commit | Evidence |
+|---|---|---|---|---|---|---|
+| `A3-S1-01` | `lib/drlink_control_plane.py:ControlPlane.upsert_client.write` / Managed Host lifecycle | OPEN | Client status updates use registered conditional state transitions, including exact row ownership | Managed Host liveness/status parity + transition contract pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-02` | `lib/drlink_runtime_policy.py:sync_enrolled_client` / Server publication | OPEN | Remote Service metadata state change is validated and CAS-protected | enrollment/status parity pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-03` | `lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs` / upgrade | OPEN | Upgrade repair applies a registered metadata transition atomically with route projection | upgrade reconciliation tests pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-04` | `lib/drlink_v24.py:project_enrolled_services_into_agent_catalog` / Agent enrollment | OPEN | Agent catalog repair uses the Agent transition graph and exact expected state | enrollment parity pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-05` | `lib/drlink_v24.py:repair_enrolled_lan_seed_destinations` / Agent upgrade | OPEN | Seed destination repair performs a checked transition and preserves signed target semantics | repair regression pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-06` | `lib/drlink_v24.py:set_remote_service_agent.write_all` / distributed lifecycle | OPEN | Bulk desired state updates use legal edges and CAS over identity, owner and prior status | distributed lifecycle tests pending | — | Exposed by `structure_lint.py --adopt` v3 |
+| `A3-S1-07` | `lib/drlink_v24.py:set_remote_service_agent` / distributed lifecycle | OPEN | Local status changes and Server compensation use the registered transition and preserve recovery behavior | distributed lifecycle tests pending | — | Exposed by `structure_lint.py --adopt` v3 |
