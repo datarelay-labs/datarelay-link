@@ -85,6 +85,13 @@ class StructureLintDetects(unittest.TestCase):
                '        except Exception:\n            if retryable():\n                continue\n')
         self.assertEqual(findings(src).get("S6"), 1)
         src = ('def f():\n    for item in items:\n        try:\n            x()\n'
+               '        except (ValueError, Exception):\n            continue\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+        src = ('def f():\n    for item in items:\n        try:\n            x()\n'
+               '        except Exception:\n            match item:\n'
+               '                case _:\n                    continue\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+        src = ('def f():\n    for item in items:\n        try:\n            x()\n'
                '        except Exception:\n            if retryable():\n                pass\n'
                '            else:\n                continue\n')
         self.assertEqual(findings(src).get("S6"), 1)

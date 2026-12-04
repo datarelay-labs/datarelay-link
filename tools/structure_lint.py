@@ -57,7 +57,7 @@ RULES = {
     "S6": "broad except that swallows the failure",
     "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
-ANALYZER_VERSION = 4
+ANALYZER_VERSION = 5
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
@@ -262,10 +262,20 @@ class Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node):
-        broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
-        if broad and _swallows_only_noop_control_flow(node.body):
+        if _is_broad_exception_handler(node) and _swallows_only_noop_control_flow(node.body):
             self.add("S6", node, "except: pass/continue", "failure swallowed; caller cannot tell success from failure")
         self.generic_visit(node)
+
+
+def _is_broad_exception_handler(node: ast.ExceptHandler) -> bool:
+    def contains_broad(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in ("Exception", "BaseException")
+        if isinstance(expr, ast.Tuple):
+            return any(contains_broad(item) for item in expr.elts)
+        return False
+
+    return node.type is None or contains_broad(node.type)
 
 
 def _swallows_only_noop_control_flow(body: list[ast.stmt]) -> bool:
@@ -290,6 +300,11 @@ def _swallows_only_noop_control_flow(body: list[ast.stmt]) -> bool:
             if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 if (not suite(stmt.body) or not suite(stmt.orelse) or not suite(stmt.finalbody)
                         or any(not suite(handler.body) for handler in stmt.handlers)):
+                    return False
+                continue
+            match_node = getattr(ast, "Match", ())
+            if match_node and isinstance(stmt, match_node):
+                if any(not suite(case.body) for case in stmt.cases):
                     return False
                 continue
             return False
