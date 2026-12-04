@@ -48,8 +48,20 @@ proven; it never guesses).
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.
 
-## Not done yet (tracked on #302)
+## Server concurrency bounds
 
-Server-side aggregate per-host/per-principal quotas (the Agent enforces its own concurrent and
-per-owner limits today), a rule-level execution cap, optional PTY/ConPTY, and real Windows/macOS/
-remote-host, transport disconnect/reconnect and four-client evidence.
+The Control Plane reserves capacity before dispatch, shared across Bridge workers. The default
+server limit is eight active jobs per Managed Host and eight per AI principal, in addition to the
+Agent supervisor's own limits. A terminal Agent state observed by `job_start` or `job_poll`
+releases the reservation. A definite start rejection also releases it. An uncertain/lost start
+keeps its reservation until the requested execution timeout plus the one-hour recovery grace
+expires; retained `ai_jobs` history is not treated as active work. This deliberately favors
+preventing excess execution over quickly reclaiming capacity when no caller polls a completed job.
+
+## Remaining qualification (tracked on #302)
+
+The rule-level execution cap needs a separate policy field and owner decision; the synchronous
+`exec_timeout` is not reused. Optional PTY/ConPTY, server-side terminal observation without a
+caller poll, and real Windows/macOS/remote-host, transport disconnect/reconnect and four-client
+evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
+60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.

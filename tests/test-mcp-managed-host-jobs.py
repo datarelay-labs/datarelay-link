@@ -165,6 +165,12 @@ class ManagedHostJobTests(_JobFixture):
         self.assertEqual(done.get("state"), "DONE", done)
         self.assertIn(b"ASYNC_60_SECONDS_OK", stdout)
 
+    def test_async_job_full_path_300_second_case(self):
+        started = self.start("sleep 300; printf 'ASYNC_300_SECONDS_OK\\n'", execution_timeout=360)
+        done, stdout, _stderr = self.wait_done(started["job_id"], seconds=315)
+        self.assertEqual(done.get("state"), "DONE", done)
+        self.assertIn(b"ASYNC_300_SECONDS_OK", stdout)
+
     def test_start_poll_done_full_path_with_server_assigned_identity(self):
         payload = self.start("echo hello; echo oops 1>&2", job_key="attacker-key",
                              owner="attacker", host_id="evil-host")
