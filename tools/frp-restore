@@ -850,8 +850,8 @@ def post_restore_reconcile(
         # Backup-time presence/proxy verification cannot prove continuity after
         # the server stack is replaced. Require a fresh signed Agent report and
         # runtime reconciliation before advertising restored services as healthy.
-        plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
         with plane.batch():
+            plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
             rows = plane.conn.execute(
                 "SELECT service_id,status,reason FROM remote_service_meta WHERE status != 'DISABLED'"
             ).fetchall()
@@ -1336,6 +1336,7 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
         sys.path.insert(0, lib_dir)
     try:
         import drlink_v24 as v24
+        from drlink_control_db import ConnectionWriter
     except Exception as exc:
         raise RestoreError(
             "restore security-impact modules unavailable: %s" % exc
@@ -1357,26 +1358,27 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
 
             live_conn = sqlite3.connect(":memory:")
             live_conn.row_factory = sqlite3.Row
-            for plane in ("remote", "internet", "ai"):
-                live_conn.execute(
-                    "CREATE TABLE IF NOT EXISTS access_policies ("
-                    "plane TEXT PRIMARY KEY, mode TEXT, enforcement TEXT)"
-                )
-                live_conn.execute(
-                    "INSERT INTO access_policies(plane, mode, enforcement) "
-                    "VALUES (?, NULL, 'enabled')",
-                    (plane,),
-                )
-                if plane == "ai":
+            with ConnectionWriter(live_conn).batch():
+                for plane in ("remote", "internet", "ai"):
                     live_conn.execute(
-                        "CREATE TABLE IF NOT EXISTS ai_policy_rules ("
-                        "id TEXT, name TEXT, enabled INTEGER)"
+                        "CREATE TABLE IF NOT EXISTS access_policies ("
+                        "plane TEXT PRIMARY KEY, mode TEXT, enforcement TEXT)"
                     )
-                else:
                     live_conn.execute(
-                        "CREATE TABLE IF NOT EXISTS policy_rules ("
-                        "id TEXT, plane TEXT, name TEXT, enabled INTEGER)"
+                        "INSERT INTO access_policies(plane, mode, enforcement) "
+                        "VALUES (?, NULL, 'enabled')",
+                        (plane,),
                     )
+                    if plane == "ai":
+                        live_conn.execute(
+                            "CREATE TABLE IF NOT EXISTS ai_policy_rules ("
+                            "id TEXT, name TEXT, enabled INTEGER)"
+                        )
+                    else:
+                        live_conn.execute(
+                            "CREATE TABLE IF NOT EXISTS policy_rules ("
+                            "id TEXT, plane TEXT, name TEXT, enabled INTEGER)"
+                        )
         return v24.restore_access_security_impact(live_conn, candidate_conn)
     finally:
         try:

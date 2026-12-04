@@ -1015,9 +1015,9 @@ def _apply_agent_runtime_serialized(
         # Any changed generation invalidates prior verification until fresh
         # runtime and registered-proxy evidence is obtained.
         # Refresh all included rows after the complete generation is verified.
-        plane_db.conn.execute(
-            'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
-        plane_db.commit_if_autonomous()
+        with plane_db.batch():
+            plane_db.conn.execute(
+                'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
         artifacts_written = True
         _atomic_write_json(prev_state_path, new_state)
         _atomic_write_text(prev_toml, toml_text)

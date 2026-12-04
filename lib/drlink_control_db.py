@@ -22,7 +22,7 @@ BUSY_TIMEOUT_MS = 5000
 READ_BUSY_TIMEOUT_MS = 500
 
 
-class _ConnectionWriter:
+class ConnectionWriter:
     """Reentrant SQLite writer scope for schema and migration helpers."""
 
     def __init__(self, conn: sqlite3.Connection):
@@ -863,7 +863,7 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_jobs)")}
     if not cols:
         return False
-    with _ConnectionWriter(conn).batch():
+    with ConnectionWriter(conn).batch():
         for name, ddl in (
             ("client_id", "ALTER TABLE ai_jobs ADD COLUMN client_id TEXT"),
             ("deadline_at", "ALTER TABLE ai_jobs ADD COLUMN deadline_at TEXT"),
@@ -1074,7 +1074,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         now = utc_now_iso()
-        with _ConnectionWriter(conn).batch():
+        with ConnectionWriter(conn).batch():
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (1, "initial_control_plane", now),
@@ -1109,7 +1109,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         now = utc_now_iso()
-        with _ConnectionWriter(conn).batch():
+        with ConnectionWriter(conn).batch():
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (2, "v24_canonical_objects_policy", now),

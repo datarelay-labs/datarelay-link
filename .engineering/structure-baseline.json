@@ -9,27 +9,6 @@
   ]
  },
  "entries": {
-  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rate_hits",
-   "line": 672,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rate_hits",
-   "line": 680,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rate_hits",
-   "line": 684,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=?",
@@ -247,27 +226,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 1018,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:tools/frp-restore:calculate_restore_access_security_impact:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=access_policies",
-   "line": 1365,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:tools/frp-restore:post_restore_reconcile:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=clients",
-   "line": 853,
-   "rule": "S2",
-   "step": "3"
-  },
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
@@ -418,21 +376,21 @@
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._observe_expired_rules:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1253,
+   "line": 1248,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_bridge.py:MCPBridge.refresh_local_agents._run:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 868,
+   "line": 863,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_bridge.py:make_handler.Handler.do_POST:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2212,
+   "line": 2207,
    "rule": "S6",
    "step": "3"
   },
@@ -950,14 +908,14 @@
   "S6:tools/frp-restore:calculate_restore_access_security_impact:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1384,
+   "line": 1386,
    "rule": "S6",
    "step": "3"
   },
   "S6:tools/frp-restore:calculate_restore_access_security_impact:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1389,
+   "line": 1391,
    "rule": "S6",
    "step": "3"
   },

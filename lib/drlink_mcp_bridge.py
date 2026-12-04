@@ -39,7 +39,7 @@ from drlink_ai_agent import AgentLoop, execute_local
 from drlink_db_watch import DbChangeWatcher, get_watcher
 from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_user
 from drlink_mcp_runtime import DispatchBudget, read_mcp_request_body, write_mcp_response
-from drlink_control_db import ControlPlaneError, resolve_root
+from drlink_control_db import ConnectionWriter, ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
@@ -663,8 +663,7 @@ class SharedRateLimiter:
             return self._count(self._connection, key, limit, window_s, now)
 
     def _count(self, connection, key: str, limit: int, window_s: float, now: float) -> bool:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with ConnectionWriter(connection).batch():
             row = connection.execute(
                 "SELECT window_start, hits FROM rate_hits WHERE key = ?", (key,)
             ).fetchone()
@@ -682,10 +681,6 @@ class SharedRateLimiter:
             self._calls += 1
             if self._calls % self._PRUNE_EVERY == 0:
                 connection.execute("DELETE FROM rate_hits WHERE ? - window_start > 3600", (now,))
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
         return over
 
 
