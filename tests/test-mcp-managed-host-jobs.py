@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -28,7 +29,7 @@ import drlink_ai_agent as agent  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_agent_jobs import JobSupervisor  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
-from drlink_mcp_bridge import TOOL_DEFS  # noqa: E402
+from drlink_mcp_bridge import MCPBridge, TOOL_DEFS  # noqa: E402
 
 JOB_TOOLS = ("job_start", "job_poll", "job_input", "job_stop")
 
@@ -142,6 +143,40 @@ class ManagedHostJobTests(_JobFixture):
         for i in range(8):
             self.assertTrue(bridge._reserve_managed_job("principal-%d" % i, principal_id, "host-%d" % i, 300))
         self.assertFalse(bridge._reserve_managed_job("principal-over", principal_id, "another-host", 300))
+
+    def test_server_quota_serializes_concurrent_reservations_across_bridges(self):
+        second_plane = ControlPlane(self.tmp)
+        second_bridge = MCPBridge(root=self.tmp, plane=second_plane, auto_agents=False)
+        try:
+            barrier = threading.Barrier(16)
+            results = []
+            failures = []
+            result_lock = threading.Lock()
+
+            def reserve(i):
+                try:
+                    barrier.wait(timeout=5)
+                    bridge = self.bridge if i % 2 == 0 else second_bridge
+                    result = bridge._reserve_managed_job(
+                        "concurrent-quota-%d" % i, self.principal["id"], "shared-host", 300)
+                    with result_lock:
+                        results.append(result)
+                except BaseException as exc:
+                    with result_lock:
+                        failures.append(exc)
+
+            workers = [threading.Thread(target=reserve, args=(i,)) for i in range(16)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10)
+            self.assertFalse(any(worker.is_alive() for worker in workers), "quota workers did not finish")
+            self.assertEqual(failures, [])
+            self.assertEqual(len(results), 16)
+            self.assertEqual(sum(results), 8)
+        finally:
+            second_bridge.close()
+            second_plane.close()
 
     def test_async_job_completes_past_the_unchanged_sync_exec_limit(self):
         started = self.start("sleep 31; printf 'ASYNC_31_SECONDS_OK\\n'", execution_timeout=60)

@@ -1639,29 +1639,34 @@ class MCPBridge:
         started = now.isoformat()
         expires = (now + timedelta(seconds=timeout + JOB_SWEEP_GRACE_SECONDS)).isoformat()
         conn = self.plane.conn
-        with ConnectionWriter(conn).batch():
-            conn.execute(
-                "DELETE FROM managed_job_reservations WHERE expires_at <= ? OR terminal_state IS NOT NULL",
-                (started,))
-            principal_count = conn.execute(
-                "SELECT COUNT(*) FROM managed_job_reservations WHERE principal_id=? AND expires_at>? "
-                "AND terminal_state IS NULL", (principal_id, started)).fetchone()[0]
-            host_count = conn.execute(
-                "SELECT COUNT(*) FROM managed_job_reservations WHERE client_id=? AND expires_at>? "
-                "AND terminal_state IS NULL", (client_id, started)).fetchone()[0]
-            if (principal_count >= MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL
-                    or host_count >= MAX_SERVER_ACTIVE_JOBS_PER_HOST):
-                return False
-            conn.execute(
-                "INSERT INTO managed_job_reservations(job_id,principal_id,client_id,started_at,expires_at) "
-                "VALUES(?,?,?,?,?)", (job_id, principal_id, client_id, started, expires))
+        # The bridge shares one sqlite connection across request threads. SQLite
+        # serializes separate connections, but overlapping BEGINs on one
+        # connection raise "cannot start a transaction within a transaction".
+        with self._lock:
+            with ConnectionWriter(conn).batch():
+                conn.execute(
+                    "DELETE FROM managed_job_reservations WHERE expires_at <= ? OR terminal_state IS NOT NULL",
+                    (started,))
+                principal_count = conn.execute(
+                    "SELECT COUNT(*) FROM managed_job_reservations WHERE principal_id=? AND expires_at>? "
+                    "AND terminal_state IS NULL", (principal_id, started)).fetchone()[0]
+                host_count = conn.execute(
+                    "SELECT COUNT(*) FROM managed_job_reservations WHERE client_id=? AND expires_at>? "
+                    "AND terminal_state IS NULL", (client_id, started)).fetchone()[0]
+                if (principal_count >= MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL
+                        or host_count >= MAX_SERVER_ACTIVE_JOBS_PER_HOST):
+                    return False
+                conn.execute(
+                    "INSERT INTO managed_job_reservations(job_id,principal_id,client_id,started_at,expires_at) "
+                    "VALUES(?,?,?,?,?)", (job_id, principal_id, client_id, started, expires))
         return True
 
     def _finish_managed_reservation(self, job_id: str, terminal_state: str) -> None:
-        with ConnectionWriter(self.plane.conn).batch():
-            self.plane.conn.execute(
-                "UPDATE managed_job_reservations SET terminal_state=? WHERE job_id=? AND terminal_state IS NULL",
-                (terminal_state, job_id))
+        with self._lock:
+            with ConnectionWriter(self.plane.conn).batch():
+                self.plane.conn.execute(
+                    "UPDATE managed_job_reservations SET terminal_state=? WHERE job_id=? AND terminal_state IS NULL",
+                    (terminal_state, job_id))
 
     def _observe_managed_job_state(self, job_id: str, state) -> None:
         if isinstance(state, str) and state.upper() not in ("STARTING", "RUNNING"):
