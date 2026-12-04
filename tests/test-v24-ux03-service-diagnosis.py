@@ -87,6 +87,21 @@ class StageLogicTests(unittest.TestCase):
                                   enabled_rules=0, executor_readiness=None)
         self.assertEqual(diag.first_failing(s).name, "Effective permission")
 
+    def test_unreadable_rule_count_is_unknown_not_zero(self):
+        class BrokenConnection:
+            def execute(self, _sql):
+                raise OSError("database unavailable")
+
+        class BrokenPlane:
+            conn = BrokenConnection()
+
+        self.assertIsNone(diag.enabled_rule_count(BrokenPlane(), "ai_policy_rules"))
+        stages = diag.ai_access_stages(mode="whitelist", enforcement="enabled",
+                                       enabled_rules=None, executor_readiness="Configured")
+        permission = next(stage for stage in stages if stage.name == "Effective permission")
+        self.assertEqual(permission.state, diag.NOT_TESTED)
+        self.assertEqual(permission.detail, "enabled rules could not be read")
+
 
 class ShowViewIntegrationTests(unittest.TestCase):
     def setUp(self):

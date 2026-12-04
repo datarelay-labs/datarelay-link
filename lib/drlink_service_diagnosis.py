@@ -185,7 +185,7 @@ def ai_access_stages(
     *,
     mode,
     enforcement: str,
-    enabled_rules: int,
+    enabled_rules: Optional[int],
     executor_readiness: Optional[str],
 ) -> List[Stage]:
     enf = str(enforcement or "enabled").lower()
@@ -202,6 +202,9 @@ def ai_access_stages(
         stages.append(Stage("Effective permission", FAILED, CONFIGURED,
                             "enforcement is disabled; all requests are denied",
                             "set ai-access enabled"))
+    elif enabled_rules is None:
+        stages.append(Stage("Effective permission", NOT_TESTED, CONFIGURED,
+                            "enabled rules could not be read"))
     elif str(mode).lower() == "whitelist" and enabled_rules == 0:
         stages.append(Stage("Effective permission", FAILED, CONFIGURED,
                             "no enabled allow Rule; all requests are denied", "set ai-access"))
@@ -226,7 +229,7 @@ def collect_executor_readiness(plane) -> Optional[str]:
         return None
 
 
-def enabled_rule_count(plane, table: str) -> int:
+def enabled_rule_count(plane, table: str) -> Optional[int]:
     if table not in ("ai_policy_rules", "internet_access_rules", "remote_access_rules"):
         raise ValueError(table)
     try:
@@ -234,4 +237,4 @@ def enabled_rule_count(plane, table: str) -> int:
             plane.conn.execute("SELECT COUNT(*) FROM %s WHERE enabled = 1" % table).fetchone()[0]
         )
     except Exception:
-        return 0
+        return None
