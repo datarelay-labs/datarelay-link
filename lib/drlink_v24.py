@@ -6480,7 +6480,10 @@ def _transition_agent_remote_service(plane_db, name: str, status: str, reason: s
                                      updates: Optional[dict] = None,
                                      expected: Optional[dict] = None) -> bool:
     """Move an Agent Remote Service through the shared state registry."""
-    with plane_db.batch():
+    owns = not plane_db.conn.in_transaction
+    if owns:
+        plane_db.conn.execute("BEGIN IMMEDIATE")
+    try:
         row = plane_db.conn.execute(
             "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
         ).fetchone()
@@ -6491,11 +6494,19 @@ def _transition_agent_remote_service(plane_db, name: str, status: str, reason: s
              row[key] not in value if isinstance(value, (tuple, list, set)) else row[key] != value)
             for key, value in (expected or {}).items()
         ):
+            if owns:
+                plane_db.conn.execute("COMMIT")
             return False
         _transitions.transition(
             plane_db.conn, "agent_remote_services", name,
             frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
             to=status, reason=reason, updates=updates or {})
+        if owns:
+            plane_db.conn.execute("COMMIT")
+    except Exception:
+        if owns and plane_db.conn.in_transaction:
+            plane_db.conn.execute("ROLLBACK")
+        raise
     return True
 
 

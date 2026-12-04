@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
 from drlink_control_plane import ControlPlane
+import drlink_transitions as _transitions
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 THIS_HOST = {"this-host", "this_host", "self"}
@@ -852,10 +853,8 @@ def rematerialize_published_targets_for_destination_name(
         try:
             expected = _resolve_published_authoritative_target(plane, row)
         except ControlPlaneError:
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', reason = ? WHERE service_id = ?",
-                ("Authoritative destination projection is inconsistent.", row["id"]),
-            )
+            _transition_server_service(plane, row["id"], "DEGRADED",
+                                       "Authoritative destination projection is inconsistent.")
             changed += 1
             continue
         expect_cid = expected.get("destination_client_id")
@@ -907,10 +906,7 @@ def rematerialize_published_targets_for_managed_host(
         try:
             expected = _resolve_published_authoritative_target(plane, row)
         except ControlPlaneError as exc:
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', reason = ? WHERE service_id = ?",
-                (str(exc), row["id"]),
-            )
+            _transition_server_service(plane, row["id"], "DEGRADED", str(exc))
             changed += 1
             continue
         expect_cid = expected.get("destination_client_id")
@@ -1242,11 +1238,9 @@ def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, rea
             (utc_now_iso(), pub["id"]),
         )
         if meta is not None:
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', pending_allocation = 1, "
-                "runtime_verified = 0, reason = ? WHERE service_id = ?",
-                (reason or "Stale endpoint reservation released.", pub["id"]),
-            )
+            _transition_server_service(
+                plane, pub["id"], "DEGRADED", reason or "Stale endpoint reservation released.",
+                updates={"pending_allocation": 1, "runtime_verified": 0})
 
 
 def _apply_health(plane: ControlPlane, pub, meta, status: str, reason: str) -> None:
@@ -1267,11 +1261,34 @@ def _apply_health(plane: ControlPlane, pub, meta, status: str, reason: str) -> N
         and current_verified == verified
     ):
         return
-    plane.conn.execute(
-        "UPDATE remote_service_meta SET status = ?, reason = ?, pending_allocation = ?, "
-        "runtime_verified = ? WHERE service_id = ?",
-        (status, reason or "", pending, verified, pub["id"]),
-    )
+    _transition_server_service(
+        plane, pub["id"], status, reason or "",
+        updates={"pending_allocation": pending, "runtime_verified": verified},
+        expected_status=current, expected_reason=current_reason)
+
+
+def _transition_server_service(plane: ControlPlane, service_id: str, status: str, reason: str,
+                               updates: Optional[dict] = None,
+                               expected_status: Optional[str] = None,
+                               expected_reason: Optional[str] = None) -> bool:
+    """CAS one Server Remote Service status under the registry's legal edges."""
+    with plane.batch():
+        row = plane.conn.execute(
+            "SELECT status,reason FROM remote_service_meta WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        current = str(row["status"] or "").upper()
+        current_reason = str(row["reason"] or "")
+        if expected_status is not None and current != str(expected_status).upper():
+            return False
+        if expected_reason is not None and current_reason != expected_reason:
+            return False
+        _transitions.transition(
+            plane.conn, "remote_service_meta", service_id,
+            frm=current, frm_reason=current_reason, to=str(status).upper(),
+            reason=reason or "", updates=updates or {})
+    return True
 
 
 def _checkpoint(stage: str) -> None:

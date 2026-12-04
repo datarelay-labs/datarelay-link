@@ -39,7 +39,7 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
-from drlink_transitions import record_managed_request_effect
+from drlink_transitions import record_managed_request_effect, transition as _state_transition
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
 
@@ -2209,10 +2209,13 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     or current_verified != verified_flag
                 ):
                     changed = True
-                    plane.conn.execute(
-                        "UPDATE remote_service_meta SET status = ?, reason = ?, pending_allocation = ?, "
-                        "runtime_verified = ? WHERE service_id = ?",
-                        (status, extra or "", pending, verified_flag, pub["id"]),
+                    _state_transition(
+                        plane.conn, "remote_service_meta", pub["id"],
+                        frm=str(meta["status"] or "").upper(),
+                        frm_reason=str(meta["reason"] or ""), to=status,
+                        reason=extra or "",
+                        updates={"pending_allocation": pending,
+                                 "runtime_verified": verified_flag},
                     )
                 updated.append(projection)
             if not changed:

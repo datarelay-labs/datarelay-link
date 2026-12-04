@@ -76,12 +76,17 @@ EDGES = {
         for frm in ("HEALTHY", "DEGRADED", "DISABLED")
         for to in ("HEALTHY", "DEGRADED", "DISABLED")
     ),
+    "objects": frozenset({
+        ("active", "*", "active"), ("active", "*", "orphaned"),
+        ("orphaned", "*", "active"), ("orphaned", "*", "orphaned"),
+    }),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services", "remote_service_meta"})
-NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services", "remote_service_meta", "objects"})
+NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations", "objects"})
 ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name", "remote_service_meta": "service_id"}
+REASON_COLUMN = {"objects": "orphan_reason"}
 
 # Additional assignments are deliberately table-specific. Callers cannot use
 # the transition writer to update arbitrary columns while claiming an edge.
@@ -102,6 +107,7 @@ TRANSITION_COLUMNS = {
         "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
     "remote_service_meta": frozenset({"runtime_verified", "pending_allocation"}),
+    "objects": frozenset({"orphan_reason", "updated_at"}),
 }
 
 
@@ -140,8 +146,11 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     else:
         sql = "UPDATE %s SET status=?, reason=?, completed_at=? WHERE id=? AND status=?" % table
         params = [to, reason, completed_at or utc_now_iso(), row_id, frm]
-    if frm_reason is not None:
-        sql += " AND reason=?"
+    if table == "objects":
+        sql += " AND orphan_reason IS ?"
+        params.append(frm_reason)
+    elif frm_reason is not None:
+        sql += " AND %s=?" % REASON_COLUMN.get(table, "reason")
         params.append(frm_reason)
     if client_id is not None:
         sql += " AND client_id=?"

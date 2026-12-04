@@ -2329,9 +2329,11 @@ class ControlPlane:
                 obj_id = oid
             else:
                 obj_id = obj["id"]
-                self.conn.execute(
-                    "UPDATE objects SET status = 'active', orphan_reason = NULL, updated_at = ? WHERE id = ?",
-                    (now, obj_id),
+                _transitions.transition(
+                    self.conn, "objects", obj_id,
+                    frm=str(obj["status"] or "").lower(),
+                    frm_reason=obj["orphan_reason"], to="active",
+                    updates={"orphan_reason": None, "updated_at": now},
                 )
                 self.conn.execute(
                     "UPDATE managed_endpoints SET client_id = ? WHERE object_id = ?",
@@ -2529,9 +2531,11 @@ class ControlPlane:
                 (self._ai_agent_credential_key(client["id"]),),
             )
             if ep and refs:
-                self.conn.execute(
-                    "UPDATE objects SET status = 'orphaned', orphan_reason = 'Client removed', updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), ep["id"]),
+                _transitions.transition(
+                    self.conn, "objects", ep["id"],
+                    frm=str(ep["status"] or "").lower(),
+                    frm_reason=ep["orphan_reason"], to="orphaned",
+                    updates={"orphan_reason": "Client removed", "updated_at": utc_now_iso()},
                 )
                 self.conn.execute(
                     "UPDATE managed_endpoints SET client_id = NULL WHERE object_id = ?",
@@ -5824,19 +5828,25 @@ class ControlPlane:
         # A reconnect after disconnect/staleness invalidates prior runtime truth
         # before presence becomes fresh again. Heartbeat alone never marks a
         # Remote Service HEALTHY.
-        if lifecycle == "disconnected" or not was_fresh:
-            self._invalidate_client_remote_service_runtime_verification(client_id, now=now)
+        with self.batch():
+            if lifecycle == "disconnected" or not was_fresh:
+                self._invalidate_client_remote_service_runtime_verification(client_id, now=now)
+                metas = self.conn.execute(
+                    "SELECT m.service_id,m.status,m.reason FROM remote_service_meta m "
+                    "JOIN published_services s ON s.id=m.service_id "
+                    "WHERE s.client_id=? AND s.released=0 AND s.enabled=1", (client_id,)
+                ).fetchall()
+                for meta in metas:
+                    _transitions.transition(
+                        self.conn, "remote_service_meta", meta["service_id"],
+                        frm=str(meta["status"] or "").upper(),
+                        frm_reason=str(meta["reason"] or ""), to="DEGRADED",
+                        reason="Agent lifecycle verification pending.")
             self.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', reason = ? "
-                "WHERE service_id IN (SELECT id FROM published_services "
-                "WHERE client_id = ? AND released = 0 AND enabled = 1)",
-                ("Agent lifecycle verification pending.", client_id),
+                "UPDATE clients SET agent_heartbeat_at = ?, agent_lifecycle_state = ?, "
+                "connected = ?, updated_at = ? WHERE id = ?",
+                (now, lifecycle, 1 if lifecycle == "connected" else 0, now, client_id),
             )
-        self.conn.execute(
-            "UPDATE clients SET agent_heartbeat_at = ?, agent_lifecycle_state = ?, "
-            "connected = ?, updated_at = ? WHERE id = ?",
-            (now, lifecycle, 1 if lifecycle == "connected" else 0, now, client_id),
-        )
         self.commit_if_autonomous()
         return True
 
