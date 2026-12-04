@@ -5901,11 +5901,11 @@ class ControlPlane:
         self.commit_if_autonomous()
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
+        ensure_ai_jobs_safety_schema_once(self.conn)
         with self.batch():
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
     def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
-        ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
         self.refresh_managed_host_liveness(client_id)
         now = utc_now_iso()

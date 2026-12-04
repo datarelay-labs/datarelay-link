@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,30 @@ APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
 READ_BUSY_TIMEOUT_MS = 500
+
+
+class _ConnectionWriter:
+    """Reentrant SQLite writer scope for schema and migration helpers."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    @contextmanager
+    def batch(self):
+        owns = not self.conn.in_transaction
+        if owns:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            if owns:
+                self.conn.execute("COMMIT")
+        except BaseException:
+            if owns and self.conn.in_transaction:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
 
 SUPPORTED_PRAGMAS = (
     ("foreign_keys", "ON"),
@@ -838,44 +863,45 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_jobs)")}
     if not cols:
         return False
-    for name, ddl in (
-        ("client_id", "ALTER TABLE ai_jobs ADD COLUMN client_id TEXT"),
-        ("deadline_at", "ALTER TABLE ai_jobs ADD COLUMN deadline_at TEXT"),
-        ("claim_token", "ALTER TABLE ai_jobs ADD COLUMN claim_token TEXT"),
-        ("attempt_id", "ALTER TABLE ai_jobs ADD COLUMN attempt_id TEXT"),
-        ("claimed_at", "ALTER TABLE ai_jobs ADD COLUMN claimed_at TEXT"),
-        # Per-job latency (AUD-21 D6): epoch ms at enqueue, then the three spans.
-        ("correlation_id", "ALTER TABLE ai_jobs ADD COLUMN correlation_id TEXT"),
-        ("enqueued_ms", "ALTER TABLE ai_jobs ADD COLUMN enqueued_ms INTEGER"),
-        ("queue_ms", "ALTER TABLE ai_jobs ADD COLUMN queue_ms INTEGER"),
-        ("run_ms", "ALTER TABLE ai_jobs ADD COLUMN run_ms INTEGER"),
-        ("total_ms", "ALTER TABLE ai_jobs ADD COLUMN total_ms INTEGER"),
-    ):
-        if name not in cols:
-            conn.execute(ddl)
-    # Backfill target host from legacy payload JSON so claim can filter in SQL.
-    # Use Python JSON parsing — Amazon Linux 2's Python sqlite3 build lacks the
-    # SQLite JSON1 SQL functions, and Server init must not depend on them.
-    rows = list(
-        conn.execute(
-            "SELECT id, payload_json FROM ai_jobs "
-            "WHERE client_id IS NULL OR client_id = ''"
+    with _ConnectionWriter(conn).batch():
+        for name, ddl in (
+            ("client_id", "ALTER TABLE ai_jobs ADD COLUMN client_id TEXT"),
+            ("deadline_at", "ALTER TABLE ai_jobs ADD COLUMN deadline_at TEXT"),
+            ("claim_token", "ALTER TABLE ai_jobs ADD COLUMN claim_token TEXT"),
+            ("attempt_id", "ALTER TABLE ai_jobs ADD COLUMN attempt_id TEXT"),
+            ("claimed_at", "ALTER TABLE ai_jobs ADD COLUMN claimed_at TEXT"),
+            # Per-job latency (AUD-21 D6): epoch ms at enqueue, then the three spans.
+            ("correlation_id", "ALTER TABLE ai_jobs ADD COLUMN correlation_id TEXT"),
+            ("enqueued_ms", "ALTER TABLE ai_jobs ADD COLUMN enqueued_ms INTEGER"),
+            ("queue_ms", "ALTER TABLE ai_jobs ADD COLUMN queue_ms INTEGER"),
+            ("run_ms", "ALTER TABLE ai_jobs ADD COLUMN run_ms INTEGER"),
+            ("total_ms", "ALTER TABLE ai_jobs ADD COLUMN total_ms INTEGER"),
+        ):
+            if name not in cols:
+                conn.execute(ddl)
+        # Backfill target host from legacy payload JSON so claim can filter in SQL.
+        # Use Python JSON parsing — Amazon Linux 2's Python sqlite3 build lacks the
+        # SQLite JSON1 SQL functions, and Server init must not depend on them.
+        rows = list(
+            conn.execute(
+                "SELECT id, payload_json FROM ai_jobs "
+                "WHERE client_id IS NULL OR client_id = ''"
+            )
         )
-    )
-    for row in rows:
-        job_id = row[0]
-        client_id = _ai_job_client_id_from_payload(row[1])
-        if client_id is None:
-            continue
+        for row in rows:
+            job_id = row[0]
+            client_id = _ai_job_client_id_from_payload(row[1])
+            if client_id is None:
+                continue
+            conn.execute(
+                "UPDATE ai_jobs SET client_id = ? WHERE id = ? "
+                "AND (client_id IS NULL OR client_id = '')",
+                (client_id, job_id),
+            )
         conn.execute(
-            "UPDATE ai_jobs SET client_id = ? WHERE id = ? "
-            "AND (client_id IS NULL OR client_id = '')",
-            (client_id, job_id),
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
+            "ON ai_jobs(status, client_id, created_at)"
         )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
-        "ON ai_jobs(status, client_id, created_at)"
-    )
     return True
 
 
@@ -1048,8 +1074,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         now = utc_now_iso()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _ConnectionWriter(conn).batch():
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (1, "initial_control_plane", now),
@@ -1078,21 +1103,13 @@ def initialize(conn: sqlite3.Connection) -> None:
                     (plane, status, now),
                 )
             integrity_check(conn)
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
         ensure_ai_auth_schema(conn)
         return
     if found == 1:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         now = utc_now_iso()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _ConnectionWriter(conn).batch():
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (2, "v24_canonical_objects_policy", now),
@@ -1102,17 +1119,9 @@ def initialize(conn: sqlite3.Connection) -> None:
                 ("schema_version", str(SCHEMA_VERSION)),
             )
             integrity_check(conn)
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
         ensure_ai_auth_schema(conn)
         return
     raise ControlPlaneError("Unknown control DB schema %s" % found)
-
 
 def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> sqlite3.Connection:
     """Open a lightweight pooled connection to an already initialized Control DB.

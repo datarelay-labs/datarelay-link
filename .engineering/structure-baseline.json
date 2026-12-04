@@ -9,62 +9,6 @@
   ]
  },
  "entries": {
-  "S2:lib/drlink_control_db.py:ensure_ai_jobs_safety_schema:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_jobs",
-   "line": 870,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=schema_migrations",
-   "line": 1053,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=schema_migrations",
-   "line": 1057,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=system_meta",
-   "line": 1061,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:3": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=system_meta",
-   "line": 1065,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:4": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=runtime_generations",
-   "line": 1074,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:5": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=schema_migrations",
-   "line": 1096,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_db.py:initialize:6": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=system_meta",
-   "line": 1100,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=rate_hits",
