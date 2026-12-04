@@ -23,6 +23,7 @@ from typing import Optional
 from datetime import datetime, timezone
 
 from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
+from drlink_agent_jobs import JOB_OPERATIONS, JobError, default_supervisor
 from drlink_mcp_runtime import capture_process
 
 
@@ -295,6 +296,11 @@ def execute_local(capability: str, arguments: dict, *, patterns: list[str], time
         return read_file(arguments.get("path") or "", patterns)
     if cap == "exec":
         return exec_command(arguments.get("command") or arguments.get("operand") or "", timeout or DEFAULT_EXEC_TIMEOUT)
+    if cap in JOB_OPERATIONS:
+        try:
+            return default_supervisor().dispatch(cap, arguments)
+        except JobError as exc:
+            raise ControlPlaneError("%s rejected: %s" % (cap, exc.code)) from exc
     raise ControlPlaneError("unsupported local capability %s" % cap)
 
 

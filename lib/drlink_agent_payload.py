@@ -46,6 +46,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "frp_infrastructure_ports.py",
     "drlink_qualified_artifacts.py",
     "drlink_ai_agent.py",
+    "drlink_agent_jobs.py",
     "drlink_agent_lifecycle.py",
     "drlink_control_db.py",
     "drlink_control_plane.py",

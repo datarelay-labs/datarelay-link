@@ -45,6 +45,7 @@ echo "=== test registration completeness ==="
 python3 tests/test-worktree-audit.py
 python3 tests/test-schema-migration-transaction-boundaries.py
 python3 tests/test-legacy-restrictive-fail-closed.py
+python3 tests/test-v24-managed-host-long-jobs.py
 
 echo "=== tests ==="
 # Development finding-to-regression feedback is supplementary only; it never grants user E2E PASS.
