@@ -1539,22 +1539,23 @@ def _plan_policy_rule(plane: ControlPlane, plan: ChangePlan, family: str, plane_
 
     def _apply(pl, pn=plane_name, n=name, srcs=list(sources), dsts=list(destinations),
                svcs=list(parsed_services), act=action, en=enabled, d=description):
-        pl.set_rule(pn, n)
-        # Replace memberships: clear then set
-        rule = pl._require_rule(pn, n)
-        pl.conn.execute("DELETE FROM rule_sources WHERE rule_id = ?", (rule["id"],))
-        pl.conn.execute("DELETE FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
-        pl.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule["id"],))
-        for s in srcs:
-            pl.set_rule_source(pn, n, s)
-        for s in dsts:
-            pl.set_rule_destination(pn, n, s)
-        for proto, port in svcs:
-            pl.set_rule_service(pn, n, proto, port)
-        pl.set_rule_action(pn, n, act)
-        if d:
-            pl.set_rule_description(pn, n, d)
-        pl.set_rule_enabled(pn, n, en)
+        with pl.batch():
+            pl.set_rule(pn, n)
+            # Replace memberships: clear then set
+            rule = pl._require_rule(pn, n)
+            pl.conn.execute("DELETE FROM rule_sources WHERE rule_id = ?", (rule["id"],))
+            pl.conn.execute("DELETE FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
+            pl.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule["id"],))
+            for s in srcs:
+                pl.set_rule_source(pn, n, s)
+            for s in dsts:
+                pl.set_rule_destination(pn, n, s)
+            for proto, port in svcs:
+                pl.set_rule_service(pn, n, proto, port)
+            pl.set_rule_action(pn, n, act)
+            if d:
+                pl.set_rule_description(pn, n, d)
+            pl.set_rule_enabled(pn, n, en)
         return {"operation": "set-rule", "entity": {"type": "%s-access" % pn, "name": n}}
 
     plan.changes.append(
