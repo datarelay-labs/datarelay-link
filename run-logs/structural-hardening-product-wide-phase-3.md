@@ -18,13 +18,13 @@
 
 ## Validation
 
-Observed on the committed source tree `4e838339` (the later `65fb2913` commit only adds checksum entries for the newly tracked helper and this log):
+Observed on source commit `4e838339` with final writer follow-up `04d0b564`, which advances initial policy mode and Managed Host endpoint rename versions:
 
-- `tests/test-v24-ai-claim-revalidation.py`: 22/22; includes row-version races, reference-field edits, malformed references, deadline/expiry behavior, and legacy internal queue compatibility.
+- `tests/test-v24-ai-claim-revalidation.py`: 24/24; includes row-version races, AI Rule reference-field edits, initial policy mode and Managed Host endpoint rename writers, malformed references, deadline/expiry behavior, and legacy internal queue compatibility.
 - `tests/test-ai-access-eval-equivalence.py`: 3/3; the public evaluator keeps its existing result shape.
 - AI reference integrity: 11/11, including nested Network Group ownership; Service Policy: 8/8; network/remote references: 5/5; delete serialization: 1/1; central queue: 29/29.
 - Structure lint: 13/13 plus 10/10; strict structure scan S1–S7 all zero; retro-detection manifest 34/34 valid.
-- `tests/run-fast-pr.sh` reached the final derived artifact closure check. All preceding tests passed; its first closure attempt found SHA256SUMS omitted the two new tracked files because checksums were generated before they were staged. After the checksum-only follow-up commit, `tests/test-change-closure-artifacts.sh` passed on exact HEAD `65fb2913`: bundle parity, SHA256SUMS parity, release manifest provenance, and release artifact ordering.
+- `tests/run-fast-pr.sh` reached the final derived artifact closure check. All preceding tests passed; its first closure attempt found SHA256SUMS omitted the two new tracked files because checksums were generated before they were staged. After checksum refresh, `tests/test-change-closure-artifacts.sh` passed on exact HEAD `cd4c3bac`: bundle parity, SHA256SUMS parity, release manifest provenance, and release artifact ordering. The later `04d0b564` source follow-up has fresh focused tests; exact-head artifact closure is rerun before handoff.
 - `python3 scripts/build-bundles.py`, `scripts/update-sha256sums.sh`, `scripts/verify-sha256sums.sh`, Python compile, shell syntax, and `git diff --check` passed.
 - Platform-specific Apple Silicon runtime qualification was skipped by the host guard. Native Claude/ChatGPT UI E2E reports `NOT_RUN`; the frozen candidate's owner E2E remains separate and untouched. No PASS is claimed for those runs.
 
