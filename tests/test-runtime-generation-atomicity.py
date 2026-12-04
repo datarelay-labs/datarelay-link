@@ -11,11 +11,58 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_transitions as transitions
 import drlink_runtime_policy as policy
 from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
 
 
 class GenerationAtomicity(unittest.TestCase):
+    def test_runtime_generation_transition_enforces_edge_and_expected_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                with plane.batch():
+                    with self.assertRaises(transitions.TransitionLost):
+                        transitions.transition(
+                            plane.conn,
+                            "runtime_generations",
+                            "internet",
+                            frm="not_configured",
+                            to="mismatch",
+                            updates={"error": "stale state"},
+                        )
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT status FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["status"],
+                    "active",
+                )
+                with plane.batch():
+                    with self.assertRaises(transitions.IllegalTransition):
+                        transitions.transition(
+                            plane.conn,
+                            "runtime_generations",
+                            "internet",
+                            frm="active",
+                            to="unknown",
+                        )
+                plane._mark_generation_failed("controlled activation failure")
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT status,error FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["status"],
+                    "mismatch",
+                )
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT error FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["error"],
+                    "controlled activation failure",
+                )
+            finally:
+                plane.close()
+
     def test_failed_bundle_compile_restores_runtime_without_publishing_revision(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'DRLINK_SKIP_ACTIVATION': '0'}):
             plane = ControlPlane(root)
