@@ -912,7 +912,8 @@ class MCPBridgeE2ETests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(status, "running", "exec was not claimed before revocation: %r" % status)
         v24.set_ai_access_rule(self.plane, "mcp-lab-maintenance", enabled=False)
-        worker.join(timeout=10)
+        # Leave scheduling and request teardown margin beyond the 10s command.
+        worker.join(timeout=30)
         self.assertTrue(started["done"])
         self.assertNotIn("DENY", started["text"])
         status, payload = self.call(self.cursor, "exec", {"endpoint": "lab1", "command": "true"})

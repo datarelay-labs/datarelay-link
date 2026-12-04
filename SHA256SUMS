@@ -180,7 +180,7 @@ e0000bbeb483b01ae2e7c05458b0f6ada06a278eadcb6a180155e703f5970ab4  native/drlink-
 3fa06e612c44bf1b3046a198320d46d4bf420db760acb8c6a170092cb3e2513e  native/drlink-mcp-runtime/src/lib.rs
 be24a3f1f6d7fd94b99a8e684c2107a8b433d65575307c52e6ea1496076fc4a5  packaging/homebrew/Formula/data-relay-link.rb
 b54924ff2082d90130a429ab3a99f518285c32be7c39d1bf41c4823ae55495f5  run-logs/structural-hardening-20261203.md
-0eed0c94204518c37180182fb581da42c82875c8276e4fe3e5bc4849064dc754  run-logs/structural-hardening-product-wide-ledger.md
+e3e512a19a1f1cbb18071c43e7a5d42064a9d864dc2dd4dd3ac64e9de38665e0  run-logs/structural-hardening-product-wide-ledger.md
 03865169ee07064f6af180a59b3d3b3ae609bb1f348b909042702a4506150926  run-logs/structural-hardening-product-wide-phase-1.md
 117154c76560a13bac8cae4f9e787021fe4dc1dc214415cdce39023c5fa63786  run-logs/structural-hardening-product-wide-phase-2.md
 dd2077dac4bc8c5059e6e61cedbe0a3066322f51ff0a1c2894dd7403af831239  run-logs/structural-hardening-product-wide-phase-3.md
@@ -354,7 +354,7 @@ b47bb2569b945304e79b107d05319e12b61c81cad0b541e61577e743ade57cbd  tests/test-age
 4e496534204334eed9a9a25c34125ed9d530cf6601bf0f22bea06e72dbb5ca31  tests/test-agent-status-policy-generation.py
 0d6963c3f5020ed35fe6e9589148167e8c4a9ad44e13578d9dba2059535760f8  tests/test-agent-upgrade-runtime-preservation.py
 4579008aadb0971339c17f96bce5fdb843088725c960edb8c60dea7adbce9120  tests/test-ai-access-eval-equivalence.py
-7256027e91a5013fcc53c8971526a763211e0580f21e59e1f8d9dbdb5618e421  tests/test-ai-access-mcp-e2e.py
+fc771fd124f03c1dcd6b8e590c6ee7a9ab868d1bde57e075f50c26a1e6f5a87b  tests/test-ai-access-mcp-e2e.py
 700ffc89eb9416bf4cf03b3b30b74e1d7a9cfe65e3af3cfe105a74858eea540f  tests/test-ai-agent-unit-lifecycle.sh
 712d008e4201dbdae766201f9c49ffd45646288dcd0f0a5b48183bbef676f945  tests/test-ai-jobs-schema-once.py
 f914a16e08ca33883c143502384e777d290e97f9305390c387a3844d3daf3c09  tests/test-allocator-process-cleanup.sh
