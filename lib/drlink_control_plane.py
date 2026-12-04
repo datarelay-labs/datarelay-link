@@ -6197,17 +6197,24 @@ class ControlPlane:
         spool_dir.mkdir(parents=True, exist_ok=True)
         tmp = spool_dir / (job_id + "." + secrets.token_hex(12) + ".tmp")
         raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            view = memoryview(raw)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError("AI result spool write made no progress")
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                view = memoryview(raw)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("AI result spool write made no progress")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         return tmp
 
     def consume_ai_job_result(self, job_id: str) -> Optional[dict]:

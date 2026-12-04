@@ -308,6 +308,25 @@ class AiJobSafetyTests(unittest.TestCase):
         self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
+    def test_partial_result_spool_write_failure_cleans_staged_file(self):
+        import drlink_control_plane as cp
+
+        job_id = "job_abcdef"
+        real_write = os.write
+        writes = 0
+
+        def partial_then_fail(fd, value):
+            nonlocal writes
+            writes += 1
+            if writes == 1:
+                return real_write(fd, value[:3])
+            raise OSError("injected spool write failure")
+
+        with mock.patch.object(cp.os, "write", side_effect=partial_then_fail):
+            with self.assertRaisesRegex(OSError, "injected spool write failure"):
+                self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
+        self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
+
     def test_stale_attempt_rejection(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
