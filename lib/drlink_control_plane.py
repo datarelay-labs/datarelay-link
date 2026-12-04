@@ -2305,13 +2305,18 @@ class ControlPlane:
         addresses: Optional[list[dict]] = None,
     ) -> dict:
         now = utc_now_iso()
-        existing = self.conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
-        endpoint_name = (label or (existing["label"] if existing else None) or client_id[:8]).strip()
-
-        presence = "connected" if connected else "disconnected"
-        was_connected = bool(int(existing["connected"] or 0)) if existing is not None else False
 
         def write():
+            # Read lifecycle and metadata only after _mutate owns the write
+            # transaction. A reconnect can race an operator metadata edit;
+            # stale pre-lock values would overwrite fields and duplicate the
+            # row_version increment.
+            existing = self.conn.execute(
+                "SELECT * FROM clients WHERE id = ?", (client_id,)
+            ).fetchone()
+            endpoint_name = (label or (existing["label"] if existing else None) or client_id[:8]).strip()
+            presence = "connected" if connected else "disconnected"
+            was_connected = bool(int(existing["connected"] or 0)) if existing is not None else False
             if existing:
                 # Metadata reconcile must not refresh last_seen. Only authenticated
                 # management activity and AI job claim/complete move liveness.

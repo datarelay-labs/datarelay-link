@@ -10129,13 +10129,24 @@ def project_enrolled_services_into_agent_catalog(
             _target, target_object = ensure_enrolled_destination_object(plane_db, explicit_target)
             if not target_object:
                 continue
-            status = 'DEGRADED' if existing['enabled'] else 'DISABLED'
-            reason = 'Runtime activation pending.' if existing['enabled'] else ''
             with plane_db.batch():
+                current = plane_db.conn.execute(
+                    "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE",
+                    (name,),
+                ).fetchone()
+                if current is None or any(
+                    current[key] != existing[key]
+                    for key in ("destination", "destination_client_id", "status", "reason",
+                                "endpoint_port", "service_object", "enabled", "enrollment_seed",
+                                "delete_pending", "runtime_verified")
+                ):
+                    continue
+                status = 'DEGRADED' if current['enabled'] else 'DISABLED'
+                reason = 'Runtime activation pending.' if current['enabled'] else ''
                 _transitions.transition(
                     plane_db.conn, "agent_remote_services", name,
-                    frm=str(existing["status"] or "").upper(),
-                    frm_reason=str(existing["reason"] or ""),
+                    frm=str(current["status"] or "").upper(),
+                    frm_reason=str(current["reason"] or ""),
                     to=status, reason=reason,
                     updates={"destination": target_object,
                              "destination_client_id": None,
@@ -10144,9 +10155,9 @@ def project_enrolled_services_into_agent_catalog(
             wrote = True
             results.append({'seeded': False, 'repaired': True, 'view': {
                 'name': name, 'destination': target_object, 'status': status, 'reason': reason,
-                'endpoint': '%s:%s' % (existing['endpoint_host'] or '', existing['endpoint_port']),
-                'endpoint_port': existing['endpoint_port'], 'service': existing['service_object'],
-                'enabled': bool(existing['enabled'])}})
+                'endpoint': '%s:%s' % (current['endpoint_host'] or '', current['endpoint_port']),
+                'endpoint_port': current['endpoint_port'], 'service': current['service_object'],
+                'enabled': bool(current['enabled'])}})
             continue
         explicit_target = (rec.get('target_host') if rec.get('target_mode') == 'routed'
                            else None) or rec.get('local_ip') or '127.0.0.1'

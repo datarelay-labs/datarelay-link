@@ -10,6 +10,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -292,6 +293,46 @@ class ManagedHostLivenessTests(unittest.TestCase):
         self.assertFalse(self.plane.ai_executor_ready(after))
         self.assertEqual(int(after["connected"]), 1)
         self.assertEqual(self.plane.managed_host_connectivity(after), "connected")
+
+    def test_upsert_rereads_metadata_after_concurrent_connection_update(self):
+        other = ControlPlane(self.tmp)
+        self.addCleanup(other.close)
+        before = int(self._client(MACHINE)["row_version"])
+        original_mutate = self.plane._mutate
+        changed = False
+
+        def interleave(*args, **kwargs):
+            nonlocal changed
+            if not changed and str(args[0]).startswith("upsert managed-host"):
+                changed = True
+                other.upsert_client(MACHINE, label="concurrent-label", connected=True)
+            return original_mutate(*args, **kwargs)
+
+        with mock.patch.object(self.plane, "_mutate", side_effect=interleave):
+            self.plane.upsert_client(MACHINE, connected=True)
+        after = self._client(MACHINE)
+        self.assertTrue(changed)
+        self.assertEqual(after["label"], "concurrent-label")
+        self.assertEqual(int(after["row_version"]), before + 2)
+
+    def test_upsert_converges_status_flap_from_current_state(self):
+        other = ControlPlane(self.tmp)
+        self.addCleanup(other.close)
+        original_mutate = self.plane._mutate
+        changed = False
+
+        def interleave(*args, **kwargs):
+            nonlocal changed
+            if not changed and str(args[0]).startswith("upsert managed-host"):
+                changed = True
+                other.upsert_client(MACHINE, connected=False)
+            return original_mutate(*args, **kwargs)
+
+        with mock.patch.object(self.plane, "_mutate", side_effect=interleave):
+            self.plane.upsert_client(MACHINE, connected=True)
+        current = self._client(MACHINE)
+        self.assertTrue(changed)
+        self.assertEqual((current["status"], int(current["connected"])), ("connected", 1))
 
     def test_repeated_claim_polls_do_not_rewrite_liveness(self):
         before_flag = int(self._client(MACHINE)["connected"])

@@ -816,20 +816,40 @@ def sync_enrolled_client(
                 )
                 if originally_self and exact_signed_target:
                     with plane.batch():
-                        next_status = "DEGRADED" if pub["enabled"] else "DISABLED"
-                        _transitions.transition(
-                            plane.conn, "remote_service_meta", pub["id"],
-                            frm=str(meta["status"] or "").upper(),
-                            frm_reason=str(meta["reason"] or ""),
-                            to=next_status,
-                            reason="Runtime activation pending." if pub["enabled"] else "",
-                            updates={"destination_name": target_object,
-                                     "destination_client_id": None,
-                                     "runtime_verified": 0},
-                        )
-                        plane.conn.execute(
-                            "UPDATE published_services SET target_mode='routed', updated_at=? WHERE id=?",
-                            (utc_now_iso(), pub["id"]))
+                        current_pub = plane.conn.execute(
+                            "SELECT * FROM published_services WHERE id=? AND client_id=? AND released=0",
+                            (pub["id"], client_id),
+                        ).fetchone()
+                        current_meta = plane.conn.execute(
+                            "SELECT * FROM remote_service_meta WHERE service_id=?",
+                            (pub["id"],),
+                        ).fetchone()
+                        if current_pub is not None and current_meta is not None:
+                            current_self = (
+                                str(current_meta["destination_name"] or "").lower()
+                                in ("this-host", "this_host", "self", hostname.lower())
+                                and str(current_meta["destination_client_id"] or "") == str(client_id)
+                            )
+                            current_signed_target = (
+                                str(current_pub["target_host"] or "") == target_host
+                                and int(current_pub["target_port"] or 0) == int(local_port)
+                            )
+                            if current_self and current_signed_target:
+                                next_status = "DEGRADED" if current_pub["enabled"] else "DISABLED"
+                                _transitions.transition(
+                                    plane.conn, "remote_service_meta", pub["id"],
+                                    frm=str(current_meta["status"] or "").upper(),
+                                    frm_reason=str(current_meta["reason"] or ""),
+                                    to=next_status,
+                                    reason="Runtime activation pending." if current_pub["enabled"] else "",
+                                    updates={"destination_name": target_object,
+                                             "destination_client_id": None,
+                                             "runtime_verified": 0},
+                                )
+                                plane.conn.execute(
+                                    "UPDATE published_services SET target_mode='routed', updated_at=? "
+                                    "WHERE id=? AND client_id=? AND released=0",
+                                    (utc_now_iso(), pub["id"], client_id))
     # Only the authenticated enrollment hook extends an already operator-
     # approved OAuth owner's scope. Other identities gain no implicit access.
     from drlink_v24 import enroll_managed_host_in_owner_mcp_access
