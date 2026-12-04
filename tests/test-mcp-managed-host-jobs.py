@@ -381,6 +381,20 @@ class ManagedHostJobTests(_JobFixture):
         self.assertEqual(self._supervisor_state(job_id), "RUNNING")
         self.call("job_stop", job_id=job_id)
 
+    def test_sweeper_observes_terminal_authorized_job_and_releases_server_quota(self):
+        job_id = self.start("printf 'TERMINAL_SWEEP_OK\\n'")["job_id"]
+        self.assertEqual(self._wait_state(job_id, ("DONE",)), "DONE")
+        reservation = self.plane.conn.execute(
+            "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)
+        ).fetchone()
+        self.assertIsNone(reservation["terminal_state"])
+
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        reservation = self.plane.conn.execute(
+            "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)
+        ).fetchone()
+        self.assertEqual(reservation["terminal_state"], "DONE")
+
     def test_sweeper_stops_jobs_of_a_disabled_principal(self):
         job_id = self.start("sleep 60")["job_id"]
         self.plane.conn.execute("UPDATE ai_principals SET enabled = 0 WHERE name = 'ops'")

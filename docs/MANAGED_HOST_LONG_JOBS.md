@@ -43,10 +43,13 @@ proven; it never guesses).
 
 ## Unattended jobs and lost results
 
-- `MCPBridge.sweep_managed_jobs()` re-authorizes every job that is still inside its execution window
-  (disabled principal, revoked or changed rule, command no longer matched) and queues a grant-free
-  `job_stop` once. It runs every 30 s (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off) in the
-  single-worker bridge and in worker 0 of a multi-worker bridge.
+- `MCPBridge.sweep_managed_jobs()` re-authorizes every active reservation inside its execution
+  window (disabled principal, revoked or changed rule, command no longer matched) and queues a
+  grant-free `job_stop` once. For authorized jobs, it makes a zero-wait state poll with cursors at
+  the Agent output-spool ceiling. This observes terminal state without consuming caller output and
+  releases server quota even when the caller no longer polls. It runs every 30 s
+  (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off) in the single-worker bridge and in worker 0 of a
+  multi-worker bridge.
 - If the Agent link drops, a failed `job_start` still returns the server-assigned `job_id` with
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.
@@ -55,8 +58,8 @@ proven; it never guesses).
 
 The Control Plane reserves capacity before dispatch, shared across Bridge workers. The default
 server limit is eight active jobs per Managed Host and eight per AI principal, in addition to the
-Agent supervisor's own limits. A terminal Agent state observed by `job_start` or `job_poll`
-releases the reservation. A definite start rejection also releases it. An uncertain/lost start
+Agent supervisor's own limits. A terminal Agent state observed by `job_start`, caller `job_poll`,
+or the background sweeper releases the reservation. A definite start rejection also releases it. An uncertain/lost start
 keeps its reservation until the requested execution timeout plus the one-hour recovery grace
 expires; retained `ai_jobs` history is not treated as active work. This deliberately favors
 preventing excess execution over quickly reclaiming capacity when no caller polls a completed job.
@@ -64,7 +67,7 @@ preventing excess execution over quickly reclaiming capacity when no caller poll
 ## Remaining qualification (tracked on #302)
 
 The rule-level execution cap needs a separate policy field and owner decision; the synchronous
-`exec_timeout` is not reused. Optional PTY/ConPTY, server-side terminal observation without a
-caller poll, and real Windows/macOS/remote-host, transport disconnect/reconnect and four-client
+`exec_timeout` is not reused. Optional PTY/ConPTY and real Windows/macOS/remote-host, transport
+disconnect/reconnect and four-client
 evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
 60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.

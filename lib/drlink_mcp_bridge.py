@@ -1827,6 +1827,11 @@ class MCPBridge:
             job_id = arguments.get("job_key")
             if not job_id or self._job_stop_pending_or_done(job_id):
                 continue
+            reservation = self.plane.conn.execute(
+                "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if reservation is None or reservation["terminal_state"] is not None:
+                continue
             try:
                 started = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
             except ValueError:
@@ -1843,6 +1848,21 @@ class MCPBridge:
             principal, authorized = self._job_still_authorized(
                 row, endpoint["name"], arguments.get("job_command") or "")
             if authorized:
+                # Reconcile terminal state even when the caller has stopped
+                # polling. Start both cursors at the Agent's spool ceiling so
+                # this bookkeeping read cannot consume or duplicate user output.
+                # The request is non-blocking and still revalidates the job's
+                # owner, host, and grant through the normal follow-up path.
+                try:
+                    self._managed_job_followup(principal, "job_poll", {
+                        "job_id": job_id,
+                        "stdout_cursor": 1024 * 1024,
+                        "stderr_cursor": 1024 * 1024,
+                        "wait_ms": 0,
+                    })
+                except Exception as exc:
+                    _log_internal_error(exc, tool="job_poll", job_id=job_id,
+                                        what="managed job state observation failed")
                 continue
             if principal is None:
                 principal = {"id": row["principal_id"], "name": "-"}
