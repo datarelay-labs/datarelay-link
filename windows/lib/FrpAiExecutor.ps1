@@ -619,6 +619,10 @@ function Invoke-FrpNativeAiJob {
                 return (Invoke-FrpNativeAiFile -Capability $cap -Arguments $Job.arguments -Patterns $Job.patterns -Profile $Profile)
             }
             'exec' {
+                $jobOp = [string]$Job.arguments.op
+                if (@('job_capabilities','job_start','job_poll','job_input','job_stop') -ccontains $jobOp) {
+                    return @{result='UNSUPPORTED';error='Asynchronous Managed Host jobs are not supported by this Windows Agent'}
+                }
                 $timeout = [Math]::Min(30,[Math]::Max(1,[int]$Job.timeout))*1000
                 return (Invoke-FrpNativeAiCommand -Command ([string]$Job.arguments.command) -TimeoutMs ([int][Math]::Min($timeout,$remaining)) -Profile $Profile)
             }

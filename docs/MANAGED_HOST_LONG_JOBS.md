@@ -71,3 +71,6 @@ The rule-level execution cap needs a separate policy field and owner decision; t
 disconnect/reconnect and four-client
 evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
 60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.
+The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Managed Host job
+operations before invoking its synchronous shell executor; this prevents accidental command
+execution but does not implement Windows long-job supervision or ConPTY.
