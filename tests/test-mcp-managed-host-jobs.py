@@ -407,6 +407,35 @@ class ManagedHostJobTests(_JobFixture):
             second_bridge.close()
             second_plane.close()
 
+    def test_lost_start_result_recovers_after_bridge_replacement_without_duplicate_execution(self):
+        counter = Path(self.tmp) / "lost-start-command-count"
+        command = "echo run >> '%s'; printf 'LOST_START_RECOVERED\\n'" % counter
+        with self._lose_results_for("job_start", "RECOVERY_REQUIRED"):
+            is_error, payload = self.call("job_start", endpoint=HOST, command=command,
+                                          execution_timeout=30)
+        self.assertTrue(is_error)
+        self.assertEqual(payload.get("result"), "RECOVERY_REQUIRED")
+        job_id = payload.get("job_id")
+        self.assertTrue(str(job_id).startswith("mhj_"), payload)
+
+        # A replacement Bridge sharing the durable Control Plane can recover the
+        # uncertain start by polling its server-issued key; it must never resubmit.
+        second_plane = ControlPlane(self.tmp)
+        second_bridge = MCPBridge(root=self.tmp, plane=second_plane, auto_agents=False)
+        try:
+            principal = second_plane.get_principal("ops")
+            result = second_bridge.call_tool(principal, "job_poll", {
+                "job_id": job_id, "stdout_cursor": 0, "stderr_cursor": 0, "wait_ms": 0,
+            })
+            payload = json.loads(result["content"][0]["text"])
+            self.assertEqual(payload.get("state"), "DONE", payload)
+            stdout = base64.b64decode(payload["stdout"]["data_b64"])
+            self.assertIn(b"LOST_START_RECOVERED", stdout)
+            self.assertEqual(counter.read_text().splitlines(), ["run"])
+        finally:
+            second_bridge.close()
+            second_plane.close()
+
     def _supervisor_state(self, job_id):
         return self.supervisor.poll(job_id, self._agent_owner(job_id))["state"]
 
