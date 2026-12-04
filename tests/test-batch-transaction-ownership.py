@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
-from drlink_control_db import ConnectionWriter  # noqa: E402
 
 
 class Boom(RuntimeError):
@@ -78,6 +77,8 @@ class BatchTransactionOwnership(unittest.TestCase):
         self.assertFalse(self.plane.conn.in_transaction)
 
     def test_connection_writer_nested_failure_rolls_back_only_its_savepoint(self):
+        from drlink_control_db import ConnectionWriter
+
         conn = self.plane.conn
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT INTO system_meta(key, value) VALUES ('outer-sentinel', 'kept')")

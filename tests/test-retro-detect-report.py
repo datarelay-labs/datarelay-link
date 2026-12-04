@@ -28,6 +28,17 @@ class RetroDetectionReportTests(unittest.TestCase):
         report = retro_detect.tail(result)
         self.assertIn("ASSERT: rollback left an unexpected file", report)
 
+    def test_unrelated_assertion_does_not_prove_expected_invariant(self):
+        result = {"ok": False, "kind": "FAILED", "output": "AssertionError: unrelated setup", "returncode": 1}
+        self.assertEqual(retro_detect.classify_failure(result, "ASSERT: wrong authorization"),
+                         "UNEXPECTED_FAILURE")
+
+    def test_only_invariant_marker_is_credited(self):
+        result = {"ok": False, "kind": "FAILED", "output": "ASSERT: stale group reference accepted", "returncode": 1}
+        self.assertEqual(retro_detect.classify_failure(result, "ASSERT: stale group reference accepted"),
+                         "INVARIANT")
+        self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
+
 
 if __name__ == "__main__":
     unittest.main()

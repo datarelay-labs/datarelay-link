@@ -2,8 +2,8 @@
 """Retro-detection: prove the verification really fails on the defective code.
 
 For every registered defect the harness checks out the commit just before its fix
-(`fix^`) into a throw-away worktree, overlays the verifier files from the chosen
-verifier ref (default HEAD) and runs them on the pre-fix and on the fix tree.
+(`fix^`) into a throw-away worktree, overlays the verifier files from current HEAD
+and runs them on the pre-fix tree and the current candidate tree.
 
 A defect is DETECTED only when ALL of these hold:
   * the verifier PASSES on the fix tree;
@@ -31,6 +31,7 @@ Usage: tools/retro_detect.py [--id F-16 ...] [--verifier-ref REF] [--timeout 900
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -51,6 +52,7 @@ UNUSABLE_MARKERS = re.compile(
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # unittest FAIL/AssertionError, and the PowerShell harness form "<name> (expected='x' actual='y')".
 ASSERTION_MARKERS = re.compile(r"(^FAIL: |AssertionError|\(expected=.*actual=.*\))", re.M)
+GENERIC_EXPECTATIONS = {"AssertionError", "FAIL:", "AssertionError|FAIL:"}
 
 
 class ToolError(Exception):
@@ -69,7 +71,7 @@ def fix_tests(fix: str) -> list[str]:
     return [p for p in out if p.startswith("tests/") and Path(p).name.startswith("test") and p.endswith((".py", ".sh", ".ps1"))]
 
 
-def run_tests(tree: Path, tests: list[str], timeout: int) -> dict:
+def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, list[str]] | None = None) -> dict:
     """Run the verifier files in order; stop at the first failure and keep its output."""
     env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV_DROP}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -79,7 +81,7 @@ def run_tests(tree: Path, tests: list[str], timeout: int) -> dict:
         elif t.endswith(".ps1"):
             cmd = ["pwsh", "-NoProfile", "-NonInteractive", "-File", t]
         else:
-            cmd = [sys.executable, t]
+            cmd = [sys.executable, t, *(selectors or {}).get(t, [])]
         try:
             p = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -101,29 +103,27 @@ def classify_failure(result: dict, expect: str | None) -> str:
     if result["kind"] == "TIMEOUT":
         return "TIMEOUT"
     out = result["output"]
-    if expect:
-        return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"
-    if UNUSABLE_MARKERS.search(out) and not ASSERTION_MARKERS.search(out):
-        return "EXECUTION_ERROR"
-    return "INVARIANT" if ASSERTION_MARKERS.search(out) else "UNEXPECTED_FAILURE"
+    if not expect:
+        return "UNEXPECTED_FAILURE"
+    return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"
 
 
-def with_tree(commit: str, verifier_ref: str, overlay: list[str], tests: list[str], timeout: int):
+def with_tree(commit: str, verifier_ref: str, overlay: list[str], tests: list[str], timeout: int,
+              selectors: dict[str, list[str]] | None = None):
     tmp = Path(tempfile.mkdtemp(prefix="retro-"))
     tree = tmp / "w"
     try:
         git("worktree", "add", "--detach", str(tree), commit)
         for p in overlay:  # verifier files come from the verifier ref, product code stays at `commit`
             data = subprocess.run(["git", "show", f"{verifier_ref}:{p}"], cwd=ROOT, capture_output=True)
-            if data.returncode == 0:
-                dest = tree / p
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(data.stdout)
-                dest.chmod(0o755)
-        existing = [t for t in tests if (tree / t).exists()]
-        if not existing:
-            return None
-        return run_tests(tree, existing, timeout)
+            if data.returncode != 0:
+                return {"ok": False, "kind": "MISSING_VERIFIER", "test": p,
+                        "output": f"verifier path missing at {verifier_ref}: {p}"}
+            dest = tree / p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data.stdout)
+            dest.chmod(0o755)
+        return run_tests(tree, tests, timeout, selectors)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -163,10 +163,13 @@ def evaluate(d: dict, verifier_ref: str, timeout: int) -> dict:
         res.update(status="NOT_RUN", reason="no executable verifier registered")
         return res
     # The verifier is the test as the fix commit shipped it, run on the code before and after the fix.
-    vref = verifier_ref or d.get("verifier_ref") or fix
+    # Current HEAD is both the default verifier source and the candidate under
+    # audit. Historical refs are useful only for explicit diagnostic experiments.
+    vref = verifier_ref or d.get("verifier_ref") or "HEAD"
     overlay = tests + d.get("support", [])
-    pre = with_tree(f"{fix}^", vref, overlay, tests, timeout)
-    post = with_tree(fix, vref, overlay, tests, timeout)
+    selectors = d.get("selectors") or {}
+    pre = with_tree(f"{fix}^", vref, overlay, tests, timeout, selectors)
+    post = with_tree("HEAD", vref, overlay, tests, timeout, selectors)
     res.update(pre=tail(pre), post=tail(post))
     if pre is None or post is None:
         res["status"] = "NOT_RUN"
@@ -211,6 +214,38 @@ def verify_manifest(defects: list[dict]) -> list[str]:
             for t in tests:
                 if not (ROOT / t).exists():
                     problems.append(f"{i}: verifier {t} missing at HEAD")
+            if not d.get("expect"):
+                problems.append(f"{i}: invariant-specific expect marker is required")
+            elif d.get("expect") in GENERIC_EXPECTATIONS:
+                problems.append(f"{i}: generic assertion marker cannot prove invariant-specific detection")
+            else:
+                try:
+                    re.compile(d["expect"])
+                except re.error as exc:
+                    problems.append(f"{i}: invalid expect regex ({exc})")
+            for support in d.get("support", []):
+                if not (ROOT / support).exists():
+                    problems.append(f"{i}: support file {support} missing at HEAD")
+            selectors = d.get("selectors", {})
+            if not isinstance(selectors, dict):
+                problems.append(f"{i}: selectors must map verifier paths to unittest names")
+            else:
+                for path, names in selectors.items():
+                    if path not in tests:
+                        problems.append(f"{i}: selector path {path} is not a registered verifier")
+                        continue
+                    if path.endswith(".py") and (ROOT / path).exists():
+                        try:
+                            tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+                            available = set()
+                            for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+                                available.update(f"{cls.name}.{n.name}" for n in cls.body
+                                                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+                            for name in names:
+                                if name not in available:
+                                    problems.append(f"{i}: selected verifier {path}::{name} missing at HEAD")
+                        except (OSError, SyntaxError) as exc:
+                            problems.append(f"{i}: cannot inspect selector path {path}: {exc}")
         if d.get("expect"):
             try:
                 re.compile(d["expect"])
