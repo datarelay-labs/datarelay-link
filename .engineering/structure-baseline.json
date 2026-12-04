@@ -9,20 +9,6 @@
   ]
  },
  "entries": {
-  "S1:lib/drlink_control_plane.py:ControlPlane._mark_generation_failed:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=runtime_generations",
-   "line": 6819,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.compile_runtime:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=runtime_generations",
-   "line": 6758,
-   "rule": "S1",
-   "step": "2/3"
-  },
   "S1:lib/drlink_control_plane.py:ControlPlane.refresh_agent_lifecycle:0": {
    "cause": "status changed without transition validation",
    "detail": "table=remote_service_meta",
@@ -817,7 +803,7 @@
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 7636,
+   "line": 7658,
    "rule": "S5",
    "step": "2/3"
   },
@@ -957,7 +943,7 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7637,
+   "line": 7659,
    "rule": "S6",
    "step": "3"
   },
@@ -978,21 +964,21 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6961,
+   "line": 6983,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7250,
+   "line": 7272,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6987,
+   "line": 7009,
    "rule": "S6",
    "step": "3"
   },

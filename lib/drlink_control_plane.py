@@ -6755,10 +6755,7 @@ class ControlPlane:
         self.runtime.mkdir(parents=True, exist_ok=True)
         if fail:
             rev = self.current_revision()
-            self.conn.execute(
-                "UPDATE runtime_generations SET status = 'failed', error = ?, db_revision = ? WHERE plane = 'internet'",
-                (fail, rev),
-            )
+            self._write_runtime_generation_state("internet", "failed", rev, error=fail)
             raise ControlPlaneError(fail)
 
         # Runtime artifacts must represent one coherent configuration revision.
@@ -6796,11 +6793,9 @@ class ControlPlane:
                     status = "not_configured"
                 elif plane == "ai":
                     status = "active"
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO runtime_generations(plane, db_revision, generation, status, artifact_path, activated_at, error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, '')",
-                    (plane, rev, rev, status, str(path), now),
-                )
+                self._write_runtime_generation_state(
+                    plane, status, rev, generation=rev, artifact_path=str(path),
+                    activated_at=now, error="")
             if self.current_revision() != rev:
                 continue
             gen_path = self.runtime / "generation.json"
@@ -6816,10 +6811,37 @@ class ControlPlane:
 
     def _mark_generation_failed(self, error: str) -> None:
         rev = self.current_revision()
-        self.conn.execute(
-            "UPDATE runtime_generations SET status = 'mismatch', error = ?, db_revision = ? WHERE plane = 'internet'",
-            (error[:500], rev),
-        )
+        self._write_runtime_generation_state("internet", "mismatch", rev, error=error[:500])
+
+    def _write_runtime_generation_state(self, plane: str, status: str, revision: int, **fields) -> None:
+        """Persist a runtime generation update through its registered state graph."""
+        values = {"db_revision": revision, **fields}
+        with self.batch():
+            row = self.conn.execute(
+                "SELECT status FROM runtime_generations WHERE plane=?", (plane,)
+            ).fetchone()
+            if row is None:
+                # Runtime generation creation establishes its initial state.
+                self.conn.execute(
+                    "INSERT INTO runtime_generations(plane,db_revision,generation,status,artifact_path,activated_at,error) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (plane, revision, values.get("generation", revision), status,
+                     values.get("artifact_path"), values.get("activated_at"), values.get("error", "")),
+                )
+                return
+            current = str(row["status"] or "")
+            if current != status:
+                _transitions.transition(
+                    self.conn, "runtime_generations", plane, frm=current, to=status,
+                    updates=values)
+            else:
+                assignments = ", ".join("%s=?" % key for key in sorted(values))
+                changed = self.conn.execute(
+                    "UPDATE runtime_generations SET %s WHERE plane=? AND status=?" % assignments,
+                    [values[key] for key in sorted(values)] + [plane, current])
+                if changed.rowcount != 1:
+                    raise _transitions.TransitionLost(
+                        "Runtime generation %s changed during metadata update." % plane)
 
     def force_generation_mismatch(self, plane: str = "internet") -> None:
         rev = self.current_revision()

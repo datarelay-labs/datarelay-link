@@ -60,11 +60,18 @@ EDGES = {
         ("pending", "*", "denied"),
         ("approved", "*", "denied"),
     }),
+    "runtime_generations": frozenset(
+        (frm, "*", to)
+        for frm in ("active", "not_configured", "failed", "mismatch")
+        for to in ("active", "not_configured", "failed", "mismatch")
+        if frm != to
+    ),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending"})
-NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations"})
+NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations"})
+ROW_KEY = {"runtime_generations": "plane"}
 
 # Additional assignments are deliberately table-specific. Callers cannot use
 # the transition writer to update arbitrary columns while claiming an edge.
@@ -76,6 +83,9 @@ TRANSITION_COLUMNS = {
         "queue_ms", "run_ms", "total_ms",
     }),
     "ai_oauth_pending": frozenset({"decision_at", "code_plain", "principal_id"}),
+    "runtime_generations": frozenset({
+        "db_revision", "generation", "error", "artifact_path", "activated_at",
+    }),
 }
 
 
@@ -104,10 +114,12 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
         raise IllegalTransition("Unregistered transition columns for %s." % table)
     if table in NO_REASON:
         assignments = ["status=?"] + ["%s=?" % col for col in sorted(extra)]
-        sql = "UPDATE %s SET %s WHERE id=? AND status=?" % (table, ", ".join(assignments))
+        key_col = ROW_KEY.get(table, "id")
+        sql = "UPDATE %s SET %s WHERE %s=? AND status=?" % (table, ", ".join(assignments), key_col)
         params = [to] + [extra[col] for col in sorted(extra)] + [row_id, frm]
     elif table in NO_COMPLETED_AT:
-        sql = "UPDATE %s SET status=?, reason=? WHERE id=? AND status=?" % table
+        key_col = ROW_KEY.get(table, "id")
+        sql = "UPDATE %s SET status=?, reason=? WHERE %s=? AND status=?" % (table, key_col)
         params = [to, reason, row_id, frm]
     else:
         sql = "UPDATE %s SET status=?, reason=?, completed_at=? WHERE id=? AND status=?" % table
