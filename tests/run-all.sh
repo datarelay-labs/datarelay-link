@@ -178,6 +178,7 @@ python3 tests/test-ai-access-mcp-e2e.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
+python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py
 python3 tests/test-mcp-bridge-db-ownership.py

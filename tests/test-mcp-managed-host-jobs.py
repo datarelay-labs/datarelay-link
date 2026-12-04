@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""MHJ Control Plane / Bridge integration for Managed Host long jobs (issue #302).
+
+The Agent-side supervisor is covered by test-v24-managed-host-long-jobs.py. These
+tests drive the real MCP Bridge + Control DB + the real Agent dispatch
+(`drlink_ai_agent.execute_local`) through the job_start/job_poll/job_input/job_stop
+tools and prove the server-owned parts of the contract:
+
+- owner, host and the job key are assigned by the server, never taken from the model;
+- every operation re-runs AI Access authorization (grant revoked -> DENY + stop);
+- jobs are bound to the principal and the Managed Host that started them;
+- an Agent without the job API is reported as unsupported and never runs the command;
+- the command is carried only as `job_command`, never as `command`/`operand`.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_dispatch_fixture import HOST, MACHINE, DispatchFixture
+
+import drlink_ai_agent as agent  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
+from drlink_agent_jobs import JobSupervisor  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_mcp_bridge import TOOL_DEFS  # noqa: E402
+
+JOB_TOOLS = ("job_start", "job_poll", "job_input", "job_stop")
+
+
+class _JobFixture(DispatchFixture):
+    """Fixture whose fake Agent runs the real execute_local with a real supervisor."""
+
+    def setUp(self):
+        self.jobs_root = tempfile.mkdtemp(prefix="drlink-mhj-agent-")
+        self.supervisor = JobSupervisor(self.jobs_root, max_concurrent=4, monitor_interval=0.05)
+        self._sup_patch = mock.patch.object(agent, "default_supervisor", lambda: self.supervisor)
+        self._sup_patch.start()
+        super().setUp()
+        self.plane.set_ai_principal("other", enabled=True)
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET credential_status = 'active', enabled = 1 WHERE name = 'other'")
+        self.plane.commit_if_autonomous()
+        self.other = self.plane.get_principal("other")
+        v24.set_ai_access_rule(self.plane, "other-run", mode="whitelist", source="other",
+                               destination=HOST, permission="run", enabled=True, oneshot=True)
+
+    def tearDown(self):
+        super().tearDown()
+        self.supervisor.shutdown_children()
+        self._sup_patch.stop()
+
+    def _agent_loop(self):
+        agent_plane = ControlPlane(self.tmp)
+        try:
+            while not self._stop.is_set():
+                for job in agent_plane.claim_ai_jobs(MACHINE, limit=4):
+                    try:
+                        result = agent.execute_local(job["capability"], job.get("arguments") or {},
+                                                     patterns=job.get("patterns") or [],
+                                                     timeout=job.get("timeout"))
+                    except Exception as exc:  # the test agent reports, like the real one
+                        result = {"result": "ERROR", "error": str(exc)}
+                    agent_plane.complete_ai_job(job["id"], MACHINE, result,
+                                                claim_token=job["claim_token"],
+                                                attempt_id=job["attempt_id"])
+                    self.completed.append(job["id"])
+                time.sleep(0.01)
+        finally:
+            agent_plane.close()
+
+    def call(self, tool, principal=None, **arguments):
+        body = {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}}
+        status, reply = self.bridge.handle_rpc(body, {}, principal or self.principal)
+        self.assertEqual(status, 200, reply)
+        result = reply["result"]
+        text = result["content"][0]["text"]
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = {"text": text}
+        return bool(result.get("isError")), payload
+
+    def start(self, command, **extra):
+        is_error, payload = self.call("job_start", endpoint=HOST, command=command,
+                                      execution_timeout=extra.pop("execution_timeout", 30), **extra)
+        self.assertFalse(is_error, payload)
+        return payload
+
+    def wait_done(self, job_id, principal=None, seconds=20):
+        end = time.monotonic() + seconds
+        out = err = b""
+        so = se = 0
+        last = {}
+        while time.monotonic() < end:
+            is_error, last = self.call("job_poll", principal=principal, job_id=job_id,
+                                       stdout_cursor=so, stderr_cursor=se, wait_ms=200)
+            self.assertFalse(is_error, last)
+            for name, store in (("stdout", "o"), ("stderr", "e")):
+                page = last.get(name) or {}
+                data = base64.b64decode(page.get("data_b64") or "")
+                if name == "stdout":
+                    out += data
+                    so = page.get("next_cursor", so)
+                else:
+                    err += data
+                    se = page.get("next_cursor", se)
+            if last.get("state") not in ("STARTING", "RUNNING"):
+                return last, out, err
+        self.fail("job did not finish: %r" % last)
+
+
+class ToolSurfaceTests(unittest.TestCase):
+    def test_job_tools_are_listed_and_exec_is_unchanged(self):
+        names = {entry[0] for entry in TOOL_DEFS}
+        self.assertTrue(set(JOB_TOOLS) <= names)
+        exec_entry = next(entry for entry in TOOL_DEFS if entry[0] == "exec")
+        self.assertEqual(exec_entry[3], {"endpoint": "string", "command": "string"})
+
+
+class ManagedHostJobTests(_JobFixture):
+    def test_start_poll_done_full_path_with_server_assigned_identity(self):
+        payload = self.start("echo hello; echo oops 1>&2", job_key="attacker-key",
+                             owner="attacker", host_id="evil-host")
+        job_id = payload["job_id"]
+        self.assertTrue(job_id and job_id != "attacker-key", payload)
+        self.assertIn(payload["state"], ("STARTING", "RUNNING", "DONE"))
+        final, out, err = self.wait_done(job_id)
+        self.assertEqual(final["state"], "DONE")
+        self.assertEqual(final["exit_status"], 0)
+        self.assertEqual(out, b"hello\n")
+        self.assertEqual(err, b"oops\n")
+        # The Agent saw the server's owner/host, not the model's.
+        meta = json.loads((Path(self.jobs_root) / self.supervisor._check_key(
+            self._agent_job_key(job_id)) / "meta.json").read_text())
+        self.assertNotEqual(meta["owner"], "attacker")
+        self.assertNotEqual(meta["host_id"], "evil-host")
+        self.assertEqual(meta["host_id"], MACHINE)
+
+    def _agent_job_key(self, job_id):
+        # The server-assigned job id IS the Agent job key; the ai_jobs row must agree.
+        row = self.plane.conn.execute(
+            "SELECT json_extract(payload_json, '$.arguments.job_key') AS key FROM ai_jobs "
+            "WHERE json_extract(payload_json, '$.arguments.job_key') = ? LIMIT 1", (job_id,)).fetchone()
+        self.assertIsNotNone(row, "no ai_jobs row correlates with the returned job id")
+        return row["key"]
+
+    def test_command_never_travels_as_command_or_operand(self):
+        self.start("echo secret-marker")
+        started = [j for j in self.jobs() if "secret-marker" in j["payload_json"]]
+        self.assertTrue(started)
+        for row in started:
+            arguments = json.loads(row["payload_json"])["arguments"]
+            self.assertNotIn("command", arguments)
+            self.assertNotIn("operand", arguments)
+            self.assertEqual(arguments.get("job_command"), "echo secret-marker")
+            self.assertEqual(arguments.get("op"), "job_start")
+
+    def test_other_principal_cannot_poll_input_or_stop(self):
+        job_id = self.start("sleep 30")["job_id"]
+        for tool, extra in (("job_poll", {}), ("job_input", {"data_b64": "eA=="}), ("job_stop", {})):
+            is_error, payload = self.call(tool, principal=self.other, job_id=job_id, **extra)
+            self.assertTrue(is_error, (tool, payload))
+        # The owner can still stop it, and it really stops.
+        is_error, payload = self.call("job_stop", job_id=job_id)
+        self.assertFalse(is_error, payload)
+        final, _out, _err = self.wait_done(job_id)
+        self.assertEqual(final["state"], "STOPPED")
+
+    def test_unknown_job_id_is_not_found(self):
+        is_error, payload = self.call("job_poll", job_id="mhj_does_not_exist")
+        self.assertTrue(is_error)
+        self.assertIn("not_found", json.dumps(payload))
+
+    def test_stdin_and_eof_roundtrip(self):
+        job_id = self.start("cat")["job_id"]
+        is_error, payload = self.call("job_input", job_id=job_id,
+                                      data_b64=base64.b64encode(b"ping\n").decode(), eof=True)
+        self.assertFalse(is_error, payload)
+        final, out, _err = self.wait_done(job_id)
+        self.assertEqual(final["state"], "DONE")
+        self.assertEqual(out, b"ping\n")
+
+    def test_revoked_grant_denies_and_stops_the_running_job(self):
+        job_id = self.start("sleep 60")["job_id"]
+        v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
+                               destination=HOST, permission="run", enabled=False, oneshot=True)
+        is_error, payload = self.call("job_poll", job_id=job_id)
+        self.assertTrue(is_error)
+        self.assertIn("DENY", json.dumps(payload))
+        # Fail closed: the revoked job is stopped on the Agent without further grants.
+        end = time.monotonic() + 15
+        state = None
+        while time.monotonic() < end:
+            key = self._agent_job_key(job_id)
+            state = self.supervisor.poll(key, self._agent_owner(key))["state"]
+            if state not in ("STARTING", "RUNNING"):
+                break
+            time.sleep(0.2)
+        self.assertEqual(state, "STOPPED")
+
+    def _agent_owner(self, key):
+        return json.loads((Path(self.jobs_root) / key / "meta.json").read_text())["owner"]
+
+
+class OldAgentTests(DispatchFixture):
+    """Default fixture Agent = an Agent that predates the job API (plain exec result)."""
+
+    def test_start_on_old_agent_is_explicitly_unsupported(self):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "job_start",
+                           "arguments": {"endpoint": HOST, "command": "touch /tmp/must-not-exist-mhj",
+                                         "execution_timeout": 30}}}
+        status, reply = self.bridge.handle_rpc(body, {}, self.principal)
+        self.assertEqual(status, 200)
+        result = reply["result"]
+        self.assertTrue(result.get("isError"))
+        self.assertIn("unsupported", result["content"][0]["text"].lower())
+        self.assertFalse(Path("/tmp/must-not-exist-mhj").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
