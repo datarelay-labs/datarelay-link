@@ -258,6 +258,12 @@ The original 244 baseline IDs remain individually represented above; structural 
 | `TXN-NESTED-BATCH-ROLLBACK` | configuration batch writer | CLOSED | A failed joined/nested batch rolls back only its own writes even when its caller catches the failure; the outer owner retains its transaction and independent writes; one successful Configuration batch still records one Revision | `tests/test-batch-transaction-ownership.py` | `eaf6e97b` | 9/9 pass; includes injected inner failure, outer continuation, and one-Revision batch behavior |
 | `TXN-OPERATION-AUDIT-ATOMICITY` | operational state and audit projection | CLOSED | The operation write and revision-NULL audit event are atomic inside a caller-owned transaction; an audit failure removes the operation write without taking ownership of the caller transaction; operational state creates no Configuration Revision | `tests/test-batch-transaction-ownership.py` | `eaf6e97b` | 9/9 pass; injected audit failure rolls back the write; successful operation proves revision remains NULL and Configuration Revision count unchanged |
 
+## Independent audit follow-ups
+
+| Finding | Disposition | Invariant | Tests / evidence | Commit | Receipt |
+|---|---|---|---|---|---|
+| Claude F-002 / `DERIVED_BUNDLE_STALE` | FIXED | Every source change has matching checked-in bundles, hashes, manifest provenance, and release artifact ordering | `bash tests/test-change-closure-artifacts.sh` PASS on exact HEAD `988adb35c5a8ae2b126d9f87de1eba03dfc96384`: bundle parity, SHA256SUMS parity, manifest provenance, and ordering all pass | `988adb35` | The policy source fix at `1f83a9a84e371cbca82fbe7766153c586c7c61c9` was followed by provenance sync, bundle rebuild, and checksum refresh. An initial out-of-order build was detected by closure and corrected; no stale-bundle failure is represented as PASS. |
+
 The bundle applyability dry-run explicitly retains its existing outer-savepoint ownership (`transactional=False` deferral scope); this prevents nested batch cleanup from releasing a caller-owned preview savepoint. `tests/test-configuration-bundle.py` passed 20/20 and `tests/test-v24-revision-rollback.py` passed 5/5 after this adjustment. Strict structural scan remains S1=0, S2=0, S3=0, S4=0, S5=0, S6=0, S7=0; no formal rule closure was added.
 
 ## Phase 5 independent audit addendum
