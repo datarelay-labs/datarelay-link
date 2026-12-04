@@ -111,7 +111,9 @@ TRANSITION_COLUMNS = {
         "service_object", "enabled", "endpoint_host", "endpoint_port",
         "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
-    "remote_service_meta": frozenset({"runtime_verified", "pending_allocation"}),
+    "remote_service_meta": frozenset({
+        "runtime_verified", "pending_allocation", "destination_name", "destination_client_id",
+    }),
     "clients": frozenset({"label", "description", "hostname", "connected", "row_version", "updated_at"}),
     "objects": frozenset({"orphan_reason", "updated_at"}),
 }

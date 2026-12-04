@@ -34,6 +34,7 @@ from drlink_control_db import (
     utc_now_iso,
 )
 from drlink_control_plane import ControlPlane, coherent_read
+import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
 DECISION_DENY = "DENY"
@@ -815,11 +816,17 @@ def sync_enrolled_client(
                 )
                 if originally_self and exact_signed_target:
                     with plane.batch():
-                        plane.conn.execute(
-                            "UPDATE remote_service_meta SET destination_name=?, destination_client_id=NULL, "
-                            "runtime_verified=0, status=?, reason=? WHERE service_id=?",
-                            (target_object, "DEGRADED" if pub["enabled"] else "DISABLED",
-                             "Runtime activation pending." if pub["enabled"] else "", pub["id"]))
+                        next_status = "DEGRADED" if pub["enabled"] else "DISABLED"
+                        _transitions.transition(
+                            plane.conn, "remote_service_meta", pub["id"],
+                            frm=str(meta["status"] or "").upper(),
+                            frm_reason=str(meta["reason"] or ""),
+                            to=next_status,
+                            reason="Runtime activation pending." if pub["enabled"] else "",
+                            updates={"destination_name": target_object,
+                                     "destination_client_id": None,
+                                     "runtime_verified": 0},
+                        )
                         plane.conn.execute(
                             "UPDATE published_services SET target_mode='routed', updated_at=? WHERE id=?",
                             (utc_now_iso(), pub["id"]))

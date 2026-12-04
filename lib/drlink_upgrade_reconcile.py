@@ -1881,11 +1881,19 @@ def apply_legacy_enrolled_lan_projection_repairs(
         ):
             raise ControlPlaneError("Legacy bootstrap target name collision; no repair applied")
         with plane.batch():
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET destination_name=?, "
-                "destination_client_id=NULL, status='DEGRADED', runtime_verified=0, "
-                "reason='Reverify routed enrollment after upgrade.' WHERE service_id=?",
-                (target_ref, service_id),
+            meta = plane.conn.execute(
+                "SELECT status, reason FROM remote_service_meta WHERE service_id=?",
+                (service_id,),
+            ).fetchone()
+            if meta is None:
+                raise ControlPlaneError("Remote Service metadata disappeared during upgrade repair")
+            _transitions.transition(
+                plane.conn, "remote_service_meta", service_id,
+                frm=str(meta["status"] or "").upper(),
+                frm_reason=str(meta["reason"] or ""),
+                to="DEGRADED", reason="Reverify routed enrollment after upgrade.",
+                updates={"destination_name": target_ref,
+                         "destination_client_id": None, "runtime_verified": 0},
             )
             plane.conn.execute(
                 "UPDATE published_services SET target_mode='routed', updated_at=? "
