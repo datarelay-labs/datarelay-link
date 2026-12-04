@@ -125,6 +125,24 @@ class ToolSurfaceTests(unittest.TestCase):
 
 
 class ManagedHostJobTests(_JobFixture):
+    def test_server_quota_is_aggregate_and_terminal_observation_releases_capacity(self):
+        bridge = self.bridge
+        principal_id = self.principal["id"]
+        for i in range(8):
+            self.assertTrue(bridge._reserve_managed_job("quota-%d" % i, principal_id, "host-a", 300))
+        self.assertFalse(bridge._reserve_managed_job("quota-over", principal_id, "host-a", 300))
+        # A different principal cannot exceed the same host's aggregate limit.
+        self.assertFalse(bridge._reserve_managed_job("quota-other", self.other["id"], "host-a", 300))
+        bridge._observe_managed_job_state("quota-0", "DONE")
+        self.assertTrue(bridge._reserve_managed_job("quota-after-done", self.other["id"], "host-a", 300))
+
+    def test_server_quota_is_also_bounded_per_principal_across_hosts(self):
+        bridge = self.bridge
+        principal_id = self.principal["id"]
+        for i in range(8):
+            self.assertTrue(bridge._reserve_managed_job("principal-%d" % i, principal_id, "host-%d" % i, 300))
+        self.assertFalse(bridge._reserve_managed_job("principal-over", principal_id, "another-host", 300))
+
     def test_start_poll_done_full_path_with_server_assigned_identity(self):
         payload = self.start("echo hello; echo oops 1>&2", job_key="attacker-key",
                              owner="attacker", host_id="evil-host")

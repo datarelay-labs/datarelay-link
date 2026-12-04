@@ -403,6 +403,10 @@ MANAGED_JOB_TOOLS = frozenset({"job_start", "job_poll", "job_input", "job_stop"}
 DEFAULT_JOB_EXECUTION_SECONDS = 3600
 MAX_JOB_EXECUTION_SECONDS = 24 * 3600
 MAX_JOB_POLL_WAIT_MS = 5000
+# Keep the server bound aligned with the Agent's default supervisor limit. The
+# database reservation makes this aggregate across Bridge workers.
+MAX_SERVER_ACTIVE_JOBS_PER_HOST = 8
+MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL = 8
 JOB_RESULT_LOST = frozenset({"TIMEOUT", "EXPIRED", "CANCELLED", "RECOVERY_REQUIRED"})
 JOB_SWEEP_GRACE_SECONDS = 3600
 DEFAULT_JOB_SWEEP_SECONDS = 30
@@ -1611,13 +1615,57 @@ class MCPBridge:
             return _text_result("DENY: execution_timeout must be an integer of 1..%d seconds"
                                 % MAX_JOB_EXECUTION_SECONDS, is_error=True)
         job_id = "mhj_" + uuid.uuid4().hex
+        client_id = self._managed_client_id(endpoint) or endpoint
+        if not self._reserve_managed_job(job_id, principal["id"], client_id, timeout):
+            return _text_result("DENY: Managed Host long-job concurrency quota reached", is_error=True)
         agent_args = {
             "endpoint": endpoint, "op": "job_start", "job_key": job_id, "owner": principal["id"],
-            "host_id": self._managed_client_id(endpoint) or endpoint,
+            "host_id": client_id,
             "job_command": command, "execution_timeout": timeout,
         }
         result = self.call_tool(principal, "exec", agent_args, authz_operand=command)
-        return self._finish_managed_job(result, job_id)
+        finished = self._finish_managed_job(result, job_id)
+        payload = _result_payload(finished)
+        if finished.get("isError") and not (isinstance(payload, dict)
+                                             and str(payload.get("result", "")).upper() in JOB_RESULT_LOST):
+            self._finish_managed_reservation(job_id, "REJECTED")
+        elif isinstance(payload, dict) and "state" in payload:
+            self._observe_managed_job_state(job_id, payload.get("state"))
+        return finished
+
+    def _reserve_managed_job(self, job_id: str, principal_id: str, client_id: str, timeout: int) -> bool:
+        """Atomically reserve server-wide host/principal capacity before dispatch."""
+        now = datetime.now(timezone.utc)
+        started = now.isoformat()
+        expires = (now + timedelta(seconds=timeout + JOB_SWEEP_GRACE_SECONDS)).isoformat()
+        conn = self.plane.conn
+        with ConnectionWriter(conn).batch():
+            conn.execute(
+                "DELETE FROM managed_job_reservations WHERE expires_at <= ? OR terminal_state IS NOT NULL",
+                (started,))
+            principal_count = conn.execute(
+                "SELECT COUNT(*) FROM managed_job_reservations WHERE principal_id=? AND expires_at>? "
+                "AND terminal_state IS NULL", (principal_id, started)).fetchone()[0]
+            host_count = conn.execute(
+                "SELECT COUNT(*) FROM managed_job_reservations WHERE client_id=? AND expires_at>? "
+                "AND terminal_state IS NULL", (client_id, started)).fetchone()[0]
+            if (principal_count >= MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL
+                    or host_count >= MAX_SERVER_ACTIVE_JOBS_PER_HOST):
+                return False
+            conn.execute(
+                "INSERT INTO managed_job_reservations(job_id,principal_id,client_id,started_at,expires_at) "
+                "VALUES(?,?,?,?,?)", (job_id, principal_id, client_id, started, expires))
+        return True
+
+    def _finish_managed_reservation(self, job_id: str, terminal_state: str) -> None:
+        with ConnectionWriter(self.plane.conn).batch():
+            self.plane.conn.execute(
+                "UPDATE managed_job_reservations SET terminal_state=? WHERE job_id=? AND terminal_state IS NULL",
+                (terminal_state, job_id))
+
+    def _observe_managed_job_state(self, job_id: str, state) -> None:
+        if isinstance(state, str) and state.upper() not in ("STARTING", "RUNNING"):
+            self._finish_managed_reservation(job_id, state.upper())
 
     def _finish_managed_job(self, result: dict, job_id: str, op: str = "job_start") -> dict:
         payload = _result_payload(result)
@@ -1636,6 +1684,7 @@ class MCPBridge:
             return _text_result("UNSUPPORTED: this Agent does not support the Managed Host job API; "
                                 "no command was run. Upgrade the Agent or use exec.", is_error=True)
         payload["job_id"] = job_id
+        self._observe_managed_job_state(job_id, payload.get("state"))
         return _text_result(json.dumps(payload, indent=2))
 
     def _owned_managed_job(self, principal, job_id):

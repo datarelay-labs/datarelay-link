@@ -680,6 +680,23 @@ CREATE TABLE ai_jobs (
   total_ms INTEGER
 );
 
+-- Server-side Managed Host long-job reservations. ai_jobs contains transport
+-- attempts and cannot be used as an active-job count because completed jobs
+-- remain there for recovery/audit. A reservation is released only after a
+-- terminal Agent state is observed or a definite pre-start rejection occurs.
+CREATE TABLE IF NOT EXISTS managed_job_reservations (
+  job_id TEXT PRIMARY KEY,
+  principal_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  terminal_state TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_managed_job_reservations_principal
+  ON managed_job_reservations(principal_id, expires_at, terminal_state);
+CREATE INDEX IF NOT EXISTS idx_managed_job_reservations_client
+  ON managed_job_reservations(client_id, expires_at, terminal_state);
+
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim
   ON ai_jobs(status, client_id, created_at);
 
