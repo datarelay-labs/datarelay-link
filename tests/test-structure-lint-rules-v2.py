@@ -56,6 +56,15 @@ class StructureLintDetects(unittest.TestCase):
         src = 'def f(db):\n    db.execute("UPDATE t SET a = 1 WHERE id = ? AND status = ?", (1, "x"))\n'
         self.assertEqual(findings(src).get("S3"), 1)
 
+    def test_s5_sql_transaction_boundary_outside_owner(self):
+        src = ('def f(db):\n    db.execute("COMMIT")\n'
+               '    db.execute("ROLLBACK")\n    db.execute("ROLLBACK TO SAVEPOINT nested")\n')
+        self.assertEqual(findings(src).get("S5"), 2)
+
+    def test_s5_sql_boundary_in_a_named_owner(self):
+        src = 'def apply_change_plan(db):\n    db.execute("COMMIT")\n'
+        self.assertIsNone(findings(src, "lib/drlink_configuration_bundle.py").get("S5"))
+
     def test_s1_status_set_outside_transition(self):
         self.assertEqual(findings('def f(db):\n    db.execute("UPDATE r SET status = ?", ("DONE",))\n').get("S1"), 1)
 

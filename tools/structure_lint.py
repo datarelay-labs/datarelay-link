@@ -57,7 +57,7 @@ RULES = {
     "S6": "broad except that swallows the failure",
     "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
-ANALYZER_VERSION = 3
+ANALYZER_VERSION = 4
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
@@ -65,6 +65,20 @@ ALLOWED["S4"] = ("lib/drlink_control_plane.py:ControlPlane.batch",)  # the one p
 # S2: the owner modules are the writer layer itself.
 ALLOWED["S2"] = ("lib/drlink_control_plane.py:", "lib/drlink_transitions.py:")
 WRITER_CALLS = ("_mutate", "operate", "transition")  # a function passed to these runs in a writer scope
+# SQL transaction statements are permitted only in these routines that explicitly
+# acquire/own the boundary (or return a borrowed connection to the pool). Keep this
+# list function-scoped; module-wide exemptions would hide caller-owned boundaries.
+SQL_TRANSACTION_OWNERS = {
+    "lib/drlink_control_db.py": {"batch"},
+    "lib/drlink_control_plane.py": {
+        "_commit_open_transaction", "_rollback_open_transaction", "_return_worker_conn",
+    },
+    "lib/drlink_v24.py": {
+        "snapshot_legacy_server_execution_rules", "resolve_ai_execution_grant",
+        "_transition_agent_remote_service", "_synchronize_agent_remote_services_locked",
+    },
+    "lib/drlink_configuration_bundle.py": {"apply_change_plan"},
+}
 
 SET_STATUS = re.compile(r"\bSET\s+status\s*=", re.I)
 STATUS_ASSIGNMENT = re.compile(r"(?:^|,)\s*status\s*=", re.I)
@@ -196,6 +210,15 @@ class Scanner(ast.NodeVisitor):
         if name in ("execute", "executemany", "executescript"):
             sql = _sql_arg(node)
             if sql:
+                # S5 also covers SQL spelling of transaction boundaries. SAVEPOINT
+                # control is intentionally distinct: ROLLBACK TO does not end the
+                # caller's transaction.
+                boundary = re.match(r"^\s*(COMMIT|END|ROLLBACK)(?!\s+TO\b)\b", sql, re.I)
+                if boundary:
+                    command = boundary.group(1).upper()
+                    owner = bool(self.stack and self.stack[-1] in SQL_TRANSACTION_OWNERS.get(self.rel, set()))
+                    if not owner:
+                        self.add("S5", node, f"SQL {command}", "transaction boundary owned by the caller, not the connection owner")
                 table = (TABLE.match(sql) or [None, "?"])[1]
                 if _sets_status(sql):
                     self.add("S1", node, f"table={table}", "status changed without transition validation")
