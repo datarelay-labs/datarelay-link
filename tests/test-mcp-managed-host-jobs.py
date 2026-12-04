@@ -124,6 +124,18 @@ class ToolSurfaceTests(unittest.TestCase):
         exec_entry = next(entry for entry in TOOL_DEFS if entry[0] == "exec")
         self.assertEqual(exec_entry[3], {"endpoint": "string", "command": "string"})
 
+    def test_managed_job_tools_use_standard_client_neutral_json_schemas(self):
+        tools = {entry[0]: entry for entry in TOOL_DEFS}
+        for name in JOB_TOOLS:
+            schema = tools[name][3]
+            self.assertEqual(schema.get("type"), "object", name)
+            self.assertFalse(schema.get("additionalProperties", True), name)
+            self.assertTrue(schema.get("required"), name)
+            self.assertTrue(set(schema["required"]) <= set(schema["properties"]), name)
+            for prop, definition in schema["properties"].items():
+                self.assertIn(definition.get("type"), {"string", "integer", "boolean"},
+                              (name, prop, definition))
+
 
 class ManagedHostJobTests(_JobFixture):
     def test_server_quota_is_aggregate_and_terminal_observation_releases_capacity(self):

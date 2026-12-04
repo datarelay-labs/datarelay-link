@@ -13,7 +13,10 @@ synchronous `exec`. `exec` itself is unchanged (same schema, same 30 s behaviour
 | `job_stop(job_id)` | Graceful stop, then bounded force kill | Idempotent. |
 
 All four are authorized under the existing `exec` AI Access grant. No new capability name
-exists, so the policy schema, CLI and bundles are unchanged.
+exists, so the AI Access policy schema and CLI are unchanged.
+The server exposes ordinary JSON object schemas through the MCP tools/list response; a local
+contract test verifies the schemas contain only standard scalar property types. Real use from
+ChatGPT Web, Claude Web, Claude Code and Codex has not been qualified by that schema test.
 
 ## Server-owned identity
 
