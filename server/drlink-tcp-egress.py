@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import secrets
 import socket
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONCURRENT = 256
 DEFAULT_PER_SOURCE_LIMIT = 32
@@ -553,12 +555,12 @@ def sync_listeners(state: TcpEgressState) -> None:
         if want is None or want != have:
             try:
                 server.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("TCP relay %s shutdown failed (%s)", rid, type(exc).__name__)
             try:
                 server.server_close()
-            except Exception:
-                pass
+            except OSError as exc:
+                _LOG.warning("TCP relay %s socket close failed (%s)", rid, type(exc).__name__)
             state._servers.pop(rid, None)
     # Start newly enabled relays.
     for rid, (addr, port) in desired.items():
@@ -641,12 +643,12 @@ def serve(config_path: Path) -> None:
         for server in list(state._servers.values()):
             try:
                 server.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
             try:
                 server.server_close()
-            except Exception:
-                pass
+            except OSError as exc:
+                _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
 
 
 def main(argv=None):

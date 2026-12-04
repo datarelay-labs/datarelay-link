@@ -606,8 +606,11 @@ class PolicyCache:
             if isolated is not None:
                 try:
                     isolated.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    sys.stderr.write(
+                        "[drlink-egress] isolated policy snapshot close failed: %s\n"
+                        % type(close_exc).__name__
+                    )
 
 
 def normalize_ip(value) -> str:

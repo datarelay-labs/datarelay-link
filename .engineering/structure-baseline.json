@@ -9,62 +9,6 @@
   ]
  },
  "entries": {
-  "S6:lib/frp_egress_runtime.py:PolicyCache.authorize:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 609,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_enrollment_lifecycle.py:load_audit_emit:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 709,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_health_check.py:probe_target:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 276,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_service_profiles.py:_load_health_module:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 182,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/drlink-tcp-egress.py:serve:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 644,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/drlink-tcp-egress.py:serve:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 648,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/drlink-tcp-egress.py:sync_listeners:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 556,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/drlink-tcp-egress.py:sync_listeners:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 560,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:tools/frp-client-set:<module>:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
