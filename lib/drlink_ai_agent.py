@@ -268,6 +268,13 @@ def get_system_info() -> dict:
     }
 
 
+def _dispatch_job(op: str, arguments: dict) -> dict:
+    try:
+        return default_supervisor().dispatch(op, arguments)
+    except JobError as exc:
+        raise ControlPlaneError("%s rejected: %s" % (op, exc.code)) from exc
+
+
 def execute_local(capability: str, arguments: dict, *, patterns: list[str], timeout: Optional[int]) -> dict:
     cap = capability
     if cap == "get_system_info":
@@ -295,12 +302,20 @@ def execute_local(capability: str, arguments: dict, *, patterns: list[str], time
     if cap == "download_file":
         return read_file(arguments.get("path") or "", patterns)
     if cap == "exec":
+        op = arguments.get("op")
+        if op in JOB_OPERATIONS:
+            # Negotiated job API carried under the existing exec grant. The command
+            # travels as `job_command` so an Agent without this routing can never
+            # mistake it for a plain synchronous exec payload.
+            job_args = dict(arguments)
+            job_args.pop("command", None)
+            job_args.pop("operand", None)
+            if "job_command" in job_args:
+                job_args["command"] = job_args.pop("job_command")
+            return _dispatch_job(op, job_args)
         return exec_command(arguments.get("command") or arguments.get("operand") or "", timeout or DEFAULT_EXEC_TIMEOUT)
     if cap in JOB_OPERATIONS:
-        try:
-            return default_supervisor().dispatch(cap, arguments)
-        except JobError as exc:
-            raise ControlPlaneError("%s rejected: %s" % (cap, exc.code)) from exc
+        return _dispatch_job(cap, arguments)
     raise ControlPlaneError("unsupported local capability %s" % cap)
 
 

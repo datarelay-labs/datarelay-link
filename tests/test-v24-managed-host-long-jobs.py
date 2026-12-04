@@ -276,6 +276,26 @@ class ExecuteLocalDispatchTests(unittest.TestCase):
                 with self.assertRaises(ControlPlaneError):
                     agent.execute_local("job_input", {"job_key": "d1", "owner": "p1",
                                                       "data_b64": "!!!"}, patterns=[], timeout=None)
+                # Same ops under the existing `exec` grant: the command text must come
+                # only from job_command, never from command/operand (old-Agent safety).
+                marker = Path(tmp) / "must-not-run"
+                started = agent.execute_local("exec", {
+                    "op": "job_start", "job_key": "d2", "owner": "p1", "host_id": "h1",
+                    "job_command": "echo exec-routed", "command": "touch %s" % marker,
+                    "operand": "touch %s" % marker, "execution_timeout": 20},
+                    patterns=[], timeout=None)
+                self.assertEqual(started["state"], "RUNNING")
+                final = None
+                for _ in range(60):
+                    final = agent.execute_local("exec", {"op": "job_poll", "job_key": "d2",
+                                                         "owner": "p1", "wait_ms": 200},
+                                                patterns=[], timeout=None)
+                    if final["state"] == "DONE":
+                        break
+                self.assertEqual(base64.b64decode(final["stdout"]["data_b64"]), b"exec-routed\n")
+                self.assertFalse(marker.exists())
+                plain = agent.execute_local("exec", {"command": "echo plain"}, patterns=[], timeout=5)
+                self.assertEqual(plain["stdout"], "plain\n")
             finally:
                 if jobs._default_supervisor is not None:
                     jobs._default_supervisor.shutdown_children()
