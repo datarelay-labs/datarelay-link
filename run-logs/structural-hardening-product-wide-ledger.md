@@ -431,6 +431,28 @@ At pushed source HEAD `844bc49c3d94239dea9b99e7ececc42befff709f`, `PATH=/usr/loc
 - `HSI-0`: PARTIAL, generic collision reproduced; real service evidence remains open. `HSI-1–HSI-4`: OPEN.
 - `PKG-0–PKG-5`: OPEN and sequenced after HSI. Live TEST R2 actions are owner-authorized under `test/` from GitHub Actions; stable/official publication remains unauthorized.
 - `N-002` exception-handler inventory/sample disposition and `N-003` full A/MHJ independent re-audit remain OPEN. `F-006–F-008` have RED/GREEN fixes and earlier exact-head lint receipts; this latest exact-head Fast PR run is still required to preserve current CI evidence.
+
+## 2026-12-05 exact-HEAD A1–A15 regression refresh — `b297512eee4852febdcc1d81a5a207443a74d2be`
+
+Focused A1–A15 behavioral regressions were rerun against the current source/test HEAD. All commands below passed; the first OAuth HTTP fixture initially received a sandbox loopback `PermissionError` before assertions, then passed after the ordinary narrowly scoped approval for that exact localhost fixture. No installed service was contacted.
+
+| Finding group | Current-HEAD receipt |
+|---|---|
+| A1 malformed OAuth Basic credentials | `python3 tests/test-mcp-public-endpoint-e2e.py -k malformed_basic` — PASS 1/1 (2.109s); controlled 401 path |
+| A2/A6 transaction ownership and nested mutation rollback | `python3 tests/test-batch-transaction-ownership.py` — PASS 11/11 |
+| A7–A9 AI typed-reference validation, dependency closure and rule identity | `python3 tests/test-v24-ai-claim-revalidation.py` — PASS 28/28 |
+| A10 publication dependency snapshots | `python3 tests/test-server-epoch-protocol.py` — PASS 11/11 |
+| A11 restore and rollback transition binding | `python3 tests/test-v24-restore-client-inventory.py` — PASS 17/17 |
+| A12/A14 managed-host retirement and cross-host references | `python3 tests/test-v24-managed-host-retirement.py` — PASS 12/12 |
+| A13 enrollment retention diagnostics | `python3 tests/test-enrollment-retention-recovery-guidance.py` — PASS 4/4 |
+| A15 schema DDL transaction ownership | `python3 tests/test-schema-migration-transaction-boundaries.py` — PASS 4/4 |
+| A3 analyzer contracts | `python3 tests/test-structure-lint-rules-v2.py` — PASS 16/16; `python3 tools/structure_lint.py --check` — PASS S1–S7=0 |
+| A4 original 244-row evidence provenance | Full-history Git audit: 244 rows; 0 missing implementation commits; 0 source-file/commit mismatches |
+| A5 verifier availability | `python3 tools/retro_detect.py --verify-manifest` — PASS, 35 entries; this is manifest validation, not a current full RED/GREEN replay |
+
+This refresh does not constitute the final 244-row behavioral proof contract or the independent Claude N-003 audit. Current exact-HEAD `lint` run `47439987238` was still in progress at report time. Do not promote skipped platform/client/live-user evidence to PASS.
+
+CI follow-up for source/test HEAD `b297512eee4852febdcc1d81a5a207443a74d2be`: lint run `47439987238` completed successfully, including its Fast deterministic PR gate. Windows run `47439987233`, macOS run `47439987208`, and Engineering System run `47439987540` also succeeded. P0 derived sync run `47439987243` was skipped by policy; lint's full non-Docker suite, standalone bundle/SHA/SBOM steps and retro-detection job were skipped by workflow conditions. These skipped jobs are NOT_RUN, not PASS. Documentation-only evidence/checksum updates below this source HEAD require new exact-head CI.
 - Next: verify every workflow on exact `b930560b`, then resume the first runnable MHJ residual without duplicating completed acceptance; continue HSI, then PKG in owner order. Do not create a final-gate file until all final-gate criteria are satisfied on one exact HEAD.
 
 ### Corrected PATH TLS lifecycle rerun — Phase 9
