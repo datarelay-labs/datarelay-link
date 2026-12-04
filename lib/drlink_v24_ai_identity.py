@@ -173,7 +173,6 @@ def begin_authorization_code(
         resource=resource,
         state=state,
     )
-    plane.conn.commit()
     return {
         "pending_id": pending["id"],
         "client_id": name,

@@ -9,55 +9,6 @@
   ]
  },
  "entries": {
-  "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 7668,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_control_plane.py:coherent_read.read:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".rollback()",
-   "line": 408,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 1301,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24.py:_commit_if_autonomous:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 505,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_ai_identity.py:begin_authorization_code:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 176,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 1224,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:tools/frp-backup:snapshot_sqlite:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 97,
-   "rule": "S5",
-   "step": "2/3"
-  },
   "S6:lib/drlink_configuration_bundle.py:_plan_ai_rule._apply:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
@@ -194,14 +145,14 @@
   "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2341,
+   "line": 2339,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2345,
+   "line": 2343,
    "rule": "S6",
    "step": "3"
   },
@@ -243,28 +194,28 @@
   "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8086,
+   "line": 8075,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:format_show_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 10330,
+   "line": 10319,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8552,
+   "line": 8541,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8849,
+   "line": 8838,
    "rule": "S6",
    "step": "3"
   },

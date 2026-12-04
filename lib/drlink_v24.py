@@ -494,17 +494,6 @@ def _commit_if_autonomous(plane_db) -> None:
     commit = getattr(plane_db, "commit_if_autonomous", None)
     if callable(commit):
         commit()
-        return
-    if getattr(plane_db, "_batch_mode", False):
-        return
-    conn = getattr(plane_db, "conn", None)
-    if conn is None:
-        return
-    try:
-        if conn.in_transaction:
-            conn.commit()
-    except sqlite3.OperationalError:
-        pass
 
 
 def _agent_mgmt_effects(plane_db) -> list:

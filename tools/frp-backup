@@ -94,7 +94,6 @@ def snapshot_sqlite(source: Path, target: Path) -> None:
             src.backup(dest)
             # Flatten to a single-file DB so -wal/-shm are not archived.
             dest.execute("PRAGMA journal_mode=DELETE")
-            dest.commit()
         finally:
             dest.close()
     finally:

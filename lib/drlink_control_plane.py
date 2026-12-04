@@ -405,7 +405,7 @@ def coherent_read(function):
             return function(plane, *args, **kwargs)
         finally:
             if owned and plane.conn.in_transaction:
-                plane.conn.rollback()
+                plane._rollback_open_transaction()
     return read
 
 
@@ -7665,7 +7665,7 @@ class ControlPlane:
                     sort_keys=True,
                 )[:2000],
             )
-            self.conn.commit()
+            self.commit_if_autonomous()
         except Exception:
             pass
 
