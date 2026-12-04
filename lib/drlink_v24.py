@@ -3143,22 +3143,25 @@ def rule_matches_service(plane_db, rule_id: str, protocol: str, port: int) -> bo
 
 def managed_request_reference_versions(plane, client_id: str, desired: dict) -> dict:
     """Capture only the identities/versions relevant to a queued set, not global revision."""
+    from drlink_references import capture_references
+
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
     target = resolve_authoritative_remote_target(
         plane, destination=desired["destination"], owner_client_id=client_id,
         service_name=desired["service"])
     service = target["service_object"]
-    refs = {"service": {"id": service["id"], "version": service["row_version"]}}
+    typed = [("service_object", service["id"])]
     bound = target.get("destination_client_id")
     if bound and bound != client_id:
-        row = plane.conn.execute("SELECT row_version FROM clients WHERE id=?", (bound,)).fetchone()
-        if row is None:
-            raise ControlPlaneError("Managed Host destination no longer exists.")
-        refs["client"] = {"id": bound, "version": row["row_version"]}
+        typed.append(("managed_host", bound))
     elif not bound:
         obj = plane.require_object(desired["destination"])
-        refs["object"] = {"id": obj["id"], "version": obj["row_version"]}
-    return refs
+        typed.append(("network_object", obj["id"]))
+    captured = capture_references(plane.conn, typed)
+    aliases = {"service_object": "service", "managed_host": "client",
+               "network_object": "object"}
+    return {aliases[item["kind"]]: {"id": item["id"], "version": item["row_version"]}
+            for item in captured}
 
 
 def pending_remote_service_references(plane, kind: str, entity_id: str, name: str) -> list[dict]:
@@ -3418,6 +3421,8 @@ def unset_service_object(plane_db, name: str, *, confirm: Optional[bool] = None)
                 "ERROR:\nService Object '%s' is still referenced.\n\nReferences:\n%s\n\nNo changes were applied."
                 % (name, "\n".join("  %s" % r["display"] for r in committed_refs))
             )
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(plane_db.conn, "service_object", obj["id"])
         plane_db.conn.execute("DELETE FROM service_objects WHERE id = ?", (obj["id"],))
         return {"entity": {"type": "service-object", "id": obj["id"], "name": name}, "operation": "delete"}
 
@@ -3524,6 +3529,8 @@ def unset_service_group(plane_db, name: str, *, confirm: Optional[bool] = None) 
         )
 
     def write():
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(plane_db.conn, "service_group", grp["id"])
         plane_db.conn.execute("DELETE FROM service_group_members WHERE group_id = ?", (grp["id"],))
         plane_db.conn.execute("DELETE FROM service_groups WHERE id = ?", (grp["id"],))
         return {"entity": {"type": "service-group", "id": grp["id"], "name": name}, "operation": "delete"}
@@ -3704,6 +3711,8 @@ def unset_permission_object(plane_db, name: str, *, confirm: Optional[bool] = No
         )
 
     def write():
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(plane_db.conn, "permission_object", obj["id"])
         plane_db.conn.execute(
             "DELETE FROM permission_object_members WHERE permission_object_id = ?", (obj["id"],)
         )
@@ -3739,6 +3748,8 @@ def unset_permission_group(plane_db, name: str, *, confirm: Optional[bool] = Non
         )
 
     def write():
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(plane_db.conn, "permission_group", grp["id"])
         plane_db.conn.execute("DELETE FROM permission_group_members WHERE group_id = ?", (grp["id"],))
         plane_db.conn.execute("DELETE FROM permission_groups WHERE id = ?", (grp["id"],))
         return {"entity": {"type": "permission-group", "id": grp["id"], "name": name}, "operation": "delete"}
@@ -4019,7 +4030,8 @@ def _apply_rule_expiry(plane_db, table: str, rule_id: str, token: str, *, allow_
     expires_at = drlink_rule_expiry.parse_expires(token, allow_past=allow_past)
     with plane_db.batch():
         plane_db.conn.execute(
-            "UPDATE %s SET expires_at = ? WHERE id = ?" % table, (expires_at, rule_id)
+            "UPDATE %s SET expires_at = ?, row_version = row_version + 1 WHERE id = ?" % table,
+            (expires_at, rule_id),
         )
     return expires_at
 
@@ -5123,7 +5135,7 @@ def set_ai_access_rule(
         if source is not None:
             principal = plane_db.get_principal(source)
             plane_db.conn.execute(
-                "UPDATE ai_policy_rules SET source_identity_id = ?, updated_at = ? WHERE id = ?",
+                "UPDATE ai_policy_rules SET source_identity_id = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (principal["id"], now, rule_id),
             )
         if destination is not None:
@@ -5137,14 +5149,14 @@ def set_ai_access_rule(
                 kind, ref = plane_db.resolve_ref(destination)
                 ref_id = ref["id"]
             plane_db.conn.execute(
-                "UPDATE ai_policy_rules SET destination_ref_kind = ?, destination_ref_id = ?, updated_at = ? WHERE id = ?",
+                "UPDATE ai_policy_rules SET destination_ref_kind = ?, destination_ref_id = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (kind, ref_id, now, rule_id),
             )
         if permission is not None:
             kind, pref = resolve_permission_ref(plane_db, permission)
             plane_db.conn.execute(
                 "UPDATE ai_policy_rules SET permission_ref_kind = ?, "
-                "permission_ref_id = ?, updated_at = ? WHERE id = ?",
+                "permission_ref_id = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (kind, pref["id"], now, rule_id),
             )
         # Omitted paths preserve existing scopes on edit; explicit list (including
@@ -5387,6 +5399,59 @@ def queued_ai_job_authorization_lapse(plane_db, job, context: dict) -> Optional[
     return str(decision.get("reason") or "denied")
 
 
+def ai_authorization_references(plane_db, decision: dict) -> list[dict]:
+    """Capture typed identities/versions used by an admitted delayed AI operation."""
+    from drlink_references import capture_references
+
+    principal = decision.get("principal_row")
+    endpoint = decision.get("endpoint_row")
+    refs = [("access_policy", "ai")]
+    if principal is not None:
+        refs.append(("ai_identity", principal["id"]))
+    if endpoint is not None:
+        refs.append(("network_object", endpoint["id"]))
+    matched_versions = {
+        str(item.get("id")): int(item.get("row_version") or 0)
+        for item in decision.get("matched_rule_versions") or []
+        if isinstance(item, dict)
+    }
+    for name in decision.get("matched_rules") or []:
+        rule = plane_db.conn.execute(
+            "SELECT id,row_version,source_identity_id,destination_ref_kind,destination_ref_id,"
+            "permission_ref_kind,permission_ref_id FROM ai_policy_rules WHERE name=? COLLATE NOCASE",
+            (str(name),),
+        ).fetchone()
+        if rule is None:
+            continue
+        if matched_versions.get(str(rule["id"])) != int(rule["row_version"]):
+            from drlink_references import StaleReference
+            raise StaleReference("AI Access Rule changed while authorization was being queued.")
+        refs.append(("ai_access_rule", rule["id"]))
+        if rule["source_identity_id"]:
+            refs.append(("ai_identity", rule["source_identity_id"]))
+        dest_kind = {"object": "network_object", "group": "network_group"}.get(
+            rule["destination_ref_kind"]
+        )
+        if dest_kind and rule["destination_ref_id"]:
+            refs.append((dest_kind, rule["destination_ref_id"]))
+        permission_kind = {"permission_object": "permission_object",
+                           "permission_group": "permission_group"}.get(rule["permission_ref_kind"])
+        if permission_kind and rule["permission_ref_id"]:
+            refs.append((permission_kind, rule["permission_ref_id"]))
+    captured = capture_references(plane_db.conn, refs)
+    expected = {
+        ("ai_identity", str(principal["id"])): int(principal["row_version"]),
+        ("network_object", str(endpoint["id"])): int(endpoint["row_version"]),
+        ("access_policy", "ai"): int(decision["authorization_policy_row_version"]),
+    }
+    for ref in captured:
+        version = expected.get((ref["kind"], ref["id"]))
+        if version is not None and ref["row_version"] != version:
+            from drlink_references import StaleReference
+            raise StaleReference("AI authorization context changed while it was being queued.")
+    return captured
+
+
 def lapsed_ai_rules(plane_db, identity: str, destination: str) -> list:
     """Enabled AI Rules of ``identity`` for ``destination`` whose expiry has passed.
 
@@ -5434,11 +5499,13 @@ def evaluate_ai_access_v24(
     identity: str,
     destination: str,
     permission: str,
+    _include_reference_versions: bool = False,
 ) -> dict:
+    policy_row = plane_db.conn.execute("SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()
     pol = get_access_policy(plane_db, "ai")
     principal = plane_db.get_principal(identity)
     if not principal:
-        return {
+        result = {
             "mode": pol["mode"],
             "enforcement": pol["enforcement"],
             "matched_rules": [],
@@ -5446,11 +5513,14 @@ def evaluate_ai_access_v24(
             "plane": "ai",
             "auth": "UNAUTHENTICATED",
         }
+        if _include_reference_versions:
+            result["policy_row_version"] = int(policy_row["row_version"]) if policy_row else 1
+        return result
     # Display name / pending shell alone is never authenticated.
     status = str(principal["credential_status"] or "").lower()
     auth_ok = status in ("verified", "active") and bool(principal["enabled"])
     if not auth_ok:
-        return {
+        result = {
             "mode": pol["mode"],
             "enforcement": pol["enforcement"],
             "matched_rules": [],
@@ -5458,6 +5528,9 @@ def evaluate_ai_access_v24(
             "plane": "ai",
             "auth": "UNAUTHENTICATED",
         }
+        if _include_reference_versions:
+            result["policy_row_version"] = int(policy_row["row_version"]) if policy_row else 1
+        return result
     wanted_perms = expand_permissions(plane_db, permission) if get_permission_object(plane_db, permission) or get_permission_group(plane_db, permission) else {permission}
     matched = []
     # Every call evaluates the current rules. Only reads made for this one
@@ -5489,7 +5562,7 @@ def evaluate_ai_access_v24(
             matched.append(row["name"])
     # AI Access is deny-by-default; authentication is necessary but never sufficient.
     result = effective_policy_result(pol["mode"], pol["enforcement"], bool(matched), plane="ai")
-    return {
+    result = {
         "mode": pol["mode"],
         "enforcement": pol["enforcement"],
         "matched_rules": matched,
@@ -5497,6 +5570,13 @@ def evaluate_ai_access_v24(
         "plane": "ai",
         "auth": "VERIFIED",
     }
+    if _include_reference_versions:
+        result["policy_row_version"] = int(policy_row["row_version"]) if policy_row else 1
+        result["matched_rule_versions"] = [
+            {"id": str(row["id"]), "row_version": int(row["row_version"])}
+            for row in mine if row["name"] in matched
+        ]
+    return result
 
 
 def list_ai_policy_path_scopes(plane_db, rule_name: str) -> list[str]:
@@ -5538,6 +5618,10 @@ def _replace_ai_policy_path_scopes(plane_db, rule_id: str, patterns: list[str]) 
                 "INSERT INTO ai_policy_path_scopes(rule_id, pattern) VALUES (?, ?)",
                 (rule_id, pattern),
             )
+        plane_db.conn.execute(
+            "UPDATE ai_policy_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
+            (utc_now_iso(), rule_id),
+        )
     return cleaned
 
 
@@ -5982,6 +6066,7 @@ def authorize_ai_capability_v24(
             "auth": evaluation.get("auth"),
             "principal_row": principal,
             "endpoint_row": endpoint,
+            "authorization_policy_row_version": int(evaluation.get("policy_row_version") or 1),
             "exec_timeout": None,
             "path_ok": path_ok,
             "implicit": winner is None and action == "DENY",
@@ -6026,6 +6111,7 @@ def authorize_ai_capability_v24(
         identity=identity,
         destination=destination,
         permission=permission,
+        _include_reference_versions=True,
     )
     matched_rows = _matched_ai_rule_rows(plane_db, evaluation.get("matched_rules") or [])
     if cap not in ("get_system_info", "list_hosts", "get_host"):
@@ -6093,7 +6179,7 @@ def authorize_ai_capability_v24(
             path_ok = False
             reason = "path is outside allowed scope"
 
-    return _decision(
+    decision = _decision(
         action=action,
         evaluation=evaluation,
         reason=reason,
@@ -6102,6 +6188,10 @@ def authorize_ai_capability_v24(
         path_ok=path_ok,
         permission=permission,
     )
+    # Keep the immutable identity/version read by this authorization alongside
+    # its display name. Snapshot capture refuses a same-name replacement race.
+    decision["matched_rule_versions"] = list(evaluation.get("matched_rule_versions") or [])
+    return decision
 
 
 # ---------------------------------------------------------------------------
@@ -8285,7 +8375,10 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         # Server ACK succeeds commit Agent HEALTHY. External read-only clients
         # therefore see DEGRADED until Server is already HEALTHY.
         plane_db.conn.execute("BEGIN IMMEDIATE")
-        with plane_db.batch():
+        # This block owns and explicitly commits the surrounding transaction.
+        # A nested batch savepoint would be erased by that COMMIT and its
+        # context manager would then release a savepoint that no longer exists.
+        with plane_db.batch(transactional=False):
             try:
                 runtime.mark_runtime_status(plane_db, ok=True)
                 _push_agent_remote_service_status(

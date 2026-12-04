@@ -113,6 +113,12 @@ SQLite is embedded and local. No PostgreSQL, MySQL, Redis, or external database 
 
 The database owns durable identity, relationships, policy, revision metadata, and audit metadata. Runtime components do not treat generated JSON or legacy flat files as authoritative state.
 
+### Typed references and delayed use
+
+Delayed operations that cross an authorization/use boundary carry immutable typed IDs and the admitted `row_version` of each dependency. `drlink_references.capture_references()` records these snapshots, `references_of()` provides the shared incoming-dependency inventory for deletion checks, and `revalidate_at_use()` checks the snapshot inside the same SQLite write transaction as the state transition or effect. A missing, unknown, malformed, or changed reference fails closed. Deletion paths retain their resource-specific reference listings and repeat the shared integrity check at the write boundary.
+
+Queued MCP Bridge operations re-evaluate the current AI Access policy and then revalidate captured policy, identity, endpoint, Rule, and referenced Object/Group/Permission versions immediately before claim. Managed Host Groups are backed by the signed client registry rather than SQLite rows; their membership is checked by the same current-policy evaluation at claim, not represented as a fabricated SQLite row version. A policy edit does not terminate an already-running command. Pre-snapshot Bridge jobs with the old `{operand}` authorization context remain compatible: they receive current-policy authorization at claim but have no historical row-version snapshot to compare. Low-level direct queue callers that omit authorization context retain their existing internal queue contract; the MCP Bridge never uses that path. New Bridge dispatches always include the typed snapshot.
+
 Recommended SQLite settings:
 
 ```sql

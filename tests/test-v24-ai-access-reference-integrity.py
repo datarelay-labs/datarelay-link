@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_control_cli as cli
 import drlink_v24 as v24
+from drlink_references import references_of
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
 
 
@@ -79,6 +80,40 @@ class AiAccessReferenceIntegrity(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             rc = cli.dispatch(list(args), root=self.tmp, plane=self.plane)
         return rc, out.getvalue(), err.getvalue()
+
+    def test_shared_reference_inventory_reports_typed_ai_dependencies(self):
+        _seed_whitelist_rule(self.plane)
+        principal = self.plane.get_principal("bot")
+        permission = v24.get_permission_object(self.plane, "exec-only")
+        identity_refs = references_of(self.plane.conn, "ai_identity", principal["id"])
+        permission_refs = references_of(self.plane.conn, "permission_object", permission["id"])
+        self.assertEqual([r["kind"] for r in identity_refs], ["ai_access_rule"])
+        self.assertEqual([r["kind"] for r in permission_refs],
+                         ["ai_access_rule", "permission_group"])
+        self.assertTrue(all(r["id"] and r["row_version"] > 0 for r in identity_refs + permission_refs))
+
+    def test_shared_inventory_reports_legacy_client_group_policy_dependencies(self):
+        _seed_whitelist_rule(self.plane)
+        self.plane.set_client_group("production")
+        self.plane.set_ai_rule("legacy-group")
+        self.plane.set_ai_rule_principal("legacy-group", "bot")
+        self.plane.set_ai_rule_target("legacy-group", "client-group", "production")
+        group = self.plane.conn.execute(
+            "SELECT id FROM client_groups WHERE name='production'"
+        ).fetchone()
+        refs = references_of(self.plane.conn, "client_group", group["id"])
+        self.assertEqual([r["kind"] for r in refs], ["legacy_ai_access_rule"])
+
+    def test_shared_inventory_reports_nested_network_group_dependency(self):
+        self.plane.set_object_group("child")
+        self.plane.set_object_group("parent")
+        self.plane.set_object_group_member("parent", "child")
+        child = self.plane.conn.execute(
+            "SELECT id FROM object_groups WHERE name='child'"
+        ).fetchone()
+        refs = references_of(self.plane.conn, "network_group", child["id"])
+        self.assertEqual([item["kind"] for item in refs], ["network_group"])
+        self.assertGreater(refs[0]["row_version"], 0)
 
     def test_permission_object_delete_while_directly_referenced_rejected(self):
         _seed_whitelist_rule(self.plane)

@@ -46,6 +46,7 @@ for f in \
   "$BASE_DIR/lib/drlink_control_db.py" \
   "$BASE_DIR/lib/drlink_control_plane.py" \
   "$BASE_DIR/lib/drlink_transitions.py" \
+  "$BASE_DIR/lib/drlink_references.py" \
   "$BASE_DIR/lib/drlink_rule_expiry.py" \
   "$BASE_DIR/lib/drlink_expiry_relay.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \

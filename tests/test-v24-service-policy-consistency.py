@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_control_cli as cli
 import drlink_v24 as v24
+from drlink_references import references_of
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
 
 
@@ -79,6 +80,13 @@ class ServicePolicyConsistency(unittest.TestCase):
             enabled=True,
             oneshot=True,
         )
+
+    def test_shared_inventory_reports_typed_service_policy_dependency(self):
+        self._seed_remote_blacklist_ssh()
+        service = v24.get_service_object(self.plane, "ssh")
+        refs = references_of(self.plane.conn, "service_object", service["id"])
+        self.assertEqual([r["kind"] for r in refs], ["policy_rule"])
+        self.assertTrue(refs[0]["id"] and refs[0]["row_version"] > 0)
 
     def test_service_object_port_edit_while_referenced_updates_remote_blacklist(self):
         self._seed_remote_blacklist_ssh()

@@ -66,7 +66,10 @@ class ClaimRevalidation(unittest.TestCase):
         return self.plane.enqueue_ai_job(
             principal_id=principal["id"], endpoint_object_id=ep["id"], client_id=MACHINE,
             capability=capability, arguments=args, patterns=list(decision.get("patterns") or []),
-            timeout=30, authz_context={"operand": operand},
+            timeout=30, authz_context={
+                "operand": operand,
+                "references": v24.ai_authorization_references(self.plane, decision),
+            },
         )
 
     def _status(self, job_id):
@@ -102,6 +105,105 @@ class ClaimRevalidation(unittest.TestCase):
         self.plane.commit_if_autonomous()
         self.assertEqual(self._claim_ids(), [])
         self.assertEqual(self._status(job), "expired")
+
+    def test_changed_typed_policy_reference_expires_queued_job_even_if_policy_still_allows(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        # A harmlessly equivalent policy edit is still a new reviewed row version.
+        # The queued operation must be admitted again after that edit.
+        self.plane.conn.execute(
+            "UPDATE ai_policy_rules SET description='reviewed update', row_version=row_version+1 "
+            "WHERE name='allow-run'"
+        )
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_access_policy_row_version_is_bound_to_queued_authorization(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        self.plane.conn.execute(
+            "UPDATE access_policies SET row_version=row_version+1 WHERE plane='ai'"
+        )
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_rule_version_race_between_allow_and_snapshot_fails_closed(self):
+        self._rule("allow-run")
+        decision = v24.authorize_ai_capability_v24(
+            self.plane, identity="ops", destination=HOST, capability="exec", operand="true"
+        )
+        self.plane.conn.execute(
+            "UPDATE ai_policy_rules SET row_version=row_version+1 WHERE name='allow-run'"
+        )
+        self.plane.commit_if_autonomous()
+        with self.assertRaises(cp.ControlPlaneError):
+            v24.ai_authorization_references(self.plane, decision)
+
+    def test_ai_rule_reference_edits_advance_version_and_expire_queued_job(self):
+        edits = (
+            ("source", lambda name: v24.set_ai_access_rule(
+                self.plane, name, source="ops", oneshot=True, confirm=True)),
+            ("destination", lambda name: v24.set_ai_access_rule(
+                self.plane, name, destination=HOST, oneshot=True, confirm=True)),
+            ("permission", lambda name: v24.set_ai_access_rule(
+                self.plane, name, permission="run", oneshot=True, confirm=True)),
+            ("expiry", lambda name: v24.set_ai_access_rule(
+                self.plane, name, expires="1h", oneshot=True, confirm=True)),
+            ("paths", lambda name: v24.set_ai_access_rule(
+                self.plane, name, paths=[], oneshot=True, confirm=True)),
+            ("direct paths", lambda name: v24.set_ai_policy_path_scopes(
+                self.plane, name, [])),
+        )
+        for index, (field, edit) in enumerate(edits):
+            with self.subTest(field=field):
+                name = "version-edit-%d" % index
+                self._rule(name)
+                job = self._enqueue(operand="true")
+                before = self.plane.conn.execute(
+                    "SELECT row_version FROM ai_policy_rules WHERE name=?", (name,)
+                ).fetchone()[0]
+                edit(name)
+                after = self.plane.conn.execute(
+                    "SELECT row_version FROM ai_policy_rules WHERE name=?", (name,)
+                ).fetchone()[0]
+                self.assertGreater(after, before, field)
+                self.assertEqual(self._claim_ids(), [])
+                self.assertEqual(self._status(job), "expired")
+                v24.unset_ai_access_rule(self.plane, name, confirm=True)
+
+    def test_malformed_typed_reference_fails_closed(self):
+        self._rule("allow-run")
+        job = self._enqueue(operand="true")
+        row = self.plane.conn.execute("SELECT payload_json FROM ai_jobs WHERE id=?", (job,)).fetchone()
+        payload = json.loads(row["payload_json"])
+        payload["authz"]["references"][0]["kind"] = "unregistered_table"
+        self.plane.conn.execute("UPDATE ai_jobs SET payload_json=? WHERE id=?",
+                                (json.dumps(payload), job))
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_pre_snapshot_legacy_job_keeps_current_policy_compatibility(self):
+        self._rule("allow-run")
+        principal = self.plane.get_principal("ops")
+        endpoint = self.plane.get_object(HOST)
+        job = self.plane.enqueue_ai_job(
+            principal_id=principal["id"], endpoint_object_id=endpoint["id"],
+            client_id=MACHINE, capability="exec", arguments={"command": "true"},
+            patterns=[], timeout=30, authz_context={"operand": "true"},
+        )
+        self.assertEqual(self._claim_ids(), [job])
+
+    def test_internal_direct_queue_call_without_authz_context_keeps_legacy_contract(self):
+        # Internal queue fixtures can model non-Bridge work without an MCP
+        # principal/endpoint. The public Bridge always supplies authz context.
+        job = self.plane.enqueue_ai_job(
+            principal_id=None, endpoint_object_id="internal-endpoint", client_id=MACHINE,
+            capability="exec", arguments={"command": "true"}, patterns=[], timeout=30,
+        )
+        self.assertEqual(self._claim_ids(), [job])
 
     def test_denial_reason_is_recorded_on_the_job(self):
         self._rule("allow-run")

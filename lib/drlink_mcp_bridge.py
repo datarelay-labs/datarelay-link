@@ -1675,7 +1675,10 @@ class MCPBridge:
                 timeout=int(timeout),
                 correlation_id=correlation_id,
                 authz_valid_until=v24.ai_authorization_valid_until(self.plane, decision),
-                authz_context={"operand": operand},
+                authz_context={
+                    "operand": operand,
+                    "references": v24.ai_authorization_references(self.plane, decision),
+                },
             )
             duration_ms = int((time.monotonic() - start) * 1000)
             op_result = payload.get("result") or "ALLOW"

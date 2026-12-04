@@ -2042,6 +2042,8 @@ class ControlPlane:
                     "Cannot remove Object %s.\n\nReferenced by:\n%s\n\nNo changes were applied."
                     % (name, listed)
                 )
+            from drlink_references import assert_unreferenced
+            assert_unreferenced(self.conn, "network_object", obj["id"])
 
         require_unreferenced()
 
@@ -2226,7 +2228,11 @@ class ControlPlane:
                 % (name, "\n".join("  %s" % r for r in refs))
             )
 
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(self.conn, "network_group", grp["id"])
+
         def write():
+            assert_unreferenced(self.conn, "network_group", grp["id"])
             self.conn.execute("DELETE FROM object_group_members WHERE group_id = ?", (grp["id"],))
             self.conn.execute("DELETE FROM object_groups WHERE id = ?", (grp["id"],))
             return {"entity": {"type": "object-group", "id": grp["id"], "name": name}, "operation": "delete"}
@@ -2601,6 +2607,9 @@ class ControlPlane:
                     "Remove or change those references first.\n\nNo changes were applied."
                     % (host_name, "\n".join("  %s" % r["display"] for r in refs))
                 )
+        assert_unreferenced(self.conn, "managed_host", client["id"])
+        if ep:
+            assert_unreferenced(self.conn, "network_object", ep["id"])
 
         pubs = list(
             self.conn.execute(
@@ -2640,6 +2649,9 @@ class ControlPlane:
 
         def write():
             # Queueing and dependency changes may race the earlier impact preview.
+            assert_unreferenced(self.conn, "managed_host", client["id"])
+            if ep:
+                assert_unreferenced(self.conn, "network_object", ep["id"])
             if ep and self.object_references(ep["name"]):
                 raise ControlPlaneError("Managed Host is still referenced. No changes were applied.")
             self._retire_client_owned_state(client["id"])
@@ -2828,7 +2840,11 @@ class ControlPlane:
                 % (name, "\n".join("  ai-access %s" % r["name"] for r in refs))
             )
 
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(self.conn, "client_group", grp["id"])
+
         def write():
+            assert_unreferenced(self.conn, "client_group", grp["id"])
             self.conn.execute("DELETE FROM client_group_members WHERE group_id = ?", (grp["id"],))
             self.conn.execute("DELETE FROM client_groups WHERE id = ?", (grp["id"],))
             return {"entity": {"type": "client-group", "id": grp["id"], "name": name}, "operation": "delete"}
@@ -4285,7 +4301,11 @@ class ControlPlane:
                 % (name, "\n".join("  %s" % r for r in refs))
             )
 
+        from drlink_references import assert_unreferenced
+        assert_unreferenced(self.conn, "ai_identity", existing["id"])
+
         def write():
+            assert_unreferenced(self.conn, "ai_identity", existing["id"])
             # Credential/session rows are owned by the identity (F-006): remove
             # them with it so an unreferenced identity is always deletable.
             for table in (
@@ -5961,6 +5981,7 @@ class ControlPlane:
                              "result_json": json.dumps({"error": "AI job deadline passed before execution"})},
                 )
                 continue
+            authz = payload.get("authz")
             lapse = self._queued_ai_job_authorization_lapse(row, payload)
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
@@ -5985,6 +6006,21 @@ class ControlPlane:
                 # One audit event per distinct expiry instant, not per queued job.
                 self.record_rule_expiry_observed("ai-access", "queued-ai-jobs", valid_until, commit=False)
                 continue
+            # Jobs admitted by current Bridge versions carry typed immutable IDs
+            # and row versions. Older persisted jobs omit this field; those rows
+            # retain the legacy current-policy-only claim behavior below.
+            if isinstance(authz, dict) and "references" in authz:
+                try:
+                    from drlink_references import revalidate_at_use
+                    revalidate_at_use(self.conn, authz.get("references") or [])
+                except ControlPlaneError as exc:
+                    _transitions.transition(
+                        self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                        owner_id=client_id,
+                        updates={"updated_at": now,
+                                 "result_json": json.dumps({"error": "AI authorization reference changed before execution: %s" % exc})},
+                    )
+                    continue
             claim_token = "atk_" + secrets.token_urlsafe(24)
             attempt_id = _new_id("att")
             _transitions.transition(

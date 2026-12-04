@@ -1443,8 +1443,21 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
                 owner_client_id=client_id, service_name=desired["service"])
         except ControlPlaneError as exc:
             raise MgmtSyncError("Managed Remote Service request dependency no longer resolves.") from exc
-        if row["ref_versions"] is not None and refs != json.loads(row["ref_versions"]):
-            raise MgmtSyncError("Managed Remote Service request dependency changed after review.")
+        if row["ref_versions"] is not None:
+            try:
+                from drlink_references import revalidate_at_use
+                kinds = {"service": "service_object", "client": "managed_host",
+                         "object": "network_object"}
+                stored = json.loads(row["ref_versions"])
+                snapshot = [
+                    {"kind": kinds[key], "id": value["id"],
+                     "row_version": value.get("version", value.get("row_version"))}
+                    for key, value in stored.items()
+                ]
+                revalidate_at_use(plane.conn, snapshot)
+            except (ControlPlaneError, KeyError, TypeError, ValueError) as exc:
+                raise MgmtSyncError(
+                    "Managed Remote Service request dependency changed after review.") from exc
         if (desired["enabled"] != enabled or target["service_object"]["id"] != want["service_object"]["id"]
                 or any(target.get(k) != want.get(k) for k in
                        ("target_mode", "target_host", "target_port", "destination_client_id"))):

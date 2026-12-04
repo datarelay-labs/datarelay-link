@@ -48,6 +48,7 @@ project usr/local/lib/drlink/frp_cli_final_commands.json 0644 lib/frp_cli_final_
 project usr/local/lib/drlink/drlink_control_db.py 0644 lib/drlink_control_db.py python
 project usr/local/lib/drlink/drlink_control_plane.py 0644 lib/drlink_control_plane.py python
 project usr/local/lib/drlink/drlink_transitions.py 0644 lib/drlink_transitions.py python
+project usr/local/lib/drlink/drlink_references.py 0644 lib/drlink_references.py python
 project usr/local/lib/drlink/drlink_control_cli.py 0644 lib/drlink_control_cli.py python
 project usr/local/lib/drlink/drlink_v24_bundle.py 0644 lib/drlink_v24_bundle.py python
 project usr/local/lib/drlink/drlink_v24_cli.py 0644 lib/drlink_v24_cli.py python
