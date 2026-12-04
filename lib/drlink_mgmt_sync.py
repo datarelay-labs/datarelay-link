@@ -1449,9 +1449,19 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
                 kinds = {"service": "service_object", "client": "managed_host",
                          "object": "network_object"}
                 stored = json.loads(row["ref_versions"])
+                if not isinstance(stored, dict) or set(stored) != set(refs):
+                    raise ValueError("reference key set changed")
+                for key, current in refs.items():
+                    value = stored[key]
+                    if (not isinstance(value, dict) or set(value) != {"id", "version"}
+                            or not isinstance(value["id"], str) or not value["id"]
+                            or isinstance(value["version"], bool)
+                            or not isinstance(value["version"], int) or value["version"] < 1
+                            or value != current):
+                        raise ValueError("reference identity or version changed")
                 snapshot = [
                     {"kind": kinds[key], "id": value["id"],
-                     "row_version": value.get("version", value.get("row_version"))}
+                     "row_version": value["version"]}
                     for key, value in stored.items()
                 ]
                 revalidate_at_use(plane.conn, snapshot)

@@ -67,23 +67,46 @@ class ServerEpochProtocol(unittest.TestCase):
             self.server, destination=desired["destination"], owner_client_id=MACHINE,
             service_name=desired["service"])
         context = {"id": queued["id"], "epoch": request["epoch"]}
-        self.assertEqual(mgmt._validate_managed_publication(
-            self.server, MACHINE, "central-https", "set", context,
-            target=target, enabled=True), queued["id"])
+        stored_row = self.server.conn.execute(
+            "SELECT ref_versions FROM managed_remote_service_requests WHERE id=?", (queued["id"],)
+        ).fetchone()
+        original_refs = stored_row[0]
+        with self.server.batch():
+            self.assertEqual(mgmt._validate_managed_publication(
+                self.server, MACHINE, "central-https", "set", context,
+                target=target, enabled=True), queued["id"])
+
+        for malformed in ("{}", "[]", '{"service":{"id":"https","version":true}}'):
+            with self.subTest(ref_versions=malformed):
+                self.server.conn.execute(
+                    "UPDATE managed_remote_service_requests SET ref_versions=? WHERE id=?",
+                    (malformed, queued["id"]))
+                self.server.conn.commit()
+                with self.server.batch():
+                    with self.assertRaisesRegex(mgmt.MgmtSyncError, "dependency changed"):
+                        mgmt._validate_managed_publication(
+                            self.server, MACHINE, "central-https", "set", context,
+                            target=target, enabled=True)
+        self.server.conn.execute(
+            "UPDATE managed_remote_service_requests SET ref_versions=? WHERE id=?",
+            (original_refs, queued["id"]))
+        self.server.conn.commit()
 
         self.server.conn.execute(
             "UPDATE service_objects SET row_version=row_version+1 WHERE name='https'")
         self.server.conn.commit()
-        with self.assertRaisesRegex(mgmt.MgmtSyncError, "dependency changed"):
-            mgmt._validate_managed_publication(
-                self.server, MACHINE, "central-https", "set", context,
-                target=target, enabled=True)
+        with self.server.batch():
+            with self.assertRaisesRegex(mgmt.MgmtSyncError, "dependency changed"):
+                mgmt._validate_managed_publication(
+                    self.server, MACHINE, "central-https", "set", context,
+                    target=target, enabled=True)
 
         v24.rotate_server_epoch(self.server)
-        with self.assertRaisesRegex(mgmt.MgmtSyncError, "old Server epoch"):
-            mgmt._validate_managed_publication(
-                self.server, MACHINE, "central-https", "set", context,
-                target=target, enabled=True)
+        with self.server.batch():
+            with self.assertRaisesRegex(mgmt.MgmtSyncError, "old Server epoch"):
+                mgmt._validate_managed_publication(
+                    self.server, MACHINE, "central-https", "set", context,
+                    target=target, enabled=True)
 
     def test_epoch_is_stable_until_a_restore_rotates_it(self):
         first = v24.current_server_epoch(self.server)
