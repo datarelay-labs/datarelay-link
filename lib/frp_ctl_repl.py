@@ -239,8 +239,9 @@ class LineEditor:
 def _looks_secret(grammar, line):
     try:
         return grammar.looks_secret(line)
-    except Exception:
-        return False
+    except Exception as exc:
+        _LOG.debug("secret history classification unavailable (%s)", type(exc).__name__)
+        return True
 
 
 # Set/unset resources are taken from the canonical command catalog so newly

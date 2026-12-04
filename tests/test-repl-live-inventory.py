@@ -42,6 +42,13 @@ class ReplLiveInventoryTests(unittest.TestCase):
         }
         self.editor = REPL.LineEditor(self.payload)
 
+    def test_secret_classifier_failure_keeps_input_out_of_history(self):
+        class BrokenGrammar:
+            def looks_secret(self, _line):
+                raise RuntimeError("injected grammar failure")
+
+        self.assertTrue(REPL._looks_secret(BrokenGrammar(), "set token secret-value"))
+
     def _cands(self, line: str):
         trailing = bool(line) and line[-1:] in " \t"
         return self.editor.grammar.completion_candidates(
