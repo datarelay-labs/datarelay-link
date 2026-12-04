@@ -377,6 +377,44 @@ class TransitionWriter(unittest.TestCase):
                 t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
                              frm="FAILED", frm_reason="ACTIVATION_PENDING", to="APPLIED")
 
+    def test_ai_job_transition_requires_registered_edge_and_claim_owner(self):
+        import sqlite3
+        import drlink_transitions as t
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE ai_jobs (id TEXT PRIMARY KEY, status TEXT, client_id TEXT, "
+                     "claim_token TEXT, updated_at TEXT, result_json TEXT)")
+        conn.execute("INSERT INTO ai_jobs VALUES ('j1','running','agent-a','claim-a',NULL,NULL)")
+        conn.commit()
+        conn.execute("BEGIN")
+        with self.assertRaises(t.TransitionLost):
+            t.transition(conn, "ai_jobs", "j1", frm="running", to="done",
+                         owner_id="agent-b", expected_claim_token="claim-b",
+                         updates={"result_json": "{}"})
+        conn.rollback()
+        conn.execute("BEGIN")
+        with self.assertRaises(t.IllegalTransition):
+            t.transition(conn, "ai_jobs", "j1", frm="running", to="queued", owner_id="agent-a")
+        conn.rollback()
+        conn.execute("BEGIN")
+        t.transition(conn, "ai_jobs", "j1", frm="running", to="done",
+                     owner_id="agent-a", expected_claim_token="claim-a",
+                     updates={"result_json": "{}", "updated_at": "now"})
+        conn.commit()
+        self.assertEqual(conn.execute("SELECT status, result_json FROM ai_jobs WHERE id='j1'").fetchone(),
+                         ("done", "{}"))
+
+    def test_ai_job_transition_rejects_unregistered_assignment(self):
+        import sqlite3
+        import drlink_transitions as t
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE ai_jobs (id TEXT PRIMARY KEY, status TEXT)")
+        conn.execute("INSERT INTO ai_jobs VALUES ('j1','queued')")
+        conn.commit()
+        conn.execute("BEGIN")
+        with self.assertRaises(t.IllegalTransition):
+            t.transition(conn, "ai_jobs", "j1", frm="queued", to="running",
+                         updates={"client_id": "agent-a"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,10 +39,36 @@ RECEIPT_EDGES = frozenset({
 EDGES = {
     "managed_remote_service_requests": REQUEST_EDGES,
     "agent_remote_service_request_receipts": RECEIPT_EDGES,
+    # Queue jobs are owned by the claiming client while running. Keep these
+    # edges explicit: terminal states never return to the runnable queue.
+    "ai_jobs": frozenset({
+        ("queued", "*", "running"),
+        ("queued", "*", "expired"),
+        ("queued", "*", "cancelled"),
+        ("queued", "*", "failed"),
+        ("queued", "*", "denied"),
+        ("running", "*", "done"),
+        ("running", "*", "failed"),
+        ("running", "*", "cancelled"),
+        ("running", "*", "expired"),
+        ("running", "*", "timeout"),
+        ("running", "*", "recovery_required"),
+    }),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs"})
+
+# Additional assignments are deliberately table-specific. Callers cannot use
+# the transition writer to update arbitrary columns while claiming an edge.
+TRANSITION_COLUMNS = {
+    "managed_remote_service_requests": frozenset(),
+    "agent_remote_service_request_receipts": frozenset(),
+    "ai_jobs": frozenset({
+        "updated_at", "result_json", "claim_token", "attempt_id", "claimed_at",
+        "queue_ms", "run_ms", "total_ms",
+    }),
+}
 
 
 def is_legal(table: str, frm: str, frm_reason: Optional[str], to: str) -> bool:
@@ -52,7 +78,9 @@ def is_legal(table: str, frm: str, frm_reason: Optional[str], to: str) -> bool:
 
 def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, to: str,
                reason: str = "", frm_reason: Optional[str] = None,
-               client_id: Optional[str] = None, completed_at: Optional[str] = None) -> None:
+               client_id: Optional[str] = None, completed_at: Optional[str] = None,
+               owner_id: Optional[str] = None, expected_claim_token: Optional[str] = None,
+               updates: Optional[dict] = None) -> None:
     """Move one row from `frm` to `to`; raise unless exactly that row was in `frm`."""
     if not conn.in_transaction:
         raise IllegalTransition("State transition requires a caller-owned write transaction.")
@@ -63,7 +91,14 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
         raise IllegalTransition(
             "%s: %s%s -> %s is not a legal transition." % (
                 table, frm, "/" + frm_reason if frm_reason else "", to))
-    if table in NO_COMPLETED_AT:
+    extra = dict(updates or {})
+    if not set(extra).issubset(TRANSITION_COLUMNS[table]):
+        raise IllegalTransition("Unregistered transition columns for %s." % table)
+    if table == "ai_jobs":
+        assignments = ["status=?"] + ["%s=?" % col for col in sorted(extra)]
+        sql = "UPDATE ai_jobs SET %s WHERE id=? AND status=?" % ", ".join(assignments)
+        params = [to] + [extra[col] for col in sorted(extra)] + [row_id, frm]
+    elif table in NO_COMPLETED_AT:
         sql = "UPDATE %s SET status=?, reason=? WHERE id=? AND status=?" % table
         params = [to, reason, row_id, frm]
     else:
@@ -75,6 +110,16 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
     if client_id is not None:
         sql += " AND client_id=?"
         params.append(client_id)
+    if owner_id is not None:
+        if table != "ai_jobs":
+            raise IllegalTransition("Owner binding is not registered for %s." % table)
+        sql += " AND client_id=?"
+        params.append(owner_id)
+    if expected_claim_token is not None:
+        if table != "ai_jobs":
+            raise IllegalTransition("Claim ownership is not registered for %s." % table)
+        sql += " AND claim_token=?"
+        params.append(expected_claim_token)
     if conn.execute(sql, params).rowcount != 1:
         raise TransitionLost(
             "%s %s was not %s any more; no change was recorded." % (table, row_id, frm))

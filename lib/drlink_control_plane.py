@@ -5687,12 +5687,14 @@ class ControlPlane:
         return job_id
 
     def _terminalize_expired_queued_ai_jobs(self, *, client_id: str, now: str) -> None:
-        self.conn.execute(
-            "UPDATE ai_jobs SET status = 'expired', updated_at = ? "
-            "WHERE status = 'queued' AND client_id = ? "
-            "AND deadline_at IS NOT NULL AND deadline_at <= ?",
-            (now, client_id, now),
-        )
+        rows = self.conn.execute(
+            "SELECT id FROM ai_jobs WHERE status = 'queued' AND client_id = ? "
+            "AND deadline_at IS NOT NULL AND deadline_at <= ?", (client_id, now)
+        ).fetchall()
+        for row in rows:
+            _transitions.transition(
+                self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                owner_id=client_id, updates={"updated_at": now})
 
     def _fail_closed_stale_running_ai_jobs(self, *, client_id: str, now: str) -> None:
         rows = list(
@@ -5709,11 +5711,15 @@ class ControlPlane:
                 if capability in AI_MUTATING_CAPABILITIES
                 else "expired"
             )
-            self.conn.execute(
-                "UPDATE ai_jobs SET status = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'running'",
-                (terminal, now, row["id"]),
-            )
+            claim = self.conn.execute(
+                "SELECT claim_token FROM ai_jobs WHERE id=? AND status='running' AND client_id=?",
+                (row["id"], client_id)).fetchone()
+            if claim is None:
+                continue
+            _transitions.transition(
+                self.conn, "ai_jobs", row["id"], frm="running", to=terminal,
+                owner_id=client_id, expected_claim_token=claim["claim_token"],
+                updates={"updated_at": now})
 
     def _managed_host_admitted(self, client) -> bool:
         """Trusted, not retired, and the persisted transport flag is up.
@@ -5873,6 +5879,10 @@ class ControlPlane:
         self.commit_if_autonomous()
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
+        with self.batch():
+            return self._claim_ai_jobs_in_batch(client_id, limit)
+
+    def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
         ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
         self.refresh_managed_host_liveness(client_id)
@@ -5896,45 +5906,47 @@ class ControlPlane:
             payload = json.loads(row["payload_json"] or "{}")
             if _ai_job_deadline_passed(row["deadline_at"], now_iso=now):
                 # Not caught by the SQL comparison above when the stored deadline is unreadable.
-                self.conn.execute(
-                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
-                    "WHERE id = ? AND status = 'queued'",
-                    (now, json.dumps({"error": "AI job deadline passed before execution"}), row["id"]),
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                    owner_id=client_id,
+                    updates={"updated_at": now,
+                             "result_json": json.dumps({"error": "AI job deadline passed before execution"})},
                 )
                 continue
             lapse = self._queued_ai_job_authorization_lapse(row, payload)
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
                 # expired, or the AI Identity was disabled): fail closed, never start it.
-                self.conn.execute(
-                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
-                    "WHERE id = ? AND status = 'queued'",
-                    (now, json.dumps({"error": "AI Access no longer authorizes this job: %s" % lapse}), row["id"]),
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                    owner_id=client_id,
+                    updates={"updated_at": now,
+                             "result_json": json.dumps({"error": "AI Access no longer authorizes this job: %s" % lapse})},
                 )
                 continue
             valid_until = payload.get("authz_valid_until")
             if valid_until and _rule_expiry.is_expired(valid_until):
                 # The Rule that admitted this job lapsed while it waited: fail closed,
                 # never start it. Jobs that already started are not touched here.
-                cur = self.conn.execute(
-                    "UPDATE ai_jobs SET status = 'expired', updated_at = ?, result_json = ? "
-                    "WHERE id = ? AND status = 'queued'",
-                    (now, json.dumps({"error": "AI Access Rule expired before execution"}), row["id"]),
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                    owner_id=client_id,
+                    updates={"updated_at": now,
+                             "result_json": json.dumps({"error": "AI Access Rule expired before execution"})},
                 )
-                if cur.rowcount == 1:
-                    # One audit event per distinct expiry instant, not per queued job.
-                    self.record_rule_expiry_observed("ai-access", "queued-ai-jobs", valid_until, commit=False)
+                # One audit event per distinct expiry instant, not per queued job.
+                self.record_rule_expiry_observed("ai-access", "queued-ai-jobs", valid_until, commit=False)
                 continue
             claim_token = "atk_" + secrets.token_urlsafe(24)
             attempt_id = _new_id("att")
-            self.conn.execute(
-                "UPDATE ai_jobs SET status = 'running', claim_token = ?, attempt_id = ?, "
-                "claimed_at = ?, updated_at = ?, queue_ms = MAX(0, ? - enqueued_ms) "
-                "WHERE id = ? AND status = 'queued'",
-                (claim_token, attempt_id, now, now, _epoch_ms(), row["id"]),
+            _transitions.transition(
+                self.conn, "ai_jobs", row["id"], frm="queued", to="running",
+                owner_id=client_id,
+                updates={"claim_token": claim_token, "attempt_id": attempt_id,
+                         "claimed_at": now, "updated_at": now,
+                         "queue_ms": max(0, _epoch_ms() - int(row["enqueued_ms"] or 0))},
             )
-            if self.conn.execute("SELECT changes()").fetchone()[0]:
-                claimed.append(
+            claimed.append(
                     {
                         "id": row["id"],
                         "capability": row["capability"],
