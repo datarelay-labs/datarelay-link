@@ -18,14 +18,22 @@
 
 ## Validation
 
-Validation results are recorded here only after they are observed on the final committed source candidate. None of the prior-candidate phase evidence is promoted to this head.
+Observed on the committed source tree `4e838339` (the later `65fb2913` commit only adds checksum entries for the newly tracked helper and this log):
+
+- `tests/test-v24-ai-claim-revalidation.py`: 22/22; includes row-version races, reference-field edits, malformed references, deadline/expiry behavior, and legacy internal queue compatibility.
+- `tests/test-ai-access-eval-equivalence.py`: 3/3; the public evaluator keeps its existing result shape.
+- AI reference integrity: 11/11, including nested Network Group ownership; Service Policy: 8/8; network/remote references: 5/5; delete serialization: 1/1; central queue: 29/29.
+- Structure lint: 13/13 plus 10/10; strict structure scan S1–S7 all zero; retro-detection manifest 34/34 valid.
+- `tests/run-fast-pr.sh` reached the final derived artifact closure check. All preceding tests passed; its first closure attempt found SHA256SUMS omitted the two new tracked files because checksums were generated before they were staged. After the checksum-only follow-up commit, `tests/test-change-closure-artifacts.sh` passed on exact HEAD `65fb2913`: bundle parity, SHA256SUMS parity, release manifest provenance, and release artifact ordering.
+- `python3 scripts/build-bundles.py`, `scripts/update-sha256sums.sh`, `scripts/verify-sha256sums.sh`, Python compile, shell syntax, and `git diff --check` passed.
+- Platform-specific Apple Silicon runtime qualification was skipped by the host guard. Native Claude/ChatGPT UI E2E reports `NOT_RUN`; the frozen candidate's owner E2E remains separate and untouched. No PASS is claimed for those runs.
 
 ## Exact residual IDs
 
-- Original baseline IDs: pending final exact-head ledger audit.
-- Phase 3 IDs: pending final deterministic validation.
-- Native ChatGPT/Claude UI E2E, macOS runtime qualification, and owner's frozen-candidate E2E are outside this Phase 3 execution and are not claimed as PASS.
+- Original baseline IDs: none reopened (244/244 remain in the ledger; counts S1=35, S2=91, S3=10, S4=0, S5=17, S6=91, S7=0).
+- Phase 3 IDs: none residual; `REF-TYPED-SNAPSHOT`, `REF-DELETION-INVENTORY`, and `AI-QUEUE-USE-REVALIDATION` have focused behavioral regressions and current source evidence.
+- Native ChatGPT/Claude UI E2E, macOS runtime qualification, and owner's frozen-candidate E2E are residual external qualifications and are not claimed as PASS.
 
 ## Next action
 
-Finish affected deterministic validation, verify all 244 ledger rows and derived artifact closure, commit and push the feature branch through the existing draft PR #339 coordination path, then verify the exact remote SHA and CI state. No merge or release is authorized.
+Push the verified feature branch through existing draft PR #339 coordination, then verify the exact remote SHA and CI state. No merge or release is authorized.
