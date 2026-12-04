@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -39,6 +40,22 @@ class RetroDetectionReportTests(unittest.TestCase):
         self.assertEqual(retro_detect.classify_failure(result, "ASSERT: stale group reference accepted"),
                          "INVARIANT")
         self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
+
+    def test_committed_manifest_selectors_exist(self):
+        defects = json.loads((ROOT / ".engineering" / "retro-detection.json").read_text())["defects"]
+        self.assertEqual(retro_detect.verify_manifest(defects), [])
+
+    def test_manifest_rejects_removed_or_renamed_selector_locally(self):
+        path = "tests/test-retro-detect-report.py"
+        fix = retro_detect.git("rev-parse", "HEAD").strip()
+        defects = [{
+            "id": "LOCAL-SELECTOR-GUARD", "fix": fix, "class": "C3",
+            "tests": [path], "selectors": {path: ["RetroDetectionReportTests.test_renamed_away"]},
+            "expect": "FAIL: invariant-specific marker",
+        }]
+        problems = retro_detect.verify_manifest(defects)
+        self.assertTrue(any("selected verifier" in problem and "missing at HEAD" in problem
+                            for problem in problems), problems)
 
 
 if __name__ == "__main__":

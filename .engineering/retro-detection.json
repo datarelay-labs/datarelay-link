@@ -69,7 +69,7 @@
      "ClaimRevalidation.test_denial_reason_is_recorded_on_the_job",
      "ClaimRevalidation.test_already_running_job_is_not_touched_by_a_later_revocation",
      "ClaimRevalidation.test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path",
-     "ClaimRevalidation.test_permanent_rule_for_the_same_path_keeps_the_job_admissible",
+     "ClaimRevalidation.test_equivalent_replacement_rule_does_not_rescue_a_queued_job",
      "ClaimRevalidation.test_blank_stored_expiry_is_expired",
      "ClaimRevalidation.test_null_stored_expiry_is_permanent",
      "ClaimRevalidation.test_blank_expiry_rule_does_not_authorize",
