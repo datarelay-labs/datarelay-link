@@ -17,7 +17,7 @@
 ## Validation
 
 - The initial HTTP-fixture attempt was denied at the loopback bind before test assertions. The same affected suites were rerun via the normal scoped loopback approval.
-- `python3 -m py_compile tests/test-ai-access-mcp-e2e.py tests/test-mcp-managed-host-jobs.py`, `git diff --check`, `tests/test-change-closure-artifacts.sh`, and `scripts/verify-sha256sums.sh` passed at source HEAD `1365c913`; artifact check reported derived bundle parity, checksum parity (956 files), manifest provenance, and artifact ordering PASS. The closure script's temporary Git worktree required the normal Git-metadata approval.
+- `python3 -m py_compile tests/test-ai-access-mcp-e2e.py`, `tests/test-mcp-managed-host-jobs.py`, and `git diff --check` passed. Artifact closure at `1365c913` passed bundle/checksum parity, manifest provenance, and artifact ordering. After the phase report was added, exact committed-HEAD closure at `0e071efa` caught a stale `SHA256SUMS` entry for the newly tracked report; the checksum was regenerated, and `scripts/verify-sha256sums.sh` passed. The final exact-HEAD artifact closure must be rerun after the checksum-fix commit. The closure script's temporary Git worktree required the normal Git-metadata approval.
 - Exact-head GitHub CI for `f5f30feb6814e15d98d8bedab83ffd112046bef3` was queried after push but returned no workflow runs at that time. Exact-head CI remains pending and is not claimed PASS.
 
 ## Exact residuals and next action
