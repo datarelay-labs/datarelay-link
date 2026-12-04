@@ -86,34 +86,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=fixed_tcp",
-   "line": 589,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 784,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 813,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 818,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=?",
@@ -370,13 +342,6 @@
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
    "line": 1301,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 594,
    "rule": "S5",
    "step": "2/3"
   },

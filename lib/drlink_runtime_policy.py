@@ -586,12 +586,12 @@ def authorize_fixed_tcp(
         hostname = vals[0]
         if str(row["dest_host"] or "").strip() != hostname:
             try:
-                plane.conn.execute(
-                    "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, "
-                    "updated_at = ? WHERE id = ?",
-                    (hostname, utc_now_iso(), row["id"]),
-                )
-                plane.conn.commit()
+                with plane.batch():
+                    plane.conn.execute(
+                        "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, "
+                        "updated_at = ? WHERE id = ?",
+                        (hostname, utc_now_iso(), row["id"]),
+                    )
             except Exception:
                 pass
     result["hostname"] = hostname
@@ -781,22 +781,22 @@ def sync_enrolled_client(
             ).fetchone()
             if meta is None:
                 pub_enabled = bool(pub["enabled"])
-                plane.conn.execute(
-                    "INSERT INTO remote_service_meta"
-                    "(service_id, status, pool_class, service_object_id, destination_name, destination_client_id, "
-                    "pending_allocation, delete_pending, reason) "
-                    "VALUES (?, ?, 'normal', ?, ?, ?, ?, 0, ?)",
-                    (
-                        pub["id"],
-                        "DISABLED" if not pub_enabled else "DEGRADED",
-                        service_object['id'],
-                        target_object or 'this-host',
-                        None if target_object else client_id,
-                        0 if pub["public_port"] is not None else 1,
-                        "" if not pub_enabled else "Runtime activation pending.",
-                    ),
-                )
-                plane.commit_if_autonomous()
+                with plane.batch():
+                    plane.conn.execute(
+                        "INSERT INTO remote_service_meta"
+                        "(service_id, status, pool_class, service_object_id, destination_name, destination_client_id, "
+                        "pending_allocation, delete_pending, reason) "
+                        "VALUES (?, ?, 'normal', ?, ?, ?, ?, 0, ?)",
+                        (
+                            pub["id"],
+                            "DISABLED" if not pub_enabled else "DEGRADED",
+                            service_object['id'],
+                            target_object or 'this-host',
+                            None if target_object else client_id,
+                            0 if pub["public_port"] is not None else 1,
+                            "" if not pub_enabled else "Runtime activation pending.",
+                        ),
+                    )
             elif target_object:
                 # Preserve the original endpoint and only migrate a verified
                 # enrollment self alias, never an operator-selected target.
@@ -810,15 +810,15 @@ def sync_enrolled_client(
                     and int(pub["target_port"] or 0) == int(local_port)
                 )
                 if originally_self and exact_signed_target:
-                    plane.conn.execute(
-                        "UPDATE remote_service_meta SET destination_name=?, destination_client_id=NULL, "
-                        "runtime_verified=0, status=?, reason=? WHERE service_id=?",
-                        (target_object, "DEGRADED" if pub["enabled"] else "DISABLED",
-                         "Runtime activation pending." if pub["enabled"] else "", pub["id"]))
-                    plane.conn.execute(
-                        "UPDATE published_services SET target_mode='routed', updated_at=? WHERE id=?",
-                        (utc_now_iso(), pub["id"]))
-                    plane.commit_if_autonomous()
+                    with plane.batch():
+                        plane.conn.execute(
+                            "UPDATE remote_service_meta SET destination_name=?, destination_client_id=NULL, "
+                            "runtime_verified=0, status=?, reason=? WHERE service_id=?",
+                            (target_object, "DEGRADED" if pub["enabled"] else "DISABLED",
+                             "Runtime activation pending." if pub["enabled"] else "", pub["id"]))
+                        plane.conn.execute(
+                            "UPDATE published_services SET target_mode='routed', updated_at=? WHERE id=?",
+                            (utc_now_iso(), pub["id"]))
     # Only the authenticated enrollment hook extends an already operator-
     # approved OAuth owner's scope. Other identities gain no implicit access.
     from drlink_v24 import enroll_managed_host_in_owner_mcp_access
