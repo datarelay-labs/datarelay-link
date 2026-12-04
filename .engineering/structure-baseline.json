@@ -8,35 +8,6 @@
    "F-17/18"
   ]
  },
- "entries": {
-  "S1:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 10087,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 10214,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:set_remote_service_agent.write_all:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 9145,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:set_remote_service_agent:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 9431,
-   "rule": "S1",
-   "step": "2/3"
-  }
- },
+ "entries": {},
  "phase": "ratchet"
 }

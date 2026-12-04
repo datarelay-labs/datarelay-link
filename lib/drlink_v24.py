@@ -9137,24 +9137,28 @@ def set_remote_service_agent(
                     ),
                 )
             if reconcile_existing and (not server_reachable or live_mgmt):
-                # Batch _mutate may have no transaction. Compare-and-update
-                # in one SQLite statement so a commit after the final SELECT
-                # cannot replay stale intent. Never roll back prior batch work.
-                # ControlPlane connections autocommit unless an outer
-                # transaction is already open; that transaction stays intact.
-                updated = plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET destination=?, destination_client_id=?, "
-                    "service_object=?, enabled=?, status=?, endpoint_host=?, endpoint_port=?, "
-                    "pending_allocation=?, delete_pending=0, pool_class=?, reason=?, updated_at=?, "
-                    "runtime_verified=?, enrollment_seed=0 WHERE name=? COLLATE NOCASE AND "
-                    + " AND ".join(field + " IS ?" for field in intent_fields)
-                    + (" AND runtime_verified=1 AND status='HEALTHY'" if keep_verified else ""),
-                    (dest_token, destination_client_id, svc_name, 1 if en else 0,
-                     status if en else "DISABLED", endpoint_host, endpoint_port,
-                     pending, pool_class, reason, now, 1 if keep_verified else 0, name)
-                    + tuple(_row_get(existing, field) for field in intent_fields),
-                ).rowcount
-                if not updated:
+                expected = {field: _row_get(existing, field) for field in intent_fields}
+                if keep_verified:
+                    expected.update({"status": "HEALTHY", "runtime_verified": 1})
+                changed = _transition_agent_remote_service(
+                    plane_db, name, status if en else "DISABLED", reason,
+                    expected=expected,
+                    updates={
+                        "destination": dest_token,
+                        "destination_client_id": destination_client_id,
+                        "service_object": svc_name,
+                        "enabled": 1 if en else 0,
+                        "endpoint_host": endpoint_host,
+                        "endpoint_port": endpoint_port,
+                        "pending_allocation": pending,
+                        "delete_pending": 0,
+                        "pool_class": pool_class,
+                        "updated_at": now,
+                        "runtime_verified": 1 if keep_verified else 0,
+                        "enrollment_seed": 0,
+                    },
+                )
+                if not changed:
                     raise StaleReconciliation("Remote Service changed during synchronization")
             else:
                 plane_db.conn.execute(
@@ -9427,12 +9431,13 @@ def set_remote_service_agent(
             if existing is None and live_mgmt:
                 report = reconcile_agent_mgmt_side_effects(plane_db, root=root)
                 if report.get("ok"):
-                    with plane_db.batch():
-                        plane_db.conn.execute(
-                            "UPDATE agent_remote_services SET endpoint_port = NULL, pending_allocation = 1, "
-                            "status = 'DEGRADED', reason = ?, updated_at = ? WHERE name = ?",
-                            (reason, utc_now_iso(), name),
-                        )
+                    changed = _transition_agent_remote_service(
+                        plane_db, name, "DEGRADED", reason,
+                        updates={"endpoint_port": None, "pending_allocation": 1,
+                                 "runtime_verified": 0, "updated_at": utc_now_iso()},
+                    )
+                    if not changed:
+                        raise StaleReconciliation("New Remote Service disappeared during compensation")
                     endpoint_port = None
                     pending = 1
                 else:
@@ -10084,10 +10089,15 @@ def project_enrolled_services_into_agent_catalog(
             status = 'DEGRADED' if existing['enabled'] else 'DISABLED'
             reason = 'Runtime activation pending.' if existing['enabled'] else ''
             with plane_db.batch():
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
-                    "runtime_verified=0, status=?, reason=?, updated_at=? WHERE name=? COLLATE NOCASE",
-                    (target_object, status, reason, now, name))
+                _transitions.transition(
+                    plane_db.conn, "agent_remote_services", name,
+                    frm=str(existing["status"] or "").upper(),
+                    frm_reason=str(existing["reason"] or ""),
+                    to=status, reason=reason,
+                    updates={"destination": target_object,
+                             "destination_client_id": None,
+                             "runtime_verified": 0, "updated_at": now},
+                )
             wrote = True
             results.append({'seeded': False, 'repaired': True, 'view': {
                 'name': name, 'destination': target_object, 'status': status, 'reason': reason,
@@ -10211,12 +10221,23 @@ def repair_enrolled_lan_seed_destinations(
         except (TypeError, ValueError):
             continue
         with plane_db.batch():
-            plane_db.conn.execute(
-                "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
-                "status='DEGRADED', runtime_verified=0, reason=?, updated_at=? "
-                "WHERE name=? AND enrollment_seed=1",
-                (target, "Reverify routed bootstrap target against Server catalog.",
-                 utc_now_iso(), name),
+            current = plane_db.conn.execute(
+                "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+            if current is None or any(
+                current[key] != row[key]
+                for key in ("destination", "destination_client_id", "status", "reason",
+                            "endpoint_port", "service_object", "enrollment_seed", "delete_pending")
+            ):
+                continue
+            _transitions.transition(
+                plane_db.conn, "agent_remote_services", name,
+                frm=str(current["status"] or "").upper(),
+                frm_reason=str(current["reason"] or ""),
+                to="DEGRADED", reason="Reverify routed bootstrap target against Server catalog.",
+                updates={"destination": target, "destination_client_id": None,
+                         "runtime_verified": 0, "updated_at": utc_now_iso()},
             )
         changed += 1
     if changed:
