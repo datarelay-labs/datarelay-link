@@ -830,6 +830,7 @@ def post_restore_reconcile(
         sys.path.insert(0, lib_dir)
     try:
         from drlink_control_plane import ControlPlane
+        import drlink_transitions as transitions
         from drlink_upgrade_reconcile import (
             MgmtIdentityError,
             load_forensic_client_inventory,

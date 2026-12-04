@@ -132,7 +132,9 @@ def references_of(conn: sqlite3.Connection, kind: str, identity: str) -> list[di
             ("policy_rule", "SELECT r.id,r.row_version FROM rule_service_refs x JOIN policy_rules r ON r.id=x.rule_id WHERE x.ref_kind='service_group' AND x.ref_id=?"),
         ),
         "managed_host": (
-            ("remote_service", "SELECT s.id,s.row_version FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE m.destination_client_id=? AND s.released=0"),
+            # A host's own services are retired atomically with that host. Only
+            # services owned by another host are incoming dependencies.
+            ("remote_service", "SELECT s.id,s.row_version FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE m.destination_client_id=? AND s.released=0 AND s.client_id != m.destination_client_id"),
         ),
         "client_group": (
             ("legacy_ai_access_rule", "SELECT r.id,r.row_version FROM ai_rule_targets t JOIN ai_access_rules r ON r.id=t.rule_id WHERE t.target_kind='client-group' AND t.target_id=?"),

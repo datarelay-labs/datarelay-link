@@ -273,3 +273,49 @@ These requirements extend the original 244 structural findings; they do not repl
 | `REF-TYPED-SNAPSHOT` | AI jobs, Remote Service requests, shared policy references | CLOSED | Capture only allowlisted typed immutable IDs and positive row versions; reject unknown/malformed/missing identities | AI claim revalidation; managed-host reference safety; reference deletion race suites | 04d0b564 | AI claim 24/24, managed-host safety 14/14, service-reference/delete suites 14/14; Rule reference/expiry/path edits, initial policy mode, and Managed Host endpoint rename advance versions |
 | `REF-DELETION-INVENTORY` | Network Objects/Groups, Service Objects/Groups, Permission Objects/Groups, AI Identities, Managed Hosts, Client Groups | CLOSED | Enumerate incoming dependencies by typed owner IDs and repeat fail-closed integrity checks in the write transaction; preserve existing operator-specific reference listings | AI access reference integrity; service policy consistency; network object remote references; reference deletion serialization; client-group AI reference test | 4e838339 | AI reference integrity 11/11 including nested groups, Service Policy 8/8, network references 5/5, delete serialization 1/1; managed-host safety 14/14 |
 | `AI-QUEUE-USE-REVALIDATION` | AI jobs / delayed operations | CLOSED | At claim, re-evaluate current policy and expiry, then compare captured row versions before the queued→running transition in the same transaction | `tests/test-v24-ai-claim-revalidation.py`; central queue operation state | 04d0b564 | AI claim/revalidation 24/24 and central queue 29/29; malformed/stale references fail closed, old Bridge payloads retain current-policy compatibility, direct internal queue calls retain their legacy contract |
+
+## Phase 6 integrated continuation ledger (2026-12-04)
+
+These rows extend (and do not replace) all 244 original baseline rows above. Each roadmap ID remains individually tracked. Exact commit/evidence fields are updated on each coherent commit; external and live-host acceptance stays NOT_RUN until actually executed with owner-provided scope.
+
+| ID | Domain | Disposition | Required invariant | Tests / evidence | Commit | Evidence |
+|---|---|---|---|---|---|---|
+| A1 | MCP OAuth error handling | OPEN | Malformed Basic auth returns controlled OAuth error, no credential logging; refresh test seam is correctly scoped | HTTP negative tests pending | — | — |
+| A2 | Shared transaction primitive | OPEN | Nested writer rollback is isolated; outer transaction ownership and schema DDL behavior are explicit | nested/fault + schema boundary regressions pending | — | — |
+| A3 | Structural analyzer | OPEN | SQL status writes/COMMIT and exception swallowing are detected; test-seam dispositions are explicit and behavior-proven | analyzer AST regressions pending | — | — |
+| A4 | Evidence provenance | OPEN | Implementation commit and verifier commit are distinct and source-file bindings are accurate for all 244 rows | provenance audit pending | — | — |
+| A5 | Retro verifier | OPEN | Every verifier exists and current-HEAD RED/GREEN evidence is invariant-specific | retro runner + verifier audit pending | — | — |
+| A6 | ControlPlane nested mutation | OPEN | Each mutation is atomic inside a batch and revision/audit state agrees with effects | permission-group partial write regression pending | — | — |
+| A7 | AI queue reference parsing | OPEN | Corrupt/current snapshots reject per record without blocking healthy jobs or downgrading auth context | corrupted payload/reference matrix pending | — | — |
+| A8 | AI policy dependency closure | OPEN | Permission-group member dependencies are captured and revalidated transitively | equivalent/effective member edits pending | — | — |
+| A9 | AI rule decision identity | OPEN | Admission retains the winning rule identity/version and requires a fresh admission after replacement | rule replacement regression pending | — | — |
+| A10 | Managed publication references | OPEN | Stored dependency key/ID/version set is exact; only explicit legacy NULL is accepted | malformed and changed snapshot cases pending | — | — |
+| A11 | Restore lifecycle | FIXED_PENDING_COMMIT | Restore and rollback share the scoped transition registry binding | `python3 tests/test-v24-restore-client-inventory.py` RED 7/17; after import fix GREEN 17/17 | — | Current worktree |
+| A12 | Managed Host retirement | FIXED_PENDING_COMMIT | Retirement imports shared reference guard and blocks foreign dependents | `python3 tests/test-v24-managed-host-retirement.py` RED 10/12; after import fix exposed A14; current after A14 fix GREEN 12/12 | — | Current worktree |
+| A13 | Enrollment retention display | OPEN | Configured retention is reported accurately; unreadable configuration is explicit, not replaced silently | non-default CLI fixture pending | — | — |
+| A14 | Managed Host self-target dependency | FIXED_PENDING_COMMIT | Same-host services retire atomically; cross-host incoming services continue to block retirement | `tests/test-v24-managed-host-retirement.py` covers same-host cleanup, foreign port ownership, and retirement; GREEN 12/12 | — | Current worktree |
+| A15 | Schema migration boundaries | OPEN | Migration DDL cannot implicitly commit caller-owned transactions; autonomous boundary is explicit | three schema sentinel rollback regressions pending | — | — |
+| MHJ-0 | Managed Host long jobs | OPEN | Existing sync exec contract preserved; capability negotiation and bounded async start added | acceptance pending | — | — |
+| MHJ-1 | Managed Host long jobs | OPEN | Polling exposes bounded output cursors, input/EOF, and negotiated PTY only | acceptance pending | — | — |
+| MHJ-2 | Managed Host long jobs | OPEN | Durable Agent supervision, idempotent claim/start, lease and restart recovery never duplicate mutations | acceptance pending | — | — |
+| MHJ-3 | Managed Host long jobs | OPEN | Current identity, host, account, job ownership and authorization are revalidated throughout execution | acceptance pending | — | — |
+| MHJ-4 | Managed Host long jobs | OPEN | Quotas, distinct deadlines, TTL, cancellation/process-tree cleanup and UNKNOWN outcomes are bounded | acceptance pending | — | — |
+| MHJ-5 | Managed Host long jobs | OPEN | Disconnect/reconnect, Agent restart, 10/29/31/60/300s output, concurrency, four-client applicability and platform evidence are recorded | deterministic platform suites pending; real-host/native-Mac NOT_RUN | — | — |
+| HSI-0 | HTTPS service isolation | OPEN | Two isolated backends reproduce cookie collision and independent sessions in one browser profile | loopback/browser reproduction pending | — | — |
+| HSI-1 | HTTPS service isolation | OPEN | Unique service FQDN publication and optional shared-443 SNI routing preserve port mode, TLS semantics, fail-closed routing and no global cookie rewriting | implementation/negative tests pending | — | — |
+| HSI-2 | HTTPS service lifecycle | OPEN | Hostnames participate in uniqueness, CAS, references, audit, enrollment, restore/rollback and CLI/API display | lifecycle tests pending | — | — |
+| HSI-3 | HTTPS browser acceptance | OPEN | One browser profile proves independent sessions, routing negatives, parent-domain limits and WebSocket on loopback only | real browser acceptance pending | — | — |
+| HSI-4 | HTTPS service isolation | OPEN | Docs, exact-HEAD regressions/CI and independent audit disposition are complete | pending | — | — |
+| PKG-0 | Package distribution | OPEN | Every first/third-party Server/Agent install, upgrade, rollback and Zero-Touch fetch path is inventoried by OS | inventory pending | — | — |
+| PKG-1 | Package distribution | OPEN | Immutable versioned R2 objects bind manifest, SHA-256 and size; HTTPS, fail-closed, range-safe; no silent GitHub fallback | implementation/tests pending | — | — |
+| PKG-2 | Package distribution | OPEN | CI uploads are secret-safe, fork-safe, least privilege, immutable and verified before channel promotion | workflow implementation pending; no secrets present | — | — |
+| PKG-3 | Package distribution | OPEN | Bootstrap, Zero-Touch, upgrade, rollback and pinned third-party artifacts use configurable R2 across Linux/Windows/macOS | implementation/platform tests pending | — | — |
+| PKG-4 | Package distribution | OPEN | Installers/upgraders no longer fetch packages from GitHub; remaining source-only references are documented | inventory proof pending | — | — |
+| PKG-5 | Package distribution | OPEN | Local S3/HTTP fixture covers tamper, truncation, mismatch, outage, old Agent and resume; docs and CI pass | fixture/docs pending; live R2 NOT_RUN pending owner infrastructure | — | — |
+
+## Initial Phase 6 receipts
+
+- `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py`: PASS, 35/35, 79.963s; included real loopback nginx frontend fixture. First normal sandbox attempt had 3 socket-permission errors; rerun through ordinary scoped approval (explicitly authorized loopback fixtures) passed. No host nginx service/config was used.
+- A11 RED: `python3 tests/test-v24-restore-client-inventory.py` failed 7/17 due to undefined `transitions` in restore reconciliation/rollback. After importing in the consuming restore scope: PASS 17/17.
+- A12 RED: `python3 tests/test-v24-managed-host-retirement.py` errored 10/12 due to undefined `assert_unreferenced`. Importing the shared guard exposed A14's incorrect self-owned dependency classification.
+- A14 GREEN: reference inventory now excludes only a service whose owning and destination Managed Host IDs are identical; foreign-host references remain dependencies. After this change, `python3 tests/test-v24-managed-host-retirement.py`: PASS 12/12, including same-host cleanup and reused foreign port preservation.

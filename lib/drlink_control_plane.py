@@ -29,6 +29,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from drlink_references import assert_unreferenced
+
 from drlink_control_db import (
     SCHEMA_VERSION,
     ControlPlaneError,
