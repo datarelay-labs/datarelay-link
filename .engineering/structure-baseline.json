@@ -114,34 +114,6 @@
    "rule": "S1",
    "step": "2/3"
   },
-  "S1:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 856,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 1196,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:1": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 1215,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:2": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 1225,
-   "rule": "S1",
-   "step": "2/3"
-  },
   "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=rule_sources",
@@ -712,35 +684,7 @@
   "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 856,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 1021,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 1196,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 1215,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 1225,
+   "line": 1018,
    "rule": "S2",
    "step": "3"
   },
@@ -866,7 +810,7 @@
   "S5:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 1236,
+   "line": 1224,
    "rule": "S5",
    "step": "2/3"
   },
@@ -1097,7 +1041,7 @@
   "S6:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1016,
+   "line": 1013,
    "rule": "S6",
    "step": "3"
   },

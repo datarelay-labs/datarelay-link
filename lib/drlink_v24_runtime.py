@@ -853,13 +853,10 @@ def _apply_agent_runtime_serialized(
                     and _current_runtime_ready(root, host_id, {proxy_id: old})):
                 error = ("Runtime projection incomplete for %s; previous "
                          "generation preserved" % row["name"])
-                changed = plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status='DEGRADED', "
-                    "runtime_verified=0, reason=?, updated_at=? WHERE name=? COLLATE NOCASE "
-                    "AND enrollment_seed=1 AND enabled=1 AND delete_pending=0 "
-                    "AND pending_allocation=0 AND endpoint_port=?",
-                    (error, utc_now_iso(), row["name"], row["endpoint_port"]),
-                ).rowcount
+                changed = _transition_runtime_service(
+                    plane_db, row["name"], "DEGRADED", error, utc_now_iso(),
+                    expected={"enrollment_seed": 1, "enabled": 1, "delete_pending": 0,
+                              "pending_allocation": 0, "endpoint_port": row["endpoint_port"]})
                 plane_db.commit_if_autonomous()
                 current = plane_db.conn.execute(
                     "SELECT enabled, delete_pending, pending_allocation, endpoint_port "
@@ -1193,11 +1190,7 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
             ) and "unreachable" not in old_reason.lower()
             if in_generation and allow_promotion:
                 # Called only after apply_agent_runtime verified this generation.
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'HEALTHY', reason = '', "
-                    "runtime_verified = 1, updated_at = ? WHERE name = ? COLLATE NOCASE",
-                    (now, name),
-                )
+                _transition_runtime_service(plane_db, name, "HEALTHY", "", now)
             elif (
                 str(row["status"] or "").upper() == "HEALTHY"
                 or int(row["runtime_verified"] or 0)
@@ -1212,28 +1205,46 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
                 why = old_reason
                 if not why or allow_promotion:
                     why = "Runtime proxy is not present in the verified generation."
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'DEGRADED', "
-                    "runtime_verified = 0, reason = ?, updated_at = ? "
-                    "WHERE name = ? COLLATE NOCASE",
-                    (why, now, name),
-                )
+                _transition_runtime_service(plane_db, name, "DEGRADED", why, now)
     else:
         brief = reason or "Runtime activation pending or failed"
         if brief.startswith("ERROR:"):
             brief = brief.split("\n", 2)[0]
-        plane_db.conn.execute(
-            "UPDATE agent_remote_services SET status = CASE WHEN enabled = 0 THEN 'DISABLED' ELSE 'DEGRADED' END, "
-            "runtime_verified = 0, reason = ?, updated_at = ? WHERE delete_pending = 0 AND enabled = 1 "
-            "AND endpoint_port IS NOT NULL AND pending_allocation = 0",
-            (brief[:500], now),
-        )
+        rows = plane_db.conn.execute(
+            "SELECT name FROM agent_remote_services WHERE delete_pending=0 AND enabled=1 "
+            "AND endpoint_port IS NOT NULL AND pending_allocation=0"
+        ).fetchall()
+        for row in rows:
+            _transition_runtime_service(plane_db, row["name"], "DEGRADED", brief[:500], now)
     if not getattr(plane_db, "_batch_mode", False):
         commit = getattr(plane_db, "commit_if_autonomous", None)
         if callable(commit):
             commit()
         else:
             plane_db.conn.commit()
+
+
+def _transition_runtime_service(plane_db, name: str, status: str, reason: str, now: str,
+                                expected: Optional[dict] = None) -> bool:
+    """Apply a runtime status only against the current row state under the writer lock."""
+    import drlink_transitions as transitions
+
+    with plane_db.batch():
+        row = plane_db.conn.execute(
+            "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if row is None:
+            return False
+        if any(key not in row.keys() or row[key] != value
+               for key, value in (expected or {}).items()):
+            return False
+        transitions.transition(
+            plane_db.conn, "agent_remote_services", name,
+            frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
+            to=status, reason=reason,
+            updates={"runtime_verified": 1 if status == "HEALTHY" else 0,
+                     "updated_at": now})
+    return True
 
 
 def desired_runtime_drift(
