@@ -260,6 +260,10 @@ The original 244 baseline IDs remain individually represented above; structural 
 
 The bundle applyability dry-run explicitly retains its existing outer-savepoint ownership (`transactional=False` deferral scope); this prevents nested batch cleanup from releasing a caller-owned preview savepoint. `tests/test-configuration-bundle.py` passed 20/20 and `tests/test-v24-revision-rollback.py` passed 5/5 after this adjustment. Strict structural scan remains S1=0, S2=0, S3=0, S4=0, S5=0, S6=0, S7=0; no formal rule closure was added.
 
+## Phase 5 independent audit addendum
+
+The 244 original rows above remain the complete baseline ledger; the recount is S1=35, S2=91, S3=10, S4=0, S5=17, S6=91, S7=0, with all 244 dispositioned and none reopened. Formal closure remains S4 only. See `run-logs/structural-hardening-product-wide-phase-5.md` for the independent audit, current exact candidate, rule counts, typed reference/policy domain coverage, platform parity, retro outcomes, evidence boundaries, and residual IDs. Phase 5 added `tests/test-transition-registry-contract.py` to execute all 55 legal edges across the eight persisted tables currently in `lib/drlink_transitions.py`; this extends regression coverage without broadening scanner allowlists or changing transition behavior.
+
 ## Phase 3 additional requirements
 
 These requirements extend the original 244 structural findings; they do not replace or prune any baseline row.
