@@ -881,8 +881,8 @@ def post_restore_reconcile(
     finally:
         try:
             plane.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: restored ControlPlane close failed: %s' % type(close_exc).__name__, file=sys.stderr)
 
 
 def staged_enrollment_pair_errors(payload: Path) -> list[str]:
@@ -1383,13 +1383,13 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
     finally:
         try:
             candidate_conn.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: restore candidate connection close failed: %s' % type(close_exc).__name__, file=sys.stderr)
         try:
             if live_conn is not None:
                 live_conn.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: live control connection close failed: %s' % type(close_exc).__name__, file=sys.stderr)
 
 
 def enforce_restore_access_security_impact(

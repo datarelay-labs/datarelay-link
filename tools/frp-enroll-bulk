@@ -208,7 +208,8 @@ def main(argv=None):
         for path in list(bootstrap.glob('*.json')):
             try:
                 rec = json.loads(path.read_text(encoding='utf-8'))
-            except Exception:
+            except (OSError, ValueError, UnicodeError) as read_exc:
+                print('WARNING: cannot inspect ticket during bulk rollback (%s)' % type(read_exc).__name__, file=sys.stderr)
                 continue
             if str(rec.get('batch_id') or '') != str(batch_id):
                 continue

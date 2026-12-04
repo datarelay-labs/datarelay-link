@@ -124,8 +124,8 @@ def main(argv):
                 actor='frp-server-set',
                 details={'hostname': details_host, 'previous': previous or ''},
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 
     if normalized == 'hostname':
         if unset:

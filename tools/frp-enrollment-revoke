@@ -14,6 +14,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -185,8 +186,8 @@ def main(argv=None):
                 spec.loader.exec_module(audit)
                 audit.try_emit('enrollment.revoked', details={'enrollment_id': revoked_id})
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        print('WARNING: enrollment revoke audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
     return 0
 
 

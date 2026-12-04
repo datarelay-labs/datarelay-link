@@ -265,8 +265,8 @@ try:
             else:
                 audit.try_emit('client.released', client_id=mid)
             break
-except Exception:
-    pass
+except Exception as exc:
+    print('WARNING: client release audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 if acl_cleanup_error:
     print(
         'ERROR: client released from registry, but Access Control cleanup failed: %s'
