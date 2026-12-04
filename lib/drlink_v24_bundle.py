@@ -1174,7 +1174,9 @@ def _validate_plan_applyability(
 
     savepoint = "drlink_bundle_applyability"
     plane.conn.execute("SAVEPOINT %s" % savepoint)
-    with plane.batch(isolated=True):
+    # This function owns the enclosing savepoint and rolls it back below;
+    # batch mode here only defers revisions/activation into that caller scope.
+    with plane.batch(isolated=True, transactional=False):
         try:
             for change in ordered:
                 _apply_one(plane, change, server_reachable_override=False if agent else None,

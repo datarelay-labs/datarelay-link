@@ -62,6 +62,69 @@ class BatchTransactionOwnership(unittest.TestCase):
                 raise Boom()
         self.assertNotIn("inner", self._service_names())
 
+    def test_caught_nested_batch_failure_rolls_back_only_the_nested_scope(self):
+        with self.plane.batch():
+            try:
+                with self.plane.batch():
+                    self._create("partial-inner")
+                    raise Boom()
+            except Boom:
+                pass
+            self._create("outer-survives")
+        names = set(self._service_names())
+        self.assertNotIn("partial-inner", names)
+        self.assertIn("outer-survives", names)
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_operation_write_and_audit_roll_back_together_inside_outer_transaction(self):
+        self.plane.conn.execute("BEGIN IMMEDIATE")
+        original_audit = self.plane._audit
+
+        def fail_audit(**_kwargs):
+            raise Boom("audit unavailable")
+
+        self.plane._audit = fail_audit
+        try:
+            with self.assertRaises(Boom):
+                self.plane.operate(
+                    "test-operation", "test", lambda: (
+                        self.plane.conn.execute(
+                            "INSERT INTO system_meta(key, value) VALUES (?, ?)",
+                            ("atomic-operation-test", "written"),
+                        ) or {"entity": {"type": "test", "id": "atomic"}}
+                    ),
+                )
+        finally:
+            self.plane._audit = original_audit
+        self.assertTrue(self.plane.conn.in_transaction)
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT value FROM system_meta WHERE key=?", ("atomic-operation-test",)
+        ).fetchone())
+        self.plane.conn.execute("ROLLBACK")
+
+    def test_operation_audit_does_not_create_configuration_revision(self):
+        revisions = self._revision_count()
+        self.plane.conn.execute("BEGIN IMMEDIATE")
+        self.plane.operate(
+            "test-operation", "operational state",
+            lambda: self.plane.conn.execute(
+                "INSERT INTO system_meta(key, value) VALUES (?, ?)",
+                ("operation-projection-test", "observed"),
+            ),
+        )
+        self.assertTrue(self.plane.conn.in_transaction)
+        self.assertEqual(self._revision_count(), revisions)
+        audit = self.plane.conn.execute(
+            "SELECT revision FROM audit_events WHERE action=? ORDER BY rowid DESC LIMIT 1",
+            ("test-operation",),
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertIsNone(audit[0])
+        self.plane.conn.execute("ROLLBACK")
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT value FROM system_meta WHERE key=?", ("operation-projection-test",)
+        ).fetchone())
+
     def test_configuration_change_in_a_batch_records_one_revision(self):
         revisions = self._revision_count()
         with self.plane.batch():

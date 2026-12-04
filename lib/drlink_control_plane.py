@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import itertools
 import ipaddress
 import drlink_rule_expiry as _rule_expiry
 import drlink_transitions as _transitions
@@ -48,6 +49,7 @@ from drlink_control_db import (
 #: Newest rollback snapshots kept in ``revision_snapshots`` (OBS-P005). The
 #: ledger (``config_revisions``) and audit trail are never pruned.
 REVISION_SNAPSHOT_RETENTION_DEFAULT = 100
+_SAVEPOINT_IDS = itertools.count(1)
 
 
 def revision_snapshot_retention() -> int:
@@ -1119,8 +1121,15 @@ class ControlPlane:
         previous = (self._batch_mode, self._batch_results)
         owns = bool(transactional and not self._batch_mode and self.conn is not None
                     and not self.conn.in_transaction)
+        savepoint = None
         if owns:
             self.conn.execute("BEGIN IMMEDIATE")
+        elif transactional and self.conn is not None and self.conn.in_transaction:
+            # A joined batch must be locally atomic even when its caller catches
+            # an exception and continues the surrounding transaction.
+            savepoint = "drlink_batch_%d" % next(_SAVEPOINT_IDS)
+            self.conn.execute("SAVEPOINT " + savepoint)
+        results_before = len(self._batch_results)
         if not (self._batch_mode and not isolated):
             self._batch_results = []
         self._batch_mode = True
@@ -1133,9 +1142,15 @@ class ControlPlane:
                         "batch", "%d configuration change(s)" % len(configuration),
                         snapshot={"summary": "batch"})
                 self._commit_open_transaction()
+            elif savepoint:
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
         except BaseException:
             if owns:
                 self._rollback_open_transaction()
+            elif savepoint:
+                self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
+            del self._batch_results[results_before:]
             raise
         finally:
             self._batch_mode, self._batch_results = previous
@@ -1176,8 +1191,12 @@ class ControlPlane:
         or neither does. Inside `batch()` the caller's transaction owns both.
         """
         owns = not self.conn.in_transaction
+        savepoint = None
         if owns:
             self.conn.execute("BEGIN IMMEDIATE")
+        else:
+            savepoint = "drlink_operate_%d" % next(_SAVEPOINT_IDS)
+            self.conn.execute("SAVEPOINT " + savepoint)
         try:
             result = writer()
             entity = (result.get("entity") if isinstance(result, dict) else None) or {}
@@ -1191,6 +1210,8 @@ class ControlPlane:
             )
             if owns:
                 self._commit_open_transaction()
+            elif savepoint:
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
             if self._batch_mode:
                 if isinstance(result, dict):
                     result.setdefault("kind", "operation")
@@ -1199,6 +1220,9 @@ class ControlPlane:
         except BaseException:
             if owns:
                 self._rollback_open_transaction()
+            elif savepoint:
+                self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
             raise
 
     def _mutate(
