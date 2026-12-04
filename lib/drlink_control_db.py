@@ -59,6 +59,20 @@ class ConnectionWriter:
                     pass
             raise
 
+
+def execute_schema_script(conn: sqlite3.Connection, script: str) -> None:
+    """Execute a static schema script without sqlite3.executescript's implicit COMMIT."""
+    statement = ""
+    with ConnectionWriter(conn).batch():
+        for line in script.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                if statement.strip():
+                    conn.execute(statement)
+                statement = ""
+        if statement.strip():
+            raise sqlite3.OperationalError("incomplete schema statement")
+
 SUPPORTED_PRAGMAS = (
     ("foreign_keys", "ON"),
     ("journal_mode", "WAL"),
@@ -992,6 +1006,11 @@ def ensure_ai_jobs_safety_schema_once(conn) -> None:
 
 
 def ensure_ai_auth_schema(conn: sqlite3.Connection) -> None:
+    with ConnectionWriter(conn).batch():
+        _ensure_ai_auth_schema_in_batch(conn)
+
+
+def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
     """Additive AI auth tables/columns without bumping SCHEMA_VERSION."""
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_principals)")}
     if cols and "auth_mode" not in cols:
@@ -1002,7 +1021,7 @@ def ensure_ai_auth_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_principals ADD COLUMN oauth_issuer TEXT NOT NULL DEFAULT ''")
     if cols and "oauth_subject" not in cols:
         conn.execute("ALTER TABLE ai_principals ADD COLUMN oauth_subject TEXT NOT NULL DEFAULT ''")
-    conn.executescript(AI_AUTH_SQL)
+    execute_schema_script(conn, AI_AUTH_SQL)
     client_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_oauth_clients)")}
     if client_cols and "scope" not in client_cols:
         conn.execute("ALTER TABLE ai_oauth_clients ADD COLUMN scope TEXT NOT NULL DEFAULT 'drlink.ai offline_access'")
@@ -1077,22 +1096,23 @@ CREATE TABLE IF NOT EXISTS enrollment_plans (
 
 
 def ensure_enrollment_plans_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(ENROLLMENT_PLANS_SQL)
+    execute_schema_script(conn, ENROLLMENT_PLANS_SQL)
 
 
 def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
     """Add Agent presence fields without changing the v2 schema contract."""
-    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
-    if not cols:
-        return
-    if "agent_heartbeat_at" not in cols:
-        conn.execute("ALTER TABLE clients ADD COLUMN agent_heartbeat_at TEXT")
-    if "agent_lifecycle_state" not in cols:
-        conn.execute(
-            "ALTER TABLE clients ADD COLUMN agent_lifecycle_state TEXT NOT NULL DEFAULT 'legacy'"
-        )
-    if "ai_executor_platform" not in cols:
-        conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
+    with ConnectionWriter(conn).batch():
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
+        if not cols:
+            return
+        if "agent_heartbeat_at" not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN agent_heartbeat_at TEXT")
+        if "agent_lifecycle_state" not in cols:
+            conn.execute(
+                "ALTER TABLE clients ADD COLUMN agent_lifecycle_state TEXT NOT NULL DEFAULT 'legacy'"
+            )
+        if "ai_executor_platform" not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
 
 
 def initialize(conn: sqlite3.Connection) -> None:
@@ -1108,7 +1128,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         integrity_check(conn)
         return
     if found == 0:
-        conn.executescript(SCHEMA_SQL)
+        execute_schema_script(conn, SCHEMA_SQL)
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         now = utc_now_iso()

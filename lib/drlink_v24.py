@@ -418,7 +418,16 @@ def _mark_legacy_requests_delivered(conn: sqlite3.Connection) -> int:
 
 
 def ensure_v2_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(V2_SCHEMA_SQL)
+    from drlink_control_db import ConnectionWriter
+
+    with ConnectionWriter(conn).batch():
+        _ensure_v2_schema_in_batch(conn)
+
+
+def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
+    from drlink_control_db import execute_schema_script
+
+    execute_schema_script(conn, V2_SCHEMA_SQL)
     import drlink_rule_expiry
 
     drlink_rule_expiry.ensure_expiry_schema(conn)
