@@ -65,66 +65,52 @@
    "rule": "S1",
    "step": "2/3"
   },
-  "S1:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 6819,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:_mark_dependency_degraded:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 6485,
-   "rule": "S1",
-   "step": "2/3"
-  },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 8037,
+   "line": 8040,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:1": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 8084,
+   "line": 8087,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:2": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 8159,
+   "line": 8162,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 10154,
+   "line": 10157,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 10164,
+   "line": 10167,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 6896,
+   "line": 6899,
    "rule": "S1",
    "step": "2/3"
   },
   "S1:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
    "cause": "status changed without transition validation",
    "detail": "table=agent_remote_services",
-   "line": 9134,
+   "line": 9137,
    "rule": "S1",
    "step": "2/3"
   },
@@ -478,24 +464,10 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 6819,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:_invalidate_agent_remote_service_runtime_verification:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 6801,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_mark_dependency_degraded:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 6485,
+   "line": 6800,
    "rule": "S2",
    "step": "3"
   },
@@ -509,7 +481,7 @@
   "S2:lib/drlink_v24.py:_reconcile_agent_from_server_status:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 6728,
+   "line": 6727,
    "rule": "S2",
    "step": "3"
   },
@@ -530,35 +502,35 @@
   "S2:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 8037,
+   "line": 8040,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10154,
+   "line": 10157,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10164,
+   "line": 10167,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:allocate_endpoint_port:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=port_reservations",
-   "line": 8387,
+   "line": 8390,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:ensure_enrolled_service_object:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=service_objects",
-   "line": 9830,
+   "line": 9833,
    "rule": "S2",
    "step": "3"
   },
@@ -586,21 +558,21 @@
   "S2:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 6896,
+   "line": 6899,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 9971,
+   "line": 9974,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:1": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10005,
+   "line": 10008,
    "rule": "S2",
    "step": "3"
   },
@@ -628,21 +600,21 @@
   "S2:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10096,
+   "line": 10099,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 9134,
+   "line": 9137,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 9316,
+   "line": 9319,
    "rule": "S2",
    "step": "3"
   },
@@ -1097,28 +1069,28 @@
   "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8051,
+   "line": 8054,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:format_show_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 10297,
+   "line": 10300,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8521,
+   "line": 8524,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8818,
+   "line": 8821,
    "rule": "S6",
    "step": "3"
   },

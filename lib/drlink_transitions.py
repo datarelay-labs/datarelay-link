@@ -66,12 +66,17 @@ EDGES = {
         for to in ("active", "not_configured", "failed", "mismatch")
         if frm != to
     ),
+    "agent_remote_services": frozenset(
+        (frm, "*", to)
+        for frm in ("HEALTHY", "DEGRADED", "DISABLED")
+        for to in ("HEALTHY", "DEGRADED", "DISABLED")
+    ),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services"})
 NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations"})
-ROW_KEY = {"runtime_generations": "plane"}
+ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name"}
 
 # Additional assignments are deliberately table-specific. Callers cannot use
 # the transition writer to update arbitrary columns while claiming an edge.
@@ -85,6 +90,11 @@ TRANSITION_COLUMNS = {
     "ai_oauth_pending": frozenset({"decision_at", "code_plain", "principal_id"}),
     "runtime_generations": frozenset({
         "db_revision", "generation", "error", "artifact_path", "activated_at",
+    }),
+    "agent_remote_services": frozenset({
+        "runtime_verified", "updated_at", "destination", "destination_client_id",
+        "service_object", "enabled", "endpoint_host", "endpoint_port",
+        "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
 }
 
@@ -119,8 +129,9 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
         params = [to] + [extra[col] for col in sorted(extra)] + [row_id, frm]
     elif table in NO_COMPLETED_AT:
         key_col = ROW_KEY.get(table, "id")
-        sql = "UPDATE %s SET status=?, reason=? WHERE %s=? AND status=?" % (table, key_col)
-        params = [to, reason, row_id, frm]
+        assignments = ["status=?", "reason=?"] + ["%s=?" % col for col in sorted(extra)]
+        sql = "UPDATE %s SET %s WHERE %s=? AND status=?" % (table, ", ".join(assignments), key_col)
+        params = [to, reason] + [extra[col] for col in sorted(extra)] + [row_id, frm]
     else:
         sql = "UPDATE %s SET status=?, reason=?, completed_at=? WHERE id=? AND status=?" % table
         params = [to, reason, completed_at or utc_now_iso(), row_id, frm]

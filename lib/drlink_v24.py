@@ -6482,13 +6482,12 @@ def _mark_dependency_degraded(plane_db, row, reason: str) -> bool:
             and not int(_row_get(row, "runtime_verified") or 0)
             and str(row["reason"] or "") == reason):
         return False
-    plane_db.conn.execute(
-        "UPDATE agent_remote_services SET status = 'DEGRADED', runtime_verified = 0, "
-        "reason = ?, updated_at = ? "
-        "WHERE name = ?",
-        (reason, utc_now_iso(), row["name"]),
-    )
-    _commit_if_autonomous(plane_db)
+    with plane_db.batch():
+        _transitions.transition(
+            plane_db.conn, "agent_remote_services", row["name"],
+            frm=str(row["status"] or "DEGRADED").upper(), frm_reason=str(row["reason"] or ""),
+            to="DEGRADED", reason=reason,
+            updates={"runtime_verified": 0, "updated_at": utc_now_iso()})
     return True
 
 
@@ -6816,15 +6815,19 @@ def _demote_agent_runtime_for_reverification(plane_db) -> int:
     HEALTHY. Already-DEGRADED dependency rows keep their more specific reason.
     """
     now = utc_now_iso()
-    cur = plane_db.conn.execute(
-        "UPDATE agent_remote_services SET status='DEGRADED', runtime_verified=0, "
-        "reason='Runtime activation pending.', updated_at=? "
-        "WHERE delete_pending=0 AND enabled=1 AND endpoint_port IS NOT NULL "
-        "AND pending_allocation=0 AND (upper(status)='HEALTHY' OR runtime_verified != 0)",
-        (now,),
-    )
-    _commit_if_autonomous(plane_db)
-    return int(cur.rowcount or 0)
+    rows = plane_db.conn.execute(
+        "SELECT name,status,reason FROM agent_remote_services WHERE delete_pending=0 "
+        "AND enabled=1 AND endpoint_port IS NOT NULL AND pending_allocation=0 "
+        "AND (upper(status)='HEALTHY' OR runtime_verified != 0)"
+    ).fetchall()
+    with plane_db.batch():
+        for row in rows:
+            _transitions.transition(
+                plane_db.conn, "agent_remote_services", row["name"],
+                frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
+                to="DEGRADED", reason="Runtime activation pending.",
+                updates={"runtime_verified": 0, "updated_at": now})
+    return len(rows)
 
 
 def _agent_runtime_live_verified(plane_db, *, root: Optional[str] = None) -> bool:
