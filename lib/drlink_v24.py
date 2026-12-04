@@ -6476,19 +6476,38 @@ def _is_stale_service_dependency_orphan(row, service_reason) -> bool:
     )
 
 
+def _transition_agent_remote_service(plane_db, name: str, status: str, reason: str,
+                                     updates: Optional[dict] = None,
+                                     expected: Optional[dict] = None) -> bool:
+    """Move an Agent Remote Service through the shared state registry."""
+    with plane_db.batch():
+        row = plane_db.conn.execute(
+            "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if row is None or any(
+            key not in row.keys() or
+            (str(row[key] or "").casefold() != str(value).casefold()
+             if key == "service_object" else
+             row[key] not in value if isinstance(value, (tuple, list, set)) else row[key] != value)
+            for key, value in (expected or {}).items()
+        ):
+            return False
+        _transitions.transition(
+            plane_db.conn, "agent_remote_services", name,
+            frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
+            to=status, reason=reason, updates=updates or {})
+    return True
+
+
 def _mark_dependency_degraded(plane_db, row, reason: str) -> bool:
     """Record a fail-closed dependency state; return False when nothing changed."""
     if (str(row["status"] or "").upper() == "DEGRADED"
             and not int(_row_get(row, "runtime_verified") or 0)
             and str(row["reason"] or "") == reason):
         return False
-    with plane_db.batch():
-        _transitions.transition(
-            plane_db.conn, "agent_remote_services", row["name"],
-            frm=str(row["status"] or "DEGRADED").upper(), frm_reason=str(row["reason"] or ""),
-            to="DEGRADED", reason=reason,
-            updates={"runtime_verified": 0, "updated_at": utc_now_iso()})
-    return True
+    return _transition_agent_remote_service(
+        plane_db, row["name"], "DEGRADED", reason,
+        updates={"runtime_verified": 0, "updated_at": utc_now_iso()})
 
 
 def _push_agent_remote_service_status(
@@ -6822,10 +6841,8 @@ def _demote_agent_runtime_for_reverification(plane_db) -> int:
     ).fetchall()
     with plane_db.batch():
         for row in rows:
-            _transitions.transition(
-                plane_db.conn, "agent_remote_services", row["name"],
-                frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
-                to="DEGRADED", reason="Runtime activation pending.",
+            _transition_agent_remote_service(
+                plane_db, row["name"], "DEGRADED", "Runtime activation pending.",
                 updates={"runtime_verified": 0, "updated_at": now})
     return len(rows)
 
@@ -6896,13 +6913,7 @@ def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -
         ensure_v2_schema(plane.conn)
         cleared = _invalidate_agent_remote_service_runtime_verification(plane)
         now = utc_now_iso()
-        demoted = plane.conn.execute(
-            "UPDATE agent_remote_services SET status = 'DEGRADED', "
-            "reason = ?, updated_at = ? "
-            "WHERE delete_pending = 0 AND enabled = 1 AND upper(status) = 'HEALTHY'",
-            ("Runtime activation pending.", now),
-        )
-        _commit_if_autonomous(plane)
+        demoted = _demote_agent_runtime_for_reverification(plane)
         pushed = 0
         try:
             pushed = _push_agent_remote_service_status(plane, root=target_root)
@@ -6910,7 +6921,7 @@ def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -
             pushed = 0
         return {
             "cleared": int(cleared),
-            "demoted": int(demoted.rowcount or 0),
+            "demoted": int(demoted),
             "pushed": int(pushed),
         }
     finally:
@@ -8037,12 +8048,10 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                             break
                     if verified and not route_changed:
                         for name in promotable:
-                            plane_db.conn.execute(
-                                "UPDATE agent_remote_services SET status='HEALTHY', "
-                                "runtime_verified=1, reason='', updated_at=? "
-                                "WHERE name=? COLLATE NOCASE AND delete_pending=0",
-                                (utc_now_iso(), name),
-                            )
+                            _transition_agent_remote_service(
+                                plane_db, name, "HEALTHY", "",
+                                updates={"runtime_verified": 1, "updated_at": utc_now_iso()},
+                                expected={"delete_pending": 0})
                         if promotable:
                             _commit_if_autonomous(plane_db)
                         return _finish({
@@ -8084,12 +8093,10 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
             try:
                 unset_remote_service_agent(plane_db, row["name"], root=root, server_reachable=True)
             except ControlPlaneError as exc:
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'DEGRADED', runtime_verified = 0, "
-                    "reason = ?, updated_at = ? "
-                    "WHERE name = ?",
-                    (str(exc).split("\n", 2)[1] if "\n" in str(exc) else str(exc), utc_now_iso(), row["name"]),
-                )
+                _transition_agent_remote_service(
+                    plane_db, row["name"], "DEGRADED",
+                    str(exc).split("\n", 2)[1] if "\n" in str(exc) else str(exc),
+                    updates={"runtime_verified": 0, "updated_at": utc_now_iso()})
                 _commit_if_autonomous(plane_db)
             updated += 1
         # Revalidate + activate remaining services
@@ -8159,12 +8166,9 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                 if msg.startswith("ERROR:\n"):
                     brief = msg[7:].split("\n\n")[0]
                 reconciliation_error = reconciliation_error or brief
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'DEGRADED', runtime_verified = 0, "
-                    "reason = ?, updated_at = ? "
-                    "WHERE name = ?",
-                    (brief, utc_now_iso(), row["name"]),
-                )
+                _transition_agent_remote_service(
+                    plane_db, row["name"], "DEGRADED", brief,
+                    updates={"runtime_verified": 0, "updated_at": utc_now_iso()})
                 _commit_if_autonomous(plane_db)
             updated += 1
 
@@ -9134,13 +9138,15 @@ def set_remote_service_agent(
                          " AND enabled = 1 AND delete_pending = 0"
                          " AND endpoint_port = ? AND service_object = ? COLLATE NOCASE")
                 guard_params = (endpoint_port, svc_name)
-        cursor = plane_db.conn.execute(
-            "UPDATE agent_remote_services SET status = ?, reason = ?, runtime_verified = ?, "
-            "updated_at = ? WHERE name = ?" + guard,
-            (next_status, next_reason, verified, utc_now_iso(), name) + guard_params,
-        )
-        _commit_if_autonomous(plane_db)
-        return bool(cursor.rowcount)
+        expected = {}
+        if verified and guard_params:
+            expected = {"runtime_verified": 1, "status": "HEALTHY", "enabled": 1,
+                        "delete_pending": 0, "endpoint_port": endpoint_port,
+                        "service_object": svc_name}
+        return _transition_agent_remote_service(
+            plane_db, name, next_status, next_reason,
+            updates={"runtime_verified": verified, "updated_at": utc_now_iso()},
+            expected=expected)
 
     # Nested Bundle Apply writes desired state only; the outer plan activates runtime.
     if in_batch:
@@ -10154,22 +10160,18 @@ def activate_enrolled_services_as_remote_services(
             if not name or not view.get("enabled") or view.get("endpoint_port") is None:
                 continue
             if runtime_ok:
-                plane.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'HEALTHY', reason = '', "
-                    "runtime_verified = 1, updated_at = ? "
-                    "WHERE name = ? COLLATE NOCASE AND delete_pending = 0 AND enabled = 1 "
-                    "AND endpoint_port IS NOT NULL AND pending_allocation = 0 "
-                    "AND (reason = 'Runtime activation pending.' OR reason = '')",
-                    (now, name),
-                )
+                _transition_agent_remote_service(
+                    plane, name, "HEALTHY", "",
+                    updates={"runtime_verified": 1, "updated_at": now},
+                    expected={"delete_pending": 0, "enabled": 1,
+                              "pending_allocation": 0,
+                              "reason": ("Runtime activation pending.", "")})
             else:
                 reason = runtime_error or "Runtime activation could not be verified."
-                plane.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'DEGRADED', reason = ?, "
-                    "runtime_verified = 0, updated_at = ? "
-                    "WHERE name = ? COLLATE NOCASE AND delete_pending = 0 AND enabled = 1",
-                    (reason[:500], now, name),
-                )
+                _transition_agent_remote_service(
+                    plane, name, "DEGRADED", reason[:500],
+                    updates={"runtime_verified": 0, "updated_at": now},
+                    expected={"delete_pending": 0, "enabled": 1})
             row = plane.conn.execute(
                 "SELECT status, reason FROM agent_remote_services WHERE name = ? COLLATE NOCASE",
                 (name,),

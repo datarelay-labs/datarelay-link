@@ -65,55 +65,6 @@
    "rule": "S1",
    "step": "2/3"
   },
-  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 8040,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:1": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 8087,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:2": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 8162,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 10157,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 10167,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 6899,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=agent_remote_services",
-   "line": 9137,
-   "rule": "S1",
-   "step": "2/3"
-  },
   "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=rule_sources",
@@ -439,7 +390,7 @@
   "S2:lib/drlink_v24.py:_invalidate_agent_remote_service_runtime_verification:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 6800,
+   "line": 6819,
    "rule": "S2",
    "step": "3"
   },
@@ -453,7 +404,7 @@
   "S2:lib/drlink_v24.py:_reconcile_agent_from_server_status:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 6727,
+   "line": 6746,
    "rule": "S2",
    "step": "3"
   },
@@ -471,38 +422,17 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 8040,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 10157,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 10167,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:allocate_endpoint_port:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=port_reservations",
-   "line": 8390,
+   "line": 8394,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:ensure_enrolled_service_object:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=service_objects",
-   "line": 9833,
+   "line": 9839,
    "rule": "S2",
    "step": "3"
   },
@@ -527,24 +457,17 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 6899,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 9974,
+   "line": 9980,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:1": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10008,
+   "line": 10014,
    "rule": "S2",
    "step": "3"
   },
@@ -572,21 +495,14 @@
   "S2:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 10099,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 9137,
+   "line": 10105,
    "rule": "S2",
    "step": "3"
   },
   "S2:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_remote_services",
-   "line": 9319,
+   "line": 9325,
    "rule": "S2",
    "step": "3"
   },
@@ -691,30 +607,16 @@
   "S2:tools/frp-restore:calculate_restore_access_security_impact:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=access_policies",
-   "line": 1355,
+   "line": 1365,
    "rule": "S2",
    "step": "3"
   },
   "S2:tools/frp-restore:post_restore_reconcile:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=clients",
-   "line": 852,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:tools/frp-restore:post_restore_reconcile:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
    "line": 853,
    "rule": "S2",
    "step": "3"
-  },
-  "S3:tools/frp-restore:post_restore_reconcile:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=remote_service_meta",
-   "line": 853,
-   "rule": "S3",
-   "step": "2/3"
   },
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
@@ -818,13 +720,6 @@
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
    "line": 97,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:tools/frp-restore:post_restore_reconcile:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 854,
    "rule": "S5",
    "step": "2/3"
   },
@@ -1013,28 +908,28 @@
   "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8054,
+   "line": 8063,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:format_show_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 10300,
+   "line": 10302,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8524,
+   "line": 8528,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8821,
+   "line": 8825,
    "rule": "S6",
    "step": "3"
   },
@@ -1433,21 +1328,21 @@
   "S6:tools/frp-restore:calculate_restore_access_security_impact:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1374,
+   "line": 1384,
    "rule": "S6",
    "step": "3"
   },
   "S6:tools/frp-restore:calculate_restore_access_security_impact:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1379,
+   "line": 1389,
    "rule": "S6",
    "step": "3"
   },
   "S6:tools/frp-restore:post_restore_reconcile:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 874,
+   "line": 884,
    "rule": "S6",
    "step": "3"
   },

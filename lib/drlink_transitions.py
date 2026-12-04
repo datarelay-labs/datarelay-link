@@ -71,12 +71,17 @@ EDGES = {
         for frm in ("HEALTHY", "DEGRADED", "DISABLED")
         for to in ("HEALTHY", "DEGRADED", "DISABLED")
     ),
+    "remote_service_meta": frozenset(
+        (frm, "*", to)
+        for frm in ("HEALTHY", "DEGRADED", "DISABLED")
+        for to in ("HEALTHY", "DEGRADED", "DISABLED")
+    ),
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services"})
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services", "remote_service_meta"})
 NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations"})
-ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name"}
+ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name", "remote_service_meta": "service_id"}
 
 # Additional assignments are deliberately table-specific. Callers cannot use
 # the transition writer to update arbitrary columns while claiming an edge.
@@ -96,6 +101,7 @@ TRANSITION_COLUMNS = {
         "service_object", "enabled", "endpoint_host", "endpoint_port",
         "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
+    "remote_service_meta": frozenset({"runtime_verified", "pending_allocation"}),
 }
 
 
@@ -114,8 +120,7 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
         raise IllegalTransition("State transition requires a caller-owned write transaction.")
     if table not in EDGES:
         raise IllegalTransition("No transition table is registered for %s." % table)
-    if (not is_legal(table, frm, frm_reason, to)
-            or (frm == to and reason not in ("SUPERSEDED", "RESTORED"))):
+    if not is_legal(table, frm, frm_reason, to):
         raise IllegalTransition(
             "%s: %s%s -> %s is not a legal transition." % (
                 table, frm, "/" + frm_reason if frm_reason else "", to))

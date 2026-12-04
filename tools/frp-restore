@@ -339,6 +339,7 @@ def migrate_v23_backup_payload(extracted: Path, manifest: dict) -> None:
         if lib_dir not in sys.path:
             sys.path.insert(0, lib_dir)
         from drlink_control_plane import ControlPlane
+        import drlink_transitions as transitions
         from drlink_upgrade_reconcile import reconcile_control_plane
         from frp_server_config import ensure_frps_allowed_pool
         from frp_infrastructure_ports import tcp_relay_port_range
@@ -850,8 +851,17 @@ def post_restore_reconcile(
         # the server stack is replaced. Require a fresh signed Agent report and
         # runtime reconciliation before advertising restored services as healthy.
         plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
-        plane.conn.execute("UPDATE remote_service_meta SET runtime_verified = 0, status = 'DEGRADED', reason = 'Awaiting Agent runtime verification after restore' WHERE status != 'DISABLED'")
-        plane.conn.commit()
+        with plane.batch():
+            rows = plane.conn.execute(
+                "SELECT service_id,status,reason FROM remote_service_meta WHERE status != 'DISABLED'"
+            ).fetchall()
+            for row in rows:
+                transitions.transition(
+                    plane.conn, "remote_service_meta", row["service_id"],
+                    frm=str(row["status"] or "").upper(),
+                    frm_reason=str(row["reason"] or ""), to="DEGRADED",
+                    reason="Awaiting Agent runtime verification after restore",
+                    updates={"runtime_verified": 0})
         plane.reconcile_restored_remote_service_requests()
         plane.reconcile_ai_jobs_after_disaster_recovery()
         plane.compile_runtime()
