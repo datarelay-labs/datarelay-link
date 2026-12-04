@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +183,11 @@ class FixedTcpSchemaTests(unittest.TestCase):
 
         with self.assertRaises(EG.EgressError):
             EG.mutate_egress_state(protected, cfg=self.cfg)
+
+    def test_http_listener_lookup_failure_rejects_tcp_port(self):
+        with patch.object(EG, "listen_bind", side_effect=RuntimeError("bad listener config")):
+            with self.assertRaisesRegex(EG.EgressError, "cannot validate TCP relay port"):
+                EG.assert_tcp_relay_listen_port_allowed(6210, {"tcp_relays": {}}, cfg=self.cfg)
 
     def test_listen_addr_matches_ipv4_runtime(self):
         def seed(state):

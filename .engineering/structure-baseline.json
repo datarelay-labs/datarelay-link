@@ -65,34 +65,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/frp_egress_control.py:_default_egress_listen_port:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 51,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_egress_control.py:_default_egress_listen_port:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 65,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_egress_control.py:assert_tcp_relay_listen_port_allowed:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 2645,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_egress_control.py:doctor_issues:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 3078,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/frp_egress_runtime.py:PolicyCache.authorize:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
