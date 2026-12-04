@@ -137,6 +137,7 @@ try:
     _load_module("drlink_control_db", "drlink_control_db.py")
     _load_module("drlink_rule_expiry", "drlink_rule_expiry.py")
     _load_module("drlink_expiry_relay", "drlink_expiry_relay.py")
+    _load_module("drlink_transitions", "drlink_transitions.py")
     _load_module("drlink_control_plane", "drlink_control_plane.py")
     _load_module("drlink_v24", "drlink_v24.py")
     RP = _load_module("drlink_runtime_policy", "drlink_runtime_policy.py")

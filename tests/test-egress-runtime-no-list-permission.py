@@ -22,6 +22,7 @@ FILES = (
     "frp_egress_control.py",
     "frp_policy_fingerprint.py",
     "drlink_control_db.py",
+    "drlink_transitions.py",
     "drlink_control_plane.py",
     "drlink_v24.py",
     "drlink_rule_expiry.py",
