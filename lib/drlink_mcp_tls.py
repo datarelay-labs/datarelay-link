@@ -621,12 +621,11 @@ def save_state(plane, state: dict, *, commit: bool = True) -> dict:
     # Never persist secrets into system_meta.
     for banned in ("private_key", "account_key", "cert_pem", "key_pem", "fullchain_pem"):
         payload.pop(banned, None)
-    plane.conn.execute(
-        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-        (META_KEY, json.dumps(payload, sort_keys=True)),
-    )
-    if commit:
-        plane.conn.commit()
+    with plane.batch(transactional=commit):
+        plane.conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+            (META_KEY, json.dumps(payload, sort_keys=True)),
+        )
     return payload
 
 
@@ -716,27 +715,24 @@ def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: st
                 continue
             details[key] = value
     try:
-        plane.conn.execute(
-            "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-            "entity_id, summary, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                plane.current_revision() if hasattr(plane, "current_revision") else None,
-                "operator",
-                action,
-                "mcp_tls",
-                hostname or "mcp-tls",
-                action,
-                json.dumps(details, sort_keys=True),
-            ),
-        )
-        plane.conn.commit()
+        with plane.batch():
+            plane.conn.execute(
+                "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
+                "entity_id, summary, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                    plane.current_revision() if hasattr(plane, "current_revision") else None,
+                    "operator",
+                    action,
+                    "mcp_tls",
+                    hostname or "mcp-tls",
+                    action,
+                    json.dumps(details, sort_keys=True),
+                ),
+            )
     except Exception:
         # Audit must not break TLS operations.
-        try:
-            plane.conn.rollback()
-        except Exception:
-            pass
+        pass
 
 
 # ---------------------------------------------------------------------------

@@ -86,20 +86,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_mcp_tls.py:_audit:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=audit_events",
-   "line": 719,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mcp_tls.py:save_state:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=system_meta",
-   "line": 624,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=agent_object_catalog",
@@ -429,27 +415,6 @@
    "rule": "S5",
    "step": "2/3"
   },
-  "S5:lib/drlink_mcp_tls.py:_audit:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 733,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_mcp_tls.py:_audit:1": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".rollback()",
-   "line": 737,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_mcp_tls.py:save_state:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 629,
-   "rule": "S5",
-   "step": "2/3"
-  },
   "S5:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
@@ -628,28 +593,28 @@
   "S6:lib/drlink_mcp_tls.py:_audit:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 738,
+   "line": 733,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_tls.py:_ensure_acme_account:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1017,
+   "line": 1013,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_tls.py:activate_material._do:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1597,
+   "line": 1593,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_tls.py:renew_if_due:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 1847,
+   "line": 1843,
    "rule": "S6",
    "step": "3"
   },
