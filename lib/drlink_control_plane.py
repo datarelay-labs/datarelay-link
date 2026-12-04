@@ -6191,20 +6191,24 @@ class ControlPlane:
             sub.close()
             self._return_probe_conn(probe, probe_generation)
 
-    def _store_ai_job_result_blob(self, job_id: str, result: dict) -> None:
-        """Persist the full in-memory result so MCP Bridge can return file bytes."""
+    def _stage_ai_job_result_blob(self, job_id: str, result: dict) -> Path:
+        """Stage full output privately; publish only after the job CAS commits."""
         spool_dir = self._ai_job_spool_dir()
         spool_dir.mkdir(parents=True, exist_ok=True)
-        path = self._ai_job_spool_path(job_id)
-        tmp = path.with_suffix(".tmp")
+        tmp = spool_dir / (job_id + "." + secrets.token_hex(12) + ".tmp")
         raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, raw)
+            view = memoryview(raw)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("AI result spool write made no progress")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(str(tmp), str(path))
+        return tmp
 
     def consume_ai_job_result(self, job_id: str) -> Optional[dict]:
         """Return and delete the full AI job result (spool first, then SQLite summary)."""
@@ -6287,7 +6291,6 @@ class ControlPlane:
             ):
                 raise ControlPlaneError("AI job attempt mismatch")
         full = dict(result or {})
-        self._store_ai_job_result_blob(job_id, full)
         safe = dict(full)
         # Never persist file contents or unbounded streams in SQLite.
         safe.pop("content_b64", None)
@@ -6301,15 +6304,26 @@ class ControlPlane:
             safe["stderr_truncated"] = True
         now = utc_now_iso()
         done_ms = _epoch_ms()
-        with self.batch():
-            _transitions.transition(
-                self.conn, "ai_jobs", job_id, frm="running", to="done",
-                owner_id=client_id, expected_claim_token=expected_token,
-                updates={"result_json": json.dumps(safe, sort_keys=True)[:8000],
-                         "updated_at": now,
-                         "total_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)),
-                         "run_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)
-                                       - int(row["queue_ms"] or 0))})
+        staged = self._stage_ai_job_result_blob(job_id, full)
+        try:
+            with self.batch():
+                _transitions.transition(
+                    self.conn, "ai_jobs", job_id, frm="running", to="done",
+                    owner_id=client_id, expected_claim_token=expected_token,
+                    updates={"result_json": json.dumps(safe, sort_keys=True)[:8000],
+                             "updated_at": now,
+                             "total_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)),
+                             "run_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)
+                                           - int(row["queue_ms"] or 0))})
+        except BaseException:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+            raise
+        # A terminal timeout/cancel can never leave readable output behind: the
+        # immutable spool becomes visible only after the exact attempt commits.
+        os.replace(str(staged), str(self._ai_job_spool_path(job_id)))
 
     def get_ai_job(self, job_id: str) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()

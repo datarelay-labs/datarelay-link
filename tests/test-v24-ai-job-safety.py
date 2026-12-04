@@ -287,6 +287,27 @@ class AiJobSafetyTests(unittest.TestCase):
             )
         self.assertEqual(self.plane.get_ai_job(job_id)["status"], "timeout")
 
+    def test_completion_race_does_not_publish_output_after_timeout(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
+        token, attempt = claimed[0]["claim_token"], claimed[0]["attempt_id"]
+        stage = self.plane._stage_ai_job_result_blob
+
+        def timeout_between_validation_and_cas(identifier, result):
+            self.plane.terminalize_ai_job(identifier, "timeout")
+            return stage(identifier, result)
+
+        with mock.patch.object(self.plane, "_stage_ai_job_result_blob",
+                               side_effect=timeout_between_validation_and_cas):
+            with self.assertRaises(ControlPlaneError):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"result": "ALLOW", "content_b64": "c2VjcmV0"},
+                    claim_token=token, attempt_id=attempt,
+                )
+        self.assertEqual(self.plane.get_ai_job(job_id)["status"], "timeout")
+        self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
+        self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
+
     def test_stale_attempt_rejection(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
