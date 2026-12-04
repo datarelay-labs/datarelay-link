@@ -11,7 +11,9 @@
 
 ## Current workflow state
 
-- GitHub's exact-HEAD lookup for `7b79dc35` returned no workflow runs at the time of this report. The earlier `b321a0ca` PR workflows were still in progress on the last lookup; that does not qualify `7b79dc35`.
+- At exact HEAD `757bff7dd61d4c56c49f5f4847bd942b4f0cb000`, `tests/test-change-closure-artifacts.sh` passed derived bundle parity, checksum parity, release-manifest provenance and artifact ordering (`DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`); `scripts/verify-sha256sums.sh` passed; `python3 tools/structure_lint.py --check` passed S1–S7=0. The expected source-stamp warning identifies `e07cfba2` as the bundle build source, while this HEAD changes only a test, ledger, phase report and checksums.
+- Corrected-PATH TLS lifecycle on this exact HEAD: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py` -> PASS 37/37 in 72.786s, including the loopback live frontend SNI import/purge test. The default sandbox attempt had three pre-assertion loopback socket denials; the identical rerun with ordinary scoped approval passed. Host nginx service/config was untouched.
+- Exact-HEAD GitHub `pull_request` runs: lint `47439067358` and Windows `47439067448` were in progress at last lookup; macOS `47439067477` succeeded; Engineering System `47439068049` succeeded; P0 derived synchronization `47439067377` was skipped by workflow policy. This does not qualify the exact-head workflow set yet.
 - PR #339 remains open and draft. No merge, release, deployment, production, live-config, permission/auth, shared-host, or frozen-candidate action occurred.
 
 ## Phase exit status and exact residual IDs
@@ -26,4 +28,4 @@ This is a bounded continuation, not a final-gate exit. Remaining work:
 - `PKG-0–PKG-5`: OPEN and sequenced after HSI. TEST-only R2 actions are authorized from GitHub Actions under `test/`; official/stable promotion remains unauthorized.
 - Final same-HEAD gates remain incomplete: current exact-HEAD CI, independent audit disposition, 244 behavioral proof contract, required non-Docker suites, artifact closure, and roadmap acceptance.
 
-Next action: verify exact-HEAD CI for `7b79dc357dc42a10f016f668c42ffc64feac2238`; then continue the first runnable requirement in the A/MHJ audit sequence without repeating unchanged passing tests. HSI and PKG remain in their assigned order.
+Next action: wait for and verify the in-progress exact-HEAD workflows on `757bff7dd61d4c56c49f5f4847bd942b4f0cb000`; then continue the first runnable requirement in the A/MHJ audit sequence without repeating unchanged passing tests. HSI and PKG remain in their assigned order.

@@ -432,3 +432,9 @@ At pushed source HEAD `844bc49c3d94239dea9b99e7ececc42befff709f`, `PATH=/usr/loc
 - `PKG-0–PKG-5`: OPEN and sequenced after HSI. Live TEST R2 actions are owner-authorized under `test/` from GitHub Actions; stable/official publication remains unauthorized.
 - `N-002` exception-handler inventory/sample disposition and `N-003` full A/MHJ independent re-audit remain OPEN. `F-006–F-008` have RED/GREEN fixes and earlier exact-head lint receipts; this latest exact-head Fast PR run is still required to preserve current CI evidence.
 - Next: verify every workflow on exact `b930560b`, then resume the first runnable MHJ residual without duplicating completed acceptance; continue HSI, then PKG in owner order. Do not create a final-gate file until all final-gate criteria are satisfied on one exact HEAD.
+
+### Corrected PATH TLS lifecycle rerun — Phase 9
+
+- Exact candidate: `757bff7dd61d4c56c49f5f4847bd942b4f0cb000`.
+- `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py` -> PASS, 37/37 in 72.786s. Includes `test_public_import_and_purge_converge_live_frontend_sni`; `/usr/sbin/nginx` was found and used by the isolated loopback fixture. No host nginx service/config was touched.
+- First default-sandbox attempt completed 37 cases but had 3 setup errors because `socket.socket()` was denied before assertions. The identical corrected-PATH command was rerun through the ordinary scoped loopback approval and passed. This is not classified as missing nginx or as NOT_RUN.
