@@ -180,7 +180,7 @@ e0000bbeb483b01ae2e7c05458b0f6ada06a278eadcb6a180155e703f5970ab4  native/drlink-
 3fa06e612c44bf1b3046a198320d46d4bf420db760acb8c6a170092cb3e2513e  native/drlink-mcp-runtime/src/lib.rs
 be24a3f1f6d7fd94b99a8e684c2107a8b433d65575307c52e6ea1496076fc4a5  packaging/homebrew/Formula/data-relay-link.rb
 b54924ff2082d90130a429ab3a99f518285c32be7c39d1bf41c4823ae55495f5  run-logs/structural-hardening-20261203.md
-f391a18a364652d4d991705c7f71c6d38a913d879caac1d1e2b27ac7d3831cb7  run-logs/structural-hardening-product-wide-ledger.md
+807f85c307b697ab4bf017888fdd7792f6e44e25b918bac60c68d6cbe9cb8c8b  run-logs/structural-hardening-product-wide-ledger.md
 03865169ee07064f6af180a59b3d3b3ae609bb1f348b909042702a4506150926  run-logs/structural-hardening-product-wide-phase-1.md
 117154c76560a13bac8cae4f9e787021fe4dc1dc214415cdce39023c5fa63786  run-logs/structural-hardening-product-wide-phase-2.md
 dd2077dac4bc8c5059e6e61cedbe0a3066322f51ff0a1c2894dd7403af831239  run-logs/structural-hardening-product-wide-phase-3.md
@@ -530,7 +530,7 @@ e3d4b0d5085c2c52c27e5b20677958d3508401110487b05c406b593072d535e7  tests/test-mcp
 2411f2ece6deca13abbdf66ec1130f6deada8ec46e70342fe38f754afca862d1  tests/test-mcp-bridge-scale-target.py
 a44be1666d619f32df3882d17a5aa9289c83bb1f15ca12327133b25ee22ead26  tests/test-mcp-bridge-workers.py
 f342d7b259c2c70acd34348ceb5ebb358f4d1352db9411a64e5fb384ecc526c7  tests/test-mcp-full-control-rollout.py
-69d15b10829a6db5fb5b81e6dcb2a89816e57788d6221a3a0f8c453f845e2f26  tests/test-mcp-managed-host-jobs.py
+9bdad277c74173e099b018893713dbe653e3d286f62ee296e78ff5ea94d72ef9  tests/test-mcp-managed-host-jobs.py
 44fc7bcf1f44c08e180008071ef5b036e561a384958a44e1a185d4203127de52  tests/test-mcp-native-direct-upgrade.py
 2fd0eaf87686918632486fee1604b0d5150300f8c6b9c0e14f8a51df4daa5e76  tests/test-mcp-native-domain.py
 16e8d3bfbb91e5244ee2ff59d84bff279896f297be6155f0c59e7da970bf3ff7  tests/test-mcp-native-letsencrypt-preflight.py
