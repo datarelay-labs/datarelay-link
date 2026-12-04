@@ -38,9 +38,18 @@ an `exit` file, bounded output (1 MiB per stream, overflow = `OUTPUT_LIMIT`), TE
 whole tree, TTL reaping, and restart recovery by PID start token (`UNKNOWN` when it cannot be
 proven; it never guesses).
 
+## Unattended jobs and lost results
+
+- `MCPBridge.sweep_managed_jobs()` re-authorizes every job that is still inside its execution window
+  (disabled principal, revoked or changed rule, command no longer matched) and queues a grant-free
+  `job_stop` once. It runs every 30 s (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off) in the
+  single-worker bridge and in worker 0 of a multi-worker bridge.
+- If the Agent link drops, a failed `job_start` still returns the server-assigned `job_id` with
+  `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
+  results are `retryable: true`, lost `job_input` is `retryable: false`.
+
 ## Not done yet (tracked on #302)
 
-Server-side per-host/per-principal quotas, a sweeper that stops unattended jobs when a grant is
-revoked while nobody polls, rule-level execution cap, `RECOVERY_REQUIRED` mapping for a lost
-`job_start` delivery, optional PTY/ConPTY, and real Windows/macOS/remote-host and four-client
-evidence.
+Server-side aggregate per-host/per-principal quotas (the Agent enforces its own concurrent and
+per-owner limits today), a rule-level execution cap, optional PTY/ConPTY, and real Windows/macOS/
+remote-host, transport disconnect/reconnect and four-client evidence.

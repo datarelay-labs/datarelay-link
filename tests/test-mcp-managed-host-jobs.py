@@ -209,6 +209,93 @@ class ManagedHostJobTests(_JobFixture):
         return json.loads((Path(self.jobs_root) / key / "meta.json").read_text())["owner"]
 
 
+    def _lose_results_for(self, op, status="TIMEOUT"):
+        """Make the Bridge see no result for one op, as if the Agent link dropped."""
+        original = type(self.bridge)._await_job_result
+
+        def lost(bridge, job_id, client_id, capability, arguments, patterns, timeout):
+            result = original(bridge, job_id, client_id, capability, arguments, patterns, timeout)
+            if arguments.get("op") == op:
+                return {"result": status, "error": "agent did not complete the job"}
+            return result
+
+        return mock.patch.object(type(self.bridge), "_await_job_result", lost)
+
+    def test_lost_start_result_returns_job_id_and_never_invites_resubmit(self):
+        with self._lose_results_for("job_start", "RECOVERY_REQUIRED"):
+            is_error, payload = self.call("job_start", endpoint=HOST, command="echo recovered",
+                                          execution_timeout=30)
+        self.assertTrue(is_error)
+        self.assertEqual(payload["result"], "RECOVERY_REQUIRED")
+        self.assertTrue(str(payload.get("job_id", "")).startswith("mhj_"), payload)
+        self.assertIs(payload.get("retryable"), False)
+        # The job did start on the Agent: polling the same id learns the truth.
+        final, out, _err = self.wait_done(payload["job_id"])
+        self.assertEqual(final["state"], "DONE")
+        self.assertEqual(out, b"recovered\n")
+
+    def test_lost_poll_and_stop_are_retryable_but_lost_input_is_not(self):
+        job_id = self.start("cat")["job_id"]
+        with self._lose_results_for("job_poll"):
+            _e, poll = self.call("job_poll", job_id=job_id)
+        with self._lose_results_for("job_input"):
+            _e, inp = self.call("job_input", job_id=job_id, data_b64="eA==")
+        with self._lose_results_for("job_stop"):
+            _e, stop = self.call("job_stop", job_id=job_id)
+        self.assertIs(poll.get("retryable"), True, poll)
+        self.assertIs(inp.get("retryable"), False, inp)
+        self.assertIs(stop.get("retryable"), True, stop)
+        self.assertEqual(poll.get("job_id"), job_id)
+
+    def _supervisor_state(self, job_id):
+        return self.supervisor.poll(job_id, self._agent_owner(job_id))["state"]
+
+    def _wait_state(self, job_id, wanted, seconds=15):
+        end = time.monotonic() + seconds
+        state = None
+        while time.monotonic() < end:
+            state = self._supervisor_state(job_id)
+            if state in wanted:
+                break
+            time.sleep(0.2)
+        return state
+
+    def test_sweeper_stops_unattended_job_after_grant_revocation_once(self):
+        kept = self.start("sleep 60")["job_id"]
+        revoked_job = self.start("sleep 61")["job_id"]
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)  # nothing revoked yet
+        # Revoke the whole grant: both of this principal's jobs lose authorization.
+        v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
+                               destination=HOST, permission="run", enabled=False, oneshot=True)
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 2)
+        for job_id in (kept, revoked_job):
+            self.assertEqual(self._wait_state(job_id, ("STOPPED",)), "STOPPED")
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)  # no duplicate stop
+
+    def test_background_sweeper_stops_a_revoked_job_without_any_poll(self):
+        job_id = self.start("sleep 60")["job_id"]
+        thread = self.bridge.start_job_sweeper(0.2)
+        self.assertIsNotNone(thread)
+        self.assertIs(self.bridge.start_job_sweeper(0.2), thread)  # idempotent
+        v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
+                               destination=HOST, permission="run", enabled=False, oneshot=True)
+        self.assertEqual(self._wait_state(job_id, ("STOPPED",), seconds=20), "STOPPED")
+
+    def test_sweeper_leaves_authorized_jobs_alone(self):
+        job_id = self.start("sleep 60")["job_id"]
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        time.sleep(0.5)
+        self.assertEqual(self._supervisor_state(job_id), "RUNNING")
+        self.call("job_stop", job_id=job_id)
+
+    def test_sweeper_stops_jobs_of_a_disabled_principal(self):
+        job_id = self.start("sleep 60")["job_id"]
+        self.plane.conn.execute("UPDATE ai_principals SET enabled = 0 WHERE name = 'ops'")
+        self.plane.commit_if_autonomous()
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 1)
+        self.assertEqual(self._wait_state(job_id, ("STOPPED",)), "STOPPED")
+
+
 class OldAgentTests(DispatchFixture):
     """Default fixture Agent = an Agent that predates the job API (plain exec result)."""
 

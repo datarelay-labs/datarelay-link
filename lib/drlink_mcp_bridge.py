@@ -20,6 +20,7 @@ import contextlib
 import functools
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
@@ -402,6 +403,9 @@ MANAGED_JOB_TOOLS = frozenset({"job_start", "job_poll", "job_input", "job_stop"}
 DEFAULT_JOB_EXECUTION_SECONDS = 3600
 MAX_JOB_EXECUTION_SECONDS = 24 * 3600
 MAX_JOB_POLL_WAIT_MS = 5000
+JOB_RESULT_LOST = frozenset({"TIMEOUT", "EXPIRED", "CANCELLED", "RECOVERY_REQUIRED"})
+JOB_SWEEP_GRACE_SECONDS = 3600
+DEFAULT_JOB_SWEEP_SECONDS = 30
 
 
 def _result_payload(result: dict):
@@ -757,6 +761,8 @@ class MCPBridge:
         self.plane = plane or ControlPlane(self.root)
         self.running_ops = {}
         self._lock = threading.Lock()
+        self._sweep_stop = threading.Event()
+        self._sweeper: Optional[threading.Thread] = None
         self._agents = {}
         self._agent_stop = threading.Event()
         self._job_results = {}
@@ -891,6 +897,9 @@ class MCPBridge:
         return wanted
 
     def close(self) -> None:
+        self._sweep_stop.set()
+        if self._sweeper is not None and self._sweeper.is_alive():
+            self._sweeper.join(timeout=5)
         self._agent_stop.set()
         native = getattr(self, "_native_full", None)
         if native is not None:
@@ -1610,10 +1619,18 @@ class MCPBridge:
         result = self.call_tool(principal, "exec", agent_args, authz_operand=command)
         return self._finish_managed_job(result, job_id)
 
-    def _finish_managed_job(self, result: dict, job_id: str) -> dict:
-        if result.get("isError"):
-            return result
+    def _finish_managed_job(self, result: dict, job_id: str, op: str = "job_start") -> dict:
         payload = _result_payload(result)
+        if result.get("isError"):
+            if isinstance(payload, dict) and str(payload.get("result", "")).upper() in JOB_RESULT_LOST:
+                # The Agent link dropped: the operation may or may not have happened.
+                payload["job_id"] = job_id
+                payload["retryable"] = op in ("job_poll", "job_stop")
+                if op == "job_start":
+                    payload["hint"] = ("the job may have started or may still start; call job_poll with "
+                                       "this job_id and do not resubmit the command")
+                return _text_result(json.dumps(payload, indent=2), is_error=True)
+            return result
         if not isinstance(payload, dict) or "state" not in payload:
             # An Agent without the job API ran no command (the command is job_command only).
             return _text_result("UNSUPPORTED: this Agent does not support the Managed Host job API; "
@@ -1655,8 +1672,7 @@ class MCPBridge:
         if result.get("isError") and _result_text(result).startswith("DENY"):
             self._queue_job_revoke(principal, row, endpoint_row["name"], job_id)
             return result
-        finished = self._finish_managed_job(result, job_id)
-        return finished
+        return self._finish_managed_job(result, job_id, name)
 
     @staticmethod
     def _job_op_arguments(name: str, arguments: dict, agent_args: dict) -> Optional[str]:
@@ -1675,7 +1691,7 @@ class MCPBridge:
             agent_args["eof"] = bool(arguments.get("eof"))
         return None
 
-    def _queue_job_revoke(self, principal, row, endpoint_name: str, job_id: str) -> None:
+    def _queue_job_revoke(self, principal, row, endpoint_name: str, job_id: str) -> bool:
         """Authorization failed for a job that may still run: stop it without any grant."""
         correlation_id = _new_correlation_id()
         try:
@@ -1690,9 +1706,95 @@ class MCPBridge:
                                           capability="exec", result="DENY",
                                           operand="managed job revoked: stop queued",
                                           correlation_id=correlation_id)
+            return True
         except Exception as exc:
             _log_internal_error(exc, tool="job_stop", correlation_id=correlation_id, job_id=job_id,
                                 what="job revoke stop could not be queued")
+            return False
+
+    def _job_stop_pending_or_done(self, job_id: str) -> bool:
+        rows = self.plane.conn.execute(
+            "SELECT status FROM ai_jobs WHERE capability = 'exec' "
+            "AND json_extract(payload_json, '$.arguments.job_key') = ? "
+            "AND json_extract(payload_json, '$.arguments.op') = 'job_stop'", (job_id,)).fetchall()
+        return any(row["status"] in ("queued", "running", "done") for row in rows)
+
+    def _job_still_authorized(self, row, endpoint_name: str, command: str):
+        """Return (principal, authorized) for the principal that started this job."""
+        found = self.plane.conn.execute(
+            "SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)).fetchone()
+        if found is None:
+            return None, False
+        principal = dict(found)
+        if not principal.get("enabled") or principal.get("credential_status") != "active":
+            return principal, False
+        decision = self._authorize(principal, endpoint_name, "exec", command)
+        return principal, decision["action"] == "ALLOW"
+
+    def start_job_sweeper(self, interval: Optional[float] = None) -> Optional[threading.Thread]:
+        """Run sweep_managed_jobs periodically (DRLINK_MCP_JOB_SWEEP_SECONDS, default 30, 0 = off)."""
+        if interval is None:
+            raw = os.environ.get("DRLINK_MCP_JOB_SWEEP_SECONDS", "").strip()
+            try:
+                interval = float(raw) if raw else DEFAULT_JOB_SWEEP_SECONDS
+            except ValueError:
+                LOG.warning("DRLINK_MCP_JOB_SWEEP_SECONDS must be a number; using %d", DEFAULT_JOB_SWEEP_SECONDS)
+                interval = DEFAULT_JOB_SWEEP_SECONDS
+        if interval <= 0 or (self._sweeper is not None and self._sweeper.is_alive()):
+            return self._sweeper
+
+        def _loop() -> None:
+            while not self._sweep_stop.wait(interval):
+                try:
+                    self.sweep_managed_jobs()
+                except Exception as exc:
+                    _log_internal_error(exc, tool="job_stop", what="managed job sweep failed")
+
+        self._sweeper = threading.Thread(target=_loop, daemon=True, name="drlink-mcp-job-sweeper")
+        self._sweeper.start()
+        return self._sweeper
+
+    def sweep_managed_jobs(self, *, now: Optional[datetime] = None) -> int:
+        """Stop unattended Managed Host jobs whose authorization no longer holds.
+
+        Polling re-authorizes only while somebody polls. This closes the gap for a job nobody
+        reads any more: a disabled principal or a revoked/changed rule stops it. Returns the
+        number of grant-free stops queued; a stop already queued or done is never duplicated.
+        """
+        now = now or datetime.now(timezone.utc)
+        floor = (now - timedelta(seconds=MAX_JOB_EXECUTION_SECONDS + JOB_SWEEP_GRACE_SECONDS)).strftime("%Y-%m-%d")
+        rows = self.plane.conn.execute(
+            "SELECT id, principal_id, endpoint_object_id, client_id, created_at, payload_json FROM ai_jobs "
+            "WHERE capability = 'exec' AND json_extract(payload_json, '$.arguments.op') = 'job_start' "
+            "AND substr(created_at, 1, 10) >= ? ORDER BY created_at", (floor,)).fetchall()
+        queued = 0
+        for row in rows:
+            arguments = json.loads(row["payload_json"]).get("arguments") or {}
+            job_id = arguments.get("job_key")
+            if not job_id or self._job_stop_pending_or_done(job_id):
+                continue
+            try:
+                started = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            window = int(arguments.get("execution_timeout") or DEFAULT_JOB_EXECUTION_SECONDS) + JOB_SWEEP_GRACE_SECONDS
+            if (now - started).total_seconds() > window:
+                continue  # past its execution deadline and retention: the Agent reaped it
+            endpoint = self.plane.conn.execute(
+                "SELECT name FROM objects WHERE id = ?", (row["endpoint_object_id"],)).fetchone()
+            if endpoint is None:
+                continue
+            principal, authorized = self._job_still_authorized(
+                row, endpoint["name"], arguments.get("job_command") or "")
+            if authorized:
+                continue
+            if principal is None:
+                principal = {"id": row["principal_id"], "name": "-"}
+            if self._queue_job_revoke(principal, row, endpoint["name"], job_id):
+                queued += 1
+        return queued
 
     def call_tool(self, principal, name: str, arguments: dict, *, authz_operand: Optional[str] = None) -> dict:
         if name in MANAGED_JOB_TOOLS and authz_operand is None:
@@ -2720,6 +2822,8 @@ def _run_worker(host, port, root, index, count, rundir) -> None:
     bridge.listen_port = int(port)
     bridge.worker_index = index
     bridge.worker_count = count
+    if index == 0:
+        bridge.start_job_sweeper()
     bridge._shared_rate = SharedRateLimiter(os.path.join(rundir, "rate.sqlite"))
     bridge.warm_up()
     httpd = _ReusePortServer((host, int(port)), make_handler(bridge))
@@ -2826,6 +2930,7 @@ def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
     bridge = MCPBridge(root=root, auto_agents=False)
     bridge.listen_host = host
     bridge.listen_port = int(port)
+    bridge.start_job_sweeper()
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(bridge))
     httpd._drlink_native_accept = bridge._dispatch_admission.accept
     httpd.serve_forever()
