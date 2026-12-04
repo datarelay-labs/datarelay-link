@@ -1336,8 +1336,10 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
         traceback.print_exc(file=sys.stderr)
         try:
             _send_simple_sock(request, 403, "Forbidden", b"authorization unavailable\n")
-        except Exception:
-            pass
+        except OSError:
+            # The client may have disconnected while the fail-closed response
+            # was being written; the original internal failure is logged above.
+            return
     finally:
         gw.bump_active(-1)
         gw.release_source(source_ip)
@@ -1626,7 +1628,9 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                 pass
             try:
                 _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
-            except Exception:
+            except OSError:
+                # A malformed-request response is best effort after client
+                # framing has already failed.
                 pass
         except OSError:
             try:
@@ -1681,11 +1685,12 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
                     },
                     cfg=cfg,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write("[drlink-egress] resource-limit audit failed: %s\n" % type(exc).__name__)
             try:
                 _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
-            except Exception:
+            except OSError:
+                # The rejected client may have gone away before the response.
                 pass
             try:
                 request.close()
@@ -1702,13 +1707,13 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
                 finally:
                     try:
                         self.shutdown_request(request)
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
             else:
                 try:
                     self.shutdown_request(request)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
             finally:
                 self._slot_sem.release()
 

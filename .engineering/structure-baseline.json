@@ -121,48 +121,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request.run:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1705,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request.run:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1710,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1684,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1688,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:_handle_client_inner:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1629,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:handle_client:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1339,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:tools/frp-client-set:<module>:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
