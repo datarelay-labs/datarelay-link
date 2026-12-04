@@ -23,7 +23,9 @@ class RetroDetectionReportTests(unittest.TestCase):
 
     def test_diagnostic_tail_keeps_assertion_before_later_output(self):
         lines = ["ASSERT: rollback left an unexpected file"] + ["routine output"] * 8
-        report = retro_detect.diagnostic_tail(lines)
+        result = {"ok": False, "kind": "FAILED", "test": "fixture.py",
+                  "output": "\n".join(lines), "returncode": 1}
+        report = retro_detect.tail(result)
         self.assertIn("ASSERT: rollback left an unexpected file", report)
 
 
