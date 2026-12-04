@@ -156,6 +156,20 @@ class ManagedHostJobTests(_JobFixture):
             self.assertTrue(bridge._reserve_managed_job("principal-%d" % i, principal_id, "host-%d" % i, 300))
         self.assertFalse(bridge._reserve_managed_job("principal-over", principal_id, "another-host", 300))
 
+    def test_server_quota_reclaims_expired_uncertain_start_reservation(self):
+        bridge = self.bridge
+        principal_id = self.principal["id"]
+        self.assertTrue(bridge._reserve_managed_job("expired-uncertain", principal_id, "host-expired", 30))
+        self.plane.conn.execute(
+            "UPDATE managed_job_reservations SET expires_at=? WHERE job_id=?",
+            ("2000-01-01T00:00:00+00:00", "expired-uncertain"))
+        self.plane.commit_if_autonomous()
+
+        self.assertTrue(bridge._reserve_managed_job("after-expiry", principal_id, "host-expired", 30))
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT job_id FROM managed_job_reservations WHERE job_id='expired-uncertain'"
+        ).fetchone())
+
     def test_server_quota_serializes_concurrent_reservations_across_bridges(self):
         second_plane = ControlPlane(self.tmp)
         second_bridge = MCPBridge(root=self.tmp, plane=second_plane, auto_agents=False)
