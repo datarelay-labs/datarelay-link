@@ -1409,10 +1409,11 @@
     "roles": "server",
     "category": "Remote Access",
     "summary": "Create or edit a Remote Access rule",
-    "detail": "Create or edit a Remote Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
+    "detail": "Create or edit a Remote Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set remote-access <RULE>",
       "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled",
+      "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
       "set remote-access enabled",
       "set remote-access disabled"
     ],
@@ -1439,6 +1440,7 @@
       "source": null,
       "destination": null,
       "service": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }
@@ -1499,10 +1501,11 @@
     "roles": "server",
     "category": "Internet Access",
     "summary": "Create or edit an Internet Access rule",
-    "detail": "Create or edit an Internet Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
+    "detail": "Create or edit an Internet Access rule. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set internet-access <RULE>",
       "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled",
+      "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled expires 24h",
       "set internet-access enabled",
       "set internet-access disabled"
     ],
@@ -1528,6 +1531,7 @@
       "source": null,
       "destination": null,
       "service": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }
@@ -1588,12 +1592,13 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; set ai-access enabled/disabled controls the entire policy. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self.",
+    "detail": "Bare set ai-access opens the guided Rule name prompt; set ai-access enabled/disabled controls the entire policy. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
       "set ai-access allow-ops source automation-ai destination production-servers permission operations enabled",
       "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled",
+      "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled expires 24h",
       "set ai-access enabled",
       "set ai-access disabled"
     ],
@@ -1620,6 +1625,7 @@
       "paths": null,
       "accounts": null,
       "default-account": null,
+      "expires": null,
       "enabled": false,
       "disabled": false
     }
@@ -3078,10 +3084,12 @@
     ],
     "roles": "server",
     "category": "Managed Hosts",
-    "summary": "Add a Managed Host to a Managed Host Group",
-    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports.",
+    "summary": "Manage a Managed Host's Group membership or Remote Services",
+    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services.",
     "examples": [
-      "set managed-host ubuntu-prod group edge"
+      "set managed-host ubuntu-prod group edge",
+      "set managed-host ubuntu-prod remote-service https",
+      "set managed-host ubuntu-prod remote-service https destination this-host service https enabled"
     ],
     "args": [
       {
@@ -3090,14 +3098,15 @@
         "required": true
       },
       {
-        "name": "group",
+        "name": "group|remote-service",
         "complete": [
-          "group"
+          "group",
+          "remote-service"
         ],
         "required": true
       },
       {
-        "name": "<GROUP>",
+        "name": "<GROUP|NAME>",
         "complete": "groups",
         "required": true
       }
@@ -3207,10 +3216,11 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Remove a Managed Host or remove its Managed Host Group membership",
-    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form.",
+    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form. The remote-service form queues deletion of exactly one owned Remote Service, with confirmation; it never retires the Managed Host.",
     "examples": [
       "unset managed-host ubuntu-prod",
-      "unset managed-host ubuntu-prod group edge"
+      "unset managed-host ubuntu-prod group edge",
+      "unset managed-host ubuntu-prod remote-service https"
     ],
     "args": [
       {
@@ -3219,14 +3229,15 @@
         "required": true
       },
       {
-        "name": "group",
+        "name": "group|remote-service",
         "complete": [
-          "group"
+          "group",
+          "remote-service"
         ],
         "required": false
       },
       {
-        "name": "<GROUP>",
+        "name": "<GROUP|NAME>",
         "complete": "groups",
         "required": false
       }

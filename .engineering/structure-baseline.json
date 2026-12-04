@@ -1,0 +1,1722 @@
+{
+ "analyzer_version": 2,
+ "closed_rules": [
+  "S4"
+ ],
+ "closure_evidence": {
+  "S4": [
+   "F-17/18"
+  ]
+ },
+ "entries": {
+  "S1:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5661,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane._mark_generation_failed:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=runtime_generations",
+   "line": 6738,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane._terminalize_expired_queued_ai_jobs:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5639,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_oauth_pending",
+   "line": 5113,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:1": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_oauth_pending",
+   "line": 5138,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5848,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:1": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5858,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:2": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5868,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:3": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 5879,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.compile_runtime:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=runtime_generations",
+   "line": 6677,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 6067,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.deny_oauth_pending:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_oauth_pending",
+   "line": 5187,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 7236,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.refresh_agent_lifecycle:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 5760,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.remove_client.write:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=objects",
+   "line": 2484,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=ai_jobs",
+   "line": 6004,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_control_plane.py:ControlPlane.upsert_client.write:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=objects",
+   "line": 2284,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_mgmt_sync.py:server_report_remote_service_status.write:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 2130,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_upgrade_reconcile.py:_apply_health:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 1270,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_upgrade_reconcile.py:_release_stale_port:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 1245,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 855,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=remote_service_meta",
+   "line": 910,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 6764,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:_mark_dependency_degraded:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 6430,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 7745,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:1": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 7791,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:2": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 7866,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 9851,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 9861,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 6841,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 8836,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 856,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 1196,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:1": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 1215,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S1:lib/drlink_v24_runtime.py:mark_runtime_status:2": {
+   "cause": "status changed without transition validation",
+   "detail": "table=agent_remote_services",
+   "line": 1225,
+   "rule": "S1",
+   "step": "2/3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_sources",
+   "line": 1545,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_destinations",
+   "line": 1546,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_configuration_bundle.py:_plan_policy_rule._apply:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 1547,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_cli.py:_set.write:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=enrollments",
+   "line": 975,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_cli.py:_unset:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=enrollments",
+   "line": 1184,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:ensure_ai_jobs_safety_schema:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_jobs",
+   "line": 870,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1053,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1057,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1061,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1065,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:4": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=runtime_generations",
+   "line": 1074,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:5": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=schema_migrations",
+   "line": 1096,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_control_db.py:initialize:6": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 1100,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 672,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 680,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_bridge.py:SharedRateLimiter._count:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rate_hits",
+   "line": 684,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_tls.py:_audit:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=audit_events",
+   "line": 719,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mcp_tls.py:save_state:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 624,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1232,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1250,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1269,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 1278,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1814,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1818,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1819,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=fixed_tcp",
+   "line": 589,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 784,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 813,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_runtime_policy.py:sync_enrolled_client:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 818,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_apply_health:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1270,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_apply_legacy_client_metadata:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=system_meta",
+   "line": 284,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_import_legacy_service:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1226,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 1235,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1240,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:_release_stale_port:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1245,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 1868,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:apply_legacy_enrolled_lan_projection_repairs:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 1874,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_fixed_tcp_for_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=fixed_tcp",
+   "line": 768,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 855,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 873,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_destination_name:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 884,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 910,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 928,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_managed_host:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 939,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_upgrade_reconcile.py:rematerialize_published_targets_for_service_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=published_services",
+   "line": 797,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=?",
+   "line": 3966,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_demote_agent_runtime_for_reverification:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6764,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_invalidate_agent_remote_service_runtime_verification:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6746,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_mark_dependency_degraded:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6430,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_mark_legacy_requests_delivered:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=managed_remote_service_requests",
+   "line": 397,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_reconcile_agent_from_server_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6673,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_policy_path_scopes",
+   "line": 5479,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_policy_path_scopes",
+   "line": 5481,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 7745,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9852,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:activate_enrolled_services_as_remote_services:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9862,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:allocate_endpoint_port:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=port_reservations",
+   "line": 8095,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_enrolled_service_object:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=service_objects",
+   "line": 9528,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_policy_mode:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 2540,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_v2_schema:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 441,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:ensure_v2_schema:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=service_objects",
+   "line": 457,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:invalidate_runtime_verification_for_restart:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 6841,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9669,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9703,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3031,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3041,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:rematerialize_rule_services:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=rule_services",
+   "line": 3051,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9794,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:set_remote_service_agent._persist_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 8836,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:set_remote_service_agent:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 9017,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 6127,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_object_catalog",
+   "line": 6144,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 139,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_codes",
+   "line": 140,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_tokens",
+   "line": 141,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:3": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_clients",
+   "line": 142,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:4": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_sessions",
+   "line": 143,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:5": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 144,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 99,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_principals",
+   "line": 108,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_clients",
+   "line": 121,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 272,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=ai_oauth_pending",
+   "line": 299,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 856,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1021,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1196,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1215,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:lib/drlink_v24_runtime.py:mark_runtime_status:2": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=agent_remote_services",
+   "line": 1225,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:calculate_restore_access_security_impact:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=access_policies",
+   "line": 1355,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:post_restore_reconcile:0": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=clients",
+   "line": 852,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S2:tools/frp-restore:post_restore_reconcile:1": {
+   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
+   "detail": "table=remote_service_meta",
+   "line": 853,
+   "rule": "S2",
+   "step": "3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane._fail_closed_stale_running_ai_jobs:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 5661,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane._terminalize_expired_queued_ai_jobs:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 5639,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.approve_oauth_pending:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_oauth_pending",
+   "line": 5113,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 5848,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:1": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 5858,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.claim_ai_jobs:2": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 5879,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 6067,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 7236,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=ai_jobs",
+   "line": 6004,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S3:tools/frp-restore:post_restore_reconcile:0": {
+   "cause": "guarded UPDATE result discarded; lost race is silent",
+   "detail": "table=remote_service_meta",
+   "line": 853,
+   "rule": "S3",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 7555,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 7242,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_control_plane.py:coherent_read.read:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".rollback()",
+   "line": 408,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_mcp_tls.py:_audit:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 733,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_mcp_tls.py:_audit:1": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".rollback()",
+   "line": 737,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_mcp_tls.py:save_state:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 629,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 1287,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 594,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24.py:_commit_if_autonomous:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 478,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_ai_identity.py:begin_authorization_code:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 176,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 145,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 126,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_ai_identity.py:verify_authorization_code:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 273,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_ai_identity.py:verify_authorization_code:1": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 300,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:lib/drlink_v24_runtime.py:mark_runtime_status:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 1236,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:tools/frp-backup:snapshot_sqlite:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 97,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S5:tools/frp-restore:post_restore_reconcile:0": {
+   "cause": "transaction boundary owned by the caller, not the connection owner",
+   "detail": ".commit()",
+   "line": 854,
+   "rule": "S5",
+   "step": "2/3"
+  },
+  "S6:lib/drlink_configuration_bundle.py:_plan_ai_rule._apply:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1655,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_configuration_bundle.py:_sync_client_group:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1418,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_configuration_bundle.py:export_configuration:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 710,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_configuration_bundle.py:export_configuration:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 734,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 7556,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane._cimd_https_get_pinned:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 4610,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane._close_quietly:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 482,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 6880,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 7169,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 6906,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_bridge.py:MCPBridge._observe_expired_rules:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1253,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_bridge.py:MCPBridge.refresh_local_agents._run:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 868,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_bridge.py:make_handler.Handler.do_POST:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2212,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_full_control.py:Output.__del__:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 356,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_runtime.py:_reap_process_after_native_start_failure:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 496,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_tls.py:_audit:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 738,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_tls.py:_ensure_acme_account:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1017,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_tls.py:activate_material._do:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1597,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mcp_tls.py:renew_if_due:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1847,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2254,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2258,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_runtime_policy.py:ControlPlaneCache._close_cached_plane:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 846,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_runtime_policy.py:ControlPlaneCache.open_isolated:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 973,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 595,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_upgrade_reconcile.py:reconcile_from_allocator:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2149,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_upgrade_reconcile.py:validate_restore_mgmt_identity_consistency:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2525,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 7759,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24.py:format_show_agent:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 9994,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 8226,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 8520,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24_runtime.py:_apply_agent_runtime_serialized:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1016,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24_runtime.py:build_desired_runtime_services:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 310,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24_wizard.py:_remote_service_destination_names:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1796,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/drlink_v24_wizard.py:_remote_service_destination_names:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1804,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request.run:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 108,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request.run:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 113,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 81,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:LineEditor.bind:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 185,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:LineEditor.bind:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 200,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:LineEditor.bind:2": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 207,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:LineEditor.bind:3": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 225,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:LineEditor.bind:4": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 229,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:run_repl:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 383,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_ctl_repl.py:run_repl:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 393,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_doctor.py:check_egress_control:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2489,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_doctor.py:check_egress_control:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2562,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_doctor.py:check_egress_control:2": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2605,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_egress_control.py:_default_egress_listen_port:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 51,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_egress_control.py:_default_egress_listen_port:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 65,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_egress_control.py:assert_tcp_relay_listen_port_allowed:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2645,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_egress_control.py:doctor_issues:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 3078,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_egress_runtime.py:PolicyCache.authorize:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 608,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_enrollment_lifecycle.py:load_audit_emit:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 709,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_health_check.py:probe_target:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 276,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:lib/frp_service_profiles.py:_load_health_module:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 182,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/drlink-tcp-egress.py:serve:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 644,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/drlink-tcp-egress.py:serve:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 648,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/drlink-tcp-egress.py:sync_listeners:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 556,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/drlink-tcp-egress.py:sync_listeners:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 560,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:PolicyCache._checkout_idle:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 280,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:PolicyCache._discard:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 288,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:PolicyCache.open_isolated:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 239,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:make_handler.Handler._close_plane:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 424,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:make_handler.Handler.do_POST._handle:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 508,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-access-plugin.py:make_handler.Handler.do_POST._handle:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 548,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request.run:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1705,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request.run:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1710,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1684,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1688,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:_handle_client_inner:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1629,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-egress-gateway.py:handle_client:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1339,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:Allocator.complete_bootstrap_for_enrollment:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 2939,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:count_active_unused_bootstrap_tickets:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1020,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:make_handler.Handler.do_DELETE._handle:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 4303,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:make_handler.Handler.do_GET._handle:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 4137,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:make_handler.Handler.do_POST._handle:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 4236,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:revoke_bootstrap_tickets_by_batch:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1081,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:server/frp-port-allocator.py:sync_enrollment_to_control_plane:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 242,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-client-set:<module>:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 272,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-create-client:main:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1142,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-create-client:main:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1220,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-enroll-bulk:main:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 211,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-enrollment-revoke:main:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 188,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-group-set:audit:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 106,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-release-client:<module>:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 268,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-release-service:<module>:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 261,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-restore:calculate_restore_access_security_impact:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1374,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-restore:calculate_restore_access_security_impact:1": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 1379,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-restore:post_restore_reconcile:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 874,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-revoke-client:<module>:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 202,
+   "rule": "S6",
+   "step": "3"
+  },
+  "S6:tools/frp-server-set:main:0": {
+   "cause": "failure swallowed; caller cannot tell success from failure",
+   "detail": "except: pass/continue",
+   "line": 127,
+   "rule": "S6",
+   "step": "3"
+  }
+ },
+ "phase": "ratchet"
+}

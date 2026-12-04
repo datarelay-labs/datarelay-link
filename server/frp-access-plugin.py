@@ -563,6 +563,24 @@ def make_handler(cache: PolicyCache, plugin_path: str):
     return Handler
 
 
+def _start_expiry_relay(cfg: dict) -> None:
+    """Serve the egress account's lapsed-Rule observations (drlink-egress cannot write the Control DB)."""
+    try:
+        import pwd
+
+        import drlink_expiry_relay as relay
+
+        egress_uid = pwd.getpwnam(relay.EGRESS_ACCOUNT).pw_uid
+        root = RP.root_from_cfg(cfg)
+        if not os.path.isdir(os.path.dirname(relay.socket_path(root))):
+            return
+        relay.serve(root, allowed_uids={0, egress_uid}, group=relay.EGRESS_ACCOUNT)
+    except KeyError:
+        return  # no egress account on this host: nothing needs the relay
+    except Exception as exc:  # never keep the access plugin from serving
+        print("WARNING: rule-expiry relay not started: %s" % exc, file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Data Relay Link Remote Access Plugin (NewUserConn)")
     parser.add_argument(
@@ -603,6 +621,7 @@ def main():
         )
 
     server = AccessServer((host, port), handler)
+    _start_expiry_relay(cfg)
     print("drlink-access listening on http://%s:%s%s" % (host, port, plugin_path), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

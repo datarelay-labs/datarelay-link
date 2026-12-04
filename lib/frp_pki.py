@@ -423,6 +423,28 @@ def validate_existing_materials(paths):
             % paths['dir']
         ) from exc
     verify_cert_signed_by_ca(paths['ca_crt'], paths['server_crt'])
+    # Independently valid files are not enough: the stored private key must
+    # belong to the certificate beside it, otherwise the TLS stack rejects the
+    # pair (KEY_VALUES_MISMATCH) after ensure/restore already reported success.
+    verify_key_matches_cert(paths['ca_key'], paths['ca_crt'], 'CA', paths['dir'])
+    verify_key_matches_cert(paths['server_key'], paths['server_crt'], 'server', paths['dir'])
+
+
+def verify_key_matches_cert(key_path, cert_path, label, pki_dir):
+    openssl = openssl_bin()
+    try:
+        from_cert = _run([openssl, 'x509', '-in', str(cert_path), '-noout', '-pubkey']).stdout
+        from_key = _run([openssl, 'rsa', '-in', str(key_path), '-pubout']).stdout
+    except PkiError as exc:
+        raise PkiError(
+            'allocator %s private key could not be compared with its certificate: %s' % (label, exc)
+        ) from exc
+    if not from_cert.strip() or from_cert.strip() != from_key.strip():
+        raise PkiError(
+            'allocator %s private key does not match its certificate; refusing to use or '
+            'replace the existing PKI. Restore the matching files under %s or remove all of '
+            'them to generate a new CA.' % (label, pki_dir)
+        )
 
 
 def ensure_pki(pki_dir, public_host, extra_hosts=None):

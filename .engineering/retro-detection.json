@@ -1,0 +1,217 @@
+{
+ "defects": [
+  {
+   "id": "IA-04/08/09/12",
+   "fix": "e142185db05a67e926cf8a597bef957558de081f",
+   "class": "C1"
+  },
+  {
+   "id": "IA-05/06",
+   "fix": "09b0e25fb7c3af921ecb7aed7fc48050c4dbd1d1",
+   "class": "C1"
+  },
+  {
+   "id": "IA-07",
+   "fix": "0fb297ad155587c339923db50cc73cd9b1eb628a",
+   "class": "C1"
+  },
+  {
+   "id": "IA-01/02/03/26",
+   "fix": "9c494dbfb147416a1384a6576e09a94c6a80b2c3",
+   "class": "C3"
+  },
+  {
+   "id": "IA-25/27/35",
+   "fix": "c4b70e05efb08948242ca33149642af3725c866c",
+   "class": "C4"
+  },
+  {
+   "id": "IA-14/15",
+   "fix": "d7cd51c37e2e80288f2ff32d7e53aecd34220eca",
+   "class": "C1"
+  },
+  {
+   "id": "IA-28",
+   "fix": "976fb20acadd1cfaebd086e9da0fee1e8157b024",
+   "class": "C3"
+  },
+  {
+   "id": "IA-24",
+   "fix": "44e88d0d187f6b15cf8e80814f630602a1ec6ae4",
+   "class": "C3"
+  },
+  {
+   "id": "IA-29/36",
+   "fix": "83812f07bcdb4c84a0ba745853382222338558d7",
+   "class": "C5"
+  },
+  {
+   "id": "IA-30",
+   "fix": "5eaee9de2a2a953f52a4dbf63c515e29de1c8f49",
+   "class": "C2"
+  },
+  {
+   "id": "IA-32",
+   "fix": "e10e0d297243deabff633116a8728ba41e3a3c9b",
+   "class": "C4"
+  },
+  {
+   "id": "IA-24b",
+   "fix": "9266817b4facce506f1085458bb3a5e1171c8b21",
+   "class": "C3",
+   "waiver": "Test-only change: it makes a fixture independent of host listeners. There is no product defect for a verifier to catch; the fixture is exercised by tests/test-v24-remote-service-distributed-atomicity.py in every run."
+  },
+  {
+   "id": "IA-31",
+   "fix": "d59cec29ec2f8d47ca925698cb9f9908ac543398",
+   "class": "C4"
+  },
+  {
+   "id": "IA-33",
+   "fix": "f70c96cda957f83f5995a8e0fdc5bc8b48a6ef3f",
+   "class": "C4"
+  },
+  {
+   "id": "IA-34",
+   "fix": "cdbef0d7bb922674967a2f33833f915c56c0ebc2",
+   "class": "C4",
+   "verifier_ref": "HEAD",
+   "tests": [
+    "tests/retro/ia34-oversized-input.py"
+   ],
+   "expect": "AssertionError",
+   "note": "the fix's own test imports a constant the fix adds, so a verifier written against the public reader is used"
+  },
+  {
+   "id": "IA-18",
+   "fix": "a27f650809023297bf45dea12f0aa565224b65ca",
+   "class": "C5"
+  },
+  {
+   "id": "IA-10",
+   "fix": "37513e73f8565424a9783249997d00431ec0dd5d",
+   "class": "C1"
+  },
+  {
+   "id": "F-01/03/04/05/08",
+   "fix": "704dc4c8f9758f1097b68a1ddcb51a59a8957dcf",
+   "class": "C2"
+  },
+  {
+   "id": "F-06",
+   "fix": "1288606e82cbdff354915d12a2eb5775611bae1c",
+   "class": "C2",
+   "waiver": "The verifier drives the real Remote Access Wizard in tests/human-ux-e2e, which is Full E2E. The owner has not authorised Full E2E runs before their own test, so it cannot be executed here; it is listed as WAIVED, never as detected."
+  },
+  {
+   "id": "F-13/15",
+   "fix": "67cf11baee583a15c8a90d9c222815226a8eb190",
+   "class": "C2"
+  },
+  {
+   "id": "F-14",
+   "fix": "0fa6caf31c97c4d8aa90e2a42cad6ac246a7e0a3",
+   "class": "C2"
+  },
+  {
+   "id": "F-12",
+   "fix": "e589a8c7fd403624bcb12f2fe1ac3017fc42a011",
+   "class": "C2"
+  },
+  {
+   "id": "F-10/11",
+   "fix": "e85baf77f7824bf58f17f42602500a119510661b",
+   "class": "C5",
+   "expect": "unsupported ConfigurationBundle YAML line"
+  },
+  {
+   "id": "IA-17",
+   "fix": "a10edd5574023f0aae2b7a76badead94bdab61c9",
+   "class": "C3"
+  },
+  {
+   "id": "IA-11",
+   "fix": "36f9fab70494523c3258efcf5f7cc6cb92ffab0c",
+   "class": "C6"
+  },
+  {
+   "id": "IA-13",
+   "fix": "8ed57aea4623e56e0b5e6f0c54a051374187f633",
+   "class": "C2"
+  },
+  {
+   "id": "F-02/07/09",
+   "fix": "d67d7a5793b68d46b346de66c63e114bc1a9a7f7",
+   "class": "C2"
+  },
+  {
+   "id": "F-17/18",
+   "class": "C2",
+   "fix": "df0c7850c74830bf1e149a634189bcdb3728926d",
+   "tests": [
+    "tests/test-batch-transaction-ownership.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "batch() never owned a transaction: failed batch persisted, no Revision"
+  },
+  {
+   "id": "S2a-queue-cancel-ack",
+   "class": "C1",
+   "fix": "fa93dc7d3378ad3eb3dcad7d3293636bc5bbd522",
+   "tests": [
+    "tests/test-central-queue-operation-state.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "operation state kept apart from configuration; request cancel/ack race-safe (F-16/F-20)"
+  },
+  {
+   "id": "S2b-win-cancel-answer",
+   "class": "C1",
+   "fix": "91419acec52da4877e53b95452251c613ca283f7",
+   "tests": [
+    "tests/windows/test-v24-managed-remote-service-requests.ps1"
+   ],
+   "note": "Windows Agent answers a request cancelled after delivery with FAILED/CANCELLED"
+  },
+  {
+   "id": "S2c-restore-history",
+   "class": "C1",
+   "fix": "c68b1bb938f2fe24d8f6d093e8e23a0cf89c8210",
+   "tests": [
+    "tests/test-central-queue-operation-state.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "Agent history is kept apart from the restored request state (O3)"
+  },
+  {
+   "id": "S2d-runtime-proof-ack",
+   "class": "C1",
+   "fix": "d248aa42",
+   "tests": [
+    "tests/test-v24-remote-service-distributed-atomicity.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "APPLIED requires current runtime verification before Server acknowledgement"
+  },
+  {
+   "id": "S2e-atomic-restore-fence",
+   "class": "C1",
+   "fix": "a45c93d2",
+   "tests": [
+    "tests/test-central-queue-operation-state.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "Restore epoch rotation and pending request retirement share one transaction"
+  },
+  {
+   "id": "S2f-cancel-after-effect",
+   "class": "C1",
+   "fix": "cc809f47",
+   "tests": [
+    "tests/test-v24-remote-service-distributed-atomicity.py"
+   ],
+   "expect": "AssertionError|FAIL:",
+   "note": "Cancellation after committed publication preserves effect and reports it accurately"
+  }
+ ]
+}

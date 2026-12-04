@@ -12,6 +12,18 @@ git ls-files -z '*.sh' | xargs -0 -r -n 1 bash -n --
 echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 
+echo "=== structural ratchet and retro-detection manifest ==="
+# New structural violations, unremoved fixed entries, an uncovered closure and a manifest entry
+# without a runnable verifier all fail the PR. The slow behavioural proof (verifiers fail on the
+# defective commit) runs in lint.yml `retro-detection` on main/tags and on demand.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tools/retro_detect.py --verify-manifest
+if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+  python3 tools/structure_lint.py --check --against "$(git merge-base HEAD origin/main)"
+fi
+
 echo "=== pinned Rust runtime regression ==="
 cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml
@@ -139,12 +151,14 @@ python3 tests/test-short-url-qualified-provenance.py
 python3 tests/test-short-url-derived-installer.py
 python3 tests/test-legacy-backup-migration.py
 python3 tests/test-egress-runtime-no-list-permission.py
+python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-agent-catalog-progress.py
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-fresh-client-trust-bootstrap.py
 python3 tests/test-zero-touch-windows-pin.py
 python3 tests/test-v24-final-closure.py

@@ -120,6 +120,8 @@ set server bootstrap-hostname <FQDN>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -198,6 +200,29 @@ Rule detail uses `Service` for the selected Service Object or Service Group name
 which can be reused in `test` or an edit. `Service details` shows its expanded
 protocol/port values; those values do not replace the named selector.
 
+### Optional Rule expiry (WHITELIST allow Rules)
+
+Remote Access, Internet Access and AI Access Rules accept one optional trailing field. There is no new
+command, resource or menu; omit it and nothing changes.
+
+```text
+set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
+set internet-access allow-update source office destination updates.example.com expires 2026-12-31T09:00:00+09:00
+set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
+```
+
+- `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
+  absolute time. `expires <RFC3339 with offset>` is stored as that instant in UTC. `expires never` clears it.
+- A new Rule is permanent. Editing a Rule without `expires` keeps its current value.
+- Only an allow Rule in a WHITELIST can expire. A BLACKLIST Rule or a deny Rule is rejected with no change.
+- An expired Rule is kept and shown as `expired`, which is different from `disabled`. Setting a later
+  `expires` (or `never`) on an enabled expired Rule reactivates it after the normal review.
+- When the last Rule of a WHITELIST expires the plane keeps its mode: access is denied, never opened.
+- Expiry is checked for every new connection, request or job (including AI jobs that were queued before
+  they start). It does not end sessions or jobs that were already admitted.
+- Creating or changing an expiry is audited with the absolute time. The first time an expired Rule causes a
+  denial, one `rule-expiry-observed` audit event is written; repeated denials do not add more.
+
 Internet Access:
 
 ```text
@@ -263,11 +288,32 @@ Remote Access disabled enforcement means ALLOW ALL.
 
 There is no public rule-order command and no per-rule `allow|deny` action field.
 
+### Managed Host Remote Service (Server)
+
+The Server operator can create or edit a compatible Agent's Remote Service using the
+reviewed wizard or one-shot command above, and can disable/enable it using the
+same named command with only `disabled` or `enabled`. The owning Agent receives
+the typed request on its authenticated lifecycle exchange and uses its existing
+local mutation and synchronization logic. `show managed-host <HOST> remote-services`
+lists the request result (`PENDING`, `APPLIED`, or `FAILED`) separately from runtime
+health. A queued request is not a working endpoint. A disconnected or older
+Agent may leave a request pending; do not assume success. Concurrent local
+configuration changes reject the queued edit instead of overwriting them.
+Existing TCP/Fixed TCP Service Objects and Groups are selected in the wizard (UDP and
+other unsupported choices are not offered), and a missing Service Object can be
+created inline. An Apply that changes nothing writes no revision. Existing access policies
+remain unchanged; test the appropriate policy and real traffic independently.
+Deletion requires confirmation, and same-pool edits preserve the existing
+endpoint. Linux/macOS Agents apply requests in the Python lifecycle worker and
+Windows Agents in the PowerShell lifecycle worker, under the same local lock and
+with the same stale-definition, replay and result rules.
+
 ## 6. Server unset commands
 
 ```text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 

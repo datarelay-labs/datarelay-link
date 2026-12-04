@@ -677,8 +677,26 @@ function Invoke-FrpLifecycleWorkerCycle {
     }
     if ($LifecycleDue) {
         try {
-            $null = Invoke-FrpAgentLifecycle -State 'connected'
-            $rc = Invoke-FrpWithClientLock { Invoke-FrpV24LifecycleSync }
+            $heartbeat = Invoke-FrpAgentLifecycle -State 'connected'
+            # Server-managed Remote Service requests arrive in the signed heartbeat
+            # response and are applied under the same client lock as local edits.
+            $managedRequests = @()
+            $forceReconcile = ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat['reconcile_required'] -is [bool] -and $heartbeat['reconcile_required'])
+            if ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat.Contains('remote_service_requests')) {
+                $managedRequests = @($heartbeat['remote_service_requests'])
+            }
+            $rc = Invoke-FrpWithClientLock {
+                if ($heartbeat -is [System.Collections.IDictionary] -and
+                    @($heartbeat['remote_service_capabilities']) -contains 'ack_v1') {
+                    $retried = Retry-FrpV24ManagedRequestReceipts
+                    if ($null -ne $retried) {
+                        $managedRequests = @($retried['remote_service_requests'])
+                        $forceReconcile = ($forceReconcile -or $retried['reconcile_required'] -eq $true)
+                    }
+                }
+                if ($managedRequests.Count -gt 0) { Invoke-FrpV24ManagedRemoteServiceRequests -Requests $managedRequests }
+                else { Invoke-FrpV24LifecycleSync -ForceReconcile:$forceReconcile }
+            }
             $result.Lifecycle = if ($rc -eq 0) { 'SYNC_OK' } else { 'SYNC_FAILED' }
         } catch {
             $result.Lifecycle = Get-FrpWorkerFailureClass $_

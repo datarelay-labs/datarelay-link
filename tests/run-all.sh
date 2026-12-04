@@ -128,6 +128,7 @@ done
 ./tests/test-server-install-config.sh
 ./tests/test-qualified-artifacts.sh
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-qualified-artifacts.py
 ./tests/test-install-config-hardening.sh
 ./tests/test-install-server-help.sh
@@ -161,6 +162,7 @@ python3 tests/test-control-state-global-lock.py
 python3 tests/test-restore-preflight.py
 python3 tests/test-restore-readiness.py
 ./tests/test-frp-client.sh
+./tests/test-client-lock-ownership.sh
 ./tests/test-release-service-client-state-reconcile.sh
 ./tests/test-client-sync-reconcile.sh
 ./tests/test-source-arg.sh
@@ -304,6 +306,7 @@ python3 tests/test-machine-id-validation.py
 ./tests/test-authoritative-state-missing.sh
 ./tests/test-target-health.sh
 ./tests/test-support-bundle.sh
+python3 tests/test-support-bundle-log-sanitation.py
 python3 tests/test-support-canonical-policy.py
 python3 tests/test-service-profiles.py
 python3 tests/test-client-installer-url-hostname.py
@@ -362,6 +365,31 @@ python3 tests/test-v24-status-parity.py
 python3 tests/test-v24-reference-delete-upsert-race.py
 python3 tests/test-v24-bootstrap-catalog-convergence.py
 python3 tests/test-v24-managed-host-policy.py
+python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-managed-remote-service-wizard.py
+python3 tests/test-v24-wizard-supported-service-choices.py
+python3 tests/test-v24-wizard-group-and-noop.py
+python3 tests/test-egress-session-peer-reauth.py
+python3 tests/test-mcp-universal-client-compat.py
+python3 tests/test-session-expiry-admission-only.py
+python3 tests/test-v24-ai-claim-revalidation.py
+python3 tests/test-v24-central-queue-lifecycle.py
+python3 tests/test-central-queue-operation-state.py
+python3 tests/test-server-epoch-protocol.py
+python3 tests/test-batch-transaction-ownership.py
+python3 tests/test-v24-file-executor-safety.py
+python3 tests/test-v24-mgmt-response-integrity.py
+python3 tests/test-v24-ux03-service-diagnosis.py
+python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
+python3 tests/test-v24-ux06-rule-expiry.py
+python3 tests/test-v24-ux06-oneshot-expiry.py
+python3 tests/test-v24-ux06-queued-ai-job-expiry.py
+python3 tests/test-v24-ux06-bundle-expiry.py
+python3 tests/test-v24-ux06-wizard-expiry.py
+python3 tests/test-v24-ux06-show-expiry.py
+python3 tests/test-v24-ux06-expiry-audit.py
+python3 tests/test-v24-ux06-policy-expiry-audit.py
+python3 tests/test-v24-ux06-expiry-persistence.py
 python3 tests/test-v24-runtime-allocator.py
 python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-doctor-agent-runtime-projection.py
@@ -406,6 +434,17 @@ python3 tests/test-v24-network-mutation-atomicity.py
 python3 tests/test-v24-oneshot-strict-partial-edit.py
 python3 tests/test-v24-real-managed-host-executor.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py
+# Structural-violation ratchet: new violations and unremoved fixed entries both fail.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tools/retro_detect.py --verify-manifest
+python3 tests/test-v24-wizard-draft-fidelity.py
+python3 tests/test-projection-refresh-atomicity.py
+python3 tests/test-pki-key-pairing.py
+python3 tests/test-sbom-dependency-inventory.py
+python3 tests/test-v24-bundle-strict-schema.py
+python3 tests/test-upgrade-restart-closure.py
 python3 tests/test-v24-offline-tombstone-duplicate.py
 python3 tests/test-v24-restore-atomic-cutover.py
 python3 tests/test-v24-unified-disaster-recovery.py

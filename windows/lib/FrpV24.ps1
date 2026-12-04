@@ -342,8 +342,338 @@ function Update-FrpV24RuntimeStatus {
     return $allAcknowledged
 }
 function Invoke-FrpV24LifecycleSync {
+    param([switch]$ForceReconcile)
+    if ($ForceReconcile) { return (Invoke-FrpV24Synchronize) }
+    # A healthy acknowledged status must not hide an outstanding local delete intent: a
+    # queued Server release is completed only by the explicit synchronization.
+    if (@(Get-FrpV24PendingDeletes).Count -gt 0) { return (Invoke-FrpV24Synchronize) }
     if (Update-FrpV24RuntimeStatus) { return 0 }
     return (Invoke-FrpV24Synchronize)
+}
+function Get-FrpV24ManagedRequestReceiptPath {
+    return (Join-Path (Get-FrpStateDir) 'v24-managed-request-receipts.json')
+}
+function Read-FrpV24ManagedRequestReceipts {
+    $store = [ordered]@{}
+    $path = Get-FrpV24ManagedRequestReceiptPath
+    if (-not (Test-Path -LiteralPath $path)) { return $store }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $store }
+        $parsed = $raw | ConvertFrom-Json
+        foreach ($p in $parsed.PSObject.Properties) {
+            $entry = [ordered]@{ status = [string]$p.Value.status; reason = [string]$p.Value.reason }
+            foreach ($key in @('epoch','desired_hash','acked_at')) {
+                $prop = $p.Value.PSObject.Properties[$key]
+                if ($null -ne $prop) { $entry[$key] = $prop.Value }
+            }
+            $store[[string]$p.Name] = $entry
+        }
+    } catch {
+        throw 'ERROR: managed Remote Service request receipts are unreadable'
+    }
+    return $store
+}
+function Save-FrpV24ManagedRequestReceipts {
+    param([Parameter(Mandatory=$true)]$Store)
+    Initialize-FrpDirectories
+    $path = Get-FrpV24ManagedRequestReceiptPath
+    $tmp = $path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($Store | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
+    Restrict-FrpFileAcl -Path $tmp
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Restrict-FrpFileAcl -Path $path
+}
+function Set-FrpV24ManagedReceiptState {
+    param($Store, [string]$Id, [AllowNull()][object]$ExpectedStatus,
+          [string]$Status, [string]$Reason, $Epoch, [string]$DesiredHash, $AckedAt)
+    $exists = $Store.Contains($Id)
+    $current = if ($exists) { [string]$Store[$Id].status } else { $null }
+    if ($current -cne $ExpectedStatus) {
+        throw 'ERROR: managed Remote Service receipt changed during transition'
+    }
+    $allowed = if (-not $exists) {
+        ($Status -ceq 'STARTED' -and $Reason -ceq '') -or
+            ($Status -ceq 'FAILED' -and $Reason -ceq 'CANCELLED')
+    } elseif ($current -ceq 'STARTED') {
+        $Status -cin @('APPLIED','FAILED')
+    } else {
+        # Replays may report a terminal receipt, but can never change it.
+        $Status -ceq $current -and $Reason -ceq [string]$Store[$Id].reason
+    }
+    if (-not $allowed) { throw 'ERROR: illegal managed Remote Service receipt transition' }
+    if ($exists -and $current -cne 'STARTED') { return $false }
+    $Store[$Id] = [ordered]@{ status=$Status; reason=$Reason; epoch=$Epoch;
+        desired_hash=$DesiredHash; acked_at=$AckedAt }
+    return $true
+}
+# Requests arrive as hashtables from the verified lifecycle response; tests and
+# other callers may pass objects. Read both shapes the same way.
+function Get-FrpV24ManagedFieldNames {
+    param($Object)
+    if ($Object -is [System.Collections.IDictionary]) { return @($Object.Keys | ForEach-Object { [string]$_ }) }
+    return @($Object.PSObject.Properties | ForEach-Object { [string]$_.Name })
+}
+function Get-FrpV24ManagedField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+function ConvertTo-FrpV24ManagedDefinition {
+    param($Record)
+    if ($null -eq $Record) { return $null }
+    $port = $null
+    if ($Record.remote_port) { $port = [int64]$Record.remote_port }
+    return [ordered]@{
+        destination = [string]$Record.destination
+        service = [string]$Record.service_object
+        enabled = ([bool]($Record.enabled -ne $false))
+        endpoint_port = $port
+    }
+}
+function Test-FrpV24ManagedDefinitionEqual {
+    param($Current, $Expected)
+    if ($null -eq $Current -or $null -eq $Expected) { return ($null -eq $Current -and $null -eq $Expected) }
+    $names = @(Get-FrpV24ManagedFieldNames $Expected | Sort-Object)
+    if (($names -join ',') -ne 'destination,enabled,endpoint_port,service') { return $false }
+    foreach ($key in @('destination', 'service')) {
+        $want = Get-FrpV24ManagedField $Expected $key
+        if ($want -isnot [string] -or $want -cne [string]$Current[$key]) { return $false }
+    }
+    $enabled = Get-FrpV24ManagedField $Expected 'enabled'
+    if ($enabled -isnot [bool] -or $enabled -ne [bool]$Current['enabled']) { return $false }
+    $port = Get-FrpV24ManagedField $Expected 'endpoint_port'
+    if ($null -eq $port -or $null -eq $Current['endpoint_port']) { return ($null -eq $port -and $null -eq $Current['endpoint_port']) }
+    if ($port -is [bool] -or $port -isnot [ValueType]) { return $false }
+    return ([int64]$port -eq [int64]$Current['endpoint_port'])
+}
+function Assert-FrpV24ManagedRequest {
+    param($Request, [string]$MachineId)
+    if ($null -eq $Request -or $Request -is [string] -or $Request -is [ValueType]) {
+        throw 'ERROR: invalid Remote Service request'
+    }
+    $names = @(Get-FrpV24ManagedFieldNames $Request)
+    if ([string](Get-FrpV24ManagedField $Request 'client_id') -cne $MachineId) {
+        throw 'ERROR: Remote Service request does not target this Agent'
+    }
+    $rid = Get-FrpV24ManagedField $Request 'id'
+    if ($rid -isnot [string] -or $rid -cnotmatch '^rsreq_[0-9a-f]{16}\z') {
+        throw 'ERROR: invalid Remote Service request identity'
+    }
+    $name = Get-FrpV24ManagedField $Request 'name'
+    if ($name -isnot [string] -or $name -cnotmatch '^[A-Za-z][A-Za-z0-9._-]{0,63}\z' -or
+        $name -iin @('enabled', 'disabled', 'policy')) {
+        throw 'ERROR: invalid Remote Service name'
+    }
+    $operation = Get-FrpV24ManagedField $Request 'operation'
+    if ($operation -isnot [string] -or $operation -cnotin @('set', 'delete') -or $names -notcontains 'expected') {
+        throw 'ERROR: unsupported Remote Service request operation'
+    }
+    if ($operation -eq 'set') {
+        $desired = Get-FrpV24ManagedField $Request 'desired'
+        if ($null -eq $desired -or $desired -is [string] -or $desired -is [ValueType] -or
+            (@(Get-FrpV24ManagedFieldNames $desired | Sort-Object) -join ',') -ne 'destination,enabled,service') {
+            throw 'ERROR: invalid typed Remote Service request'
+        }
+        foreach ($key in @('destination', 'service')) {
+            $value = Get-FrpV24ManagedField $desired $key
+            if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { throw 'ERROR: invalid typed Remote Service request' }
+        }
+        if ((Get-FrpV24ManagedField $desired 'enabled') -isnot [bool]) { throw 'ERROR: invalid typed Remote Service request' }
+    }
+}
+function Resolve-FrpV24StartedManagedRequest {
+    <#
+    .SYNOPSIS
+      Resolve a STARTED receipt (apply began, result never recorded) from the real
+      local state. The request is never re-applied; a crash after the effect was
+      saved is reported as it is, anything else as INTERRUPTED. Returns status, reason.
+    #>
+    param($Request, [string]$Name, [string]$Operation)
+    $saved = Get-FrpV24RemoteRecord -Name $Name
+    if ($Operation -eq 'delete') {
+        if (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $Name }).Count -gt 0) {
+            return @('FAILED', 'ACTIVATION_PENDING')
+        }
+        if ($null -eq $saved) { return @('APPLIED', '') }
+        return @('FAILED', 'INTERRUPTED')
+    }
+    $desired = Get-FrpV24ManagedField $Request 'desired'
+    if ($null -eq $saved -or $null -eq $desired -or $saved.pending_allocation -eq $true -or -not $saved.remote_port -or
+        (Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $Name })) {
+        return @('FAILED', 'INTERRUPTED')
+    }
+    $selfAliases = @('this-host', 'this_host', 'self')
+    $savedDest = [string]$saved.destination
+    $wantDest = [string](Get-FrpV24ManagedField $desired 'destination')
+    $sameDest = ($savedDest -ieq $wantDest) -or
+        (($selfAliases -contains $savedDest.ToLowerInvariant()) -and ($selfAliases -contains $wantDest.ToLowerInvariant()))
+    if ($sameDest -and ([string]$saved.service_object -ieq [string](Get-FrpV24ManagedField $desired 'service')) -and
+        ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled'))) {
+        return @('FAILED', 'ACTIVATION_PENDING')
+    }
+    return @('FAILED', 'INTERRUPTED')
+}
+function Get-FrpV24ManagedRequestDigest {
+    param($Request)
+    $intent = [ordered]@{}
+    foreach ($key in @('id','client_id','name','operation','desired','expected')) {
+        $intent[$key] = Get-FrpV24ManagedField $Request $key
+    }
+    return (Get-FrpSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes((Get-FrpCanonicalJson -Object $intent))))
+}
+function Confirm-FrpV24ManagedReceiptAcks {
+    param($Store, [object[]]$Sent, $Response)
+    if ($null -eq $Response -or -not ((Get-FrpV24ManagedFieldNames $Response) -contains 'remote_service_acks')) { return }
+    $acks = @(Get-FrpV24ManagedField $Response 'remote_service_acks')
+    if ($acks.Count -gt $Sent.Count) { throw 'ERROR: invalid managed receipt acknowledgement count' }
+    $confirmed = @{}
+    foreach ($ack in $acks) {
+        $rid = [string](Get-FrpV24ManagedField $ack 'id')
+        $transmitted = @($Sent | Where-Object { $_.id -ceq $rid })
+        if ($transmitted.Count -ne 1 -or $confirmed.ContainsKey($rid) -or
+            (Get-FrpV24ManagedField $ack 'epoch') -cne (Get-FrpV24ManagedField $transmitted[0] 'epoch') -or
+            (Get-FrpV24ManagedField $ack 'disposition') -notin @('RECORDED','ALREADY_FINAL','STALE_EPOCH')) {
+            throw 'ERROR: invalid managed receipt acknowledgement identity'
+        }
+        $confirmed[$rid] = $transmitted[0]
+    }
+    $changed = $false
+    foreach ($rid in $confirmed.Keys) {
+        if (-not $Store.Contains($rid)) { continue }
+        $entry = $Store[$rid]; $receipt = $confirmed[$rid]
+        if ($entry.epoch -ceq (Get-FrpV24ManagedField $receipt 'epoch') -and
+            $entry.status -ceq $receipt.status -and $entry.reason -ceq $receipt.reason -and -not $entry.acked_at) {
+            $entry['acked_at'] = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $changed = $true
+        }
+    }
+    if ($changed) { Save-FrpV24ManagedRequestReceipts -Store $Store }
+}
+function Retry-FrpV24ManagedRequestReceipts {
+    $store = Read-FrpV24ManagedRequestReceipts
+    $results = New-Object System.Collections.ArrayList
+    foreach ($rid in $store.Keys) {
+        $entry = $store[$rid]
+        if ($entry.status -in @('APPLIED','FAILED') -and $entry.epoch -and -not $entry.acked_at) {
+            [void]$results.Add([ordered]@{id=$rid; status=$entry.status; reason=$entry.reason; epoch=$entry.epoch})
+            if ($results.Count -ge 8) { break }
+        }
+    }
+    if ($results.Count -eq 0) { return $null }
+    $response = Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results)
+    Confirm-FrpV24ManagedReceiptAcks -Store $store -Sent @($results) -Response $response
+    return $response
+}
+
+function Invoke-FrpV24ManagedRemoteServiceRequests {
+    <#
+    .SYNOPSIS
+      Apply Server-queued typed Remote Service requests through the ordinary
+      local set/unset operations (caller holds the client lock). Mirrors the
+      Linux/macOS Agent: a STARTED receipt is saved before applying so a lost
+      acknowledgement can never replay an old request over a later local edit.
+    #>
+    param([Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Requests)
+    if (-not (Test-Path -LiteralPath (Get-FrpIdentityMacPath))) {
+        throw 'ERROR: Remote Service requests require enrolled management response authentication'
+    }
+    $items = @($Requests)
+    if ($items.Count -gt 8) { throw 'ERROR: too many Remote Service requests' }
+    $machineId = [string](Read-FrpClientState).machine_id
+    if (-not $machineId) { throw 'ERROR: management identity is incomplete' }
+    # Validate the whole batch before any request can change local state.
+    foreach ($request in $items) { Assert-FrpV24ManagedRequest -Request $request -MachineId $machineId }
+
+    $store = Read-FrpV24ManagedRequestReceipts
+    $results = New-Object System.Collections.ArrayList
+    foreach ($request in $items) {
+        $rid = [string](Get-FrpV24ManagedField $request 'id')
+        $name = [string](Get-FrpV24ManagedField $request 'name')
+        $operation = [string](Get-FrpV24ManagedField $request 'operation')
+        $requestEpoch = Get-FrpV24ManagedField $request 'epoch'
+        if ($null -ne $requestEpoch -and $requestEpoch -isnot [string]) { throw 'ERROR: invalid managed request epoch' }
+        $digest = Get-FrpV24ManagedRequestDigest -Request $request
+        $receiptEpoch = $requestEpoch
+        $ackedAt = $null
+        if ($store.Contains($rid)) {
+            $receiptEpoch = $store[$rid].epoch
+            $ackedAt = $store[$rid].acked_at
+            if ($store[$rid].desired_hash -and $store[$rid].desired_hash -cne $digest) {
+                throw 'ERROR: managed request identity was reused with different intent'
+            }
+        }
+        $requestContext = @{}
+        if ($requestEpoch -is [string] -and $requestEpoch) {
+            $requestContext['ManagedRequest'] = @{id=$rid; epoch=$requestEpoch}
+        }
+        if ($store.Contains($rid)) {
+            $status = [string]$store[$rid].status
+            $reason = [string]$store[$rid].reason
+            if ($status -eq 'STARTED') {
+                $status, $reason = Resolve-FrpV24StartedManagedRequest -Request $request -Name $name -Operation $operation
+            }
+        } elseif ((Get-FrpV24ManagedField $request 'cancel_requested') -eq $true) {
+            # The Server cancelled after delivery. Nothing was started, so record a final
+            # receipt and do not apply the request.
+            $status = 'FAILED'; $reason = 'CANCELLED'
+        } else {
+            $current = Get-FrpV24RemoteRecord -Name $name
+            $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current
+            $queuedDelete = (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0)
+            [void](Set-FrpV24ManagedReceiptState -Store $store -Id $rid -ExpectedStatus $null `
+                -Status 'STARTED' -Reason '' -Epoch $receiptEpoch -DesiredHash $digest -AckedAt $null)
+            Save-FrpV24ManagedRequestReceipts -Store $store
+            $status = 'FAILED'; $reason = 'CONFLICT'
+            if ((Test-FrpV24ManagedDefinitionEqual -Current $currentDef -Expected (Get-FrpV24ManagedField $request 'expected')) -and -not $queuedDelete) {
+                try {
+                    if ($operation -eq 'delete') {
+                        Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -Quiet @requestContext | Out-Null
+                    } else {
+                        $desired = Get-FrpV24ManagedField $request 'desired'
+                        Invoke-FrpV24SetRemoteService -Name $name `
+                            -Destination ([string](Get-FrpV24ManagedField $desired 'destination')) `
+                            -Service ([string](Get-FrpV24ManagedField $desired 'service')) `
+                            -Enabled ([bool](Get-FrpV24ManagedField $desired 'enabled')) `
+                            -RequireServer -Quiet @requestContext | Out-Null
+                    }
+                    $saved = Get-FrpV24RemoteRecord -Name $name
+                    if ($operation -eq 'delete') {
+                        if ($null -ne $saved) { throw 'Agent deletion is not synchronized' }
+                        # A delete whose Server release is only queued (Server unreachable) is a
+                        # local intent, not a synchronized completion; the queue stays retryable.
+                        if (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0) {
+                            $status = 'FAILED'; $reason = 'ACTIVATION_PENDING'
+                        } else {
+                            $status = 'APPLIED'; $reason = ''
+                        }
+                    } elseif ($null -eq $saved -or $saved.pending_allocation -eq $true -or -not $saved.remote_port) {
+                        throw 'Agent publication is not synchronized'
+                    }
+                    if ($operation -ne 'delete') { $status = 'APPLIED'; $reason = '' }
+                } catch {
+                    # Never return raw exception text or local paths to the Server.
+                    $status = 'FAILED'; $reason = 'APPLY_FAILED'
+                }
+            }
+        }
+        $expectedStatus = if ($store.Contains($rid)) { [string]$store[$rid].status } else { $null }
+        [void](Set-FrpV24ManagedReceiptState -Store $store -Id $rid -ExpectedStatus $expectedStatus `
+            -Status $status -Reason $reason -Epoch $receiptEpoch -DesiredHash $digest -AckedAt $ackedAt)
+        Save-FrpV24ManagedRequestReceipts -Store $store
+        $receiptResult = [ordered]@{ id = $rid; status = $status; reason = $reason }
+        if ($receiptEpoch -is [string] -and $receiptEpoch) { $receiptResult['epoch'] = $receiptEpoch }
+        [void]$results.Add($receiptResult)
+    }
+    if ($results.Count -gt 0) {
+        $response = Invoke-FrpAgentLifecycle -State 'connected' -RemoteServiceResults @($results)
+        Confirm-FrpV24ManagedReceiptAcks -Store $store -Sent @($results) -Response $response
+    }
+    foreach ($r in $results) { if ([string]$r.status -ne 'APPLIED') { return 1 } }
+    return 0
 }
 function Update-FrpV24Runtime {
     if (-not (Test-Path -LiteralPath (Get-FrpTomlPath))) {
@@ -543,7 +873,8 @@ function Invoke-FrpV24SetRemoteService {
         $Enabled = $null,
         [switch]$SkipRuntime,
         [switch]$Quiet,
-        [switch]$RequireServer
+        [switch]$RequireServer,
+        $ManagedRequest = $null
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $existing = Get-FrpV24RemoteRecord -Name $Name
@@ -576,11 +907,12 @@ function Invoke-FrpV24SetRemoteService {
     }
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
+    if ($null -ne $ManagedRequest) { $body['managed_request'] = $ManagedRequest }
 
     try {
         $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/remote-services' -Body $body
     } catch {
-        if ($RequireServer -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($RequireServer -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         $state = Read-FrpClientState
         $ack = [pscustomobject]@{
             name = $Name
@@ -625,7 +957,8 @@ function Invoke-FrpV24UnsetRemoteService {
         [Parameter(Mandatory=$true)][string]$Name,
         [switch]$NoConfirm,
         [switch]$SkipRuntime,
-        [switch]$Quiet
+        [switch]$Quiet,
+        $ManagedRequest = $null
     )
     $existing = Get-FrpV24RemoteRecord -Name $Name
     if ($null -eq $existing) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
@@ -638,10 +971,14 @@ function Invoke-FrpV24UnsetRemoteService {
     $escaped = [Uri]::EscapeDataString($Name)
     $queued = $false
     try {
-        Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
+        if ($null -ne $ManagedRequest) {
+            Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) -Body @{managed_request=$ManagedRequest} | Out-Null
+        } else {
+            Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) | Out-Null
+        }
         Remove-FrpV24PendingDelete -Name $Name
     } catch {
-        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         Add-FrpV24PendingDelete -Name $Name
         $queued = $true
     }
@@ -771,13 +1108,71 @@ function ConvertTo-FrpV24YamlScalar {
     return "'" + $v.Replace("'", "''") + "'"
 }
 
+# Reject a repeated key inside any JSON object. ConvertFrom-Json keeps the last
+# value silently, while the Python parser rejects the document (F-10).
+function Assert-FrpV24JsonUniqueKeys {
+    param([string]$Text)
+    $stack = New-Object System.Collections.ArrayList
+    $i = 0
+    $n = $Text.Length
+    while ($i -lt $n) {
+        $ch = $Text[$i]
+        if ($ch -eq '"') {
+            $j = $i + 1
+            while ($j -lt $n) {
+                if ($Text[$j] -eq '\') { $j += 2; continue }
+                if ($Text[$j] -eq '"') { break }
+                $j++
+            }
+            $raw = $Text.Substring($i + 1, [Math]::Max(0, [Math]::Min($j, $n) - $i - 1))
+            $top = $(if ($stack.Count -gt 0) { $stack[$stack.Count - 1] } else { $null })
+            if ($null -ne $top -and $top.type -eq 'obj' -and $top.expectKey) {
+                $key = $raw
+                try { $key = [regex]::Unescape($raw) } catch { $key = $raw }
+                if ($top.keys.Contains($key)) { throw ('ERROR: duplicate key in ConfigurationBundle: {0}' -f $key) }
+                [void]$top.keys.Add($key)
+                $top.expectKey = $false
+            }
+            $i = $j + 1
+            continue
+        }
+        if ($ch -eq '{') { [void]$stack.Add(@{ type='obj'; keys=(New-Object 'System.Collections.Generic.HashSet[string]'); expectKey=$true }) }
+        elseif ($ch -eq '[') { [void]$stack.Add(@{ type='arr' }) }
+        elseif (($ch -eq '}' -or $ch -eq ']') -and $stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+        elseif ($ch -eq ',' -and $stack.Count -gt 0 -and $stack[$stack.Count - 1].type -eq 'obj') { $stack[$stack.Count - 1].expectKey = $true }
+        $i++
+    }
+}
+
+# sourceRevision follows the Python rule: absent/null/empty means "not supplied";
+# otherwise a non-negative integer (a quoted integer is accepted; booleans,
+# floats and other types are rejected). A Windows Agent has no local revision
+# counter, so the value is validated and carried but never compared (F-11).
+function ConvertTo-FrpV24SourceRevision {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string] -and $Value -eq '') { return $null }
+    $message = 'ERROR: configurationBundle.sourceRevision must be a non-negative integer.'
+    if ($Value -is [bool]) { throw $message }
+    if ($Value -is [int] -or $Value -is [long]) {
+        if ([long]$Value -lt 0) { throw $message }
+        return [long]$Value
+    }
+    if ($Value -isnot [string]) { throw $message }
+    $parsed = [long]0
+    if ($Value.Trim() -cnotmatch '^[+-]?[0-9]+$' -or -not [long]::TryParse($Value.Trim(), [System.Globalization.NumberStyles]::AllowLeadingSign, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -or $parsed -lt 0) { throw $message }
+    return $parsed
+}
+
 function ConvertTo-FrpV24ValidatedAgentBundle {
     param($Body)
     if ($null -eq $Body -or $Body -isnot [pscustomobject]) { throw 'ERROR: configurationBundle must be a mapping' }
-    if ([string]$Body.context -ne 'agent') { throw 'ERROR: ConfigurationBundle context must be agent on a Windows Agent Host' }
+    if (([string]$Body.context).Trim() -ne 'agent') { throw 'ERROR: ConfigurationBundle context must be agent on a Windows Agent Host' }
     foreach ($field in @($Body.PSObject.Properties.Name)) {
         if ($field -cnotin @('context','sourceRevision','remoteServices')) { throw ('ERROR: unknown Agent Bundle section: {0}' -f $field) }
     }
+    $revision = $null
+    if ('sourceRevision' -cin @($Body.PSObject.Properties.Name)) { $revision = ConvertTo-FrpV24SourceRevision -Value $Body.sourceRevision }
     $items = @()
     if ($null -ne $Body.remoteServices) {
         if ($Body.remoteServices -isnot [array]) { throw 'ERROR: remoteServices must be a list' }
@@ -815,7 +1210,9 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
             throw 'ERROR: invalid enabled value; expected true or false'
         }
     }
-    return [pscustomobject]@{context='agent';remoteServices=$items}
+    $result = [pscustomobject]@{context='agent';remoteServices=$items}
+    if ($null -ne $revision) { $result | Add-Member -NotePropertyName sourceRevision -NotePropertyValue $revision }
+    return $result
 }
 
 function Read-FrpV24AgentBundle {
@@ -834,12 +1231,21 @@ function Read-FrpV24AgentBundle {
     if ([string]::IsNullOrWhiteSpace($text)) { throw 'ERROR: ConfigurationBundle is empty' }
     $trim = $text.TrimStart()
     if ($trim.StartsWith('{')) {
+        Assert-FrpV24JsonUniqueKeys -Text $text
         $doc = $text | ConvertFrom-Json
+        $rootNames = @($doc.PSObject.Properties.Name)
+        if ('configurationBundle' -cnotin $rootNames) { throw 'ERROR: configurationBundle root is required' }
+        if ($rootNames.Count -ne 1) { throw 'ERROR: ConfigurationBundle must contain only the top-level key configurationBundle' }
         $body = $doc.configurationBundle
         if ($null -eq $body) { throw 'ERROR: configurationBundle root is required' }
         return ConvertTo-FrpV24ValidatedAgentBundle -Body $body
     }
+    $rootSeen = $false
+    $contextSeen = $false
+    $revisionSeen = $false
+    $remoteSeen = $false
     $context = $null
+    $revisionText = $null
     $items = New-Object System.Collections.ArrayList
     $current = $null
     $inRemote = $false
@@ -848,42 +1254,70 @@ function Read-FrpV24AgentBundle {
         $line = $rawLine
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line.TrimStart().StartsWith('#')) { continue }
-        if ($line -match '^[ ]*configurationBundle:[ ]*$') { continue }
+        if ($line -match '^configurationBundle:[ ]*$') {
+            if ($rootSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: configurationBundle' }
+            $rootSeen = $true
+            continue
+        }
+        if (-not $rootSeen) { throw 'ERROR: configurationBundle root is required' }
         if ($line -match '^[ ]{2}context:[ ]*(.+?)[ ]*$') {
+            if ($contextSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: context' }
+            $contextSeen = $true
             $context = [string](ConvertFrom-FrpV24YamlScalar -Text $Matches[1])
+            if ($null -ne $current) { [void]$items.Add([pscustomobject]$current); $current = $null }
+            $inRemote = $false
             continue
         }
-        if ($line -match '^[ ]{2}remoteServices:[ ]*\[\][ ]*$') {
-            $inRemote = $true
+        if ($line -match '^[ ]{2}sourceRevision:[ ]*(?<value>.*?)[ ]*$') {
+            if ($revisionSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: sourceRevision' }
+            $revisionSeen = $true
+            $revisionText = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($revisionText -is [string] -and $revisionText -in @('null','~')) { $revisionText = $null }
+            if ($null -ne $current) { [void]$items.Add([pscustomobject]$current); $current = $null }
+            $inRemote = $false
             continue
         }
-        if ($line -match '^[ ]{2}remoteServices:[ ]*$') {
+        if ($line -match '^[ ]{2}remoteServices:[ ]*(\[\])?[ ]*$') {
+            if ($remoteSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: remoteServices' }
+            $remoteSeen = $true
             $inRemote = $true
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
-        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+name:[ ]*(?<value>.+?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
             $itemIndent = $Matches['indent'].Length
             if ($null -ne $sequenceIndent -and $sequenceIndent -ne $itemIndent) {
                 throw 'ERROR: remoteServices sequence items must use the same indentation'
             }
             $sequenceIndent = $itemIndent
             if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
-            $current = [ordered]@{ name = [string](ConvertFrom-FrpV24YamlScalar -Text $Matches['value']) }
+            $current = [ordered]@{}
+            $field = $Matches['field']
+            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($field -eq 'name') { $value = [string]$value }
+            $current[$field] = $value
             continue
         }
-        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
-            if ($null -eq $current) { throw 'ERROR: remoteServices item must start with name' }
+        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state|name):[ ]*(?<value>.*?)[ ]*$') {
+            if ($null -eq $current) { throw 'ERROR: remoteServices item must start with a list entry' }
             if ($Matches['indent'].Length -ne ($sequenceIndent + 2)) {
-                throw 'ERROR: remoteServices fields must align with their item name'
+                throw 'ERROR: remoteServices fields must align with their item'
             }
-            $current[$Matches['field']] = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $field = $Matches['field']
+            if ($current.Contains($field)) { throw ('ERROR: duplicate key in Remote Service: {0}' -f $field) }
+            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            if ($field -eq 'name') { $value = [string]$value }
+            $current[$field] = $value
             continue
         }
         throw ('ERROR: unsupported ConfigurationBundle YAML line: {0}' -f $line.Trim())
     }
     if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
-    return ConvertTo-FrpV24ValidatedAgentBundle -Body ([pscustomobject]@{context=$context;remoteServices=@($items)})
+    if (-not $rootSeen) { throw 'ERROR: configurationBundle root is required' }
+    $body = [ordered]@{ context = $context }
+    if ($revisionSeen) { $body['sourceRevision'] = $revisionText }
+    $body['remoteServices'] = @($items)
+    return ConvertTo-FrpV24ValidatedAgentBundle -Body ([pscustomobject]$body)
 }
 function Export-FrpV24AgentBundleText {
     $lines = New-Object System.Collections.ArrayList
@@ -1064,6 +1498,9 @@ function Invoke-FrpV24AgentBundleApply {
     $applied = New-Object System.Collections.ArrayList
     try {
         foreach ($c in @($mutating | Where-Object { $_.op -eq 'DELETE' }) + @($mutating | Where-Object { $_.op -ne 'DELETE' })) {
+            # Register before applying: an operation that fails after it changed local state
+            # must be compensated too (the restore is idempotent for an untouched record).
+            [void]$applied.Add($c)
             if ($c.op -eq 'DELETE') {
                 Invoke-FrpV24UnsetRemoteService -Name ([string]$c.name) -NoConfirm -SkipRuntime -Quiet | Out-Null
             } else {
@@ -1077,7 +1514,6 @@ function Invoke-FrpV24AgentBundleApply {
                 }
                 Invoke-FrpV24SetRemoteService @args | Out-Null
             }
-            [void]$applied.Add($c)
         }
         Update-FrpV24Runtime
     } catch {

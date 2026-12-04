@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import io
+import json
 import ssl
 import urllib.error
 import tempfile
@@ -28,7 +29,447 @@ MACHINE = "aabbccddeeff00112233445566778899"
 HOST = "branch-gateway"
 
 
+# The fixture publishes loopback services (ssh/https/fixed-tcp) that do not
+# exist on a disposable root. Target-health probes must therefore not depend on
+# whether the host running the test happens to listen on 22/443/1521.
+# Every other endpoint (for example this test's own management server on an
+# ephemeral port) keeps using the real probe.
+FIXTURE_SERVICE_PORTS = {22, 443, 1521}
+_REAL_PROBE_TCP = v24._probe_tcp
+
+
+def _fixture_probe_tcp(host, port, timeout=0.2):
+    if str(host) in ("127.0.0.1", "::1", "localhost") and int(port) in FIXTURE_SERVICE_PORTS:
+        return True
+    return _REAL_PROBE_TCP(host, port, timeout=timeout)
+
+
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
+    def test_lifecycle_negotiates_capabilities_and_discloses_legacy_agent(self):
+        import contextlib
+        import drlink_control_cli as cli
+        before = self.server.current_revision()
+        legacy = mgmt._request_json("POST", self.base_url + "/v1/agent-lifecycle",
+                                    {"state": "connected"}, root=self.agent_tmp)
+        self.assertEqual(legacy["remote_service_negotiated"], [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        self.assertIn("epoch protection not guaranteed", out.getvalue())
+        modern = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertEqual(set(modern["remote_service_negotiated"]), {"ack_v1", "cancel_v1", "epoch_v1"})
+        self.assertEqual(modern["server_epoch"], v24.current_server_epoch(self.server))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        self.assertIn("epoch_v1", out.getvalue())
+        self.assertEqual(self.server.current_revision(), before)
+
+    def test_negotiated_epoch_rejects_inconsistent_delivery_envelope(self):
+        from unittest import mock
+        response = {"remote_service_negotiated": ["epoch_v1"], "server_epoch": "current",
+                    "remote_service_requests": [{"epoch": "old"}]}
+        with mock.patch.object(mgmt, "_request_json", return_value=response):
+            with self.assertRaises(ControlPlaneError):
+                mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+
+    def test_agent_receipt_echoes_the_epoch_the_request_was_delivered_in(self):
+        # O9: the receipt names the Server epoch of the delivery, so the Server can recognise a
+        # receipt that belongs to an earlier lifetime of its database.
+        v24.queue_managed_remote_service(
+            self.server, MACHINE, 'epoch-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual(requests[0]['epoch'], v24.current_server_epoch(self.server))
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['epoch'], requests[0]['epoch'])
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
+
+    def test_receipt_replay_keeps_original_epoch_not_redelivery_epoch(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'epoch-replay',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = requests[0]['epoch']
+        v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        replacement = v24.rotate_server_epoch(self.server)
+        requests[0]['epoch'] = replacement
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('replay')):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['epoch'], original)
+
+    def test_lost_ack_response_is_reconciled_without_request_redelivery(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'lost-ack',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original_report = mgmt.report_agent_lifecycle_on_server
+        def lose_ack(*args, **kwargs):
+            response = original_report(*args, **kwargs)
+            if kwargs.get('remote_service_results'):
+                raise OSError('lost response after Server commit')
+            return response
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', side_effect=lose_ack):
+            with self.assertRaises(OSError):
+                v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
+        before = self.agent.conn.execute(
+            'SELECT acked_at FROM agent_remote_service_request_receipts WHERE id=?', (requests[0]['id'],)).fetchone()
+        self.assertIsNone(before[0])
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('replay')):
+            response = v24.retry_managed_remote_service_receipts(self.agent, root=self.agent_tmp)
+        self.assertEqual(response['remote_service_requests'], [])
+        self.assertEqual(response['remote_service_acks'][0]['disposition'], 'ALREADY_FINAL')
+        after = self.agent.conn.execute(
+            'SELECT acked_at FROM agent_remote_service_request_receipts WHERE id=?', (requests[0]['id'],)).fetchone()
+        self.assertTrue(after[0])
+
+    def test_stale_delivered_request_cannot_publish_after_epoch_rotation(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'stale-epoch',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.rotate_server_epoch(self.server)
+        self.server.terminalize_restored_remote_service_requests()
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('stale-epoch'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='stale-epoch'").fetchone())
+
+    def test_cancel_after_delivery_before_publication_blocks_stale_copy(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'cancel-before-publish',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, 'cancel-before-publish')
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('cancel-before-publish'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='cancel-before-publish'").fetchone())
+
+    def test_cancel_during_runtime_apply_preserves_committed_effect_and_result(self):
+        import drlink_v24_runtime as runtime
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-after-effect', destination='this-host',
+            service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = runtime.apply_agent_runtime
+        cancelled = []
+
+        def cancel_after_publication(*args, **kwargs):
+            if not cancelled:
+                effect = self.server.conn.execute(
+                    "SELECT effect_applied_at FROM managed_remote_service_requests WHERE id=?",
+                    (queued["id"],)).fetchone()[0]
+                self.assertTrue(effect)
+                outcome = v24.cancel_managed_remote_service_request(
+                    self.server, MACHINE, 'cancel-after-effect')
+                self.assertEqual(outcome["status"], "PENDING")
+                cancelled.append(outcome)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(runtime, "apply_agent_runtime", side_effect=cancel_after_publication):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual((result["results"][0]["status"], result["results"][0]["reason"]), ("APPLIED", ""))
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row["id"], row["status"], row["reason"]), (queued["id"], "APPLIED", ""))
+        self.assertTrue(row["cancel_requested"])
+        self.assertEqual(self._server_pub('cancel-after-effect')["status"], "HEALTHY")
+
+    def test_cancelled_receipt_cannot_claim_no_effect_after_server_publication(self):
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-contradiction', destination='this-host',
+            service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        # Preserve the successful publication but lose the receipt delivery.
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', return_value={}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        v24.cancel_managed_remote_service_request(self.server, MACHINE, 'cancel-contradiction')
+        receipt = dict(result['results'][0], status='FAILED', reason='CANCELLED')
+        v24.acknowledge_managed_remote_service_requests(self.server, MACHINE, [receipt])
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('FAILED', 'CANCEL_AFTER_EFFECT'))
+        self.assertEqual(self._server_pub('cancel-contradiction')['status'], 'HEALTHY')
+        self.assertIn('verify', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, row).lower())
+        history = self.server.conn.execute(
+            "SELECT agent_history FROM managed_remote_service_requests WHERE id=?", (queued['id'],)).fetchone()[0]
+        self.assertEqual(json.loads(history)[-1]['reason'], 'CANCELLED')
+
+    def test_reference_edit_after_delivery_blocks_stale_request(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'stale-ref',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.set_service_object(self.server, 'https', type='tcp', port=8443, oneshot=True)
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertIsNone(self._server_pub('stale-ref'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='stale-ref'").fetchone())
+
+    def test_reference_edit_at_publication_boundary_blocks_stale_request(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'publication-stale-ref',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = v24.managed_request_reference_versions
+        changed = False
+
+        def edit_reference_before_revalidation(plane, client_id, desired):
+            nonlocal changed
+            if plane is self.server and not changed:
+                changed = True
+                plane.conn.execute(
+                    "UPDATE service_objects SET row_version=row_version+1 WHERE name='https'")
+                plane.conn.commit()
+            return original(plane, client_id, desired)
+
+        with mock.patch.object(v24, 'managed_request_reference_versions',
+                               side_effect=edit_reference_before_revalidation):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertTrue(changed, 'publication must re-read reference identity/version')
+        self.assertEqual((result['results'][0]['status'], result['results'][0]['reason']),
+                         ('FAILED', 'APPLY_FAILED'))
+        self.assertIsNone(self._server_pub('publication-stale-ref'))
+
+    def test_server_managed_remote_service_create_edit_delete(self):
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'central-https', destination='this-host',
+            service='https', enabled=True)
+        self.assertEqual(queued['status'], 'PENDING')
+        self.assertIsNone(self._server_pub('central-https'))
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        requests = response['remote_service_requests']
+        self.assertEqual([r['id'] for r in requests], [queued['id']])
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        pub = self._server_pub('central-https')
+        self.assertEqual(pub['target_port'], 443)
+        port = pub['public_port']
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'APPLIED')
+        # A replay only acknowledges the stored result and never re-applies.
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('replay')):
+            v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        edit = v24.queue_managed_remote_service(self.server, MACHINE, 'central-https', enabled=False)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual(requests[0]['id'], edit['id'])
+        v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        pub = self._server_pub('central-https')
+        self.assertEqual(pub['public_port'], port)
+        self.assertEqual(pub['enabled'], 0)
+        v24.queue_managed_remote_service(self.server, MACHINE, 'central-https', delete=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        pub = self._server_pub('central-https')
+        self.assertTrue(pub is None or pub['released'])
+        self.assertIsNone(self.agent.conn.execute("SELECT 1 FROM agent_remote_services WHERE name='central-https'").fetchone())
+
+    def test_server_managed_remote_service_rejects_conflict_and_invalid_target(self):
+        with self.assertRaises(ControlPlaneError):
+            v24.queue_managed_remote_service(self.server, MACHINE, 'invalid',
+                                            destination='this-host', service='not-a-service', enabled=True)
+        request = v24.queue_managed_remote_service(self.server, MACHINE, 'conflict',
+                                                   destination='this-host', service='https', enabled=True)
+        with self.assertRaises(ControlPlaneError):
+            v24.queue_managed_remote_service(self.server, MACHINE, 'conflict',
+                                            destination='this-host', service='ssh', enabled=True)
+        # Receive the request before the local edit to exercise the Agent's
+        # independent conflict guard; earlier edits are rejected at delivery.
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual(len(requests), 1)
+        v24.set_remote_service_agent(self.agent, 'conflict', destination='this-host',
+                                    service='ssh', enabled=True, oneshot=True, root=self.agent_tmp)
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'FAILED')
+        self.assertEqual(self._server_pub('conflict')['target_port'], 22)
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'FAILED')
+        self.assertEqual(request['status'], 'PENDING')
+
+    def test_conflict_before_delivery_is_rejected_without_agent_mutation(self):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, 'early-conflict',
+            destination='this-host', service='https', enabled=True)
+        v24.set_remote_service_agent(self.agent, 'early-conflict', destination='this-host',
+            service='ssh', enabled=True, oneshot=True, root=self.agent_tmp)
+        revision = self.server.current_revision()
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertEqual(response['remote_service_requests'], [])
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']), (queued['id'], 'FAILED', 'CONFLICT'))
+        self.assertEqual(self._server_pub('early-conflict')['target_port'], 22)
+        self.assertEqual(self.server.current_revision(), revision)
+
+    def _apply_pending(self):
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        return v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+
+    def _publish_central_https(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'central-https',
+                                         destination='this-host', service='https', enabled=True)
+        self.assertEqual(self._apply_pending()['results'][0]['status'], 'APPLIED')
+
+    def test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted(self):
+        """IA-06/AUD-01: a saved-but-inactive request must not stay FAILED once the Agent heals."""
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'late-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        with mock.patch('drlink_v24_runtime.apply_agent_runtime',
+                        return_value={'ok': False, 'error': 'controlled runtime failure'}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual((result['results'][0]['status'], result['results'][0]['reason']),
+                         ('FAILED', 'ACTIVATION_PENDING'))
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']),
+                         (queued['id'], 'FAILED', 'ACTIVATION_PENDING'))
+        self.assertIn('retr', v24.managed_remote_service_failure_explanation(self.server, MACHINE, row).lower())
+        # The Agent keeps its saved definition and later reconciles it to HEALTHY.
+        v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp, force_runtime=True)
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('APPLIED', ''))
+        self.assertEqual(self._server_pub('late-https')['target_port'], 443)
+
+    def test_applied_receipt_requires_current_server_runtime_verification(self):
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'proof-https', destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        # Lose the receipt transmission, not the Agent's successful service activation.
+        with mock.patch.object(mgmt, 'report_agent_lifecycle_on_server', return_value={}):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]['status'], 'PENDING')
+        service_id = self.server.conn.execute(
+            "SELECT id FROM published_services WHERE client_id=? AND name='proof-https'", (MACHINE,)).fetchone()[0]
+        # Server runtime evidence was invalidated before the delayed receipt arrived.
+        self.server.conn.execute(
+            "UPDATE remote_service_meta SET runtime_verified=0,status='DEGRADED' WHERE service_id=?",
+            (service_id,))
+        self.server.conn.commit()
+        self.assertEqual(v24.acknowledge_managed_remote_service_requests(
+            self.server, MACHINE, result['results'])[0]['disposition'], 'RECORDED')
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['id'], row['status'], row['reason']),
+                         (queued['id'], 'FAILED', 'ACTIVATION_PENDING'))
+        self.assertEqual(v24.promote_activation_pending_requests(self.server, MACHINE), 0)
+        v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp, force_runtime=True)
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        row = v24.managed_remote_service_requests(self.server, MACHINE)[0]
+        self.assertEqual((row['status'], row['reason']), ('APPLIED', ''))
+
+    def test_server_rejects_duplicate_destination_service_with_actionable_error(self):
+        self._publish_central_https()
+        before = len(v24.managed_remote_service_requests(self.server, MACHINE))
+        with self.assertRaises(ControlPlaneError) as ctx:
+            v24.queue_managed_remote_service(self.server, MACHINE, 'second-https',
+                                             destination='this-host', service='https', enabled=True)
+        text = str(ctx.exception)
+        for needle in ('already exists', 'Destination : this-host', 'Service     : https',
+                       'central-https', 'unset managed-host', 'No changes were applied'):
+            self.assertIn(needle, text)
+        self.assertNotIn('APPLY_FAILED', text)
+        self.assertEqual(len(v24.managed_remote_service_requests(self.server, MACHINE)), before)
+        # Editing the existing owner of the mapping is not a duplicate.
+        v24.queue_managed_remote_service(self.server, MACHINE, 'central-https', enabled=False)
+
+    def test_duplicate_check_is_per_owning_host(self):
+        self._publish_central_https()
+        other = "11223344556677889900aabbccddeeff"
+        self.server.upsert_client(other, label="other", hostname="other")
+        queued = v24.queue_managed_remote_service(self.server, other, 'other-https',
+                                                  destination='this-host', service='https', enabled=True)
+        self.assertEqual(queued['status'], 'PENDING')
+
+    def test_failed_request_explanation_names_cause_and_existing_service(self):
+        self._publish_central_https()
+        base = {'id': 'rsreq_0123456789abcdef', 'name': 'second-https', 'operation': 'set',
+                'status': 'FAILED', 'reason': 'APPLY_FAILED',
+                'desired': {'destination': 'this-host', 'service': 'https', 'enabled': True}}
+        text = v24.managed_remote_service_failure_explanation(self.server, MACHINE, base)
+        self.assertIn('central-https', text)
+        self.assertIn('already used', text)
+        other = dict(base, desired={'destination': 'this-host', 'service': 'ssh', 'enabled': True})
+        text = v24.managed_remote_service_failure_explanation(self.server, MACHINE, other)
+        self.assertNotIn('central-https', text)
+        self.assertIn('show remote-service second-https', text)
+        self.assertIn('changed', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='CONFLICT')))
+        self.assertIn('stopped', v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='INTERRUPTED')))
+        # IA-11: an Agent-applied request the Server cannot verify was not "rejected".
+        mismatch = v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, reason='PUBLICATION_MISMATCH'))
+        self.assertIn('reported this request as applied', mismatch)
+        self.assertIn('show remote-service second-https', mismatch)
+        self.assertNotIn('rejected', mismatch)
+        self.assertNotIn('central-https', mismatch)
+        self.assertIsNone(v24.managed_remote_service_failure_explanation(
+            self.server, MACHINE, dict(base, status='APPLIED', reason='')))
+
+    def test_show_managed_host_explains_failed_request(self):
+        import contextlib
+        import json as _json
+        import drlink_control_cli as cli
+        self._publish_central_https()
+        self.server.conn.execute(
+            "INSERT INTO managed_remote_service_requests(id,client_id,name,operation,desired_json,"
+            "expected_json,status,reason,created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ('rsreq_0123456789abcdef', MACHINE, 'second-https', 'set',
+             _json.dumps({'destination': 'this-host', 'service': 'https', 'enabled': True}),
+             'null', 'FAILED', 'APPLY_FAILED', '2026-12-03T00:00:00Z', '2026-12-03T00:00:01Z'))
+        self.server.conn.commit()
+        out = io.StringIO()
+        import drlink_v24_cli
+        from unittest import mock
+        with contextlib.redirect_stdout(out), mock.patch.object(
+                drlink_v24_cli, "_public_endpoint_host", lambda *_a, **_k: "203.0.113.10"):
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        text = out.getvalue()
+        self.assertIn('second-https  set  FAILED (APPLY_FAILED)', text)
+        self.assertIn('already used by Remote Service', text)
+        self.assertIn('central-https', text)
+
+    def test_server_managed_cli_and_tab(self):
+        import contextlib
+        import drlink_control_cli as cli
+        import frp_ctl_grammar as grammar
+        prefix = "set managed-host " + MACHINE
+        candidates = grammar.completion_candidates(prefix + " ", "server", [MACHINE],
+                                                   {MACHINE: ["central-https"]}, [], trailing=True)
+        self.assertIn("group", candidates)
+        self.assertIn("remote-service", candidates)
+        args = prefix.split() + ["remote-service", "central-https", "destination", "this-host",
+                                "service", "https", "enabled"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.dispatch(args, plane=self.server), 0)
+            self.assertEqual(cli.dispatch(["show", "managed-host", MACHINE, "remote-services"],
+                                          plane=self.server), 0)
+        self.assertIn("PENDING", out.getvalue())
+        reqs = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)["remote_service_requests"]
+        v24.apply_managed_remote_service_requests(self.agent, reqs, root=self.agent_tmp)
+        before = len(v24.managed_remote_service_requests(self.server, MACHINE))
+        with mock.patch.object(cli, "_confirm_from_stdin", return_value=False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.dispatch(["unset", "managed-host", MACHINE, "remote-service",
+                                               "central-https"], plane=self.server), 1)
+        self.assertEqual(len(v24.managed_remote_service_requests(self.server, MACHINE)), before)
+        self.assertEqual(self._server_pub("central-https")["target_port"], 443)
+
+    def test_server_managed_request_host_binding(self):
+        other = "11223344556677889900aabbccddeeff"
+        self.server.upsert_client(other, label="other", hostname="other")
+        queued = v24.queue_managed_remote_service(self.server, other, "other-https",
+                                                   destination="this-host", service="https", enabled=True)
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertFalse(response.get("remote_service_requests"))
+        with self.assertRaises(ControlPlaneError):
+            v24.acknowledge_managed_remote_service_requests(self.server, MACHINE,
+                [{"id": queued["id"], "status": "APPLIED", "reason": ""}])
+        with self.assertRaises(ControlPlaneError):
+            v24.apply_managed_remote_service_requests(self.agent,
+                v24.managed_remote_service_requests(self.server, other), root=self.agent_tmp)
+        self.assertEqual(v24.managed_remote_service_requests(self.server, other)[0]["status"], "PENDING")
+
     def test_backend_unavailable_before_mutation_queues_create_and_delete(self):
         def unavailable(req, **kwargs):
             raise urllib.error.HTTPError(req.full_url, 502, 'Bad Gateway', {},
@@ -78,6 +519,70 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertIsNone(self.agent.conn.execute("SELECT name FROM agent_remote_services WHERE name='ambiguous-ssh'").fetchone())
         self.assertEqual(self.agent.current_revision(), before)
 
+    def _queue_and_apply(self, name, **kwargs):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, name, **kwargs)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.assertEqual([r['id'] for r in requests], [queued['id']])
+        result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        return queued, requests, result
+
+    def _receipt(self, rid):
+        return self.agent.conn.execute(
+            "SELECT status,reason FROM agent_remote_service_request_receipts WHERE id=?", (rid,)).fetchone()
+
+    def _redeliver_as_started(self, rid):
+        """A crash after the effect was saved but before the result was recorded."""
+        self.agent.conn.execute(
+            "UPDATE agent_remote_service_request_receipts SET status='STARTED',reason='' WHERE id=?", (rid,))
+        self.agent.conn.commit()
+
+    def _recover(self, requests):
+        with mock.patch.object(v24, 'set_remote_service_agent', side_effect=AssertionError('never re-applied')), \
+                mock.patch.object(v24, 'unset_remote_service_agent', side_effect=AssertionError('never re-applied')):
+            return v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+
+    def test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted(self):
+        queued, requests, result = self._queue_and_apply('recover-https', destination='this-host',
+                                                         service='https', enabled=True)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertNotEqual(recovered['reason'], 'INTERRUPTED')
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'ACTIVATION_PENDING'))
+        self.assertEqual(tuple(self._receipt(queued['id'])), ('FAILED', 'ACTIVATION_PENDING'))
+        self.assertIsNotNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='recover-https'").fetchone())
+
+    def test_started_receipt_with_delete_effect_in_place_is_reported_applied(self):
+        self._queue_and_apply('recover-gone', destination='this-host', service='https', enabled=True)
+        queued, requests, result = self._queue_and_apply('recover-gone', delete=True)
+        self.assertEqual(result['results'][0]['status'], 'APPLIED')
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('APPLIED', ''))
+        self.assertEqual(tuple(self._receipt(queued['id'])), ('APPLIED', ''))
+
+    def test_started_receipt_without_effect_is_still_interrupted_and_not_retried(self):
+        queued = v24.queue_managed_remote_service(self.server, MACHINE, 'recover-none', destination='this-host',
+                                                  service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        self.agent.conn.execute(
+            "INSERT INTO agent_remote_service_request_receipts(id,status) VALUES(?,'STARTED')", (queued['id'],))
+        self.agent.conn.commit()
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'INTERRUPTED'))
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='recover-none'").fetchone())
+
+    def test_started_receipt_with_a_different_local_definition_is_interrupted(self):
+        queued, requests, _ = self._queue_and_apply('recover-edit', destination='this-host',
+                                                    service='https', enabled=True)
+        self.agent.conn.execute("UPDATE agent_remote_services SET enabled=0 WHERE name='recover-edit'")
+        self.agent.conn.commit()
+        self._redeliver_as_started(queued['id'])
+        recovered = self._recover(requests)['results'][0]
+        self.assertEqual((recovered['status'], recovered['reason']), ('FAILED', 'INTERRUPTED'))
+
     def setUp(self):
         self.server_tmp = tempfile.mkdtemp(prefix="drlink-rs-atom-srv-")
         self.agent_tmp = tempfile.mkdtemp(prefix="drlink-rs-atom-agt-")
@@ -108,6 +613,9 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         os.environ.pop("DRLINK_FAULT_ACTIVATION", None)
         os.environ.pop("DRLINK_MGMT_TOKEN", None)
         os.environ.pop("DRLINK_SERVER_REACHABLE", None)
+        probe = mock.patch.object(v24, "_probe_tcp", side_effect=_fixture_probe_tcp)
+        probe.start()
+        self.addCleanup(probe.stop)
         self.server = ControlPlane(self.server_tmp)
         v24.ensure_v2_schema(self.server.conn)
         self.agent = ControlPlane(self.agent_tmp)
@@ -250,6 +758,21 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(int(after["released"] or 0), 0)
         self.assertEqual(int(after["target_port"]), 22)
         self.assertEqual(int(after["public_port"]), prior_port)
+
+    def test_direct_delete_runtime_deactivation_failure_is_reported_after_saved_delete(self):
+        self._create("svc-deactivate")
+        import drlink_v24_runtime as runtime
+        with mock.patch.object(runtime, "apply_agent_runtime",
+                               return_value={"ok": False, "error": "injected stop failure"}):
+            with self.assertRaisesRegex(ControlPlaneError, "deactivation could not be verified"):
+                v24.unset_remote_service_agent(
+                    self.agent, "svc-deactivate", root=self.agent_tmp, server_reachable=True
+                )
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='svc-deactivate'"
+        ).fetchone())
+        published = self._server_pub("svc-deactivate")
+        self.assertTrue(published is None or int(published["released"] or 0) == 1)
 
     def test_bundle_update_activation_failure_restores_prior_server(self):
         created = self._create("svc")
@@ -423,28 +946,26 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(int(pub["enabled"]), 0)
 
     def test_successful_create_update_delete_unchanged(self):
-        # This test isolates distributed atomicity from target reachability.
-        # The disposable fixture does not run real listeners on ports 22/443;
-        # target-health behavior is covered separately.
-        with mock.patch.object(v24, "_probe_tcp", return_value=True):
-            created = self._create("svc-ok")
-            port = int(created["view"]["endpoint_port"])
-            self.assertEqual(created["view"]["status"], "HEALTHY")
-            self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 22)
+        # Target reachability is hermetic (see _fixture_probe_tcp); target-health
+        # behavior is covered separately.
+        created = self._create("svc-ok")
+        port = int(created["view"]["endpoint_port"])
+        self.assertEqual(created["view"]["status"], "HEALTHY")
+        self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 22)
 
-            updated = v24.set_remote_service_agent(
-                self.agent,
-                "svc-ok",
-                destination="this-host",
-                service="https",
-                enabled=True,
-                oneshot=True,
-                root=self.agent_tmp,
-                server_reachable=True,
-            )
-            self.assertEqual(updated["view"]["status"], "HEALTHY")
-            self.assertEqual(int(updated["view"]["endpoint_port"]), port)
-            self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 443)
+        updated = v24.set_remote_service_agent(
+            self.agent,
+            "svc-ok",
+            destination="this-host",
+            service="https",
+            enabled=True,
+            oneshot=True,
+            root=self.agent_tmp,
+            server_reachable=True,
+        )
+        self.assertEqual(updated["view"]["status"], "HEALTHY")
+        self.assertEqual(int(updated["view"]["endpoint_port"]), port)
+        self.assertEqual(int(self._server_pub("svc-ok")["target_port"]), 443)
 
         v24.unset_remote_service_agent(
             self.agent, "svc-ok", root=self.agent_tmp, server_reachable=True
@@ -622,6 +1143,28 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
                     "SELECT 1 FROM port_reservations WHERE public_port=? AND released=0",
                     (port,),
                 ).fetchone())
+
+
+    def test_agent_does_not_apply_request_cancelled_after_delivery(self):
+        # F-16: the Server marks cancel_requested on a delivered request; the
+        # Agent must answer FAILED/CANCELLED and must not publish the service.
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, 'cancel-me', destination='this-host',
+            service='https', enabled=True)
+        response = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        requests = response['remote_service_requests']
+        self.assertEqual([r['id'] for r in requests], [queued['id']])
+        cancelled = dict(requests[0], cancel_requested=True)
+        result = v24.apply_managed_remote_service_requests(self.agent, [cancelled], root=self.agent_tmp)
+        # The receipt also names the Server epoch of the delivery (O9, additive field).
+        self.assertEqual([{k: v for k, v in r.items() if k != 'epoch'} for r in result['results']],
+                         [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CANCELLED'}])
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='cancel-me'").fetchone())
+        self.assertIsNone(self._server_pub('cancel-me'))
+        row = self.server.conn.execute(
+            "SELECT status,reason FROM managed_remote_service_requests WHERE id=?", (queued['id'],)).fetchone()
+        self.assertEqual((row['status'], row['reason']), ('FAILED', 'CANCELLED'))
 
 
 if __name__ == "__main__":

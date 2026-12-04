@@ -141,6 +141,7 @@ if [[ "$PROJECT_VERSION" == 2.4.* ]]; then
     lib/drlink_mcp_bridge.py \
     lib/drlink_control_db.py \
     lib/drlink_control_plane.py \
+    lib/drlink_transitions.py \
     lib/drlink_control_cli.py \
     lib/drlink_ai_agent.py \
     server/drlink-mcp-bridge.py \

@@ -32,7 +32,7 @@ import tempfile
 
 UNIT = "drlink-mcp-bridge.service"
 MODULES = ("drlink_mcp_bridge.py", "drlink_mcp_full_control.py", "drlink_control_plane.py")
-DEPENDENCIES = ("drlink_mcp_server_executor.py", "drlink_v24.py")
+DEPENDENCIES = ("drlink_mcp_server_executor.py", "drlink_v24.py", "drlink_rule_expiry.py")
 TARGETS = tuple("usr/local/lib/drlink/" + name for name in MODULES) + (
     "etc/systemd/system/drlink-mcp-bridge.service.d/zz-native-full-control.conf",
 )

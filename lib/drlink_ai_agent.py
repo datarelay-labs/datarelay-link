@@ -6,6 +6,8 @@ The server-side MCP Bridge dispatches authorized jobs here over the agent RPC.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import signal
@@ -33,7 +35,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
             text = text[:-1] + "+00:00"
         deadline = datetime.fromisoformat(text)
     except ValueError:
-        return False
+        # An unreadable deadline must stop the job, never let it run unbounded.
+        return True
     now = datetime.now(timezone.utc)
     if deadline.tzinfo is None:
         deadline = deadline.replace(tzinfo=timezone.utc)
@@ -69,6 +72,30 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def _open_regular_single_link(path: Path) -> int:
+    """Open a regular, singly linked file without following links or blocking.
+
+    The decision is made on the opened descriptor, so a file swapped for a
+    FIFO/device/symlink after the path checks cannot stall or redirect the read,
+    and a hard-link alias of a file outside the scope is refused.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ControlPlaneError("file cannot be opened safely") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ControlPlaneError("not a regular file")
+        if info.st_nlink != 1:
+            raise ControlPlaneError("hard-linked file denied")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def read_file(path: str, patterns: list[str]) -> dict:
     resolved = validate_safe_path(path, patterns)
     if resolved.is_symlink() or Path(path).is_symlink():
@@ -77,54 +104,80 @@ def read_file(path: str, patterns: list[str]) -> dict:
         raise ControlPlaneError("special file denied")
     if not resolved.is_file():
         raise ControlPlaneError("not a regular file")
-    size = resolved.stat().st_size
-    if size > MAX_FILE_BYTES:
-        raise ControlPlaneError("file too large")
-    data = resolved.read_bytes()
+    fd = _open_regular_single_link(resolved)
+    with os.fdopen(fd, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size > MAX_FILE_BYTES:
+            raise ControlPlaneError("file too large")
+        data = handle.read(MAX_FILE_BYTES + 1)
     text, truncated = _bound(data, MAX_FILE_BYTES)
     return {"path": str(resolved), "bytes": len(text), "truncated": truncated, "content_b64": _b64(text)}
 
 
 def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
+    if not isinstance(content, (bytes, bytearray)):
+        raise ControlPlaneError("content must be bytes")
     if len(content) > MAX_FILE_BYTES:
         raise ControlPlaneError("payload too large")
     raw = Path(path)
-    decoded_ok = path_allowed(str(path), patterns)
-    if not decoded_ok:
-        # New files: parent must be in scope after canonicalization.
-        parent = Path(os.path.realpath(str(raw.parent)))
-        if not path_allowed(str(parent / raw.name), patterns) and not path_allowed(str(parent), patterns):
-            raise ControlPlaneError("path is outside allowed scope")
+    # Authorize the exact target, then the target as seen through its real
+    # parent, before the filesystem is touched in any way. A directory scope
+    # never authorizes a file the scope itself does not cover.
+    if not path_allowed(str(raw), patterns):
+        raise ControlPlaneError("path is outside allowed scope")
     dest_dir = Path(os.path.realpath(str(raw.parent)))
+    if not path_allowed(str(dest_dir / raw.name), patterns):
+        raise ControlPlaneError("path is outside allowed scope")
     dest_dir.mkdir(parents=True, exist_ok=True)
     if dest_dir.is_symlink():
         raise ControlPlaneError("symlink escape denied")
-    tmp = dest_dir / (".drlink-ai-" + raw.name + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(str(tmp), flags, 0o600)
+    dir_fd = os.open(str(dest_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0))
+    tmp_name = ".drlink-ai-" + raw.name + ".tmp"
     try:
-        os.write(fd, content)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    dest = dest_dir / raw.name
-    if dest.exists() or dest.is_symlink():
+        # Every later step is relative to the verified directory descriptor,
+        # so swapping a path component cannot redirect the write.
+        opened = os.fstat(dir_fd)
+        on_disk = os.stat(str(dest_dir))
+        if (opened.st_dev, opened.st_ino) != (on_disk.st_dev, on_disk.st_ino) \
+                or Path(os.path.realpath(str(dest_dir))) != dest_dir:
+            raise ControlPlaneError("directory changed while validating write")
         try:
-            st = dest.lstat()
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                os.unlink(str(tmp))
-                raise ControlPlaneError("unsafe overwrite denied")
+            existing = os.stat(raw.name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
-            pass
-    os.replace(str(tmp), str(dest))
-    final = Path(os.path.realpath(str(dest)))
-    if final.is_symlink() or not path_allowed(str(final), patterns):
+            existing = None
+        if existing is not None and (not stat.S_ISREG(existing.st_mode)
+                                     or existing.st_nlink != 1):
+            raise ControlPlaneError("unsafe overwrite denied")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         try:
-            final.unlink()
-        except OSError:
-            pass
-        raise ControlPlaneError("path is outside allowed scope")
-    return {"path": str(final), "bytes": len(content)}
+            try:
+                view = memoryview(bytes(content))
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if existing is not None:
+                current = os.stat(raw.name, dir_fd=dir_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (existing.st_dev, existing.st_ino):
+                    raise ControlPlaneError("file changed while validating write")
+            else:
+                try:
+                    os.stat(raw.name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ControlPlaneError("file appeared before creation")
+            os.replace(tmp_name, raw.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(dir_fd)
+    return {"path": str(dest_dir / raw.name), "bytes": len(content)}
 
 
 def delete_file(path: str, patterns: list[str]) -> dict:
@@ -223,15 +276,18 @@ def execute_local(capability: str, arguments: dict, *, patterns: list[str], time
     if cap == "read_file":
         return read_file(arguments.get("path") or arguments.get("operand") or "", patterns)
     if cap in ("write_file", "upload_file"):
-        import base64
-
         content = arguments.get("content")
-        if isinstance(content, str) and arguments.get("encoding") == "base64":
-            payload = base64.b64decode(content)
-        elif isinstance(content, bytes):
-            payload = content
+        if isinstance(content, (bytes, bytearray)):
+            payload = bytes(content)
+        elif isinstance(content, str) and arguments.get("encoding") == "base64":
+            try:
+                payload = base64.b64decode(content, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ControlPlaneError("content is not valid base64") from exc
+        elif isinstance(content, str):
+            payload = content.encode("utf-8")
         else:
-            payload = str(content or "").encode("utf-8")
+            raise ControlPlaneError("content must be text or bytes")
         return write_file(arguments.get("path") or "", payload, patterns)
     if cap == "delete_file":
         return delete_file(arguments.get("path") or arguments.get("operand") or "", patterns)

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""The structure lint must see the defect shapes it claims to see (not only pass on clean code)."""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("structure_lint", ROOT / "tools" / "structure_lint.py")
+lint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lint)
+
+
+def findings(source: str, rel: str = "lib/example.py") -> dict[str, int]:
+    tree = ast.parse(source)
+    s = lint.Scanner(rel, lint._writer_names(tree))
+    s.visit(tree)
+    out: dict[str, int] = {}
+    for f in s.found:
+        out[f["rule"]] = out.get(f["rule"], 0) + 1
+    return out
+
+
+class StructureLintDetects(unittest.TestCase):
+    def test_s2_write_outside_writer_scope(self):
+        self.assertEqual(findings('def f(db):\n    db.execute("UPDATE clients SET name = ?", (1,))\n').get("S2"), 1)
+
+    def test_s2_dynamic_sql_is_not_invisible(self):
+        src = 'def f(db, col):\n    db.execute(f"UPDATE clients SET {col} = ?", (1,))\n'
+        self.assertEqual(findings(src).get("S2"), 1)
+        src = 'def f(db, col):\n    db.execute("UPDATE clients SET " + col + " = ?", (1,))\n'
+        self.assertEqual(findings(src).get("S2"), 1)
+        src = 'def f(db):\n    db.executescript("DELETE FROM clients;")\n'
+        self.assertEqual(findings(src).get("S2"), 1)
+
+    def test_s2_allows_writer_scopes(self):
+        batch = 'def f(plane):\n    with plane.batch():\n        plane.conn.execute("UPDATE clients SET name = ?", (1,))\n'
+        self.assertIsNone(findings(batch).get("S2"))
+        mutate = ('def f(plane):\n    def write():\n        plane.conn.execute("DELETE FROM clients")\n'
+                  '    plane._mutate("x", "y", write)\n')
+        self.assertIsNone(findings(mutate).get("S2"))
+        owner = 'def f(db):\n    db.execute("UPDATE clients SET name = ?", (1,))\n'
+        self.assertIsNone(findings(owner, "lib/drlink_control_plane.py").get("S2"))
+
+    def test_s7_unread_write_result(self):
+        src = 'def f(db):\n    cur = db.execute("UPDATE t SET a = 1 WHERE id = ?", (1,))\n    return 1\n'
+        self.assertEqual(findings(src).get("S7"), 1)
+        used = ('def f(db):\n    cur = db.execute("UPDATE t SET a = 1 WHERE id = ?", (1,))\n'
+                '    return cur.rowcount\n')
+        self.assertIsNone(findings(used).get("S7"))
+
+    def test_s3_guarded_update_with_discarded_result(self):
+        src = 'def f(db):\n    db.execute("UPDATE t SET a = 1 WHERE id = ? AND status = ?", (1, "x"))\n'
+        self.assertEqual(findings(src).get("S3"), 1)
+
+    def test_s1_status_set_outside_transition(self):
+        self.assertEqual(findings('def f(db):\n    db.execute("UPDATE r SET status = ?", ("DONE",))\n').get("S1"), 1)
+
+    def test_s6_swallowed_failure(self):
+        src = 'def f():\n    try:\n        x()\n    except Exception:\n        pass\n'
+        self.assertEqual(findings(src).get("S6"), 1)
+
+
+class ClosureNeedsBehaviouralEvidence(unittest.TestCase):
+    def test_closed_rule_without_evidence_fails(self):
+        problems = lint._closure_problems({"closed_rules": ["S4"], "closure_evidence": {}}, {})
+        self.assertTrue(problems and "S4" in problems[0], problems)
+
+    def test_closed_rule_with_unknown_evidence_id_fails(self):
+        problems = lint._closure_problems({"closed_rules": ["S4"], "closure_evidence": {"S4": ["NOPE-1"]}}, {})
+        self.assertTrue(any("NOPE-1" in p for p in problems), problems)
+
+    def test_committed_baseline_closure_is_backed_by_retro_detection(self):
+        base = json.loads((ROOT / ".engineering" / "structure-baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(lint._closure_problems(base, {}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

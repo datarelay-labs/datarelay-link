@@ -107,6 +107,24 @@ class BundleError(ControlPlaneError):
     """ConfigurationBundle validation/apply failure."""
 
 
+# A ConfigurationBundle is a hand-written declaration, not a data transfer. The
+# bound is enforced where text enters (file, stdin, parser) so an oversized or
+# hostile input is refused before it is parsed.
+MAX_BUNDLE_BYTES = 1024 * 1024
+
+
+def bundle_too_large_error() -> BundleError:
+    return BundleError(
+        "ERROR:\nConfiguration input is too large (limit %d bytes).\n\n"
+        "No changes were applied." % MAX_BUNDLE_BYTES
+    )
+
+
+def check_bundle_size(text: str) -> None:
+    if len(text.encode("utf-8", "replace")) > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
+
+
 @dataclass
 class PlannedChange:
     op: str  # CREATE|UPDATE|DELETE|REORDER|ENABLE|DISABLE|NO_CHANGE|CLIENT_ACTION_REQUIRED
@@ -198,7 +216,13 @@ def _load_yaml_reject_duplicate_keys(text: str) -> Any:
                     ) from None
             return super().construct_mapping(node, deep=deep)
 
-    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    try:
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except RecursionError:
+        raise BundleError(
+            "ERROR:\nConfiguration input is nested too deeply.\n\n"
+            "No changes were applied."
+        ) from None
 
 
 def _public_yaml_error_detail(exc: Exception) -> str:
@@ -282,6 +306,7 @@ def bundle_content_hash(raw_text: str) -> str:
 
 
 def parse_bundle(raw_text: str) -> dict:
+    check_bundle_size(raw_text)
     data = _safe_load_yaml(raw_text)
     if data is None:
         raise BundleError("Empty ConfigurationBundle")
@@ -340,11 +365,14 @@ def read_bundle_from_path_or_stdin(source: str, stdin_text: Optional[str] = None
         if stdin_text is None:
             import sys
 
-            stdin_text = sys.stdin.read()
+            stdin_text = sys.stdin.read(MAX_BUNDLE_BYTES + 1)
+        check_bundle_size(stdin_text)
         return stdin_text, "stdin"
     path = Path(source)
     if not path.is_file():
         raise BundleError("Configuration file not found: %s" % source)
+    if path.stat().st_size > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
     return path.read_text(encoding="utf-8"), "file"
 
 
@@ -1795,44 +1823,39 @@ def prepare_plan(
         scratch = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         scratch.row_factory = sqlite3.Row
         live_conn = plane.conn
-        prev_batch = plane._batch_mode
-        prev_results = plane._batch_results
         try:
             live_conn.backup(scratch)
             scratch.execute("PRAGMA foreign_keys = ON")
             scratch.execute("BEGIN IMMEDIATE")
             plane.conn = scratch
-            plane._batch_mode = True
-            plane._batch_results = []
+            with plane.batch(isolated=True):
 
-            def _prep_order(ch: PlannedChange) -> tuple:
-                family_rank = {
-                    "remoteAccess": 10,
-                    "internetAccess": 10,
-                    "aiAccess": 10,
-                    "fixedTcp": 20,
-                    "publishedServices": 20,
-                    "objectGroups": 30,
-                    "clientGroups": 30,
-                    "objects": 40,
-                    "aiPrincipals": 50,
-                    "servicePresets": 50,
-                    "enrollmentPlans": 60,
-                    "mcpTls": 70,
-                }
-                if ch.op == "DELETE":
-                    return (0, family_rank.get(ch.family, 99), ch.name)
-                if ch.op == "CREATE":
-                    return (1, -family_rank.get(ch.family, 99), ch.name)
-                return (2, family_rank.get(ch.family, 99), ch.name)
+                def _prep_order(ch: PlannedChange) -> tuple:
+                    family_rank = {
+                        "remoteAccess": 10,
+                        "internetAccess": 10,
+                        "aiAccess": 10,
+                        "fixedTcp": 20,
+                        "publishedServices": 20,
+                        "objectGroups": 30,
+                        "clientGroups": 30,
+                        "objects": 40,
+                        "aiPrincipals": 50,
+                        "servicePresets": 50,
+                        "enrollmentPlans": 60,
+                        "mcpTls": 70,
+                    }
+                    if ch.op == "DELETE":
+                        return (0, family_rank.get(ch.family, 99), ch.name)
+                    if ch.op == "CREATE":
+                        return (1, -family_rank.get(ch.family, 99), ch.name)
+                    return (2, family_rank.get(ch.family, 99), ch.name)
 
-            for ch in sorted(plan.mutating_changes, key=_prep_order):
-                ch.apply_fn(plane)
-            plan.test_results = run_embedded_tests(plane, plan.embedded_tests)
+                for ch in sorted(plan.mutating_changes, key=_prep_order):
+                    ch.apply_fn(plane)
+                plan.test_results = run_embedded_tests(plane, plan.embedded_tests)
         finally:
             plane.conn = live_conn
-            plane._batch_mode = prev_batch
-            plane._batch_results = prev_results
             try:
                 scratch.close()
             except sqlite3.Error:
@@ -1921,16 +1944,11 @@ def apply_change_plan(
                 "Re-run diff/test against current state."
                 % (plan.base_revision, current)
             )
-        plane._batch_mode = True
-        plane._batch_results = []
-        try:
+        with plane.batch(isolated=True) as batch_results:
             for ch in ordered:
                 ch.apply_fn(plane)
-        finally:
-            plane._batch_mode = False
-        if not plane._batch_results:
+        if not batch_results:
             plane.conn.execute("ROLLBACK")
-            plane._batch_results = []
             return {
                 "status": "NO_CHANGE",
                 "revision": plan.base_revision,
@@ -1939,7 +1957,7 @@ def apply_change_plan(
             }
         meaningful = [
             r
-            for r in plane._batch_results
+            for r in batch_results
             if not (
                 isinstance(r, dict)
                 and str(r.get("operation") or "") in ("noop", "exists", "absent")
@@ -1947,7 +1965,6 @@ def apply_change_plan(
         ]
         if not meaningful:
             plane.conn.execute("ROLLBACK")
-            plane._batch_results = []
             plane._audit_bundle_attempt(plan, result="NO_CHANGE", result_revision=plan.base_revision)
             return {
                 "status": "NO_CHANGE",
@@ -1988,7 +2005,6 @@ def apply_change_plan(
             )[:2000],
         )
         plane.conn.execute("COMMIT")
-        plane._batch_results = []
     except ConfirmationRequired:
         plane.conn.execute("ROLLBACK")
         raise

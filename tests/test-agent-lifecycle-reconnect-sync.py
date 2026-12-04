@@ -53,6 +53,13 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
     def full_call(self):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
+    def test_heartbeat_applies_typed_remote_service_requests(self):
+        requests = [{"id": "request"}]
+        with mock.patch.object(v24, "apply_managed_remote_service_requests",
+                               return_value={"status": "SYNCHRONIZED"}) as apply:
+            self.run_cycles([{"reconcile_required": False, "remote_service_requests": requests}])
+        apply.assert_called_once_with(self.plane.return_value, requests, root=self.root)
+
     def test_first_heartbeat_after_failure_runs_full_synchronization(self):
         sync = self.run_cycles([OSError("Server unreachable"), {"reconcile_required": False}])
         self.assertEqual(sync.call_args_list, [self.full_call()])

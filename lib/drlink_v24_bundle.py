@@ -27,6 +27,9 @@ from drlink_control_plane import (
 )
 from drlink_configuration_bundle import (
     BundleError,
+    MAX_BUNDLE_BYTES,
+    bundle_too_large_error,
+    check_bundle_size,
     _load_yaml_reject_duplicate_keys,
     _public_yaml_error_detail,
 )
@@ -64,9 +67,11 @@ PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
 REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "state"})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
-ACCESS_RULE_KEYS = frozenset({"name", "source", "destination", "service", "enabled", "state", "mode"})
+ACCESS_RULE_KEYS = frozenset(
+    {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
+)
 AI_RULE_KEYS = frozenset(
-    {"name", "source", "destination", "permission", "paths", "execution", "enabled", "state", "mode"}
+    {"name", "source", "destination", "permission", "paths", "execution", "enabled", "state", "mode", "expires"}
 )
 
 
@@ -80,7 +85,69 @@ def _require_mapping(item: Any, label: str) -> dict:
     return item
 
 
+def _require_string_keys(mapping: dict, label: str) -> None:
+    bad = [k for k in mapping if not isinstance(k, str)]
+    if bad:
+        _bundle_error(
+            "%s contains non-string field name(s): %s.\n\nField names must be text."
+            % (label, ", ".join(repr(k) for k in bad))
+        )
+
+
+# Section shapes. null (or an omitted section) means "not declared" and leaves
+# that part of the configuration unchanged; only `state: absent` removes or
+# resets, so a malformed or empty value can never widen or clear policy.
+_LIST_SECTIONS = frozenset(
+    {"networkObjects", "networkGroups", "serviceObjects", "serviceGroups",
+     "permissionObjects", "permissionGroups", "remoteServices"}
+)
+_ACCESS_SECTIONS = frozenset({"remoteAccess", "internetAccess", "aiAccess"})
+
+
+def _validate_bundle_shape(body: dict) -> None:
+    _require_string_keys(body, "configurationBundle")
+    for key, value in body.items():
+        if value is None:
+            continue
+        if key in _LIST_SECTIONS and not isinstance(value, list):
+            _bundle_error(
+                "%s must be a list of mappings.\n\nUse null or omit the section to leave it unchanged."
+                % key
+            )
+        if key in _ACCESS_SECTIONS and not isinstance(value, dict):
+            _bundle_error(
+                "%s must be a mapping.\n\nUse null or omit the section to leave it unchanged."
+                % key
+            )
+
+
+def _check_state_value(item: dict, label: str) -> None:
+    state = item.get("state")
+    if state is None:
+        return
+    if not isinstance(state, str) or state.lower() not in ("present", "absent"):
+        _bundle_error(
+            "%s has invalid state %r.\n\nAccepted values: present, absent." % (label, state)
+        )
+
+
+def _parse_port(value: Any, name: str) -> int:
+    if isinstance(value, bool) or isinstance(value, float):
+        _bundle_error("Service Object '%s' port must be an integer." % name)
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        port = int(value.strip())
+    else:
+        _bundle_error("Service Object '%s' port must be an integer." % name)
+        raise AssertionError("unreachable")
+    if port < 1 or port > 65535:
+        _bundle_error("Service Object '%s' port must be between 1 and 65535." % name)
+    return port
+
+
 def _reject_unknown_keys(item: dict, allowed: frozenset, label: str) -> None:
+    _require_string_keys(item, label)
     unknown = sorted(set(item.keys()) - set(allowed))
     if unknown:
         _bundle_error(
@@ -127,8 +194,6 @@ def _materialize_enabled(item: dict, existing_enabled: Optional[bool]) -> bool:
 
 
 def _parse_enforcement(value: Any) -> str:
-    if value is None:
-        return "enabled"
     if not isinstance(value, str):
         _bundle_error("enforcement must be the string 'enabled' or 'disabled'.")
     token = value.strip().lower()
@@ -202,7 +267,7 @@ def _validate_network_object_item(item: dict) -> dict:
         _bundle_error(
             "Network Object '%s' is missing required field 'value'." % name
         )
-    if not isinstance(value, (str, int)):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
         _bundle_error("Network Object '%s' value must be a string." % name)
     return {"name": name, "type": ntype, "value": str(value).strip()}
 
@@ -220,15 +285,7 @@ def _validate_service_object_item(item: dict) -> dict:
             "Service Object '%s' has invalid type '%s'.\n\nAccepted: tcp, udp, fixed-tcp."
             % (name, item.get("type"))
         )
-    port = item.get("port")
-    try:
-        port_i = int(port)
-    except (TypeError, ValueError):
-        _bundle_error("Service Object '%s' port must be an integer." % name)
-        raise AssertionError("unreachable")
-    if port_i < 1 or port_i > 65535:
-        _bundle_error("Service Object '%s' port must be between 1 and 65535." % name)
-    return {"name": name, "type": stype, "port": port_i}
+    return {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
 
 
 def _validate_group_item(item: dict, *, kind: str, keys: frozenset, member_field: str = "members") -> dict:
@@ -378,6 +435,32 @@ def _validate_remote_service_item(item: dict) -> dict:
     return out
 
 
+def _normalize_bundle_expires(name: str, value: Any) -> str:
+    """Validate a Rule ``expires`` value; return the token to apply.
+
+    ``never`` / null clear the expiry, ``24h`` style durations resolve once at the
+    committed mutation, and an RFC3339 timestamp with offset is kept (a past one is
+    accepted so an exported, already-expired Rule restores as expired).
+    """
+    import datetime as _dt
+
+    import drlink_rule_expiry as rx
+
+    if value is None:
+        return "never"
+    if isinstance(value, _dt.datetime):
+        if value.tzinfo is None:
+            _bundle_error("Rule '%s' expires needs a UTC offset (RFC3339), 24h style duration or never." % name)
+        value = value.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not isinstance(value, str):
+        _bundle_error("Rule '%s' expires must be 24h, an RFC3339 timestamp with offset, or never." % name)
+    try:
+        rx.parse_expires(value, allow_past=True)
+    except ValueError as exc:
+        _bundle_error("Rule '%s': %s" % (name, exc))
+    return value
+
+
 def _validate_access_rule(item: dict, *, family: str) -> dict:
     keys = AI_RULE_KEYS if family == "ai" else ACCESS_RULE_KEYS
     item = _require_mapping(item, "%s rule" % family)
@@ -402,6 +485,8 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
     if item.get("mode") is not None:
         out["mode"] = _parse_mode(item.get("mode"), family=family)
+    if "expires" in item:
+        out["expires"] = _normalize_bundle_expires(name, item.get("expires"))
     if family == "ai":
         perm = item.get("permission")
         if not isinstance(perm, str) or not perm.strip():
@@ -445,6 +530,7 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
 def _validate_access_section(section: Any, *, key: str, family: str) -> dict:
     section = _require_mapping(section, key)
     _reject_unknown_keys(section, ACCESS_SECTION_KEYS, key)
+    _check_state_value(section, key)
     if str(section.get("state") or "").lower() == "absent":
         extras = {k for k in section.keys() if k not in ("state",)}
         if extras:
@@ -453,8 +539,8 @@ def _validate_access_section(section: Any, *, key: str, family: str) -> dict:
     out: dict[str, Any] = {}
     if "mode" in section:
         out["mode"] = _parse_mode(section.get("mode"), family=family)
-    if "enforcement" in section:
-        out["enforcement"] = _parse_enforcement(section.get("enforcement"))
+    if section.get("enforcement") is not None:
+        out["enforcement"] = _parse_enforcement(section["enforcement"])
     if "rules" in section:
         if not isinstance(section["rules"], list):
             _bundle_error("%s.rules must be a list." % key)
@@ -574,6 +660,7 @@ def _ai_rule_view(plane: ControlPlane, row) -> dict:
         "destination": dest,
         "permission": perm,
         "enabled": bool(row["enabled"]),
+        "expires_at": row["expires_at"] if "expires_at" in row.keys() else None,
         "destination_kind": kind,
         "permission_kind": pkind,
         "paths": v24.list_ai_policy_path_scopes(plane, row["name"]),
@@ -603,6 +690,8 @@ def _materialize_existing_access_rule_patch(
         for field in ("source", "destination", "permission", "enabled", "paths", "execution"):
             if field not in out and view[field] is not None:
                 out[field] = copy.deepcopy(view[field])
+        if "expires" not in out and view.get("expires_at"):
+            out["expires"] = view["expires_at"]
         return out
 
     existing = plane._get_rule(family, name)
@@ -617,6 +706,8 @@ def _materialize_existing_access_rule_patch(
         out["destination"] = destinations[0]
     if "enabled" not in out:
         out["enabled"] = bool(view["enabled"])
+    if "expires" not in out and view.get("expires_at"):
+        out["expires"] = view["expires_at"]
     if "service" not in out:
         ref = plane.conn.execute(
             "SELECT ref_kind, ref_id FROM rule_service_refs WHERE rule_id = ?",
@@ -637,9 +728,23 @@ def _materialize_existing_access_rule_patch(
     return out
 
 
+def _expiry_matches(existing_at: Optional[str], desired: dict) -> bool:
+    """Omitted keeps the stored value; a relative duration always re-resolves (a change)."""
+    import drlink_rule_expiry as rx
+
+    if "expires" not in desired:
+        return True
+    token = desired["expires"]
+    if rx.is_relative(token):
+        return False
+    return rx.parse_expires(token, allow_past=True) == (existing_at or None)
+
+
 def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: dict) -> bool:
     if family == "ai":
         view = _ai_rule_view(plane, existing)
+        if not _expiry_matches(view.get("expires_at"), desired):
+            return False
         if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
             return False
         if str(view["source"] or "").lower() != str(desired.get("source") or "").lower():
@@ -655,6 +760,8 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
             return False
         return True
     view = plane._rule_view(existing)
+    if not _expiry_matches(view.get("expires_at"), desired):
+        return False
     if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
         return False
     src = (view.get("sources") or [None])[0]
@@ -1066,38 +1173,33 @@ def _validate_plan_applyability(
         return
 
     savepoint = "drlink_bundle_applyability"
-    previous_batch = plane._batch_mode
-    previous_results = plane._batch_results
     plane.conn.execute("SAVEPOINT %s" % savepoint)
-    plane._batch_mode = True
-    plane._batch_results = []
-    try:
-        for change in ordered:
-            _apply_one(plane, change, server_reachable_override=False if agent else None,
-                       local_validation=agent)
-            if agent and change.get('kind') == 'remote-service' and change.get('op') == 'DELETE':
-                # Preview models the final desired local state, without RPC.
-                # Offline deletion tombstones belong to execution/reconnect,
-                # and must not falsely conflict with an online replacement.
-                plane.conn.execute(
-                    'DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND delete_pending = 1',
-                    (change.get('name'),))
-    except ControlPlaneError as exc:
-        if agent:
-            raise BundleError(str(exc)) from exc
-        raise
-    finally:
-        # _apply_one() uses batch-aware control-plane mutations for local
-        # Bundle resources, so the savepoint remains valid on ordinary
-        # validation failures. Be defensive if an unexpected path ended the
-        # transaction.
-        if plane.conn.in_transaction:
-            try:
-                plane.conn.execute("ROLLBACK TO SAVEPOINT %s" % savepoint)
-            finally:
-                plane.conn.execute("RELEASE SAVEPOINT %s" % savepoint)
-        plane._batch_mode = previous_batch
-        plane._batch_results = previous_results
+    with plane.batch(isolated=True):
+        try:
+            for change in ordered:
+                _apply_one(plane, change, server_reachable_override=False if agent else None,
+                           local_validation=agent)
+                if agent and change.get('kind') == 'remote-service' and change.get('op') == 'DELETE':
+                    # Preview models the final desired local state, without RPC.
+                    # Offline deletion tombstones belong to execution/reconnect,
+                    # and must not falsely conflict with an online replacement.
+                    plane.conn.execute(
+                        'DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND delete_pending = 1',
+                        (change.get('name'),))
+        except ControlPlaneError as exc:
+            if agent:
+                raise BundleError(str(exc)) from exc
+            raise
+        finally:
+            # _apply_one() uses batch-aware control-plane mutations for local
+            # Bundle resources, so the savepoint remains valid on ordinary
+            # validation failures. Be defensive if an unexpected path ended the
+            # transaction.
+            if plane.conn.in_transaction:
+                try:
+                    plane.conn.execute("ROLLBACK TO SAVEPOINT %s" % savepoint)
+                finally:
+                    plane.conn.execute("RELEASE SAVEPOINT %s" % savepoint)
 
 
 def _strip_end_terminator(text: str) -> str:
@@ -1139,6 +1241,7 @@ def _reject_markdown_prose(text: str) -> None:
 
 
 def parse_v24_bundle(raw_text: str) -> dict:
+    check_bundle_size(raw_text)
     text = _strip_end_terminator(raw_text)
     _reject_markdown_prose(text)
     yaml = _yaml()
@@ -1186,6 +1289,7 @@ def parse_v24_bundle(raw_text: str) -> dict:
 
 
 def _absent_and_present_fields(item: dict) -> None:
+    _check_state_value(item, "Resource '%s'" % item.get("name", "?"))
     if str(item.get("state") or "").strip().lower() != "absent":
         return
     extras = {k for k in item.keys() if k not in ("name", "state")}
@@ -1200,6 +1304,7 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
     parsed = parse_v24_bundle(raw_text)
     context = parsed["context"]
     body = parsed["body"]
+    _validate_bundle_shape(body)
     role = role or v24.detect_cli_role(plane.root)
     if context == "server" and role == "agent":
         raise BundleError(
@@ -1914,15 +2019,9 @@ def apply_v24_plan(
                 # artifacts from before another writer's successful commit.
                 runtime_checkpoint = plane._runtime_activation_snapshot()
 
-            prev_batch = plane._batch_mode
-            plane._batch_mode = True
-            plane._batch_results = []
-            try:
+            with plane.batch(isolated=True):
                 for c in _ordered_v24_changes(fresh.mutating_changes):
                     _apply_one(plane, c)
-            finally:
-                plane._batch_mode = prev_batch
-                plane._batch_results = []
 
             revision_snapshot = {"summary": summary}
             if snapshot_meta:
@@ -2151,6 +2250,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
+                    expires=item.get("expires"),
+                    expires_restore=True,
                 )
             else:
                 v24.set_access_rule(
@@ -2164,6 +2265,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
+                    expires=item.get("expires"),
+                    expires_restore=True,
                 )
     elif kind == "remote-service":
         reachable = (v24.detect_server_reachable(plane, plane.root)
@@ -2482,6 +2585,7 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                         "destination": _export_selector_union(plane, body, view.get("destinations") or []),
                         "service": svc,
                         "enabled": bool(view["enabled"]),
+                        **({"expires": view["expires_at"]} if view.get("expires_at") else {}),
                     }
                 )
             body[key] = {
@@ -2503,6 +2607,8 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                 }
                 # Always export path scopes so same-state reapply is NO CHANGE.
                 rule_doc["paths"] = list(view.get("paths") or [])
+                if view.get("expires_at"):
+                    rule_doc["expires"] = view["expires_at"]
                 if view["execution"] is not None:
                     rule_doc["execution"] = view["execution"]
                 rules.append(rule_doc)
@@ -2526,11 +2632,16 @@ def read_bundle_stdin_with_end(stdin_text: Optional[str] = None) -> str:
     )
     sys.stdout.flush()
     lines = []
+    size = 0
     while True:
-        line = sys.stdin.readline()
+        # Bounded read: a single unterminated line cannot exhaust memory.
+        line = sys.stdin.readline(MAX_BUNDLE_BYTES + 1)
         if line == "":
             break
         if line.rstrip("\r\n") == ":end":
             break
+        size += len(line.encode("utf-8", "replace"))
+        if size > MAX_BUNDLE_BYTES:
+            raise bundle_too_large_error()
         lines.append(line)
     return "".join(lines)

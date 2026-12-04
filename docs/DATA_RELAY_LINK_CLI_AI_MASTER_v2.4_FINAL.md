@@ -96,7 +96,7 @@ AI Access Log
 Server-side configuration/revision/audit operations
 ```
 
-The Server may inspect Agent and Remote Service state, but it does not perform Agent lifecycle operations.
+The Server may inspect Agent and Remote Service state and request an owning Agent to create, edit or delete a Remote Service; it does not perform Agent lifecycle operations.
 
 ---
 
@@ -114,7 +114,7 @@ Agent-local diagnostics
 Agent-local ConfigurationBundle
 ```
 
-Remote Service mutation happens on the Agent Host that owns the Remote Service.
+Remote Service mutation happens on the Agent Host that owns the Remote Service, including authenticated, typed Server-operator requests.
 
 If the Remote Service destination is another host, the current Agent Host acts as the Relay Host.
 
@@ -1146,6 +1146,26 @@ One reviewed wizard selects the default OS user, additional users and explicit r
 
 ---
 
+## 20.4 Optional Rule expiry
+
+Only an enabled WHITELIST allow Rule of Remote Access, Internet Access or AI Access can carry an expiry.
+It is an optional property of the existing Rule, set with the one-shot tail field
+`expires 24h | expires <RFC3339 with offset> | expires never` and shown in the Wizard review and in
+`show ... <RULE>` as the absolute time plus remaining time.
+
+- New Rules are permanent and an edit that omits `expires` preserves the stored value.
+- The value is stored in UTC. A relative duration is resolved once at the committed mutation and never on
+  preview, replay, restart or restore.
+- `expired` and `disabled` are distinct states. Expired Rules are retained; a reviewed later `expires` or
+  `never` reactivates an enabled expired Rule. No timer deletes or disables anything.
+- Evaluation reads the clock for every new authorization, including a queued AI job before it starts, and
+  fails closed on an unreadable value. When the last Rule expires the WHITELIST still denies; Remote Access
+  does not fall back to the no-policy ALLOW.
+- Expiry is admission-only: connections, sessions and jobs already admitted are not terminated. The Wizard
+  review and `help` say so.
+- A live Internet Access or Fixed TCP session is re-authorized against the address it is actually connected to.
+  Disabling, removing or changing the Rule ends it; a lapsed expiry does not.
+
 # 21. Human Rule Wizard
 
 Example:
@@ -2136,11 +2156,9 @@ This is ordinary validation and prevents duplicate public endpoints for an ident
 
 ---
 
-# 43. Server visibility of Remote Services
+# 43. Server management of Remote Services
 
-Remote Service mutation is Agent-local.
-
-The Server can inspect Remote Service state.
+Remote Service mutation remains Agent-local. The Server can inspect Remote Service state and queue a host-bound typed request for a compatible Agent to apply using its existing local operation.
 
 Example:
 
@@ -2167,7 +2185,30 @@ NAME                  DESTINATION   SERVICE    ENDPOINT                 STATUS
 internal-db-postgres  internal-db   postgres   drlink.example:6102      DEGRADED
 ```
 
-The Server does not use these read commands to mutate Agent-local Remote Service configuration.
+The read commands remain read-only. Server-side operator mutations use:
+
+~~~text
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> disabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+The named form opens a reviewed wizard; deletion requires confirmation. Tab
+after the host selector offers group and remote-service. Requests are durable
+and host-bound, authenticated by the existing management channel, and
+acknowledged with publication evidence. PENDING never means active. An old
+receipt must not reapply an operation; a conflicting local definition fails
+rather than being overwritten. The Agent remains the local configuration
+authority, and the Server remains the endpoint and access-policy authority.
+The same-pool endpoint is preserved. No policy grant is created by this
+command. The Linux/macOS Python lifecycle worker and the Windows PowerShell
+Agent apply the request through the same local `set`/`unset remote-service`
+path under the client lock. Linux behavior is covered by automated tests;
+native Windows/macOS execution and the real-network E2E are separate
+verification items that have not been run for this change. The wizard offers
+only TCP/Fixed TCP Service Objects and Groups, may create a missing Service
+Object inline, and an Apply that changes nothing writes no revision.
 
 ---
 

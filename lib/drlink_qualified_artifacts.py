@@ -323,11 +323,29 @@ def _copy_file(src, dest, mode=0o644):
     tmp.replace(dest)
 
 
+def read_archive_source_stamp(source_root):
+    """Exact commit expanded into SOURCE_STAMP by `git archive` (export-subst).
+
+    Returns "" for a missing file or an unexpanded `$Format:%H$` template.
+    """
+    try:
+        text = (Path(source_root) / "SOURCE_STAMP").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "SOURCE_HEAD":
+            value = value.strip()
+            return value.lower() if is_full_sha(value) else ""
+    return ""
+
+
 def load_build_provenance(source_root):
     """Immutable build source for Server-local artifact metadata.
 
-    Precedence: expected env SHA, local git HEAD, then release-manifest.json.
-    A committed manifest may lag HEAD; git/env must win when available.
+    Precedence: expected env SHA, local git HEAD, the `git archive` SOURCE_STAMP,
+    then release-manifest.json. A committed manifest names the qualified content
+    parent and lags HEAD; env/git/stamp must win when available.
     """
     channel = ""
     git_ref = ""
@@ -377,8 +395,11 @@ def load_build_provenance(source_root):
             ).strip()
         except (OSError, subprocess.CalledProcessError):
             head = ""
+        stamp = read_archive_source_stamp(source)
         if is_full_sha(head):
             source_head = head.lower()
+        elif is_full_sha(stamp):
+            source_head = stamp
         elif is_full_sha(source_head):
             source_head = source_head.lower()
         elif is_full_sha(git_ref):

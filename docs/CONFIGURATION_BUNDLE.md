@@ -191,6 +191,18 @@ configurationBundle:
 
 This fails validation and applies no change.
 
+### 6.1 Input types, null and size bounds
+
+A malformed Bundle is refused whole with the canonical `No changes were applied.` error. Nothing is coerced or partially read.
+
+- List sections (`networkObjects`, `networkGroups`, `serviceObjects`, `serviceGroups`, `permissionObjects`, `permissionGroups`, `remoteServices`) must be lists of mappings. Access sections (`remoteAccess`, `internetAccess`, `aiAccess`) must be mappings. A boolean, number or text value is rejected.
+- `null` or an omitted section means "not declared" and leaves that part of the configuration unchanged. Only `state: absent` removes a resource or resets a policy.
+- Access `mode: null` and `enforcement: null` mean "not declared", never a value. `expires: null` and `paths: null` keep their documented meaning (clear the expiry, clear the path scopes); the plan reports them as a security impact.
+- `state` accepts only `present` or `absent`, case-insensitive. Any other value is rejected.
+- A service `port` is an integer from 1 to 65535. A quoted decimal integer is accepted. Booleans, floats and other text are rejected instead of being truncated.
+- Field names must be text.
+- Input is limited to 1 MiB (file, standard input and parser) and to a bounded nesting depth.
+
 ## 7. Exact-list fields
 
 When these list fields are supplied, they represent the exact desired list for that resource:
@@ -284,6 +296,20 @@ configurationBundle:
 ```
 
 Equivalent reset semantics apply to `internetAccess` and `aiAccess`.
+
+### 8.1 Optional Rule expiry
+
+`expires` is an optional field of an access rule in `remoteAccess`, `internetAccess` and `aiAccess`
+(WHITELIST allow Rules only). It takes the same values as the one-shot field: a duration such as `24h`, an
+RFC3339 timestamp with an offset, or `never` (also `null`).
+
+- Omitted: a new rule is permanent and an existing rule keeps its stored expiry (reported as `NO_CHANGE`).
+- `never` / `null`: clears the expiry.
+- An absolute value is stored in UTC and is exported back as a UTC absolute time, so export then import
+  round-trips unchanged. A relative duration is resolved once when the apply commits and is never
+  replayed. Import of an already-past absolute time is accepted so a backup or export can be restored;
+  the rule then simply stays expired until it is extended.
+- A rule that is not a WHITELIST allow Rule, or an unparseable value, is rejected before anything changes.
 
 ## 9. Reference and context validation
 
