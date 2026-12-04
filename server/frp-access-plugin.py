@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import threading
@@ -26,6 +27,7 @@ ThreadingHTTPServer = type(
 )
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+_LOG = logging.getLogger(__name__)
 
 
 def _load_module(name: str, rel: str):
@@ -236,8 +238,8 @@ class PolicyCache:
             if plane is not None:
                 try:
                     plane.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.warning("failed to close rejected isolated access plane (%s)", type(close_exc).__name__)
             self._release_reader_slot()
             self.load_error = str(exc)
             return None, self.load_error, cfg
@@ -277,16 +279,16 @@ class PolicyCache:
                     and ident == plane._db_ident
                 ):
                     return plane
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("discarding invalid parked access plane (%s)", type(exc).__name__)
             self._discard(plane)
 
     @staticmethod
     def _discard(plane):
         try:
             plane.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("failed to close discarded access plane (%s)", type(exc).__name__)
 
     def _drop_idle(self):
         with self._idle_lock:
@@ -418,11 +420,12 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                 return
             try:
                 cache.release_isolated(plane, reusable)
-            except Exception:
+            except Exception as release_exc:
+                _LOG.warning("isolated access plane release failed (%s); closing directly", type(release_exc).__name__)
                 try:
                     plane.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.warning("direct access plane close failed (%s)", type(close_exc).__name__)
 
         def do_GET(self):
             def _handle():
@@ -505,8 +508,8 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                         if ACL is not None:
                             try:
                                 ACL.emit_conn_log(event, cfg=cfg)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                _LOG.warning("access denial connection log failed (%s)", type(exc).__name__)
                         self._send_json(
                             200,
                             {
@@ -545,8 +548,8 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                     if ACL is not None:
                         try:
                             ACL.emit_conn_log(verdict, cfg=cfg)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
                     if verdict.get("decision") == RP.DECISION_ALLOW:
                         self._send_json(200, {"reject": False, "unchange": True})
                     else:

@@ -121,48 +121,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:server/frp-access-plugin.py:PolicyCache._checkout_idle:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 280,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-access-plugin.py:PolicyCache._discard:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 288,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-access-plugin.py:PolicyCache.open_isolated:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 239,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-access-plugin.py:make_handler.Handler._close_plane:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 424,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-access-plugin.py:make_handler.Handler.do_POST._handle:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 508,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-access-plugin.py:make_handler.Handler.do_POST._handle:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 548,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request.run:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
