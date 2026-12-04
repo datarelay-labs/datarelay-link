@@ -166,6 +166,57 @@ class ClaimRevalidation(unittest.TestCase):
         with self.assertRaises(cp.ControlPlaneError):
             v24.ai_authorization_references(self.plane, decision)
 
+    def test_deleted_winning_rule_cannot_be_replaced_during_snapshot_capture(self):
+        self._rule("winning-rule")
+        decision = v24.authorize_ai_capability_v24(
+            self.plane, identity="ops", destination=HOST, capability="exec", operand="true"
+        )
+        v24.unset_ai_access_rule(self.plane, "winning-rule", confirm=True)
+        with self.assertRaises(cp.ControlPlaneError):
+            v24.ai_authorization_references(self.plane, decision)
+
+    def test_permission_group_member_permission_edit_expires_queued_job(self):
+        v24.set_permission_group(self.plane, "read-group", members=["rd"], oneshot=True)
+        self._rule("allow-group-read", permission="read-group", paths=["/srv/data/*"])
+        job = self._enqueue(capability="read_file", operand="/srv/data/file.txt")
+        v24.set_permission_object(
+            self.plane, "rd", permissions=["file-read", "command-exec"], oneshot=True, confirm=True
+        )
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
+    def test_corrupt_current_authorization_snapshots_do_not_block_other_jobs(self):
+        self._rule("allow-run")
+        pairs = []
+        variants = [
+            "null", "[]", "{}",
+            {"authz": {"operand": "true", "references": None}},
+            {"authz": {"operand": "true", "references": []}},
+            {"authz": {"operand": "true", "references": {}}},
+            {"authz": {"operand": "true", "references": 17}},
+            {"authz": {}},
+        ]
+        for index, bad in enumerate(variants):
+            job = self._enqueue(operand="true")
+            raw = bad if isinstance(bad, str) else json.dumps(bad)
+            self.plane.conn.execute("UPDATE ai_jobs SET payload_json=? WHERE id=?", (raw, job))
+            healthy = self._enqueue(operand="true")
+            pairs.append((job, healthy))
+        self.plane.commit_if_autonomous()
+        claims = self.plane.claim_ai_jobs(MACHINE, limit=32)
+        claimed_ids = {row["id"] for row in claims}
+        for bad_id, healthy_id in pairs:
+            self.assertEqual(self._status(bad_id), "expired")
+            self.assertIn(healthy_id, claimed_ids)
+
+    def test_same_name_equivalent_rule_replacement_requires_fresh_admission(self):
+        self._rule("same-name")
+        job = self._enqueue(operand="true")
+        v24.unset_ai_access_rule(self.plane, "same-name", confirm=True)
+        self._rule("same-name")
+        self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
+
     def test_ai_rule_reference_edits_advance_version_and_expire_queued_job(self):
         edits = (
             ("source", lambda name: v24.set_ai_access_rule(
@@ -257,13 +308,14 @@ class ClaimRevalidation(unittest.TestCase):
             self.assertEqual(self._claim_ids(), [])
         self.assertEqual(self._status(job), "expired")
 
-    def test_permanent_rule_for_the_same_path_keeps_the_job_admissible(self):
+    def test_equivalent_replacement_rule_does_not_rescue_a_queued_job(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):
             self._rule("temp-a", permission="rd", paths=["/srv/a/*"], expires="1h")
             self._rule("perm-a", permission="rd", paths=["/srv/a/*"])
             job = self._enqueue(capability="read_file", operand="/srv/a/data.txt")
         with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
-            self.assertEqual(self._claim_ids(), [job])
+            self.assertEqual(self._claim_ids(), [])
+        self.assertEqual(self._status(job), "expired")
 
     # -- IA-03: blank / malformed expiry is never "permanent" -----------------------------------
     def test_blank_stored_expiry_is_expired(self):

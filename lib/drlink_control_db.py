@@ -648,6 +648,7 @@ CREATE TABLE ai_jobs (
   endpoint_object_id TEXT,
   capability TEXT NOT NULL,
   payload_json TEXT NOT NULL,
+  authz_snapshot_version INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL,
   result_json TEXT,
   created_at TEXT NOT NULL,
@@ -877,8 +878,10 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_jobs)")}
     if not cols:
         return False
+    add_authz_version = "authz_snapshot_version" not in cols
     with ConnectionWriter(conn).batch():
         for name, ddl in (
+            ("authz_snapshot_version", "ALTER TABLE ai_jobs ADD COLUMN authz_snapshot_version INTEGER NOT NULL DEFAULT 0"),
             ("client_id", "ALTER TABLE ai_jobs ADD COLUMN client_id TEXT"),
             ("deadline_at", "ALTER TABLE ai_jobs ADD COLUMN deadline_at TEXT"),
             ("claim_token", "ALTER TABLE ai_jobs ADD COLUMN claim_token TEXT"),
@@ -893,6 +896,27 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
         ):
             if name not in cols:
                 conn.execute(ddl)
+        if add_authz_version:
+            # Old rows are explicitly version 0 unless their payload declares a
+            # typed snapshot. Malformed envelopes and any reference-bearing
+            # snapshot are versioned strict so corruption cannot downgrade to
+            # legacy current-policy behavior.
+            for row in conn.execute("SELECT id,payload_json FROM ai_jobs"):
+                try:
+                    payload = json.loads(row["payload_json"] or "")
+                except (TypeError, ValueError):
+                    version = 1
+                else:
+                    authz = payload.get("authz") if isinstance(payload, dict) else None
+                    version = 1 if (
+                        not isinstance(payload, dict)
+                        or ("authz" in payload and not isinstance(authz, dict))
+                        or (isinstance(authz, dict) and "references" in authz)
+                    ) else 0
+                conn.execute(
+                    "UPDATE ai_jobs SET authz_snapshot_version=? WHERE id=?",
+                    (version, row["id"]),
+                )
         # Backfill target host from legacy payload JSON so claim can filter in SQL.
         # Use Python JSON parsing — Amazon Linux 2's Python sqlite3 build lacks the
         # SQLite JSON1 SQL functions, and Server init must not depend on them.

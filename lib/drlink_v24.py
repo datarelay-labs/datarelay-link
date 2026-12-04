@@ -5393,6 +5393,18 @@ def queued_ai_job_authorization_lapse(plane_db, job, context: dict) -> Optional[
         operand=context.get("operand"),
     )
     if str(decision.get("result") or "").upper() == "ALLOW":
+        if "references" in context:
+            try:
+                current_refs = ai_authorization_references(plane_db, decision)
+                stored_refs = context.get("references")
+                normalize = lambda refs: sorted(
+                    (str(item["kind"]), str(item["id"]), int(item["row_version"]))
+                    for item in refs
+                )
+                if not isinstance(stored_refs, list) or normalize(stored_refs) != normalize(current_refs):
+                    return "AI authorization references changed while the job was queued"
+            except (KeyError, TypeError, ValueError):
+                return "AI authorization references are invalid"
         return None
     for name, expires_at in lapsed_ai_rules(plane_db, principal["name"], endpoint["name"]):
         plane_db.record_rule_expiry_observed("ai-access", name, expires_at, commit=False)
@@ -5406,23 +5418,33 @@ def ai_authorization_references(plane_db, decision: dict) -> list[dict]:
     principal = decision.get("principal_row")
     endpoint = decision.get("endpoint_row")
     refs = [("access_policy", "ai")]
-    if principal is not None:
-        refs.append(("ai_identity", principal["id"]))
-    if endpoint is not None:
-        refs.append(("network_object", endpoint["id"]))
+    from drlink_references import StaleReference
+    if principal is None or endpoint is None:
+        raise StaleReference("AI authorization identity or endpoint disappeared while the job was queued.")
+    refs.append(("ai_identity", principal["id"]))
+    refs.append(("network_object", endpoint["id"]))
+    try:
+        expected_policy_version = int(decision["authorization_policy_row_version"])
+    except (KeyError, TypeError, ValueError):
+        raise StaleReference("AI authorization policy version is missing.")
     matched_versions = {
         str(item.get("id")): int(item.get("row_version") or 0)
         for item in decision.get("matched_rule_versions") or []
         if isinstance(item, dict)
     }
-    for name in decision.get("matched_rules") or []:
+    matched_names = decision.get("matched_rules")
+    if not isinstance(matched_names, list):
+        raise StaleReference("AI authorization decision has no complete matched-rule set.")
+    if len(matched_versions) != len(matched_names):
+        raise StaleReference("AI authorization rule versions are incomplete.")
+    for name in matched_names:
         rule = plane_db.conn.execute(
             "SELECT id,row_version,source_identity_id,destination_ref_kind,destination_ref_id,"
             "permission_ref_kind,permission_ref_id FROM ai_policy_rules WHERE name=? COLLATE NOCASE",
             (str(name),),
         ).fetchone()
         if rule is None:
-            continue
+            raise StaleReference("AI Access Rule disappeared while the job was queued.")
         if matched_versions.get(str(rule["id"])) != int(rule["row_version"]):
             from drlink_references import StaleReference
             raise StaleReference("AI Access Rule changed while authorization was being queued.")
@@ -5438,11 +5460,19 @@ def ai_authorization_references(plane_db, decision: dict) -> list[dict]:
                            "permission_group": "permission_group"}.get(rule["permission_ref_kind"])
         if permission_kind and rule["permission_ref_id"]:
             refs.append((permission_kind, rule["permission_ref_id"]))
+            if permission_kind == "permission_group":
+                refs.extend(
+                    ("permission_object", member["permission_object_id"])
+                    for member in plane_db.conn.execute(
+                        "SELECT permission_object_id FROM permission_group_members WHERE group_id=?",
+                        (rule["permission_ref_id"],),
+                    )
+                )
     captured = capture_references(plane_db.conn, refs)
     expected = {
         ("ai_identity", str(principal["id"])): int(principal["row_version"]),
         ("network_object", str(endpoint["id"])): int(endpoint["row_version"]),
-        ("access_policy", "ai"): int(decision["authorization_policy_row_version"]),
+        ("access_policy", "ai"): expected_policy_version,
     }
     for ref in captured:
         version = expected.get((ref["kind"], ref["id"]))
@@ -6121,6 +6151,10 @@ def authorize_ai_capability_v24(
         matched_rows = [row for row in matched_rows if row["execution_json"] is None]
         if original_count != len(matched_rows):
             evaluation = dict(evaluation, matched_rules=[row["name"] for row in matched_rows],
+                              matched_rule_versions=[
+                                  item for item in evaluation.get("matched_rule_versions") or []
+                                  if any(str(row["id"]) == str(item.get("id")) for row in matched_rows)
+                              ],
                               result=evaluation["result"] if matched_rows else "DENY")
 
     patterns = _path_scopes_for_rules(plane_db, matched_rows)

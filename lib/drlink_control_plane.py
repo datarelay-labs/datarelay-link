@@ -5754,17 +5754,21 @@ class ControlPlane:
             payload["authz_valid_until"] = authz_valid_until
         if authz_context is not None:
             payload["authz"] = dict(authz_context)
+        authz_snapshot_version = int(
+            isinstance(authz_context, dict) and "references" in authz_context
+        )
         self.conn.execute(
-            "INSERT INTO ai_jobs(id, principal_id, endpoint_object_id, capability, payload_json, "
+            "INSERT INTO ai_jobs(id, principal_id, endpoint_object_id, capability, payload_json, authz_snapshot_version, "
             "status, result_json, created_at, updated_at, timeout_seconds, client_id, deadline_at, "
             "claim_token, attempt_id, claimed_at, correlation_id, enqueued_ms) "
-            "VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
             (
                 job_id,
                 principal_id,
                 endpoint_object_id,
                 capability,
                 json.dumps(payload, sort_keys=True),
+                authz_snapshot_version,
                 now,
                 now,
                 timeout_seconds,
@@ -5999,7 +6003,24 @@ class ControlPlane:
         for row in rows:
             if len(claimed) >= take:
                 break
-            payload = json.loads(row["payload_json"] or "{}")
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = None
+            snapshot_version = row["authz_snapshot_version"]
+            if (
+                isinstance(snapshot_version, bool)
+                or not isinstance(snapshot_version, int)
+                or snapshot_version not in (0, 1)
+            ):
+                payload = None
+            if not isinstance(payload, dict):
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                    owner_id=client_id,
+                    updates={"updated_at": now, "result_json": json.dumps({"error": "Stored AI job authorization snapshot is invalid"})},
+                )
+                continue
             if _ai_job_deadline_passed(row["deadline_at"], now_iso=now):
                 # Not caught by the SQL comparison above when the stored deadline is unreadable.
                 _transitions.transition(
@@ -6010,6 +6031,36 @@ class ControlPlane:
                 )
                 continue
             authz = payload.get("authz")
+            if snapshot_version == 1:
+                refs = authz.get("references") if isinstance(authz, dict) else None
+                valid_refs = isinstance(refs, list) and bool(refs)
+                seen_refs = set()
+                if valid_refs:
+                    for ref in refs:
+                        if not isinstance(ref, dict) or set(ref) != {"kind", "id", "row_version"}:
+                            valid_refs = False
+                            break
+                        kind, ref_id, version = ref.get("kind"), ref.get("id"), ref.get("row_version")
+                        if (not isinstance(kind, str) or not kind or not isinstance(ref_id, str) or not ref_id
+                                or isinstance(version, bool) or not isinstance(version, int) or version <= 0
+                                or (kind, ref_id) in seen_refs):
+                            valid_refs = False
+                            break
+                        seen_refs.add((kind, ref_id))
+                if (not isinstance(authz, dict) or "operand" not in authz or not valid_refs):
+                    _transitions.transition(
+                        self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                        owner_id=client_id,
+                        updates={"updated_at": now, "result_json": json.dumps({"error": "Stored AI job authorization snapshot is invalid"})},
+                    )
+                    continue
+            elif "authz" in payload and not isinstance(authz, dict):
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
+                    owner_id=client_id,
+                    updates={"updated_at": now, "result_json": json.dumps({"error": "Stored AI job authorization snapshot is invalid"})},
+                )
+                continue
             lapse = self._queued_ai_job_authorization_lapse(row, payload)
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
@@ -6037,10 +6088,10 @@ class ControlPlane:
             # Jobs admitted by current Bridge versions carry typed immutable IDs
             # and row versions. Older persisted jobs omit this field; those rows
             # retain the legacy current-policy-only claim behavior below.
-            if isinstance(authz, dict) and "references" in authz:
+            if snapshot_version == 1:
                 try:
                     from drlink_references import revalidate_at_use
-                    revalidate_at_use(self.conn, authz.get("references") or [])
+                    revalidate_at_use(self.conn, authz["references"])
                 except ControlPlaneError as exc:
                     _transitions.transition(
                         self.conn, "ai_jobs", row["id"], frm="queued", to="expired",
