@@ -29,9 +29,17 @@
 - Fast PR was first run at source commit `4ca2e988` and stopped at derived artifact closure after product tests because tracked SHA256SUMS was stale following addition of the regression test. Development bundles were rebuilt and SHA256SUMS refreshed. The exact candidate `46d34c6beccc8cd3e1155d0a5c9268ff1520592d` then passed `tests/test-change-closure-artifacts.sh`: derived bundle parity, SHA256SUMS parity, release-manifest provenance, and release artifact ordering. `verify-sha256sums.sh` passed over 946 tracked files. The closure test's temporary Git worktree requires shared Git metadata access and passed through the ordinary scoped approval path.
 - Fast PR output explicitly reports ChatGPT and Claude real UI E2E as `NOT_RUN`; Apple Silicon native qualification is skipped on this non-Apple-Silicon host. Neither result is represented as PASS.
 
+## Phase 5 exact-HEAD closeout
+
+- Added a regression fixture transaction context to `tests/test-v24-e2e-readiness-targeted.py`; the targeted readiness test passes 4/4. The fake now exercises the production caller-owned `batch()` contract.
+- Fixed `tests/test-macos-path-integration.sh` to set the marker file's intended `0644` mode explicitly, making its assertions independent of the invoking umask; the test passes on this Linux host. This is the Linux shell integration lane, not native macOS qualification.
+- On `6fe2631d5eb460d3ee98404d01cc9a9cd1d90709`, the complete Fast PR has not yet been rerun after the last fixture fixes. Earlier `87ea25c7` Fast PR result is therefore historical evidence only and is not attributed to this exact HEAD.
+- Full non-Docker `tests/run-all.sh` was attempted. It stopped in `test-mcp-public-tls-lifecycle.py` at 34/35 because this runner has no `nginx` executable; the failed real frontend activation case is `test_public_import_and_purge_converge_live_frontend_sni` (`nginx is required for real frontend activation evidence`). No fake frontend or skip was introduced.
+- After that block, all independent remaining non-Docker commands through `tests/run-all.sh` line 500 were executed in order and passed, including the proxy and log causality, PKI HTTPS, frontend proxy, 11 readiness tests, distro matrix self-test, update regressions, and final allocator, secret scan, public metadata scan, and whitespace checks. Final checks reported zero temporary test allocators, `SECRET_SCAN=PASS`, and `PUBLIC_METADATA_SCAN=PASS`. This continuation is not reported as a full `run-all.sh` PASS.
+
 ## Exact residuals and next action
 
 - Original baseline IDs: **none open or reopened; all 244 retained**.
 - Retro waivers: **IA-24b and F-06 remain** with the rationale above.
 - External qualifications not run: ChatGPT/Claude user UI E2E and Apple Silicon native runtime. Owner's frozen-candidate E2E remains on the separate frozen candidate.
-- Next action: run Fast PR and the applicable non-Docker integration suite on the final documentation/artifact HEAD, then push the feature branch and verify PR #339 and exact-HEAD GitHub CI. No merge, release, or production action is authorized.
+- Next action: refresh development artifact checksums after this closeout, rerun Fast PR on the resulting exact HEAD, push the feature branch, and verify PR #339 plus exact-HEAD GitHub CI. The nginx-dependent case, ChatGPT/Claude UI E2E, and Apple Silicon native qualification remain explicit external residuals. No merge, release, or production action is authorized.
