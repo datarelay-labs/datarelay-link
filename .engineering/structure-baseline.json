@@ -9,76 +9,6 @@
   ]
  },
  "entries": {
-  "S6:lib/drlink_configuration_bundle.py:_plan_ai_rule._apply:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1656,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_configuration_bundle.py:_sync_client_group:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1418,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_configuration_bundle.py:export_configuration:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 710,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_configuration_bundle.py:export_configuration:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 734,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 7669,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane._cimd_https_get_pinned:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 4665,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane._close_quietly:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 488,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 6993,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 7282,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 7019,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._observe_expired_rules:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
@@ -114,34 +44,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_mcp_tls.py:_audit:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 733,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_tls.py:_ensure_acme_account:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1013,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_tls.py:activate_material._do:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1593,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_tls.py:renew_if_due:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1843,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
@@ -174,48 +76,6 @@
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
    "line": 595,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_upgrade_reconcile.py:reconcile_from_allocator:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 2164,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_upgrade_reconcile.py:validate_restore_mgmt_identity_consistency:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 2540,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 8075,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_v24.py:format_show_agent:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 10319,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 8541,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 8838,
    "rule": "S6",
    "step": "3"
   },

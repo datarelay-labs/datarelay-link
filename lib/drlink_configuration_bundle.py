@@ -695,44 +695,38 @@ def export_configuration(plane: ControlPlane) -> str:
         spec["aiAccess"] = ai_rules
 
     plans = []
-    try:
-        for row in plane.conn.execute("SELECT * FROM enrollment_plans ORDER BY name"):
-            plans.append(
-                {
-                    "name": row["name"],
-                    "platform": row["platform"],
-                    "clientGroups": json.loads(row["client_groups_json"] or "[]"),
-                    "initialServices": json.loads(row["initial_services_json"] or "[]"),
-                    "description": row["description"] or "",
-                    "state": "present",
-                }
-            )
-    except Exception:
-        pass
+    for row in plane.conn.execute("SELECT * FROM enrollment_plans ORDER BY name"):
+        plans.append(
+            {
+                "name": row["name"],
+                "platform": row["platform"],
+                "clientGroups": json.loads(row["client_groups_json"] or "[]"),
+                "initialServices": json.loads(row["initial_services_json"] or "[]"),
+                "description": row["description"] or "",
+                "state": "present",
+            }
+        )
     if plans:
         spec["enrollmentPlans"] = plans
 
     # Non-secret MCP TLS intent only (never keys/certs).
-    try:
-        import drlink_mcp_tls as mcp_tls
+    import drlink_mcp_tls as mcp_tls
 
-        tls = mcp_tls.load_state(plane)
-        if tls.get("mode") or tls.get("hostname"):
-            spec["mcpTls"] = {
-                "state": "present",
-                "mode": tls.get("mode") or "",
-                "hostname": tls.get("hostname") or "",
-                "acmeEnvironment": tls.get("acme_environment") or "",
-                "contactEmail": tls.get("contact_email") or "",
-                "acmeDirectoryUrl": tls.get("acme_directory_url") or "",
-                "certificateStatus": tls.get("status") or "",
-                "fingerprintSha256": tls.get("fingerprint_sha256") or "",
-                "issuer": tls.get("issuer") or "",
-                "notAfter": tls.get("not_after") or "",
-                "autoRenewal": bool(tls.get("renewal_enabled")),
-            }
-    except Exception:
-        pass
+    tls = mcp_tls.load_state(plane)
+    if tls.get("mode") or tls.get("hostname"):
+        spec["mcpTls"] = {
+            "state": "present",
+            "mode": tls.get("mode") or "",
+            "hostname": tls.get("hostname") or "",
+            "acmeEnvironment": tls.get("acme_environment") or "",
+            "contactEmail": tls.get("contact_email") or "",
+            "acmeDirectoryUrl": tls.get("acme_directory_url") or "",
+            "certificateStatus": tls.get("status") or "",
+            "fingerprintSha256": tls.get("fingerprint_sha256") or "",
+            "issuer": tls.get("issuer") or "",
+            "notAfter": tls.get("not_after") or "",
+            "autoRenewal": bool(tls.get("renewal_enabled")),
+        }
 
     doc = {
         "apiVersion": API_VERSION,
@@ -1412,11 +1406,7 @@ def _sync_client_group(plane: ControlPlane, name: str, members: list, descriptio
             cur.append(c["label"] or c["id"])
     for m in cur:
         if m not in members:
-            # best-effort unset
-            try:
-                plane.unset_client_group_member(name, m)
-            except Exception:
-                pass
+            plane.unset_client_group_member(name, m)
     for m in members:
         plane.set_client_group_member(name, m)
     return {"operation": "update", "entity": {"type": "client-group", "name": name}}
@@ -1651,10 +1641,7 @@ def _plan_ai_rule(plane: ControlPlane, plan: ChangePlan, item: dict):
         pl.set_ai_rule(n)
         pl.set_ai_rule_principal(n, p)
         if desc:
-            try:
-                pl.set_ai_rule_description(n, desc)
-            except Exception:
-                pass
+            pl.set_ai_rule_description(n, desc)
         for t in tg:
             token = str(t)
             if token.startswith("client-group:"):

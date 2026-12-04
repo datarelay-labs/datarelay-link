@@ -462,6 +462,25 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_mcp_tls_audit_uses_control_plane_audit_schema_and_redacts_secrets(self):
+        mcp_tls._audit(
+            self.plane,
+            "tls-test",
+            hostname="mcp.example.test",
+            extra={"token": "must-not-persist", "operation_id": "op-1"},
+        )
+        row = self.plane.conn.execute(
+            "SELECT action, entity_type, entity_id, operation, impact_summary "
+            "FROM audit_events WHERE entity_type='mcp_tls' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["action"], "tls-test")
+        self.assertEqual(row["entity_id"], "mcp.example.test")
+        details = json.loads(row["impact_summary"])
+        self.assertEqual(details["operation_id"], "op-1")
+        self.assertNotIn("token", details)
+        self.assertNotIn("must-not-persist", row["impact_summary"])
+
     def test_stopped_frontend_does_not_block_private_ca_or_import_recovery(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, hostname=host)

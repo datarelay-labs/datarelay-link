@@ -485,7 +485,8 @@ class ControlPlane:
             return
         try:
             conn.close()
-        except Exception:
+        except sqlite3.Error:
+            # Connection shutdown is best-effort; the operation's own error remains primary.
             pass
 
     def _open_worker_conn(self):
@@ -4662,7 +4663,8 @@ class ControlPlane:
         finally:
             try:
                 conn.close()
-            except Exception:
+            except OSError:
+                LOG.debug("CIMD HTTPS connection close failed", exc_info=True)
                 pass
 
     def _fetch_cimd_document(self, url: str) -> dict:
@@ -6990,7 +6992,7 @@ class ControlPlane:
             try:
                 if path.is_file():
                     return json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError):
                 continue
         return {}
 
@@ -7016,8 +7018,9 @@ class ControlPlane:
             host = str(tls_state.get("hostname") or "").strip()
             if host and tls_state.get("mode"):
                 return "https://%s/mcp" % host
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("MCP TLS intent unavailable while deriving public URL (%s)", type(exc).__name__)
+            return "Not configured"
         override = (os.environ.get("DRLINK_MCP_PUBLIC_URL") or "").strip().rstrip("/")
         if override:
             return override if override.endswith("/mcp") else override + "/mcp"
@@ -7279,8 +7282,9 @@ class ControlPlane:
                 lines.append(
                     "Warning             : PRIVATE_CA is not suitable for cloud-hosted Remote MCP by default"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("MCP TLS diagnostics unavailable (%s)", type(exc).__name__)
+            lines.append("TLS details unavailable; inspect MCP TLS diagnostics.")
         lines.extend(self._native_mcp_diagnostics())
         if mcp["backend"] == "Healthy" and not mcp["remote_ready"]:
             lines.append("")
@@ -7666,8 +7670,8 @@ class ControlPlane:
                 )[:2000],
             )
             self.commit_if_autonomous()
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("Configuration bundle audit write failed (%s)", type(exc).__name__)
 
     def list_audit(self, *, revision: Optional[int] = None, entity_type: Optional[str] = None, entity_id: Optional[str] = None, principal: Optional[str] = None) -> list[dict]:
         sql = "SELECT * FROM audit_events WHERE 1=1"

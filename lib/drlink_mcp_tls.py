@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -33,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from frp_control_locks import ExclusiveFileLock, LockTimeout, durable_replace
+
+_LOG = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -716,22 +719,21 @@ def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: st
             details[key] = value
     try:
         with plane.batch():
-            plane.conn.execute(
-                "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-                "entity_id, summary, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                    plane.current_revision() if hasattr(plane, "current_revision") else None,
-                    "operator",
-                    action,
-                    "mcp_tls",
-                    hostname or "mcp-tls",
-                    action,
-                    json.dumps(details, sort_keys=True),
-                ),
+            revision = plane.current_revision()
+            if revision <= 0:
+                revision = None
+            plane._audit(
+                revision=revision,
+                action=action,
+                entity_type="mcp_tls",
+                entity_id=hostname or "mcp-tls",
+                operation=action,
+                result=result,
+                impact=json.dumps(details, sort_keys=True),
             )
-    except Exception:
+    except Exception as exc:
         # Audit must not break TLS operations.
+        _LOG.warning("MCP TLS audit write failed (%s): %s", type(exc).__name__, exc)
         pass
 
 
@@ -1010,8 +1012,9 @@ def _ensure_acme_account(acme_client, root, email: str):
             regr = acme_client.query_registration(regr)
             _persist_account_regr(root, regr)
             return regr
-        except Exception:
+        except Exception as exc:
             # Fall through to create / conflict recovery.
+            _LOG.debug("Persisted ACME account lookup failed (%s); trying account recovery", type(exc).__name__)
             pass
 
     reg = _new_registration_message(email)
@@ -1590,7 +1593,9 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
             if reload:
                 try:
                     reload_frontend(root)
-                except Exception:
+                except Exception as reload_exc:
+                    _LOG.warning("Frontend reload after failed TLS activation also failed (%s)",
+                                 type(reload_exc).__name__)
                     pass
             if isinstance(exc, McpTlsError):
                 raise
@@ -1840,7 +1845,8 @@ def renew_if_due(
             ts = datetime.fromisoformat(next_after.replace("Z", "+00:00"))
             if now < ts:
                 return {"renewed": False, "reason": "backoff", "state": state}
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            _LOG.warning("Invalid MCP TLS renewal backoff timestamp (%s); retrying renewal", type(exc).__name__)
             pass
 
     days = state.get("days_remaining")

@@ -25,6 +25,7 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -2161,7 +2162,8 @@ def reconcile_from_allocator(allocator) -> dict:
     finally:
         try:
             plane.close()
-        except Exception:
+        except sqlite3.Error:
+            # Cleanup failure must not replace the reconciliation result.
             pass
 
 
@@ -2537,7 +2539,8 @@ def validate_restore_mgmt_identity_consistency(
     finally:
         try:
             plane.close()
-        except Exception:
+        except sqlite3.Error:
+            # Cleanup failure must not replace the validation result.
             pass
 
 

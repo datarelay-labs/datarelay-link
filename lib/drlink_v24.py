@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -22,6 +23,7 @@ import drlink_transitions as _transitions
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+_LOG = logging.getLogger(__name__)
 RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy"})
 
 NETWORK_PUBLIC_TYPES = ("ip", "cidr", "fqdn")
@@ -8072,9 +8074,11 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                             "no_change": True,
                             "affected": degraded,
                         })
-        except Exception:
+        except Exception as exc:
             # Auth/transport/runtime problems cannot be a silent PASS; execute
             # the normal fail-closed synchronization and recovery path below.
+            _LOG.warning("Fast Remote Service reconciliation failed (%s); entering full recovery",
+                         type(exc).__name__)
             pass
 
     # Full reconciliation may demote Server runtime verification before the
@@ -8538,8 +8542,6 @@ def set_remote_service_agent(
             server_reachable = False
         except mgmt.MgmtAuthError:
             raise
-        except Exception:
-            pass
 
     if managed_request is not None and (not server_reachable or not mgmt.use_live_mgmt_path(root)):
         raise ControlPlaneError("Managed request requires current Server confirmation. No changes were applied.")
@@ -8833,10 +8835,7 @@ def set_remote_service_agent(
             # visible to Server retirement / dependency checks.
             try:
                 # Refresh catalog so dependency generations stay current.
-                try:
-                    sync_agent_catalog_from_server(plane_db, root=root)
-                except Exception:
-                    pass
+                sync_agent_catalog_from_server(plane_db, root=root)
                 if reconciliation_intent_changed():
                     return {"operation": "skipped", "skipped": True,
                             "reason": "Remote Service changed during synchronization"}
@@ -10316,8 +10315,8 @@ def format_show_agent(root: Optional[str] = None) -> str:
                 autostart = (proc.stdout or "").strip() or "enabled"
             elif (proc.stdout or "").strip():
                 autostart = (proc.stdout or "").strip()
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        autostart = "unknown"
     if os.environ.get("FRP_SKIP_SYSTEMD") == "1" or os.environ.get("FRP_CLIENT_TEST_ROOT"):
         autostart = os.environ.get("FRP_CLIENT_TEST_AUTOSTART", "unknown")
     if autostart in ("enabled", "alias", "static", "indirect"):
