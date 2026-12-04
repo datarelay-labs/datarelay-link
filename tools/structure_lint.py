@@ -263,9 +263,39 @@ class Scanner(ast.NodeVisitor):
 
     def visit_ExceptHandler(self, node):
         broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
-        if broad and all(isinstance(b, (ast.Pass, ast.Continue)) for b in node.body):
+        if broad and _swallows_only_noop_control_flow(node.body):
             self.add("S6", node, "except: pass/continue", "failure swallowed; caller cannot tell success from failure")
         self.generic_visit(node)
+
+
+def _swallows_only_noop_control_flow(body: list[ast.stmt]) -> bool:
+    """Recognize pass/continue handlers through control-flow-only wrappers.
+
+    An `if` without an `else` has an implicit empty branch, which also swallows
+    the exception. Any substantive statement (including logging or a raise)
+    keeps the existing narrow rule from flagging the handler.
+    """
+    def suite(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Pass, ast.Continue)):
+                continue
+            if isinstance(stmt, ast.If):
+                if not suite(stmt.body) or not suite(stmt.orelse):
+                    return False
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                if not suite(stmt.body) or not suite(stmt.orelse):
+                    return False
+                continue
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                if (not suite(stmt.body) or not suite(stmt.orelse) or not suite(stmt.finalbody)
+                        or any(not suite(handler.body) for handler in stmt.handlers)):
+                    return False
+                continue
+            return False
+        return True
+
+    return suite(body)
 
 
 def _python_files():

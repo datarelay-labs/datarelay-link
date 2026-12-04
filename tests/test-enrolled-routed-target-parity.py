@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,7 @@ if not LIB.is_dir():
     LIB = Path("/usr/local/lib/drlink")
 sys.path.insert(0, str(LIB))
 
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_runtime_policy as rp  # noqa: E402
 import drlink_upgrade_reconcile as ur  # noqa: E402
@@ -82,6 +83,12 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             label="LAN Test Host", services=enrolled_services(),
             addresses=[{"address": "198.51.100.10", "active": True}],
         )
+
+    def test_projection_classification_failure_is_not_silently_skipped(self):
+        with mock.patch.object(ur, "is_v24_runtime_projection",
+                               side_effect=RuntimeError("injected classification failure")):
+            with self.assertRaisesRegex(ControlPlaneError, "Could not determine"):
+                self._publish()
 
     def _server_rows(self):
         return [dict(r) for r in self.server.conn.execute(

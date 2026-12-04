@@ -742,9 +742,12 @@ def sync_enrolled_client(
 
             if is_v24_runtime_projection(sid, svc, plane=plane, client_id=client_id):
                 continue
-        except Exception:
+        except Exception as exc:
             if bool(svc.get("v24_remote_service")) or str(sid).startswith("rs-"):
                 continue
+            raise ControlPlaneError(
+                "Could not determine whether enrolled service %s is a v2.4 projection." % sid
+            ) from exc
         enabled = bool(svc.get("enabled", True))
         local_ip = str(svc.get("local_ip") or "127.0.0.1")
         local_port = int(svc.get("local_port") or 0)

@@ -80,6 +80,20 @@ class StructureLintDetects(unittest.TestCase):
         src = 'def f():\n    try:\n        x()\n    except Exception:\n        pass\n'
         self.assertEqual(findings(src).get("S6"), 1)
 
+    def test_s6_sees_noop_branches_inside_control_flow(self):
+        src = ('def f():\n    for item in items:\n        try:\n            x()\n'
+               '        except Exception:\n            if retryable():\n                continue\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+        src = ('def f():\n    for item in items:\n        try:\n            x()\n'
+               '        except Exception:\n            if retryable():\n                pass\n'
+               '            else:\n                continue\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+
+    def test_s6_does_not_flag_control_flow_that_reports_or_raises(self):
+        src = ('def f():\n    try:\n        x()\n    except Exception as exc:\n'
+               '        if retryable():\n            raise\n        else:\n            log(exc)\n')
+        self.assertIsNone(findings(src).get("S6"))
+
 
 class ClosureNeedsBehaviouralEvidence(unittest.TestCase):
     def test_closed_rule_without_evidence_fails(self):
