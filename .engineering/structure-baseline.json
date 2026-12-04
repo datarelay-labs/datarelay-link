@@ -86,55 +86,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 1245,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 1263,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 1282,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:3": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 1291,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=port_reservations",
-   "line": 1881,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=remote_service_meta",
-   "line": 1885,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_mgmt_sync.py:server_delete_remote_service.write:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=published_services",
-   "line": 1886,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_runtime_policy.py:authorize_fixed_tcp:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=fixed_tcp",
@@ -418,7 +369,7 @@
   "S5:lib/drlink_mgmt_sync.py:apply_catalog_to_agent:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 1300,
+   "line": 1301,
    "rule": "S5",
    "step": "2/3"
   },
@@ -621,14 +572,14 @@
   "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2339,
+   "line": 2341,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mgmt_sync.py:stop_mgmt_server:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 2343,
+   "line": 2345,
    "rule": "S6",
    "step": "3"
   },

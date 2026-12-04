@@ -1242,57 +1242,58 @@ def build_catalog_payload(plane) -> dict:
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
     """Replace Agent local synchronized catalog from Server payload."""
     now = utc_now_iso()
-    plane_db.conn.execute("DELETE FROM agent_object_catalog")
-    count = 0
-    for obj in catalog.get("networkObjects") or []:
-        if not isinstance(obj, dict) or not obj.get("name"):
-            continue
-        entry = {
-            "name": obj["name"],
-            "type": obj.get("type"),
-            "values": obj.get("values") or [],
-            "origin": obj.get("origin"),
-            "generation": obj.get("generation"),
-            "id": obj.get("id"),
-        }
-        if obj.get("client_id"):
-            entry["client_id"] = obj.get("client_id")
-        if obj.get("addresses"):
-            entry["addresses"] = obj.get("addresses")
-        payload = json.dumps(entry, sort_keys=True)
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("network-object", obj["name"], payload, now),
-        )
-        count += 1
-    for sobj in catalog.get("serviceObjects") or []:
-        if not isinstance(sobj, dict) or not sobj.get("name"):
-            continue
-        payload = json.dumps(
-            {
-                "name": sobj["name"],
-                "type": sobj.get("type"),
-                "port": sobj.get("port"),
-                "generation": sobj.get("generation"),
-                "id": sobj.get("id"),
-                "pool_class": sobj.get("pool_class"),
-            },
-            sort_keys=True,
-        )
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("service-object", sobj["name"], payload, now),
-        )
-        count += 1
-    for host in catalog.get("managedHosts") or []:
-        if not isinstance(host, dict) or not host.get("name"):
-            continue
-        payload = json.dumps(host, sort_keys=True)
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("managed-host", host["name"], payload, now),
-        )
-        count += 1
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM agent_object_catalog")
+        count = 0
+        for obj in catalog.get("networkObjects") or []:
+            if not isinstance(obj, dict) or not obj.get("name"):
+                continue
+            entry = {
+                "name": obj["name"],
+                "type": obj.get("type"),
+                "values": obj.get("values") or [],
+                "origin": obj.get("origin"),
+                "generation": obj.get("generation"),
+                "id": obj.get("id"),
+            }
+            if obj.get("client_id"):
+                entry["client_id"] = obj.get("client_id")
+            if obj.get("addresses"):
+                entry["addresses"] = obj.get("addresses")
+            payload = json.dumps(entry, sort_keys=True)
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("network-object", obj["name"], payload, now),
+            )
+            count += 1
+        for sobj in catalog.get("serviceObjects") or []:
+            if not isinstance(sobj, dict) or not sobj.get("name"):
+                continue
+            payload = json.dumps(
+                {
+                    "name": sobj["name"],
+                    "type": sobj.get("type"),
+                    "port": sobj.get("port"),
+                    "generation": sobj.get("generation"),
+                    "id": sobj.get("id"),
+                    "pool_class": sobj.get("pool_class"),
+                },
+                sort_keys=True,
+            )
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("service-object", sobj["name"], payload, now),
+            )
+            count += 1
+        for host in catalog.get("managedHosts") or []:
+            if not isinstance(host, dict) or not host.get("name"):
+                continue
+            payload = json.dumps(host, sort_keys=True)
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("managed-host", host["name"], payload, now),
+            )
+            count += 1
     commit = getattr(plane_db, "commit_if_autonomous", None)
     if callable(commit):
         commit()
@@ -1877,16 +1878,17 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
                     "Server allocator release did not match the published Remote Service port. "
                     "Server publication was not deleted; check endpoint ownership."
                 )
-        if pub["public_port"] is not None:
+        with plane.batch():
+            if pub["public_port"] is not None:
+                plane.conn.execute(
+                    "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? AND service_id=?",
+                    (pub["public_port"], client["id"], pub["id"]),
+                )
+            plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
             plane.conn.execute(
-                "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? AND service_id=?",
-                (pub["public_port"], client["id"], pub["id"]),
+                "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
+                (utc_now_iso(), pub["id"]),
             )
-        plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
-        plane.conn.execute(
-            "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
-            (utc_now_iso(), pub["id"]),
-        )
         if managed_id is not None:
             record_managed_request_effect(plane.conn, managed_id)
         outcome.update(status="DELETED", released_port=pub["public_port"])
