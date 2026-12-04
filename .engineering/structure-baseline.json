@@ -149,83 +149,6 @@
    "rule": "S2",
    "step": "3"
   },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_pending",
-   "line": 139,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_codes",
-   "line": 140,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_tokens",
-   "line": 141,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:3": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_clients",
-   "line": 142,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:4": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_sessions",
-   "line": 143,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:5": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_principals",
-   "line": 144,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_principals",
-   "line": 99,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_principals",
-   "line": 108,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_clients",
-   "line": 121,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_pending",
-   "line": 272,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24_ai_identity.py:verify_authorization_code:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_oauth_pending",
-   "line": 299,
-   "rule": "S2",
-   "step": "3"
-  },
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
@@ -258,34 +181,6 @@
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
    "line": 176,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_ai_identity.py:discard_staged_ai_identity:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 145,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_ai_identity.py:stage_ai_identity_oauth:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 126,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_ai_identity.py:verify_authorization_code:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 273,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_v24_ai_identity.py:verify_authorization_code:1": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 300,
    "rule": "S5",
    "step": "2/3"
   },
