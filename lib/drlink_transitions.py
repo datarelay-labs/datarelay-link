@@ -47,6 +47,7 @@ EDGES = {
         ("queued", "*", "cancelled"),
         ("queued", "*", "failed"),
         ("queued", "*", "denied"),
+        ("queued", "*", "timeout"),
         ("running", "*", "done"),
         ("running", "*", "failed"),
         ("running", "*", "cancelled"),

@@ -6064,12 +6064,18 @@ class ControlPlane:
         if terminal not in ("timeout", "cancelled", "expired", "recovery_required"):
             raise ControlPlaneError("invalid AI job terminal status")
         now = utc_now_iso()
-        self.conn.execute(
-            "UPDATE ai_jobs SET status = ?, updated_at = ? "
-            "WHERE id = ? AND status IN ('queued', 'running')",
-            (terminal, now, job_id),
-        )
-        self.commit_if_autonomous()
+        with self.batch():
+            row = self.conn.execute("SELECT status, client_id, claim_token FROM ai_jobs WHERE id=?",
+                                    (job_id,)).fetchone()
+            if row is not None:
+                status = str(row["status"] or "")
+                if status not in ("queued", "running"):
+                    raise ControlPlaneError("AI job is already terminal (%s)" % status)
+                _transitions.transition(
+                    self.conn, "ai_jobs", job_id, frm=status, to=terminal,
+                    owner_id=row["client_id"],
+                    expected_claim_token=row["claim_token"] if status == "running" else None,
+                    updates={"updated_at": now})
         job = self.get_ai_job(job_id) or {"id": job_id, "status": terminal}
         return job
 
@@ -6127,15 +6133,15 @@ class ControlPlane:
             safe["stderr_truncated"] = True
         now = utc_now_iso()
         done_ms = _epoch_ms()
-        self.conn.execute(
-            "UPDATE ai_jobs SET status = 'done', result_json = ?, updated_at = ?, "
-            "total_ms = MAX(0, ? - enqueued_ms), run_ms = MAX(0, ? - enqueued_ms - queue_ms) "
-            "WHERE id = ? AND status = 'running' AND claim_token = ?",
-            (json.dumps(safe, sort_keys=True)[:8000], now, done_ms, done_ms, job_id, expected_token),
-        )
-        if not self.conn.execute("SELECT changes()").fetchone()[0]:
-            raise ControlPlaneError("AI job completion lost the claim race")
-        self.commit_if_autonomous()
+        with self.batch():
+            _transitions.transition(
+                self.conn, "ai_jobs", job_id, frm="running", to="done",
+                owner_id=client_id, expected_claim_token=expected_token,
+                updates={"result_json": json.dumps(safe, sort_keys=True)[:8000],
+                         "updated_at": now,
+                         "total_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)),
+                         "run_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)
+                                       - int(row["queue_ms"] or 0))})
 
     def get_ai_job(self, job_id: str) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -7282,7 +7288,8 @@ class ControlPlane:
         now = utc_now_iso()
         rows = list(
             self.conn.execute(
-                "SELECT id, capability, status FROM ai_jobs WHERE status IN ('queued', 'running')"
+                "SELECT id, capability, status, client_id, claim_token FROM ai_jobs "
+                "WHERE status IN ('queued', 'running')"
             )
         )
         expired = 0
@@ -7296,13 +7303,12 @@ class ControlPlane:
             else:
                 terminal = "expired"
                 expired += 1
-            self.conn.execute(
-                "UPDATE ai_jobs SET status = ?, updated_at = ?, "
-                "claim_token = NULL, attempt_id = NULL "
-                "WHERE id = ? AND status IN ('queued', 'running')",
-                (terminal, now, row["id"]),
-            )
-        self.conn.commit()
+            _transitions.transition(
+                self.conn, "ai_jobs", row["id"], frm=status, to=terminal,
+                owner_id=row["client_id"],
+                expected_claim_token=row["claim_token"] if status == "running" else None,
+                updates={"updated_at": now, "claim_token": None, "attempt_id": None})
+        self.commit_if_autonomous()
         return {"expired": expired, "recovery_required": recovery, "total": len(rows)}
 
     # --- backup / restore -------------------------------------------------

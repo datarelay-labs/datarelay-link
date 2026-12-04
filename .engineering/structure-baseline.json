@@ -12,7 +12,7 @@
   "S1:lib/drlink_control_plane.py:ControlPlane._mark_generation_failed:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6801,
+   "line": 6807,
    "rule": "S1",
    "step": "2/3"
   },
@@ -33,14 +33,7 @@
   "S1:lib/drlink_control_plane.py:ControlPlane.compile_runtime:0": {
    "cause": "status changed without transition validation",
    "detail": "table=runtime_generations",
-   "line": 6740,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_jobs",
-   "line": 6130,
+   "line": 6746,
    "rule": "S1",
    "step": "2/3"
   },
@@ -48,13 +41,6 @@
    "cause": "status changed without transition validation",
    "detail": "table=ai_oauth_pending",
    "line": 5238,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_jobs",
-   "line": 7299,
    "rule": "S1",
    "step": "2/3"
   },
@@ -69,13 +55,6 @@
    "cause": "status changed without transition validation",
    "detail": "table=objects",
    "line": 2532,
-   "rule": "S1",
-   "step": "2/3"
-  },
-  "S1:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=ai_jobs",
-   "line": 6067,
    "rule": "S1",
    "step": "2/3"
   },
@@ -856,27 +835,6 @@
    "rule": "S3",
    "step": "2/3"
   },
-  "S3:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=ai_jobs",
-   "line": 6130,
-   "rule": "S3",
-   "step": "2/3"
-  },
-  "S3:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=ai_jobs",
-   "line": 7299,
-   "rule": "S3",
-   "step": "2/3"
-  },
-  "S3:lib/drlink_control_plane.py:ControlPlane.terminalize_ai_job:0": {
-   "cause": "guarded UPDATE result discarded; lost race is silent",
-   "detail": "table=ai_jobs",
-   "line": 6067,
-   "rule": "S3",
-   "step": "2/3"
-  },
   "S3:tools/frp-restore:post_restore_reconcile:0": {
    "cause": "guarded UPDATE result discarded; lost race is silent",
    "detail": "table=remote_service_meta",
@@ -887,14 +845,7 @@
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 7618,
-   "rule": "S5",
-   "step": "2/3"
-  },
-  "S5:lib/drlink_control_plane.py:ControlPlane.reconcile_ai_jobs_after_disaster_recovery:0": {
-   "cause": "transaction boundary owned by the caller, not the connection owner",
-   "detail": ".commit()",
-   "line": 7305,
+   "line": 7624,
    "rule": "S5",
    "step": "2/3"
   },
@@ -1034,7 +985,7 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7619,
+   "line": 7625,
    "rule": "S6",
    "step": "3"
   },
@@ -1055,21 +1006,21 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._read_server_config:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6943,
+   "line": 6949,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.diagnostics_mcp:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 7232,
+   "line": 7238,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.mcp_public_url:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 6969,
+   "line": 6975,
    "rule": "S6",
    "step": "3"
   },
