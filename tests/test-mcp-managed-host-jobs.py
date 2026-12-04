@@ -432,6 +432,17 @@ class ManagedHostJobTests(_JobFixture):
             stdout = base64.b64decode(payload["stdout"]["data_b64"])
             self.assertIn(b"LOST_START_RECOVERED", stdout)
             self.assertEqual(counter.read_text().splitlines(), ["run"])
+            queued = second_plane.conn.execute(
+                "SELECT id, correlation_id FROM ai_jobs "
+                "WHERE json_extract(payload_json, '$.arguments.job_key') = ?", (job_id,)
+            ).fetchone()
+            self.assertIsNotNone(queued, "server job id has no correlated dispatch row")
+            activities = second_plane.conn.execute(
+                "SELECT result FROM ai_activity WHERE correlation_id = ? ORDER BY timestamp, rowid",
+                (queued["correlation_id"],),
+            ).fetchall()
+            self.assertEqual([row["result"] for row in activities],
+                             ["DISPATCHING", "RECOVERY_REQUIRED"])
         finally:
             second_bridge.close()
             second_plane.close()
