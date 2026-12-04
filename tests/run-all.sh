@@ -43,6 +43,8 @@ python3 -m py_compile tests/test-allocator.py tests/test-chatgpt-owner-acceptanc
 echo "=== test registration completeness ==="
 ./tests/test-orphan-suite-coverage.sh
 python3 tests/test-worktree-audit.py
+python3 tests/test-schema-migration-transaction-boundaries.py
+python3 tests/test-legacy-restrictive-fail-closed.py
 
 echo "=== tests ==="
 # Development finding-to-regression feedback is supplementary only; it never grants user E2E PASS.

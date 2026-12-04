@@ -135,6 +135,8 @@ python3 tests/test-no-legacy-current-surface.py
 python3 tests/test-canonical-runtime-policy.py
 python3 tests/test-runtime-generation-atomicity.py
 python3 tests/test-transition-registry-contract.py
+python3 tests/test-schema-migration-transaction-boundaries.py
+python3 tests/test-legacy-restrictive-fail-closed.py
 python3 tests/test-server-fixed-pool-migration.py
 python3 tests/test-v24-agent-bundle-absent-idempotency.py
 python3 tests/test-v24-server-bundle-absent-idempotency.py

@@ -462,7 +462,18 @@ frpctl_nav_prompt_id 'Name: '
             path = root / ('run/drlink/' + name + '/effective.json')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{"healthy":true,"policy_generation":3}\n')
-        before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        # SQLite's -shm file is a volatile WAL coordination map. Opening the
+        # database read-only may update it; it is not persisted product state.
+        # Keep checking the database, WAL and every other fixture file byte for
+        # byte so a doctor write or migration still fails this assertion.
+        def persistent_files():
+            return {
+                str(path.relative_to(root)): path.read_bytes()
+                for path in root.rglob('*')
+                if path.is_file() and not path.name.endswith('-shm')
+            }
+
+        before = persistent_files()
         report = doctor.Report()
         doctor.check_egress_control(report, doctor.Paths(self.tmp), {}, {})
         issues = [c for c in report.checks if c['id'] == 'EGRESS_CONFIG_INFO']
@@ -475,7 +486,7 @@ frpctl_nav_prompt_id 'Name: '
             self.assertNotIn('internet-profiles', issue['recommendation'])
         for name in ('EGRESS_UNIT', 'EGRESS_TCP_UNIT', 'EGRESS_EFFECTIVE_CONFIG', 'EGRESS_TCP_EFFECTIVE'):
             self.assertTrue(any(c['id'] == name for c in report.checks), name)
-        self.assertEqual(before, {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()})
+        self.assertEqual(before, persistent_files())
 
     def test_hidden_export_and_audit_variants_reject_every_public_surface(self):
         variants = [
