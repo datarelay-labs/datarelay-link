@@ -143,6 +143,12 @@ class ManagedHostJobTests(_JobFixture):
             self.assertTrue(bridge._reserve_managed_job("principal-%d" % i, principal_id, "host-%d" % i, 300))
         self.assertFalse(bridge._reserve_managed_job("principal-over", principal_id, "another-host", 300))
 
+    def test_async_job_completes_past_the_unchanged_sync_exec_limit(self):
+        started = self.start("sleep 31; printf 'ASYNC_31_SECONDS_OK\\n'", execution_timeout=60)
+        done, stdout, _stderr = self.wait_done(started["job_id"], seconds=45)
+        self.assertEqual(done.get("state"), "DONE", done)
+        self.assertIn(b"ASYNC_31_SECONDS_OK", stdout)
+
     def test_start_poll_done_full_path_with_server_assigned_identity(self):
         payload = self.start("echo hello; echo oops 1>&2", job_key="attacker-key",
                              owner="attacker", host_id="evil-host")
