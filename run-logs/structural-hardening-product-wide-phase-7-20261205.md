@@ -18,7 +18,9 @@
 
 - The initial HTTP-fixture attempt was denied at the loopback bind before test assertions. The same affected suites were rerun via the normal scoped loopback approval.
 - `python3 -m py_compile tests/test-ai-access-mcp-e2e.py`, `tests/test-mcp-managed-host-jobs.py`, and `git diff --check` passed. Artifact closure at `1365c913` passed bundle/checksum parity, manifest provenance, and artifact ordering. After the phase report was added, exact committed-HEAD closure at `0e071efa` caught a stale `SHA256SUMS` entry for the newly tracked report; the checksum was regenerated, and `scripts/verify-sha256sums.sh` passed. The final exact-HEAD artifact closure must be rerun after the checksum-fix commit. The closure script's temporary Git worktree required the normal Git-metadata approval.
-- Exact-head GitHub CI for `f5f30feb6814e15d98d8bedab83ffd112046bef3` was queried after push but returned no workflow runs at that time. Exact-head CI remains pending and is not claimed PASS.
+- The first exact-head lookup for `f5f30feb6814e15d98d8bedab83ffd112046bef3` returned no workflow runs. The evidence-only follow-up head `844bc49c3d94239dea9b99e7ececc42befff709f` then completed its exact-head workflows: lint run 47431210882 success (Fast deterministic PR gate passed; non-Docker and retro jobs skipped by workflow policy), Windows client run 47431210899 success, macos-client run 47431211194 success, Engineering System run 47431211578 success, and P0 derived bundle synchronization run 47431211072 skipped. No skipped job is counted as PASS.
+- Corrected-PATH rerun requested by the owner: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py` at `844bc49c3d94239dea9b99e7ececc42befff709f` exited 0, 37 tests OK in 68.055s, including `/usr/sbin/nginx` loopback frontend SNI import/purge. No host nginx service/config was touched.
+- Exact-head CI run receipts and current local TLS receipt are now recorded in the ledger and PR #339. The exact-head local derived closure and SHA256SUMS check passed on `844bc49c`.
 
 ## Exact residuals and next action
 
