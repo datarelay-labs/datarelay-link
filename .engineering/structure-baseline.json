@@ -9,20 +9,6 @@
   ]
  },
  "entries": {
-  "S2:lib/drlink_control_cli.py:_set.write:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=enrollments",
-   "line": 975,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_control_cli.py:_unset:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=enrollments",
-   "line": 1184,
-   "rule": "S2",
-   "step": "3"
-  },
   "S2:lib/drlink_control_db.py:ensure_ai_jobs_safety_schema:0": {
    "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
    "detail": "table=ai_jobs",

@@ -972,10 +972,11 @@ def _set(plane: ControlPlane, rest, client_sel):
             from drlink_control_db import utc_now_iso
             from drlink_control_plane import _new_id
             eid = _new_id("enr")
-            plane.conn.execute(
-                "INSERT INTO enrollments(id, kind, status, created_at) VALUES (?, ?, 'issued', ?)",
-                (eid, kind, utc_now_iso()),
-            )
+            with plane.batch():
+                plane.conn.execute(
+                    "INSERT INTO enrollments(id, kind, status, created_at) VALUES (?, ?, 'issued', ?)",
+                    (eid, kind, utc_now_iso()),
+                )
             return {"entity": {"type": "enrollment", "id": eid}, "operation": "create"}
         _run(plane._mutate, "set enrollment %s" % kind, "create enrollment", write)
         sys.stdout.write("Enrollment created. Secret is not redisplayed.\n")
@@ -1181,7 +1182,8 @@ def _unset(plane: ControlPlane, rest, client_sel):
         _run(plane.unset_ai_principal, rest[1])
         return 0
     if res == "enrollment":
-        plane.conn.execute("DELETE FROM enrollments WHERE id = ?", (rest[1],))
+        with plane.batch():
+            plane.conn.execute("DELETE FROM enrollments WHERE id = ?", (rest[1],))
         return 0
     if rest[0] == "mcp-server":
         v24cli._require_server(plane, "MCP Server settings")
