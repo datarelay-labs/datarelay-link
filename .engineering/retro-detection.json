@@ -18,7 +18,7 @@
      "CentralQueueLifecycle.test_cli_cancels_pending_request"
     ]
    },
-   "expect": "FAIL: CentralQueueLifecycle\\.test_pending_request_blocks_service_object_delete_and_recreate|FAIL: CentralQueueLifecycle\\.test_terminal_request_does_not_block_service_object_delete|FAIL: CentralQueueLifecycle\\.test_pending_request_visible_after_more_than_100_newer_terminal_rows|FAIL: CentralQueueLifecycle\\.test_cancel_pending_request|FAIL: CentralQueueLifecycle\\.test_cancel_without_pending_request_is_refused|FAIL: CentralQueueLifecycle\\.test_duplicate_destination_service_in_pending_request_is_refused|FAIL: CentralQueueLifecycle\\.test_cli_cancels_pending_request"
+   "expect": "FAIL: test_pending_request_blocks_service_object_delete_and_recreate|FAIL: test_terminal_request_does_not_block_service_object_delete|FAIL: test_pending_request_visible_after_more_than_100_newer_terminal_rows|FAIL: test_cancel_pending_request|FAIL: test_cancel_without_pending_request_is_refused|FAIL: test_duplicate_destination_service_in_pending_request_is_refused|FAIL: test_cli_cancels_pending_request"
   },
   {
    "id": "IA-05/06",
@@ -37,7 +37,7 @@
      "RemoteServiceDistributedAtomicity.test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
     ]
    },
-   "expect": "FAIL: CentralQueueLifecycle\\.test_restore_terminalizes_pending_requests|FAIL: CentralQueueLifecycle\\.test_restore_tool_post_reconcile_terminalizes_pending_requests|FAIL: RemoteServiceDistributedAtomicity\\.test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
+   "expect": "FAIL: test_restore_terminalizes_pending_requests|FAIL: test_restore_tool_post_reconcile_terminalizes_pending_requests|FAIL: test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
   },
   {
    "id": "IA-07",
@@ -51,7 +51,7 @@
      "CentralQueueLifecycle.test_rollback_no_change_reports_pending_requests"
     ]
    },
-   "expect": "FAIL: CentralQueueLifecycle\\.test_rollback_no_change_reports_pending_requests"
+   "expect": "FAIL: test_rollback_no_change_reports_pending_requests"
   },
   {
    "id": "IA-01/02/03/26",
@@ -79,7 +79,7 @@
      "ClaimRevalidation.test_queued_job_with_unparseable_deadline_is_not_claimed"
     ]
    },
-   "expect": "FAIL: ClaimRevalidation\\.test_still_authorized_job_is_claimed|FAIL: ClaimRevalidation\\.test_removed_rule_stops_a_queued_job|FAIL: ClaimRevalidation\\.test_disabled_rule_stops_a_queued_job|FAIL: ClaimRevalidation\\.test_disabled_ai_identity_stops_a_queued_job|FAIL: ClaimRevalidation\\.test_denial_reason_is_recorded_on_the_job|FAIL: ClaimRevalidation\\.test_already_running_job_is_not_touched_by_a_later_revocation|FAIL: ClaimRevalidation\\.test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path|FAIL: ClaimRevalidation\\.test_permanent_rule_for_the_same_path_keeps_the_job_admissible|FAIL: ClaimRevalidation\\.test_blank_stored_expiry_is_expired|FAIL: ClaimRevalidation\\.test_null_stored_expiry_is_permanent|FAIL: ClaimRevalidation\\.test_blank_expiry_rule_does_not_authorize|FAIL: ClaimRevalidation\\.test_blank_expiry_is_reported_as_invalid_not_permanent|FAIL: ClaimRevalidation\\.test_control_plane_treats_unparseable_deadline_as_passed|FAIL: ClaimRevalidation\\.test_agent_treats_unparseable_deadline_as_passed|FAIL: ClaimRevalidation\\.test_queued_job_with_unparseable_deadline_is_not_claimed"
+   "expect": "FAIL: test_still_authorized_job_is_claimed|FAIL: test_removed_rule_stops_a_queued_job|FAIL: test_disabled_rule_stops_a_queued_job|FAIL: test_disabled_ai_identity_stops_a_queued_job|FAIL: test_denial_reason_is_recorded_on_the_job|FAIL: test_already_running_job_is_not_touched_by_a_later_revocation|FAIL: test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path|FAIL: test_permanent_rule_for_the_same_path_keeps_the_job_admissible|FAIL: test_blank_stored_expiry_is_expired|FAIL: test_null_stored_expiry_is_permanent|FAIL: test_blank_expiry_rule_does_not_authorize|FAIL: test_blank_expiry_is_reported_as_invalid_not_permanent|FAIL: test_control_plane_treats_unparseable_deadline_as_passed|FAIL: test_agent_treats_unparseable_deadline_as_passed|FAIL: test_queued_job_with_unparseable_deadline_is_not_claimed"
   },
   {
    "id": "IA-25/27/35",
@@ -109,7 +109,7 @@
      "ServerLocalExecutorTests.test_write_empty_text_still_creates_an_empty_file"
     ]
    },
-   "expect": "FAIL: AgentFileExecutorTests\\.test_read_regular_single_link_file_still_works|FAIL: AgentFileExecutorTests\\.test_read_denies_in_scope_hardlink_to_out_of_scope_file|FAIL: AgentFileExecutorTests\\.test_read_does_not_block_when_a_fifo_replaces_the_file|FAIL: AgentFileExecutorTests\\.test_rejected_write_leaves_existing_child_untouched|FAIL: AgentFileExecutorTests\\.test_rejected_write_creates_no_file_or_directory|FAIL: AgentFileExecutorTests\\.test_write_through_symlinked_parent_creates_nothing|FAIL: AgentFileExecutorTests\\.test_write_inside_scope_still_works_and_overwrites_single_link_file|FAIL: AgentFileExecutorTests\\.test_write_denies_multiply_linked_destination|FAIL: AgentFileExecutorTests\\.test_write_content_must_be_text_or_bytes|FAIL: AgentFileExecutorTests\\.test_write_accepts_text_and_valid_base64_and_empty_text|FAIL: AgentFileExecutorTests\\.test_write_rejects_malformed_base64|FAIL: ServerLocalExecutorTests\\.test_read_denies_hardlink_to_file_outside_the_root|FAIL: ServerLocalExecutorTests\\.test_read_single_link_file_still_works|FAIL: ServerLocalExecutorTests\\.test_read_fifo_is_denied_without_blocking|FAIL: ServerLocalExecutorTests\\.test_write_over_fifo_is_denied_without_blocking|FAIL: ServerLocalExecutorTests\\.test_write_content_must_be_text|FAIL: ServerLocalExecutorTests\\.test_write_empty_text_still_creates_an_empty_file"
+   "expect": "FAIL: test_read_regular_single_link_file_still_works|FAIL: test_read_denies_in_scope_hardlink_to_out_of_scope_file|FAIL: test_read_does_not_block_when_a_fifo_replaces_the_file|FAIL: test_rejected_write_leaves_existing_child_untouched|FAIL: test_rejected_write_creates_no_file_or_directory|FAIL: test_write_through_symlinked_parent_creates_nothing|FAIL: test_write_inside_scope_still_works_and_overwrites_single_link_file|FAIL: test_write_denies_multiply_linked_destination|FAIL: test_write_content_must_be_text_or_bytes|FAIL: test_write_accepts_text_and_valid_base64_and_empty_text|FAIL: test_write_rejects_malformed_base64|FAIL: test_read_denies_hardlink_to_file_outside_the_root|FAIL: test_read_single_link_file_still_works|FAIL: test_read_fifo_is_denied_without_blocking|FAIL: test_write_over_fifo_is_denied_without_blocking|FAIL: test_write_content_must_be_text|FAIL: test_write_empty_text_still_creates_an_empty_file"
   },
   {
    "id": "IA-14/15",
@@ -135,7 +135,7 @@
      "ResponseIntegrity.test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
     ]
    },
-   "expect": "FAIL: ResponseIntegrity\\.test_missing_key_fails_closed|FAIL: ResponseIntegrity\\.test_empty_key_fails_closed|FAIL: ResponseIntegrity\\.test_unreadable_key_fails_closed|FAIL: ResponseIntegrity\\.test_unsigned_response_fails_even_with_a_key|FAIL: ResponseIntegrity\\.test_hermetic_fixture_without_key_still_works_when_test_root_is_set|FAIL: ResponseIntegrity\\.test_valid_signed_response_bound_to_this_request_is_accepted|FAIL: ResponseIntegrity\\.test_response_for_a_different_request_is_rejected|FAIL: ResponseIntegrity\\.test_signed_response_without_request_binding_is_rejected|FAIL: ResponseIntegrity\\.test_tampered_body_is_rejected|FAIL: ResponseIntegrity\\.test_server_binds_response_to_the_authenticated_request_nonce|FAIL: ResponseIntegrity\\.test_server_refuses_to_answer_unsigned_when_client_has_no_response_key|FAIL: ResponseIntegrity\\.test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
+   "expect": "FAIL: test_missing_key_fails_closed|FAIL: test_empty_key_fails_closed|FAIL: test_unreadable_key_fails_closed|FAIL: test_unsigned_response_fails_even_with_a_key|FAIL: test_hermetic_fixture_without_key_still_works_when_test_root_is_set|FAIL: test_valid_signed_response_bound_to_this_request_is_accepted|FAIL: test_response_for_a_different_request_is_rejected|FAIL: test_signed_response_without_request_binding_is_rejected|FAIL: test_tampered_body_is_rejected|FAIL: test_server_binds_response_to_the_authenticated_request_nonce|FAIL: test_server_refuses_to_answer_unsigned_when_client_has_no_response_key|FAIL: test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
   },
   {
    "id": "IA-28",
@@ -155,7 +155,7 @@
      "PeerReauthTests.test_session_without_connected_peer_fails_closed"
     ]
    },
-   "expect": "FAIL: PeerReauthTests\\.test_runtime_revokes_when_connected_peer_loses_authorization|FAIL: PeerReauthTests\\.test_runtime_keeps_session_while_connected_peer_stays_authorized|FAIL: PeerReauthTests\\.test_runtime_reauthorizes_only_the_connected_peer|FAIL: PeerReauthTests\\.test_ipv6_peer_is_compared_in_compressed_form|FAIL: PeerReauthTests\\.test_gateway_revokes_when_connected_peer_loses_authorization|FAIL: PeerReauthTests\\.test_gateway_keeps_session_while_connected_peer_stays_authorized|FAIL: PeerReauthTests\\.test_session_without_connected_peer_fails_closed"
+   "expect": "FAIL: test_runtime_revokes_when_connected_peer_loses_authorization|FAIL: test_runtime_keeps_session_while_connected_peer_stays_authorized|FAIL: test_runtime_reauthorizes_only_the_connected_peer|FAIL: test_ipv6_peer_is_compared_in_compressed_form|FAIL: test_gateway_revokes_when_connected_peer_loses_authorization|FAIL: test_gateway_keeps_session_while_connected_peer_stays_authorized|FAIL: test_session_without_connected_peer_fails_closed"
   },
   {
    "id": "IA-24",
@@ -178,7 +178,7 @@
      "AdmittedSessionExpiry.test_session_reauthorization_asks_for_admitted_evaluation"
     ]
    },
-   "expect": "FAIL: SQLiteFixedTcpRuntimeTests\\.test_fixed_tcp_admitted_session_survives_rule_expiry|FAIL: AdmittedSessionExpiry\\.test_new_admission_is_denied_after_the_rule_expired|FAIL: AdmittedSessionExpiry\\.test_admitted_session_survives_expiry|FAIL: AdmittedSessionExpiry\\.test_admitted_reauthorization_does_not_audit_a_lapsed_denial|FAIL: AdmittedSessionExpiry\\.test_explicit_disable_revokes_an_admitted_session|FAIL: AdmittedSessionExpiry\\.test_explicit_destination_change_revokes_an_admitted_session|FAIL: AdmittedSessionExpiry\\.test_session_reauthorization_asks_for_admitted_evaluation"
+   "expect": "FAIL: test_fixed_tcp_admitted_session_survives_rule_expiry|FAIL: test_new_admission_is_denied_after_the_rule_expired|FAIL: test_admitted_session_survives_expiry|FAIL: test_admitted_reauthorization_does_not_audit_a_lapsed_denial|FAIL: test_explicit_disable_revokes_an_admitted_session|FAIL: test_explicit_destination_change_revokes_an_admitted_session|FAIL: test_session_reauthorization_asks_for_admitted_evaluation"
   },
   {
    "id": "IA-29/36",
@@ -207,7 +207,7 @@
      "RetroDetectionReportTests.test_diagnostic_tail_keeps_assertion_before_later_output"
     ]
    },
-   "expect": "FAIL: RetroDetectionReportTests\\.test_failure_output_preserves_stderr_and_stdout|FAIL: RetroDetectionReportTests\\.test_failure_output_strips_terminal_color|FAIL: RetroDetectionReportTests\\.test_diagnostic_tail_keeps_assertion_before_later_output"
+   "expect": "RETRO_ASSERT: diagnostic tail lost the invariant failure before routine output"
   },
   {
    "id": "IA-30",
@@ -224,7 +224,7 @@
      "ProjectionRefreshAtomicity.test_managed_host_address_update_rolls_back_when_refresh_fails"
     ]
    },
-   "expect": "FAIL: ProjectionRefreshAtomicity\\.test_service_object_update_rolls_back_when_publication_refresh_fails|FAIL: ProjectionRefreshAtomicity\\.test_service_object_update_succeeds_and_refreshes_publication|FAIL: ProjectionRefreshAtomicity\\.test_network_object_value_change_rolls_back_when_refresh_fails|FAIL: ProjectionRefreshAtomicity\\.test_managed_host_address_update_rolls_back_when_refresh_fails"
+   "expect": "FAIL: test_service_object_update_rolls_back_when_publication_refresh_fails|FAIL: test_service_object_update_succeeds_and_refreshes_publication|FAIL: test_network_object_value_change_rolls_back_when_refresh_fails|FAIL: test_managed_host_address_update_rolls_back_when_refresh_fails"
   },
   {
    "id": "IA-32",
@@ -241,7 +241,7 @@
      "SupportBundleLogSanitation.test_shared_redact_covers_doctor_output"
     ]
    },
-   "expect": "FAIL: SupportBundleLogSanitation\\.test_no_marker_survives_in_staged_log|FAIL: SupportBundleLogSanitation\\.test_non_secret_context_is_preserved|FAIL: SupportBundleLogSanitation\\.test_journal_text_goes_through_the_same_sanitation|FAIL: SupportBundleLogSanitation\\.test_shared_redact_covers_doctor_output"
+   "expect": "FAIL: test_no_marker_survives_in_staged_log|FAIL: test_non_secret_context_is_preserved|FAIL: test_journal_text_goes_through_the_same_sanitation|FAIL: test_shared_redact_covers_doctor_output"
   },
   {
    "id": "IA-24b",
@@ -264,7 +264,7 @@
      "PkiKeyPairing.test_mismatch_is_refused_even_when_san_change_would_reissue"
     ]
    },
-   "expect": "FAIL: PkiKeyPairing\\.test_matching_pki_is_reused|FAIL: PkiKeyPairing\\.test_server_key_from_another_pair_is_refused_and_files_are_kept|FAIL: PkiKeyPairing\\.test_ca_key_from_another_pair_is_refused_and_files_are_kept|FAIL: PkiKeyPairing\\.test_mismatch_is_refused_even_when_san_change_would_reissue"
+   "expect": "FAIL: test_matching_pki_is_reused|FAIL: test_server_key_from_another_pair_is_refused_and_files_are_kept|FAIL: test_ca_key_from_another_pair_is_refused_and_files_are_kept|FAIL: test_mismatch_is_refused_even_when_san_change_would_reissue"
   },
   {
    "id": "IA-33",
@@ -286,7 +286,7 @@
      "VerifierGate.test_gate_passes_complete_and_rejects_incomplete_inventory"
     ]
    },
-   "expect": "FAIL: SbomDependencyInventory\\.test_every_locked_native_crate_is_inventoried_with_its_checksum|FAIL: SbomDependencyInventory\\.test_native_dependency_edges_come_from_the_lock_graph|FAIL: SbomDependencyInventory\\.test_runtime_os_requirements_are_inventoried_from_the_installer|FAIL: SbomDependencyInventory\\.test_pinned_build_toolchain_is_a_build_scoped_dependency|FAIL: SbomDependencyInventory\\.test_frp_release_pin_is_still_inventoried|FAIL: InventoryFollowsDeclarations\\.test_new_locked_crate_appears_without_generator_changes|FAIL: InventoryFollowsDeclarations\\.test_unparsable_declaration_fails_closed|FAIL: InventoryFollowsDeclarations\\.test_verifier_reports_a_missing_dependency|FAIL: VerifierGate\\.test_gate_passes_complete_and_rejects_incomplete_inventory"
+   "expect": "FAIL: test_every_locked_native_crate_is_inventoried_with_its_checksum|FAIL: test_native_dependency_edges_come_from_the_lock_graph|FAIL: test_runtime_os_requirements_are_inventoried_from_the_installer|FAIL: test_pinned_build_toolchain_is_a_build_scoped_dependency|FAIL: test_frp_release_pin_is_still_inventoried|FAIL: test_new_locked_crate_appears_without_generator_changes|FAIL: test_unparsable_declaration_fails_closed|FAIL: test_verifier_reports_a_missing_dependency|FAIL: test_gate_passes_complete_and_rejects_incomplete_inventory"
   },
   {
    "id": "IA-34",
@@ -318,7 +318,7 @@
      "RestartClosureTests.test_any_helper_changed_detects_a_changed_helper_only"
     ]
    },
-   "expect": "FAIL: RestartClosureTests\\.test_allocator_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests\\.test_access_plugin_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests\\.test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests\\.test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests\\.test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests\\.test_named_audit_gaps_are_restart_triggers|FAIL: RestartClosureTests\\.test_update_flow_restarts_each_service_from_its_list|FAIL: RestartClosureTests\\.test_any_helper_changed_detects_a_changed_helper_only"
+   "expect": "FAIL: test_allocator_restarts_for_its_whole_import_closure|FAIL: test_access_plugin_restarts_for_its_whole_import_closure|FAIL: test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: test_named_audit_gaps_are_restart_triggers|FAIL: test_update_flow_restarts_each_service_from_its_list|FAIL: test_any_helper_changed_detects_a_changed_helper_only"
   },
   {
    "id": "IA-10",
@@ -336,7 +336,7 @@
      "RemoteServiceDistributedAtomicity.test_started_receipt_with_a_different_local_definition_is_interrupted"
     ]
    },
-   "expect": "FAIL: RemoteServiceDistributedAtomicity\\.test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted|FAIL: RemoteServiceDistributedAtomicity\\.test_started_receipt_with_delete_effect_in_place_is_reported_applied|FAIL: RemoteServiceDistributedAtomicity\\.test_started_receipt_without_effect_is_still_interrupted_and_not_retried|FAIL: RemoteServiceDistributedAtomicity\\.test_started_receipt_with_a_different_local_definition_is_interrupted"
+   "expect": "FAIL: test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted|FAIL: test_started_receipt_with_delete_effect_in_place_is_reported_applied|FAIL: test_started_receipt_without_effect_is_still_interrupted_and_not_retried|FAIL: test_started_receipt_with_a_different_local_definition_is_interrupted"
   },
   {
    "id": "F-01/03/04/05/08",
@@ -360,7 +360,7 @@
      "WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
     ]
    },
-   "expect": "FAIL: WizardDraftFidelity\\.test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: WizardDraftFidelity\\.test_edit_after_choosing_no_keeps_the_disabled_draft|FAIL: WizardDraftFidelity\\.test_new_rule_still_defaults_to_enabled|FAIL: WizardDraftFidelity\\.test_abandoned_inline_object_is_not_committed|FAIL: WizardDraftFidelity\\.test_inline_object_that_stays_selected_is_still_created|FAIL: WizardDraftFidelity\\.test_expiry_is_an_optional_field_in_the_edit_path_only|FAIL: WizardDraftFidelity\\.test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: WizardDraftFidelity\\.test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: WizardDraftFidelity\\.test_inline_service_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity\\.test_inline_network_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity\\.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
+   "expect": "FAIL: test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: test_edit_after_choosing_no_keeps_the_disabled_draft|FAIL: test_new_rule_still_defaults_to_enabled|FAIL: test_abandoned_inline_object_is_not_committed|FAIL: test_inline_object_that_stays_selected_is_still_created|FAIL: test_expiry_is_an_optional_field_in_the_edit_path_only|FAIL: test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: test_inline_service_object_never_replaces_an_existing_definition|FAIL: test_inline_network_object_never_replaces_an_existing_definition|FAIL: test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
   },
   {
    "id": "F-06",
@@ -394,7 +394,7 @@
    "tests": [
     "tests/windows/test-v24-bundle-partial-rollback.ps1"
    ],
-   "expect": "ASSERT: the failing operation is compensated; nothing remains after the rollback"
+   "expect": "ASSERT: the failing operation is compensated; nothing remains after the\\s+rollback"
   },
   {
    "id": "F-10/11",
@@ -417,7 +417,7 @@
      "AiJobSafetyTests.test_claim_token_and_attempt_use_constant_time_compare"
     ]
    },
-   "expect": "FAIL: AiJobSafetyTests\\.test_claim_token_and_attempt_use_constant_time_compare"
+   "expect": "FAIL: test_claim_token_and_attempt_use_constant_time_compare"
   },
   {
    "id": "IA-11",
@@ -431,7 +431,7 @@
      "RemoteServiceDistributedAtomicity.test_failed_request_explanation_names_cause_and_existing_service"
     ]
    },
-   "expect": "FAIL: RemoteServiceDistributedAtomicity\\.test_failed_request_explanation_names_cause_and_existing_service"
+   "expect": "FAIL: test_failed_request_explanation_names_cause_and_existing_service"
   },
   {
    "id": "IA-13",
@@ -452,7 +452,7 @@
      "ManagedRemoteServiceWizardTests.test_inline_create_and_request_are_one_revision"
     ]
    },
-   "expect": "FAIL: ManagedRemoteServiceWizardTests\\.test_missing_tcp_service_object_is_created_inline_and_queued|FAIL: ManagedRemoteServiceWizardTests\\.test_no_tcp_service_object_at_all_still_offers_inline_create|FAIL: ManagedRemoteServiceWizardTests\\.test_service_choice_offers_inline_create_and_never_udp|FAIL: ManagedRemoteServiceWizardTests\\.test_inline_type_choice_excludes_udp|FAIL: ManagedRemoteServiceWizardTests\\.test_inline_create_refuses_existing_name|FAIL: ManagedRemoteServiceWizardTests\\.test_cancel_after_inline_create_leaves_no_object_and_no_request|FAIL: ManagedRemoteServiceWizardTests\\.test_failed_queue_does_not_leave_the_inline_service_object|FAIL: ManagedRemoteServiceWizardTests\\.test_inline_create_and_request_are_one_revision"
+   "expect": "FAIL: test_missing_tcp_service_object_is_created_inline_and_queued|FAIL: test_no_tcp_service_object_at_all_still_offers_inline_create|FAIL: test_service_choice_offers_inline_create_and_never_udp|FAIL: test_inline_type_choice_excludes_udp|FAIL: test_inline_create_refuses_existing_name|FAIL: test_cancel_after_inline_create_leaves_no_object_and_no_request|FAIL: test_failed_queue_does_not_leave_the_inline_service_object|FAIL: test_inline_create_and_request_are_one_revision"
   },
   {
    "id": "F-02/07/09",
@@ -490,7 +490,7 @@
      "GenericServiceGroupWizardStillOffersUdp.test_service_group_wizard_members_include_udp"
     ]
    },
-   "expect": "FAIL: WizardExpiryReview\\.test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry|FAIL: NetworkGroupWizardOffersObjectsOnly\\.test_network_group_wizard_does_not_offer_network_group_creation|FAIL: NetworkGroupWizardOffersObjectsOnly\\.test_rule_selectors_still_offer_inline_network_group_creation|FAIL: UnchangedApplyWritesNoRevision\\.test_unchanged_network_object|FAIL: UnchangedApplyWritesNoRevision\\.test_changed_network_object_is_one_revision|FAIL: UnchangedApplyWritesNoRevision\\.test_unchanged_network_group|FAIL: UnchangedApplyWritesNoRevision\\.test_changed_network_group_is_one_revision|FAIL: UnchangedApplyWritesNoRevision\\.test_unchanged_service_group|FAIL: UnchangedApplyWritesNoRevision\\.test_changed_service_group_is_one_revision|FAIL: UnchangedApplyWritesNoRevision\\.test_unchanged_permission_group|FAIL: UnchangedApplyWritesNoRevision\\.test_changed_permission_group_is_one_revision|FAIL: UnchangedApplyWritesNoRevision\\.test_new_group_with_inline_object_is_still_one_revision|FAIL: AccessRuleServiceChoices\\.test_udp_service_object_is_not_offered|FAIL: AccessRuleServiceChoices\\.test_service_group_with_any_udp_member_is_not_offered|FAIL: AccessRuleServiceChoices\\.test_inline_service_object_type_choice_is_tcp_or_fixed_tcp|FAIL: AccessRuleServiceChoices\\.test_inline_service_group_members_are_supported_only|FAIL: AgentRemoteServiceChoices\\.test_local_udp_service_object_is_not_offered|FAIL: AgentRemoteServiceChoices\\.test_server_catalog_type_wins_over_local_type|FAIL: GenericServiceGroupWizardStillOffersUdp\\.test_service_group_wizard_members_include_udp"
+   "expect": "FAIL: test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry|FAIL: test_network_group_wizard_does_not_offer_network_group_creation|FAIL: test_rule_selectors_still_offer_inline_network_group_creation|FAIL: test_unchanged_network_object|FAIL: test_changed_network_object_is_one_revision|FAIL: test_unchanged_network_group|FAIL: test_changed_network_group_is_one_revision|FAIL: test_unchanged_service_group|FAIL: test_changed_service_group_is_one_revision|FAIL: test_unchanged_permission_group|FAIL: test_changed_permission_group_is_one_revision|FAIL: test_new_group_with_inline_object_is_still_one_revision|FAIL: test_udp_service_object_is_not_offered|FAIL: test_service_group_with_any_udp_member_is_not_offered|FAIL: test_inline_service_object_type_choice_is_tcp_or_fixed_tcp|FAIL: test_inline_service_group_members_are_supported_only|FAIL: test_local_udp_service_object_is_not_offered|FAIL: test_server_catalog_type_wins_over_local_type|FAIL: test_service_group_wizard_members_include_udp"
   },
   {
    "id": "F-17/18",
@@ -499,7 +499,7 @@
    "tests": [
     "tests/test-batch-transaction-ownership.py"
    ],
-   "expect": "FAIL: BatchTransactionOwnership\\.test_failure_inside_batch_leaves_nothing_behind|FAIL: BatchTransactionOwnership\\.test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too|FAIL: BatchTransactionOwnership\\.test_configuration_change_in_a_batch_records_one_revision|FAIL: BatchTransactionOwnership\\.test_batch_without_configuration_change_records_no_revision|FAIL: BatchTransactionOwnership\\.test_batch_inside_an_outer_transaction_leaves_ownership_to_the_outer_scope|FAIL: BatchTransactionOwnership\\.test_mode_and_results_are_restored_after_a_failed_batch",
+   "expect": "FAIL: test_failure_inside_batch_leaves_nothing_behind|FAIL: test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too|FAIL: test_configuration_change_in_a_batch_records_one_revision|FAIL: test_batch_without_configuration_change_records_no_revision|FAIL: test_batch_inside_an_outer_transaction_leaves_ownership_to_the_outer_scope|FAIL: test_mode_and_results_are_restored_after_a_failed_batch",
    "note": "batch() never owned a transaction: failed batch persisted, no Revision",
    "selectors": {
     "tests/test-batch-transaction-ownership.py": [
@@ -519,7 +519,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: CentralQueueOperationState\\.test_acknowledge_is_not_a_configuration_revision|FAIL: CentralQueueOperationState\\.test_cancel_of_undelivered_request_is_not_a_configuration_revision|FAIL: CentralQueueOperationState\\.test_promotion_is_not_a_configuration_revision|FAIL: CentralQueueOperationState\\.test_cancel_after_delivery_does_not_overwrite_a_request_the_agent_may_apply|FAIL: CentralQueueOperationState\\.test_delivered_cancel_is_visible_to_the_agent_before_it_applies|FAIL: CentralQueueOperationState\\.test_undelivered_request_is_not_marked_delivered_by_listing|FAIL: CentralQueueOperationState\\.test_superseded_activation_pending_rows_do_not_starve_promotion|FAIL: CentralQueueOperationState\\.test_receipt_for_a_request_that_is_no_longer_pending_reports_its_disposition|FAIL: CentralQueueOperationState\\.test_recorded_receipt_reports_recorded|FAIL: CentralQueueOperationState\\.test_receipt_for_an_unknown_request_is_still_refused|FAIL: TransitionWriter\\.test_legal_edge_updates_exactly_one_row|FAIL: TransitionWriter\\.test_edge_that_is_not_in_the_table_is_refused_before_writing|FAIL: TransitionWriter\\.test_lost_race_is_an_error_not_a_silent_no_op",
+   "expect": "FAIL: test_acknowledge_is_not_a_configuration_revision|FAIL: test_cancel_of_undelivered_request_is_not_a_configuration_revision|FAIL: test_promotion_is_not_a_configuration_revision|FAIL: test_cancel_after_delivery_does_not_overwrite_a_request_the_agent_may_apply|FAIL: test_delivered_cancel_is_visible_to_the_agent_before_it_applies|FAIL: test_undelivered_request_is_not_marked_delivered_by_listing|FAIL: test_superseded_activation_pending_rows_do_not_starve_promotion|FAIL: test_receipt_for_a_request_that_is_no_longer_pending_reports_its_disposition|FAIL: test_recorded_receipt_reports_recorded|FAIL: test_receipt_for_an_unknown_request_is_still_refused|FAIL: test_legal_edge_updates_exactly_one_row|FAIL: test_edge_that_is_not_in_the_table_is_refused_before_writing|FAIL: test_lost_race_is_an_error_not_a_silent_no_op",
    "note": "operation state kept apart from configuration; request cancel/ack race-safe (F-16/F-20)",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -547,7 +547,12 @@
     "tests/windows/test-v24-managed-remote-service-requests.ps1"
    ],
    "note": "Windows Agent answers a request cancelled after delivery with FAILED/CANCELLED",
-   "expect": "ASSERT: delivered cancellation status is FAILED"
+   "expect": "ASSERT: delivered cancellation status is FAILED",
+   "selectors": {
+    "tests/windows/test-v24-managed-remote-service-requests.ps1": [
+     "-CancelOnly"
+    ]
+   }
   },
   {
    "id": "S2c-restore-history",
@@ -556,7 +561,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: CentralQueueOperationState\\.test_restore_terminalization_is_an_operation_not_a_configuration_change|FAIL: CentralQueueOperationState\\.test_late_applied_receipt_after_restore_stays_history_and_never_flips_status|FAIL: CentralQueueOperationState\\.test_repeated_late_receipt_is_not_recorded_twice",
+   "expect": "FAIL: test_restore_terminalization_is_an_operation_not_a_configuration_change|FAIL: test_late_applied_receipt_after_restore_stays_history_and_never_flips_status|FAIL: test_repeated_late_receipt_is_not_recorded_twice",
    "note": "Agent history is kept apart from the restored request state (O3)",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -573,7 +578,7 @@
    "tests": [
     "tests/test-v24-remote-service-distributed-atomicity.py"
    ],
-   "expect": "FAIL: RemoteServiceDistributedAtomicity\\.test_applied_receipt_requires_current_server_runtime_verification",
+   "expect": "FAIL: test_applied_receipt_requires_current_server_runtime_verification",
    "note": "APPLIED requires current runtime verification before Server acknowledgement",
    "selectors": {
     "tests/test-v24-remote-service-distributed-atomicity.py": [
@@ -588,7 +593,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: CentralQueueOperationState\\.test_restore_terminalization_rolls_back_every_request_and_audit_on_failure|FAIL: CentralQueueOperationState\\.test_restore_epoch_and_queue_retirement_share_one_transaction|FAIL: CentralQueueOperationState\\.test_restore_fences_activation_pending_requests_from_later_promotion",
+   "expect": "FAIL: test_restore_terminalization_rolls_back_every_request_and_audit_on_failure|FAIL: test_restore_epoch_and_queue_retirement_share_one_transaction|FAIL: test_restore_fences_activation_pending_requests_from_later_promotion",
    "note": "Restore epoch rotation and pending request retirement share one transaction",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -605,7 +610,7 @@
    "tests": [
     "tests/test-v24-remote-service-distributed-atomicity.py"
    ],
-   "expect": "FAIL: RemoteServiceDistributedAtomicity\\.test_cancel_during_runtime_apply_preserves_committed_effect_and_result|FAIL: RemoteServiceDistributedAtomicity\\.test_cancelled_receipt_cannot_claim_no_effect_after_server_publication",
+   "expect": "FAIL: test_cancel_during_runtime_apply_preserves_committed_effect_and_result|FAIL: test_cancelled_receipt_cannot_claim_no_effect_after_server_publication",
    "note": "Cancellation after committed publication preserves effect and reports it accurately",
    "selectors": {
     "tests/test-v24-remote-service-distributed-atomicity.py": [

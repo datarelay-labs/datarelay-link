@@ -79,7 +79,7 @@ def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, l
         if t.endswith(".sh"):
             cmd = ["bash", t]
         elif t.endswith(".ps1"):
-            cmd = ["pwsh", "-NoProfile", "-NonInteractive", "-File", t]
+            cmd = ["pwsh", "-NoProfile", "-NonInteractive", "-File", t, *(selectors or {}).get(t, [])]
         else:
             cmd = [sys.executable, t, *(selectors or {}).get(t, [])]
         try:

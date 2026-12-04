@@ -1,3 +1,4 @@
+param([switch]$CancelOnly)
 . (Join-Path $PSScriptRoot '_import.ps1')
 # Server-managed Remote Service requests on the Windows Agent. Mirrors the
 # Linux/macOS contract: typed, host-bound requests delivered in the signed
@@ -71,6 +72,31 @@ try {
 
     # 1. create (expected null): applied through the ordinary set operation, server required.
     $d = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true}
+    if ($CancelOnly) {
+        # Keep the retro verifier focused on the cancellation invariant even when
+        # replaying against a pre-transition Agent that lacks the newer receipt helper.
+        $script:receiptStore = @{}
+        function Read-FrpV24ManagedRequestReceipts { return $script:receiptStore }
+        function Save-FrpV24ManagedRequestReceipts { param($Store) $script:receiptStore = $Store }
+        function Set-FrpV24ManagedReceiptState {
+            param($Store, [string]$Id, $ExpectedStatus, [string]$Status, [string]$Reason,
+                  $Epoch, [string]$DesiredHash, $AckedAt)
+            if ($Store.Contains($Id) -and $Store[$Id].status -ne $ExpectedStatus) { throw 'stale receipt' }
+            $Store[$Id] = [pscustomobject]@{status=$Status; reason=$Reason; epoch=$Epoch; desired_hash=$DesiredHash; acked_at=$AckedAt}
+        }
+        function Confirm-FrpV24ManagedReceiptAcks { param($Store, $Sent, $Response) }
+        Reset-Run
+        $cancelReq = New-Req 'rsreq_00000000000000d1' 'set' 'cancelme' $d $null
+        $cancelReq | Add-Member -NotePropertyName cancel_requested -NotePropertyValue $true
+        $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @($cancelReq)
+        Assert-FrpEqual 1 $rc 'ASSERT: delivered cancellation returns failure'
+        Assert-FrpEqual 0 $script:setCalls.Count 'ASSERT: delivered cancellation applies nothing'
+        Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'ASSERT: delivered cancellation status is FAILED'
+        Assert-FrpEqual 'CANCELLED' $script:reported[0][0].reason 'ASSERT: delivered cancellation reason is CANCELLED'
+        Assert-FrpTrue ($null -eq (Get-FrpV24RemoteRecord -Name 'cancelme')) 'ASSERT: delivered cancellation creates no service'
+        Write-FrpTestPass 'v24-managed-remote-service-cancel-only'
+        return
+    }
     $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000001' 'set' 'web' $d $null))
     Assert-FrpEqual 0 $rc 'create returns success'
     Assert-FrpEqual 1 $script:setCalls.Count 'create applies once'

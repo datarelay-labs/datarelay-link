@@ -26,7 +26,8 @@ class RetroDetectionReportTests(unittest.TestCase):
         result = {"ok": False, "kind": "FAILED", "test": "fixture.py",
                   "output": "\n".join(lines), "returncode": 1}
         report = retro_detect.tail(result)
-        self.assertIn("ASSERT: rollback left an unexpected file", report)
+        if "ASSERT: rollback left an unexpected file" not in report:
+            self.fail("RETRO_ASSERT: diagnostic tail lost the invariant failure before routine output")
 
     def test_unrelated_assertion_does_not_prove_expected_invariant(self):
         result = {"ok": False, "kind": "FAILED", "output": "AssertionError: unrelated setup", "returncode": 1}
