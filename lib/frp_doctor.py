@@ -2923,6 +2923,7 @@ def check_egress_control(report, paths, facts, cfg):
 def check_server(report, paths, facts, skip_network):
     expect_root = bool(facts.get('expect_root_owner'))
     cfg, err = load_json_path(paths, '/etc/drlink/config.json')
+    config_available = not err and isinstance(cfg, dict)
     if err:
         report.add(
             'server_config', FAIL,
@@ -3356,7 +3357,7 @@ def check_server(report, paths, facts, skip_network):
 
     bootstrap_abs = '/var/lib/drlink/bootstrap'
     enrollments_abs = '/var/lib/drlink/enrollments'
-    retention_days = 30
+    retention_days = 30 if config_available else None
     if cfg:
         configured = str(cfg.get('bootstrap_dir') or '').strip()
         enrollments = str(cfg.get('enrollments_dir') or '').strip()
@@ -3382,13 +3383,23 @@ def check_server(report, paths, facts, skip_network):
             except Exception:
                 elc = None
             break
-    if elc is not None and cfg:
+    if not config_available:
+        config_detail = err or 'server config.json is not an object'
+        report.add(
+            'enrollment_retention_config', WARN,
+            'enrollment retention policy is unknown because server config.json is unavailable',
+            config_detail,
+            'Restore /etc/drlink/config.json from backup or re-run the same immutable Server installer; '
+            'preserve deployment mode and Server identity. Do not assume a retention period while the configuration is unreadable.',
+            'state',
+        )
+    elif elc is not None and cfg:
         try:
             retention_days = elc.retention_days_from_config(cfg)
         except Exception as exc:
             report.add(
                 'enrollment_retention_config', WARN,
-                'enrollment_retention_days is invalid; using default 30',
+                'enrollment_retention_days is invalid; retention policy is unknown',
                 str(exc),
                 'Enrollment retention is installer-owned. Use the same immutable Server installer '
                 'to restore the supported 30-day default; preserve deployment mode and Server identity. '
@@ -3396,9 +3407,17 @@ def check_server(report, paths, facts, skip_network):
                 'and system diagnostics. Do not invent a retention set command or edit config.json by hand.',
                 'state',
             )
-            retention_days = 30
+            retention_days = None
     if paths.is_dir(bootstrap_abs) or paths.is_dir(enrollments_abs):
-        if elc is not None:
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown; age-based eligibility was not evaluated',
+                'valid Server configuration is required to evaluate retained enrollment records',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        elif elc is not None:
             findings, status = elc.doctor_scan_enrollment_lifecycle(
                 enrollments_abs, bootstrap_abs, retention_days
             )
@@ -3448,13 +3467,22 @@ def check_server(report, paths, facts, skip_network):
                 'state',
             )
     else:
-        report.add(
-            'enrollment_retention', INFO,
-            'enrollment retention policy: %s days' % retention_days,
-            'active=0 terminal=0 eligible=0',
-            '',
-            'state',
-        )
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown',
+                'valid Server configuration is required to determine retention',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        else:
+            report.add(
+                'enrollment_retention', INFO,
+                'enrollment retention policy: %s days' % retention_days,
+                'active=0 terminal=0 eligible=0',
+                '',
+                'state',
+            )
 
     if cfg:
         ports = server_config_ports(cfg)

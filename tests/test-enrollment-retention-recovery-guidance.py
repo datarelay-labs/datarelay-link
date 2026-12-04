@@ -17,6 +17,17 @@ import frp_enrollment_lifecycle as lifecycle
 
 
 class RetentionRecoveryTests(unittest.TestCase):
+    def test_unreadable_server_config_does_not_report_a_default_retention(self):
+        with tempfile.TemporaryDirectory(prefix="drlink-retention-unreadable-") as tmp:
+            token = Path(tmp) / "etc/frp/server_token"
+            token.parent.mkdir(parents=True)
+            token.write_text("isolated-fixture\n")
+            text, _code, report = doctor.run_doctor(tmp, {}, skip_network=True)
+            policy = next(c for c in report.checks if c["id"] == "enrollment_retention")
+            self.assertIn("unknown", policy["message"])
+            self.assertNotIn("30 days", policy["message"])
+            self.assertIn("enrollment retention policy is unknown", text)
+
     def test_public_diagnostics_reports_the_configured_non_default_retention(self):
         with tempfile.TemporaryDirectory(prefix="drlink-retention-display-") as tmp:
             config = Path(tmp) / "etc/drlink/config.json"
@@ -42,6 +53,9 @@ class RetentionRecoveryTests(unittest.TestCase):
             self.assertEqual(after, before)
             issue = next(c for c in report.checks if c["id"] == "enrollment_retention_config")
             self.assertEqual(issue["status"], doctor.WARN)
+            policy = next(c for c in report.checks if c["id"] == "enrollment_retention")
+            self.assertIn("unknown", policy["message"])
+            self.assertNotIn("30 days", policy["message"])
             self.assertEqual(issue["section"], "state")
             self.assertIn("enrollment_retention_config", text)
             self.assertIn("installer-owned", text)
