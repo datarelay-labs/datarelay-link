@@ -6,6 +6,7 @@
 #  - no-flock (macOS) branch: a freshly created lock whose owner PID is not yet
 #    published must not be stolen; a dead owner must still be reclaimed.
 set -Eeuo pipefail
+if [[ "${FRP_RETRO_TRACE_LOCK_TEST:-0}" == "1" ]]; then set -x; fi
 
 on_unexpected_error() {
   local status=$?
