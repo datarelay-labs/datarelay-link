@@ -18,3 +18,12 @@
 ## Coordination
 
 The selected branch was pushed through the existing draft PR #339 path. Frozen candidate `5e5622925d0a77e88b4e404f345cd22b2cf4755c` and draft PR #338 remain untouched.
+
+## Owner-selected Phase 2 transaction-ownership continuation
+
+- Source follow-up commit: `eaf6e97b` on `feat/structural-hardening-product-wide-20261204`.
+- Found and fixed nested transaction gaps: joined `batch()` and `operate()` now use uniquely named SQLite savepoints when an outer transaction owns commit/rollback. A caught nested failure removes its partial writes, while preserving the outer transaction and successful outer work. Operation write and audit remain atomic and operational audit uses `revision=NULL`; configuration mutation still records exactly one Configuration Revision per successful batch.
+- Bundle applyability continues to own its enclosing preview savepoint and declares batch mode as a non-transactional deferral scope.
+- Exact follow-up IDs: `TXN-NESTED-BATCH-ROLLBACK` CLOSED; `TXN-OPERATION-AUDIT-ATOMICITY` CLOSED. Exact residual baseline IDs for S2/S5: **none**. S4/S7 remain zero. Prior unresolved S1/S3 residual IDs revisited: **none**.
+- Exact focused evidence: transaction ownership 9/9; ConfigurationBundle 20/20; revision rollback 5/5; structural lint rules 13/13; strict scan S1=0 S2=0 S3=0 S4=0 S5=0 S6=0 S7=0; `git diff --check` PASS.
+- No platform E2E, production, shared host, merge, or release operation was performed.
