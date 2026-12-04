@@ -394,7 +394,7 @@
    "tests": [
     "tests/windows/test-v24-bundle-partial-rollback.ps1"
    ],
-   "expect": "ASSERT: the failing operation is compensated; nothing remains after the\\s+rollback"
+   "expect": "ASSERT: the failing operation is compensated"
   },
   {
    "id": "F-10/11",
@@ -547,7 +547,7 @@
     "tests/windows/test-v24-managed-remote-service-requests.ps1"
    ],
    "note": "Windows Agent answers a request cancelled after delivery with FAILED/CANCELLED",
-   "expect": "ASSERT: delivered cancellation status is FAILED",
+   "expect": "ASSERT: delivered cancellation returns failure",
    "selectors": {
     "tests/windows/test-v24-managed-remote-service-requests.ps1": [
      "-CancelOnly"

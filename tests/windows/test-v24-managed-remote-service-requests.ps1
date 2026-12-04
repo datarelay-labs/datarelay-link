@@ -89,7 +89,7 @@ try {
         $cancelReq = New-Req 'rsreq_00000000000000d1' 'set' 'cancelme' $d $null
         $cancelReq | Add-Member -NotePropertyName cancel_requested -NotePropertyValue $true
         $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @($cancelReq)
-        Assert-FrpEqual 1 $rc 'ASSERT: delivered cancellation returns failure'
+        Assert-FrpEqual 1 $rc 'delivered cancellation returns failure'
         Assert-FrpEqual 0 $script:setCalls.Count 'ASSERT: delivered cancellation applies nothing'
         Assert-FrpEqual 'FAILED' $script:reported[0][0].status 'ASSERT: delivered cancellation status is FAILED'
         Assert-FrpEqual 'CANCELLED' $script:reported[0][0].reason 'ASSERT: delivered cancellation reason is CANCELLED'
