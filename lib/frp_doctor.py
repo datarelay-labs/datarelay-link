@@ -2476,6 +2476,7 @@ def check_egress_control(report, paths, facts, cfg):
         return
 
     infra = None
+    infra_load_error = None
     for candidate in [
         Path(__file__).resolve().parent / 'frp_infrastructure_ports.py',
         Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
@@ -2486,8 +2487,8 @@ def check_egress_control(report, paths, facts, cfg):
                 infra = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(infra)
                 break
-            except Exception:
-                pass
+            except (ImportError, OSError, AttributeError, ValueError) as exc:
+                infra_load_error = type(exc).__name__
     if infra is not None:
         try:
             registry_path = paths.p('/var/lib/drlink/registry.json')
@@ -2518,6 +2519,14 @@ def check_egress_control(report, paths, facts, cfg):
                 INTERNET_ACCESS_LISTENER_RECOVERY,
                 'state',
             )
+    elif infra_load_error:
+        report.add(
+            'EGRESS_PORT_COLLISION', INFO,
+            'Internet Access listener port collision check is unavailable',
+            'infrastructure port registry could not be loaded (%s)' % infra_load_error,
+            're-run the server installer or restore frp_infrastructure_ports.py',
+            'state',
+        )
 
     conn_rel = '/var/log/drlink/egress/connections.jsonl'
     if isinstance(cfg, dict):
@@ -2559,8 +2568,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            unit_active = 'unknown'
+            unit_enabled = 'unknown'
     if unit_enabled in ('enabled', 'static', 'linked'):
         report.add('EGRESS_UNIT_ENABLED', PASS, 'drlink-egress is enabled', unit_enabled, '', 'runtime')
     elif unit_enabled == 'disabled':
@@ -2602,8 +2612,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             tcp_unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            tcp_unit_active = 'unknown'
+            tcp_unit_enabled = 'unknown'
     if tcp_unit_enabled in ('enabled', 'static', 'linked'):
         report.add(
             'EGRESS_TCP_UNIT_ENABLED', PASS,

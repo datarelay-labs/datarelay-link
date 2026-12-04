@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import socketserver
 import ssl
@@ -42,6 +43,8 @@ from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
 from drlink_transitions import record_managed_request_effect, transition as _state_transition
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
+
+_LOG = logging.getLogger(__name__)
 
 
 class MgmtSyncError(ControlPlaneError):
@@ -2336,12 +2339,12 @@ def start_mgmt_server(
 def stop_mgmt_server(server) -> None:
     try:
         server.shutdown()
-    except Exception:
-        pass
+    except (OSError, RuntimeError) as exc:
+        _LOG.warning("management server shutdown failed (%s)", type(exc).__name__)
     try:
         server.server_close()
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.warning("management server socket close failed (%s)", type(exc).__name__)
 
 
 def handle_allocator_http(

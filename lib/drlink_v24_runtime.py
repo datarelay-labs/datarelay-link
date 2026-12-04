@@ -8,6 +8,7 @@ runtime apply (unless DRLINK_SKIP_ACTIVATION is set for unit tests).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import socket
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
+
+_LOG = logging.getLogger(__name__)
 
 V24_SERVICE_PREFIX = "rs-"
 SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -307,8 +310,10 @@ def build_desired_runtime_services(
                         target_host = catalog_vals[0]
                     else:
                         target_host = dest
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("cannot resolve enrolled Remote Service target %s (%s); omitting runtime row",
+                         row["name"], type(exc).__name__)
+            continue
         if target_port is None:
             continue
         services[proxy_id] = {
@@ -1008,10 +1013,7 @@ def _apply_agent_runtime_serialized(
         # reader ever sees HEALTHY with runtime_verified=0 across the restart. This
         # is the last intent-snapshot comparison, so the hook may rewrite status.
         if before_generation_change is not None:
-            try:
-                before_generation_change()
-            except Exception:
-                pass
+            before_generation_change()
         # Any changed generation invalidates prior verification until fresh
         # runtime and registered-proxy evidence is obtained.
         # Refresh all included rows after the complete generation is verified.

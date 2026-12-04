@@ -10,6 +10,7 @@ import getpass
 import json
 import os
 import re
+import sqlite3
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -1793,16 +1794,17 @@ def _remote_service_destination_names(plane: ControlPlane) -> list:
         for row in v24.list_network_objects(plane):
             if row["name"] not in names:
                 names.append(row["name"])
-    except Exception:
-        pass
+    except (OSError, ValueError, KeyError) as exc:
+        raise ControlPlaneError("cannot list Remote Service destination objects") from exc
     try:
         for row in plane.conn.execute(
             "SELECT name FROM agent_object_catalog WHERE kind = 'network-object' ORDER BY name"
         ):
             if row["name"] not in names:
                 names.append(row["name"])
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
     return names
 
 

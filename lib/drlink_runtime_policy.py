@@ -592,7 +592,11 @@ def authorize_fixed_tcp(
                         "updated_at = ? WHERE id = ?",
                         (hostname, utc_now_iso(), row["id"]),
                     )
-            except Exception:
+            except Exception as exc:
+                logging.getLogger("drlink.runtime_policy").warning(
+                    "fixed TCP destination snapshot refresh failed (%s); authorization still uses the canonical Object",
+                    type(exc).__name__,
+                )
                 pass
     result["hostname"] = hostname
     result["port"] = int(row["dest_port"] or 0)
@@ -843,7 +847,10 @@ class ControlPlaneCache:
         if self.plane is not None:
             try:
                 self.plane.close()
-            except Exception:
+            except Exception as exc:
+                logging.getLogger("drlink.runtime_policy").warning(
+                    "cached ControlPlane close failed (%s)", type(exc).__name__
+                )
                 pass
         self.plane = None
         self.db_identity = None
@@ -970,7 +977,10 @@ class ControlPlaneCache:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
+                except Exception as close_exc:
+                    logging.getLogger("drlink.runtime_policy").warning(
+                        "isolated ControlPlane close failed (%s)", type(close_exc).__name__
+                    )
                     pass
             _release_isolated_conn_lock()
             return None, str(exc), cfg
