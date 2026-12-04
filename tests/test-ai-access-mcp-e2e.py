@@ -886,17 +886,31 @@ class MCPBridgeE2ETests(unittest.TestCase):
         self.assertIn("stdout_truncated", text)
         self.assertNotIn("B" * 1000, json.dumps(self.plane.list_ai_activity(principal="cursor-dev")))
         started = {"done": False, "text": ""}
+        principal_id = self.plane.get_principal("cursor-dev")["id"]
+        prior_job_ids = {row["id"] for row in self.plane.conn.execute(
+            "SELECT id FROM ai_jobs WHERE principal_id=? AND capability='exec'", (principal_id,))}
 
         def long_op():
             _status, body = self.call(
-                self.cursor, "exec", {"endpoint": "lab1", "command": "sleep 1"}, req_id=99
+                self.cursor, "exec", {"endpoint": "lab1", "command": "sleep 10"}, req_id=99
             )
             started["text"] = self.text_of(body)
             started["done"] = True
 
         worker = threading.Thread(target=long_op)
         worker.start()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 10
+        status = None
+        while time.monotonic() < deadline:
+            row = self.plane.conn.execute(
+                "SELECT id,status FROM ai_jobs WHERE principal_id=? AND capability='exec' "
+                "ORDER BY created_at DESC", (principal_id,)).fetchall()
+            row = next((candidate for candidate in row if candidate["id"] not in prior_job_ids), None)
+            status = row["status"] if row else None
+            if status and status != "queued":
+                break
+            time.sleep(0.01)
+        self.assertEqual(status, "running", "exec was not claimed before revocation: %r" % status)
         v24.set_ai_access_rule(self.plane, "mcp-lab-maintenance", enabled=False)
         worker.join(timeout=10)
         self.assertTrue(started["done"])

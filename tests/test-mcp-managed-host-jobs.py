@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import tempfile
 import threading
 import time
@@ -138,6 +139,28 @@ class ToolSurfaceTests(unittest.TestCase):
 
 
 class ManagedHostJobTests(_JobFixture):
+    def test_job_start_enforces_quota_and_stop_releases_capacity(self):
+        for i in range(7):
+            self.assertTrue(self.bridge._reserve_managed_job(
+                "quota-prefill-%d" % i, self.principal["id"],
+                self.bridge._managed_client_id(HOST), 300))
+
+        started = self.start("sleep 30", execution_timeout=60)
+        self.assertEqual(started.get("state"), "RUNNING", started)
+        is_error, denied = self.call("job_start", endpoint=HOST, command="printf SHOULD_NOT_RUN",
+                                     execution_timeout=30)
+        self.assertTrue(is_error)
+        self.assertIn("quota", json.dumps(denied).lower())
+        self.assertEqual(self._supervisor_state(started["job_id"]), "RUNNING")
+
+        is_error, stopped = self.call("job_stop", job_id=started["job_id"])
+        self.assertFalse(is_error, stopped)
+        self.assertIn(stopped.get("state"), ("STOPPED", "DONE"), stopped)
+        replacement = self.start("printf 'QUOTA_RELEASE_OK\\n'")
+        done, stdout, _stderr = self.wait_done(replacement["job_id"])
+        self.assertEqual(done.get("state"), "DONE", done)
+        self.assertIn(b"QUOTA_RELEASE_OK", stdout)
+
     def test_server_quota_is_aggregate_and_terminal_observation_releases_capacity(self):
         bridge = self.bridge
         principal_id = self.principal["id"]
@@ -220,12 +243,16 @@ class ManagedHostJobTests(_JobFixture):
                 self.assertEqual(done.get("state"), "DONE", done)
                 self.assertIn(marker, stdout)
 
+    @unittest.skipUnless(os.environ.get("DRLINK_FAST_PR") != "1",
+                         "60-second managed-job acceptance runs in the full suite")
     def test_async_job_full_path_60_second_case(self):
         started = self.start("sleep 60; printf 'ASYNC_60_SECONDS_OK\\n'", execution_timeout=90)
         done, stdout, _stderr = self.wait_done(started["job_id"], seconds=75)
         self.assertEqual(done.get("state"), "DONE", done)
         self.assertIn(b"ASYNC_60_SECONDS_OK", stdout)
 
+    @unittest.skipUnless(os.environ.get("DRLINK_FAST_PR") != "1",
+                         "300-second managed-job acceptance runs in the full suite")
     def test_async_job_full_path_300_second_case(self):
         started = self.start("sleep 300; printf 'ASYNC_300_SECONDS_OK\\n'", execution_timeout=360)
         done, stdout, _stderr = self.wait_done(started["job_id"], seconds=315)

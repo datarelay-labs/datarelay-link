@@ -180,7 +180,7 @@ e0000bbeb483b01ae2e7c05458b0f6ada06a278eadcb6a180155e703f5970ab4  native/drlink-
 3fa06e612c44bf1b3046a198320d46d4bf420db760acb8c6a170092cb3e2513e  native/drlink-mcp-runtime/src/lib.rs
 be24a3f1f6d7fd94b99a8e684c2107a8b433d65575307c52e6ea1496076fc4a5  packaging/homebrew/Formula/data-relay-link.rb
 b54924ff2082d90130a429ab3a99f518285c32be7c39d1bf41c4823ae55495f5  run-logs/structural-hardening-20261203.md
-156162a5911cfa46c831ddcef544f9c168d14a3482be027284d00d5ed6d50b41  run-logs/structural-hardening-product-wide-ledger.md
+be97de88ab92aabc4bbc0f0ca55eb255ffe4afe3dc43ce79badb99866397eeac  run-logs/structural-hardening-product-wide-ledger.md
 03865169ee07064f6af180a59b3d3b3ae609bb1f348b909042702a4506150926  run-logs/structural-hardening-product-wide-phase-1.md
 117154c76560a13bac8cae4f9e787021fe4dc1dc214415cdce39023c5fa63786  run-logs/structural-hardening-product-wide-phase-2.md
 dd2077dac4bc8c5059e6e61cedbe0a3066322f51ff0a1c2894dd7403af831239  run-logs/structural-hardening-product-wide-phase-3.md
@@ -318,7 +318,7 @@ d8b7a95501d57fcd47d841ee0baff4a4d409338e8797ad802ad5c7383111fb12  tests/run-all.
 ab317f38e248b493fd949e9813c9be277452e064cff07d8b5ed58071355cca43  tests/run-egress-benchmark-worker.py
 a78494541616f6d1193173af67848b693ea93bd13464418563efdb2969724876  tests/run-egress-benchmark.py
 d196f35c81de29f44ff55edc9ed75af495220f51c13892ee00c3008a2604cd4b  tests/run-egress-userspace-e2e.sh
-6e162d1c71d5203432fe2ecee59e4b365faa6cb02e082e30ca1be92bae89cf18  tests/run-fast-pr.sh
+6b425ef71a688f03f5350c753cea551d3ba0e370260f5cf98d0ae60484387c5a  tests/run-fast-pr.sh
 31fd6238af68b6a56c7d06f343b6ef8952058fe817cbcf337cc0570436986cd4  tests/run-human-ux-e2e.sh
 3961fca7adea87c5ea6a4660b28650745231b028ce3490b7a24ae6605bb5989f  tests/run-lperf-benchmarks.py
 fc649c62cb114872eaa85bab11188813cfb9b483f4f0b3f6c3f0ca0a3be92f11  tests/run-lperf-fixed-tcp.py
@@ -352,7 +352,7 @@ b47bb2569b945304e79b107d05319e12b61c81cad0b541e61577e743ade57cbd  tests/test-age
 4e496534204334eed9a9a25c34125ed9d530cf6601bf0f22bea06e72dbb5ca31  tests/test-agent-status-policy-generation.py
 0d6963c3f5020ed35fe6e9589148167e8c4a9ad44e13578d9dba2059535760f8  tests/test-agent-upgrade-runtime-preservation.py
 4579008aadb0971339c17f96bce5fdb843088725c960edb8c60dea7adbce9120  tests/test-ai-access-eval-equivalence.py
-63b9d2485d7cdb668c6c9adab073541796928043d52f5f1fb801830a9bca3334  tests/test-ai-access-mcp-e2e.py
+7256027e91a5013fcc53c8971526a763211e0580f21e59e1f8d9dbdb5618e421  tests/test-ai-access-mcp-e2e.py
 700ffc89eb9416bf4cf03b3b30b74e1d7a9cfe65e3af3cfe105a74858eea540f  tests/test-ai-agent-unit-lifecycle.sh
 712d008e4201dbdae766201f9c49ffd45646288dcd0f0a5b48183bbef676f945  tests/test-ai-jobs-schema-once.py
 f914a16e08ca33883c143502384e777d290e97f9305390c387a3844d3daf3c09  tests/test-allocator-process-cleanup.sh
@@ -529,7 +529,7 @@ e3d4b0d5085c2c52c27e5b20677958d3508401110487b05c406b593072d535e7  tests/test-mcp
 2411f2ece6deca13abbdf66ec1130f6deada8ec46e70342fe38f754afca862d1  tests/test-mcp-bridge-scale-target.py
 a44be1666d619f32df3882d17a5aa9289c83bb1f15ca12327133b25ee22ead26  tests/test-mcp-bridge-workers.py
 f342d7b259c2c70acd34348ceb5ebb358f4d1352db9411a64e5fb384ecc526c7  tests/test-mcp-full-control-rollout.py
-b4c542bebc0728719b2c2d1358977e523d7c101eea41835ac10aba41eff54114  tests/test-mcp-managed-host-jobs.py
+69d15b10829a6db5fb5b81e6dcb2a89816e57788d6221a3a0f8c453f845e2f26  tests/test-mcp-managed-host-jobs.py
 44fc7bcf1f44c08e180008071ef5b036e561a384958a44e1a185d4203127de52  tests/test-mcp-native-direct-upgrade.py
 2fd0eaf87686918632486fee1604b0d5150300f8c6b9c0e14f8a51df4daa5e76  tests/test-mcp-native-domain.py
 16e8d3bfbb91e5244ee2ff59d84bff279896f297be6155f0c59e7da970bf3ff7  tests/test-mcp-native-letsencrypt-preflight.py
