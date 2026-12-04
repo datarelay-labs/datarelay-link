@@ -3699,7 +3699,11 @@ class ControlPlane:
         try:
             from drlink_upgrade_reconcile import legacy_restrictive_unmigrated
         except Exception:
-            return False
+            # If the helper cannot be loaded, the legacy policy state is
+            # unknown.  Returning False would remove the restrictive latch
+            # and could turn unreadable legacy ALLOWLIST state into no-policy
+            # ALLOW during migration or partial installation.
+            return True
         try:
             return bool(legacy_restrictive_unmigrated(self, family))
         except Exception:
