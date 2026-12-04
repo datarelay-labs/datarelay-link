@@ -676,7 +676,7 @@ dd4ec916d3d50bc24e48f8ff609645b6df9ea554b1d28e835755569147094af4  tests/test-v24
 1a602691dae23de14234ed1b42f2d3e3bb7612f94756a50ddec66eade96e3d93  tests/test-v24-direct-revision-guard.py
 1861377183f7f70779e0609835f478f3c5d01978980426a3d432a04a7576aa48  tests/test-v24-doc-consistency.py
 969bf37ec7a2fa4af112576dde7705eeb09c4b0842bca0603ca2b8a00c177a25  tests/test-v24-e2e-actionable-doc-parity.py
-3822316fac4e8e2409977b60b572f90739b98e709b3c4c0056fadbd469a39028  tests/test-v24-e2e-readiness-targeted.py
+93d2f476ab38553b32877b5f3f5880ca49085161354b291dbb62600257d9bb8e  tests/test-v24-e2e-readiness-targeted.py
 f93ff0b877c5b311bb9e24a3f88b69285443847dfd4f2c30ec5002a584f06137  tests/test-v24-empty-state-cli.py
 9c649b5cb4e9f6a1283849b51f1a0f4e85ebd730983dc3fa69aed8aa40453958  tests/test-v24-false-pass-hardening.py
 9bbff3dbdcc74f56d28b09da50bbaf40cbbe7af83869f119f46444a7a3a9b9bc  tests/test-v24-file-executor-safety.py
