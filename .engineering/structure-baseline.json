@@ -9,13 +9,6 @@
   ]
  },
  "entries": {
-  "S1:lib/drlink_control_plane.py:ControlPlane.upsert_client.write:0": {
-   "cause": "status changed without transition validation",
-   "detail": "table=clients",
-   "line": 2301,
-   "rule": "S1",
-   "step": "2/3"
-  },
   "S1:lib/drlink_runtime_policy.py:sync_enrolled_client:0": {
    "cause": "status changed without transition validation",
    "detail": "table=remote_service_meta",

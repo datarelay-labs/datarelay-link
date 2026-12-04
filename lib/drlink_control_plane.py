@@ -2298,11 +2298,17 @@ class ControlPlane:
             if existing:
                 # Metadata reconcile must not refresh last_seen. Only authenticated
                 # management activity and AI job claim/complete move liveness.
-                self.conn.execute(
-                    "UPDATE clients SET label = COALESCE(?, label), description = COALESCE(?, description), "
-                    "hostname = COALESCE(?, hostname), status = ?, connected = ?, "
-                    "row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (label, description, hostname, presence, 1 if connected else 0, now, client_id),
+                _transitions.transition(
+                    self.conn, "clients", client_id,
+                    frm=str(existing["status"] or ""), to=presence,
+                    updates={
+                        "label": label if label is not None else existing["label"],
+                        "description": description if description is not None else existing["description"],
+                        "hostname": hostname if hostname is not None else existing["hostname"],
+                        "connected": 1 if connected else 0,
+                        "row_version": int(existing["row_version"] or 0) + 1,
+                        "updated_at": now,
+                    },
                 )
             else:
                 self.conn.execute(

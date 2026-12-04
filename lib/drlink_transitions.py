@@ -76,6 +76,11 @@ EDGES = {
         for frm in ("HEALTHY", "DEGRADED", "DISABLED")
         for to in ("HEALTHY", "DEGRADED", "DISABLED")
     ),
+    "clients": frozenset(
+        (frm, "*", to)
+        for frm in ("connected", "disconnected")
+        for to in ("connected", "disconnected")
+    ),
     "objects": frozenset({
         ("active", "*", "active"), ("active", "*", "orphaned"),
         ("orphaned", "*", "active"), ("orphaned", "*", "orphaned"),
@@ -83,9 +88,9 @@ EDGES = {
 }
 
 # Tables that carry no completion timestamp column.
-NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services", "remote_service_meta", "objects"})
-NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations", "objects"})
-ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name", "remote_service_meta": "service_id"}
+NO_COMPLETED_AT = frozenset({"agent_remote_service_request_receipts", "ai_jobs", "ai_oauth_pending", "runtime_generations", "agent_remote_services", "remote_service_meta", "objects", "clients"})
+NO_REASON = frozenset({"ai_jobs", "ai_oauth_pending", "runtime_generations", "objects", "clients"})
+ROW_KEY = {"runtime_generations": "plane", "agent_remote_services": "name", "remote_service_meta": "service_id", "clients": "id"}
 REASON_COLUMN = {"objects": "orphan_reason"}
 
 # Additional assignments are deliberately table-specific. Callers cannot use
@@ -107,6 +112,7 @@ TRANSITION_COLUMNS = {
         "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
     "remote_service_meta": frozenset({"runtime_verified", "pending_allocation"}),
+    "clients": frozenset({"label", "description", "hostname", "connected", "row_version", "updated_at"}),
     "objects": frozenset({"orphan_reason", "updated_at"}),
 }
 
