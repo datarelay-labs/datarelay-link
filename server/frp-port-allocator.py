@@ -177,6 +177,14 @@ def _open_control_plane(cfg):
         return None
 
 
+def _close_control_plane(plane, context):
+    """Close a request-owned plane without hiding cleanup failures in logs."""
+    try:
+        plane.close()
+    except Exception as exc:
+        print('allocator control-plane close failed during %s: %s' % (context, exc), flush=True)
+
+
 def enrollment_service_projection(existing_services, requested):
     """Match a client's promoted proxy keys back to its enrollment Service IDs.
 
@@ -237,10 +245,7 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
     except Exception as exc:
         print('allocator control-plane sync failed: %s' % exc, flush=True)
     finally:
-        try:
-            plane.close()
-        except Exception:
-            pass
+        _close_control_plane(plane, 'enrollment sync')
 
 
 def _load_machine_id():
@@ -1017,8 +1022,10 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            # Capacity must not be understated when persisted ticket state is
+            # unreadable. Refuse issuance until the operator repairs the file.
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing capacity calculation' % path) from exc
         if bootstrap_ticket_is_active_unused(record, now=now):
             count += 1
     return count
@@ -1078,8 +1085,8 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing batch revocation' % path) from exc
         if not isinstance(record, dict):
             continue
         if str(record.get('batch_id') or '') != batch_id:
@@ -2936,8 +2943,12 @@ class Allocator:
         for path in entries:
             try:
                 record = load_json(path)
-            except Exception:
-                continue
+            except (OSError, ValueError, UnicodeError) as exc:
+                # Unknown ticket state may include the enrollment being
+                # completed; do not report success while a reusable ticket
+                # could not be inspected.
+                print('cannot inspect bootstrap ticket during enrollment completion: %s' % exc, flush=True)
+                return False
             if not isinstance(record, dict):
                 continue
             if str(record.get('enrollment_id') or '') != str(enrollment_id):
@@ -4132,10 +4143,7 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'catalog GET')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
@@ -4231,10 +4239,7 @@ def make_handler(allocator):
                                 self.send_json(handled[0], handled[1])
                                 return
                         finally:
-                            try:
-                                plane.close()
-                            except Exception:
-                                pass
+                            _close_control_plane(plane, 'management POST')
                     self.send_json(404, {'error': 'not found'})
                 except json.JSONDecodeError:
                     self.send_json(400, api_error('invalid JSON', 'AUTH_FAILED'))
@@ -4298,10 +4303,7 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'management DELETE')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)

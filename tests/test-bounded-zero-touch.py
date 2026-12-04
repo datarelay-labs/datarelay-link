@@ -126,6 +126,28 @@ class BoundedZeroTouchTests(unittest.TestCase):
         self.assertEqual(len(revoked), 3)
         self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 0)
 
+    def test_corrupt_ticket_blocks_capacity_calculation(self):
+        self._issue(1, label_prefix="corrupt")
+        ticket = next(self.boot.glob("*.json"))
+        ticket.write_text("{malformed", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+            self.alloc.count_active_unused_bootstrap_tickets(self.boot)
+        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+            self._issue(1, label_prefix="must-not-issue")
+
+    def test_corrupt_ticket_blocks_batch_revocation(self):
+        _batch, issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "revoke-me"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-corrupt",
+        )
+        (self.boot / (issued[0][2]["id"] + ".json")).write_text("{malformed", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
+            self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, "batch-corrupt")
+
     def test_concurrent_capacity_race(self):
         errors = []
         issued_counts = []

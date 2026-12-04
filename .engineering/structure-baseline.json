@@ -233,55 +233,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:server/frp-port-allocator.py:Allocator.complete_bootstrap_for_enrollment:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 2939,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:count_active_unused_bootstrap_tickets:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1020,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:make_handler.Handler.do_DELETE._handle:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 4303,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:make_handler.Handler.do_GET._handle:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 4137,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:make_handler.Handler.do_POST._handle:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 4236,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:revoke_bootstrap_tickets_by_batch:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1081,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:sync_enrollment_to_control_plane:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 242,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:tools/frp-client-set:<module>:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
