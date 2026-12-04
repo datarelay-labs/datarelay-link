@@ -66,17 +66,17 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "9a6be7af241b70bf674955e2b750341ef92810a48daba5b125468398f4b607dc"
+      "sha256": "e75617847225a96821b9b1987a1c5494dae1e5beb2f5a30838c0d16bdb5439af"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "28450cdbb39a441f70e44d2b1eeeea7608ba7fe0a22e676ec5dd188321415c4c"
+      "sha256": "161f727f4cff4124a3af14b8fe9b604332f4fc4ad560ec4bf260f01b914c4ff7"
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "79e5d50e404e87b87e270d7de9ba856db44ada38fc1bab10b512c65a494fb297"
+      "sha256": "3b946cdabf18816b5c67cb43d8b1ae61a43be7ce68f2d7fe6bde12412079d6a1"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -91,12 +91,12 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "3520a70034c5a0c4f0c7eeaf4d6f85752f0fbb688afc02adcc51ad9d6739068e"
+      "sha256": "a99599fc86d923bbe42a1b70e48a2ee7e3e2f00a0d01a9b6aaf4beea5013f38c"
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "bc28ee9dbd3046216899284de036978bef9d27324ff6549ab6ceab4aa4cf09a3"
+      "sha256": "8776af0e440cea161dd555396bff46c999190c667cfeee4adabb1dbb4646f76b"
     }
   },
   "source_head": "c0fd04d36260f92e8f117bf98a6b6c6d1f0589f8",
