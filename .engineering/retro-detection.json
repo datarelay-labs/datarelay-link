@@ -52,6 +52,16 @@
    "note": "Run the isolated lock-ownership regression with explicit unexpected-error diagnostics."
   },
   {
+   "id": "RETRO-FAILURE-DIAGNOSTICS",
+   "fix": "5123e84299afc986702dca04ead374714450dc03",
+   "class": "C6",
+   "verifier_ref": "HEAD",
+   "tests": [
+    "tests/test-retro-detect-report.py"
+   ],
+   "note": "Preserve an earlier assertion when later routine output follows."
+  },
+  {
    "id": "IA-30",
    "fix": "5eaee9de2a2a953f52a4dbf63c515e29de1c8f49",
    "class": "C2"
