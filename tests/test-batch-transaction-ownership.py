@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 
 
 class Boom(RuntimeError):
@@ -61,6 +61,29 @@ class BatchTransactionOwnership(unittest.TestCase):
                     self._create("inner")
                 raise Boom()
         self.assertNotIn("inner", self._service_names())
+
+    def test_caught_mutation_failure_inside_batch_does_not_leave_partial_configuration(self):
+        v24.set_permission_object(self.plane, "read-only", permissions=["host-info"], oneshot=True)
+        v24.set_permission_object(self.plane, "operator", permissions=["command-exec"], oneshot=True)
+        v24.set_permission_group(self.plane, "ops", members=["read-only"], oneshot=True)
+        group = v24.get_permission_group(self.plane, "ops")
+        original_version = group["row_version"]
+        revisions = self._revision_count()
+        with self.plane.batch():
+            with self.assertRaises(ControlPlaneError):
+                v24.set_permission_group(
+                    self.plane, "ops", members=["operator", "missing-object"], oneshot=True
+                )
+            v24.set_permission_group(self.plane, "ops-after-failure", members=["read-only"], oneshot=True)
+        members = [row[0] for row in self.plane.conn.execute(
+            "SELECT p.name FROM permission_group_members m "
+            "JOIN permission_objects p ON p.id=m.permission_object_id "
+            "WHERE m.group_id=? ORDER BY p.name", (group["id"],)
+        )]
+        self.assertEqual(members, ["read-only"])
+        self.assertEqual(v24.get_permission_group(self.plane, "ops")["row_version"], original_version)
+        self.assertIsNotNone(v24.get_permission_group(self.plane, "ops-after-failure"))
+        self.assertEqual(self._revision_count(), revisions + 1)
 
     def test_caught_nested_batch_failure_rolls_back_only_the_nested_scope(self):
         with self.plane.batch():

@@ -1248,8 +1248,16 @@ class ControlPlane:
             if needs_confirm and not self._batch_mode:
                 raise ConfirmationRequired(self._format_impact(impact), impact)
         if self._batch_mode:
-            if expected:
-                for table, entity_id, version in expected.get("rows") or ():
+            owns_transaction = not self.conn.in_transaction
+            if owns_transaction:
+                # A transactional=False deferral scope may span network I/O; a
+                # configuration helper inside it still gets a short atomic
+                # transaction without extending the outer scope's lifetime.
+                self.conn.execute("BEGIN IMMEDIATE")
+            savepoint = "drlink_mutation_%d" % next(_SAVEPOINT_IDS)
+            self.conn.execute("SAVEPOINT " + savepoint)
+            try:
+                for table, entity_id, version in (expected or {}).get("rows") or ():
                     row = self.conn.execute(
                         "SELECT row_version FROM %s WHERE id = ?" % table, (entity_id,)
                     ).fetchone()
@@ -1259,7 +1267,16 @@ class ControlPlane:
                             "No changes were applied.\n"
                             "Review current state and retry."
                         )
-            result = writer()
+                result = writer()
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
+                if owns_transaction:
+                    self._commit_open_transaction()
+            except BaseException:
+                self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
+                self.conn.execute("RELEASE SAVEPOINT " + savepoint)
+                if owns_transaction:
+                    self._rollback_open_transaction()
+                raise
             self._batch_results.append(result)
             return result
         # Publish policy and its active generation in the same SQLite commit.
