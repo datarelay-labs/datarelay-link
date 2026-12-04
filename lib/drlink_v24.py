@@ -407,9 +407,12 @@ def resolve_permission_ref(plane_db, token: str) -> tuple[str, sqlite3.Row]:
 
 def _mark_legacy_requests_delivered(conn: sqlite3.Connection) -> int:
     """Delivery was not tracked before: a request already pending may be at the Agent."""
-    return conn.execute(
-        "UPDATE managed_remote_service_requests SET delivered_at='LEGACY' WHERE status='PENDING'"
-    ).rowcount
+    from drlink_control_db import ConnectionWriter
+
+    with ConnectionWriter(conn).batch():
+        return conn.execute(
+            "UPDATE managed_remote_service_requests SET delivered_at='LEGACY' WHERE status='PENDING'"
+        ).rowcount
 
 
 def ensure_v2_schema(conn: sqlite3.Connection) -> None:
@@ -455,32 +458,35 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
     for col in ("epoch", "desired_hash", "acked_at"):
         if col not in receipt_cols:
             conn.execute("ALTER TABLE agent_remote_service_request_receipts ADD COLUMN " + col + " TEXT")
-    now = utc_now_iso()
-    for plane in POLICY_PLANES:
-        row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
-        if not row:
-            conn.execute(
-                "INSERT INTO access_policies(plane, mode, enforcement, row_version, updated_at) "
-                "VALUES (?, NULL, 'enabled', 1, ?)",
-                (plane, now),
+    from drlink_control_db import ConnectionWriter
+
+    with ConnectionWriter(conn).batch():
+        now = utc_now_iso()
+        for plane in POLICY_PLANES:
+            row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
+            if not row:
+                conn.execute(
+                    "INSERT INTO access_policies(plane, mode, enforcement, row_version, updated_at) "
+                    "VALUES (?, NULL, 'enabled', 1, ?)",
+                    (plane, now),
+                )
+        # Seed common service objects if empty.
+        count = conn.execute("SELECT COUNT(*) FROM service_objects").fetchone()[0]
+        if int(count or 0) == 0:
+            seeds = (
+                ("ssh", "tcp", 22),
+                ("http", "tcp", 80),
+                ("https", "tcp", 443),
+                ("rdp", "tcp", 3389),
+                ("postgres", "tcp", 5432),
             )
-    # Seed common service objects if empty.
-    count = conn.execute("SELECT COUNT(*) FROM service_objects").fetchone()[0]
-    if int(count or 0) == 0:
-        seeds = (
-            ("ssh", "tcp", 22),
-            ("http", "tcp", 80),
-            ("https", "tcp", 443),
-            ("rdp", "tcp", 3389),
-            ("postgres", "tcp", 5432),
-        )
-        for name, stype, port in seeds:
-            conn.execute(
-                "INSERT OR IGNORE INTO service_objects"
-                "(id, name, type, port, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
-                (_new_id("sobj"), name, stype, port, now, now),
-            )
+            for name, stype, port in seeds:
+                conn.execute(
+                    "INSERT OR IGNORE INTO service_objects"
+                    "(id, name, type, port, description, row_version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
+                    (_new_id("sobj"), name, stype, port, now, now),
+                )
 
 
 def _commit_if_autonomous(plane_db) -> None:
@@ -2558,10 +2564,11 @@ def ensure_policy_mode(plane_db, family: str, mode: Optional[str], *, oneshot: b
                     )
                 )
             raise ControlPlaneError("Policy mode is required")
-        plane_db.conn.execute(
-            "UPDATE access_policies SET mode = ?, updated_at = ? WHERE plane = ?",
-            (wanted, utc_now_iso(), plane),
-        )
+        with plane_db.batch():
+            plane_db.conn.execute(
+                "UPDATE access_policies SET mode = ?, updated_at = ? WHERE plane = ?",
+                (wanted, utc_now_iso(), plane),
+            )
         return wanted
     if wanted is not None and wanted != pol["mode"]:
         title = {
@@ -3049,30 +3056,31 @@ def _service_object_wire_protocol(sobj) -> str:
 
 def rematerialize_rule_services(plane_db, rule_id: str) -> None:
     """Rebuild materialized rule_services from current rule_service_refs + definitions."""
-    plane_db.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule_id,))
-    for ref in plane_db.conn.execute(
-        "SELECT ref_kind, ref_id FROM rule_service_refs WHERE rule_id = ?", (rule_id,)
-    ):
-        if ref["ref_kind"] == "service_object":
-            sobj = plane_db.conn.execute(
-                "SELECT type, port FROM service_objects WHERE id = ?", (ref["ref_id"],)
-            ).fetchone()
-            if not sobj:
-                continue
-            plane_db.conn.execute(
-                "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
-                (rule_id, _service_object_wire_protocol(sobj), int(sobj["port"])),
-            )
-        elif ref["ref_kind"] == "service_group":
-            for member in plane_db.conn.execute(
-                "SELECT s.type AS type, s.port AS port FROM service_group_members m "
-                "JOIN service_objects s ON s.id = m.service_object_id WHERE m.group_id = ?",
-                (ref["ref_id"],),
-            ):
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule_id,))
+        for ref in plane_db.conn.execute(
+            "SELECT ref_kind, ref_id FROM rule_service_refs WHERE rule_id = ?", (rule_id,)
+        ):
+            if ref["ref_kind"] == "service_object":
+                sobj = plane_db.conn.execute(
+                    "SELECT type, port FROM service_objects WHERE id = ?", (ref["ref_id"],)
+                ).fetchone()
+                if not sobj:
+                    continue
                 plane_db.conn.execute(
                     "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
-                    (rule_id, _service_object_wire_protocol(member), int(member["port"])),
+                    (rule_id, _service_object_wire_protocol(sobj), int(sobj["port"])),
                 )
+            elif ref["ref_kind"] == "service_group":
+                for member in plane_db.conn.execute(
+                    "SELECT s.type AS type, s.port AS port FROM service_group_members m "
+                    "JOIN service_objects s ON s.id = m.service_object_id WHERE m.group_id = ?",
+                    (ref["ref_id"],),
+                ):
+                    plane_db.conn.execute(
+                        "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
+                        (rule_id, _service_object_wire_protocol(member), int(member["port"])),
+                    )
 
 
 def rematerialize_dependent_rules_for_service_object(plane_db, sobj_id: str) -> None:
@@ -4018,9 +4026,10 @@ def _apply_rule_expiry(plane_db, table: str, rule_id: str, token: str, *, allow_
     import drlink_rule_expiry
 
     expires_at = drlink_rule_expiry.parse_expires(token, allow_past=allow_past)
-    plane_db.conn.execute(
-        "UPDATE %s SET expires_at = ? WHERE id = ?" % table, (expires_at, rule_id)
-    )
+    with plane_db.batch():
+        plane_db.conn.execute(
+            "UPDATE %s SET expires_at = ? WHERE id = ?" % table, (expires_at, rule_id)
+        )
     return expires_at
 
 
@@ -5531,12 +5540,13 @@ def _normalize_path_scope_patterns(patterns: Optional[list[str]]) -> list[str]:
 
 def _replace_ai_policy_path_scopes(plane_db, rule_id: str, patterns: list[str]) -> list[str]:
     cleaned = _normalize_path_scope_patterns(patterns)
-    plane_db.conn.execute("DELETE FROM ai_policy_path_scopes WHERE rule_id = ?", (rule_id,))
-    for pattern in cleaned:
-        plane_db.conn.execute(
-            "INSERT INTO ai_policy_path_scopes(rule_id, pattern) VALUES (?, ?)",
-            (rule_id, pattern),
-        )
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM ai_policy_path_scopes WHERE rule_id = ?", (rule_id,))
+        for pattern in cleaned:
+            plane_db.conn.execute(
+                "INSERT INTO ai_policy_path_scopes(rule_id, pattern) VALUES (?, ?)",
+                (rule_id, pattern),
+            )
     return cleaned
 
 
@@ -6156,51 +6166,52 @@ def sync_agent_catalog_from_server(plane_db, server_plane=None, *, root: Optiona
         return 0
     now = utc_now_iso()
     count = 0
-    for obj in server_plane.list_objects():
-        if obj["type"] not in ("host", "network", "fqdn", "managed_endpoint"):
-            continue
-        values = server_plane._object_values(obj["id"])
-        payload_obj = {
-            "name": obj["name"],
-            "type": obj["type"],
-            "values": values,
-            "origin": obj.get("origin"),
-            "generation": int(obj.get("row_version") or 1),
-            "id": obj["id"],
-        }
-        if obj["type"] == "managed_endpoint":
-            cid = obj.get("client_id")
-            if not cid:
-                link = server_plane.conn.execute(
-                    "SELECT client_id FROM managed_endpoints WHERE object_id = ?",
-                    (obj["id"],),
-                ).fetchone()
-                cid = link["client_id"] if link else None
-            if cid:
-                payload_obj["client_id"] = cid
-        payload = json.dumps(payload_obj, sort_keys=True)
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("network-object", obj["name"], payload, now),
-        )
-        count += 1
-    for sobj in server_plane.conn.execute("SELECT id, name, type, port, row_version FROM service_objects"):
-        payload = json.dumps(
-            {
-                "name": sobj["name"],
-                "type": sobj["type"],
-                "port": int(sobj["port"]),
-                "generation": int(sobj["row_version"] or 1),
-                "id": sobj["id"],
-                "pool_class": "fixed-tcp" if sobj["type"] == "fixed-tcp" else "normal",
-            },
-            sort_keys=True,
-        )
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("service-object", sobj["name"], payload, now),
-        )
-        count += 1
+    with plane_db.batch():
+        for obj in server_plane.list_objects():
+            if obj["type"] not in ("host", "network", "fqdn", "managed_endpoint"):
+                continue
+            values = server_plane._object_values(obj["id"])
+            payload_obj = {
+                "name": obj["name"],
+                "type": obj["type"],
+                "values": values,
+                "origin": obj.get("origin"),
+                "generation": int(obj.get("row_version") or 1),
+                "id": obj["id"],
+            }
+            if obj["type"] == "managed_endpoint":
+                cid = obj.get("client_id")
+                if not cid:
+                    link = server_plane.conn.execute(
+                        "SELECT client_id FROM managed_endpoints WHERE object_id = ?",
+                        (obj["id"],),
+                    ).fetchone()
+                    cid = link["client_id"] if link else None
+                if cid:
+                    payload_obj["client_id"] = cid
+            payload = json.dumps(payload_obj, sort_keys=True)
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("network-object", obj["name"], payload, now),
+            )
+            count += 1
+        for sobj in server_plane.conn.execute("SELECT id, name, type, port, row_version FROM service_objects"):
+            payload = json.dumps(
+                {
+                    "name": sobj["name"],
+                    "type": sobj["type"],
+                    "port": int(sobj["port"]),
+                    "generation": int(sobj["row_version"] or 1),
+                    "id": sobj["id"],
+                    "pool_class": "fixed-tcp" if sobj["type"] == "fixed-tcp" else "normal",
+                },
+                sort_keys=True,
+            )
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("service-object", sobj["name"], payload, now),
+            )
+            count += 1
     _commit_if_autonomous(plane_db)
     return count
 
@@ -6754,11 +6765,12 @@ def _reconcile_agent_from_server_status(
                        "AND endpoint_port=?")
             values.extend((row["destination"], row["destination_client_id"],
                            row["service_object"], row["endpoint_port"]))
-        cursor = plane_db.conn.execute(
-            "UPDATE agent_remote_services SET %s WHERE name = ? COLLATE NOCASE%s"
-            % (", ".join(assignments), guarded),
-            tuple(values),
-        )
+        with plane_db.batch():
+            cursor = plane_db.conn.execute(
+                "UPDATE agent_remote_services SET %s WHERE name = ? COLLATE NOCASE%s"
+                % (", ".join(assignments), guarded),
+                tuple(values),
+            )
         changed += int(cursor.rowcount or 0)
     if changed and not getattr(plane_db, "_batch_mode", False):
         _commit_if_autonomous(plane_db)
@@ -6827,12 +6839,12 @@ def _invalidate_agent_remote_service_runtime_verification(plane_db) -> int:
     bit to the Server via the pre-apply status push.
     """
     now = utc_now_iso()
-    cur = plane_db.conn.execute(
-        "UPDATE agent_remote_services SET runtime_verified = 0, updated_at = ? "
-        "WHERE delete_pending = 0 AND runtime_verified != 0",
-        (now,),
-    )
-    _commit_if_autonomous(plane_db)
+    with plane_db.batch():
+        cur = plane_db.conn.execute(
+            "UPDATE agent_remote_services SET runtime_verified = 0, updated_at = ? "
+            "WHERE delete_pending = 0 AND runtime_verified != 0",
+            (now,),
+        )
     return int(cur.rowcount or 0)
 
 
@@ -8402,11 +8414,12 @@ def allocate_endpoint_port(plane_db, client_id: str, service_name: str, pool_cla
                 continue
             if not _os_free(port):
                 continue
-            plane_db.conn.execute(
-                "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
-                "VALUES (?, ?, '', ?, 0, ?)",
-                (port, client_id, service_name, utc_now_iso()),
-            )
+            with plane_db.batch():
+                plane_db.conn.execute(
+                    "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
+                    "VALUES (?, ?, '', ?, 0, ?)",
+                    (port, client_id, service_name, utc_now_iso()),
+                )
             if not getattr(plane_db, "_batch_mode", False):
                 _commit_if_autonomous(plane_db)
             return port
@@ -9333,12 +9346,12 @@ def set_remote_service_agent(
             if existing is None and live_mgmt:
                 report = reconcile_agent_mgmt_side_effects(plane_db, root=root)
                 if report.get("ok"):
-                    plane_db.conn.execute(
-                        "UPDATE agent_remote_services SET endpoint_port = NULL, pending_allocation = 1, "
-                        "status = 'DEGRADED', reason = ?, updated_at = ? WHERE name = ?",
-                        (reason, utc_now_iso(), name),
-                    )
-                    _commit_if_autonomous(plane_db)
+                    with plane_db.batch():
+                        plane_db.conn.execute(
+                            "UPDATE agent_remote_services SET endpoint_port = NULL, pending_allocation = 1, "
+                            "status = 'DEGRADED', reason = ?, updated_at = ? WHERE name = ?",
+                            (reason, utc_now_iso(), name),
+                        )
                     endpoint_port = None
                     pending = 1
                 else:
@@ -9847,10 +9860,11 @@ def ensure_enrolled_service_object(plane_db, preset: str, port: int) -> dict:
         return dict(existing)
     assert_service_public_name_available(plane_db, name, creating='object')
     now = utc_now_iso()
-    plane_db.conn.execute(
-        "INSERT INTO service_objects(id, name, type, port, description, row_version, created_at, updated_at) "
-        "VALUES (?, ?, 'tcp', ?, 'Enrolled target', 1, ?, ?)",
-        (_new_id('sobj'), name, port, now, now))
+    with plane_db.batch():
+        plane_db.conn.execute(
+            "INSERT INTO service_objects(id, name, type, port, description, row_version, created_at, updated_at) "
+            "VALUES (?, ?, 'tcp', ?, 'Enrolled target', 1, ?, ?)",
+            (_new_id('sobj'), name, port, now, now))
     return dict(get_service_object(plane_db, name))
 
 
@@ -9988,10 +10002,11 @@ def project_enrolled_services_into_agent_catalog(
                 continue
             status = 'DEGRADED' if existing['enabled'] else 'DISABLED'
             reason = 'Runtime activation pending.' if existing['enabled'] else ''
-            plane_db.conn.execute(
-                "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
-                "runtime_verified=0, status=?, reason=?, updated_at=? WHERE name=? COLLATE NOCASE",
-                (target_object, status, reason, now, name))
+            with plane_db.batch():
+                plane_db.conn.execute(
+                    "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
+                    "runtime_verified=0, status=?, reason=?, updated_at=? WHERE name=? COLLATE NOCASE",
+                    (target_object, status, reason, now, name))
             wrote = True
             results.append({'seeded': False, 'repaired': True, 'view': {
                 'name': name, 'destination': target_object, 'status': status, 'reason': reason,
@@ -10022,26 +10037,27 @@ def project_enrolled_services_into_agent_catalog(
         else:
             status, reason = "DEGRADED", "Runtime activation pending."
         host = endpoint_host or ""
-        plane_db.conn.execute(
-            "INSERT INTO agent_remote_services"
-            "(name, destination, destination_client_id, service_object, enabled, status, "
-            "endpoint_host, endpoint_port, pending_allocation, delete_pending, pool_class, "
-            "reason, updated_at, enrollment_seed) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'normal', ?, ?, 1)",
-            (
-                name,
-                seed_destination,
-                seed_destination_client_id,
-                service_obj,
-                1 if enabled else 0,
-                status,
-                host or None,
-                endpoint_port,
-                pending,
-                reason,
-                now,
-            ),
-        )
+        with plane_db.batch():
+            plane_db.conn.execute(
+                "INSERT INTO agent_remote_services"
+                "(name, destination, destination_client_id, service_object, enabled, status, "
+                "endpoint_host, endpoint_port, pending_allocation, delete_pending, pool_class, "
+                "reason, updated_at, enrollment_seed) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'normal', ?, ?, 1)",
+                (
+                    name,
+                    seed_destination,
+                    seed_destination_client_id,
+                    service_obj,
+                    1 if enabled else 0,
+                    status,
+                    host or None,
+                    endpoint_port,
+                    pending,
+                    reason,
+                    now,
+                ),
+            )
         wrote = True
         endpoint = (
             "Pending allocation"
@@ -10113,13 +10129,14 @@ def repair_enrolled_lan_seed_destinations(
                 continue
         except (TypeError, ValueError):
             continue
-        plane_db.conn.execute(
-            "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
-            "status='DEGRADED', runtime_verified=0, reason=?, updated_at=? "
-            "WHERE name=? AND enrollment_seed=1",
-            (target, "Reverify routed bootstrap target against Server catalog.",
-             utc_now_iso(), name),
-        )
+        with plane_db.batch():
+            plane_db.conn.execute(
+                "UPDATE agent_remote_services SET destination=?, destination_client_id=NULL, "
+                "status='DEGRADED', runtime_verified=0, reason=?, updated_at=? "
+                "WHERE name=? AND enrollment_seed=1",
+                (target, "Reverify routed bootstrap target against Server catalog.",
+                 utc_now_iso(), name),
+            )
         changed += 1
     if changed:
         _commit_if_autonomous(plane_db)

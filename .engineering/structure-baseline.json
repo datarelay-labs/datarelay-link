@@ -9,146 +9,6 @@
   ]
  },
  "entries": {
-  "S2:lib/drlink_v24.py:_apply_rule_expiry:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=?",
-   "line": 4021,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_invalidate_agent_remote_service_runtime_verification:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 6830,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_mark_legacy_requests_delivered:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=managed_remote_service_requests",
-   "line": 410,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_reconcile_agent_from_server_status:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 6757,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_policy_path_scopes",
-   "line": 5534,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:_replace_ai_policy_path_scopes:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=ai_policy_path_scopes",
-   "line": 5536,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:allocate_endpoint_port:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=port_reservations",
-   "line": 8405,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:ensure_enrolled_service_object:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=service_objects",
-   "line": 9850,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:ensure_policy_mode:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=access_policies",
-   "line": 2561,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:ensure_v2_schema:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=access_policies",
-   "line": 462,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:ensure_v2_schema:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=service_objects",
-   "line": 478,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 9991,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:project_enrolled_services_into_agent_catalog:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 10025,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:rematerialize_rule_services:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rule_services",
-   "line": 3052,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:rematerialize_rule_services:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rule_services",
-   "line": 3062,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:rematerialize_rule_services:2": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=rule_services",
-   "line": 3072,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:repair_enrolled_lan_seed_destinations:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 10116,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:set_remote_service_agent:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_remote_services",
-   "line": 9336,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:0": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 6182,
-   "rule": "S2",
-   "step": "3"
-  },
-  "S2:lib/drlink_v24.py:sync_agent_catalog_from_server:1": {
-   "cause": "write outside a writer scope (transition/operate/_mutate/batch)",
-   "detail": "table=agent_object_catalog",
-   "line": 6199,
-   "rule": "S2",
-   "step": "3"
-  },
   "S5:lib/drlink_control_plane.py:ControlPlane._audit_bundle_attempt:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
@@ -173,7 +33,7 @@
   "S5:lib/drlink_v24.py:_commit_if_autonomous:0": {
    "cause": "transaction boundary owned by the caller, not the connection owner",
    "detail": ".commit()",
-   "line": 499,
+   "line": 505,
    "rule": "S5",
    "step": "2/3"
   },
@@ -383,28 +243,28 @@
   "S6:lib/drlink_v24.py:_synchronize_agent_remote_services_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8074,
+   "line": 8086,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:format_show_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 10313,
+   "line": 10330,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8539,
+   "line": 8552,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_v24.py:set_remote_service_agent:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",
-   "line": 8836,
+   "line": 8849,
    "rule": "S6",
    "step": "3"
   },
