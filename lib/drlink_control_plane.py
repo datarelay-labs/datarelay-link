@@ -7165,7 +7165,7 @@ class ControlPlane:
                 return "https://%s/mcp" % host
         except Exception as exc:
             LOG.warning("MCP TLS intent unavailable while deriving public URL (%s)", type(exc).__name__)
-            return "Not configured"
+            return "Unable to determine (TLS state unavailable)"
         override = (os.environ.get("DRLINK_MCP_PUBLIC_URL") or "").strip().rstrip("/")
         if override:
             return override if override.endswith("/mcp") else override + "/mcp"

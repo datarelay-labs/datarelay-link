@@ -462,6 +462,38 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_unreadable_tls_intent_is_not_reported_as_unconfigured(self):
+        with mock.patch.object(mcp_tls, "load_state", side_effect=OSError("injected read error")):
+            self.assertEqual(
+                self.plane.mcp_public_url(),
+                "Unable to determine (TLS state unavailable)",
+            )
+
+    def test_unreadable_deployment_config_does_not_assume_public_frontend(self):
+        config = Path(self.tmp) / "etc/drlink/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"deployment_mode":"single443"}', encoding="utf-8")
+        original_read_text = Path.read_text
+
+        def fail_for_config(path, *args, **kwargs):
+            if path == config:
+                raise PermissionError("injected config read denial")
+            return original_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", fail_for_config):
+            self.assertIsNone(mcp_tls.explicit_deployment_mode(self.tmp))
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.require_public_frontend(self.tmp)
+            self.assertEqual(ctx.exception.failure_class, "MCP_DEPLOYMENT_MODE_UNKNOWN")
+
+        with mock.patch.object(mcp_tls, "explicit_deployment_mode", return_value=None):
+            view = mcp_tls.status_view(self.plane, self.tmp)
+            self.assertFalse(view["frontend_available"])
+            self.assertEqual(view["url"], "Unable to determine (deployment mode unavailable)")
+            renewal = mcp_tls.renew_if_due(self.plane, self.tmp, force=True, reload=False)
+            self.assertFalse(renewal["renewed"])
+            self.assertEqual(renewal["reason"], "deployment_mode_unavailable")
+
     def test_mcp_tls_audit_uses_control_plane_audit_schema_and_redacts_secrets(self):
         mcp_tls._audit(
             self.plane,

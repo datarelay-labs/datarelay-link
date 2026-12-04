@@ -112,13 +112,17 @@ def _root(root: Optional[str | Path] = None) -> Path:
     return Path("/")
 
 
-def explicit_deployment_mode(root: Optional[str | Path] = None) -> str:
-    """Return explicit server deployment mode, or empty when no config exists."""
+def explicit_deployment_mode(root: Optional[str | Path] = None) -> Optional[str]:
+    """Return deployment mode, empty when absent, or None when unreadable/invalid."""
     path = _root(root) / "etc/drlink/config.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except FileNotFoundError:
         return ""
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
     return str(data.get("deployment_mode") or "").strip().lower().replace("-", "").replace("_", "")
 
 
@@ -135,6 +139,11 @@ def single443_recovery_guidance() -> str:
 def require_public_frontend(root: Optional[str | Path] = None) -> None:
     """Fail closed when MCP public TLS is requested on explicit Direct mode."""
     mode = explicit_deployment_mode(root)
+    if mode is None:
+        raise McpTlsError(
+            "Cannot verify the Server deployment mode because config.json is unreadable.",
+            failure_class="MCP_DEPLOYMENT_MODE_UNKNOWN",
+        )
     if mode and mode not in ("single443", "enterprise", "enterprisesingle443"):
         raise McpTlsError(
             "MCP public access requires the single-443 HTTPS frontend; "
@@ -1824,6 +1833,13 @@ def renew_if_due(
     root = _root(root)
     state = load_state(plane)
     deployment_mode = explicit_deployment_mode(root)
+    if deployment_mode is None:
+        return {
+            "renewed": False,
+            "reason": "deployment_mode_unavailable",
+            "failure_class": "MCP_DEPLOYMENT_MODE_UNKNOWN",
+            "state": state,
+        }
     if deployment_mode and deployment_mode not in ("single443", "enterprise", "enterprisesingle443"):
         return {
             "renewed": False,
@@ -1938,12 +1954,13 @@ def status_view(plane, root=None) -> dict:
     mode = state.get("mode") or ""
     host = state.get("hostname") or ""
     deployment_mode = explicit_deployment_mode(root)
-    frontend_available = (
-        not deployment_mode
-        or deployment_mode in ("single443", "enterprise", "enterprisesingle443")
+    frontend_available = deployment_mode is not None and (
+        not deployment_mode or deployment_mode in ("single443", "enterprise", "enterprisesingle443")
     )
     if host and frontend_available:
         url = "https://%s/mcp" % host
+    elif deployment_mode is None:
+        url = "Unable to determine (deployment mode unavailable)"
     elif host:
         url = "Not available (requires single443)"
     else:
