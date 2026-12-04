@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "c0fd04d36260f92e8f117bf98a6b6c6d1f0589f8",
+  "git_ref": "b56c7cd60207ba4295e5c31c4cd17d0df86eb47c",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -99,9 +99,9 @@
       "sha256": "640cdb0da888970ca8561909658c6186295244077f3776a38472be1b2accb0fc"
     }
   },
-  "source_head": "c0fd04d36260f92e8f117bf98a6b6c6d1f0589f8",
+  "source_head": "b56c7cd60207ba4295e5c31c4cd17d0df86eb47c",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "c0fd04d36260f92e8f117bf98a6b6c6d1f0589f8"
+  "immutable_source_ref": "b56c7cd60207ba4295e5c31c4cd17d0df86eb47c"
 }
