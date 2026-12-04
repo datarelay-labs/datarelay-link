@@ -340,6 +340,32 @@ class ManagedHostJobTests(_JobFixture):
         self.assertIs(stop.get("retryable"), True, stop)
         self.assertEqual(poll.get("job_id"), job_id)
 
+    def test_job_poll_resumes_through_replacement_bridge_without_restarting_command(self):
+        counter = Path(self.tmp) / "resume-command-count"
+        command = "echo run >> '%s'; sleep 0.3; printf 'RESUME_OK\\n'" % counter
+        started = self.start(command)
+        second_plane = ControlPlane(self.tmp)
+        second_bridge = MCPBridge(root=self.tmp, plane=second_plane, auto_agents=False)
+        try:
+            principal = second_plane.get_principal("ops")
+            payload = {}
+            for _ in range(20):
+                result = second_bridge.call_tool(principal, "job_poll", {
+                    "job_id": started["job_id"], "stdout_cursor": 0,
+                    "stderr_cursor": 0, "wait_ms": 0,
+                })
+                payload = json.loads(result["content"][0]["text"])
+                if payload.get("state") not in ("STARTING", "RUNNING"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(payload.get("state"), "DONE", payload)
+            stdout = base64.b64decode(payload["stdout"]["data_b64"])
+            self.assertIn(b"RESUME_OK", stdout)
+            self.assertEqual(counter.read_text().splitlines(), ["run"])
+        finally:
+            second_bridge.close()
+            second_plane.close()
+
     def _supervisor_state(self, job_id):
         return self.supervisor.poll(job_id, self._agent_owner(job_id))["state"]
 
