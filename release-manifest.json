@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "88f2d0bb62c555818ddc3aeb96c0bd24c3b5a7a4",
+  "git_ref": "1f83a9a84e371cbca82fbe7766153c586c7c61c9",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,7 +66,7 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "444018a47f6c936f40e9163f320fcbeaec4ac79e982933d3c047991aac429773"
+      "sha256": "e3918ccf56f7680e846a36f798affdfa6f0c8195fde86b4178dbba461bfaf6e3"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
@@ -76,7 +76,7 @@
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "30d664d4d45dbee8db7fd7816bf41c6a2ad2ebb84374b61a2b5d4de66aef7b31"
+      "sha256": "c2e2b64533de8f567055e6aa1660665baca48ea1e9191103209bb70495f8a5ba"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -91,17 +91,17 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "5ca8be771bfd5cc0029eb54424c87537a260480cf4782433ddf41fdc2764a7b3"
+      "sha256": "51bc0f150041c1f19227d7412966036e2c7d596a30b597c96b73c65927c6a10f"
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "ae4cf646ccb3ce90a14176233a6aed1f153125b033f00ec57751ab746bcf76dd"
+      "sha256": "20e21abe3ee13fb80aad2afe9b6c75e71c740f9963f50d2de26743081315f3ad"
     }
   },
-  "source_head": "88f2d0bb62c555818ddc3aeb96c0bd24c3b5a7a4",
+  "source_head": "1f83a9a84e371cbca82fbe7766153c586c7c61c9",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "88f2d0bb62c555818ddc3aeb96c0bd24c3b5a7a4"
+  "immutable_source_ref": "1f83a9a84e371cbca82fbe7766153c586c7c61c9"
 }
