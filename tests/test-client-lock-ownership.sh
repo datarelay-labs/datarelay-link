@@ -48,7 +48,16 @@ inode_of() { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_ino)' "$1";
 unset FRP_CLIENT_LOCK_FD || true
 frp_acquire_client_lock || fail "first acquire"
 first_inode="$(inode_of "$LOCK")"
-frp_release_client_lock
+if ( frp_release_client_lock ); then
+  :
+else
+  fail "release exited before completing"
+fi
+# The release ran in a child so a shell-fatal `exec` redirection error is
+# observable without terminating this verifier. Close our inherited descriptor.
+flock -u "$FRP_CLIENT_LOCK_FD"
+exec {FRP_CLIENT_LOCK_FD}>&-
+unset FRP_CLIENT_LOCK_FD
 [[ -f "$LOCK" ]] || fail "release removed the lock inode (a concurrent holder keeps a dead inode)"
 frp_acquire_client_lock || fail "re-acquire after release"
 [[ "$(inode_of "$LOCK")" == "$first_inode" ]] || fail "lock inode changed across release"
