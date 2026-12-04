@@ -48,7 +48,7 @@
    "tests": [
     "tests/test-client-lock-ownership.sh"
    ],
-   "expect": "release exited before completing",
+   "expect": "release removed the lock inode",
    "note": "Run the isolated lock-ownership regression with explicit unexpected-error diagnostics."
   },
   {
