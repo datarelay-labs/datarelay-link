@@ -434,6 +434,10 @@ class ManagedHostJobTests(_JobFixture):
             "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)
         ).fetchone()
         self.assertEqual(reservation["terminal_state"], "DONE")
+        is_error, caller_poll = self.call("job_poll", job_id=job_id, stdout_cursor=0,
+                                          stderr_cursor=0, wait_ms=0)
+        self.assertFalse(is_error, caller_poll)
+        self.assertIn(b"TERMINAL_SWEEP_OK", base64.b64decode(caller_poll["stdout"]["data_b64"]))
 
     def test_sweeper_stops_jobs_of_a_disabled_principal(self):
         job_id = self.start("sleep 60")["job_id"]
