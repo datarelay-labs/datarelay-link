@@ -15,6 +15,7 @@ public ``test ai-access``. Legacy ai_access_rules are not an authority.
 from __future__ import annotations
 
 from html import escape as html_escape
+import binascii
 import contextlib
 import functools
 import json
@@ -860,7 +861,9 @@ class MCPBridge:
                 while not stop.is_set() and not self._agent_stop.is_set():
                     try:
                         loop.run_once()
-                    except Exception:
+                    except (binascii.Error, UnicodeError, ValueError):
+                        # Invalid Basic credentials continue to normal client
+                        # authentication failure handling below.
                         pass
                     stop.wait(0.05)
 
@@ -1245,9 +1248,9 @@ class MCPBridge:
         try:
             for name, expires_at in v24.lapsed_ai_rules(self.plane, principal["name"], endpoint):
                 self.plane.record_rule_expiry_observed("ai-access", name, expires_at)
-        except Exception:
+        except Exception as exc:
             # Auditing the observation must never change or delay the (already fail-closed) decision.
-            pass
+            LOG.warning("AI rule expiry observation failed (%s)", type(exc).__name__)
 
     @staticmethod
     def _rule_name(decision: dict):
@@ -2204,8 +2207,8 @@ def make_handler(bridge: MCPBridge):
                         cid, secret = decoded.split(":", 1)
                         fields.setdefault("client_id", cid)
                         fields.setdefault("client_secret", secret)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        LOG.warning("AI Agent loop failed for %s (%s)", cid[:8], type(exc).__name__)
                 try:
                     issued = bridge.issue_oauth_token(fields, self.headers)
                 except ControlPlaneError as exc:

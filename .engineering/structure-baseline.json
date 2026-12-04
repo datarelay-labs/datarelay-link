@@ -9,62 +9,6 @@
   ]
  },
  "entries": {
-  "S6:lib/drlink_mcp_bridge.py:MCPBridge._observe_expired_rules:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 1248,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_bridge.py:MCPBridge.refresh_local_agents._run:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 863,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_bridge.py:make_handler.Handler.do_POST:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 2207,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_full_control.py:Output.__del__:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 356,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_runtime.py:_reap_process_after_native_start_failure:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 496,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request.run:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 108,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request.run:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 113,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "except: pass/continue",
-   "line": 81,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/frp_egress_runtime.py:PolicyCache.authorize:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "except: pass/continue",

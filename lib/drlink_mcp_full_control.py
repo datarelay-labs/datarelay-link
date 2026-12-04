@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import pwd
@@ -33,6 +34,8 @@ LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
 from drlink_ai_agent import execute_local
+
+_LOG = logging.getLogger(__name__)
 from drlink_control_plane import path_allowed
 from drlink_mcp_runtime import (
     capture_process,
@@ -353,8 +356,8 @@ class Output:
     def __del__(self):
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("native MCP output finalizer failed (%s)", type(exc).__name__)
 
 
 @dataclass

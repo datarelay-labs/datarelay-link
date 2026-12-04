@@ -10,12 +10,14 @@ Use BoundedThreadingMixIn (or wrap process_request) so the limit is real.
 from __future__ import annotations
 
 import contextlib
+import logging
 import socket
 import threading
 from typing import Iterator, Optional
 
 # The server whose worker thread is running this request (None outside one).
 _current = threading.local()
+_LOG = logging.getLogger(__name__)
 
 # Held requests (long-poll claims) that wait without a request slot are capped
 # separately; above the cap the caller must answer immediately instead.
@@ -78,8 +80,8 @@ class BoundedThreadingMixIn:
                 cb = getattr(self, "reject_callback", None)
                 if callable(cb):
                     cb(request, client_address)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("bounded server reject callback failed (%s)", type(exc).__name__)
             try:
                 request.close()
             except OSError:
@@ -105,13 +107,13 @@ class BoundedThreadingMixIn:
                     finally:
                         try:
                             self.shutdown_request(sock)
-                        except Exception:
-                            pass
+                        except OSError as exc:
+                            _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
                 else:
                     try:
                         self.shutdown_request(sock)
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
             finally:
                 _current.server = None
                 self._slot_sem.release()
