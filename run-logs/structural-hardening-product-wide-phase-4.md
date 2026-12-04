@@ -29,6 +29,7 @@ The two waivers are distinct and unchanged:
 - `tests/test-orphan-suite-coverage.sh`: passed (430 top-level and 68 Windows candidates); the retro diagnostic regression is registered in Fast PR.
 - `scripts/verify-sha256sums.sh`: passed after refreshing tracked hashes.
 - Fresh `bash tests/run-fast-pr.sh` on `2055a6d9...`: **FAILED** on one timing assertion in `tests/test-mcp-bridge-held-claim.py::test_claim_with_wait_ms_returns_as_soon_as_a_job_is_queued` (2.13 seconds versus a 1.0-second bound). The focused test then passed all 6 cases in 11.668 seconds with the approved local loopback fixture. An unsandboxed focused rerun failed at fixture setup with `PermissionError: [Errno 1] Operation not permitted`; it is not a product result. The full gate is therefore retained as FAILED, not converted to PASS on the focused rerun.
+- Fresh `bash tests/run-fast-pr.sh` on exact pushed HEAD `77ff33aa8bb4a9282d1c89601d935c2b82402a2d`: **PASS** (`FAST_PR=PASS`). The held-claim timing case passed in the full run (11.580 seconds for all six bridge tests). This exact-head full confirmation supersedes the earlier transient gate failure for final gate status; the earlier run and focused diagnostic remain recorded above.
 - The Fast PR host-guarded tests explicitly skipped (including Apple Silicon-only coverage); they are not passed. Actual ChatGPT/Claude user-interface E2E and the owner's Full User E2E were not run. No claim of E2E PASS is made.
 
 ## Phase exit
