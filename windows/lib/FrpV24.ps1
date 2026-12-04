@@ -384,6 +384,29 @@ function Save-FrpV24ManagedRequestReceipts {
     Move-Item -LiteralPath $tmp -Destination $path -Force
     Restrict-FrpFileAcl -Path $path
 }
+function Set-FrpV24ManagedReceiptState {
+    param($Store, [string]$Id, [AllowNull()][object]$ExpectedStatus,
+          [string]$Status, [string]$Reason, $Epoch, [string]$DesiredHash, $AckedAt)
+    $exists = $Store.Contains($Id)
+    $current = if ($exists) { [string]$Store[$Id].status } else { $null }
+    if ($current -cne $ExpectedStatus) {
+        throw 'ERROR: managed Remote Service receipt changed during transition'
+    }
+    $allowed = if (-not $exists) {
+        ($Status -ceq 'STARTED' -and $Reason -ceq '') -or
+            ($Status -ceq 'FAILED' -and $Reason -ceq 'CANCELLED')
+    } elseif ($current -ceq 'STARTED') {
+        $Status -cin @('APPLIED','FAILED')
+    } else {
+        # Replays may report a terminal receipt, but can never change it.
+        $Status -ceq $current -and $Reason -ceq [string]$Store[$Id].reason
+    }
+    if (-not $allowed) { throw 'ERROR: illegal managed Remote Service receipt transition' }
+    if ($exists -and $current -cne 'STARTED') { return $false }
+    $Store[$Id] = [ordered]@{ status=$Status; reason=$Reason; epoch=$Epoch;
+        desired_hash=$DesiredHash; acked_at=$AckedAt }
+    return $true
+}
 # Requests arrive as hashtables from the verified lifecycle response; tests and
 # other callers may pass objects. Read both shapes the same way.
 function Get-FrpV24ManagedFieldNames {
@@ -601,7 +624,8 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
             $current = Get-FrpV24RemoteRecord -Name $name
             $currentDef = ConvertTo-FrpV24ManagedDefinition -Record $current
             $queuedDelete = (@(Get-FrpV24PendingDeletes | Where-Object { [string]$_ -ieq $name }).Count -gt 0)
-            $store[$rid] = [ordered]@{ status = 'STARTED'; reason = ''; epoch = $receiptEpoch; desired_hash = $digest; acked_at = $null }
+            [void](Set-FrpV24ManagedReceiptState -Store $store -Id $rid -ExpectedStatus $null `
+                -Status 'STARTED' -Reason '' -Epoch $receiptEpoch -DesiredHash $digest -AckedAt $null)
             Save-FrpV24ManagedRequestReceipts -Store $store
             $status = 'FAILED'; $reason = 'CONFLICT'
             if ((Test-FrpV24ManagedDefinitionEqual -Current $currentDef -Expected (Get-FrpV24ManagedField $request 'expected')) -and -not $queuedDelete) {
@@ -636,7 +660,9 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
                 }
             }
         }
-        $store[$rid] = [ordered]@{ status = $status; reason = $reason; epoch = $receiptEpoch; desired_hash = $digest; acked_at = $ackedAt }
+        $expectedStatus = if ($store.Contains($rid)) { [string]$store[$rid].status } else { $null }
+        [void](Set-FrpV24ManagedReceiptState -Store $store -Id $rid -ExpectedStatus $expectedStatus `
+            -Status $status -Reason $reason -Epoch $receiptEpoch -DesiredHash $digest -AckedAt $ackedAt)
         Save-FrpV24ManagedRequestReceipts -Store $store
         $receiptResult = [ordered]@{ id = $rid; status = $status; reason = $reason }
         if ($receiptEpoch -is [string] -and $receiptEpoch) { $receiptResult['epoch'] = $receiptEpoch }

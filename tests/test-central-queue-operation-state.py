@@ -254,6 +254,21 @@ class CentralQueueOperationState(unittest.TestCase):
         self.assertEqual(tuple(self._row(second["id"])), ("FAILED", "RESTORED"))
         self.assertEqual(self._config_state(), before)
 
+    def test_failed_restore_rolls_back_epoch_and_request_retirement(self):
+        queued = self._queue("restore-failure", "https")
+        backup = self.server.backup(os.path.join(self._tmp.name, "restore-failure.tar"))
+        epoch = v24.current_server_epoch(self.server)
+        before = self._config_state()
+        os.environ["DRLINK_FAULT_RESTORE"] = "1"
+        try:
+            with self.assertRaisesRegex(ControlPlaneError, "previous control-plane state was restored"):
+                self.server.restore(backup)
+        finally:
+            os.environ.pop("DRLINK_FAULT_RESTORE", None)
+        self.assertEqual(v24.current_server_epoch(self.server), epoch)
+        self.assertEqual(tuple(self._row(queued["id"])), ("PENDING", ""))
+        self.assertEqual(self._config_state(), before)
+
     def test_restore_fences_activation_pending_requests_from_later_promotion(self):
         rid = self._insert(1, "gone", "FAILED", "ACTIVATION_PENDING", operation="delete")
         backup = self.server.backup(os.path.join(self._tmp.name, "pending.tar"))
@@ -317,8 +332,9 @@ class TransitionWriter(unittest.TestCase):
 
     def test_legal_edge_updates_exactly_one_row(self):
         import drlink_transitions as t
-        t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
-                     frm="PENDING", to="FAILED", reason="CONFLICT")
+        with self.server.batch():
+            t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
+                         frm="PENDING", to="FAILED", reason="CONFLICT")
         row = self.server.conn.execute(
             "SELECT status, reason FROM managed_remote_service_requests WHERE id=?", (OLD_ID % 1,)).fetchone()
         self.assertEqual(tuple(row), ("FAILED", "CONFLICT"))
@@ -334,11 +350,32 @@ class TransitionWriter(unittest.TestCase):
 
     def test_lost_race_is_an_error_not_a_silent_no_op(self):
         import drlink_transitions as t
-        t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
-                     frm="PENDING", to="FAILED", reason="CANCELLED")
-        with self.assertRaises(t.TransitionLost):
+        with self.server.batch():
             t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
-                         frm="PENDING", to="APPLIED")
+                         frm="PENDING", to="FAILED", reason="CANCELLED")
+        with self.server.batch():
+            with self.assertRaises(t.TransitionLost):
+                t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
+                             frm="PENDING", to="APPLIED")
+
+    def test_transition_requires_caller_owned_transaction(self):
+        import drlink_transitions as t
+        with self.assertRaisesRegex(t.IllegalTransition, "write transaction"):
+            t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
+                         frm="PENDING", to="FAILED", reason="CANCELLED")
+        self.assertEqual(tuple(self.server.conn.execute(
+            "SELECT status,reason FROM managed_remote_service_requests WHERE id=?", (OLD_ID % 1,)).fetchone()),
+            ("PENDING", ""))
+
+    def test_expected_reason_is_part_of_transition_compare_and_swap(self):
+        import drlink_transitions as t
+        with self.server.batch():
+            t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
+                         frm="PENDING", to="FAILED", reason="SUPERSEDED")
+        with self.server.batch():
+            with self.assertRaises(t.TransitionLost):
+                t.transition(self.server.conn, "managed_remote_service_requests", OLD_ID % 1,
+                             frm="FAILED", frm_reason="ACTIVATION_PENDING", to="APPLIED")
 
 
 if __name__ == "__main__":

@@ -208,6 +208,30 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertIsNone(self.agent.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name='stale-ref'").fetchone())
 
+    def test_reference_edit_at_publication_boundary_blocks_stale_request(self):
+        v24.queue_managed_remote_service(self.server, MACHINE, 'publication-stale-ref',
+            destination='this-host', service='https', enabled=True)
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)['remote_service_requests']
+        original = v24.managed_request_reference_versions
+        changed = False
+
+        def edit_reference_before_revalidation(plane, client_id, desired):
+            nonlocal changed
+            if plane is self.server and not changed:
+                changed = True
+                plane.conn.execute(
+                    "UPDATE service_objects SET row_version=row_version+1 WHERE name='https'")
+                plane.conn.commit()
+            return original(plane, client_id, desired)
+
+        with mock.patch.object(v24, 'managed_request_reference_versions',
+                               side_effect=edit_reference_before_revalidation):
+            result = v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)
+        self.assertTrue(changed, 'publication must re-read reference identity/version')
+        self.assertEqual((result['results'][0]['status'], result['results'][0]['reason']),
+                         ('FAILED', 'APPLY_FAILED'))
+        self.assertIsNone(self._server_pub('publication-stale-ref'))
+
     def test_server_managed_remote_service_create_edit_delete(self):
         queued = v24.queue_managed_remote_service(
             self.server, MACHINE, 'central-https', destination='this-host',
@@ -734,6 +758,21 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertEqual(int(after["released"] or 0), 0)
         self.assertEqual(int(after["target_port"]), 22)
         self.assertEqual(int(after["public_port"]), prior_port)
+
+    def test_direct_delete_runtime_deactivation_failure_is_reported_after_saved_delete(self):
+        self._create("svc-deactivate")
+        import drlink_v24_runtime as runtime
+        with mock.patch.object(runtime, "apply_agent_runtime",
+                               return_value={"ok": False, "error": "injected stop failure"}):
+            with self.assertRaisesRegex(ControlPlaneError, "deactivation could not be verified"):
+                v24.unset_remote_service_agent(
+                    self.agent, "svc-deactivate", root=self.agent_tmp, server_reachable=True
+                )
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name='svc-deactivate'"
+        ).fetchone())
+        published = self._server_pub("svc-deactivate")
+        self.assertTrue(published is None or int(published["released"] or 0) == 1)
 
     def test_bundle_update_activation_failure_restores_prior_server(self):
         created = self._create("svc")

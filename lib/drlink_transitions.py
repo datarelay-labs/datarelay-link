@@ -54,6 +54,8 @@ def transition(conn: sqlite3.Connection, table: str, row_id: str, *, frm: str, t
                reason: str = "", frm_reason: Optional[str] = None,
                client_id: Optional[str] = None, completed_at: Optional[str] = None) -> None:
     """Move one row from `frm` to `to`; raise unless exactly that row was in `frm`."""
+    if not conn.in_transaction:
+        raise IllegalTransition("State transition requires a caller-owned write transaction.")
     if table not in EDGES:
         raise IllegalTransition("No transition table is registered for %s." % table)
     if (not is_legal(table, frm, frm_reason, to)

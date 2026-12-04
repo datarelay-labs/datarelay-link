@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_mgmt_sync as mgmt
 
 MACHINE = "aabbccddeeff00112233445566778899"
 HOST = "branch-gateway"
@@ -56,6 +57,33 @@ class ServerEpochProtocol(unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0].get("epoch"), v24.current_server_epoch(self.server))
         self.assertTrue(delivered[0]["epoch"])
+
+    def test_publication_boundary_revalidates_epoch_and_reference_versions(self):
+        queued = self._queue()
+        request = v24.deliver_pending_remote_service_requests(self.server, MACHINE)[0]
+        from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+        desired = request["desired"]
+        target = resolve_authoritative_remote_target(
+            self.server, destination=desired["destination"], owner_client_id=MACHINE,
+            service_name=desired["service"])
+        context = {"id": queued["id"], "epoch": request["epoch"]}
+        self.assertEqual(mgmt._validate_managed_publication(
+            self.server, MACHINE, "central-https", "set", context,
+            target=target, enabled=True), queued["id"])
+
+        self.server.conn.execute(
+            "UPDATE service_objects SET row_version=row_version+1 WHERE name='https'")
+        self.server.conn.commit()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "dependency changed"):
+            mgmt._validate_managed_publication(
+                self.server, MACHINE, "central-https", "set", context,
+                target=target, enabled=True)
+
+        v24.rotate_server_epoch(self.server)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "old Server epoch"):
+            mgmt._validate_managed_publication(
+                self.server, MACHINE, "central-https", "set", context,
+                target=target, enabled=True)
 
     def test_epoch_is_stable_until_a_restore_rotates_it(self):
         first = v24.current_server_epoch(self.server)

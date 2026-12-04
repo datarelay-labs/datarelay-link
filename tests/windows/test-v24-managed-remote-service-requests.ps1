@@ -54,6 +54,19 @@ try {
         Assert-FrpTrue $threw $Label
     }
 
+    # Step 3 common transition contract: expected-state CAS and the same receipt edges as Linux.
+    $transitionStore = [ordered]@{}
+    Set-FrpV24ManagedReceiptState -Store $transitionStore -Id 'rsreq_00000000000000e1' `
+        -ExpectedStatus $null -Status 'STARTED' -Reason '' -Epoch 'epoch-one' -DesiredHash 'digest' -AckedAt $null | Out-Null
+    Expect-Throw { Set-FrpV24ManagedReceiptState -Store $transitionStore -Id 'rsreq_00000000000000e1' `
+        -ExpectedStatus 'FAILED' -Status 'APPLIED' -Reason '' -Epoch 'epoch-one' -DesiredHash 'digest' -AckedAt $null } 'stale expected state rejected'
+    Expect-Throw { Set-FrpV24ManagedReceiptState -Store $transitionStore -Id 'rsreq_00000000000000e1' `
+        -ExpectedStatus 'STARTED' -Status 'PENDING' -Reason '' -Epoch 'epoch-one' -DesiredHash 'digest' -AckedAt $null } 'illegal receipt edge rejected'
+    Set-FrpV24ManagedReceiptState -Store $transitionStore -Id 'rsreq_00000000000000e1' `
+        -ExpectedStatus 'STARTED' -Status 'APPLIED' -Reason '' -Epoch 'epoch-one' -DesiredHash 'digest' -AckedAt $null | Out-Null
+    Expect-Throw { Set-FrpV24ManagedReceiptState -Store $transitionStore -Id 'rsreq_00000000000000e1' `
+        -ExpectedStatus 'APPLIED' -Status 'FAILED' -Reason 'APPLY_FAILED' -Epoch 'epoch-one' -DesiredHash 'digest' -AckedAt $null } 'terminal receipt cannot change'
+
     # 1. create (expected null): applied through the ordinary set operation, server required.
     $d = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true}
     $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000001' 'set' 'web' $d $null))
