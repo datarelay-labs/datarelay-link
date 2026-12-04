@@ -315,6 +315,8 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 
 ## Initial Phase 6 receipts
 
+- MHJ synchronous Managed Host Agent baseline on current source HEAD `4b94ab30befa8e0be51f0c20008ac1d991a54912`: isolated local `/bin/sh` processes via `drlink_ai_agent.exec_command(..., timeout=30)` completed 10s and 29s commands in 10,007ms and 29,007ms; 31s and 60s commands both returned TIMEOUT at 30,012ms and 30,004ms with exit `-9`. No network or installed host used. This confirms the current bounded synchronous behavior; async capability work remains open.
+
 - `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py`: PASS, 35/35, 79.963s; included real loopback nginx frontend fixture. First normal sandbox attempt had 3 socket-permission errors; rerun through ordinary scoped approval (explicitly authorized loopback fixtures) passed. No host nginx service/config was used.
 - A11 RED: `python3 tests/test-v24-restore-client-inventory.py` failed 7/17 due to undefined `transitions` in restore reconciliation/rollback. After importing in the consuming restore scope: PASS 17/17.
 - A12 RED: `python3 tests/test-v24-managed-host-retirement.py` errored 10/12 due to undefined `assert_unreferenced`. Importing the shared guard exposed A14's incorrect self-owned dependency classification.
