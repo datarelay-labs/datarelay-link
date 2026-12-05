@@ -37,10 +37,21 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
         else:
             raise PackageError("refusing to overwrite an existing test object")
         with path.open("rb") as stream:
-            client.put_object(Bucket=bucket, Key=key, Body=stream,
-                              ContentType="application/json" if relative == "manifest.json"
-                              else "application/octet-stream",
-                              CacheControl="public, max-age=31536000, immutable")
+            try:
+                # HEAD gives a clear error for existing keys; the atomic
+                # condition closes the race between that check and PUT.
+                client.put_object(
+                    Bucket=bucket, Key=key, Body=stream,
+                    ContentType="application/json" if relative == "manifest.json"
+                    else "application/octet-stream",
+                    CacheControl="public, max-age=31536000, immutable",
+                    IfNoneMatch="*",
+                )
+            except Exception as exc:
+                code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+                if code in ("412", "PreconditionFailed", "409", "ConditionalRequestConflict"):
+                    raise PackageError("refusing to overwrite an existing test object") from exc
+                raise
         uploaded.append(key)
     return uploaded
 

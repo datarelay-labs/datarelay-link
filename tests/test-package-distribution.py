@@ -149,17 +149,28 @@ class PackageDistributionTests(unittest.TestCase):
         class MissingKey(Exception):
             response = {"Error": {"Code": "404"}}
 
+        class PreconditionFailed(Exception):
+            response = {"Error": {"Code": "412"}}
+
         class FakeS3:
             def __init__(inner):
                 inner.objects = {}
+                inner.race_once = False
 
             def head_object(inner, *, Bucket, Key):
                 if Key not in inner.objects:
+                    if inner.race_once:
+                        inner.race_once = False
+                        inner.objects[Key] = b"concurrent writer's object"
                     raise MissingKey()
                 return {"ContentLength": len(inner.objects[Key])}
 
-            def put_object(inner, *, Bucket, Key, Body, ContentType, CacheControl):
+            def put_object(inner, *, Bucket, Key, Body, ContentType, CacheControl,
+                           IfNoneMatch):
                 assert CacheControl.endswith("immutable")
+                assert IfNoneMatch == "*"
+                if Key in inner.objects:
+                    raise PreconditionFailed()
                 inner.objects[Key] = Body.read()
 
         fake = FakeS3()
@@ -173,6 +184,13 @@ class PackageDistributionTests(unittest.TestCase):
             r2_test_upload.upload_manifest_objects(
                 fake, "datarelay-link", self.root, self.manifest, manifest_path)
         self.assertEqual(2, len(fake.objects))
+
+        racing = FakeS3()
+        racing.race_once = True
+        with self.assertRaisesRegex(pkg.PackageError, "overwrite"):
+            r2_test_upload.upload_manifest_objects(
+                racing, "datarelay-link", self.root, self.manifest, manifest_path)
+        self.assertEqual(b"concurrent writer's object", next(iter(racing.objects.values())))
 
 
 if __name__ == "__main__":
