@@ -101,7 +101,7 @@ TRANSITION_COLUMNS = {
     "ai_jobs": frozenset({
         "updated_at", "result_json", "claim_token", "attempt_id", "claimed_at",
         "queue_ms", "run_ms", "total_ms", "output_size", "output_sha256",
-        "output_stage_name", "output_state", "output_expires_at",
+        "output_stage_name", "output_state", "output_expires_at", "output_cleanup_pending",
     }),
     "ai_oauth_pending": frozenset({"decision_at", "code_plain", "principal_id"}),
     "runtime_generations": frozenset({

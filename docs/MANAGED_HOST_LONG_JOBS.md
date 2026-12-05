@@ -63,11 +63,13 @@ stage or records `output_lost`. A malformed, truncated or digest-mismatched spoo
 error and is never replaced with the shortened SQLite summary.
 
 Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
-expires after seven days. A result rejected by a size/capacity bound or expired by retention is
+expires after seven days by default. `DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS` may set a retention
+from 60 seconds through one year; malformed or out-of-range values are rejected. A result rejected by a size/capacity bound or expired by retention is
 recorded as `output_expired`; it is never silently truncated. Orphan stage files are swept at
 startup, at most once per minute during claims, and from the Bridge's existing periodic job sweep,
-with a ten-minute age threshold and a 128-entry work limit per pass. `ControlPlane.ai_job_spool_status()` reports durable result counts
-and available bytes by state; cleanup and expiry counts are logged without output contents.
+with a ten-minute age threshold and a 128-entry work limit per pass. `ControlPlane.ai_job_spool_status()` reports durable result counts,
+available bytes by state and the cumulative files-removed counter; cleanup and expiry counts are
+logged without output contents.
 
 ## Server concurrency bounds
 

@@ -440,6 +440,38 @@ class AiJobSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
             self.plane.consume_ai_job_result(job_id)
 
+    def test_legacy_done_rows_migrate_to_verified_spool_or_explicit_loss(self):
+        for keep_spool in (True, False):
+            with self.subTest(keep_spool=keep_spool):
+                job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+                claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+                expected = {"stdout": "legacy full result", "content_b64": "c2VjcmV0"}
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, expected,
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+                path = self.plane._ai_job_spool_path(job_id)
+                if not keep_spool:
+                    path.unlink()
+                self.plane.conn.execute(
+                    "UPDATE ai_jobs SET output_size=NULL,output_sha256=NULL,"
+                    "output_stage_name=NULL,output_state=NULL,output_expires_at=NULL WHERE id=?",
+                    (job_id,),
+                )
+                self.plane.commit_if_autonomous()
+                migrated = ControlPlane(self.server_tmp)
+                try:
+                    row = migrated.get_ai_job(job_id)
+                    if keep_spool:
+                        self.assertEqual(row["output_state"], "available")
+                        self.assertEqual(migrated.consume_ai_job_result(job_id), expected)
+                    else:
+                        self.assertEqual(row["output_state"], "output_lost")
+                        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+                            migrated.consume_ai_job_result(job_id)
+                finally:
+                    migrated.close()
+
     def test_spool_sweeper_removes_only_stale_unreferenced_stage_files(self):
         spool = self.plane._ai_job_spool_dir()
         spool.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -452,6 +484,7 @@ class AiJobSafetyTests(unittest.TestCase):
         self.assertEqual(result["removed"], 1)
         self.assertFalse(stale.exists())
         self.assertTrue(fresh.exists())
+        self.assertEqual(self.plane.ai_job_spool_status()["cleanup"]["files_removed"], 1)
 
     def test_result_size_limit_is_explicit_and_status_counted(self):
         import drlink_control_plane as cp
@@ -497,11 +530,50 @@ class AiJobSafetyTests(unittest.TestCase):
             "UPDATE ai_jobs SET output_expires_at=? WHERE id=?", (past, first)
         )
         self.plane.commit_if_autonomous()
-        self.plane.sweep_ai_job_result_spools()
+        with mock.patch("os.unlink", side_effect=PermissionError("injected spool cleanup denial")):
+            cleanup = self.plane.sweep_ai_job_result_spools()
+        self.assertGreaterEqual(cleanup["deferred"], 1)
         self.assertEqual(self.plane.get_ai_job(first)["output_state"], "output_expired")
+        self.assertEqual(self.plane.get_ai_job(first)["output_cleanup_pending"], 1)
+        self.assertTrue(self.plane._ai_job_spool_path(first).exists())
+        self.plane.sweep_ai_job_result_spools()
+        self.assertEqual(self.plane.get_ai_job(first)["output_cleanup_pending"], 0)
         self.assertFalse(self.plane._ai_job_spool_path(first).exists())
         with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
             self.plane.consume_ai_job_result(first)
+
+    def test_concurrent_completions_cannot_exceed_published_spool_cap(self):
+        import concurrent.futures
+        import drlink_control_plane as cp
+
+        payload = {"stdout": "bounded"}
+        payload_size = len(json.dumps(payload, sort_keys=True).encode("utf-8"))
+        work = []
+        for _ in range(4):
+            job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+            claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+            work.append((job_id, claimed["claim_token"], claimed["attempt_id"]))
+
+        def finish(item):
+            job_id, token, attempt = item
+            other = ControlPlane(self.server_tmp)
+            try:
+                other.complete_ai_job(
+                    job_id, MACHINE_A, payload,
+                    claim_token=token, attempt_id=attempt,
+                )
+                return other.get_ai_job(job_id)["output_state"]
+            finally:
+                other.close()
+
+        with mock.patch.object(cp, "AI_JOB_SPOOL_TOTAL_MAX_BYTES", payload_size + 1):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                states = list(pool.map(finish, work))
+        self.assertEqual(states.count("available"), 1)
+        self.assertEqual(states.count("output_expired"), 3)
+        status = self.plane.ai_job_spool_status()
+        self.assertEqual(status["available"]["jobs"], 1)
+        self.assertLessEqual(status["available"]["bytes"], payload_size + 1)
 
     def test_corrupt_json_with_matching_digest_is_explicit(self):
         import hashlib
@@ -531,6 +603,19 @@ class AiJobSafetyTests(unittest.TestCase):
         alias.symlink_to(outside, target_is_directory=True)
         with self.assertRaisesRegex(ControlPlaneError, "contains a symlink"):
             self.plane._check_spool_path_components(alias / "nested")
+
+    def test_spool_retention_setting_is_bounded_and_configurable(self):
+        import drlink_control_plane as cp
+
+        self.assertEqual(cp.ai_job_spool_retention_seconds(), 7 * 24 * 60 * 60)
+        with mock.patch.dict(os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "7200"}):
+            self.assertEqual(cp.ai_job_spool_retention_seconds(), 7200)
+        for value in ("0", "-1", "abc", str(366 * 24 * 60 * 60)):
+            with self.subTest(value=value), mock.patch.dict(
+                os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": value}
+            ):
+                with self.assertRaises(ControlPlaneError):
+                    cp.ai_job_spool_retention_seconds()
 
     def test_kill9_spool_crash_matrix_and_restart_recovery(self):
         if os.name != "posix":

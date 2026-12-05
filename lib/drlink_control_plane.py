@@ -55,6 +55,23 @@ AI_JOB_SPOOL_RESULT_MAX_BYTES = 4 * 1024 * 1024
 AI_JOB_SPOOL_TOTAL_MAX_BYTES = 1024 * 1024 * 1024
 AI_JOB_SPOOL_MAX_FILES = 4096
 AI_JOB_SPOOL_RETENTION_SECONDS = 7 * 24 * 60 * 60
+AI_JOB_SPOOL_RETENTION_MIN_SECONDS = 60
+AI_JOB_SPOOL_RETENTION_MAX_SECONDS = 365 * 24 * 60 * 60
+
+
+def ai_job_spool_retention_seconds() -> int:
+    raw = os.environ.get("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", "").strip()
+    if not raw:
+        return AI_JOB_SPOOL_RETENTION_SECONDS
+    if not raw.isdecimal():
+        raise ControlPlaneError("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be an integer")
+    value = int(raw)
+    if not AI_JOB_SPOOL_RETENTION_MIN_SECONDS <= value <= AI_JOB_SPOOL_RETENTION_MAX_SECONDS:
+        raise ControlPlaneError(
+            "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be between %d and %d"
+            % (AI_JOB_SPOOL_RETENTION_MIN_SECONDS, AI_JOB_SPOOL_RETENTION_MAX_SECONDS)
+        )
+    return value
 
 #: Newest rollback snapshots kept in ``revision_snapshots`` (OBS-P005). The
 #: ledger (``config_revisions``) and audit trail are never pruned.
@@ -6457,7 +6474,40 @@ class ControlPlane:
             "FROM ai_jobs WHERE status='done' AND output_size IS NOT NULL "
             "AND COALESCE(output_state,'') NOT IN ('consumed','output_lost','output_expired')"
         ))
-        repaired = lost = 0
+        legacy_rows = list(self.conn.execute(
+            "SELECT id,updated_at FROM ai_jobs WHERE status='done' "
+            "AND output_size IS NULL AND COALESCE(output_state,'')=''"
+        ))
+        repaired = lost = legacy_recovered = 0
+        for row in legacy_rows:
+            final = self._ai_job_spool_path(row["id"])
+            state = "output_lost"
+            size = digest = expires_at = None
+            try:
+                raw = self._read_ai_job_spool_file(final)
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    size = len(raw)
+                    digest = hashlib.sha256(raw).hexdigest()
+                    updated = _parse_ai_job_ts(str(row["updated_at"] or ""))
+                    expires = (updated or datetime.now(timezone.utc)) + timedelta(
+                        seconds=ai_job_spool_retention_seconds()
+                    )
+                    expires_at = expires.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    state = "available" if expires > datetime.now(timezone.utc) else "output_expired"
+            except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError):
+                state = "output_lost"
+            with self.batch():
+                marked = self.conn.execute(
+                    "UPDATE ai_jobs SET output_size=?,output_sha256=?,output_stage_name=NULL,"
+                    "output_state=?,output_expires_at=?,output_cleanup_pending=? "
+                    "WHERE id=? AND status='done' AND output_size IS NULL",
+                    (size, digest, state, expires_at, 1 if state == "output_expired" else 0, row["id"]),
+                )
+            if marked.rowcount == 1 and state == "available":
+                legacy_recovered += 1
+            if marked.rowcount == 1 and state == "output_expired":
+                logging.getLogger(__name__).info("AI_RESULT_SPOOL_LEGACY_EXPIRED")
         for row in rows:
             final = self._ai_job_spool_path(row["id"])
             stage_name = str(row["output_stage_name"] or "")
@@ -6485,7 +6535,7 @@ class ControlPlane:
                     )
                 if marked.rowcount == 1:
                     lost += 1
-        return {"repaired": repaired, "output_lost": lost}
+        return {"repaired": repaired, "output_lost": lost, "legacy_recovered": legacy_recovered}
 
     def sweep_ai_job_result_spools(self, *, max_entries: int = 128, tmp_ttl_seconds: int = 600) -> dict:
         """Remove bounded orphan stages without following links or paths."""
@@ -6506,19 +6556,25 @@ class ControlPlane:
             "AND output_expires_at IS NOT NULL AND output_expires_at <= ? LIMIT ?",
             (utc_now_iso(), max(1, int(max_entries))),
         ))
-        expired_ids = []
+        newly_expired = 0
         if expired_rows:
             with self.batch():
                 for row in expired_rows:
                     updated = self.conn.execute(
-                        "UPDATE ai_jobs SET output_state='output_expired',output_stage_name=NULL "
+                        "UPDATE ai_jobs SET output_state='output_expired',output_cleanup_pending=1 "
                         "WHERE id=? AND output_state='available' AND output_expires_at <= ?",
                         (row["id"], utc_now_iso()),
                     )
-                    if updated.rowcount == 1:
-                        expired_ids.append((str(row["id"]), str(row["output_stage_name"] or "")))
+                    newly_expired += max(0, updated.rowcount)
+        pending_cleanup = list(self.conn.execute(
+            "SELECT id,output_stage_name FROM ai_jobs WHERE output_state='output_expired' "
+            "AND output_cleanup_pending=1 LIMIT ?", (max(1, int(max_entries)),)
+        ))
         removed = deferred = 0
-        for job_id, stage_name in expired_ids:
+        for row in pending_cleanup:
+            job_id = str(row["id"])
+            stage_name = str(row["output_stage_name"] or "")
+            clean = True
             for candidate_name in (self._ai_job_spool_path(job_id).name, stage_name):
                 if not candidate_name or Path(candidate_name).name != candidate_name:
                     continue
@@ -6529,9 +6585,18 @@ class ControlPlane:
                     pass
                 except OSError:
                     deferred += 1
+                    clean = False
+            if clean:
+                with self.batch():
+                    self.conn.execute(
+                        "UPDATE ai_jobs SET output_cleanup_pending=0,output_stage_name=NULL "
+                        "WHERE id=? AND output_state='output_expired' AND output_cleanup_pending=1",
+                        (job_id,),
+                    )
+        work = len(pending_cleanup)
         with os.scandir(str(directory)) as entries:
             for entry in entries:
-                if removed + deferred >= max(1, int(max_entries)):
+                if work >= max(1, int(max_entries)):
                     break
                 if not entry.name.endswith(".tmp") or entry.name in referenced:
                     continue
@@ -6547,15 +6612,25 @@ class ControlPlane:
                     # traverses its target. Other directories/files stay untouched.
                     os.unlink(entry.path)
                     removed += 1
+                    work += 1
                 except FileNotFoundError:
+                    work += 1
                     continue
                 except OSError:
                     deferred += 1
+                    work += 1
         if removed:
             self._fsync_directory(directory)
+            with self.batch():
+                self.conn.execute(
+                    "INSERT INTO system_meta(key,value) VALUES ('ai_job_spool_files_removed',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=CAST(system_meta.value AS INTEGER)+?",
+                    (str(removed), removed),
+                )
         if removed or deferred:
             logging.getLogger(__name__).info(
-                "AI_RESULT_SPOOL_SWEEP removed=%d deferred=%d", removed, deferred
+                "AI_RESULT_SPOOL_SWEEP removed=%d deferred=%d expired_jobs=%d",
+                removed, deferred, newly_expired,
             )
         return {"removed": removed, "deferred": deferred}
 
@@ -6577,10 +6652,17 @@ class ControlPlane:
             "COALESCE(SUM(CASE WHEN output_state='available' THEN output_size ELSE 0 END),0) "
             "FROM ai_jobs WHERE status='done' GROUP BY COALESCE(output_state,'legacy')"
         )
-        return {
+        result = {
             str(row[0]): {"jobs": int(row[1]), "bytes": int(row[2])}
             for row in rows
         }
+        counter = self.conn.execute(
+            "SELECT value FROM system_meta WHERE key='ai_job_spool_files_removed'"
+        ).fetchone()
+        result["cleanup"] = {
+            "files_removed": int(counter[0]) if counter else 0,
+        }
+        return result
 
     def consume_ai_job_result(self, job_id: str) -> Optional[dict]:
         """Return a verified full result; never hide corruption with a summary."""
@@ -6712,7 +6794,7 @@ class ControlPlane:
         else:
             output_stage_name = None
         output_state = "available" if staged is not None else "output_expired"
-        output_expires_at = _ai_job_deadline_iso(now, AI_JOB_SPOOL_RETENTION_SECONDS)
+        output_expires_at = _ai_job_deadline_iso(now, ai_job_spool_retention_seconds())
         try:
             with self.batch():
                 if staged is not None:
@@ -6734,6 +6816,7 @@ class ControlPlane:
                              "output_stage_name": output_stage_name,
                              "output_state": output_state,
                              "output_expires_at": output_expires_at,
+                             "output_cleanup_pending": 0,
                              "total_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)),
                              "run_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)
                                            - int(row["queue_ms"] or 0))})
