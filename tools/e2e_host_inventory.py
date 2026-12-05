@@ -7,6 +7,7 @@ not a grant of authority: select only owner-assigned disposable test fixtures.
 from __future__ import annotations
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,16 @@ def validate(data):
             raise ValueError('test host needs explicit disposable assignment: '+alias)
         if role == 'server':
             if row.get('profile'): raise ValueError('server cannot be an agent profile: '+alias)
+            fields=('server_ip','public_hostname','server_purpose')
+            if any(k in row for k in fields):
+                if not all(isinstance(row.get(k),str) and row[k] for k in fields):
+                    raise ValueError('incomplete server target tuple: '+alias)
+                if row['server_purpose'] != 'functional-performance':
+                    raise ValueError('invalid functional server purpose: '+alias)
+                if str(ipaddress.IPv4Address(row['server_ip'])) != row['server_ip']:
+                    raise ValueError('invalid server IPv4: '+alias)
+                if not SAFE.fullmatch(row['public_hostname']) or '.' not in row['public_hostname']:
+                    raise ValueError('invalid public hostname: '+alias)
             continue
         profile = row.get('profile')
         if not isinstance(profile,str) or not SAFE.fullmatch(profile) or profile in profiles or profile in PROFILE_ALIASES:
@@ -129,8 +140,9 @@ def verify_frozen(root, receipt):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source'])
+    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target'])
     p.add_argument('value',nargs='?'); p.add_argument('--inventory',type=Path)
+    p.add_argument('--server-ip'); p.add_argument('--public-hostname')
     args=p.parse_args()
     try:
         data=load(args.inventory)
@@ -148,6 +160,13 @@ def main():
             roles={'server'} if args.action=='allows-server' else ACTIVE
             if not data or any(h['ssh_alias']==args.value for h in assigned(data,roles)): return 0
             raise ValueError('host not assigned for product mutation: '+str(args.value))
+        elif args.action=='server-target':
+            if data is None:
+                raise ValueError('explicit owner-private server target required')
+            if not any(h['ssh_alias']==args.value and h.get('server_purpose')=='functional-performance'
+                       and h.get('server_ip')==args.server_ip and h.get('public_hostname')==args.public_hostname
+                       for h in assigned(data,{'server'})):
+                raise ValueError('functional server target does not match owner-private assignment')
         elif args.action=='external-source':
             candidates=[h for h in assigned(data,{'agent'}) if h.get('network_scope')=='independent-external']
             if candidates: print(candidates[0]['ssh_alias'])

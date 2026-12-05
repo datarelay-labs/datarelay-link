@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release-gate targets must be explicit and must not fall back to historical .113.
+# Release-gate targets must be explicit, owner-assigned and identity-consistent.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/require-release-target.sh
@@ -26,6 +26,10 @@ if grep -q '129\.225\.184\.60' "$ROOT/tests/lib/require-release-target.sh"; then
   fail "require-release-target.sh commits the live release address"
 fi
 
+FIXTURE_HOME="$(mktemp -d)"
+trap 'rm -rf "$FIXTURE_HOME"' EXIT
+export HOME="$FIXTURE_HOME"
+unset DRLINK_E2E_HOST_INVENTORY
 unset FRP_E2E_SERVER_IP FRP_E2E_PUBLIC_HOSTNAME FRP_E2E_SERVER_ALIAS
 if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
   fail "empty target was accepted"
@@ -58,6 +62,7 @@ if [ "$1" != "ahostsv4" ]; then
   exit 2
 fi
 case "$2" in
+  xyz.example.test) printf '%s\n' "221.139.249.113 STREAM xyz.example.test" ;;
   match.example.test) printf '%s\n' "203.0.113.10 STREAM match.example.test" ;;
   mismatch.example.test) printf '%s\n' "198.51.100.20 STREAM mismatch.example.test" ;;
   *) exit 2 ;;
@@ -74,6 +79,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 case "$alias_name" in
+  frp-e2e-server) printf '%s\n' "hostname 221.139.249.113" ;;
   frp-release-example) printf '%s\n' "hostname match.example.test" ;;
   frp-mismatch-alias) printf '%s\n' "hostname 198.51.100.21" ;;
   *) exit 1 ;;
@@ -99,6 +105,35 @@ grep -q 'FRP_E2E_SERVER_ALIAS' /tmp/release-target.err || fail "alias mismatch e
 
 export FRP_E2E_SERVER_ALIAS=frp-release-example
 frp_require_release_target || fail "matching alias/hostname/IP rejected"
+
+# The explicitly reassigned functional server is valid only for the exact
+# owner-private tuple. Test with mocked DNS/ssh -G; no host is contacted.
+export FRP_E2E_SERVER_IP=221.139.249.113
+export FRP_E2E_PUBLIC_HOSTNAME=xyz.example.test
+export FRP_E2E_SERVER_ALIAS=frp-e2e-server
+export DRLINK_E2E_HOST_INVENTORY="$FIXTURE_HOME/hosts.json"
+cat >"$DRLINK_E2E_HOST_INVENTORY" <<'JSON'
+{"version":1,"hosts":[{"ssh_alias":"frp-e2e-server","role":"server","disposable":true,"server_purpose":"functional-performance","server_ip":"221.139.249.113","public_hostname":"xyz.example.test"}]}
+JSON
+chmod 600 "$DRLINK_E2E_HOST_INVENTORY"
+frp_require_release_target || fail "explicitly reassigned functional server rejected"
+echo "PASS OWNER_ASSIGNED_FUNCTIONAL_SERVER"
+export FRP_E2E_PUBLIC_HOSTNAME=221.139.249.113
+if frp_require_release_target; then fail "unassigned public hostname accepted"; fi
+export FRP_E2E_PUBLIC_HOSTNAME=xyz.example.test
+export FRP_E2E_SERVER_IP=221.139.249.112
+if frp_require_release_target; then fail "retired .112 accepted"; fi
+export FRP_E2E_SERVER_IP=221.139.249.113
+chmod 644 "$DRLINK_E2E_HOST_INVENTORY"
+if frp_require_release_target; then fail "non-private inventory accepted"; fi
+chmod 600 "$DRLINK_E2E_HOST_INVENTORY"
+# An otherwise matching tuple is insufficient if the registry protects the host.
+cat >"$DRLINK_E2E_HOST_INVENTORY" <<'JSON'
+{"version":1,"hosts":[{"ssh_alias":"frp-e2e-server","role":"reserved","disposable":false,"reason":"protected test fixture","server_purpose":"functional-performance","server_ip":"221.139.249.113","public_hostname":"xyz.example.test"}]}
+JSON
+if frp_require_release_target; then fail "protected server accepted"; fi
+unset DRLINK_E2E_HOST_INVENTORY
+
 
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
 import sys
