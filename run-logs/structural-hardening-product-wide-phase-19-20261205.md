@@ -25,3 +25,15 @@
 ## Next action
 
 Finish the remaining F-014 spool invariants and fault-injection tests, then proceed to F-012 and F-015 per the newest owner order. Keep exact residual IDs in the ledger; regenerate derived artifacts and verify exact-head CI after source changes. No merge, deployment, production, stable package publication, or release.
+
+## F-014 bounds and retention follow-up (working tree based on `fa7edddb5d221c772e339d2c535151da95d5658e`)
+
+- Added persisted seven-day result expiry, 4 MiB/result, 1 GiB total and 4,096 available-result caps. Capacity is checked under the same SQLite writer transaction as `done`; overflow completes the job with explicit `output_expired` state and does not publish partial output. Spool status returns counts/available bytes by durable state; expiry/rejection and removal counts are logged without result contents.
+- Added per-minute sweep invocation from claims and the Bridge's existing periodic job sweep, expiry cleanup and bounded stale temporary cleanup. Added component-wise symlink rejection and no-follow bounded spool reads. Documented limits and expiry in `docs/MANAGED_HOST_LONG_JOBS.md`.
+- RED/GREEN: latest `python3 tests/test-v24-ai-job-safety.py` — PASS 23/23, 30.473s. The standalone POSIX `-k kill9` case passed six actual child-process SIGKILL points: before/during stage write, after stage before CAS, after CAS before replace, after replace, and during consume unlink. Restart verified valid output roll-forward or explicit `output_lost`; orphan stages were removed after the test aged them beyond TTL. Bounds cases cover size/total cap and status counts, expiry and expiry-before-consume, matching-digest invalid JSON and symlink ancestor rejection. `python3 tests/test-mcp-managed-host-jobs.py -k sweeper` — PASS 5/5, 42.390s. `py_compile` passed for changed Python; adjacent schema/transition suites and S1–S7 lint passed (schema once 8/8, JSON1 independence 5/5, transition contract 2/2; structure lint S1–S7=0).
+- Exact source push/CI for this follow-up is pending. The preceding pushed commit `fa7edddb5d221c772e339d2c535151da95d5658e` had exact artifact closure PASS; do not transfer that receipt to the current follow-up code.
+
+### F-014 exact residual IDs
+
+- `F-014`: PARTIAL. The six-point kill-9 matrix is now PASS on the current local source. Still open: verify migration/recovery for legacy done rows; multi-writer transient-stage capacity race; concurrent expiry/consume and periodic sweeper crash; durable audit counters for output expiry/rejection and orphan deletion; load evidence for the 1 GiB/4,096 bounds. These are not PASS by code inspection.
+- All other structural/roadmap residual IDs remain as listed above and in the ledger; next by owner order is F-014 completion, then F-012/F-015.

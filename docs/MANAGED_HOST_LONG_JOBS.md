@@ -54,6 +54,21 @@ proven; it never guesses).
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.
 
+## Control Plane result spool
+
+The full terminal result is kept outside SQLite with size and SHA-256 metadata bound to the
+`running` → `done` compare-and-set. A bounded result spool is private to the Control Plane
+(directory mode 0700, files mode 0600); startup recovery verifies and publishes a committed
+stage or records `output_lost`. A malformed, truncated or digest-mismatched spool is an explicit
+error and is never replaced with the shortened SQLite summary.
+
+Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
+expires after seven days. A result rejected by a size/capacity bound or expired by retention is
+recorded as `output_expired`; it is never silently truncated. Orphan stage files are swept at
+startup, at most once per minute during claims, and from the Bridge's existing periodic job sweep,
+with a ten-minute age threshold and a 128-entry work limit per pass. `ControlPlane.ai_job_spool_status()` reports durable result counts
+and available bytes by state; cleanup and expiry counts are logged without output contents.
+
 ## Server concurrency bounds
 
 The Control Plane reserves capacity before dispatch, shared across Bridge workers. The default

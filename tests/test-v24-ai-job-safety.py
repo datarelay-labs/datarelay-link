@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shutil
 import sys
 import tempfile
 import threading
 import time
+import multiprocessing
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,6 +29,74 @@ from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import drlink_mgmt_sync as mgmt  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import frp_mgmt_auth as MGMT  # noqa: E402
+
+
+def _pause_forever(event):
+    event.set()
+    while True:
+        time.sleep(0.05)
+
+
+def _crash_spool_worker(root, job_id, claim_token, attempt_id, fault, event):
+    """Child process used only by the kill -9 spool crash matrix."""
+    import pathlib
+    import drlink_control_plane as cp
+
+    plane = ControlPlane(root)
+    if fault in ("before_write", "during_write"):
+        write = cp.os.write
+        paused = False
+
+        def injected_write(fd, data):
+            nonlocal paused
+            if not paused:
+                paused = True
+                if fault == "during_write":
+                    write(fd, data[:max(1, len(data) // 2)])
+                _pause_forever(event)
+            return write(fd, data)
+
+        cp.os.write = injected_write
+    elif fault == "after_stage":
+        stage = plane._stage_ai_job_result_blob
+
+        def injected_stage(identifier, result):
+            path = stage(identifier, result)
+            _pause_forever(event)
+            return path
+
+        plane._stage_ai_job_result_blob = injected_stage
+    elif fault == "after_cas":
+        cp.os.replace = lambda *_args, **_kwargs: _pause_forever(event)
+    elif fault == "after_replace":
+        replace = cp.os.replace
+
+        def injected_replace(*args, **kwargs):
+            result = replace(*args, **kwargs)
+            _pause_forever(event)
+            return result
+
+        cp.os.replace = injected_replace
+    elif fault == "consume":
+        plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "crash matrix output", "content_b64": "c2VjcmV0"},
+            claim_token=claim_token, attempt_id=attempt_id,
+        )
+        unlink = pathlib.Path.unlink
+
+        def injected_unlink(path, *args, **kwargs):
+            result = unlink(path, *args, **kwargs)
+            if path.suffix == ".json":
+                _pause_forever(event)
+            return result
+
+        pathlib.Path.unlink = injected_unlink
+        plane.consume_ai_job_result(job_id)
+        return
+    plane.complete_ai_job(
+        job_id, MACHINE_A, {"stdout": "crash matrix output", "content_b64": "c2VjcmV0"},
+        claim_token=claim_token, attempt_id=attempt_id,
+    )
 
 MACHINE_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 MACHINE_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -343,6 +413,7 @@ class AiJobSafetyTests(unittest.TestCase):
         stage = self.plane._ai_job_spool_path(job_id).parent / row["output_stage_name"]
         self.assertEqual(row["status"], "done")
         self.assertTrue(stage.is_file())
+        self.assertEqual(stage.stat().st_mode & 0o777, 0o600)
         self.assertEqual(row["output_size"], stage.stat().st_size)
         self.assertEqual(row["output_sha256"], __import__("hashlib").sha256(stage.read_bytes()).hexdigest())
 
@@ -381,6 +452,134 @@ class AiJobSafetyTests(unittest.TestCase):
         self.assertEqual(result["removed"], 1)
         self.assertFalse(stale.exists())
         self.assertTrue(fresh.exists())
+
+    def test_result_size_limit_is_explicit_and_status_counted(self):
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        with mock.patch.object(cp, "AI_JOB_SPOOL_RESULT_MAX_BYTES", 1):
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, {"stdout": "too large"},
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+        job = self.plane.get_ai_job(job_id)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["output_state"], "output_expired")
+        self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
+        self.assertEqual(self.plane.ai_job_spool_status()["output_expired"]["jobs"], 1)
+        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
+            self.plane.consume_ai_job_result(job_id)
+
+    def test_total_spool_cap_and_retention_expire_output_explicitly(self):
+        import drlink_control_plane as cp
+
+        first = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        first_claim = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            first, MACHINE_A, {"stdout": "first"},
+            claim_token=first_claim["claim_token"], attempt_id=first_claim["attempt_id"],
+        )
+        self.assertEqual(self.plane.get_ai_job(first)["output_state"], "available")
+
+        second = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        second_claim = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        with mock.patch.object(cp, "AI_JOB_SPOOL_TOTAL_MAX_BYTES", 1):
+            self.plane.complete_ai_job(
+                second, MACHINE_A, {"stdout": "second"},
+                claim_token=second_claim["claim_token"], attempt_id=second_claim["attempt_id"],
+            )
+        self.assertEqual(self.plane.get_ai_job(second)["output_state"], "output_expired")
+        self.assertFalse(self.plane._ai_job_spool_path(second).exists())
+
+        past = _ai_job_deadline_iso(utc_now_iso(), -1)
+        self.plane.conn.execute(
+            "UPDATE ai_jobs SET output_expires_at=? WHERE id=?", (past, first)
+        )
+        self.plane.commit_if_autonomous()
+        self.plane.sweep_ai_job_result_spools()
+        self.assertEqual(self.plane.get_ai_job(first)["output_state"], "output_expired")
+        self.assertFalse(self.plane._ai_job_spool_path(first).exists())
+        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
+            self.plane.consume_ai_job_result(first)
+
+    def test_corrupt_json_with_matching_digest_is_explicit(self):
+        import hashlib
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "valid result"},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        path = self.plane._ai_job_spool_path(job_id)
+        raw = b"{"  # Keep DB integrity metadata aligned to isolate JSON validation.
+        path.write_bytes(raw)
+        self.plane.conn.execute(
+            "UPDATE ai_jobs SET output_size=?,output_sha256=? WHERE id=?",
+            (len(raw), hashlib.sha256(raw).hexdigest(), job_id),
+        )
+        self.plane.commit_if_autonomous()
+        with self.assertRaisesRegex(ControlPlaneError, "output is corrupt"):
+            self.plane.consume_ai_job_result(job_id)
+
+    def test_spool_directory_symlink_is_rejected(self):
+        outside = Path(self.server_tmp) / "outside-spool"
+        outside.mkdir()
+        alias = Path(self.server_tmp) / "var/lib/drlink/runtime/ai-jobs-link"
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ControlPlaneError, "contains a symlink"):
+            self.plane._check_spool_path_components(alias / "nested")
+
+    def test_kill9_spool_crash_matrix_and_restart_recovery(self):
+        if os.name != "posix":
+            self.skipTest("SIGKILL crash matrix requires POSIX process semantics")
+        cases = ("before_write", "during_write", "after_stage", "after_cas", "after_replace", "consume")
+        context = multiprocessing.get_context("spawn")
+        for fault in cases:
+            with self.subTest(fault=fault):
+                job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+                claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+                event = context.Event()
+                process = context.Process(
+                    target=_crash_spool_worker,
+                    args=(self.server_tmp, job_id, claimed["claim_token"], claimed["attempt_id"], fault, event),
+                )
+                process.start()
+                try:
+                    self.assertTrue(event.wait(20), "child did not reach crash point: %s" % fault)
+                    os.kill(process.pid, signal.SIGKILL)
+                    process.join(20)
+                    self.assertEqual(process.exitcode, -signal.SIGKILL)
+                finally:
+                    if process.is_alive():
+                        process.kill()
+                        process.join(10)
+
+                recovered = ControlPlane(self.server_tmp)
+                try:
+                    job = recovered.get_ai_job(job_id)
+                    final = recovered._ai_job_spool_path(job_id)
+                    if fault in ("before_write", "during_write", "after_stage"):
+                        self.assertEqual(job["status"], "running")
+                        for stage in final.parent.glob(job_id + ".*.tmp"):
+                            os.utime(stage, (time.time() - 1200, time.time() - 1200))
+                        recovered.sweep_ai_job_result_spools(tmp_ttl_seconds=600)
+                        self.assertEqual(list(final.parent.glob(job_id + ".*.tmp")), [])
+                    elif fault in ("after_cas", "after_replace"):
+                        self.assertEqual(job["status"], "done")
+                        self.assertEqual(
+                            recovered.consume_ai_job_result(job_id),
+                            {"stdout": "crash matrix output", "content_b64": "c2VjcmV0"},
+                        )
+                    else:
+                        self.assertEqual(job["status"], "done")
+                        self.assertEqual(job["output_state"], "output_lost")
+                        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+                            recovered.consume_ai_job_result(job_id)
+                finally:
+                    recovered.close()
 
     def test_stale_attempt_rejection(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)

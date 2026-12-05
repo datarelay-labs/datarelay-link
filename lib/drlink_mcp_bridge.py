@@ -1815,6 +1815,9 @@ class MCPBridge:
         reads any more: a disabled principal or a revoked/changed rule stops it. Returns the
         number of grant-free stops queued; a stop already queued or done is never duplicated.
         """
+        spool_sweep = getattr(self.plane, "_maybe_sweep_ai_job_result_spools", None)
+        if callable(spool_sweep):
+            spool_sweep()
         now = now or datetime.now(timezone.utc)
         floor = (now - timedelta(seconds=MAX_JOB_EXECUTION_SECONDS + JOB_SWEEP_GRACE_SECONDS)).strftime("%Y-%m-%d")
         rows = self.plane.conn.execute(

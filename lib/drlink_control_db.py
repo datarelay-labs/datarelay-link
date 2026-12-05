@@ -929,6 +929,7 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
             ("output_sha256", "ALTER TABLE ai_jobs ADD COLUMN output_sha256 TEXT"),
             ("output_stage_name", "ALTER TABLE ai_jobs ADD COLUMN output_stage_name TEXT"),
             ("output_state", "ALTER TABLE ai_jobs ADD COLUMN output_state TEXT"),
+            ("output_expires_at", "ALTER TABLE ai_jobs ADD COLUMN output_expires_at TEXT"),
         ):
             if name not in cols:
                 conn.execute(ddl)
