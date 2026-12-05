@@ -92,20 +92,25 @@ def download_profile(*, public_url: str, namespace: str, source_sha: str,
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     receipt_objects = []
-    with tempfile.TemporaryDirectory(prefix="drlink-r2-download-") as work:
+    with tempfile.TemporaryDirectory(prefix=".drlink-r2-download-", dir=output) as work:
         for item in manifest["objects"]:
             if item["path"] not in selected:
                 continue
             destination = Path(work) / item["path"]
             verified = download_verified(base, manifest, item["path"], destination)
-            digest_actual = hashlib.sha256(verified.read_bytes()).hexdigest()
-            if verified.stat().st_size != item["size"] or digest_actual != item["sha256"]:
+            digest_actual = hashlib.sha256()
+            actual_size = 0
+            with verified.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest_actual.update(block)
+                    actual_size += len(block)
+            if actual_size != item["size"] or digest_actual.hexdigest() != item["sha256"]:
                 raise PackageError("downloaded TEST package verification mismatch")
             final_path = output / item["path"]
             final_path.parent.mkdir(parents=True, exist_ok=True)
             os.replace(verified, final_path)
             receipt_objects.append({"key": namespace + "/" + item["path"],
-                                    "size": item["size"], "sha256": digest_actual})
+                                    "size": actual_size, "sha256": digest_actual.hexdigest()})
     return {"source_sha": source_sha, "namespace": namespace,
             "manifest_sha256": digest, "objects": receipt_objects}
 
