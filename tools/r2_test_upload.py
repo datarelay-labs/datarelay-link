@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Upload only a manifest's objects under its immutable test/ namespace."""
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -10,6 +11,46 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from drlink_package_distribution import PackageError, load_manifest  # noqa: E402
+
+
+def _file_digest(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def _existing_matches(client, bucket: str, key: str, path: Path) -> bool:
+    """Return true only when an existing immutable object has identical bytes."""
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+    expected_digest, expected_size = _file_digest(path)
+    if int(head.get("ContentLength", -1)) != expected_size:
+        raise PackageError("existing test object has different size")
+    try:
+        response = client.get_object(Bucket=bucket, Key=key)
+        body = response["Body"]
+        digest = hashlib.sha256()
+        actual_size = 0
+        while True:
+            block = body.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+            actual_size += len(block)
+    except Exception as exc:
+        raise PackageError("existing test object could not be verified") from exc
+    if actual_size != expected_size or digest.hexdigest() != expected_digest:
+        raise PackageError("existing test object has different content")
+    return True
 
 
 def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
@@ -28,14 +69,9 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
     uploaded = []
     for relative, path in records:
         key = namespace + "/" + relative
-        try:
-            client.head_object(Bucket=bucket, Key=key)
-        except Exception as exc:
-            status = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
-            if status not in ("404", "NoSuchKey", "NotFound"):
-                raise
-        else:
-            raise PackageError("refusing to overwrite an existing test object")
+        if _existing_matches(client, bucket, key, path):
+            uploaded.append(key)
+            continue
         with path.open("rb") as stream:
             try:
                 # HEAD gives a clear error for existing keys; the atomic
@@ -50,6 +86,14 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
             except Exception as exc:
                 code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
                 if code in ("412", "PreconditionFailed", "409", "ConditionalRequestConflict"):
+                    # A concurrent identical retry is safe to reuse; differing
+                    # bytes remain a hard conflict and are never overwritten.
+                    try:
+                        if _existing_matches(client, bucket, key, path):
+                            uploaded.append(key)
+                            continue
+                    except PackageError:
+                        raise
                     raise PackageError("refusing to overwrite an existing test object") from exc
                 raise
         uploaded.append(key)

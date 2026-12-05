@@ -2,6 +2,7 @@
 """Fail-closed package manifest, HTTPS download, and resume regressions."""
 import hashlib
 import http.server
+import io
 import json
 import os
 import ssl
@@ -155,15 +156,18 @@ class PackageDistributionTests(unittest.TestCase):
         class FakeS3:
             def __init__(inner):
                 inner.objects = {}
-                inner.race_once = False
+                inner.race_value = None
 
             def head_object(inner, *, Bucket, Key):
                 if Key not in inner.objects:
-                    if inner.race_once:
-                        inner.race_once = False
-                        inner.objects[Key] = b"concurrent writer's object"
+                    if inner.race_value is not None:
+                        inner.objects[Key] = inner.race_value
+                        inner.race_value = None
                     raise MissingKey()
                 return {"ContentLength": len(inner.objects[Key])}
+
+            def get_object(inner, *, Bucket, Key):
+                return {"Body": io.BytesIO(inner.objects[Key])}
 
             def put_object(inner, *, Bucket, Key, Body, ContentType, CacheControl,
                            IfNoneMatch):
@@ -180,17 +184,26 @@ class PackageDistributionTests(unittest.TestCase):
             fake, "datarelay-link", self.root, self.manifest, manifest_path)
         self.assertEqual(2, len(written))
         self.assertTrue(all(key.startswith("test/") for key in fake.objects))
-        with self.assertRaisesRegex(pkg.PackageError, "overwrite"):
+        replayed = r2_test_upload.upload_manifest_objects(
+            fake, "datarelay-link", self.root, self.manifest, manifest_path)
+        self.assertEqual(written, replayed)
+        self.assertEqual(2, len(fake.objects))
+        fake.objects[next(iter(fake.objects))] = b"different immutable bytes"
+        with self.assertRaisesRegex(pkg.PackageError, "different"):
             r2_test_upload.upload_manifest_objects(
                 fake, "datarelay-link", self.root, self.manifest, manifest_path)
-        self.assertEqual(2, len(fake.objects))
 
         racing = FakeS3()
-        racing.race_once = True
-        with self.assertRaisesRegex(pkg.PackageError, "overwrite"):
+        racing.race_value = b"concurrent writer's object"
+        with self.assertRaisesRegex(pkg.PackageError, "different"):
             r2_test_upload.upload_manifest_objects(
                 racing, "datarelay-link", self.root, self.manifest, manifest_path)
         self.assertEqual(b"concurrent writer's object", next(iter(racing.objects.values())))
+
+        identical_race = FakeS3()
+        identical_race.race_value = self.payload
+        self.assertEqual(2, len(r2_test_upload.upload_manifest_objects(
+            identical_race, "datarelay-link", self.root, self.manifest, manifest_path)))
 
 
 if __name__ == "__main__":
