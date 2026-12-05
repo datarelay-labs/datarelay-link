@@ -33,8 +33,9 @@ try {
     $hb = Invoke-FrpAgentLifecycle -State 'connected'
     $advertised = $script:bodies[0] | ConvertFrom-Json
     Assert-FrpEqual 'connected' $advertised.state 'legacy state field retained'
-    Assert-FrpEqual 3 @($advertised.remote_service_capabilities).Count 'advertise three capabilities'
+    Assert-FrpEqual 4 @($advertised.remote_service_capabilities).Count 'advertise four capabilities'
     Assert-FrpTrue ($advertised.remote_service_capabilities -contains 'epoch_v1') 'advertise epoch support'
+    Assert-FrpTrue ($advertised.remote_service_capabilities -contains 'hostname_v1') 'advertise service hostname request support'
     Assert-FrpEqual 1 @($hb['remote_service_requests']).Count 'verified response exposes the queued request'
     $req = @($hb['remote_service_requests'])[0]
     Assert-FrpTrue ($req -is [System.Collections.IDictionary]) 'production request shape is a dictionary'

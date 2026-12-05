@@ -427,18 +427,24 @@ function ConvertTo-FrpV24ManagedDefinition {
     if ($null -eq $Record) { return $null }
     $port = $null
     if ($Record.remote_port) { $port = [int64]$Record.remote_port }
-    return [ordered]@{
+    $definition = [ordered]@{
         destination = [string]$Record.destination
         service = [string]$Record.service_object
         enabled = ([bool]($Record.enabled -ne $false))
         endpoint_port = $port
     }
+    $hasPublicHostname = Test-FrpObjectHasProperty -Object $Record -Name 'public_hostname'
+    if ($hasPublicHostname -and -not [string]::IsNullOrWhiteSpace([string]$Record.public_hostname)) {
+        $definition['public_hostname'] = ([string]$Record.public_hostname).TrimEnd('.').ToLowerInvariant()
+    }
+    return $definition
 }
 function Test-FrpV24ManagedDefinitionEqual {
     param($Current, $Expected)
     if ($null -eq $Current -or $null -eq $Expected) { return ($null -eq $Current -and $null -eq $Expected) }
     $names = @(Get-FrpV24ManagedFieldNames $Expected | Sort-Object)
-    if (($names -join ',') -ne 'destination,enabled,endpoint_port,service') { return $false }
+    if (($names -join ',') -notin @('destination,enabled,endpoint_port,service',
+            'destination,enabled,endpoint_port,public_hostname,service')) { return $false }
     foreach ($key in @('destination', 'service')) {
         $want = Get-FrpV24ManagedField $Expected $key
         if ($want -isnot [string] -or $want -cne [string]$Current[$key]) { return $false }
@@ -448,7 +454,13 @@ function Test-FrpV24ManagedDefinitionEqual {
     $port = Get-FrpV24ManagedField $Expected 'endpoint_port'
     if ($null -eq $port -or $null -eq $Current['endpoint_port']) { return ($null -eq $port -and $null -eq $Current['endpoint_port']) }
     if ($port -is [bool] -or $port -isnot [ValueType]) { return $false }
-    return ([int64]$port -eq [int64]$Current['endpoint_port'])
+    if ([int64]$port -ne [int64]$Current['endpoint_port']) { return $false }
+    if ($names -contains 'public_hostname') {
+        $wantHost = ([string](Get-FrpV24ManagedField $Expected 'public_hostname')).TrimEnd('.').ToLowerInvariant()
+        $haveHost = ([string]$Current['public_hostname']).TrimEnd('.').ToLowerInvariant()
+        if ($wantHost -cne $haveHost) { return $false }
+    }
+    return $true
 }
 function Assert-FrpV24ManagedRequest {
     param($Request, [string]$MachineId)
@@ -474,8 +486,9 @@ function Assert-FrpV24ManagedRequest {
     }
     if ($operation -eq 'set') {
         $desired = Get-FrpV24ManagedField $Request 'desired'
+        $desiredNames = @(Get-FrpV24ManagedFieldNames $desired | Sort-Object)
         if ($null -eq $desired -or $desired -is [string] -or $desired -is [ValueType] -or
-            (@(Get-FrpV24ManagedFieldNames $desired | Sort-Object) -join ',') -ne 'destination,enabled,service') {
+            ($desiredNames -join ',') -notin @('destination,enabled,service', 'destination,enabled,public_hostname,service')) {
             throw 'ERROR: invalid typed Remote Service request'
         }
         foreach ($key in @('destination', 'service')) {
@@ -483,6 +496,10 @@ function Assert-FrpV24ManagedRequest {
             if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { throw 'ERROR: invalid typed Remote Service request' }
         }
         if ((Get-FrpV24ManagedField $desired 'enabled') -isnot [bool]) { throw 'ERROR: invalid typed Remote Service request' }
+        if ($desiredNames -contains 'public_hostname') {
+            $hostname = Get-FrpV24ManagedField $desired 'public_hostname'
+            if ($null -ne $hostname -and $hostname -isnot [string]) { throw 'ERROR: invalid typed Remote Service request' }
+        }
     }
 }
 function Resolve-FrpV24StartedManagedRequest {
@@ -511,8 +528,13 @@ function Resolve-FrpV24StartedManagedRequest {
     $wantDest = [string](Get-FrpV24ManagedField $desired 'destination')
     $sameDest = ($savedDest -ieq $wantDest) -or
         (($selfAliases -contains $savedDest.ToLowerInvariant()) -and ($selfAliases -contains $wantDest.ToLowerInvariant()))
+    $sameHostname = $true
+    if ((Get-FrpV24ManagedFieldNames $desired) -contains 'public_hostname') {
+        $sameHostname = ([string]$saved.public_hostname).TrimEnd('.').ToLowerInvariant() -ceq
+            ([string](Get-FrpV24ManagedField $desired 'public_hostname')).TrimEnd('.').ToLowerInvariant()
+    }
     if ($sameDest -and ([string]$saved.service_object -ieq [string](Get-FrpV24ManagedField $desired 'service')) -and
-        ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled'))) {
+        ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled')) -and $sameHostname) {
         return @('FAILED', 'ACTIVATION_PENDING')
     }
     return @('FAILED', 'INTERRUPTED')
@@ -634,11 +656,15 @@ function Invoke-FrpV24ManagedRemoteServiceRequests {
                         Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -Quiet @requestContext | Out-Null
                     } else {
                         $desired = Get-FrpV24ManagedField $request 'desired'
+                        $hostnameArgs = @{}
+                        if ((Get-FrpV24ManagedFieldNames $desired) -contains 'public_hostname') {
+                            $hostnameArgs['PublicHostname'] = [string](Get-FrpV24ManagedField $desired 'public_hostname')
+                        }
                         Invoke-FrpV24SetRemoteService -Name $name `
                             -Destination ([string](Get-FrpV24ManagedField $desired 'destination')) `
                             -Service ([string](Get-FrpV24ManagedField $desired 'service')) `
                             -Enabled ([bool](Get-FrpV24ManagedField $desired 'enabled')) `
-                            -RequireServer -Quiet @requestContext | Out-Null
+                            -RequireServer -Quiet @requestContext @hostnameArgs | Out-Null
                     }
                     $saved = Get-FrpV24RemoteRecord -Name $name
                     if ($operation -eq 'delete') {
@@ -829,6 +855,9 @@ function Convert-FrpV24AckToRecord {
     if ($Ack.endpoint_host) { $rec['endpoint_host'] = [string]$Ack.endpoint_host }
     if ($Ack.endpoint_port) { $rec['remote_port'] = [int]$Ack.endpoint_port }
     if ($Ack.destination_client_id) { $rec['destination_client_id'] = [string]$Ack.destination_client_id }
+    if (Test-FrpObjectHasProperty -Object $Ack -Name 'public_hostname') {
+        $rec['public_hostname'] = [string]$Ack.public_hostname
+    }
     return $rec
 }
 function Get-FrpV24BindingKey {
@@ -874,7 +903,8 @@ function Invoke-FrpV24SetRemoteService {
         [switch]$SkipRuntime,
         [switch]$Quiet,
         [switch]$RequireServer,
-        $ManagedRequest = $null
+        $ManagedRequest = $null,
+        [AllowNull()][AllowEmptyString()][string]$PublicHostname
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $existing = Get-FrpV24RemoteRecord -Name $Name
@@ -907,6 +937,7 @@ function Invoke-FrpV24SetRemoteService {
     }
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
+    if ($PSBoundParameters.ContainsKey('PublicHostname')) { $body['public_hostname'] = [string]$PublicHostname }
     if ($null -ne $ManagedRequest) { $body['managed_request'] = $ManagedRequest }
 
     try {

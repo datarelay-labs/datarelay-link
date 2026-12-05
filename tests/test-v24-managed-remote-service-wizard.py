@@ -67,8 +67,8 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
 
     def test_missing_tcp_service_object_is_created_inline_and_queued(self):
         # Destination, + Create Service Object (after the 5 built-in TCP objects), name,
-        # type tcp, port, Enabled, Review/Apply
-        rc, text = _run(self.plane, ["this-host", "6", "wiki-http", "1", "8080", "y", "1"])
+        # type tcp, port, Enabled, hostname, Review/Apply
+        rc, text = _run(self.plane, ["this-host", "6", "wiki-http", "1", "8080", "y", "none", "1"])
         self.assertEqual(rc, 0, text)
         self.assertNotIn("No TCP Service Object", text)
         row = v24.get_service_object(self.plane, "wiki-http")
@@ -80,7 +80,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
     def test_no_tcp_service_object_at_all_still_offers_inline_create(self):
         self.plane.conn.execute("DELETE FROM service_objects WHERE type != 'udp'")
         self.plane.conn.commit()
-        rc, text = _run(self.plane, ["this-host", "1", "only-http", "1", "8081", "y", "1"])
+        rc, text = _run(self.plane, ["this-host", "1", "only-http", "1", "8081", "y", "none", "1"])
         self.assertEqual(rc, 0, text)
         self.assertNotIn("No TCP Service Object", text)
         self.assertEqual([p[1]["service"] for p in self._pending()], ["only-http"])
@@ -104,7 +104,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
     def test_cancel_after_inline_create_leaves_no_object_and_no_request(self):
         before = self._service_names()
         # Review menu: 3 = Cancel
-        _rc, _text = _run(self.plane, ["this-host", "6", "tmp-http", "1", "9090", "y", "3"])
+        _rc, _text = _run(self.plane, ["this-host", "6", "tmp-http", "1", "9090", "y", "none", "3"])
         self.assertEqual(self._service_names(), before)
         self.assertEqual(self._pending(), [])
 
@@ -112,7 +112,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
         before = self._service_names()
         with mock.patch.object(v24, "queue_managed_remote_service", side_effect=v24.ControlPlaneError("boom")):
             with self.assertRaises(v24.ControlPlaneError):
-                _run(self.plane, ["this-host", "6", "tmp-http", "1", "9090", "y", "1"])
+                _run(self.plane, ["this-host", "6", "tmp-http", "1", "9090", "y", "none", "1"])
         # Judge the committed state through a second connection, not the open one.
         other = ControlPlane(self.tmp)
         self.addCleanup(other.close)
@@ -122,7 +122,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
 
     def test_inline_create_and_request_are_one_revision(self):
         rev = self.plane.current_revision()
-        rc, text = _run(self.plane, ["this-host", "6", "one-rev", "1", "8082", "y", "1"])
+        rc, text = _run(self.plane, ["this-host", "6", "one-rev", "1", "8082", "y", "none", "1"])
         self.assertEqual(rc, 0, text)
         self.assertEqual(self.plane.current_revision(), rev + 1)
 

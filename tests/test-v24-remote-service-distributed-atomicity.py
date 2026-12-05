@@ -45,6 +45,49 @@ def _fixture_probe_tcp(host, port, timeout=0.2):
 
 
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
+    def test_managed_request_applies_and_receipts_public_hostname(self):
+        with self.assertRaisesRegex(ControlPlaneError, "not advertised"):
+            v24.queue_managed_remote_service(
+                self.server, MACHINE, "managed-hostname", destination="this-host", service="https",
+                enabled=False, public_hostname="managed.example.com")
+        negotiated = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        self.assertIn("hostname_v1", negotiated["remote_service_negotiated"])
+        queued = v24.queue_managed_remote_service(
+            self.server, MACHINE, "managed-hostname", destination="this-host", service="https",
+            enabled=False, public_hostname="MANAGED.Example.com.")
+        request = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)["remote_service_requests"][0]
+        self.assertEqual(request["id"], queued["id"])
+        self.assertEqual(request["desired"]["public_hostname"], "managed.example.com")
+        applied = v24.apply_managed_remote_service_requests(self.agent, [request], root=self.agent_tmp)
+        self.assertEqual(applied["results"][0]["status"], "APPLIED", applied["results"])
+        agent_row = self.agent.conn.execute(
+            "SELECT public_hostname, endpoint_port FROM agent_remote_services WHERE name=?",
+            ("managed-hostname",)).fetchone()
+        server_row = self.server.conn.execute(
+            "SELECT public_hostname, public_port FROM published_services WHERE client_id=? AND name=?",
+            (MACHINE, "managed-hostname")).fetchone()
+        self.assertEqual(agent_row["public_hostname"], "managed.example.com")
+        self.assertIsNotNone(agent_row["endpoint_port"])
+        self.assertEqual(server_row["public_hostname"], "managed.example.com")
+        self.assertEqual(server_row["public_port"], agent_row["endpoint_port"])
+        history = v24.managed_remote_service_requests(self.server, MACHINE)
+        self.assertEqual(history[0]["status"], "APPLIED")
+
+        existing = v24._managed_remote_service_definition(self.server, MACHINE, "managed-hostname")
+        clear = v24.queue_managed_remote_service(
+            self.server, MACHINE, "managed-hostname", destination="this-host", service="https",
+            enabled=False, public_hostname="", expected_definition=existing)
+        clear_request = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)["remote_service_requests"][0]
+        self.assertEqual(clear_request["id"], clear["id"])
+        cleared = v24.apply_managed_remote_service_requests(self.agent, [clear_request], root=self.agent_tmp)
+        self.assertEqual(cleared["results"][0]["status"], "APPLIED", cleared["results"])
+        self.assertIsNone(self.agent.conn.execute(
+            "SELECT public_hostname FROM agent_remote_services WHERE name=?", ("managed-hostname",)
+        ).fetchone()[0])
+        self.assertIsNone(self.server.conn.execute(
+            "SELECT public_hostname FROM published_services WHERE client_id=? AND name=?",
+            (MACHINE, "managed-hostname")).fetchone()[0])
+
     def test_lifecycle_negotiates_capabilities_and_discloses_legacy_agent(self):
         import contextlib
         import drlink_control_cli as cli
@@ -58,7 +101,8 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
                                           plane=self.server), 0)
         self.assertIn("epoch protection not guaranteed", out.getvalue())
         modern = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
-        self.assertEqual(set(modern["remote_service_negotiated"]), {"ack_v1", "cancel_v1", "epoch_v1"})
+        self.assertEqual(set(modern["remote_service_negotiated"]),
+                         {"ack_v1", "cancel_v1", "epoch_v1", "hostname_v1"})
         self.assertEqual(modern["server_epoch"], v24.current_server_epoch(self.server))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

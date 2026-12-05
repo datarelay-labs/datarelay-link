@@ -1409,7 +1409,8 @@ def _mutate_publication(plane, auth, *args, **kwargs):
         return plane._mutate(*args, **kwargs)
 
 
-def _validate_managed_publication(plane, client_id, name, operation, context, *, target=None, enabled=None):
+def _validate_managed_publication(plane, client_id, name, operation, context, *, target=None, enabled=None,
+                                  public_hostname=None, public_hostname_present=False):
     """Fence a managed request at the Server write boundary, before allocator effects.
 
     A normal Agent-local operation has no context and retains its existing contract.
@@ -1441,6 +1442,16 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
         raise MgmtSyncError("Managed Remote Service changed after the request was reviewed.")
     if operation == "set":
         desired = json.loads(row["desired_json"])
+        if "public_hostname" in desired:
+            if not public_hostname_present:
+                raise MgmtSyncError("Managed Remote Service hostname is missing from the Agent publication.")
+            from frp_hostname import normalize_public_hostname
+            try:
+                request_hostname = normalize_public_hostname(public_hostname)
+            except ValueError as exc:
+                raise MgmtSyncError("Managed Remote Service hostname is invalid.") from exc
+            if request_hostname != desired["public_hostname"]:
+                raise MgmtSyncError("Managed Remote Service hostname differs from the reviewed request.")
         try:
             from drlink_upgrade_reconcile import resolve_authoritative_remote_target
             refs = v24.managed_request_reference_versions(plane, client_id, desired)
@@ -1568,7 +1579,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 "Synchronize the catalog and retry. No changes were applied."
             ) from exc
         managed_id = _validate_managed_publication(plane, client["id"], name, "set",
-            body.get("managed_request"), target=latest_target, enabled=enabled)
+            body.get("managed_request"), target=latest_target, enabled=enabled,
+            public_hostname=body.get("public_hostname"),
+            public_hostname_present="public_hostname" in body)
         latest_object = latest_target["service_object"]
         if (
             str(latest_object["id"]) != str(sobj["id"])

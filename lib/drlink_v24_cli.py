@@ -761,7 +761,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         client = plane.require_client(rest[1])
         if view == "remote-services":
             services = plane.conn.execute(
-                "SELECT s.name, s.public_port, s.enabled, m.destination_name, m.status, "
+                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, m.destination_name, m.status, "
                 "m.service_object_id, m.pending_allocation, m.runtime_verified "
                 "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id = s.id "
                 "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
@@ -773,7 +773,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     "On the Agent Host, inspect: show remote-services\n"
                 )
             else:
-                sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
+                sys.stdout.write("%-18s %-14s %-10s %-24s %-32s %s\n" % (
+                    "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
             for s in services:
                 sobj = None
                 if s["service_object_id"]:
@@ -801,12 +802,13 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     runtime_verified=verified,
                 )
                 sys.stdout.write(
-                    "%-18s %-14s %-10s %-24s %s\n"
+                    "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
                         s["name"],
                         s["destination_name"] or "-",
                         sobj["name"] if sobj else "-",
                         endpoint,
+                        s["public_hostname"] or "-",
                         status,
                     )
                 )
@@ -1434,11 +1436,15 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             from drlink_v24_wizard import run_managed_remote_service_wizard
             return run_managed_remote_service_wizard(plane, host, name)
         kv = v24.parse_kv_tokens(
-            rest[4:], allowed={"destination", "service", "enabled"},
-            resource="Remote Service", allowed_hint="destination, service, enabled|disabled")
+            rest[4:], allowed={"destination", "service", "enabled", "hostname"},
+            resource="Remote Service", allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled")
         enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
+        hostname_arg = None
+        if "hostname" in kv:
+            hostname_arg = "" if kv["hostname"].casefold() == "none" else kv["hostname"]
         result = v24.queue_managed_remote_service(
-            plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled)
+            plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled,
+            **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
         sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
                          "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
         return 0

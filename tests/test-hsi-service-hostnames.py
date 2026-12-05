@@ -144,6 +144,21 @@ class HsiServiceHostnames(unittest.TestCase):
             ])
         self.assertEqual(setter.call_args.kwargs["public_hostname"], "")
 
+    def test_managed_host_one_shot_command_queues_hostname_and_clear(self):
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:
+            self.assertEqual(cli.handle_set(self.plane, [
+                "managed-host", OWNER_A, "remote-service", "portal", "destination", "this-host",
+                "service", "https", "enabled", "hostname", "portal.example.com",
+            ]), 0)
+        self.assertEqual(queue.call_args.kwargs["public_hostname"], "portal.example.com")
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:
+            self.assertEqual(cli.handle_set(self.plane, [
+                "managed-host", OWNER_A, "remote-service", "portal", "hostname", "none",
+            ]), 0)
+        self.assertEqual(queue.call_args.kwargs["public_hostname"], "")
+
     def test_agent_show_surfaces_hostname_in_list_and_detail(self):
         self.plane.conn.execute(
             "INSERT INTO agent_remote_services"
@@ -161,6 +176,16 @@ class HsiServiceHostnames(unittest.TestCase):
         with mock.patch.object(cli, "_require_agent"), contextlib.redirect_stdout(output):
             self.assertEqual(cli.handle_show(self.plane, ["remote-service", "portal"]), 0)
         self.assertIn("Hostname: portal.example.com", output.getvalue())
+
+    def test_server_managed_host_inventory_surfaces_public_hostname(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(cli, "_public_endpoint_host", return_value="public.example.com"), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["managed-host", OWNER_A, "remote-services"]), 0)
+        self.assertIn("HOSTNAME", output.getvalue())
+        self.assertIn("portal.example.com", output.getvalue())
 
     def test_bundle_diff_does_not_ignore_hostname_change(self):
         self.plane.conn.execute(

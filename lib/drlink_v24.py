@@ -7090,7 +7090,7 @@ def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -
 
 def _managed_remote_service_definition(plane, client_id: str, name: str) -> Optional[dict]:
     row = plane.conn.execute(
-        "SELECT s.name,s.enabled,s.public_port,m.destination_name,o.name AS service "
+        "SELECT s.name,s.enabled,s.public_port,s.public_hostname,m.destination_name,o.name AS service "
         "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id=s.id "
         "LEFT JOIN service_objects o ON o.id=m.service_object_id "
         "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
@@ -7098,8 +7098,11 @@ def _managed_remote_service_definition(plane, client_id: str, name: str) -> Opti
     ).fetchone()
     if row is None:
         return None
-    return {"destination": row["destination_name"], "service": row["service"],
-            "enabled": bool(row["enabled"]), "endpoint_port": row["public_port"]}
+    result = {"destination": row["destination_name"], "service": row["service"],
+              "enabled": bool(row["enabled"]), "endpoint_port": row["public_port"]}
+    if row["public_hostname"]:
+        result["public_hostname"] = row["public_hostname"]
+    return result
 
 
 def _managed_remote_service_duplicate(plane, client_id: str, name: str, destination: str,
@@ -7204,7 +7207,7 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
     return ("The Agent rejected this request. On the Agent, run: show remote-service %s" % name)
 
 
-MANAGED_REQUEST_CAPABILITIES = ("ack_v1", "cancel_v1", "epoch_v1")
+MANAGED_REQUEST_CAPABILITIES = ("ack_v1", "cancel_v1", "epoch_v1", "hostname_v1")
 
 
 def managed_request_capabilities(plane, client_id: str) -> list[str]:
@@ -7360,6 +7363,7 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                                  destination: Optional[str] = None,
                                  service: Optional[str] = None,
                                  enabled: Optional[bool] = None,
+                                 public_hostname=_UNREVIEWED_REMOTE_SERVICE,
                                  delete: bool = False,
                                  expected_definition=_UNREVIEWED_REMOTE_SERVICE) -> dict:
     """Queue an explicit Server operator request, without claiming Agent activation."""
@@ -7383,6 +7387,11 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
         existing = _managed_remote_service_definition(plane, client_id, name)
         if expected_definition is not _UNREVIEWED_REMOTE_SERVICE and existing != expected_definition:
             raise ControlPlaneError("Remote Service changed after review. No changes were applied.")
+        if public_hostname is not _UNREVIEWED_REMOTE_SERVICE and \
+                "hostname_v1" not in managed_request_capabilities(plane, client_id):
+            raise ControlPlaneError(
+                "This Agent has not advertised per-service hostname request support. "
+                "Synchronize the Agent before assigning or clearing a hostname.")
         if existing and (not existing["destination"] or not existing["service"]):
             raise ControlPlaneError("Existing publication lacks a synchronized Remote Service definition.")
         if delete:
@@ -7397,6 +7406,12 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                 "service": service if service is not None else existing["service"],
                 "enabled": enabled if enabled is not None else existing["enabled"],
             }
+            if public_hostname is not _UNREVIEWED_REMOTE_SERVICE:
+                from frp_hostname import normalize_public_hostname
+                try:
+                    desired["public_hostname"] = normalize_public_hostname(public_hostname)
+                except ValueError as exc:
+                    raise ControlPlaneError(str(exc)) from exc
             if not isinstance(desired["enabled"], bool):
                 raise ControlPlaneError("Invalid Remote Service enabled state.")
             target = resolve_authoritative_remote_target(
@@ -7521,6 +7536,8 @@ def _managed_request_publication_valid(plane, client_id: str, row) -> bool:
                      current["endpoint_port"] is not None and
                      (expected is None or current["endpoint_port"] == expected["endpoint_port"]) and
                      current["enabled"] == desired["enabled"] and
+                     ("public_hostname" not in desired or
+                      current.get("public_hostname") == desired.get("public_hostname")) and
                      have["service_object"]["id"] == want["service_object"]["id"] and
                      all(have.get(k) == want.get(k) for k in (
                          "target_mode", "target_host", "target_port", "destination_client_id")))
@@ -7708,6 +7725,8 @@ def _recover_started_remote_service_request(plane, request: dict, name: str, ope
         and str(saved["service_object"]).casefold() == str(desired.get("service")).casefold()
         and bool(saved["enabled"]) == desired.get("enabled")
     )
+    if "public_hostname" in desired:
+        in_place = in_place and saved["public_hostname"] == desired["public_hostname"]
     return ("FAILED", "ACTIVATION_PENDING") if in_place else ("FAILED", "INTERRUPTED")
 
 
@@ -7852,6 +7871,8 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                 "destination": current["destination"], "service": current["service_object"],
                 "enabled": bool(current["enabled"]), "endpoint_port": current["endpoint_port"],
             }
+            if current_def is not None and current["public_hostname"]:
+                current_def["public_hostname"] = current["public_hostname"]
             _write_agent_request_receipt(plane, rid, "STARTED", "", insert=True,
                                          epoch=receipt_epoch, desired_hash=digest)
             status, reason = "FAILED", "CONFLICT"
@@ -7865,12 +7886,18 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                         unset_remote_service_agent(plane, name, root=actual_root, server_reachable=True, **context)
                     else:
                         desired = request["desired"]
-                        if not isinstance(desired, dict) or set(desired) != {"destination", "service", "enabled"} \
+                        if not isinstance(desired, dict) or set(desired) not in (
+                                {"destination", "service", "enabled"},
+                                {"destination", "service", "enabled", "public_hostname"}) \
                                 or not isinstance(desired["enabled"], bool):
                             raise ControlPlaneError("Invalid typed Remote Service request.")
+                        hostname_arg = desired.get("public_hostname") if "public_hostname" in desired else None
+                        if "public_hostname" in desired and hostname_arg is None:
+                            hostname_arg = ""  # explicit clear; None normally means preserve local intent
                         applied = set_remote_service_agent(
                             plane, name, destination=desired["destination"], service=desired["service"],
-                            enabled=desired["enabled"], oneshot=True, root=actual_root, server_reachable=True, **context)
+                            enabled=desired["enabled"], public_hostname=hostname_arg,
+                            oneshot=True, root=actual_root, server_reachable=True, **context)
                         activation_pending = bool(applied.get("activation_failed"))
                     saved = plane.conn.execute(
                         "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)

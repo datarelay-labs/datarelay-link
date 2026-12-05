@@ -1,4 +1,4 @@
-param([switch]$CancelOnly)
+param([switch]$CancelOnly, [switch]$HostnameOnly)
 . (Join-Path $PSScriptRoot '_import.ps1')
 # Server-managed Remote Service requests on the Windows Agent. Mirrors the
 # Linux/macOS contract: typed, host-bound requests delivered in the signed
@@ -19,15 +19,18 @@ try {
     function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
     function Invoke-FrpV24SetRemoteService {
         param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null,
-              [switch]$SkipRuntime, [switch]$Quiet, [switch]$RequireServer)
-        [void]$script:setCalls.Add([pscustomobject]@{Name=$Name; Destination=$Destination; Service=$Service; Enabled=$Enabled; RequireServer=[bool]$RequireServer})
+              [switch]$SkipRuntime, [switch]$Quiet, [switch]$RequireServer,
+              [AllowNull()][AllowEmptyString()][string]$PublicHostname)
+        [void]$script:setCalls.Add([pscustomobject]@{Name=$Name; Destination=$Destination; Service=$Service; Enabled=$Enabled; RequireServer=[bool]$RequireServer; PublicHostname=$PublicHostname})
         if ($script:failApply) { throw 'ERROR: simulated activation failure C:\secret\path token=abc' }
         $existing = Get-FrpV24RemoteRecord -Name $Name
         $port = 6001
         if ($existing -and $existing.remote_port) { $port = [int]$existing.remote_port }
-        $script:map[$Name.ToLowerInvariant()] = [pscustomobject]@{
+        $record = [ordered]@{
             name=$Name; destination=$Destination; service_object=$Service; enabled=[bool]$Enabled
             v24_remote_service=$true; remote_port=$port; pending_allocation=$false }
+        if ($PSBoundParameters.ContainsKey('PublicHostname')) { $record['public_hostname'] = $PublicHostname }
+        $script:map[$Name.ToLowerInvariant()] = [pscustomobject]$record
         return 0
     }
     function Invoke-FrpV24UnsetRemoteService {
@@ -97,6 +100,15 @@ try {
         Write-FrpTestPass 'v24-managed-remote-service-cancel-only'
         return
     }
+    if ($HostnameOnly) {
+        $dHost = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; public_hostname='app.example.com'}
+        $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000011' 'set' 'web-host' $dHost $null))
+        Assert-FrpEqual 0 $rc 'hostname request applies'
+        Assert-FrpEqual 'app.example.com' $script:setCalls[0].PublicHostname 'hostname reaches ordinary Agent setter'
+        Assert-FrpEqual 'app.example.com' $script:map['web-host'].public_hostname 'hostname persists in Agent record'
+        Write-FrpTestPass 'v24-managed-remote-service-hostname'
+        return
+    }
     $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000001' 'set' 'web' $d $null))
     Assert-FrpEqual 0 $rc 'create returns success'
     Assert-FrpEqual 1 $script:setCalls.Count 'create applies once'
@@ -106,6 +118,16 @@ try {
     Assert-FrpEqual 'APPLIED' $script:reported[0][0].status 'create status'
     Assert-FrpEqual '' $script:reported[0][0].reason 'create reason is empty'
     Assert-FrpEqual 'rsreq_0000000000000001' $script:reported[0][0].id 'create id echoed'
+
+    # Per-service hostname is an optional, typed desired field and must survive
+    # the ordinary Agent apply and persisted record path.
+    Reset-Run
+    $dHost = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; public_hostname='app.example.com'}
+    Reset-Run
+    $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000011' 'set' 'web-host' $dHost $null))
+    Assert-FrpEqual 0 $rc 'hostname request applies'
+    Assert-FrpEqual 'app.example.com' $script:setCalls[0].PublicHostname 'hostname reaches ordinary Agent setter'
+    Assert-FrpEqual 'app.example.com' $script:map['web-host'].public_hostname 'hostname persists in Agent record'
 
     # 2. edit preserves the public endpoint port; matching expected definition.
     Reset-Run

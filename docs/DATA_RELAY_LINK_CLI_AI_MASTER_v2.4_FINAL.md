@@ -2197,6 +2197,8 @@ The read commands remain read-only. Server-side operator mutations use:
 ~~~text
 set managed-host <HOST> remote-service <NAME>
 set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> destination this-host service https hostname app.example.com enabled
+set managed-host <HOST> remote-service <NAME> hostname none
 set managed-host <HOST> remote-service <NAME> disabled
 unset managed-host <HOST> remote-service <NAME>
 ~~~
@@ -2208,6 +2210,8 @@ acknowledged with publication evidence. PENDING never means active. An old
 receipt must not reapply an operation; a conflicting local definition fails
 rather than being overwritten. The Agent remains the local configuration
 authority, and the Server remains the endpoint and access-policy authority.
+An optional `hostname <FQDN|none>` assigns or clears the per-service public
+hostname through the same reviewed Agent request and publication receipt.
 The same-pool endpoint is preserved. No policy grant is created by this
 command. The Linux/macOS Python lifecycle worker and the Windows PowerShell
 Agent apply the request through the same local `set`/`unset remote-service`

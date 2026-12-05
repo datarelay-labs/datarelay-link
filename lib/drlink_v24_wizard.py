@@ -1977,13 +1977,20 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                     else bool((existing or {}).get("enabled", True))
                 ),
             )
-            session.draft = {"destination": destination, "service": service, "enabled": enabled}
+            hostname = _ask_text(
+                io, "Public Hostname (FQDN or none to clear)",
+                default=session.draft.get("public_hostname") or
+                (existing or {}).get("public_hostname") or "none")
+            hostname = "" if hostname.casefold() == "none" else hostname
+            session.draft = {"destination": destination, "service": service, "enabled": enabled,
+                             "public_hostname": hostname}
             action = _review_menu(io, session, [
                 "Managed Host : %s" % (client["label"] or client["id"]),
                 "Name         : %s" % name,
                 "Destination  : %s" % destination,
                 "Service      : %s" % service,
                 "Enabled      : %s" % ("YES" if enabled else "NO"),
+                "Hostname     : %s" % (hostname or "-"),
                 "Apply        : queued for owning Agent; no access policy change",
             ])
             if action == "cancel":
@@ -1992,9 +1999,12 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
             if action == "edit":
                 continue
             def queue():
+                kwargs = {}
+                if hostname != str((existing or {}).get("public_hostname") or ""):
+                    kwargs["public_hostname"] = hostname
                 return v24.queue_managed_remote_service(
                     plane, client["id"], name, destination=destination, service=service,
-                    enabled=enabled, expected_definition=existing)
+                    enabled=enabled, expected_definition=existing, **kwargs)
 
             if session.inline:
                 # One Change Plan: the draft Service Object(s) and the queued request commit

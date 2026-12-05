@@ -122,6 +122,8 @@ set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
 set managed-host <HOST> remote-service <NAME>
 set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> destination this-host service https hostname app.example.com enabled
+set managed-host <HOST> remote-service <NAME> hostname none
 
 set network-object <OBJECT>
 set network-group <GROUP>

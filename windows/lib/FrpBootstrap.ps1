@@ -1476,7 +1476,7 @@ function Invoke-FrpAgentLifecycle {
     $uri = [Uri]$allocatorUrl
     $path = '/v1/agent-lifecycle'
     $url = ('{0}://{1}{2}' -f $uri.Scheme, $uri.Authority, $path)
-    $bodyObject = [ordered]@{ state = $State; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1') }
+    $bodyObject = [ordered]@{ state = $State; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1','hostname_v1') }
     # Results of Server-managed Remote Service requests ride in the signed body.
     if (@($RemoteServiceResults).Count -gt 0) { $bodyObject['remote_service_results'] = @($RemoteServiceResults) }
     $body = Get-FrpCanonicalJson -Object $bodyObject
