@@ -769,3 +769,18 @@ Candidate: `c0212753925d401ddd22088dcd53c486eca3a08d` (PR #339; branch/origin al
 - P-1/P-4 focused c021 receipts are recorded; terminal cross-platform/current-head evidence and P-5 disposition remain OPEN.
 - F-012 final exact-head receipts, non-Docker `tests/run-all.sh` terminal completion, terminal retirement 12/12, restore 17/17, package hashes, artifact closure on the post-code provenance-only closure HEAD, final retro replay, and final gate remain OPEN.
 - F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow policy bypass, stable publication, merge, deployment, or release is claimed.
+
+## Phase 38 — exact-head full-suite regression reconciliation (2026-12-05)
+
+- Baseline exact candidate: `a65348b30c11dd138540f27066931816b096ed2d` (artifact closure after the renderer code fix). The owner-authorized full non-Docker runner used the corrected sbin PATH and loopback-fixture approval. It passed the provenance closure gate, including exact-SHA self-heal/idempotence, local exact-HEAD preference, rollback identity restoration, stale-manifest precedence, and stable/preview/development ref checks. It progressed through install/update/uninstall, MCP/OAuth, client/server package, rollback, and artifact/release-gov groups before exiting 1 at `test-v24-ux02-remote-service-wizard.py`.
+- RED reproduction: `python3 tests/test-v24-ux02-remote-service-wizard.py` failed `test_inline_create_tcp_service_object_applied_with_remote_service`; the wizard displayed and required the optional public-hostname answer after the TCP port, while the stale scripted test supplied `y` in that position. This created only a draft, and the later apply choice cancelled; no product configuration was changed.
+- Root cause and narrow correction: updated that test's scripted answer sequence to include `none` for the optional hostname and corrected its prompt-order comment. No production code, allowlist, baseline, or product behavior changed.
+- GREEN: `python3 tests/test-v24-ux02-remote-service-wizard.py` — PASS, 7/7. The inline-created `wiki-http` object and Remote Service apply assertions now execute with the current wizard contract.
+- The full-run result remains PARTIAL at the prior exact HEAD until a fresh full non-Docker run completes on the new test/ledger commit. The prior run is not labeled PASS. External ChatGPT/Claude UI E2E were explicitly `NOT_RUN`; native Apple Silicon runtime was explicitly skipped; platform-policy governance remains `BLOCKED_PLATFORM_POLICY`.
+
+### Exact residual IDs after Phase 38
+
+- Fresh exact-HEAD full non-Docker runner, exact-HEAD GitHub CI after the test/ledger commit, and one-final-HEAD artifact/retro replay remain OPEN.
+- A1–A15, MHJ-0..5, HSI-0..4, PKG-0..5, N-002/N-003/N-006 reviews, H-1/H-2/H-5, P-1/P-4/P-5 terminal acceptance, and all 244 behavioral proof rows remain OPEN/PARTIAL as specified in their row dispositions above.
+- ChatGPT/Claude authenticated public-surface E2E, native Apple Silicon runtime, exhaustive HSI host-mode/cookie acceptance, and terminal package qualification remain separate open receipts; no local fixture or platform matrix is substituted for those gates.
+- F-013 remains `BLOCKED_PLATFORM_POLICY`; no policy bypass, merge, deployment, stable publication, or release is claimed.

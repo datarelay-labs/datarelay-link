@@ -54,10 +54,10 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
 
     def test_inline_create_tcp_service_object_applied_with_remote_service(self):
         before = set(self._service_names())
-        # Destination, + Create, name, type tcp, port, Enabled, Review/Apply
+        # Destination, + Create, name, type tcp, port, hostname, Enabled, Review/Apply
         rc, text = _run(
             self.plane,
-            ["this-host", "6", "wiki-http", "1", "8080", "y", "1"],
+            ["this-host", "6", "wiki-http", "1", "8080", "none", "y", "1"],
         )
         self.assertEqual(rc, 0, text)
         self.assertNotIn("wiki-http", before)
