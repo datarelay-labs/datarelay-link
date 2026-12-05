@@ -184,11 +184,13 @@ class PackageDistributionTests(unittest.TestCase):
         manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
         written = r2_test_upload.upload_manifest_objects(
             fake, "datarelay-link", self.root, self.manifest, manifest_path)
-        self.assertEqual(2, len(written))
+        self.assertEqual(2, len(written["uploaded"]))
+        self.assertEqual([], written["reused"])
         self.assertTrue(all(key.startswith("test/") for key in fake.objects))
         replayed = r2_test_upload.upload_manifest_objects(
             fake, "datarelay-link", self.root, self.manifest, manifest_path)
-        self.assertEqual(written, replayed)
+        self.assertEqual([], replayed["uploaded"])
+        self.assertEqual(written["uploaded"], replayed["reused"])
         self.assertEqual(2, len(fake.objects))
         fake.objects[next(iter(fake.objects))] = b"different immutable bytes"
         with self.assertRaisesRegex(pkg.PackageError, "different"):
@@ -204,8 +206,10 @@ class PackageDistributionTests(unittest.TestCase):
 
         identical_race = FakeS3()
         identical_race.race_value = self.payload
-        self.assertEqual(2, len(r2_test_upload.upload_manifest_objects(
-            identical_race, "datarelay-link", self.root, self.manifest, manifest_path)))
+        race_result = r2_test_upload.upload_manifest_objects(
+            identical_race, "datarelay-link", self.root, self.manifest, manifest_path)
+        self.assertEqual(1, len(race_result["uploaded"]))
+        self.assertEqual(1, len(race_result["reused"]))
 
     def test_cross_platform_consumer_pins_manifest_and_records_verified_download(self):
         namespace = "test/pr-339/" + "a" * 40 + "/123"

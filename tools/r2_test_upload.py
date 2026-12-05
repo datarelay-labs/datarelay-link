@@ -54,7 +54,7 @@ def _existing_matches(client, bucket: str, key: str, path: Path) -> bool:
 
 
 def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
-                            manifest_path: Path) -> list[str]:
+                            manifest_path: Path) -> dict[str, list[str]]:
     namespace = manifest["namespace"].rstrip("/")
     if not namespace.startswith("test/"):
         raise PackageError("refusing upload outside test/ namespace")
@@ -66,11 +66,11 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
             raise PackageError("refusing package file outside package root")
         records.append((item["path"], path))
     records.append(("manifest.json", manifest_path))
-    uploaded = []
+    verified = {"uploaded": [], "reused": []}
     for relative, path in records:
         key = namespace + "/" + relative
         if _existing_matches(client, bucket, key, path):
-            uploaded.append(key)
+            verified["reused"].append(key)
             continue
         with path.open("rb") as stream:
             try:
@@ -90,14 +90,14 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
                     # bytes remain a hard conflict and are never overwritten.
                     try:
                         if _existing_matches(client, bucket, key, path):
-                            uploaded.append(key)
+                            verified["reused"].append(key)
                             continue
                     except PackageError:
                         raise
                     raise PackageError("refusing to overwrite an existing test object") from exc
                 raise
-        uploaded.append(key)
-    return uploaded
+        verified["uploaded"].append(key)
+    return verified
 
 
 def main() -> int:
@@ -122,11 +122,14 @@ def main() -> int:
                               aws_access_key_id=access_key,
                               aws_secret_access_key=secret_key)
         root = Path(args.root).resolve()
-        uploaded = upload_manifest_objects(client, args.bucket, root, manifest,
-                                           Path(args.manifest))
-        for key in uploaded:
+        verified = upload_manifest_objects(client, args.bucket, root, manifest,
+                                            Path(args.manifest))
+        for key in verified["uploaded"]:
             print("R2_TEST_OBJECT_UPLOADED=" + key)
-        print("R2_TEST_UPLOAD=PASS objects=%d" % len(uploaded))
+        for key in verified["reused"]:
+            print("R2_TEST_OBJECT_REUSED_VERIFIED=" + key)
+        print("R2_TEST_UPLOAD=PASS created=%d reused=%d" %
+              (len(verified["uploaded"]), len(verified["reused"])))
         return 0
     except (PackageError, OSError) as exc:
         print("ERROR: R2 test upload failed: " + str(exc), file=sys.stderr)
