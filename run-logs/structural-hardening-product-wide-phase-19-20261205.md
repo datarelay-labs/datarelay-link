@@ -43,13 +43,13 @@ Finish the remaining F-014 spool invariants and fault-injection tests, then proc
 
 - Added RED/GREEN coverage for IDNA-divergent `straße`, `faß`, and ZWJ hostnames as well as Bücher. The test sends each Unicode spelling once, then repeats with the server's canonical echo and asserts no revision, row-version, or snapshot churn. Added legacy uppercase/trailing-dot saved-state migration coverage: one canonicalization write, then no further change.
 - Windows PowerShell coverage now asserts exact canonical echo comparisons for punycode, `strasse.example`, `fass.de`, and `ab.example`; it deliberately avoids client-local IDNA transforms. The changed focused Python cases passed 2/2 with scoped port-probe approval. `pwsh -NoProfile -File tests/windows/test-v24-managed-remote-service-requests.ps1 -HostnameOnly` and the full PowerShell 7 managed-request suite passed locally. Local `pwsh` is Linux PowerShell, not native Windows evidence.
-- `python3 tools/structure_lint.py --check` passed S1–S7=0 and `git diff --check` passed. The F-012 regression/runner changes, updated ledger and this receipt need commit, checksum refresh, push and exact-head native CI.
+- `python3 tools/structure_lint.py --check` passed S1–S7=0 and `git diff --check` passed. F-012 regression/runner changes and the F-014 macOS path fix are committed together as `80e95e66`; updated evidence ledger and generated artifact refresh remain to be committed/pushed, followed by exact-head native CI.
 
 ## F-014 macOS ancestor-symlink CI regression and fix
 
 - RED: exact pushed HEAD `268f69a2bbfef53679cfead5ddb6ee580a30046e`, macOS job `47487890132` (`macos-idna-repeat-sync`) failed all 10 Python upsert cases during ControlPlane initialization: `AI result spool path contains a symlink`. macOS exposes `/var` as a symlink to `/private/var`; rejecting that ancestor prevented startup. This was a product portability regression.
 - Fix: `_ai_job_spool_dir()` resolves the spool parent and appends `ai-jobs` only after resolution. Thus ordinary platform ancestor links resolve to the canonical path while the final spool leaf still goes through lstat validation and spool files retain `O_NOFOLLOW`. Added a loopback regression modeling `/var -> /private/var`; it also proves a symlink at the final spool leaf is rejected.
-- RED/GREEN: focused symlink fixture PASS 1/1; full `python3 tests/test-v24-ai-job-safety.py` PASS 27/27 (33.103s), including the six-point kill-9 matrix. The CI failure is recorded against `268f69a2`; this fix is uncommitted at report update and needs a fresh exact-head Mac run.
+- RED/GREEN: focused symlink fixture PASS 1/1; full `python3 tests/test-v24-ai-job-safety.py` PASS 27/27 (33.103s), including the six-point kill-9 matrix. The CI failure is recorded against `268f69a2`; fix commit `80e95e66` needs a fresh exact-head Mac run.
 
 ### F-014 exact residual IDs
 
