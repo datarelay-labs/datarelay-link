@@ -6,7 +6,7 @@
 - Branch: `feat/structural-hardening-product-wide-20261204`.
 - Starting HEAD: `6889def41626f3493a51433258b74c487b9ad284`, clean and upstream-synced.
 - Implementation commit: `db184bcdda0ed85719a7c286dc8fc816144325f0` (`feat: carry hostnames through managed service requests`).
-- Generated development artifact commit: `9632503c` (`build: synchronize managed hostname artifacts`).
+- Generated development artifact commits: `9632503c` (`build: synchronize managed hostname artifacts`) and `c5cd6f52` (`build: refresh phase 15 artifacts`).
 - No frozen candidate, PR #338, #331/#332, other worktree, installed frontend, live config, DNS, certificate, or service was changed.
 
 ## HSI-2 implementation
@@ -26,7 +26,8 @@ The Linux/macOS Agent applies, persists, recovers and acknowledges the optional 
 - `bash tests/test-cli-catalog-parity.sh`, `bash tests/test-project-file-manifest.sh`, `bash tests/test-agent-candidate-payload.sh`, and `bash tests/test-orphan-suite-coverage.sh` -> PASS. Orphan scan found 436 top-level + 68 Windows candidates, all registered.
 - `python3 tools/structure_lint.py --check` -> PASS, S1–S7=0. Python compile and `git diff --check` -> PASS.
 - F-011 RED: `bash tests/test-egress-port-architecture.sh` on `6889def4` failed because the ledger's prose was mistaken for an active product default. GREEN after removing the stale literal from the prose: the same test passed with `EGRESS_DEFAULT_PORT_CONSISTENCY=PASS` and `CORE_001_EGRESS_PORT_ARCHITECTURE=PASS`. No scanner rule or product allowlist was changed.
-- `./scripts/build-release-artifacts.sh` -> PASS at source HEAD `db184bcdda0ed85719a7c286dc8fc816144325f0`; regenerated client/server development bundles, release manifest and checksums. The first exact-HEAD closure run on `db184bcd` correctly failed `DERIVED_BUNDLE_STALE`; generated bundles were committed in `9632503c`. A subsequent closure attempt passed bundle parity and then found SHA256SUMS stale in the detached checkout because the ledger evidence edit is not committed yet. Final exact-head artifact closure is pending the ledger/report evidence commit and artifact metadata refresh.
+- `./scripts/build-release-artifacts.sh` -> PASS at source HEADs `db184bcdda0ed85719a7c286dc8fc816144325f0` and `2942562e2994d86442cee9608aa74e31b874ddd9`; regenerated client/server development bundles, release manifest and checksums. Exact-HEAD `bash tests/test-change-closure-artifacts.sh` -> PASS at `c5cd6f526dc2952cab5a41c2834b9edf1a6597b9`: `DERIVED_BUNDLE_PARITY`, `SHA256SUMS_PARITY`, `RELEASE_MANIFEST_PROVENANCE`, `RELEASE_ARTIFACT_ORDERING`, `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. The manifest/source stamp is the immediately preceding docs/evidence commit, as expected for generated artifacts.
+- Exact-head GitHub pull-request workflows at `c5cd6f526dc2952cab5a41c2834b9edf1a6597b9`: Engineering System run `47464685082` SUCCESS; lint `47464684823`, Windows `47464684768`, and macOS `47464684827` IN_PROGRESS at the time of this report; P0 derived synchronization `47464684833` SKIPPED by workflow policy. PR #339 progress comment `7429825892` records this state. No final-gate or CI-wide PASS is claimed.
 
 ## Exact residual IDs and next work
 
@@ -42,4 +43,4 @@ The Linux/macOS Agent applies, persists, recovers and acknowledges the optional 
 
 ## Next action
 
-Commit the phase ledger/report and regenerated checksums, rerun exact-HEAD artifact closure, push the selected branch and verify exact-head workflows. Continue HSI shared-443 routing on isolated fixtures; revisit open A/MHJ rows while that work advances. No final-gate claim, merge, deployment, production change, or release.
+Commit this exact-HEAD CI/closure evidence, refresh checksums, rerun artifact closure and verify new exact-head workflows. Continue HSI shared-443 routing on isolated fixtures; revisit open A/MHJ rows while that work advances. No final-gate claim, merge, deployment, production change, or release.
