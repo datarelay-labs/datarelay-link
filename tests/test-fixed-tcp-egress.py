@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +183,11 @@ class FixedTcpSchemaTests(unittest.TestCase):
 
         with self.assertRaises(EG.EgressError):
             EG.mutate_egress_state(protected, cfg=self.cfg)
+
+    def test_http_listener_lookup_failure_rejects_tcp_port(self):
+        with patch.object(EG, "listen_bind", side_effect=RuntimeError("bad listener config")):
+            with self.assertRaisesRegex(EG.EgressError, "cannot validate TCP relay port"):
+                EG.assert_tcp_relay_listen_port_allowed(6210, {"tcp_relays": {}}, cfg=self.cfg)
 
     def test_listen_addr_matches_ipv4_runtime(self):
         def seed(state):
@@ -735,6 +741,40 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             finally:
                 plane.close()
             self.assertFalse(TCP._session_still_authorized(self.state, session))
+        finally:
+            self.state.unregister_session(session["session_id"])
+
+    def test_fixed_tcp_admitted_session_survives_rule_expiry(self):
+        """Expiry is admission-only: it blocks new admissions, not a live session."""
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+        from drlink_control_plane import ControlPlane
+        import drlink_rule_expiry as rx
+        import drlink_v24 as v24
+
+        session = {
+            "session_id": "test-expiry",
+            "relay_id": self.relay_id,
+            "source_ip": "127.0.0.1",
+        }
+        self.state.register_session(session)
+        try:
+            plane = ControlPlane(str(self.root))
+            try:
+                with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"}):
+                    v24.set_access_rule(
+                        plane, "internet", "fixed-allow", oneshot=True, expires="1h"
+                    )
+                plane.compile_runtime()
+            finally:
+                plane.close()
+            lapsed = datetime.now(timezone.utc) + timedelta(hours=2)
+            with mock.patch.object(rx, "utcnow", return_value=lapsed):
+                admission, _cfg = TCP._authorize_fixed_tcp_isolated(
+                    self.state, self.relay_id, "127.0.0.1"
+                )
+                self.assertEqual(admission.get("decision"), EG.DECISION_DENY, admission)
+                self.assertTrue(TCP._session_still_authorized(self.state, session))
         finally:
             self.state.unregister_session(session["session_id"])
 

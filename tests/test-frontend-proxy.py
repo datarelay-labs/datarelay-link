@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import frp_doctor  # noqa: E402
 import frp_frontend  # noqa: E402
+import frp_mgmt_auth  # noqa: E402
 import frp_pki  # noqa: E402
 
 
@@ -454,10 +455,17 @@ def test_live_management_routes_through_frontend():
             stdout=subprocess.DEVNULL,
         )
         os.chmod(key, 0o600)
+        # An enrolled Agent shares a response MAC key with the Server (IA-14/15):
+        # the Server refuses clients without one and the Agent fails closed.
+        mac_key = frp_mgmt_auth.new_mac_key()
+        mac_file = agent_root / 'etc/frp/client-identity.mac'
+        mac_file.write_text(mac_key + '\n', encoding='utf-8')
+        os.chmod(mac_file, 0o600)
         registry_path = Path(cfg['registry_file'])
         registry = json.loads(registry_path.read_text(encoding='utf-8'))
         registry['clients'][machine] = {
             'mgmt_pubkey': pub.read_text(encoding='utf-8'),
+            'mgmt_mac_key': mac_key,
             'mgmt_status': 'enrolled',
             'hostname': 'agent-a',
             'label': 'agent-a',

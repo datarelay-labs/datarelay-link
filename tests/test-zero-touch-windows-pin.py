@@ -24,6 +24,37 @@ import frp_zero_touch as zt
 
 class WindowsPinnedCaCommandTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('pwsh'), 'isolated PowerShell interpreter unavailable')
+    def test_public_zero_touch_download_pins_https_redirect_origin(self):
+        allocator = 'https://allocator.example.test/enroll'
+        installer = 'https://downloads.example.test/dist/bootstrap-client.ps1'
+        rendered = zt.render_short_url_windows_bootstrap_script(
+            allocator, 'a' * 64, 'A' * 22, installer
+        )
+        self.assertIn('DataRelayLinkBootstrap.EntryDownloadV1', rendered)
+        self.assertIn("$null, 'https://downloads.example.test'", rendered)
+        self.assertNotIn('New-Object Net.WebClient', rendered)
+
+        source_start = rendered.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n")
+        source_end = rendered.index("\n'@", source_start)
+        source = rendered[source_start:source_end]
+        probe = (
+            "$ErrorActionPreference='Stop'\n"
+            "Add-Type -TypeDefinition @'\n" + source + "\n'@ -IgnoreWarnings -WarningAction SilentlyContinue\n"
+            "$wc = [Activator]::CreateInstance([DataRelayLinkBootstrap.EntryDownloadV1], [object[]]@($null, 'https://downloads.example.test'))\n"
+            "$flags = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic\n"
+            "$method = $wc.GetType().GetMethod('RequireOrigin', $flags); if (-not $method) { throw 'origin verifier method unavailable' }\n"
+            "$method.Invoke($wc, @([uri]'https://downloads.example.test/next')) | Out-Null\n"
+            "$denied=$false; try { $method.Invoke($wc, @([uri]'https://cdn.example.test/next')) | Out-Null } "
+            "catch { $message = $_.Exception.ToString(); $denied = $message -match 'origin changed' }\n"
+            "if (-not $denied) { throw 'cross-origin HTTPS redirect target was accepted' }\n"
+            "Write-Output CROSS_ORIGIN_REDIRECT_DENIED=PASS\n"
+        )
+        proc = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', probe],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('CROSS_ORIGIN_REDIRECT_DENIED=PASS', proc.stdout)
+
+    @unittest.skipUnless(shutil.which('pwsh'), 'isolated PowerShell interpreter unavailable')
     def test_qualified_metadata_precedes_legacy_installer_execution(self):
         origin = 'https://owned.test'
         installer = origin + '/artifacts/agent/bootstrap-client.ps1'
@@ -82,7 +113,7 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
             "https://downloads.example.test/bootstrap-client.ps1",
         )
         self.assertNotIn("--insecure", public_script)
-        self.assertNotIn("ServerCertificateValidationCallback", public_script)
+        self.assertNotIn("ServicePointManager]::ServerCertificateValidationCallback =", public_script)
 
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('openssl'),
                          'isolated PowerShell and OpenSSL are required')
@@ -113,7 +144,7 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
                 'bt1.'+'b'*16+'.'+'c'*64,
                 'https://127.0.0.1/artifacts/agent/bootstrap-client.ps1')
             start = script.index('  [Net.ServicePointManager]::ServerCertificateValidationCallback = {')
-            end = script.index('  $wc = New-Object Net.WebClient',start)
+            end = script.index('  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1',start)
             callback = script[start:end]
             test = ("$ErrorActionPreference='Stop'\n"
                 "$script:drlinkCaCert = New-Object Security.Cryptography.X509Certificates.X509Certificate2('%s')\n"

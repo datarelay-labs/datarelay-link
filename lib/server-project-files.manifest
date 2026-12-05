@@ -47,12 +47,17 @@ project usr/local/lib/drlink/frp_version_identity.py 0644 lib/frp_version_identi
 project usr/local/lib/drlink/frp_cli_final_commands.json 0644 lib/frp_cli_final_commands.json data
 project usr/local/lib/drlink/drlink_control_db.py 0644 lib/drlink_control_db.py python
 project usr/local/lib/drlink/drlink_control_plane.py 0644 lib/drlink_control_plane.py python
+project usr/local/lib/drlink/drlink_transitions.py 0644 lib/drlink_transitions.py python
+project usr/local/lib/drlink/drlink_references.py 0644 lib/drlink_references.py python
 project usr/local/lib/drlink/drlink_control_cli.py 0644 lib/drlink_control_cli.py python
 project usr/local/lib/drlink/drlink_v24_bundle.py 0644 lib/drlink_v24_bundle.py python
 project usr/local/lib/drlink/drlink_v24_cli.py 0644 lib/drlink_v24_cli.py python
 project usr/local/lib/drlink/drlink_v24_wizard.py 0644 lib/drlink_v24_wizard.py python
 project usr/local/lib/drlink/drlink_v24_ai_identity.py 0644 lib/drlink_v24_ai_identity.py python
 project usr/local/lib/drlink/drlink_v24.py 0644 lib/drlink_v24.py python
+project usr/local/lib/drlink/drlink_rule_expiry.py 0644 lib/drlink_rule_expiry.py python
+project usr/local/lib/drlink/drlink_expiry_relay.py 0644 lib/drlink_expiry_relay.py python
+project usr/local/lib/drlink/drlink_service_diagnosis.py 0644 lib/drlink_service_diagnosis.py python
 project usr/local/lib/drlink/drlink_v24_runtime.py 0644 lib/drlink_v24_runtime.py python
 project usr/local/lib/drlink/drlink_mgmt_sync.py 0644 lib/drlink_mgmt_sync.py python
 project usr/local/lib/drlink/drlink_configuration_bundle.py 0644 lib/drlink_configuration_bundle.py python
@@ -73,6 +78,7 @@ project usr/local/lib/drlink/frp_machine_id.py 0644 lib/frp_machine_id.py python
 project usr/local/lib/drlink/frp_bounded_server.py 0644 lib/frp_bounded_server.py python
 project usr/local/lib/drlink/drlink_db_watch.py 0644 lib/drlink_db_watch.py python
 project usr/local/lib/drlink/frp_public_suffix.py 0644 lib/frp_public_suffix.py python
+project usr/local/lib/drlink/frp_hostname.py 0644 lib/frp_hostname.py python
 project usr/local/lib/drlink/frp_policy_fingerprint.py 0644 lib/frp_policy_fingerprint.py python
 project usr/local/lib/drlink/data/public_suffix_list.dat 0644 lib/data/public_suffix_list.dat none
 optional usr/local/lib/drlink/data/egress-recipes/https-api.json 0644 lib/data/egress-recipes/https-api.json none

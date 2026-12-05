@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `c0bd1522bc8035e13c12945ea81eb59d0fd63eb10389e827c50736df9d561907`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -302,6 +302,17 @@ set remote-access enabled
 ~~~
 
 Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+
+### Optional Rule expiry check (UX-06)
+
+For each of Remote Access, Internet Access and AI Access, as a user: create one Rule with `expires 1h`
+and one permanent Rule for a different destination; confirm `show` lists the absolute time and remaining time
+and the Wizard review states that expiry stops new connections only; move past the expiry and confirm a new
+request through the expired Rule is denied while the permanent Rule is unaffected; confirm the Rule is shown
+as `expired` (not `disabled`) and is still listed; extend it and confirm access returns after the reviewed
+change; confirm a session or job admitted before expiry is not claimed to be terminated. Record the real
+denial evidence for each plane. Status of this check on a candidate stays NOT_RUN until executed on that
+exact candidate.
 
 
 ## U-004 — Relay Host to another LAN destination — MANDATORY
@@ -670,6 +681,23 @@ Verify:
 - same-pool destination/service edit preserves endpoint;
 - TCP <-> Fixed TCP in-place cross-pool edit is rejected;
 - delete eventually releases endpoint reservation.
+
+Server-managed Remote Service substep (compatible Agent):
+
+~~~text
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+show managed-host <HOST> remote-services
+set managed-host <HOST> remote-service <NAME> disabled
+set managed-host <HOST> remote-service <NAME> enabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
+Agent application, PENDING versus APPLIED/FAILED, same-pool endpoint
+preservation, unchanged access policy, actual HTTPS traffic and confirmed
+deletion/release. Verify that conflicting local changes are not overwritten
+and another Agent cannot receive or acknowledge the host's request.
+Record any unsupported Agent implementation explicitly; do not count it as PASS.
 
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY

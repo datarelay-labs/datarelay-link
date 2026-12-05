@@ -25,7 +25,8 @@ from drlink_configuration_bundle import (
     read_bundle_from_path_or_stdin,
 )
 import drlink_control_cli as cli
-from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
+from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan, export_configuration_v24
+import drlink_v24 as v24
 
 
 def _public_bundle(name, address):
@@ -521,6 +522,31 @@ class ConfigurationBundleTests(unittest.TestCase):
         ai_ops = [c for c in plan.changes if c.family == "aiAccess"]
         self.assertTrue(ai_ops)
         self.assertTrue(all(c.op == "NO_CHANGE" for c in ai_ops))
+
+    def test_ai_async_job_timeout_cap_round_trips_and_inherit_clears(self):
+        self.plane.set_ai_principal("job-bot", enabled=True)
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET credential_status='active' WHERE name='job-bot'"
+        )
+        self.plane.commit_if_autonomous()
+        v24.set_permission_object(self.plane, "job-run", permissions=["command-exec"], oneshot=True)
+        v24.set_ai_access_rule(
+            self.plane, "job-timeout-rule", mode="whitelist", source="job-bot",
+            destination=v24.SERVER_SELF_TARGET, permission="job-run", enabled=False,
+            oneshot=True, job_timeout_seconds=120,
+        )
+        exported = export_configuration_v24(self.plane)
+        self.assertIn("job_timeout_seconds: 120", exported)
+        plan = prepare_v24_plan(self.plane, exported, role="server")
+        self.assertTrue(plan.no_change)
+        clear = exported.replace("job_timeout_seconds: 120", "job_timeout_seconds: null")
+        clear_plan = prepare_v24_plan(self.plane, clear, role="server")
+        self.assertFalse(clear_plan.no_change)
+        apply_v24_plan(self.plane, clear_plan, confirm=True)
+        row = self.plane.conn.execute(
+            "SELECT job_timeout_seconds FROM ai_policy_rules WHERE name='job-timeout-rule'"
+        ).fetchone()
+        self.assertIsNone(row[0])
 
 
 if __name__ == "__main__":

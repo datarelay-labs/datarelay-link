@@ -462,6 +462,57 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_unreadable_tls_intent_is_not_reported_as_unconfigured(self):
+        with mock.patch.object(mcp_tls, "load_state", side_effect=OSError("injected read error")):
+            self.assertEqual(
+                self.plane.mcp_public_url(),
+                "Unable to determine (TLS state unavailable)",
+            )
+
+    def test_unreadable_deployment_config_does_not_assume_public_frontend(self):
+        config = Path(self.tmp) / "etc/drlink/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"deployment_mode":"single443"}', encoding="utf-8")
+        original_read_text = Path.read_text
+
+        def fail_for_config(path, *args, **kwargs):
+            if path == config:
+                raise PermissionError("injected config read denial")
+            return original_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", fail_for_config):
+            self.assertIsNone(mcp_tls.explicit_deployment_mode(self.tmp))
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.require_public_frontend(self.tmp)
+            self.assertEqual(ctx.exception.failure_class, "MCP_DEPLOYMENT_MODE_UNKNOWN")
+
+        with mock.patch.object(mcp_tls, "explicit_deployment_mode", return_value=None):
+            view = mcp_tls.status_view(self.plane, self.tmp)
+            self.assertFalse(view["frontend_available"])
+            self.assertEqual(view["url"], "Unable to determine (deployment mode unavailable)")
+            renewal = mcp_tls.renew_if_due(self.plane, self.tmp, force=True, reload=False)
+            self.assertFalse(renewal["renewed"])
+            self.assertEqual(renewal["reason"], "deployment_mode_unavailable")
+
+    def test_mcp_tls_audit_uses_control_plane_audit_schema_and_redacts_secrets(self):
+        mcp_tls._audit(
+            self.plane,
+            "tls-test",
+            hostname="mcp.example.test",
+            extra={"token": "must-not-persist", "operation_id": "op-1"},
+        )
+        row = self.plane.conn.execute(
+            "SELECT action, entity_type, entity_id, operation, impact_summary "
+            "FROM audit_events WHERE entity_type='mcp_tls' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["action"], "tls-test")
+        self.assertEqual(row["entity_id"], "mcp.example.test")
+        details = json.loads(row["impact_summary"])
+        self.assertEqual(details["operation_id"], "op-1")
+        self.assertNotIn("token", details)
+        self.assertNotIn("must-not-persist", row["impact_summary"])
+
     def test_stopped_frontend_does_not_block_private_ca_or_import_recovery(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, hostname=host)
@@ -622,6 +673,13 @@ class McpTlsLifecycleTests(unittest.TestCase):
         with self.assertRaises(mcp_tls.McpTlsError) as ctx:
             mcp_tls.import_user_certificate(
                 self.plane, self.tmp, cert_path=str(wc), key_path=str(wk), reload=False
+            )
+        self.assertEqual(ctx.exception.failure_class, "HOSTNAME_MISMATCH")
+
+        wildcard_cert, wildcard_key = _synth_leaf("*.example.test")
+        with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+            mcp_tls.validate_cert_key_pair(
+                wildcard_cert, wildcard_key, hostname=host, require_chain=False
             )
         self.assertEqual(ctx.exception.failure_class, "HOSTNAME_MISMATCH")
 

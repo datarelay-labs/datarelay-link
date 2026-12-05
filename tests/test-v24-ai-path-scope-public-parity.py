@@ -115,7 +115,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         from unittest.mock import patch
         v24.set_permission_object(self.plane, "ops", permissions=["host-info","command-exec","file-read"], oneshot=True)
         script = ScriptedIO(["bot", "server:self", "ops", self.vendor_glob,
-                             "aella", "y", "y", "1"])
+                             "aella", "y", "", "y", "1"])
         set_wizard_io(script)
         with patch.object(self.plane, "native_mcp_local_accounts", return_value=["aella","root"]):
             rc, out, err = self._run("set","ai-access","native-wizard")
@@ -172,7 +172,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         with self.assertRaisesRegex(v24.ControlPlaneError,"single nonprivileged reader"):
             v24.set_ai_access_rule(self.plane,"native-to-reader",permission="read-only",confirm=True)
         self.assertEqual(self.plane.current_revision(),revision)
-        script=ScriptedIO(["bot","server:self","read-only","","y","1"])
+        script=ScriptedIO(["bot","server:self","read-only","","","y","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_reader_ready",return_value=True), \
              patch.object(self.plane,"native_mcp_reader_account",return_value=reader,create=True):
@@ -209,7 +209,7 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_command_only_wizard_includes_cwd_scope(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["host-info","command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"aella","y","1"])
+        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"aella","","y","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=["aella"]):
             rc,out,err=self._run("set","ai-access","native-command")
@@ -231,7 +231,7 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_rule_can_enter_same_server_setup_inline(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"y","aella","y","1"])
+        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"y","aella","","y","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",side_effect=[[],["aella"]]), \
              patch("drlink_v24_wizard._configure_mcp_local_execution",return_value=0) as setup:
@@ -247,7 +247,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         v24.set_ai_access_rule(self.plane,"native-edit",source="bot",destination="server:self",
             permission="command-only",paths=[self.vendor_glob],
             execution={"default":"aella","accounts":["aella","root"]},enabled=True,confirm=True)
-        script=ScriptedIO(["bot","server:self","command-only","","aella","n","y","1"])
+        script=ScriptedIO(["bot","server:self","command-only","","aella","n","","y","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=["aella","root"]):
             rc,out,err=self._run("set","ai-access","native-edit")
@@ -260,7 +260,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         self.assertEqual(v24.ai_rule_execution(row),{"default":"aella","accounts":["aella"]})
 
     def test_full_management_default_paths_and_managed_no_account_prompt(self):
-        script=ScriptedIO(["bot","ubuntu-prod","Full management profile","","y","1"])
+        script=ScriptedIO(["bot","ubuntu-prod","Full management profile","","","y","1"])
         set_wizard_io(script)
         rc,out,err=self._run("set","ai-access","managed-full")
         self.assertEqual(rc,0,err)
@@ -639,7 +639,7 @@ configurationBundle:
     def test_named_free_profile_review_cancel_then_apply(self):
         before = self.plane.current_revision()
         answers = ["profile-rule", "bot", "ubuntu-prod", "Read-only profile",
-                   self.vendor_glob, "y"]
+                   self.vendor_glob, "", "y"]
         set_wizard_io(ScriptedIO(answers + ["0"]))
         rc, _, err = self._run("set", "ai-access")
         self.assertEqual(rc, 0, err)
@@ -666,7 +666,7 @@ configurationBundle:
         self.assertEqual(self.plane.current_revision(), before)
 
     def test_wizard_examples_and_identity_rule_view(self):
-        scripted = ScriptedIO(["1", "1", "2", "*", "?", "/**", "y", "1"])
+        scripted = ScriptedIO(["1", "1", "2", "*", "?", "/**", "", "y", "1"])
         set_wizard_io(scripted)
         rc, _, err = self._run("set", "ai-access", "wizard-all")
         self.assertEqual(rc, 0, err)
@@ -765,7 +765,7 @@ configurationBundle:
     def test_wizard_binds_paths_for_file_permission(self):
         # AI Access is WHITELIST-only; wizard does not ask for policy mode.
         # Choices: identity bot, dest ubuntu-prod, permission read-only
-        # (info-only=1, read-only=2), paths, enabled, apply.
+        # (info-only=1, read-only=2), paths, inherited Job timeout, enabled, apply.
         set_wizard_io(
             ScriptedIO(
                 [
@@ -773,6 +773,7 @@ configurationBundle:
                     "1",
                     "2",
                     self.vendor_glob,
+                    "",
                     "y",
                     "1",
                 ]

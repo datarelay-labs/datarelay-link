@@ -4340,56 +4340,93 @@ frp_lock_pid_alive() {
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
+frp_lock_dir_age() {
+  python3 -c 'import os,sys,time;print(int(time.time()-os.stat(sys.argv[1]).st_mtime))' "$1" 2>/dev/null || echo 0
+}
+
+# A mkdir lock is held while its owner PID is alive, or while the creator is
+# still publishing the PID (mkdir and the PID write are two steps). A directory
+# that never got a PID for 10 s belongs to a creator that died in between.
+frp_lock_dir_held() {
+  local pid
+  pid="$(tr -d '\n' 2>/dev/null <"$1/pid" || true)"
+  if [[ -n "$pid" ]]; then
+    frp_lock_pid_alive "$pid"
+    return
+  fi
+  [[ "$(frp_lock_dir_age "$1")" -lt 10 ]]
+}
+
+# Reclaim a dead owner's mkdir lock by atomic rename so two reclaimers cannot
+# both delete a lock the other just created; hand it back if what was moved is
+# not the lock that was judged stale.
+frp_lock_reclaim_dir() {
+  local lock="$1" seen pid moved
+  seen="$(tr -d '\n' 2>/dev/null <"$lock/pid" || true)"
+  moved="${lock}.stale.$$"
+  mv "$lock" "$moved" 2>/dev/null || return 0
+  pid="$(tr -d '\n' 2>/dev/null <"$moved/pid" || true)"
+  if [[ "$pid" != "$seen" ]] && frp_lock_dir_held "$moved"; then
+    mv "$moved" "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "$moved"
+}
+
 frp_acquire_client_lock() {
-  local lock pid
+  local lock pid attempt=0
+  local busy="ERROR: another Data Relay Link Agent management operation is already running."
   lock="$(frp_client_lock_dir)"
   mkdir -p "$(dirname "$lock")"
   if [[ -d "$lock" ]]; then
-    pid="$(tr -d '\n' <"$lock/pid" 2>/dev/null || true)"
-    if frp_lock_pid_alive "$pid"; then
-      echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
+    if frp_lock_dir_held "$lock" || ! frp_lock_reclaim_dir "$lock"; then
+      echo "$busy" >&2
       return 1
     fi
-    rm -rf "$lock"
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    # The lock file is never unlinked: a peer that already opened it would
+    # otherwise lock a dead inode while a newcomer locks a fresh one.
+    while :; do
+      if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]]; then
+        exec {FRP_CLIENT_LOCK_FD}>>"$lock"
+      fi
+      if ! flock -n "$FRP_CLIENT_LOCK_FD"; then
+        echo "$busy" >&2
+        exec {FRP_CLIENT_LOCK_FD}>&-
+        unset FRP_CLIENT_LOCK_FD
+        return 1
+      fi
+      if [[ "/dev/fd/$FRP_CLIENT_LOCK_FD" -ef "$lock" ]]; then
+        break
+      fi
+      # The path was replaced after open (an older release unlinked it).
+      exec {FRP_CLIENT_LOCK_FD}>&-
+      unset FRP_CLIENT_LOCK_FD
+      attempt=$((attempt + 1))
+      if [[ "$attempt" -ge 5 ]]; then
+        echo "$busy" >&2
+        return 1
+      fi
+    done
+    printf '%s\n' "$$" >"${lock}.pid"
+    chmod 600 "$lock" 2>/dev/null || true
+    return 0
   fi
   if [[ -f "$lock" ]]; then
     pid=""
     if [[ -f "${lock}.pid" ]]; then
       pid="$(tr -d '\n' <"${lock}.pid")"
     fi
-    if frp_lock_pid_alive "$pid" && ! command -v flock >/dev/null 2>&1; then
-      echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
+    if frp_lock_pid_alive "$pid"; then
+      echo "$busy" >&2
       return 1
     fi
-    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]] && ! command -v flock >/dev/null 2>&1; then
-      if ! frp_lock_pid_alive "$pid"; then
-        rm -f "$lock" "${lock}.pid"
-      fi
-    fi
-  fi
-  if command -v flock >/dev/null 2>&1; then
-    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]]; then
-      exec {FRP_CLIENT_LOCK_FD}>>"$lock"
-    fi
-    if ! flock -n "$FRP_CLIENT_LOCK_FD"; then
-      echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
-      exec {FRP_CLIENT_LOCK_FD}>&-
-      unset FRP_CLIENT_LOCK_FD
-      return 1
-    fi
-    printf '%s\n' "$$" >"${lock}.pid"
-    chmod 600 "$lock" 2>/dev/null || true
-    return 0
+    rm -f "$lock" "${lock}.pid"
   fi
   if ! mkdir "$lock" 2>/dev/null; then
-    pid="$(tr -d '\n' <"$lock/pid" 2>/dev/null || true)"
-    if frp_lock_pid_alive "$pid"; then
-      echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
-      return 1
-    fi
-    rm -rf "$lock"
-    if ! mkdir "$lock" 2>/dev/null; then
-      echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
+    if frp_lock_dir_held "$lock" || ! frp_lock_reclaim_dir "$lock" || ! mkdir "$lock" 2>/dev/null; then
+      echo "$busy" >&2
       return 1
     fi
   fi
@@ -4398,19 +4435,21 @@ frp_acquire_client_lock() {
 }
 
 frp_release_client_lock() {
-  local lock
+  local lock owner
   lock="$(frp_client_lock_dir)"
   if [[ -n "${FRP_CLIENT_LOCK_FD:-}" ]]; then
-    flock -u "$FRP_CLIENT_LOCK_FD" 2>/dev/null || true
-    exec {FRP_CLIENT_LOCK_FD}>&- 2>/dev/null || true
-    unset FRP_CLIENT_LOCK_FD
+    # Drop the owner marker while still owning the lock, then unlock. The
+    # lock file itself stays: it is the stable inode every contender locks.
     rm -f "${lock}.pid"
-    if [[ -f "$lock" ]]; then
-      rm -f "$lock"
-    fi
+    flock -u "$FRP_CLIENT_LOCK_FD" 2>/dev/null || true
+    exec {FRP_CLIENT_LOCK_FD}>&-
+    unset FRP_CLIENT_LOCK_FD
   fi
   if [[ -d "$lock" ]]; then
-    rm -rf "$lock"
+    owner="$(tr -d '\n' 2>/dev/null <"$lock/pid" || true)"
+    if [[ -z "$owner" || "$owner" == "$$" ]]; then
+      rm -rf "$lock"
+    fi
   fi
 }
 
@@ -6346,6 +6385,13 @@ frp_client_apply_upgrade() {
   # shellcheck disable=SC2064
   trap '_frp_client_upgrade_release_lock' RETURN
 
+  if [[ -f "$source/tools/frp_hostname_preflight.py" ]]; then
+    if ! python3 "$source/tools/frp_hostname_preflight.py" \
+      --db "$(frp_client_path /var/lib/drlink/drlink.db)"; then
+      echo "HOSTNAME_POLICY_PREFLIGHT=WARNING preflight failed; existing rows preserved" >&2
+    fi
+  fi
+
   local kind="${_FRP_CLIENT_UPDATE_KIND:-bundle}"
   local candidate_meta candidate_channel="unknown" candidate_ref="unknown"
   local candidate_head=""
@@ -6539,7 +6585,7 @@ frp_client_apply_upgrade() {
 
   # The freshly installed lifecycle worker can reconcile pending intent when
   # its unit restarts. Exclude those writes throughout the protected snapshot
-  # window. Keep this lock inode: client-manage.lock is removed on release.
+  # window. Keep this lock inode, as client-manage.lock does.
   local preservation_lock
   preservation_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
   exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>>"$preservation_lock"

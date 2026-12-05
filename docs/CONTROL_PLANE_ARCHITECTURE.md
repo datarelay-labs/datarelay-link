@@ -113,6 +113,12 @@ SQLite is embedded and local. No PostgreSQL, MySQL, Redis, or external database 
 
 The database owns durable identity, relationships, policy, revision metadata, and audit metadata. Runtime components do not treat generated JSON or legacy flat files as authoritative state.
 
+### Typed references and delayed use
+
+Delayed operations that cross an authorization/use boundary carry immutable typed IDs and the admitted `row_version` of each dependency. `drlink_references.capture_references()` records these snapshots, `references_of()` provides the shared incoming-dependency inventory for deletion checks, and `revalidate_at_use()` checks the snapshot inside the same SQLite write transaction as the state transition or effect. A missing, unknown, malformed, or changed reference fails closed. Deletion paths retain their resource-specific reference listings and repeat the shared integrity check at the write boundary.
+
+Queued MCP Bridge operations re-evaluate the current AI Access policy and then revalidate captured policy, identity, endpoint, Rule, and referenced Object/Group/Permission versions immediately before claim. Managed Host Groups are backed by the signed client registry rather than SQLite rows; their membership is checked by the same current-policy evaluation at claim, not represented as a fabricated SQLite row version. A policy edit does not terminate an already-running command. Pre-snapshot Bridge jobs with the old `{operand}` authorization context remain compatible: they receive current-policy authorization at claim but have no historical row-version snapshot to compare. Low-level direct queue callers that omit authorization context retain their existing internal queue contract; the MCP Bridge never uses that path. New Bridge dispatches always include the typed snapshot.
+
 Recommended SQLite settings:
 
 ```sql
@@ -379,6 +385,61 @@ row_version
 created_at
 updated_at
 ```
+
+An HTTPS Remote Service may also have an operator-assigned `public_hostname`.
+It is a unique, fully-qualified DNS name and is published alongside the
+existing allocated `public_port`; this does not change port allocation or TLS
+termination. DNS and the service's certificate remain operator-managed, and
+the backend continues to receive the original TLS stream. Hostname-only
+publication avoids browser cookie collisions between services on different
+ports of one hostname when applications accept their assigned host. Applications
+New or changed aliases reject `localhost`, `.localhost`, `.local`, `.test`,
+`.invalid`, and `.onion`. Private `.internal` names are accepted when operator
+DNS resolves them and the service certificate covers the name. Unchanged stored
+aliases are preserved during synchronization; upgrade preflight warns about
+legacy localhost and `.local` rows without modifying them. Applications that
+set parent-domain cookies or redirect to a fixed origin still need their
+own base-URL configuration. In `single443` mode, shared-443 routing is disabled by default and requires
+`remote_service_sni_enabled: true` in the server config. It requires a DNS
+control hostname. When enabled, the frontend routes the assigned hostname on
+shared TCP/443 by exact TLS SNI to that
+service's allocated FRP port. The backend still terminates TLS and receives the
+original SNI and HTTP Host; certificates remain service-owned. Because TLS is
+opaque to the frontend on service routes, each service application must reject
+an HTTP Host that does not match its TLS authority when its own security model
+requires strict binding. The control hostnames terminate on the existing
+private/public TLS frontend and their HTTP Host must match TLS SNI. Unknown or
+absent SNI has no upstream and closes. The configured Control/MCP hostname
+must match a certificate SAN or CN exactly; wildcard certificates are not
+supported for that hostname. This constraint applies to the Control/MCP
+certificate validation path. Service certificates remain backend-managed and
+are passed through unchanged. The shared stream idle timeout applies equally
+to the Control TLS upstream and Remote Service passthrough upstreams; active
+traffic resets the configured interval for both. The
+existing hostname-plus-allocated-port endpoint continues to work. In `direct`
+mode, only the hostname-plus-port endpoint is available.
+
+Client address forwarding is deliberately separate from Remote Service TLS
+passthrough. The generated HTTP reverse-proxy locations set `X-Forwarded-For`
+and `X-Real-IP` from nginx's peer address; the MCP Bridge trusts forwarded
+addresses only from its loopback proxy peer. Shared-443 Remote Service traffic
+is opaque TLS, so nginx cannot add HTTP forwarding headers without terminating
+TLS and changing the existing certificate and trust boundary. PROXY protocol is
+not enabled on the stream listener or FRP service listeners by default; adding
+it requires compatible receivers at every hop and an explicit protocol
+negotiation/configuration change. This preserves existing FRP and backend
+compatibility. Consequently, a passthrough backend sees its FRP-side peer, not
+the original browser address, unless the application has a separate trusted
+client-address mechanism.
+
+Shared-443 stream connections, including Control connections, close after
+3,600 seconds without traffic by default. This one-hour idle timeout supports long-lived HTTPS and
+WebSocket sessions while bounding abandoned connections; active traffic resets
+the idle interval. Operators may set
+`remote_service_idle_timeout_seconds` in server `config.json` to an integer
+from 60 through 86,400 seconds. Invalid types and out-of-range values fail
+closed during frontend configuration generation. The setting applies only to
+the shared-443 stream routes; it does not change port-based listeners.
 
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
 

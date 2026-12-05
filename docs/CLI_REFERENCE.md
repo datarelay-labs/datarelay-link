@@ -120,6 +120,10 @@ set server bootstrap-hostname <FQDN>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> destination this-host service https hostname app.example.com enabled
+set managed-host <HOST> remote-service <NAME> hostname none
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -149,6 +153,7 @@ set permission-group <GROUP>
 
 set ai-access
 set ai-access <RULE>
+set ai-access <RULE> job-timeout <seconds|inherit>
 set ai-access enabled
 set ai-access disabled
 
@@ -197,6 +202,42 @@ set remote-access block-partner mode blacklist source partner-office destination
 Rule detail uses `Service` for the selected Service Object or Service Group name,
 which can be reused in `test` or an edit. `Service details` shows its expanded
 protocol/port values; those values do not replace the named selector.
+
+### Optional Rule expiry (WHITELIST allow Rules)
+
+Remote Access and Internet Access Rules, plus AI Access Rules, accept optional
+`expires` and AI-only `job-timeout` fields. Omit a field to preserve its current
+value; `job-timeout inherit` clears the Rule cap.
+
+```text
+set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
+set internet-access allow-update source office destination updates.example.com expires 2026-12-31T09:00:00+09:00
+set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
+set ai-access managed-run source automation-ai destination ubuntu-prod permission command-exec job-timeout 1800 enabled
+```
+
+- `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
+  absolute time. `expires <RFC3339 with offset>` is stored as that instant in UTC. `expires never` clears it.
+- A new Rule is permanent. Editing a Rule without `expires` keeps its current value.
+
+### Managed Host Async Job deadline
+
+`job_start` defaults to 3,600 seconds; its hard maximum is 86,400 seconds. The
+requested timeout must be within the minimum configured Server, Agent and
+matching Rule caps or the Bridge denies the start and records the requested
+timeout, effective cap and limiting source. Use `frp-server-set managed-job-timeout-cap <1..86400>`
+for the Server setting and
+`job-timeout <seconds|inherit>` on an AI Access Rule. The Agent-local cap is
+`DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` in its service environment. These
+settings apply only to Async Jobs; synchronous `exec` remains 30 seconds.
+- Only an allow Rule in a WHITELIST can expire. A BLACKLIST Rule or a deny Rule is rejected with no change.
+- An expired Rule is kept and shown as `expired`, which is different from `disabled`. Setting a later
+  `expires` (or `never`) on an enabled expired Rule reactivates it after the normal review.
+- When the last Rule of a WHITELIST expires the plane keeps its mode: access is denied, never opened.
+- Expiry is checked for every new connection, request or job (including AI jobs that were queued before
+  they start). It does not end sessions or jobs that were already admitted.
+- Creating or changing an expiry is audited with the absolute time. The first time an expired Rule causes a
+  denial, one `rule-expiry-observed` audit event is written; repeated denials do not add more.
 
 Internet Access:
 
@@ -263,11 +304,32 @@ Remote Access disabled enforcement means ALLOW ALL.
 
 There is no public rule-order command and no per-rule `allow|deny` action field.
 
+### Managed Host Remote Service (Server)
+
+The Server operator can create or edit a compatible Agent's Remote Service using the
+reviewed wizard or one-shot command above, and can disable/enable it using the
+same named command with only `disabled` or `enabled`. The owning Agent receives
+the typed request on its authenticated lifecycle exchange and uses its existing
+local mutation and synchronization logic. `show managed-host <HOST> remote-services`
+lists the request result (`PENDING`, `APPLIED`, or `FAILED`) separately from runtime
+health. A queued request is not a working endpoint. A disconnected or older
+Agent may leave a request pending; do not assume success. Concurrent local
+configuration changes reject the queued edit instead of overwriting them.
+Existing TCP/Fixed TCP Service Objects and Groups are selected in the wizard (UDP and
+other unsupported choices are not offered), and a missing Service Object can be
+created inline. An Apply that changes nothing writes no revision. Existing access policies
+remain unchanged; test the appropriate policy and real traffic independently.
+Deletion requires confirmation, and same-pool edits preserve the existing
+endpoint. Linux/macOS Agents apply requests in the Python lifecycle worker and
+Windows Agents in the PowerShell lifecycle worker, under the same local lock and
+with the same stale-definition, replay and result rules.
+
 ## 6. Server unset commands
 
 ```text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 

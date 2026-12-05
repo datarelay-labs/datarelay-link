@@ -71,6 +71,52 @@ SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Secrets in free-form log text. SECRET_RE only matches a few product-specific
+# shapes; logs also carry generic credentials (JSON fields, headers, assignments,
+# multi-line private keys), so these patterns redact the value and keep the key.
+_PEM_BLOCK_RE = re.compile(
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)',
+    re.DOTALL,
+)
+# A tail-truncated log can start inside a key body, leaving an END marker with no
+# BEGIN. Key body lines are whitespace-free tokens, so the run of such lines right
+# before the stray END is key material; ordinary log lines (which contain
+# whitespace) stop the run and are kept.
+_PEM_END_RE = re.compile(r'-----END [A-Z ]*PRIVATE KEY-----')
+
+
+def _redact_orphan_key_ends(text):
+    # Linear single pass: a regex over the whole text would backtrack
+    # quadratically on long runs of whitespace-free lines.
+    if '-----END ' not in text:
+        return text
+    out = []
+    for line in text.split('\n'):
+        if _PEM_END_RE.search(line):
+            while out and out[-1].strip() and not re.search(r'\s', out[-1].strip()):
+                out.pop()
+            out.append('[redacted private key]')
+        else:
+            out.append(line)
+    return '\n'.join(out)
+_SECRET_FIELD = (
+    r'(?:client[_-]?secret|(?:access|refresh|id|auth|api|session|bootstrap|bearer)[_-]?token|'
+    r'secret|password|passwd|api[_-]?key|private[_-]?key|mgmt[_-]?mac[_-]?key)'
+)
+_AUTH_HEADER_RE = re.compile(
+    r'((?:proxy-)?authorization["\']?\s*[:=]\s*["\']?)(?:(?:bearer|basic|token)\s+)?[^\s"\',;}]+',
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r'\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}', re.IGNORECASE)
+_FIELD_QUOTED_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
+    re.IGNORECASE,
+)
+_FIELD_BARE_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?!\[redacted\]|<redacted>)[^\s"\',;&}\]]+',
+    re.IGNORECASE,
+)
+
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 SUPPORTED_DISTRO_IDS = {
     'ubuntu', 'rocky', 'almalinux', 'amzn', 'centos', 'rhel', 'debian', 'fedora',
@@ -139,6 +185,12 @@ def redact(text):
     if not text:
         return ''
     text = str(text)
+    text = _PEM_BLOCK_RE.sub('[redacted private key]', text)
+    text = _redact_orphan_key_ends(text)
+    text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + '[redacted]', text)
+    text = _BEARER_RE.sub(lambda m: m.group(1) + ' [redacted]', text)
+    text = _FIELD_QUOTED_RE.sub(lambda m: m.group(1) + '"[redacted]"', text)
+    text = _FIELD_BARE_RE.sub(lambda m: m.group(1) + '[redacted]', text)
     # Preserve /i/<redacted> shape for short-URL path logs.
     text = re.sub(r'(/i/)[^/?\s#]+', r'\1<redacted>', text, flags=re.IGNORECASE)
     text = re.sub('((?:https://[^/\\s]+|GET |HEAD )/)([A-Za-z0-9_-]{6,8})(?=[?\\s\\"\\\'#$|)]|$)', lambda m: m.group(1)+'<redacted>' if m.group(2).lower() not in ('enroll','zt0000','zt000000','healthz') else m.group(0), text)
@@ -191,6 +243,24 @@ def run_cmd(args, timeout=10, input_bytes=None):
 
 def openssl_bin():
     return shutil.which('openssl')
+
+
+def _flock_file_held(path):
+    """True when another process holds the flock on the management lock file."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        with open(str(path), 'rb') as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except (IOError, OSError):
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return True
 
 
 def _doctor_is_darwin():
@@ -1687,13 +1757,17 @@ def check_backups_and_locks(report, paths, role):
     lock = paths.p('/etc/frp/client-manage.lock')
     pid = None
     lock_exists = lock.exists()
+    held_by_flock = False
     if lock.is_dir():
         pid_path = lock / 'pid'
         if pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     elif lock.is_file():
+        # The flock lock file is a persistent inode: it exists whether or not
+        # anyone holds it. Only a held lock is reported.
+        held_by_flock = lock_exists = _flock_file_held(lock)
         pid_path = Path(str(lock) + '.pid')
-        if pid_path.is_file():
+        if lock_exists and pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     if lock_exists:
         alive = False
@@ -1703,8 +1777,8 @@ def check_backups_and_locks(report, paths, role):
                 alive = True
             except OSError:
                 alive = False
-        if alive:
-            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % pid, '', 'state')
+        if alive or held_by_flock:
+            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % (pid or 'unknown'), '', 'state')
         else:
             report.add(
                 'stale_lock', WARN,
@@ -2402,6 +2476,7 @@ def check_egress_control(report, paths, facts, cfg):
         return
 
     infra = None
+    infra_load_error = None
     for candidate in [
         Path(__file__).resolve().parent / 'frp_infrastructure_ports.py',
         Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
@@ -2412,8 +2487,8 @@ def check_egress_control(report, paths, facts, cfg):
                 infra = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(infra)
                 break
-            except Exception:
-                pass
+            except (ImportError, OSError, AttributeError, ValueError) as exc:
+                infra_load_error = type(exc).__name__
     if infra is not None:
         try:
             registry_path = paths.p('/var/lib/drlink/registry.json')
@@ -2444,6 +2519,14 @@ def check_egress_control(report, paths, facts, cfg):
                 INTERNET_ACCESS_LISTENER_RECOVERY,
                 'state',
             )
+    elif infra_load_error:
+        report.add(
+            'EGRESS_PORT_COLLISION', INFO,
+            'Internet Access listener port collision check is unavailable',
+            'infrastructure port registry could not be loaded (%s)' % infra_load_error,
+            're-run the server installer or restore frp_infrastructure_ports.py',
+            'state',
+        )
 
     conn_rel = '/var/log/drlink/egress/connections.jsonl'
     if isinstance(cfg, dict):
@@ -2485,8 +2568,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            unit_active = 'unknown'
+            unit_enabled = 'unknown'
     if unit_enabled in ('enabled', 'static', 'linked'):
         report.add('EGRESS_UNIT_ENABLED', PASS, 'drlink-egress is enabled', unit_enabled, '', 'runtime')
     elif unit_enabled == 'disabled':
@@ -2528,8 +2612,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             tcp_unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            tcp_unit_active = 'unknown'
+            tcp_unit_enabled = 'unknown'
     if tcp_unit_enabled in ('enabled', 'static', 'linked'):
         report.add(
             'EGRESS_TCP_UNIT_ENABLED', PASS,
@@ -2838,6 +2923,7 @@ def check_egress_control(report, paths, facts, cfg):
 def check_server(report, paths, facts, skip_network):
     expect_root = bool(facts.get('expect_root_owner'))
     cfg, err = load_json_path(paths, '/etc/drlink/config.json')
+    config_available = not err and isinstance(cfg, dict)
     if err:
         report.add(
             'server_config', FAIL,
@@ -3271,7 +3357,7 @@ def check_server(report, paths, facts, skip_network):
 
     bootstrap_abs = '/var/lib/drlink/bootstrap'
     enrollments_abs = '/var/lib/drlink/enrollments'
-    retention_days = 30
+    retention_days = 30 if config_available else None
     if cfg:
         configured = str(cfg.get('bootstrap_dir') or '').strip()
         enrollments = str(cfg.get('enrollments_dir') or '').strip()
@@ -3297,13 +3383,23 @@ def check_server(report, paths, facts, skip_network):
             except Exception:
                 elc = None
             break
-    if elc is not None and cfg:
+    if not config_available:
+        config_detail = err or 'server config.json is not an object'
+        report.add(
+            'enrollment_retention_config', WARN,
+            'enrollment retention policy is unknown because server config.json is unavailable',
+            config_detail,
+            'Restore /etc/drlink/config.json from backup or re-run the same immutable Server installer; '
+            'preserve deployment mode and Server identity. Do not assume a retention period while the configuration is unreadable.',
+            'state',
+        )
+    elif elc is not None and cfg:
         try:
             retention_days = elc.retention_days_from_config(cfg)
         except Exception as exc:
             report.add(
                 'enrollment_retention_config', WARN,
-                'enrollment_retention_days is invalid; using default 30',
+                'enrollment_retention_days is invalid; retention policy is unknown',
                 str(exc),
                 'Enrollment retention is installer-owned. Use the same immutable Server installer '
                 'to restore the supported 30-day default; preserve deployment mode and Server identity. '
@@ -3311,9 +3407,17 @@ def check_server(report, paths, facts, skip_network):
                 'and system diagnostics. Do not invent a retention set command or edit config.json by hand.',
                 'state',
             )
-            retention_days = 30
+            retention_days = None
     if paths.is_dir(bootstrap_abs) or paths.is_dir(enrollments_abs):
-        if elc is not None:
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown; age-based eligibility was not evaluated',
+                'valid Server configuration is required to evaluate retained enrollment records',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        elif elc is not None:
             findings, status = elc.doctor_scan_enrollment_lifecycle(
                 enrollments_abs, bootstrap_abs, retention_days
             )
@@ -3363,13 +3467,22 @@ def check_server(report, paths, facts, skip_network):
                 'state',
             )
     else:
-        report.add(
-            'enrollment_retention', INFO,
-            'enrollment retention policy: %s days' % retention_days,
-            'active=0 terminal=0 eligible=0',
-            '',
-            'state',
-        )
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown',
+                'valid Server configuration is required to determine retention',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        else:
+            report.add(
+                'enrollment_retention', INFO,
+                'enrollment retention policy: %s days' % retention_days,
+                'active=0 terminal=0 eligible=0',
+                '',
+                'state',
+            )
 
     if cfg:
         ports = server_config_ports(cfg)

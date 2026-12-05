@@ -381,11 +381,13 @@ def _show_internet_status(plane: ControlPlane) -> int:
                 cfg = loaded
         except (OSError, ValueError):
             cfg = {}
+    proxy_error = None
     try:
         host, port = listen_bind(cfg or None)
         proxy = "%s:%s" % (host, port)
     except Exception as exc:
         proxy = "unavailable (%s)" % exc
+        proxy_error = str(exc)
     sys.stdout.write(
         "\n".join(
             [
@@ -402,6 +404,18 @@ def _show_internet_status(plane: ControlPlane) -> int:
             ]
         )
         + "\n"
+    )
+    import drlink_service_diagnosis as diag
+
+    sys.stdout.write(
+        diag.render_diagnosis(
+            diag.internet_access_stages(
+                mode=mode,
+                enforcement=enforcement,
+                enabled_rules=enabled,
+                proxy_error=proxy_error,
+            )
+        ).lstrip("\n")
     )
     return 0
 
@@ -862,7 +876,7 @@ def _set(plane: ControlPlane, rest, client_sel):
     if res == "published-service":
         # Client form: set published-service <SERVICE> ...
         # Test/server form: set published-service <CLIENT> <SERVICE> ...
-        if len(rest) >= 3 and rest[2] in ("type", "target-mode", "target-host", "target-port", "enabled"):
+        if len(rest) >= 3 and rest[2] in ("type", "target-mode", "target-host", "target-port", "hostname", "enabled"):
             svc = rest[1]
             client = client_sel
             idx = 2
@@ -886,6 +900,10 @@ def _set(plane: ControlPlane, rest, client_sel):
                 idx += 2
             elif key == "target-port":
                 fields["target_port"] = int(rest[idx + 1])
+                idx += 2
+            elif key == "hostname":
+                value = rest[idx + 1]
+                fields["public_hostname"] = "" if value.lower() in ("none", "off", "clear") else value
                 idx += 2
             elif key == "enabled":
                 fields["enabled"] = True
@@ -958,10 +976,11 @@ def _set(plane: ControlPlane, rest, client_sel):
             from drlink_control_db import utc_now_iso
             from drlink_control_plane import _new_id
             eid = _new_id("enr")
-            plane.conn.execute(
-                "INSERT INTO enrollments(id, kind, status, created_at) VALUES (?, ?, 'issued', ?)",
-                (eid, kind, utc_now_iso()),
-            )
+            with plane.batch():
+                plane.conn.execute(
+                    "INSERT INTO enrollments(id, kind, status, created_at) VALUES (?, ?, 'issued', ?)",
+                    (eid, kind, utc_now_iso()),
+                )
             return {"entity": {"type": "enrollment", "id": eid}, "operation": "create"}
         _run(plane._mutate, "set enrollment %s" % kind, "create enrollment", write)
         sys.stdout.write("Enrollment created. Secret is not redisplayed.\n")
@@ -1167,7 +1186,8 @@ def _unset(plane: ControlPlane, rest, client_sel):
         _run(plane.unset_ai_principal, rest[1])
         return 0
     if res == "enrollment":
-        plane.conn.execute("DELETE FROM enrollments WHERE id = ?", (rest[1],))
+        with plane.batch():
+            plane.conn.execute("DELETE FROM enrollments WHERE id = ?", (rest[1],))
         return 0
     if rest[0] == "mcp-server":
         v24cli._require_server(plane, "MCP Server settings")
@@ -1346,9 +1366,16 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     )
 
     rollback_text = build_v24_rollback_bundle(plane, target_text)
-    plan = prepare_v24_plan(plane, rollback_text)
+    plan = prepare_v24_plan(
+        plane, rollback_text, allow_legacy_hostname_restore=True
+    )
     sys.stdout.write("Rollback target: revision %s\n" % revision)
     sys.stdout.write(format_v24_plan(plan).replace("No changes were applied.\n", ""))
+    from drlink_v24 import pending_managed_remote_service_request_lines
+    pending = pending_managed_remote_service_request_lines(plane)
+    if pending:
+        sys.stdout.write("Pending Remote Service requests are not part of the configuration and stay queued:\n")
+        sys.stdout.write("".join("  %s\n" % line for line in pending))
     if plan.no_change:
         sys.stdout.write("Rollback result: NO CHANGE\n")
         return 0

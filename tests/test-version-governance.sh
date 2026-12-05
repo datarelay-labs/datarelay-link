@@ -76,9 +76,8 @@ for rel in (
     end = text.index("\npermissions:", start)
     actual = text[start:end + 1]
     expected = EXPECTED_ON
-    if rel == ".github/workflows/macos-client.yml":
-        # Apple Silicon is too expensive for ordinary PRs. Keep the job
-        # manually runnable against an exact owner-selected candidate.
+    if rel in (".github/workflows/lint.yml", ".github/workflows/macos-client.yml"):
+        # Both workflows retain their explicit manual qualification trigger.
         expected += "  workflow_dispatch:\n"
     if actual.strip() != expected.strip():
         raise SystemExit(f"{rel}: unexpected trigger block:\n{actual}")

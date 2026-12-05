@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""MHJ-1..4: Agent-side durable long job supervisor (POSIX deterministic suite).
+
+Covers async start/poll/input/stop, bounded cursors, ownership, deadlines,
+quota, restart recovery with UNKNOWN on unconfirmed state, TTL and secret hygiene.
+Windows ConPTY/PTY and real-host runs are NOT covered here (recorded NOT_RUN).
+"""
+
+import base64
+import json
+import os
+import signal
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from drlink_agent_jobs import JobError, JobSupervisor  # noqa: E402
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def drain(sup, key, owner, *, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    out, err, oc, ec = b"", b"", 0, 0
+    while True:
+        res = sup.poll(key, owner, stdout_cursor=oc, stderr_cursor=ec, wait_ms=200)
+        chunk = base64.b64decode(res["stdout"]["data_b64"])
+        out += chunk
+        oc = res["stdout"]["next_cursor"]
+        chunk = base64.b64decode(res["stderr"]["data_b64"])
+        err += chunk
+        ec = res["stderr"]["next_cursor"]
+        if (res["state"] not in ("RUNNING", "STARTING")
+                and not res["stdout"]["data_b64"] and not res["stderr"]["data_b64"]):
+            return res, out, err
+        if time.monotonic() > deadline:
+            raise AssertionError("job did not finish: %r" % res["state"])
+
+
+class LongJobTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="mhj-")
+        self.root = Path(self._tmp.name) / "jobs"
+        self.sup = JobSupervisor(str(self.root), max_concurrent=3,
+                                 output_limit=4096, page_limit=1024,
+                                 max_execution_seconds=60)
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        try:
+            self.sup.shutdown_children()
+        finally:
+            self._tmp.cleanup()
+
+    def test_start_is_async_and_output_pages_are_cursor_bounded(self):
+        t0 = time.monotonic()
+        rec = self.sup.start("j-async", "sleep 1; printf '%s' $(python3 -c \"print('x'*3000)\")",
+                             owner="p1", host_id="h1", execution_timeout=20)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(rec["state"], "RUNNING")
+        res, out, _ = drain(self.sup, "j-async", "p1")
+        self.assertEqual(res["state"], "DONE")
+        self.assertEqual(res["exit_status"], 0)
+        self.assertEqual(out, b"x" * 3000)
+        first = self.sup.poll("j-async", "p1", stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+        self.assertLessEqual(len(base64.b64decode(first["stdout"]["data_b64"])), 1024)
+        self.assertEqual(first["stdout"]["next_cursor"], 1024)
+
+    def test_start_is_idempotent_by_job_key(self):
+        marker = self.root.parent / "count"
+        cmd = "echo run >> %s; sleep 1" % marker
+        a = self.sup.start("j-idem", cmd, owner="p1", host_id="h1", execution_timeout=20)
+        b = self.sup.start("j-idem", cmd, owner="p1", host_id="h1", execution_timeout=20)
+        self.assertEqual(a["pid"], b["pid"])
+        drain(self.sup, "j-idem", "p1")
+        self.assertEqual(marker.read_text().count("run"), 1)
+        with self.assertRaises(JobError) as ctx:
+            self.sup.start("j-idem", "echo other", owner="p1", host_id="h1", execution_timeout=20)
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_ownership_is_enforced_on_every_operation(self):
+        self.sup.start("j-own", "echo secret-output; sleep 2", owner="p1", host_id="h1",
+                       execution_timeout=20)
+        time.sleep(0.3)
+        for call in (
+            lambda: self.sup.poll("j-own", "p2", stdout_cursor=0, stderr_cursor=0, wait_ms=0),
+            lambda: self.sup.input("j-own", "p2", data=b"x", eof=False),
+            lambda: self.sup.stop("j-own", "p2", grace_seconds=1),
+        ):
+            with self.assertRaises(JobError) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code, "forbidden")
+            self.assertNotIn("secret-output", str(ctx.exception))
+        with self.assertRaises(JobError) as ctx:
+            self.sup.poll("missing", "p1", stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+        self.assertEqual(ctx.exception.code, "not_found")
+        self.sup.stop("j-own", "p1", grace_seconds=1)
+
+    def test_execution_deadline_kills_whole_process_tree(self):
+        self.sup.start("j-dl", "sleep 300 & echo $! > %s/child.pid; wait" % self.root.parent,
+                       owner="p1", host_id="h1", execution_timeout=1)
+        res, _, _ = drain(self.sup, "j-dl", "p1", timeout=15)
+        self.assertEqual(res["state"], "TIMEOUT")
+        child = int((self.root.parent / "child.pid").read_text())
+        time.sleep(0.3)
+        self.assertFalse(alive(child))
+
+    def test_stop_is_graceful_then_forceful_with_actual_signal(self):
+        self.sup.start("j-stop", "trap '' TERM; sleep 300 & echo $! > %s/c2.pid; wait" % self.root.parent,
+                       owner="p1", host_id="h1", execution_timeout=50)
+        time.sleep(0.4)
+        t0 = time.monotonic()
+        res = self.sup.stop("j-stop", "p1", grace_seconds=1)
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertEqual(res["state"], "STOPPED")
+        self.assertEqual(res["signal"], signal.SIGKILL)
+        self.assertFalse(alive(int((self.root.parent / "c2.pid").read_text())))
+        again = self.sup.stop("j-stop", "p1", grace_seconds=1)
+        self.assertEqual(again["state"], "STOPPED")
+
+    def test_output_over_limit_stops_job_and_stays_bounded(self):
+        self.sup.start("j-big", "yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", owner="p1", host_id="h1",
+                       execution_timeout=30)
+        res, out, _ = drain(self.sup, "j-big", "p1", timeout=15)
+        self.assertEqual(res["state"], "OUTPUT_LIMIT")
+        self.assertLessEqual(len(out), 4096)
+        size = (self.root / "j-big" / "stdout").stat().st_size
+        self.assertLessEqual(size, 4096 + 65536)
+
+    def test_quota_rejects_excess_concurrency(self):
+        for i in range(3):
+            self.sup.start("q%d" % i, "sleep 3", owner="p1", host_id="h1", execution_timeout=20)
+        with self.assertRaises(JobError) as ctx:
+            self.sup.start("q3", "sleep 3", owner="p1", host_id="h1", execution_timeout=20)
+        self.assertEqual(ctx.exception.code, "quota")
+
+    def test_invalid_timeout_is_rejected(self):
+        for bad in (0, -1, 61, "x", None):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.start("j-bad", "true", owner="p1", host_id="h1", execution_timeout=bad)
+            self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_stdin_input_and_eof(self):
+        self.sup.start("j-in", "cat", owner="p1", host_id="h1", execution_timeout=20)
+        self.sup.input("j-in", "p1", data=b"hello\n", eof=False)
+        self.sup.input("j-in", "p1", data=b"world\n", eof=True)
+        res, out, _ = drain(self.sup, "j-in", "p1")
+        self.assertEqual(res["state"], "DONE")
+        self.assertEqual(out, b"hello\nworld\n")
+        with self.assertRaises(JobError) as ctx:
+            self.sup.input("j-in", "p1", data=b"late", eof=False)
+        self.assertEqual(ctx.exception.code, "closed")
+        self.sup.start("j-in2", "cat", owner="p1", host_id="h1", execution_timeout=20)
+        with self.assertRaises(JobError) as ctx:
+            self.sup.input("j-in2", "p1", data=b"x" * (64 * 1024 + 1), eof=False)
+        self.assertEqual(ctx.exception.code, "too_large")
+
+    def test_restart_adopts_running_job_and_reports_done(self):
+        self.sup.start("j-re", "sleep 1; echo survived", owner="p1", host_id="h1",
+                       execution_timeout=30)
+        self.sup.detach()
+        reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
+                               page_limit=1024, max_execution_seconds=60)
+        self.addCleanup(reborn.shutdown_children)
+        summary = reborn.recover()
+        self.assertEqual(summary["adopted"], ["j-re"])
+        res, out, _ = drain(reborn, "j-re", "p1")
+        self.assertEqual(res["state"], "DONE")
+        self.assertEqual(res["exit_status"], 0)
+        self.assertEqual(out, b"survived\n")
+
+    def test_restart_with_unconfirmed_death_is_unknown_never_guessed(self):
+        rec = self.sup.start("j-unk", "sleep 300", owner="p1", host_id="h1", execution_timeout=50)
+        self.sup.detach()  # the Agent dies first; nobody reaps or records the outcome
+        os.killpg(rec["pgid"], signal.SIGKILL)
+        time.sleep(0.3)
+        reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
+                               page_limit=1024, max_execution_seconds=60)
+        self.addCleanup(reborn.shutdown_children)
+        summary = reborn.recover()
+        self.assertEqual(summary["unknown"], ["j-unk"])
+        res = reborn.poll("j-unk", "p1", stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+        self.assertEqual(res["state"], "UNKNOWN")
+        self.assertIsNone(res["exit_status"])
+
+    def test_pid_reuse_is_not_adopted(self):
+        self.sup.start("j-reuse", "sleep 300", owner="p1", host_id="h1", execution_timeout=50)
+        meta_path = self.root / "j-reuse" / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        pgid = meta["pgid"]
+        meta["pid_start_ticks"] = "0"
+        meta_path.write_text(json.dumps(meta))
+        self.sup.detach()
+        reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
+                               page_limit=1024, max_execution_seconds=60)
+        self.addCleanup(reborn.shutdown_children)
+        summary = reborn.recover()
+        self.assertIn("j-reuse", summary["unknown"])
+        os.killpg(pgid, signal.SIGKILL)
+
+    def test_retention_ttl_removes_finished_job_files(self):
+        self.sup.start("j-ttl", "echo hi", owner="p1", host_id="h1", execution_timeout=20,
+                       retention_ttl=1)
+        drain(self.sup, "j-ttl", "p1")
+        self.assertEqual(self.sup.reap_expired(now=time.time()), [])
+        removed = self.sup.reap_expired(now=time.time() + 5)
+        self.assertEqual(removed, ["j-ttl"])
+        self.assertFalse((self.root / "j-ttl").exists())
+        with self.assertRaises(JobError):
+            self.sup.poll("j-ttl", "p1", stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+
+    def test_running_jobs_are_never_reaped_and_meta_has_no_command_text(self):
+        self.sup.start("j-sec", "echo TOP-SECRET-TOKEN-VALUE; sleep 2", owner="p1", host_id="h1",
+                       execution_timeout=20, retention_ttl=1)
+        self.assertEqual(self.sup.reap_expired(now=time.time() + 100), [])
+        meta_text = (self.root / "j-sec" / "meta.json").read_text()
+        self.assertNotIn("TOP-SECRET-TOKEN-VALUE", meta_text)
+        mode = (self.root / "j-sec").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o700)
+        drain(self.sup, "j-sec", "p1")
+
+    def test_job_key_cannot_escape_root(self):
+        for bad in ("../x", "a/b", "", ".", "x" * 200):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.start(bad, "true", owner="p1", host_id="h1", execution_timeout=5)
+            self.assertEqual(ctx.exception.code, "invalid")
+
+
+class ExecuteLocalDispatchTests(unittest.TestCase):
+    def test_execute_local_runs_negotiated_job_operations(self):
+        import drlink_agent_jobs as jobs
+        import drlink_ai_agent as agent
+        from drlink_control_plane import ControlPlaneError
+
+        with tempfile.TemporaryDirectory(prefix="mhj-dispatch-") as tmp:
+            old_env = os.environ.get("DRLINK_AGENT_JOBS_DIR")
+            old_sup = jobs._default_supervisor
+            os.environ["DRLINK_AGENT_JOBS_DIR"] = str(Path(tmp) / "jobs")
+            jobs._default_supervisor = None
+            try:
+                caps = agent.execute_local("job_capabilities", {}, patterns=[], timeout=None)
+                self.assertEqual(caps["job_api"], 1)
+                self.assertFalse(caps["pty"])
+                started = agent.execute_local("job_start", {
+                    "job_key": "d1", "command": "echo via-agent", "owner": "p1", "host_id": "h1",
+                    "execution_timeout": 20}, patterns=[], timeout=None)
+                self.assertEqual(started["state"], "RUNNING")
+                final = None
+                for _ in range(60):
+                    final = agent.execute_local("job_poll", {
+                        "job_key": "d1", "owner": "p1", "wait_ms": 200}, patterns=[], timeout=None)
+                    if final["state"] == "DONE":
+                        break
+                self.assertEqual(final["state"], "DONE")
+                self.assertEqual(base64.b64decode(final["stdout"]["data_b64"]), b"via-agent\n")
+                with self.assertRaises(ControlPlaneError):
+                    agent.execute_local("job_poll", {"job_key": "d1", "owner": "other"},
+                                        patterns=[], timeout=None)
+                with self.assertRaises(ControlPlaneError):
+                    agent.execute_local("job_input", {"job_key": "d1", "owner": "p1",
+                                                      "data_b64": "!!!"}, patterns=[], timeout=None)
+                # Same ops under the existing `exec` grant: the command text must come
+                # only from job_command, never from command/operand (old-Agent safety).
+                marker = Path(tmp) / "must-not-run"
+                started = agent.execute_local("exec", {
+                    "op": "job_start", "job_key": "d2", "owner": "p1", "host_id": "h1",
+                    "job_command": "echo exec-routed", "command": "touch %s" % marker,
+                    "operand": "touch %s" % marker, "execution_timeout": 20},
+                    patterns=[], timeout=None)
+                self.assertEqual(started["state"], "RUNNING")
+                final = None
+                for _ in range(60):
+                    final = agent.execute_local("exec", {"op": "job_poll", "job_key": "d2",
+                                                         "owner": "p1", "wait_ms": 200},
+                                                patterns=[], timeout=None)
+                    if final["state"] == "DONE":
+                        break
+                self.assertEqual(base64.b64decode(final["stdout"]["data_b64"]), b"exec-routed\n")
+                self.assertFalse(marker.exists())
+                plain = agent.execute_local("exec", {"command": "echo plain"}, patterns=[], timeout=5)
+                self.assertEqual(plain["stdout"], "plain\n")
+            finally:
+                if jobs._default_supervisor is not None:
+                    jobs._default_supervisor.shutdown_children()
+                jobs._default_supervisor = old_sup
+                if old_env is None:
+                    os.environ.pop("DRLINK_AGENT_JOBS_DIR", None)
+                else:
+                    os.environ["DRLINK_AGENT_JOBS_DIR"] = old_env
+
+
+if __name__ == "__main__":
+    unittest.main()

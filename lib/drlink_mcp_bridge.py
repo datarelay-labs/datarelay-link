@@ -15,9 +15,12 @@ public ``test ai-access``. Legacy ai_access_rules are not an authority.
 from __future__ import annotations
 
 from html import escape as html_escape
+import binascii
 import contextlib
 import functools
 import json
+import uuid
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
@@ -39,11 +42,12 @@ from drlink_ai_agent import AgentLoop, execute_local
 from drlink_db_watch import DbChangeWatcher, get_watcher
 from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_user
 from drlink_mcp_runtime import DispatchBudget, read_mcp_request_body, write_mcp_response
-from drlink_control_db import ControlPlaneError, resolve_root
+from drlink_control_db import ConnectionWriter, ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
     ControlPlane,
+    ai_job_spool_retention_seconds,
     path_allowed,
     MCP_AUTH_MODEL,
     OAuthPendingCapacityError,
@@ -309,6 +313,50 @@ TOOL_DEFS = (
         {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     ),
     (
+        "job_start",
+        "Start long job",
+        "Start a long-running command on a Managed Host as a durable background job and return its job_id. "
+        "Read output with job_poll. Requires an Agent that supports the job API; plain exec is unchanged.",
+        {"type": "object", "additionalProperties": False, "required": ["endpoint", "command"],
+         "properties": {
+             "endpoint": {"type": "string", "description": "Exact name or full client_id returned by list_hosts; no ID prefixes."},
+             "command": {"type": "string"},
+             "execution_timeout": {"type": "integer", "minimum": 1, "maximum": 86400,
+                                   "description": "Execution deadline in seconds (default 3600). Requests above the Server, Agent, or matched Rule cap are denied."}}},
+        {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+    ),
+    (
+        "job_poll",
+        "Poll long job",
+        "Read state and bounded output (byte cursors) of a job started with job_start; re-authorized on every call.",
+        {"type": "object", "additionalProperties": False, "required": ["job_id"],
+         "properties": {
+             "job_id": {"type": "string"},
+             "stdout_cursor": {"type": "integer", "minimum": 0},
+             "stderr_cursor": {"type": "integer", "minimum": 0},
+             "wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}}},
+        {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True},
+    ),
+    (
+        "job_input",
+        "Send job input",
+        "Write bounded stdin bytes (base64) to a running job and optionally close stdin (eof).",
+        {"type": "object", "additionalProperties": False, "required": ["job_id"],
+         "properties": {
+             "job_id": {"type": "string"},
+             "data_b64": {"type": "string"},
+             "eof": {"type": "boolean"}}},
+        {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+    ),
+    (
+        "job_stop",
+        "Stop long job",
+        "Stop a running job gracefully, then force-kill after a bounded grace period.",
+        {"type": "object", "additionalProperties": False, "required": ["job_id"],
+         "properties": {"job_id": {"type": "string"}}},
+        {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False, "idempotentHint": True},
+    ),
+    (
         "read_file",
         "Read file",
         "Read a file within allowed path scopes",
@@ -351,6 +399,41 @@ TOOL_DEFS = (
         {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True},
     ),
 )
+
+MANAGED_JOB_TOOLS = frozenset({"job_start", "job_poll", "job_input", "job_stop"})
+# Arguments only the Server itself may put on an Agent `exec` payload. A model-supplied
+# `exec` call carrying any of them is refused: the managed job tools assign owner, host,
+# job key and the Agent capability, and enforce the Server/Agent/Rule timeout caps.
+INTERNAL_EXEC_ARGUMENTS = frozenset({
+    "op", "job_key", "owner", "host_id", "job_command", "execution_timeout",
+    "agent_max_execution_seconds",
+})
+DEFAULT_JOB_EXECUTION_SECONDS = 3600
+MAX_JOB_EXECUTION_SECONDS = 24 * 3600
+MAX_JOB_POLL_WAIT_MS = 5000
+# Keep the server bound aligned with the Agent's default supervisor limit. The
+# database reservation makes this aggregate across Bridge workers.
+MAX_SERVER_ACTIVE_JOBS_PER_HOST = 8
+MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL = 8
+JOB_RESULT_LOST = frozenset({"TIMEOUT", "EXPIRED", "CANCELLED", "RECOVERY_REQUIRED"})
+JOB_SWEEP_GRACE_SECONDS = 3600
+DEFAULT_JOB_SWEEP_SECONDS = 30
+
+
+def _result_payload(result: dict):
+    """Parsed JSON body of a tool result, or None when it is not JSON."""
+    try:
+        return json.loads(result["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _result_text(result: dict) -> str:
+    try:
+        return str(result["content"][0]["text"])
+    except (KeyError, IndexError, TypeError):
+        return ""
+
 
 def _input_schema(props: dict) -> dict:
     if props.get("type") == "object" and isinstance(props.get("properties"), dict):
@@ -613,7 +696,9 @@ def _negotiate_handshake_version(requested: Optional[str]) -> Optional[str]:
         return LATEST_HANDSHAKE_VERSION
     if requested in HANDSHAKE_PROTOCOL_VERSIONS:
         return requested
-    return None
+    # MCP lifecycle: when the requested version is not supported the server answers with a
+    # version it does support (the latest) and the client decides whether to continue.
+    return LATEST_HANDSHAKE_VERSION
 
 class SharedRateLimiter:
     """Per-source request budgets shared by the Bridge worker processes (AUD-21 D7).
@@ -661,8 +746,7 @@ class SharedRateLimiter:
             return self._count(self._connection, key, limit, window_s, now)
 
     def _count(self, connection, key: str, limit: int, window_s: float, now: float) -> bool:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with ConnectionWriter(connection).batch():
             row = connection.execute(
                 "SELECT window_start, hits FROM rate_hits WHERE key = ?", (key,)
             ).fetchone()
@@ -680,10 +764,6 @@ class SharedRateLimiter:
             self._calls += 1
             if self._calls % self._PRUNE_EVERY == 0:
                 connection.execute("DELETE FROM rate_hits WHERE ? - window_start > 3600", (now,))
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
         return over
 
 
@@ -693,6 +773,8 @@ class MCPBridge:
         self.plane = plane or ControlPlane(self.root)
         self.running_ops = {}
         self._lock = threading.Lock()
+        self._sweep_stop = threading.Event()
+        self._sweeper: Optional[threading.Thread] = None
         self._agents = {}
         self._agent_stop = threading.Event()
         self._job_results = {}
@@ -827,6 +909,9 @@ class MCPBridge:
         return wanted
 
     def close(self) -> None:
+        self._sweep_stop.set()
+        if self._sweeper is not None and self._sweeper.is_alive():
+            self._sweeper.join(timeout=5)
         self._agent_stop.set()
         native = getattr(self, "_native_full", None)
         if native is not None:
@@ -863,7 +948,9 @@ class MCPBridge:
                 while not stop.is_set() and not self._agent_stop.is_set():
                     try:
                         loop.run_once()
-                    except Exception:
+                    except (binascii.Error, UnicodeError, ValueError):
+                        # Invalid Basic credentials continue to normal client
+                        # authentication failure handling below.
                         pass
                     stop.wait(0.05)
 
@@ -1011,17 +1098,6 @@ class MCPBridge:
                     % MCP_PROTOCOL_VERSION,
                     {
                         "supported": [LATEST_HANDSHAKE_VERSION],
-                        "modern": [MCP_PROTOCOL_VERSION],
-                        "requested": classic,
-                    },
-                )
-            if classic and not _is_handshake_version(classic):
-                return 400, _jsonrpc_error(
-                    req_id,
-                    UNSUPPORTED_PROTOCOL_VERSION,
-                    "Unsupported protocol version",
-                    {
-                        "supported": list(HANDSHAKE_PROTOCOL_VERSIONS),
                         "modern": [MCP_PROTOCOL_VERSION],
                         "requested": classic,
                     },
@@ -1243,13 +1319,25 @@ class MCPBridge:
         return 404, _jsonrpc_error(req_id, -32601, "Method not found")
 
     def _authorize(self, principal, endpoint: str, capability: str, operand=None) -> dict:
-        return v24.authorize_ai_capability_v24(
+        decision = v24.authorize_ai_capability_v24(
             self.plane,
             identity=principal["name"],
             destination=endpoint,
             capability=capability,
             operand=operand,
         )
+        if str((decision or {}).get("result") or "").upper() == "DENY":
+            self._observe_expired_rules(principal, endpoint)
+        return decision
+
+    def _observe_expired_rules(self, principal, endpoint: str) -> None:
+        """Best effort: attribute a denial to a lapsed Rule in the audit log, once per expiry."""
+        try:
+            for name, expires_at in v24.lapsed_ai_rules(self.plane, principal["name"], endpoint):
+                self.plane.record_rule_expiry_observed("ai-access", name, expires_at)
+        except Exception as exc:
+            # Auditing the observation must never change or delay the (already fail-closed) decision.
+            LOG.warning("AI rule expiry observation failed (%s)", type(exc).__name__)
 
     @staticmethod
     def _rule_name(decision: dict):
@@ -1503,7 +1591,346 @@ class MCPBridge:
             return _text_result("DENY: " + reason, is_error=True)
         return _structured_result(payload)
 
-    def call_tool(self, principal, name: str, arguments: dict) -> dict:
+    def _managed_client_id(self, endpoint: str) -> Optional[str]:
+        row = self.plane.conn.execute(
+            "SELECT e.client_id AS client_id FROM managed_endpoints e JOIN objects o ON o.id=e.object_id "
+            "WHERE (e.client_id=? OR o.name=?) AND o.type='managed_endpoint' AND o.origin='managed' LIMIT 1",
+            (endpoint, endpoint)).fetchone()
+        return row["client_id"] if row else None
+
+    def _server_job_timeout_cap(self) -> int:
+        """Read the operator-owned asynchronous job cap; absent means hard maximum."""
+        path = Path(self.root) / "etc/drlink/config.json"
+        if not path.is_file():
+            return MAX_JOB_EXECUTION_SECONDS
+        try:
+            from frp_server_config import load_config
+            raw = load_config(path).get("managed_job_timeout_cap_seconds")
+        except Exception as exc:
+            raise ControlPlaneError(
+                "Server job timeout configuration (managed_job_timeout_cap_seconds) is unreadable.") from exc
+        if raw is None:
+            return MAX_JOB_EXECUTION_SECONDS
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_JOB_EXECUTION_SECONDS:
+            raise ControlPlaneError("managed_job_timeout_cap_seconds must be an integer from 1 to 86400.")
+        return raw
+
+    def _call_managed_job(self, principal, name: str, arguments: dict) -> dict:
+        """MHJ: job_start/poll/input/stop for Managed Hosts under the existing `exec` grant.
+
+        Owner, Managed Host and the job key are assigned here; nothing the model sends can
+        replace them. Every operation is authorized again (with the original command)
+        through the normal exec path, so a revoked grant fails closed.
+        """
+        if not isinstance(arguments, dict):
+            return _text_result("DENY: arguments must be an object", is_error=True)
+        if name == "job_start":
+            return self._managed_job_start(principal, arguments)
+        return self._managed_job_followup(principal, name, arguments)
+
+    def _managed_job_start(self, principal, arguments: dict) -> dict:
+        endpoint = str(arguments.get("endpoint") or "")
+        command = arguments.get("command")
+        timeout = arguments.get("execution_timeout", DEFAULT_JOB_EXECUTION_SECONDS)
+        if endpoint == v24.SERVER_SELF_TARGET:
+            return _text_result("DENY: job_start is for Managed Hosts; use server_exec for server:self", is_error=True)
+        if not endpoint or not isinstance(command, str) or not command.strip():
+            return _text_result("DENY: endpoint and a non-empty command are required", is_error=True)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_JOB_EXECUTION_SECONDS:
+            return _text_result("DENY: execution_timeout must be an integer of 1..%d seconds"
+                                % MAX_JOB_EXECUTION_SECONDS, is_error=True)
+        try:
+            self._server_job_timeout_cap()
+        except ControlPlaneError as exc:
+            # Decide before any quota is reserved or job queued: an invalid operator setting
+            # must fail closed without leaking a reservation.
+            self.plane.record_ai_activity(
+                principal=principal["name"], endpoint=endpoint, capability="exec",
+                result="DENY", operand="job-timeout server configuration invalid")
+            return _text_result("DENY: %s" % exc, is_error=True)
+        caps_result = self.call_tool(
+            principal, "exec",
+            {"endpoint": endpoint, "op": "job_capabilities"},
+            authz_operand=command,
+        )
+        caps = _result_payload(caps_result)
+        agent_cap = caps.get("max_execution_seconds") if isinstance(caps, dict) else None
+        if (caps_result.get("isError") or isinstance(agent_cap, bool)
+                or not isinstance(agent_cap, int) or not 1 <= agent_cap <= MAX_JOB_EXECUTION_SECONDS):
+            return _text_result("DENY: Agent job API unsupported or timeout capability unavailable/invalid", is_error=True)
+        job_id = "mhj_" + uuid.uuid4().hex
+        client_id = self._managed_client_id(endpoint) or endpoint
+        if not self._reserve_managed_job(job_id, principal["id"], client_id, timeout):
+            return _text_result("DENY: Managed Host long-job concurrency quota reached", is_error=True)
+        agent_args = {
+            "endpoint": endpoint, "op": "job_start", "job_key": job_id, "owner": principal["id"],
+            "host_id": client_id,
+            "job_command": command, "execution_timeout": timeout,
+            "agent_max_execution_seconds": agent_cap,
+        }
+        result = self.call_tool(principal, "exec", agent_args, authz_operand=command)
+        finished = self._finish_managed_job(result, job_id)
+        payload = _result_payload(finished)
+        if finished.get("isError") and not (isinstance(payload, dict)
+                                             and str(payload.get("result", "")).upper() in JOB_RESULT_LOST):
+            self._finish_managed_reservation(job_id, "REJECTED")
+        elif isinstance(payload, dict) and "state" in payload:
+            self._observe_managed_job_state(job_id, payload.get("state"))
+        return finished
+
+    def _reserve_managed_job(self, job_id: str, principal_id: str, client_id: str, timeout: int) -> bool:
+        """Atomically reserve server-wide host/principal capacity before dispatch."""
+        now = datetime.now(timezone.utc)
+        started = now.isoformat()
+        expires = (now + timedelta(seconds=timeout + JOB_SWEEP_GRACE_SECONDS)).isoformat()
+        conn = self.plane.conn
+        # The bridge shares one sqlite connection across request threads. SQLite
+        # serializes separate connections, but overlapping BEGINs on one
+        # connection raise "cannot start a transaction within a transaction".
+        with self._lock:
+            with ConnectionWriter(conn).batch():
+                conn.execute(
+                    "DELETE FROM managed_job_reservations WHERE expires_at <= ? OR terminal_state IS NOT NULL",
+                    (started,))
+                principal_count = conn.execute(
+                    "SELECT COUNT(*) FROM managed_job_reservations WHERE principal_id=? AND expires_at>? "
+                    "AND terminal_state IS NULL", (principal_id, started)).fetchone()[0]
+                host_count = conn.execute(
+                    "SELECT COUNT(*) FROM managed_job_reservations WHERE client_id=? AND expires_at>? "
+                    "AND terminal_state IS NULL", (client_id, started)).fetchone()[0]
+                if (principal_count >= MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL
+                        or host_count >= MAX_SERVER_ACTIVE_JOBS_PER_HOST):
+                    return False
+                conn.execute(
+                    "INSERT INTO managed_job_reservations(job_id,principal_id,client_id,started_at,expires_at) "
+                    "VALUES(?,?,?,?,?)", (job_id, principal_id, client_id, started, expires))
+        return True
+
+    def _finish_managed_reservation(self, job_id: str, terminal_state: str) -> None:
+        with self._lock:
+            with ConnectionWriter(self.plane.conn).batch():
+                self.plane.conn.execute(
+                    "UPDATE managed_job_reservations SET terminal_state=? WHERE job_id=? AND terminal_state IS NULL",
+                    (terminal_state, job_id))
+
+    def _observe_managed_job_state(self, job_id: str, state) -> None:
+        if isinstance(state, str) and state.upper() not in ("STARTING", "RUNNING"):
+            self._finish_managed_reservation(job_id, state.upper())
+
+    def _finish_managed_job(self, result: dict, job_id: str, op: str = "job_start") -> dict:
+        payload = _result_payload(result)
+        if result.get("isError"):
+            if isinstance(payload, dict) and str(payload.get("result", "")).upper() in JOB_RESULT_LOST:
+                # The Agent link dropped: the operation may or may not have happened.
+                payload["job_id"] = job_id
+                payload["retryable"] = op in ("job_poll", "job_stop")
+                if op == "job_start":
+                    payload["hint"] = ("the job may have started or may still start; call job_poll with "
+                                       "this job_id and do not resubmit the command")
+                return _text_result(json.dumps(payload, indent=2), is_error=True)
+            return result
+        if not isinstance(payload, dict) or "state" not in payload:
+            # An Agent without the job API ran no command (the command is job_command only).
+            return _text_result("UNSUPPORTED: this Agent does not support the Managed Host job API; "
+                                "no command was run. Upgrade the Agent or use exec.", is_error=True)
+        payload["job_id"] = job_id
+        self._observe_managed_job_state(job_id, payload.get("state"))
+        return _text_result(json.dumps(payload, indent=2))
+
+    def _owned_managed_job(self, principal, job_id):
+        if not isinstance(job_id, str) or not job_id.startswith("mhj_"):
+            return None
+        return self.plane.conn.execute(
+            "SELECT id, principal_id, endpoint_object_id, client_id, payload_json FROM ai_jobs "
+            "WHERE capability = 'exec' AND principal_id = ? "
+            "AND json_extract(payload_json, '$.arguments.job_key') = ? "
+            "AND json_extract(payload_json, '$.arguments.op') = 'job_start' "
+            "ORDER BY created_at LIMIT 1", (principal["id"], job_id)).fetchone()
+
+    def _managed_job_followup(self, principal, name: str, arguments: dict) -> dict:
+        job_id = arguments.get("job_id")
+        row = self._owned_managed_job(principal, job_id)
+        if row is None:
+            self.plane.record_ai_activity(principal=principal["name"], endpoint="-", capability="exec",
+                                          result="DENY", operand="managed job not found")
+            return _text_result("DENY: not_found", is_error=True)
+        endpoint_row = self.plane.conn.execute(
+            "SELECT name FROM objects WHERE id = ?", (row["endpoint_object_id"],)).fetchone()
+        client = self.plane.client_for_endpoint(row["endpoint_object_id"])
+        if endpoint_row is None or client is None or client["id"] != row["client_id"]:
+            self.plane.record_ai_activity(principal=principal["name"], endpoint="-", capability="exec",
+                                          result="DENY", operand="managed job host changed")
+            return _text_result("DENY: the job's Managed Host changed or is gone", is_error=True)
+        command = (json.loads(row["payload_json"]).get("arguments") or {}).get("job_command") or ""
+        agent_args = {"endpoint": endpoint_row["name"], "op": name, "job_key": job_id,
+                      "owner": principal["id"], "host_id": row["client_id"]}
+        invalid = self._job_op_arguments(name, arguments, agent_args)
+        if invalid:
+            return _text_result("DENY: " + invalid, is_error=True)
+        result = self.call_tool(principal, "exec", agent_args, authz_operand=command)
+        if result.get("isError") and _result_text(result).startswith("DENY"):
+            self._queue_job_revoke(principal, row, endpoint_row["name"], job_id)
+            return result
+        return self._finish_managed_job(result, job_id, name)
+
+    @staticmethod
+    def _job_op_arguments(name: str, arguments: dict, agent_args: dict) -> Optional[str]:
+        if name == "job_poll":
+            for key in ("stdout_cursor", "stderr_cursor", "wait_ms"):
+                value = arguments.get(key, 0)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    return "%s must be a non-negative integer" % key
+                agent_args[key] = value
+            agent_args["wait_ms"] = min(agent_args["wait_ms"], MAX_JOB_POLL_WAIT_MS)
+        elif name == "job_input":
+            data = arguments.get("data_b64", "")
+            if not isinstance(data, str):
+                return "data_b64 must be a base64 string"
+            agent_args["data_b64"] = data
+            agent_args["eof"] = bool(arguments.get("eof"))
+        return None
+
+    def _queue_job_revoke(self, principal, row, endpoint_name: str, job_id: str) -> bool:
+        """Authorization failed for a job that may still run: stop it without any grant."""
+        correlation_id = _new_correlation_id()
+        try:
+            with self._lock:
+                self.plane.enqueue_ai_job(
+                    principal_id=principal["id"], endpoint_object_id=row["endpoint_object_id"],
+                    client_id=row["client_id"], capability="exec",
+                    arguments={"endpoint": endpoint_name, "op": "job_stop", "job_key": job_id,
+                               "owner": principal["id"], "host_id": row["client_id"]},
+                    patterns=[], timeout=10, correlation_id=correlation_id)
+            self.plane.record_ai_activity(principal=principal["name"], endpoint=endpoint_name,
+                                          capability="exec", result="DENY",
+                                          operand="managed job revoked: stop queued",
+                                          correlation_id=correlation_id)
+            return True
+        except Exception as exc:
+            _log_internal_error(exc, tool="job_stop", correlation_id=correlation_id, job_id=job_id,
+                                what="job revoke stop could not be queued")
+            return False
+
+    def _job_stop_pending_or_done(self, job_id: str) -> bool:
+        rows = self.plane.conn.execute(
+            "SELECT status FROM ai_jobs WHERE capability = 'exec' "
+            "AND json_extract(payload_json, '$.arguments.job_key') = ? "
+            "AND json_extract(payload_json, '$.arguments.op') = 'job_stop'", (job_id,)).fetchall()
+        return any(row["status"] in ("queued", "running", "done") for row in rows)
+
+    def _job_still_authorized(self, row, endpoint_name: str, command: str):
+        """Return (principal, authorized) for the principal that started this job."""
+        found = self.plane.conn.execute(
+            "SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)).fetchone()
+        if found is None:
+            return None, False
+        principal = dict(found)
+        if not principal.get("enabled") or principal.get("credential_status") != "active":
+            return principal, False
+        decision = self._authorize(principal, endpoint_name, "exec", command)
+        return principal, decision["action"] == "ALLOW"
+
+    def start_job_sweeper(self, interval: Optional[float] = None) -> Optional[threading.Thread]:
+        """Run sweep_managed_jobs periodically (DRLINK_MCP_JOB_SWEEP_SECONDS, default 30, 0 = off)."""
+        if interval is None:
+            raw = os.environ.get("DRLINK_MCP_JOB_SWEEP_SECONDS", "").strip()
+            try:
+                interval = float(raw) if raw else DEFAULT_JOB_SWEEP_SECONDS
+            except ValueError:
+                LOG.warning("DRLINK_MCP_JOB_SWEEP_SECONDS must be a number; using %d", DEFAULT_JOB_SWEEP_SECONDS)
+                interval = DEFAULT_JOB_SWEEP_SECONDS
+        if interval <= 0 or (self._sweeper is not None and self._sweeper.is_alive()):
+            return self._sweeper
+
+        def _loop() -> None:
+            while not self._sweep_stop.wait(interval):
+                try:
+                    self.sweep_managed_jobs()
+                except Exception as exc:
+                    _log_internal_error(exc, tool="job_stop", what="managed job sweep failed")
+
+        self._sweeper = threading.Thread(target=_loop, daemon=True, name="drlink-mcp-job-sweeper")
+        self._sweeper.start()
+        return self._sweeper
+
+    def sweep_managed_jobs(self, *, now: Optional[datetime] = None) -> int:
+        """Stop unattended Managed Host jobs whose authorization no longer holds.
+
+        Polling re-authorizes only while somebody polls. This closes the gap for a job nobody
+        reads any more: a disabled principal or a revoked/changed rule stops it. Returns the
+        number of grant-free stops queued; a stop already queued or done is never duplicated.
+        """
+        spool_sweep = getattr(self.plane, "_maybe_sweep_ai_job_result_spools", None)
+        if callable(spool_sweep):
+            spool_sweep()
+        now = now or datetime.now(timezone.utc)
+        floor = (now - timedelta(seconds=MAX_JOB_EXECUTION_SECONDS + JOB_SWEEP_GRACE_SECONDS)).strftime("%Y-%m-%d")
+        rows = self.plane.conn.execute(
+            "SELECT id, principal_id, endpoint_object_id, client_id, created_at, payload_json FROM ai_jobs "
+            "WHERE capability = 'exec' AND json_extract(payload_json, '$.arguments.op') = 'job_start' "
+            "AND substr(created_at, 1, 10) >= ? ORDER BY created_at", (floor,)).fetchall()
+        queued = 0
+        for row in rows:
+            arguments = json.loads(row["payload_json"]).get("arguments") or {}
+            job_id = arguments.get("job_key")
+            if not job_id or self._job_stop_pending_or_done(job_id):
+                continue
+            reservation = self.plane.conn.execute(
+                "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if reservation is None or reservation["terminal_state"] is not None:
+                continue
+            try:
+                started = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            window = int(arguments.get("execution_timeout") or DEFAULT_JOB_EXECUTION_SECONDS) + JOB_SWEEP_GRACE_SECONDS
+            if (now - started).total_seconds() > window:
+                continue  # past its execution deadline and retention: the Agent reaped it
+            endpoint = self.plane.conn.execute(
+                "SELECT name FROM objects WHERE id = ?", (row["endpoint_object_id"],)).fetchone()
+            if endpoint is None:
+                continue
+            principal, authorized = self._job_still_authorized(
+                row, endpoint["name"], arguments.get("job_command") or "")
+            if authorized:
+                # Reconcile terminal state even when the caller has stopped
+                # polling. Start both cursors at the Agent's spool ceiling so
+                # this bookkeeping read cannot consume or duplicate user output.
+                # The request is non-blocking and still revalidates the job's
+                # owner, host, and grant through the normal follow-up path.
+                try:
+                    self._managed_job_followup(principal, "job_poll", {
+                        "job_id": job_id,
+                        "stdout_cursor": 1024 * 1024,
+                        "stderr_cursor": 1024 * 1024,
+                        "wait_ms": 0,
+                    })
+                except Exception as exc:
+                    _log_internal_error(exc, tool="job_poll", job_id=job_id,
+                                        what="managed job state observation failed")
+                continue
+            if principal is None:
+                principal = {"id": row["principal_id"], "name": "-"}
+            if self._queue_job_revoke(principal, row, endpoint["name"], job_id):
+                queued += 1
+        return queued
+
+    def call_tool(self, principal, name: str, arguments: dict, *, authz_operand: Optional[str] = None) -> dict:
+        if name in MANAGED_JOB_TOOLS and authz_operand is None:
+            return self._call_managed_job(principal, name, arguments)
+        if name == "exec" and authz_operand is None and isinstance(arguments, dict):
+            forged = sorted(INTERNAL_EXEC_ARGUMENTS.intersection(arguments))
+            if forged:
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=str(arguments.get("endpoint") or "-"),
+                    capability="exec", result="DENY",
+                    operand="internal job arguments refused: %s" % ",".join(forged))
+                return _text_result(
+                    "DENY: exec does not accept internal job arguments (%s); use job_start, job_poll, "
+                    "job_input or job_stop" % ",".join(forged), is_error=True)
         if name in SERVER_TOOLS:
             return self._call_server_self(principal, name, arguments)
         if name not in AI_CAPABILITIES:
@@ -1558,6 +1985,10 @@ class MCPBridge:
         if not endpoint:
             raise ControlPlaneError("endpoint is required")
         operand = arguments.get("path") or arguments.get("command") or arguments.get("operand")
+        if authz_operand is not None:
+            # Job operations authorize the original command (server-held), while the
+            # Agent payload carries it only as job_command.
+            operand = authz_operand
         start = time.monotonic()
         # list_hosts exposes the immutable Client ID as well as the endpoint
         # name. Resolve an exact ID to exactly one Managed Host before the
@@ -1596,6 +2027,43 @@ class MCPBridge:
                 duration_ms=int((time.monotonic() - start) * 1000),
             )
             return _text_result("DENY\nReason: %s" % decision["reason"], is_error=True)
+        if name == "exec" and arguments.get("op") == "job_start":
+            requested = arguments.get("execution_timeout", DEFAULT_JOB_EXECUTION_SECONDS)
+            try:
+                server_cap = self._server_job_timeout_cap()
+            except ControlPlaneError as exc:
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout server configuration invalid",
+                    duration_ms=int((time.monotonic() - start) * 1000))
+                return _text_result("DENY: %s" % exc, is_error=True)
+            rule_cap = (decision.get("winner") or {}).get("job_timeout_seconds")
+            agent_cap = arguments.get("agent_max_execution_seconds")
+            if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_JOB_EXECUTION_SECONDS
+                   for value in (requested, agent_cap)):
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout arguments invalid",
+                    duration_ms=int((time.monotonic() - start) * 1000))
+                return _text_result("DENY: job timeout arguments are invalid", is_error=True)
+            configured = [("server", server_cap), ("agent", agent_cap)]
+            if rule_cap is not None:
+                configured.append(("rule", rule_cap))
+            effective = min(value for _source, value in configured)
+            if requested > effective:
+                sources = ",".join(source for source, value in configured if value == effective)
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout requested=%s effective_cap=%s cap_source=%s" %
+                            (requested, effective, sources),
+                    duration_ms=int((time.monotonic() - start) * 1000),
+                )
+                return _text_result(
+                    "DENY: execution_timeout %d exceeds effective cap %d seconds (source: %s)" %
+                    (requested, effective, sources), is_error=True)
         ep = decision.get("endpoint_row")
         if ep is None:
             self.plane.record_ai_activity(
@@ -1673,6 +2141,11 @@ class MCPBridge:
                 patterns=patterns,
                 timeout=int(timeout),
                 correlation_id=correlation_id,
+                authz_valid_until=v24.ai_authorization_valid_until(self.plane, decision),
+                authz_context={
+                    "operand": operand,
+                    "references": v24.ai_authorization_references(self.plane, decision),
+                },
             )
             duration_ms = int((time.monotonic() - start) * 1000)
             op_result = payload.get("result") or "ALLOW"
@@ -1705,7 +2178,8 @@ class MCPBridge:
         return _text_result(json.dumps(safe, indent=2), is_error=is_error)
 
     def _dispatch_endpoint(self, *, principal, client_id, endpoint_object_id, capability, arguments,
-                           patterns, timeout, correlation_id):
+                           patterns, timeout, correlation_id, authz_valid_until=None,
+                           authz_context=None):
         """Dispatch through the client AI agent job path; return ``(job_id, payload)``."""
         with self._lock:
             job_id = self.plane.enqueue_ai_job(
@@ -1717,6 +2191,8 @@ class MCPBridge:
                 patterns=patterns,
                 timeout=timeout,
                 correlation_id=correlation_id,
+                authz_valid_until=authz_valid_until,
+                authz_context=authz_context,
             )
         try:
             return job_id, self._await_job_result(job_id, client_id, capability, arguments,
@@ -2201,8 +2677,15 @@ def make_handler(bridge: MCPBridge):
                         cid, secret = decoded.split(":", 1)
                         fields.setdefault("client_id", cid)
                         fields.setdefault("client_secret", secret)
-                    except Exception:
-                        pass
+                    except (binascii.Error, UnicodeError, ValueError):
+                        # Malformed Basic credentials cannot identify a client.
+                        # Reject them without echoing or logging credential data.
+                        self._send(
+                            401,
+                            {"error": "invalid_client"},
+                            extra_headers={"WWW-Authenticate": self._www_auth(), **self._public_cors()},
+                        )
+                        return
                 try:
                     issued = bridge.issue_oauth_token(fields, self.headers)
                 except ControlPlaneError as exc:
@@ -2508,6 +2991,8 @@ def _run_worker(host, port, root, index, count, rundir) -> None:
     bridge.listen_port = int(port)
     bridge.worker_index = index
     bridge.worker_count = count
+    if index == 0:
+        bridge.start_job_sweeper()
     bridge._shared_rate = SharedRateLimiter(os.path.join(rundir, "rate.sqlite"))
     bridge.warm_up()
     httpd = _ReusePortServer((host, int(port)), make_handler(bridge))
@@ -2606,6 +3091,9 @@ def _supervise(host, port, root, count) -> None:
 
 
 def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
+    # Refuse to start on an invalid spool retention setting instead of failing later, at the
+    # first job completion. This runs before the supervisor forks workers so it cannot crash-loop.
+    ai_job_spool_retention_seconds()
     count = _worker_count(os.environ.get("DRLINK_MCP_WORKERS", "1") if workers is None else workers)
     if count > 1:
         _supervise(host, int(port), root, count)
@@ -2614,6 +3102,7 @@ def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
     bridge = MCPBridge(root=root, auto_agents=False)
     bridge.listen_host = host
     bridge.listen_port = int(port)
+    bridge.start_job_sweeper()
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(bridge))
     httpd._drlink_native_accept = bridge._dispatch_admission.accept
     httpd.serve_forever()
@@ -2632,7 +3121,10 @@ def main(argv=None):
         help="Bridge worker processes (1..32 or opt-in auto; default 1)",
     )
     args = parser.parse_args(argv)
-    serve(args.listen, args.port, workers=args.workers)
+    try:
+        serve(args.listen, args.port, workers=args.workers)
+    except ControlPlaneError as exc:
+        raise SystemExit("drlink-mcp-bridge: configuration error: %s" % exc)
 
 
 if __name__ == "__main__":

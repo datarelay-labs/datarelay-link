@@ -46,8 +46,12 @@ def start_endpoint_workers(bridge: MCPBridge, base_url: str):
     return stops, threads
 
 
-def stop_endpoint_workers(stops, threads, *, join_timeout=5.0):
-    """Signal AgentLoop workers, then join them before closing shared ControlPlane state."""
+def stop_endpoint_workers(stops, threads, *, join_timeout=15.0):
+    """Wait out in-flight AgentLoop HTTP calls before closing shared state.
+
+    The stop event cannot interrupt urllib's request, which can wait up to its
+    10-second timeout. Keep a small teardown margin beyond that bound.
+    """
     for stop in stops or []:
         stop.set()
     alive = []
@@ -56,6 +60,30 @@ def stop_endpoint_workers(stops, threads, *, join_timeout=5.0):
         if thread.is_alive():
             alive.append(thread.name or "unnamed-agent-worker")
     return alive
+
+
+class AgentWorkerShutdownTests(unittest.TestCase):
+    def test_stop_waits_for_an_inflight_claim_request(self):
+        """The stop event cannot cancel a urllib request already in flight."""
+        stop = threading.Event()
+        request_started = threading.Event()
+        response_ready = threading.Event()
+
+        def blocked_claim():
+            request_started.set()
+            response_ready.wait()
+
+        worker = threading.Thread(target=blocked_claim, name="test-ai-agent-client-blocked")
+        worker.start()
+        self.assertTrue(request_started.wait(timeout=1.0))
+        release = threading.Timer(5.1, response_ready.set)
+        release.start()
+        try:
+            self.assertEqual(stop_endpoint_workers([stop], [worker]), [])
+        finally:
+            response_ready.set()
+            release.cancel()
+            worker.join(timeout=1.0)
 
 sys.path.insert(0, str(ROOT / "tests"))
 from mcp_sdk_env import resolve_mcp_sdk_python  # noqa: E402
@@ -670,8 +698,10 @@ class MCPBridgeE2ETests(unittest.TestCase):
             self.chatgpt,
             method="initialize",
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(payload.get("error", {}).get("code"), -32022)
+        # MCP lifecycle: an unknown requested version is negotiated down to a
+        # version the server supports (the latest), not rejected.
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-11-25")
         status, payload = rpc(
             self.url,
             {"jsonrpc": "2.0", "id": 19, "method": "ping", "params": {}},
@@ -884,19 +914,34 @@ class MCPBridgeE2ETests(unittest.TestCase):
         self.assertIn("stdout_truncated", text)
         self.assertNotIn("B" * 1000, json.dumps(self.plane.list_ai_activity(principal="cursor-dev")))
         started = {"done": False, "text": ""}
+        principal_id = self.plane.get_principal("cursor-dev")["id"]
+        prior_job_ids = {row["id"] for row in self.plane.conn.execute(
+            "SELECT id FROM ai_jobs WHERE principal_id=? AND capability='exec'", (principal_id,))}
 
         def long_op():
             _status, body = self.call(
-                self.cursor, "exec", {"endpoint": "lab1", "command": "sleep 1"}, req_id=99
+                self.cursor, "exec", {"endpoint": "lab1", "command": "sleep 10"}, req_id=99
             )
             started["text"] = self.text_of(body)
             started["done"] = True
 
         worker = threading.Thread(target=long_op)
         worker.start()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 10
+        status = None
+        while time.monotonic() < deadline:
+            row = self.plane.conn.execute(
+                "SELECT id,status FROM ai_jobs WHERE principal_id=? AND capability='exec' "
+                "ORDER BY created_at DESC", (principal_id,)).fetchall()
+            row = next((candidate for candidate in row if candidate["id"] not in prior_job_ids), None)
+            status = row["status"] if row else None
+            if status and status != "queued":
+                break
+            time.sleep(0.01)
+        self.assertEqual(status, "running", "exec was not claimed before revocation: %r" % status)
         v24.set_ai_access_rule(self.plane, "mcp-lab-maintenance", enabled=False)
-        worker.join(timeout=10)
+        # Leave scheduling and request teardown margin beyond the 10s command.
+        worker.join(timeout=30)
         self.assertTrue(started["done"])
         self.assertNotIn("DENY", started["text"])
         status, payload = self.call(self.cursor, "exec", {"endpoint": "lab1", "command": "true"})

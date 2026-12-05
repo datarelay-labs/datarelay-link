@@ -269,6 +269,6 @@ try:
             label=after.get('label'),
             details={'tags_added': sorted(tag_updates), 'tags_removed': tag_removals},
         )
-except Exception:
-    pass
+except Exception as exc:
+    print('WARNING: client metadata audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 print('Hostname, machine ID, public ports, and management identity were not changed.')

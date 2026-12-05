@@ -48,7 +48,9 @@ def _default_egress_listen_port() -> int:
     try:
         from frp_infrastructure_ports import DEFAULT_EGRESS_LISTEN_PORT as port  # noqa: WPS433
         return int(port)
-    except Exception:
+    except ImportError:
+        # A file-based import below supports callers that load this module
+        # without the sibling library directory on sys.path.
         pass
     try:
         import importlib.util
@@ -62,7 +64,9 @@ def _default_egress_listen_port() -> int:
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 return int(mod.DEFAULT_EGRESS_LISTEN_PORT)
-    except Exception:
+    except (ImportError, OSError, AttributeError, ValueError):
+        # 6102 is the protocol's published default and remains the last
+        # recovery path when both canonical module import routes are absent.
         pass
     return 6102
 
@@ -2642,8 +2646,10 @@ def assert_tcp_relay_listen_port_allowed(
             )
     except EgressError:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        raise EgressError(
+            "cannot validate TCP relay port against the HTTP egress listener"
+        ) from exc
     return port_i
 
 
@@ -3075,8 +3081,15 @@ def doctor_issues(state: dict) -> list[dict]:
                     % (relay.get("name") or rid, exc),
                 }
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            issues.append(
+                {
+                    "class": "EGRESS_CONFIG_ERROR",
+                    "severity": "error",
+                    "message": "tcp relay %s listen validation failed: %s"
+                    % (relay.get("name") or rid, type(exc).__name__),
+                }
+            )
     if relays and enabled_relays == 0:
         issues.append(
             {

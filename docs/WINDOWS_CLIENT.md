@@ -65,6 +65,7 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - Secret ACL application is fail-closed on Windows.
 - After upgrading a pre-v2.4 Windows Agent, run `drlink system synchronize` once. Existing enrolled services are promoted to canonical Remote Services with their existing public ports when the Server catalog provides an unambiguous matching Service Object. ConfigurationBundle export/apply fails closed until that convergence completes.
 - A Remote Service becomes `HEALTHY` only after the owned current `frpc.exe` process logs a successful proxy start in its current Server connection and the Server acknowledges the same endpoint through the signed status API. Old log entries, a replaced process/configuration, failed integrity verification, or a mismatched endpoint cannot establish health. Stable lifecycle heartbeats report status without restarting active Remote Services.
+- Server-managed Remote Service requests (`set managed-host <HOST> remote-service ...`) arrive in the signed lifecycle response and are applied by the lifecycle worker under the same client lock as local edits, through the ordinary `set`/`unset remote-service` operations. A request whose expected definition no longer matches the local one is rejected as `CONFLICT`, a request that was started but not recorded is reported `INTERRUPTED` and never retried, and the public endpoint, service ID, access policy and local settings are preserved. Results (`APPLIED` or `FAILED`) are reported on the next signed lifecycle exchange without raw error text.
 
 ## Windows native AI executor (candidate)
 
@@ -122,7 +123,7 @@ tools\drlink.cmd show status
 tools\drlink.cmd show agent
 tools\drlink.cmd show remote-services
 tools\drlink.cmd show remote-service <NAME>
-tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
+tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled
 tools\drlink.cmd unset remote-service <NAME>
 tools\drlink.cmd system info
 tools\drlink.cmd system pause

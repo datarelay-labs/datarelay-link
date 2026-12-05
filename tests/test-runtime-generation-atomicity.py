@@ -11,11 +11,58 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_transitions as transitions
 import drlink_runtime_policy as policy
 from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
 
 
 class GenerationAtomicity(unittest.TestCase):
+    def test_runtime_generation_transition_enforces_edge_and_expected_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                with plane.batch():
+                    with self.assertRaises(transitions.TransitionLost):
+                        transitions.transition(
+                            plane.conn,
+                            "runtime_generations",
+                            "internet",
+                            frm="not_configured",
+                            to="mismatch",
+                            updates={"error": "stale state"},
+                        )
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT status FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["status"],
+                    "active",
+                )
+                with plane.batch():
+                    with self.assertRaises(transitions.IllegalTransition):
+                        transitions.transition(
+                            plane.conn,
+                            "runtime_generations",
+                            "internet",
+                            frm="active",
+                            to="unknown",
+                        )
+                plane._mark_generation_failed("controlled activation failure")
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT status,error FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["status"],
+                    "mismatch",
+                )
+                self.assertEqual(
+                    plane.conn.execute(
+                        "SELECT error FROM runtime_generations WHERE plane='internet'"
+                    ).fetchone()["error"],
+                    "controlled activation failure",
+                )
+            finally:
+                plane.close()
+
     def test_failed_bundle_compile_restores_runtime_without_publishing_revision(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'DRLINK_SKIP_ACTIVATION': '0'}):
             plane = ControlPlane(root)
@@ -70,6 +117,31 @@ class GenerationAtomicity(unittest.TestCase):
                 self.assertTrue(all(s['db_healthy'] and not s['mismatch'] for s in states), states)
             finally:
                 observer.close()
+                plane.close()
+
+    def test_managed_remote_service_request_queue_and_ack_keep_generation_coherent(self):
+        # Queueing and acknowledging a Server-managed Remote Service request
+        # advance the Server revision.  Live traffic fails closed with
+        # GENERATION_MISMATCH unless the runtime generation advances with it.
+        machine = 'aabbccddeeff00112233445566778899'
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'DRLINK_SKIP_ACTIVATION': '0'}):
+            plane = ControlPlane(root)
+            try:
+                v24.ensure_v2_schema(plane.conn)
+                v24.set_service_object(plane, 'https', type='tcp', port=443, oneshot=True)
+                plane.upsert_client(machine, label='gen-host', hostname='gen-host')
+                plane.compile_runtime()
+                self.assertFalse(plane.status()['mismatch'])
+                queued = v24.queue_managed_remote_service(
+                    plane, machine, 'gen-check', destination='this-host', service='https', enabled=True)
+                after_queue = plane.status()
+                self.assertFalse(after_queue['mismatch'], after_queue)
+                v24.acknowledge_managed_remote_service_requests(
+                    plane, machine, [{'id': queued['id'], 'status': 'FAILED', 'reason': 'CONFLICT'}])
+                after_ack = plane.status()
+                self.assertFalse(after_ack['mismatch'], after_ack)
+                self.assertEqual(after_ack['revision'], plane.current_revision())
+            finally:
                 plane.close()
 
     def test_status_is_pinned_across_a_concurrent_healthy_commit(self):

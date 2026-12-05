@@ -11,6 +11,7 @@ inline. The input buffer is never cleared or rewritten by Tab.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -20,6 +21,8 @@ try:
     import readline
 except ImportError:  # pragma: no cover
     readline = None
+
+_LOG = logging.getLogger(__name__)
 
 
 def readline_backend():
@@ -182,8 +185,8 @@ class LineEditor:
                 ):
                     try:
                         readline.parse_and_bind(stmt)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("readline binding %r unsupported (%s)", stmt, type(exc).__name__)
             else:
                 # GNU Readline (and unknown backends that accept GNU syntax).
                 for stmt in (
@@ -197,45 +200,48 @@ class LineEditor:
                 ):
                     try:
                         readline.parse_and_bind(stmt)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("readline setting %r unsupported (%s)", stmt, type(exc).__name__)
                 if backend == "unknown":
                     # Also attempt libedit Tab binding when detection is unsure.
                     for stmt in ("bind -e", "bind '^I' rl_complete"):
                         try:
                             readline.parse_and_bind(stmt)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOG.debug("libedit fallback binding %r unsupported (%s)", stmt, type(exc).__name__)
             readline.set_completer(self.completer)
             readline.set_completer_delims(" \t")
             hook = getattr(readline, "set_completion_display_matches_hook", None)
             if hook is not None:
                 hook(self.display_matches)
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("readline completion setup failed (%s); retrying minimal setup", type(exc).__name__)
             try:
                 readline.set_completer(self.completer)
                 readline.set_completer_delims(" \t")
                 hook = getattr(readline, "set_completion_display_matches_hook", None)
                 if hook is not None:
                     hook(self.display_matches)
-            except Exception:
+            except Exception as exc:
+                _LOG.debug("minimal readline completion setup failed (%s)", type(exc).__name__)
                 return False
         try:
             readline.clear_history()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("readline history reset unavailable (%s)", type(exc).__name__)
         try:
             readline.set_history_length(1000)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("readline history length unavailable (%s)", type(exc).__name__)
         return True
 
 
 def _looks_secret(grammar, line):
     try:
         return grammar.looks_secret(line)
-    except Exception:
-        return False
+    except Exception as exc:
+        _LOG.debug("secret history classification unavailable (%s)", type(exc).__name__)
+        return True
 
 
 # Set/unset resources are taken from the canonical command catalog so newly
@@ -380,8 +386,8 @@ def run_repl(frpctl_bin, payload):
                     n = readline.get_current_history_length()
                     if n and readline.get_history_item(n) == line:
                         readline.remove_history_item(n - 1)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("secret history entry removal failed (%s)", type(exc).__name__)
         else:
             hist.append(line)
             if readline is not None:
@@ -390,8 +396,8 @@ def run_repl(frpctl_bin, payload):
                     last = readline.get_history_item(n) if n else None
                     if last != line:
                         readline.add_history(line)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("readline history update failed (%s)", type(exc).__name__)
         try:
             tokens = grammar.tokenize(line)
         except grammar.ParseError as exc:

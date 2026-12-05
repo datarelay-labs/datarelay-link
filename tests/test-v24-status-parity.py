@@ -203,70 +203,33 @@ class CatalogUnavailableIntentRaceTests(unittest.TestCase):
         for stype in ("fixed-tcp", "tcp"):
             with self.subTest(type=stype):
                 name, service, port = self._seed_disabled(stype)
-                original_conn = self.agent.conn
                 original_mutate = self.agent._mutate
-                in_writer = False
                 commits = []
 
-                class BarrierCursor:
-                    def __init__(cursor_self, cursor):
-                        cursor_self.cursor = cursor
-
-                    def fetchone(cursor_self):
-                        row = cursor_self.cursor.fetchone()
-                        if not commits:
-                            # The final freshness SELECT has returned DISABLED,
-                            # but no SQLite write transaction exists in batch mode.
-                            self.assertTrue(self.agent._batch_mode)
-                            self.assertFalse(original_conn.in_transaction)
-                            v24.set_remote_service_agent(
-                                self.operator, name, destination="this-host", service=service,
-                                enabled=True, oneshot=True, root=self.root, server_reachable=False,
-                            )
-                            commits.append(dict(original_conn.execute(
-                                "SELECT * FROM agent_remote_services WHERE name=?", (name,)
-                            ).fetchone()))
-                            self.assertEqual(commits[-1]["enabled"], 1)
-                        return row
-
-                    def __getattr__(cursor_self, attr):
-                        return getattr(cursor_self.cursor, attr)
-
-                class BarrierConnection:
-                    def execute(conn_self, sql, params=()):
-                        cursor = original_conn.execute(sql, params)
-                        if (in_writer and not commits and params == (name,) and
-                                sql.startswith("SELECT * FROM agent_remote_services WHERE name")):
-                            return BarrierCursor(cursor)
-                        return cursor
-
-                    def __getattr__(conn_self, attr):
-                        return getattr(original_conn, attr)
-
                 def mutate(command, summary, writer, **kwargs):
-                    def marked_writer():
-                        nonlocal in_writer
-                        in_writer = True
-                        try:
-                            return writer()
-                        finally:
-                            in_writer = False
-                    return original_mutate(command, summary, marked_writer, **kwargs)
+                    if not commits and str(command).startswith("set remote-service %s" % name):
+                        # The deferred synchronization read happened already; commit
+                        # an operator edit immediately before the mutation obtains
+                        # BEGIN IMMEDIATE. The writer must reject that stale intent.
+                        v24.set_remote_service_agent(
+                            self.operator, name, destination="this-host", service=service,
+                            enabled=True, oneshot=True, root=self.root, server_reachable=False,
+                        )
+                        commits.append(dict(self.agent.conn.execute(
+                            "SELECT * FROM agent_remote_services WHERE name=?", (name,)
+                        ).fetchone()))
+                    return original_mutate(command, summary, writer, **kwargs)
 
-                self.agent.conn = BarrierConnection()
-                try:
-                    with mock.patch.object(v24, "detect_server_reachable", return_value=True), \
-                            mock.patch.object(mgmt, "use_live_mgmt_path", return_value=True), \
-                            mock.patch.object(v24, "sync_agent_catalog_from_server",
-                                              side_effect=mgmt.MgmtUnavailableError("catalog outage")), \
-                            mock.patch.object(self.agent, "_mutate", side_effect=mutate), \
-                            mock.patch.object(v24, "_push_agent_remote_service_status", return_value=0), \
-                            mock.patch.object(runtime, "apply_agent_runtime",
-                                              return_value={"ok": True, "skipped": True}), \
-                            mock.patch.object(runtime, "mark_runtime_status"):
-                        result = v24.synchronize_agent_remote_services(self.agent, root=self.root)
-                finally:
-                    self.agent.conn = original_conn
+                with mock.patch.object(v24, "detect_server_reachable", return_value=True), \
+                        mock.patch.object(mgmt, "use_live_mgmt_path", return_value=True), \
+                        mock.patch.object(v24, "sync_agent_catalog_from_server",
+                                          side_effect=mgmt.MgmtUnavailableError("catalog outage")), \
+                        mock.patch.object(self.agent, "_mutate", side_effect=mutate), \
+                        mock.patch.object(v24, "_push_agent_remote_service_status", return_value=0), \
+                        mock.patch.object(runtime, "apply_agent_runtime",
+                                          return_value={"ok": True, "skipped": True}), \
+                        mock.patch.object(runtime, "mark_runtime_status"):
+                    result = v24.synchronize_agent_remote_services(self.agent, root=self.root)
                 self.assertEqual(len(commits), 1, result)
                 self.assertEqual((self._row(name)["enabled"], self._row(name)["endpoint_port"]),
                                  (1, port), self._row(name))

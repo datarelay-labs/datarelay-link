@@ -339,6 +339,7 @@ def migrate_v23_backup_payload(extracted: Path, manifest: dict) -> None:
         if lib_dir not in sys.path:
             sys.path.insert(0, lib_dir)
         from drlink_control_plane import ControlPlane
+        import drlink_transitions as transitions
         from drlink_upgrade_reconcile import reconcile_control_plane
         from frp_server_config import ensure_frps_allowed_pool
         from frp_infrastructure_ports import tcp_relay_port_range
@@ -829,6 +830,7 @@ def post_restore_reconcile(
         sys.path.insert(0, lib_dir)
     try:
         from drlink_control_plane import ControlPlane
+        import drlink_transitions as transitions
         from drlink_upgrade_reconcile import (
             MgmtIdentityError,
             load_forensic_client_inventory,
@@ -849,9 +851,19 @@ def post_restore_reconcile(
         # Backup-time presence/proxy verification cannot prove continuity after
         # the server stack is replaced. Require a fresh signed Agent report and
         # runtime reconciliation before advertising restored services as healthy.
-        plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
-        plane.conn.execute("UPDATE remote_service_meta SET runtime_verified = 0, status = 'DEGRADED', reason = 'Awaiting Agent runtime verification after restore' WHERE status != 'DISABLED'")
-        plane.conn.commit()
+        with plane.batch():
+            plane.conn.execute("UPDATE clients SET connected = 0, agent_heartbeat_at = NULL, agent_lifecycle_state = 'disconnected'")
+            rows = plane.conn.execute(
+                "SELECT service_id,status,reason FROM remote_service_meta WHERE status != 'DISABLED'"
+            ).fetchall()
+            for row in rows:
+                transitions.transition(
+                    plane.conn, "remote_service_meta", row["service_id"],
+                    frm=str(row["status"] or "").upper(),
+                    frm_reason=str(row["reason"] or ""), to="DEGRADED",
+                    reason="Awaiting Agent runtime verification after restore",
+                    updates={"runtime_verified": 0})
+        plane.reconcile_restored_remote_service_requests()
         plane.reconcile_ai_jobs_after_disaster_recovery()
         plane.compile_runtime()
         try:
@@ -870,8 +882,8 @@ def post_restore_reconcile(
     finally:
         try:
             plane.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: restored ControlPlane close failed: %s' % type(close_exc).__name__, file=sys.stderr)
 
 
 def staged_enrollment_pair_errors(payload: Path) -> list[str]:
@@ -1325,6 +1337,7 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
         sys.path.insert(0, lib_dir)
     try:
         import drlink_v24 as v24
+        from drlink_control_db import ConnectionWriter
     except Exception as exc:
         raise RestoreError(
             "restore security-impact modules unavailable: %s" % exc
@@ -1346,37 +1359,38 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
 
             live_conn = sqlite3.connect(":memory:")
             live_conn.row_factory = sqlite3.Row
-            for plane in ("remote", "internet", "ai"):
-                live_conn.execute(
-                    "CREATE TABLE IF NOT EXISTS access_policies ("
-                    "plane TEXT PRIMARY KEY, mode TEXT, enforcement TEXT)"
-                )
-                live_conn.execute(
-                    "INSERT INTO access_policies(plane, mode, enforcement) "
-                    "VALUES (?, NULL, 'enabled')",
-                    (plane,),
-                )
-                if plane == "ai":
+            with ConnectionWriter(live_conn).batch():
+                for plane in ("remote", "internet", "ai"):
                     live_conn.execute(
-                        "CREATE TABLE IF NOT EXISTS ai_policy_rules ("
-                        "id TEXT, name TEXT, enabled INTEGER)"
+                        "CREATE TABLE IF NOT EXISTS access_policies ("
+                        "plane TEXT PRIMARY KEY, mode TEXT, enforcement TEXT)"
                     )
-                else:
                     live_conn.execute(
-                        "CREATE TABLE IF NOT EXISTS policy_rules ("
-                        "id TEXT, plane TEXT, name TEXT, enabled INTEGER)"
+                        "INSERT INTO access_policies(plane, mode, enforcement) "
+                        "VALUES (?, NULL, 'enabled')",
+                        (plane,),
                     )
+                    if plane == "ai":
+                        live_conn.execute(
+                            "CREATE TABLE IF NOT EXISTS ai_policy_rules ("
+                            "id TEXT, name TEXT, enabled INTEGER)"
+                        )
+                    else:
+                        live_conn.execute(
+                            "CREATE TABLE IF NOT EXISTS policy_rules ("
+                            "id TEXT, plane TEXT, name TEXT, enabled INTEGER)"
+                        )
         return v24.restore_access_security_impact(live_conn, candidate_conn)
     finally:
         try:
             candidate_conn.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: restore candidate connection close failed: %s' % type(close_exc).__name__, file=sys.stderr)
         try:
             if live_conn is not None:
                 live_conn.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            print('WARNING: live control connection close failed: %s' % type(close_exc).__name__, file=sys.stderr)
 
 
 def enforce_restore_access_security_impact(

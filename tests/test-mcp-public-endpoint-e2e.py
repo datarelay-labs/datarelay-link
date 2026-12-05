@@ -268,6 +268,31 @@ class PublicMcpEndpointTests(unittest.TestCase):
             else:
                 self.fail("nginx /mcp not ready: %s" % last)
 
+    def test_malformed_basic_oauth_credentials_get_controlled_error(self):
+        # Invalid Basic data must not escape the HTTP handler or disclose the
+        # credential payload in application logs.
+        import logging
+        request = urllib.request.Request(
+            self.loopback + "/oauth/token",
+            data=b"grant_type=client_credentials",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": "Basic " + base64.b64encode(b"client-id:do-not-log-this").decode("ascii")[:-2] + "!",
+            },
+            method="POST",
+        )
+        with self.assertNoLogs("drlink.mcp_bridge", level=logging.WARNING):
+            status, payload = None, None
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+                    payload = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                payload = json.loads(exc.read().decode("utf-8"))
+        self.assertEqual(status, 401)
+        self.assertEqual(payload.get("error"), "invalid_client")
+
     def tearDown(self):
         failures = []
         alive = stop_endpoint_workers(
@@ -421,8 +446,9 @@ class PublicMcpEndpointTests(unittest.TestCase):
             method="initialize",
             ca=ca,
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(payload["error"]["code"], UNSUPPORTED_PROTOCOL_VERSION)
+        # MCP lifecycle: an unknown requested version is answered with a supported one.
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-11-25")
         status, payload = rpc(target, {"jsonrpc": "2.0", "id": 99, "method": "ping", "params": {}}, self.token, method="ping", ca=ca)
         self.assertEqual(status, 200)
         # Handshake-era initialized notification (no 2026 _meta envelope).

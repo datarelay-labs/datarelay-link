@@ -8,6 +8,7 @@ runtime apply (unless DRLINK_SKIP_ACTIVATION is set for unit tests).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import socket
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
+
+_LOG = logging.getLogger(__name__)
 
 V24_SERVICE_PREFIX = "rs-"
 SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -307,8 +310,10 @@ def build_desired_runtime_services(
                         target_host = catalog_vals[0]
                     else:
                         target_host = dest
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("cannot resolve enrolled Remote Service target %s (%s); omitting runtime row",
+                         row["name"], type(exc).__name__)
+            continue
         if target_port is None:
             continue
         services[proxy_id] = {
@@ -853,13 +858,10 @@ def _apply_agent_runtime_serialized(
                     and _current_runtime_ready(root, host_id, {proxy_id: old})):
                 error = ("Runtime projection incomplete for %s; previous "
                          "generation preserved" % row["name"])
-                changed = plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status='DEGRADED', "
-                    "runtime_verified=0, reason=?, updated_at=? WHERE name=? COLLATE NOCASE "
-                    "AND enrollment_seed=1 AND enabled=1 AND delete_pending=0 "
-                    "AND pending_allocation=0 AND endpoint_port=?",
-                    (error, utc_now_iso(), row["name"], row["endpoint_port"]),
-                ).rowcount
+                changed = _transition_runtime_service(
+                    plane_db, row["name"], "DEGRADED", error, utc_now_iso(),
+                    expected={"enrollment_seed": 1, "enabled": 1, "delete_pending": 0,
+                              "pending_allocation": 0, "endpoint_port": row["endpoint_port"]})
                 plane_db.commit_if_autonomous()
                 current = plane_db.conn.execute(
                     "SELECT enabled, delete_pending, pending_allocation, endpoint_port "
@@ -1011,16 +1013,13 @@ def _apply_agent_runtime_serialized(
         # reader ever sees HEALTHY with runtime_verified=0 across the restart. This
         # is the last intent-snapshot comparison, so the hook may rewrite status.
         if before_generation_change is not None:
-            try:
-                before_generation_change()
-            except Exception:
-                pass
+            before_generation_change()
         # Any changed generation invalidates prior verification until fresh
         # runtime and registered-proxy evidence is obtained.
         # Refresh all included rows after the complete generation is verified.
-        plane_db.conn.execute(
-            'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
-        plane_db.commit_if_autonomous()
+        with plane_db.batch():
+            plane_db.conn.execute(
+                'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
         artifacts_written = True
         _atomic_write_json(prev_state_path, new_state)
         _atomic_write_text(prev_toml, toml_text)
@@ -1159,81 +1158,90 @@ def _isolated_skip_fixture(root: Optional[str]) -> bool:
 
 def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int = 0) -> None:
     now = utc_now_iso()
-    if ok:
-        installed = _configured_v24_runtime_ports(getattr(plane_db, "root", None))
-        rows = list(plane_db.conn.execute(
-            "SELECT name, status, reason, runtime_verified, endpoint_port, pending_allocation "
-            "FROM agent_remote_services WHERE delete_pending = 0 AND enabled = 1"
-        ))
-        # Strictly disposable test roots may simulate successful activation
-        # without launching an FRP process. Preserve this historical
-        # deterministic fixture contract, but NEVER allow a real Agent or an
-        # arbitrary DRLINK_SKIP_ACTIVATION setting to bypass actual rendered
-        # proxy/port verification. These results are not release E2E evidence.
-        isolated_skip_fixture = _isolated_skip_fixture(getattr(plane_db, 'root', None))
-        if isolated_skip_fixture:
+    with plane_db.batch():
+        if ok:
+            installed = _configured_v24_runtime_ports(getattr(plane_db, "root", None))
+            rows = list(plane_db.conn.execute(
+                "SELECT name, status, reason, runtime_verified, endpoint_port, pending_allocation "
+                "FROM agent_remote_services WHERE delete_pending = 0 AND enabled = 1"
+            ))
+            # Strictly disposable test roots may simulate successful activation
+            # without launching an FRP process. Preserve this historical
+            # deterministic fixture contract, but NEVER allow a real Agent or an
+            # arbitrary DRLINK_SKIP_ACTIVATION setting to bypass actual rendered
+            # proxy/port verification. These results are not release E2E evidence.
+            isolated_skip_fixture = _isolated_skip_fixture(getattr(plane_db, 'root', None))
+            if isolated_skip_fixture:
+                for row in rows:
+                    if row["endpoint_port"] is not None and not int(row["pending_allocation"] or 0):
+                        installed[str(row["name"]).lower()] = int(row["endpoint_port"])
             for row in rows:
-                if row["endpoint_port"] is not None and not int(row["pending_allocation"] or 0):
-                    installed[str(row["name"]).lower()] = int(row["endpoint_port"])
-        for row in rows:
-            name = str(row["name"] or "")
-            local_port = row["endpoint_port"]
-            bound_port = installed.get(name.lower())
-            in_generation = (
-                local_port is not None
-                and bound_port is not None
-                and int(row["pending_allocation"] or 0) == 0
-                and int(local_port) == bound_port
-            )
-            old_reason = str(row["reason"] or "")
-            allow_promotion = (
-                not old_reason
-                or old_reason.lower().startswith("runtime")
-                or "activation" in old_reason.lower()
-            ) and "unreachable" not in old_reason.lower()
-            if in_generation and allow_promotion:
-                # Called only after apply_agent_runtime verified this generation.
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'HEALTHY', reason = '', "
-                    "runtime_verified = 1, updated_at = ? WHERE name = ? COLLATE NOCASE",
-                    (now, name),
-                )
-            elif (
-                str(row["status"] or "").upper() == "HEALTHY"
-                or int(row["runtime_verified"] or 0)
-                or (
-                    not in_generation and local_port is not None
+                name = str(row["name"] or "")
+                local_port = row["endpoint_port"]
+                bound_port = installed.get(name.lower())
+                in_generation = (
+                    local_port is not None
+                    and bound_port is not None
                     and int(row["pending_allocation"] or 0) == 0
-                    and allow_promotion
+                    and int(local_port) == bound_port
                 )
-            ):
-                # Reconciled/activated runtime cannot retain a falsely HEALTHY
-                # row that has no current proxy. Keep specific dependency errors.
-                why = old_reason
-                if not why or allow_promotion:
-                    why = "Runtime proxy is not present in the verified generation."
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET status = 'DEGRADED', "
-                    "runtime_verified = 0, reason = ?, updated_at = ? "
-                    "WHERE name = ? COLLATE NOCASE",
-                    (why, now, name),
-                )
-    else:
-        brief = reason or "Runtime activation pending or failed"
-        if brief.startswith("ERROR:"):
-            brief = brief.split("\n", 2)[0]
-        plane_db.conn.execute(
-            "UPDATE agent_remote_services SET status = CASE WHEN enabled = 0 THEN 'DISABLED' ELSE 'DEGRADED' END, "
-            "runtime_verified = 0, reason = ?, updated_at = ? WHERE delete_pending = 0 AND enabled = 1 "
-            "AND endpoint_port IS NOT NULL AND pending_allocation = 0",
-            (brief[:500], now),
-        )
-    if not getattr(plane_db, "_batch_mode", False):
-        commit = getattr(plane_db, "commit_if_autonomous", None)
-        if callable(commit):
-            commit()
+                old_reason = str(row["reason"] or "")
+                allow_promotion = (
+                    not old_reason
+                    or old_reason.lower().startswith("runtime")
+                    or "activation" in old_reason.lower()
+                ) and "unreachable" not in old_reason.lower()
+                if in_generation and allow_promotion:
+                    # Called only after apply_agent_runtime verified this generation.
+                    _transition_runtime_service(plane_db, name, "HEALTHY", "", now)
+                elif (
+                    str(row["status"] or "").upper() == "HEALTHY"
+                    or int(row["runtime_verified"] or 0)
+                    or (
+                        not in_generation and local_port is not None
+                        and int(row["pending_allocation"] or 0) == 0
+                        and allow_promotion
+                    )
+                ):
+                    # Reconciled/activated runtime cannot retain a falsely HEALTHY
+                    # row that has no current proxy. Keep specific dependency errors.
+                    why = old_reason
+                    if not why or allow_promotion:
+                        why = "Runtime proxy is not present in the verified generation."
+                    _transition_runtime_service(plane_db, name, "DEGRADED", why, now)
         else:
-            plane_db.conn.commit()
+            brief = reason or "Runtime activation pending or failed"
+            if brief.startswith("ERROR:"):
+                brief = brief.split("\n", 2)[0]
+            rows = plane_db.conn.execute(
+                "SELECT name FROM agent_remote_services WHERE delete_pending=0 AND enabled=1 "
+                "AND endpoint_port IS NOT NULL AND pending_allocation=0"
+            ).fetchall()
+            for row in rows:
+                _transition_runtime_service(plane_db, row["name"], "DEGRADED", brief[:500], now)
+
+
+def _transition_runtime_service(plane_db, name: str, status: str, reason: str, now: str,
+                                expected: Optional[dict] = None) -> bool:
+    """Apply a runtime status only against the current row state under the writer lock."""
+    import drlink_transitions as transitions
+
+    with plane_db.batch():
+        row = plane_db.conn.execute(
+            "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if row is None:
+            return False
+        if any(key not in row.keys() or row[key] != value
+               for key, value in (expected or {}).items()):
+            return False
+        transitions.transition(
+            plane_db.conn, "agent_remote_services", name,
+            frm=str(row["status"] or "").upper(), frm_reason=str(row["reason"] or ""),
+            to=status, reason=reason,
+            updates={"runtime_verified": 1 if status == "HEALTHY" else 0,
+                     "updated_at": now})
+    return True
 
 
 def desired_runtime_drift(

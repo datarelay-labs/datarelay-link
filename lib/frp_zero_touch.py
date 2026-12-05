@@ -673,7 +673,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     return '\n'.join(lines)
 
 
-def _entry_windows_download_client(private_ca_origin):
+def _entry_windows_download_client(private_ca_origin, installer_url):
     """Request-local .NET validator usable on both WinPS 5.1 and PowerShell 7.
 
     ServicePointManager scriptblock callbacks do not reliably apply to real
@@ -693,7 +693,7 @@ namespace DataRelayLinkBootstrap {
   private readonly Uri pinnedOrigin;
   public EntryDownloadV1(X509Certificate2 certificate, string origin) {
    ca = certificate;
-   pinnedOrigin = certificate == null ? null : new Uri(origin);
+   pinnedOrigin = String.IsNullOrEmpty(origin) ? null : new Uri(origin);
   }
   private bool Validate(object sender, X509Certificate certificate,
                         X509Chain peerChain, SslPolicyErrors errors) {
@@ -769,10 +769,11 @@ namespace DataRelayLinkBootstrap {
         "\n'@ -IgnoreWarnings -WarningAction SilentlyContinue\n"
         "  }\n"
     )
+    installer_origin = urlparse(str(installer_url))._replace(path='', params='', query='', fragment='').geturl().rstrip('/')
     if private_ca_origin:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, ([Uri]$artifactOrigin).GetLeftPart([UriPartial]::Authority))"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, %s)" % powershell_quote(installer_origin)
     else:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, '')"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, %s)" % powershell_quote(installer_origin)
     return setup
 
 
@@ -900,9 +901,7 @@ def render_short_url_windows_bootstrap_script(
         ])
     if entry:
         lines.append("  $artifactOrigin = %s" % powershell_quote(installer))
-        lines.append(_entry_windows_download_client(private_ca_origin))
-    else:
-        lines.append('  $wc = New-Object Net.WebClient')
+    lines.append(_entry_windows_download_client(private_ca_origin, installer))
     lines.extend([
         '  $wc.DownloadFile(%s, $sums)' % powershell_quote(sums_url),
         '  $wc.DownloadFile(%s, $installer)' % powershell_quote(installer),

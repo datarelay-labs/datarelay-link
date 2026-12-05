@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -33,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from frp_control_locks import ExclusiveFileLock, LockTimeout, durable_replace
+
+_LOG = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -109,13 +112,17 @@ def _root(root: Optional[str | Path] = None) -> Path:
     return Path("/")
 
 
-def explicit_deployment_mode(root: Optional[str | Path] = None) -> str:
-    """Return explicit server deployment mode, or empty when no config exists."""
+def explicit_deployment_mode(root: Optional[str | Path] = None) -> Optional[str]:
+    """Return deployment mode, empty when absent, or None when unreadable/invalid."""
     path = _root(root) / "etc/drlink/config.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except FileNotFoundError:
         return ""
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
     return str(data.get("deployment_mode") or "").strip().lower().replace("-", "").replace("_", "")
 
 
@@ -132,6 +139,11 @@ def single443_recovery_guidance() -> str:
 def require_public_frontend(root: Optional[str | Path] = None) -> None:
     """Fail closed when MCP public TLS is requested on explicit Direct mode."""
     mode = explicit_deployment_mode(root)
+    if mode is None:
+        raise McpTlsError(
+            "Cannot verify the Server deployment mode because config.json is unreadable.",
+            failure_class="MCP_DEPLOYMENT_MODE_UNKNOWN",
+        )
     if mode and mode not in ("single443", "enterprise", "enterprisesingle443"):
         raise McpTlsError(
             "MCP public access requires the single-443 HTTPS frontend; "
@@ -621,12 +633,11 @@ def save_state(plane, state: dict, *, commit: bool = True) -> dict:
     # Never persist secrets into system_meta.
     for banned in ("private_key", "account_key", "cert_pem", "key_pem", "fullchain_pem"):
         payload.pop(banned, None)
-    plane.conn.execute(
-        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-        (META_KEY, json.dumps(payload, sort_keys=True)),
-    )
-    if commit:
-        plane.conn.commit()
+    with plane.batch(transactional=commit):
+        plane.conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+            (META_KEY, json.dumps(payload, sort_keys=True)),
+        )
     return payload
 
 
@@ -716,27 +727,23 @@ def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: st
                 continue
             details[key] = value
     try:
-        plane.conn.execute(
-            "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-            "entity_id, summary, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                plane.current_revision() if hasattr(plane, "current_revision") else None,
-                "operator",
-                action,
-                "mcp_tls",
-                hostname or "mcp-tls",
-                action,
-                json.dumps(details, sort_keys=True),
-            ),
-        )
-        plane.conn.commit()
-    except Exception:
+        with plane.batch():
+            revision = plane.current_revision()
+            if revision <= 0:
+                revision = None
+            plane._audit(
+                revision=revision,
+                action=action,
+                entity_type="mcp_tls",
+                entity_id=hostname or "mcp-tls",
+                operation=action,
+                result=result,
+                impact=json.dumps(details, sort_keys=True),
+            )
+    except Exception as exc:
         # Audit must not break TLS operations.
-        try:
-            plane.conn.rollback()
-        except Exception:
-            pass
+        _LOG.warning("MCP TLS audit write failed (%s): %s", type(exc).__name__, exc)
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1014,8 +1021,9 @@ def _ensure_acme_account(acme_client, root, email: str):
             regr = acme_client.query_registration(regr)
             _persist_account_regr(root, regr)
             return regr
-        except Exception:
+        except Exception as exc:
             # Fall through to create / conflict recovery.
+            _LOG.debug("Persisted ACME account lookup failed (%s); trying account recovery", type(exc).__name__)
             pass
 
     reg = _new_registration_message(email)
@@ -1326,6 +1334,13 @@ def refresh_frontend_config(root, *, enabled: bool = True,
     meta = json.loads(active_meta.read_text()) if enabled and active_meta.is_file() else {}
     host = str(meta.get('hostname') or '')
     port = int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)
+    service_sni_routes = {}
+    stream_module_path = ''
+    if (frontend.normalize_deployment_mode(cfg.get('deployment_mode')) == 'single443'
+            and cfg.get('remote_service_sni_enabled') is True):
+        service_sni_routes = frontend.service_sni_routes_from_db(str(base))
+        if service_sni_routes:
+            stream_module_path = frontend.find_stream_module_path()
     rendered = frontend.render_nginx_conf(
         public_host=server_config.control_host(cfg), frontend_port=port,
         allocator_listen_port=int(cfg.get('allocator_listen_port') or frontend.DEFAULT_ALLOCATOR_LISTEN_PORT),
@@ -1342,6 +1357,13 @@ def refresh_frontend_config(root, *, enabled: bool = True,
             meta.get('mode') == MODE_AUTO_ACME or acme_challenge_hostname
         ) else '',
         acme_http_hostname=acme_challenge_hostname or '',
+        service_sni_routes=service_sni_routes,
+        stream_module_path=stream_module_path,
+        service_idle_timeout_seconds=(
+            frontend.remote_service_idle_timeout_seconds(cfg)
+            if service_sni_routes
+            else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+        ),
     )
     nginx = shutil.which('nginx')
     if not nginx:
@@ -1594,7 +1616,9 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
             if reload:
                 try:
                     reload_frontend(root)
-                except Exception:
+                except Exception as reload_exc:
+                    _LOG.warning("Frontend reload after failed TLS activation also failed (%s)",
+                                 type(reload_exc).__name__)
                     pass
             if isinstance(exc, McpTlsError):
                 raise
@@ -1823,6 +1847,13 @@ def renew_if_due(
     root = _root(root)
     state = load_state(plane)
     deployment_mode = explicit_deployment_mode(root)
+    if deployment_mode is None:
+        return {
+            "renewed": False,
+            "reason": "deployment_mode_unavailable",
+            "failure_class": "MCP_DEPLOYMENT_MODE_UNKNOWN",
+            "state": state,
+        }
     if deployment_mode and deployment_mode not in ("single443", "enterprise", "enterprisesingle443"):
         return {
             "renewed": False,
@@ -1844,7 +1875,8 @@ def renew_if_due(
             ts = datetime.fromisoformat(next_after.replace("Z", "+00:00"))
             if now < ts:
                 return {"renewed": False, "reason": "backoff", "state": state}
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            _LOG.warning("Invalid MCP TLS renewal backoff timestamp (%s); retrying renewal", type(exc).__name__)
             pass
 
     days = state.get("days_remaining")
@@ -1936,12 +1968,13 @@ def status_view(plane, root=None) -> dict:
     mode = state.get("mode") or ""
     host = state.get("hostname") or ""
     deployment_mode = explicit_deployment_mode(root)
-    frontend_available = (
-        not deployment_mode
-        or deployment_mode in ("single443", "enterprise", "enterprisesingle443")
+    frontend_available = deployment_mode is not None and (
+        not deployment_mode or deployment_mode in ("single443", "enterprise", "enterprisesingle443")
     )
     if host and frontend_available:
         url = "https://%s/mcp" % host
+    elif deployment_mode is None:
+        url = "Unable to determine (deployment mode unavailable)"
     elif host:
         url = "Not available (requires single443)"
     else:

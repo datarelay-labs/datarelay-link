@@ -1,0 +1,372 @@
+name: Package distribution R2 test namespace
+
+on:
+  push:
+    branches: [feat/structural-hardening-product-wide-20261204]
+    paths:
+      - '.github/workflows/package-r2-test.yml'
+      - 'SHA256SUMS'
+      - 'release-manifest.json'
+      - 'lib/drlink_package_distribution.py'
+      - 'lib/frp_zero_touch.py'
+      - 'tools/package-manifest.py'
+      - 'tools/r2_test_upload.py'
+      - 'tools/check_r2_secret_hygiene.py'
+      - 'tools/r2_test_consumer_smoke.py'
+      - 'tests/test-package-distribution.py'
+      - 'tests/test-server-online-bootstrap.py'
+      - 'scripts/bootstrap-server-online.sh'
+      - 'scripts/build-release-artifacts.sh'
+      - 'dist/**'
+      - 'install-server.sh'
+      - 'install-client.sh'
+      - 'windows/install-client.ps1'
+      - 'uninstall-*.sh'
+      - 'third_party/frp/v0.71.0/**'
+
+permissions:
+  contents: read
+
+jobs:
+  test-namespace:
+    if: github.repository == 'datarelay-labs/datarelay-link'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      namespace: ${{ steps.manifest.outputs.namespace }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout pushed source without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and verify source artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-release-artifacts.sh
+          scripts/verify-sha256sums.sh
+          python3 tests/test-package-distribution.py
+
+      - name: Fetch and verify pinned macOS Zero-Touch Python runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          readarray -t pinned_runtime < <(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'lib')
+          import frp_zero_touch
+          print(frp_zero_touch.MACOS_RUNTIME_URL)
+          print(frp_zero_touch.MACOS_RUNTIME_SHA256)
+          PY
+          )
+          [[ "${#pinned_runtime[@]}" == 2 ]]
+          mkdir -p r2-package-runtime
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            "${pinned_runtime[0]}" --output r2-package-runtime/macos-python-runtime.tar.gz
+          printf '%s  %s\n' "${pinned_runtime[1]}" \
+            r2-package-runtime/macos-python-runtime.tar.gz | sha256sum --check --status
+          echo 'PINNED_MACOS_PYTHON_RUNTIME=PASS'
+
+      - name: Install pinned S3 client dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check \
+            boto3==1.44.19 botocore==1.44.19 s3transfer==0.19.0 \
+            jmespath==1.0.1 python-dateutil==2.9.0.post0 urllib3==2.3.0 six==1.17.0
+
+      - name: Create immutable TEST manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          namespace="test/pr-339/${GITHUB_SHA}/${GITHUB_RUN_ID}"
+          manifest="$RUNNER_TEMP/package-manifest.json"
+          python3 tools/package-manifest.py create \
+            --root . --source-sha "$GITHUB_SHA" --namespace "$namespace" \
+            --output "$manifest" \
+            dist/bootstrap-server-core.tar \
+            dist/bootstrap-server.sh \
+            dist/bootstrap-server-online.sh \
+            dist/sbom.spdx.json \
+            dist/bootstrap-client.sh \
+            dist/bootstrap-client.ps1 \
+            install-server.sh install-client.sh SHA256SUMS release-manifest.json \
+            windows/install-client.ps1 uninstall-server.sh uninstall-client.sh \
+            third_party/frp/v0.71.0/QUALIFICATION.json \
+            third_party/frp/v0.71.0/SHA256SUMS \
+            third_party/frp/v0.71.0/LICENSE \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip \
+            third_party/frp/v0.71.0/source/frp-4a23aa181c1d7e28eecaa8216024ed753b9d27c8.tar.gz \
+            r2-package-runtime/macos-python-runtime.tar.gz
+          digest="$(sha256sum "$manifest" | awk '{print $1}')"
+          printf 'manifest_path=%s\nmanifest_sha256=%s\nnamespace=%s\n' \
+            "$manifest" "$digest" "$namespace" >> "$GITHUB_OUTPUT"
+          echo "R2_TEST_NAMESPACE=$namespace"
+          echo "R2_TEST_MANIFEST_SHA256=$digest"
+
+      - name: Check package and manifest for credential leaks before upload
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . \
+            --extra '${{ steps.manifest.outputs.manifest_path }}' \
+            --extra r2-package-runtime/macos-python-runtime.tar.gz
+
+      - name: Upload only immutable TEST namespace objects
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$R2_ENDPOINT" || -z "$R2_BUCKET" || -z "$R2_ACCESS_KEY_ID" || -z "$R2_SECRET_ACCESS_KEY" ]]; then
+            echo 'ERROR: R2 TEST upload configuration is unavailable' >&2
+            exit 1
+          fi
+          upload_log="$RUNNER_TEMP/r2-test-upload.log"
+          python3 tools/r2_test_upload.py \
+            --root . \
+            --manifest '${{ steps.manifest.outputs.manifest_path }}' \
+            --manifest-sha256 '${{ steps.manifest.outputs.manifest_sha256 }}' \
+            --endpoint "$R2_ENDPOINT" --bucket "$R2_BUCKET" > "$upload_log" 2>&1
+
+      - name: Check upload output for credential leaks
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          upload_log="$RUNNER_TEMP/r2-test-upload.log"
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$upload_log"
+          cat "$upload_log"
+
+      - name: Download from official HTTPS domain and verify manifest, size, and SHA-256
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          public_url="${R2_PUBLIC_URL%/}"
+          if [[ "$public_url" != 'https://download.datarelay.run' ]]; then
+            echo 'ERROR: TEST downloads must use the official R2 HTTPS domain' >&2
+            exit 1
+          fi
+          prefix="$public_url/${{ steps.manifest.outputs.namespace }}"
+          downloaded="$RUNNER_TEMP/downloaded-manifest.json"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            "$prefix/manifest.json" --output "$downloaded"
+          manifest_digest="$(sha256sum "$downloaded" | awk '{print $1}')"
+          [[ "$manifest_digest" == '${{ steps.manifest.outputs.manifest_sha256 }}' ]]
+          echo "R2_DOWNLOADED_MANIFEST_SHA256=$manifest_digest"
+          mkdir -p "$RUNNER_TEMP/r2-packages"
+          while IFS= read -r package_path; do
+            [[ -n "$package_path" ]] || continue
+            python3 tools/package-manifest.py download \
+              --manifest "$downloaded" --manifest-sha256 "$manifest_digest" \
+              --base-url "$public_url" --path "$package_path" \
+              --output "$RUNNER_TEMP/r2-packages/$package_path"
+          done < <(python3 - "$downloaded" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              manifest = json.load(f)
+          for item in manifest['objects']:
+              print(item['path'])
+          PY
+          )
+          python3 - "$downloaded" "$RUNNER_TEMP/r2-packages" \
+            "$RUNNER_TEMP/r2-test-receipt.json" \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "${{ steps.manifest.outputs.manifest_sha256 }}" <<'PY'
+          import hashlib, json, pathlib, sys
+          manifest_path, download_root, receipt_path, source_sha, run_id, pinned_digest = sys.argv[1:]
+          manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+          records = []
+          manifest_bytes = pathlib.Path(manifest_path).read_bytes()
+          observed_manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+          if observed_manifest_sha != pinned_digest:
+              raise SystemExit("downloaded TEST manifest digest changed before receipt")
+          records.append({"key": manifest["namespace"] + "/manifest.json",
+                          "size": len(manifest_bytes), "sha256": observed_manifest_sha})
+          root = pathlib.Path(download_root)
+          for item in manifest["objects"]:
+              path = root / item["path"]
+              digest = hashlib.sha256()
+              size = 0
+              with path.open("rb") as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(block)
+                      size += len(block)
+              actual = digest.hexdigest()
+              if size != item["size"] or actual != item["sha256"]:
+                  raise SystemExit("downloaded TEST package receipt verification failed")
+              records.append({"key": manifest["namespace"] + "/" + item["path"],
+                              "size": size, "sha256": actual})
+          receipt = {"source_sha": source_sha, "run_id": int(run_id),
+                     "namespace": manifest["namespace"], "manifest_sha256": pinned_digest,
+                     "objects": records}
+          pathlib.Path(receipt_path).write_text(
+              json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          PY
+          echo 'R2_TEST_PUBLIC_DOWNLOAD_AND_SHA_SIZE_VERIFY=PASS'
+          echo 'R2_STABLE_CHANNEL_WRITE=NOT_RUN'
+
+      - name: Exercise online Server bootstrap against this TEST namespace
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          public_url="${R2_PUBLIC_URL%/}"
+          [[ "$public_url" == 'https://download.datarelay.run' ]]
+          package_base="$public_url/${{ steps.manifest.outputs.namespace }}"
+          FRP_SERVER_PACKAGE_BASE_URL="$package_base" \
+            FRP_SERVER_TEST_ROOT="$RUNNER_TEMP/drlink-server-bootstrap-test" \
+            bash "$RUNNER_TEMP/r2-packages/dist/bootstrap-server-online.sh" "$GITHUB_SHA" --help
+          echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS (help only; no installation)'
+
+      - name: Verify the stable channel sentinel remains absent
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          public_url="${R2_PUBLIC_URL%/}"
+          [[ "$public_url" == 'https://download.datarelay.run' ]]
+          status="$(curl --silent --show-error --max-redirs 0 --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/stable-channel-sentinel" --write-out '%{http_code}' \
+            "$public_url/stable/channel.json")"
+          if [[ "$status" != 404 ]]; then
+            echo "ERROR: stable channel sentinel returned HTTP $status; no stable write was attempted" >&2
+            exit 1
+          fi
+          echo 'R2_STABLE_CHANNEL_SENTINEL=404 (read-only; no promotion performed)'
+
+      - name: Scan the machine-readable R2 receipt for secrets
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$RUNNER_TEMP/r2-test-receipt.json"
+
+      - name: Retain TEST namespace receipt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: r2-test-receipt-${{ github.run_id }}
+          path: ${{ runner.temp }}/r2-test-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-platform-download:
+    if: github.repository == 'datarelay-labs/datarelay-link'
+    needs: test-namespace
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout pushed source without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download and verify Windows packages from TEST namespace
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_TEST_NAMESPACE: ${{ needs.test-namespace.outputs.namespace }}
+          R2_TEST_MANIFEST_SHA256: ${{ needs.test-namespace.outputs.manifest_sha256 }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'r2-packages'
+          $receipt = Join-Path $env:RUNNER_TEMP 'r2-test-windows-receipt.json'
+          python tools/r2_test_consumer_smoke.py `
+            --public-url $env:R2_PUBLIC_URL `
+            --namespace $env:R2_TEST_NAMESPACE `
+            --source-sha $env:GITHUB_SHA `
+            --manifest-sha256 $env:R2_TEST_MANIFEST_SHA256 `
+            --output-dir $out --receipt $receipt --profile windows
+          if ($LASTEXITCODE -ne 0) { throw 'Windows R2 TEST download verification failed' }
+          $bootstrap = Join-Path $out 'dist/bootstrap-client.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $bootstrap -Help
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 R2 bootstrap help failed' }
+          & pwsh -NoProfile -File $bootstrap -Help
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 R2 bootstrap help failed' }
+          $installer = Join-Path $out 'windows/install-client.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Help
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 installer help failed' }
+          & pwsh -NoProfile -File $installer -Help
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 installer help failed' }
+
+      - name: Download and verify macOS packages from TEST namespace
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_TEST_NAMESPACE: ${{ needs.test-namespace.outputs.namespace }}
+          R2_TEST_MANIFEST_SHA256: ${{ needs.test-namespace.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r2-packages"
+          receipt="$RUNNER_TEMP/r2-test-macos-receipt.json"
+          python3 tools/r2_test_consumer_smoke.py \
+            --public-url "$R2_PUBLIC_URL" \
+            --namespace "$R2_TEST_NAMESPACE" \
+            --source-sha "$GITHUB_SHA" \
+            --manifest-sha256 "$R2_TEST_MANIFEST_SHA256" \
+            --output-dir "$out" --receipt "$receipt" --profile macos
+          bash -n "$out/dist/bootstrap-client.sh"
+          FRP_CLIENT_TEST_ROOT="$RUNNER_TEMP/drlink-client-help" \
+            bash "$out/dist/bootstrap-client.sh" --help
+
+      - name: Scan Windows receipt for secrets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $receipt = Join-Path $env:RUNNER_TEMP 'r2-test-windows-receipt.json'
+          python tools/check_r2_secret_hygiene.py --root . --extra $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Cross-platform R2 receipt secret scan failed' }
+
+      - name: Scan macOS receipt for secrets
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$RUNNER_TEMP/r2-test-macos-receipt.json"
+
+      - name: Retain cross-platform TEST receipt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: r2-test-receipt-${{ github.run_id }}-${{ runner.os }}
+          path: ${{ runner.temp }}/r2-test-*-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+

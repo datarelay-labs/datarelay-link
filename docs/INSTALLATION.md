@@ -80,6 +80,48 @@ If installation allows a domain to be selected as the product public identity, t
 
 Changing a friendly Remote Service hostname alias must not silently change management identity.
 
+New or changed aliases must be fully qualified DNS names. `localhost`, `.localhost`,
+`.local`, `.test`, `.invalid`, and `.onion` names are rejected. `.internal` names
+are accepted for private DNS when the operator provides matching DNS and a TLS
+certificate covering the name. Existing stored aliases are preserved during
+unchanged synchronization even if they use a suffix that new input now rejects.
+Upgrade preflight reports legacy `.local` and localhost rows for operator review;
+it does not rewrite or delete them.
+
+Managed Host Async Jobs default to a 3,600-second execution deadline and cannot
+exceed 86,400 seconds. The Server-wide cap is stored as
+`managed_job_timeout_cap_seconds` in `/etc/drlink/config.json` and managed with
+`frp-server-set managed-job-timeout-cap <1..86400>`; when absent, it inherits
+the 86,400-second hard maximum. Each Agent may set its local cap through its
+service environment variable `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default
+86,400). A matching AI Access Rule may set a narrower `job-timeout` cap. A
+request above the minimum configured cap is denied and the audit records the
+requested duration, effective cap and limiting layer. Synchronous `exec`
+continues to use its existing 30-second timeout.
+
+An HTTPS Remote Service hostname is a separate browser origin; keep the
+hostname unique and configure operator-owned DNS and a matching certificate on
+the service backend. In `single443` deployment, shared-443 routing is disabled
+by default and requires `remote_service_sni_enabled: true` in server config plus
+a DNS control hostname. When enabled, the project-owned frontend passes TLS through by exact SNI to the service's allocated FRP port. It does not
+rewrite cookies or terminate service TLS. The prior hostname-plus-port endpoint
+remains available, while `direct` mode continues to require its allocated
+port. Unknown or absent SNI is closed without plaintext fallback. Applications
+that deliberately set a parent-domain cookie still share that cookie across
+sibling service hostnames, and applications with fixed redirects or origins
+must be configured with the assigned hostname.
+For the Control/MCP TLS frontend, the certificate SAN or CN must match the
+configured Control hostname exactly; wildcard certificates are not supported
+for this certificate-validation path. This validation rule applies to the
+Control/MCP frontend certificate. Remote Service certificates are owned and
+terminated by their backends; shared-443 routing passes the service TLS stream
+through unchanged and does not validate or replace the backend certificate.
+Shared-443 stream connections, including Control connections, use the same
+3,600-second idle timeout by default;
+operators may set `remote_service_idle_timeout_seconds` in server
+`config.json` from 60 to 86,400 seconds. The timeout resets while traffic is
+active and does not alter the existing port-based listener behavior.
+
 ### Zero-Touch entry readiness
 
 The fixed eight-character entry target (not yet installed-product qualified) is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` on Linux/macOS, or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` in administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. Initial `-k` skips peer certificate authentication; see [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the explicit risk and automatic first-claim policy.

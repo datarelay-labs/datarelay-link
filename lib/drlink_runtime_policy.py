@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import sys
@@ -33,6 +34,7 @@ from drlink_control_db import (
     utc_now_iso,
 )
 from drlink_control_plane import ControlPlane, coherent_read
+import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
 DECISION_DENY = "DENY"
@@ -163,6 +165,30 @@ def cached_generation_status(plane: ControlPlane, plane_name: str, validated_rev
     if plane.current_revision() != int(validated_revision):
         return generation_status(plane, plane_name)
     return generation_status(plane, plane_name, validated_revision=validated_revision)
+
+
+def _expiry_relay_for(root: Optional[str]) -> Optional[str]:
+    """Relay socket for an enforcement process that cannot write the Control DB (the egress account).
+
+    Root services (drlink-access, the MCP Bridge) can write the DB and record the observation themselves.
+    """
+    try:
+        if os.access(db_path(root), os.W_OK):
+            return None
+    except OSError:
+        return None
+    import drlink_expiry_relay
+
+    return drlink_expiry_relay.socket_path(root)
+
+
+def _observe_lapsed(observe) -> None:
+    """Best effort: audit that a denial came from an expired Rule; never alters the decision."""
+    try:
+        observe()
+    except Exception as exc:
+        # The decision is already made; a failed audit write must be visible, not silently lost.
+        logging.getLogger("drlink.runtime_policy").warning("rule-expiry-observed audit not recorded: %s", exc)
 
 
 def parse_remote_addr(remote_addr: str) -> str:
@@ -382,6 +408,8 @@ def authorize_remote(
     proto = "tcp"
     evaluation = plane.evaluate_remote_access(result["source_ip"], dest, proto, port)
     action = str(evaluation.get("action") or DECISION_DENY).upper()
+    if action != DECISION_ALLOW:
+        _observe_lapsed(lambda: plane.observe_lapsed_remote_denial(result["source_ip"], dest, proto, port))
     result["decision"] = DECISION_ALLOW if action == DECISION_ALLOW else DECISION_DENY
     if evaluation.get("implicit") and action != DECISION_ALLOW:
         result["reason"] = REASON_IMPLICIT_DENY
@@ -407,8 +435,13 @@ def authorize_internet(
     protocol: str,
     candidate_ips: Optional[list[str]] = None,
     validated_revision: Optional[int] = None,
+    admitted: bool = False,
 ) -> dict:
     """Authorize outbound Internet Access using canonical ordered rules.
+
+    ``admitted=True`` re-authorizes a session that was already admitted: Rule
+    expiry is admission-only (drlink_rule_expiry), so a lapsed expiry does not
+    end it, while a disabled, removed or changed Rule still does.
 
     When ``candidate_ips`` is provided (runtime path), policy is evaluated at
     candidate granularity and only authorized candidates may be connected.
@@ -447,8 +480,13 @@ def authorize_internet(
         int(port),
         protocol,
         candidate_ips=candidate_ips,
+        _ignore_expiry=admitted,
     )
     action = str(evaluation.get("action") or DECISION_DENY).upper()
+    if action != DECISION_ALLOW and not admitted:
+        _observe_lapsed(
+            lambda: plane.observe_lapsed_internet_denial(src, hostname, int(port), protocol, candidate_ips=candidate_ips)
+        )
     base["source_ip"] = src
     base["hostname"] = evaluation.get("destination") or hostname
     base["is_ip_literal"] = bool(evaluation.get("is_ip_literal"))
@@ -506,6 +544,7 @@ def authorize_fixed_tcp(
     relay_id: str,
     source_ip: str,
     validated_revision: Optional[int] = None,
+    admitted: bool = False,
 ) -> dict:
     gen = generation_status(plane, "internet", validated_revision=validated_revision)
     result = {
@@ -548,13 +587,17 @@ def authorize_fixed_tcp(
         hostname = vals[0]
         if str(row["dest_host"] or "").strip() != hostname:
             try:
-                plane.conn.execute(
-                    "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, "
-                    "updated_at = ? WHERE id = ?",
-                    (hostname, utc_now_iso(), row["id"]),
+                with plane.batch():
+                    plane.conn.execute(
+                        "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, "
+                        "updated_at = ? WHERE id = ?",
+                        (hostname, utc_now_iso(), row["id"]),
+                    )
+            except Exception as exc:
+                logging.getLogger("drlink.runtime_policy").warning(
+                    "fixed TCP destination snapshot refresh failed (%s); authorization still uses the canonical Object",
+                    type(exc).__name__,
                 )
-                plane.conn.commit()
-            except Exception:
                 pass
     result["hostname"] = hostname
     result["port"] = int(row["dest_port"] or 0)
@@ -571,6 +614,7 @@ def authorize_fixed_tcp(
         port=result["port"],
         protocol="tcp",
         validated_revision=validated_revision,
+        admitted=admitted,
     )
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]
@@ -698,9 +742,12 @@ def sync_enrolled_client(
 
             if is_v24_runtime_projection(sid, svc, plane=plane, client_id=client_id):
                 continue
-        except Exception:
+        except Exception as exc:
             if bool(svc.get("v24_remote_service")) or str(sid).startswith("rs-"):
                 continue
+            raise ControlPlaneError(
+                "Could not determine whether enrolled service %s is a v2.4 projection." % sid
+            ) from exc
         enabled = bool(svc.get("enabled", True))
         local_ip = str(svc.get("local_ip") or "127.0.0.1")
         local_port = int(svc.get("local_port") or 0)
@@ -742,22 +789,22 @@ def sync_enrolled_client(
             ).fetchone()
             if meta is None:
                 pub_enabled = bool(pub["enabled"])
-                plane.conn.execute(
-                    "INSERT INTO remote_service_meta"
-                    "(service_id, status, pool_class, service_object_id, destination_name, destination_client_id, "
-                    "pending_allocation, delete_pending, reason) "
-                    "VALUES (?, ?, 'normal', ?, ?, ?, ?, 0, ?)",
-                    (
-                        pub["id"],
-                        "DISABLED" if not pub_enabled else "DEGRADED",
-                        service_object['id'],
-                        target_object or 'this-host',
-                        None if target_object else client_id,
-                        0 if pub["public_port"] is not None else 1,
-                        "" if not pub_enabled else "Runtime activation pending.",
-                    ),
-                )
-                plane.commit_if_autonomous()
+                with plane.batch():
+                    plane.conn.execute(
+                        "INSERT INTO remote_service_meta"
+                        "(service_id, status, pool_class, service_object_id, destination_name, destination_client_id, "
+                        "pending_allocation, delete_pending, reason) "
+                        "VALUES (?, ?, 'normal', ?, ?, ?, ?, 0, ?)",
+                        (
+                            pub["id"],
+                            "DISABLED" if not pub_enabled else "DEGRADED",
+                            service_object['id'],
+                            target_object or 'this-host',
+                            None if target_object else client_id,
+                            0 if pub["public_port"] is not None else 1,
+                            "" if not pub_enabled else "Runtime activation pending.",
+                        ),
+                    )
             elif target_object:
                 # Preserve the original endpoint and only migrate a verified
                 # enrollment self alias, never an operator-selected target.
@@ -771,15 +818,41 @@ def sync_enrolled_client(
                     and int(pub["target_port"] or 0) == int(local_port)
                 )
                 if originally_self and exact_signed_target:
-                    plane.conn.execute(
-                        "UPDATE remote_service_meta SET destination_name=?, destination_client_id=NULL, "
-                        "runtime_verified=0, status=?, reason=? WHERE service_id=?",
-                        (target_object, "DEGRADED" if pub["enabled"] else "DISABLED",
-                         "Runtime activation pending." if pub["enabled"] else "", pub["id"]))
-                    plane.conn.execute(
-                        "UPDATE published_services SET target_mode='routed', updated_at=? WHERE id=?",
-                        (utc_now_iso(), pub["id"]))
-                    plane.commit_if_autonomous()
+                    with plane.batch():
+                        current_pub = plane.conn.execute(
+                            "SELECT * FROM published_services WHERE id=? AND client_id=? AND released=0",
+                            (pub["id"], client_id),
+                        ).fetchone()
+                        current_meta = plane.conn.execute(
+                            "SELECT * FROM remote_service_meta WHERE service_id=?",
+                            (pub["id"],),
+                        ).fetchone()
+                        if current_pub is not None and current_meta is not None:
+                            current_self = (
+                                str(current_meta["destination_name"] or "").lower()
+                                in ("this-host", "this_host", "self", hostname.lower())
+                                and str(current_meta["destination_client_id"] or "") == str(client_id)
+                            )
+                            current_signed_target = (
+                                str(current_pub["target_host"] or "") == target_host
+                                and int(current_pub["target_port"] or 0) == int(local_port)
+                            )
+                            if current_self and current_signed_target:
+                                next_status = "DEGRADED" if current_pub["enabled"] else "DISABLED"
+                                _transitions.transition(
+                                    plane.conn, "remote_service_meta", pub["id"],
+                                    frm=str(current_meta["status"] or "").upper(),
+                                    frm_reason=str(current_meta["reason"] or ""),
+                                    to=next_status,
+                                    reason="Runtime activation pending." if current_pub["enabled"] else "",
+                                    updates={"destination_name": target_object,
+                                             "destination_client_id": None,
+                                             "runtime_verified": 0},
+                                )
+                                plane.conn.execute(
+                                    "UPDATE published_services SET target_mode='routed', updated_at=? "
+                                    "WHERE id=? AND client_id=? AND released=0",
+                                    (utc_now_iso(), pub["id"], client_id))
     # Only the authenticated enrollment hook extends an already operator-
     # approved OAuth owner's scope. Other identities gain no implicit access.
     from drlink_v24 import enroll_managed_host_in_owner_mcp_access
@@ -804,7 +877,10 @@ class ControlPlaneCache:
         if self.plane is not None:
             try:
                 self.plane.close()
-            except Exception:
+            except Exception as exc:
+                logging.getLogger("drlink.runtime_policy").warning(
+                    "cached ControlPlane close failed (%s)", type(exc).__name__
+                )
                 pass
         self.plane = None
         self.db_identity = None
@@ -869,7 +945,7 @@ class ControlPlaneCache:
                     # Explicit RO avoids SQLite's RW -> RO fallback under a
                     # hardened service mount, whose unmatched deferred-close
                     # descriptors accumulate beside this long-lived plane.
-                    self.plane = ControlPlane(root, read_only=True)
+                    self.plane = ControlPlane(root, read_only=True, expiry_relay=_expiry_relay_for(root))
                     self.db_identity = identity
                 fp = self._fingerprint(self.plane)
                 if not force and fp == self.fingerprint and self.load_error is None:
@@ -915,7 +991,7 @@ class ControlPlaneCache:
         _ISOLATED_CONN_LOCK.acquire()
         conn = None
         try:
-            plane = ControlPlane(root, read_only=True)
+            plane = ControlPlane(root, read_only=True, expiry_relay=_expiry_relay_for(root))
             conn = plane.conn
             # Pin the request snapshot before checking its generation. A
             # concurrent healthy commit is not an authorization failure merely
@@ -931,7 +1007,10 @@ class ControlPlaneCache:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
+                except Exception as close_exc:
+                    logging.getLogger("drlink.runtime_policy").warning(
+                        "isolated ControlPlane close failed (%s)", type(close_exc).__name__
+                    )
                     pass
             _release_isolated_conn_lock()
             return None, str(exc), cfg

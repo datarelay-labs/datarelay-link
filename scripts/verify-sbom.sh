@@ -97,6 +97,11 @@ elif str(frp_pkg.get('versionInfo') or '') != frp_version:
         % (frp_pkg.get('versionInfo'), frp_version)
     )
 
+# Declared dependencies (native crates, OS runtime requirements, build
+# toolchain) must all be inventoried; derived from the same declarations by
+# the generator, so there is no second list to drift.
+errors.extend(_gen.dependency_inventory_errors(doc, Path('.')))
+
 # Inventory must equal SHA256SUMS exactly, and must not list derived metadata.
 listed = {}
 for pkg in packages:
@@ -140,5 +145,8 @@ if errors:
 print('SBOM_SOURCE_COMMIT=%s' % expected_commit)
 print('SBOM_RELEASE_REF=%s' % expected_ref)
 print('SBOM_INVENTORY=%d' % len(listed))
+print('SBOM_DECLARED_DEPENDENCIES=%d' % sum(
+    1 for p in packages if str(p.get('comment') or '').startswith('scope=')
+))
 print('SBOM=PASS')
 PY

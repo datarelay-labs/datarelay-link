@@ -1,0 +1,13 @@
+{
+ "analyzer_version": 5,
+ "closed_rules": [
+  "S4"
+ ],
+ "closure_evidence": {
+  "S4": [
+   "F-17/18"
+  ]
+ },
+ "entries": {},
+ "phase": "ratchet"
+}
