@@ -17,7 +17,9 @@
 - Python compile, `bash -n install-server.sh`, and `git diff --check` -> PASS.
 - `python3 tools/structure_lint.py --check` -> PASS, S1–S7=0.
 - `./scripts/build-release-artifacts.sh` -> PASS; manifest/SHA256SUMS/SBOM rebuilt from pre-batch source HEAD `36b79c4b`.
-- `bash tests/test-change-closure-artifacts.sh` at source HEAD `36b79c4b` -> PASS: derived bundle parity, SHA256SUMS parity, release manifest provenance/order, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. Sandbox initially blocked temporary worktree metadata creation; same validation passed after ordinary Git metadata approval. At pushed implementation HEAD `83d66b82`, exact-HEAD workflows 47470625722 (Engineering System), 47470625411 (lint), 47470625380 (Windows), 47470625450 (macOS) were IN_PROGRESS at last fetch; 47470625417 (P0 derived synchronization) was SKIPPED by policy. Engineering System run 47470625722 later completed SUCCESS; lint/Windows/macOS were still running at last fetch. Exact-HEAD artifact closure found SHA256SUMS stale after the report/ledger update; refresh and rerun required. Run 47470624453 (pull_request_target Engineering System) had startup_failure and is not counted as a pass.
+- `bash tests/run-fast-pr.sh` at exact HEAD `4d953da5c285d1b44fabeb96036456f71d06cc70` -> exit 0, `FAST_PR=PASS`. Native Apple Silicon runtime qualification was explicitly skipped by host guard; ChatGPT/Claude MCP real UI E2E was explicitly NOT_RUN by the isolated machine suite. No skipped test was counted as pass. The initial default-sandbox attempt was denied on local Rust relay socket actions; the same full gate passed after ordinary loopback-fixture approval.
+- `bash tests/test-change-closure-artifacts.sh` at exact HEAD `4d953da5` -> PASS: derived bundle parity, SHA256SUMS parity, release manifest provenance/order, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. A prior attempt found SHA256SUMS stale after phase receipt edits; checksums were refreshed and the exact-HEAD rerun passed.
+- Exact-HEAD CI at `4d953da5c285d1b44fabeb96036456f71d06cc70`: lint `47470767338` SUCCESS; Windows `47470767336` SUCCESS; macOS `47470767463` SUCCESS; Engineering System pull_request `47470767870` SUCCESS; P0 derived sync `47470767427` SKIPPED by policy. Pull_request_target Engineering System `47470767800` startup_failure; not counted as pass.
 - Generic browser fixture receipt from the prior continuation: one Chromium profile, two loopback TLS backends; same-host cookie collision reproduced, distinct host-only cookies independent, parent-domain collision reproduced, WSS selected backend B, strict TLS rejected untrusted certificate, unknown SNI failed closed, port mode preserved. Fixture is synthetic and does not close product app acceptance.
 
 ## Exact residual IDs
@@ -31,4 +33,4 @@
 
 ## Next action
 
-Refresh SHA256SUMS, rerun exact-HEAD artifact closure, then poll remaining CI and resume independent A/MHJ/HSI residuals. Do not start PKG before HSI acceptance.
+Continue exact-HEAD work on the open HSI/A/MHJ residuals; this phase does not close the final gate independent A/MHJ/HSI residuals. Do not start PKG before HSI acceptance.
