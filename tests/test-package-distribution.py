@@ -96,6 +96,34 @@ class PackageDistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(pkg.PackageError, "namespace"):
             pkg.validate_manifest(dict(self.manifest, namespace="test/../stable"))
 
+    def test_r2_upload_namespace_is_bound_to_source_and_run(self):
+        identity = r2_test_upload.validate_upload_identity
+        identity(self.manifest, source_sha="a" * 40, run_id="123")
+        for namespace in (
+            "test/pr-339/" + "A" * 40 + "/123",
+            "test/pr-339/" + "a" * 40 + "/123/attempt-2",
+            "test/other/" + "a" * 40 + "/123",
+        ):
+            with self.subTest(namespace=namespace):
+                with self.assertRaisesRegex(pkg.PackageError, "namespace"):
+                    identity(dict(self.manifest, namespace=namespace),
+                             source_sha="a" * 40, run_id="123")
+        with self.assertRaisesRegex(pkg.PackageError, "source SHA"):
+            identity(self.manifest, source_sha="b" * 40, run_id="123")
+        with self.assertRaisesRegex(pkg.PackageError, "run ID"):
+            identity(self.manifest, source_sha="a" * 40, run_id="124")
+        with self.assertRaisesRegex(pkg.PackageError, "run ID"):
+            identity(self.manifest, source_sha="a" * 40, run_id="12x")
+
+    def test_r2_workflow_scans_before_upload_and_after_upload_log(self):
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        before = workflow.index("Check package and manifest for credential leaks before upload")
+        upload = workflow.index("Upload only immutable TEST namespace objects")
+        after = workflow.index("Check upload output for credential leaks")
+        self.assertLess(before, upload)
+        self.assertLess(upload, after)
+        self.assertIn("--extra \"$upload_log\"", workflow)
+
     def test_download_verifies_tls_manifest_hash_size_and_content(self):
         dest = self.root / "downloaded.bin"
         result = pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,

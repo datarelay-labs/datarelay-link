@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
+TEST_NAMESPACE = re.compile(r"^test/pr-339/([0-9a-f]{40})/([0-9]+)$")
 sys.path.insert(0, str(ROOT / "lib"))
 from drlink_package_distribution import PackageError, load_manifest  # noqa: E402
 
@@ -53,11 +55,29 @@ def _existing_matches(client, bucket: str, key: str, path: Path) -> bool:
     return True
 
 
+def validate_upload_identity(manifest: dict, *, source_sha: str | None = None,
+                             run_id: str | None = None) -> None:
+    """Bind an upload to this PR branch's exact source and workflow run."""
+    match = TEST_NAMESPACE.fullmatch(str(manifest.get("namespace", "")))
+    if not match:
+        raise PackageError("refusing upload outside the exact PR TEST namespace")
+    embedded_sha = manifest.get("source_sha", "")
+    if match.group(1) != embedded_sha:
+        raise PackageError("TEST namespace source SHA does not match manifest")
+    if source_sha is not None and (
+            not re.fullmatch(r"[0-9a-f]{40}", source_sha) or match.group(1) != source_sha):
+        raise PackageError("TEST namespace source SHA does not match GITHUB_SHA")
+    if not re.fullmatch(r"[0-9]+", match.group(2)):
+        raise PackageError("TEST namespace run ID is invalid")
+    if run_id is not None and (
+            not re.fullmatch(r"[0-9]+", run_id) or match.group(2) != run_id):
+        raise PackageError("TEST namespace run ID does not match GITHUB_RUN_ID")
+
+
 def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
                             manifest_path: Path) -> dict[str, list[str]]:
     namespace = manifest["namespace"].rstrip("/")
-    if not namespace.startswith("test/"):
-        raise PackageError("refusing upload outside test/ namespace")
+    validate_upload_identity(manifest)
     base = root.resolve()
     records = []
     for item in manifest["objects"]:
@@ -117,6 +137,11 @@ def main() -> int:
         if not access_key or not secret_key or not args.bucket:
             raise PackageError("R2 TEST credentials or bucket are unavailable")
         manifest = load_manifest(args.manifest, expected_sha256=args.manifest_sha256)
+        validate_upload_identity(
+            manifest,
+            source_sha=os.environ.get("GITHUB_SHA", ""),
+            run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        )
         import boto3
         client = boto3.client("s3", endpoint_url=args.endpoint, region_name="auto",
                               aws_access_key_id=access_key,

@@ -110,6 +110,18 @@ jobs:
           echo "R2_TEST_NAMESPACE=$namespace"
           echo "R2_TEST_MANIFEST_SHA256=$digest"
 
+      - name: Check package and manifest for credential leaks before upload
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . \
+            --extra '${{ steps.manifest.outputs.manifest_path }}' \
+            --extra r2-package-runtime/macos-python-runtime.tar.gz
+
       - name: Upload only immutable TEST namespace objects
         shell: bash
         env:
@@ -129,10 +141,17 @@ jobs:
             --manifest '${{ steps.manifest.outputs.manifest_path }}' \
             --manifest-sha256 '${{ steps.manifest.outputs.manifest_sha256 }}' \
             --endpoint "$R2_ENDPOINT" --bucket "$R2_BUCKET" > "$upload_log" 2>&1
+
+      - name: Check upload output for credential leaks
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          upload_log="$RUNNER_TEMP/r2-test-upload.log"
           python3 tools/check_r2_secret_hygiene.py \
-            --root . --extra "$upload_log" \
-            --extra '${{ steps.manifest.outputs.manifest_path }}' \
-            --extra r2-package-runtime/macos-python-runtime.tar.gz
+            --root . --extra "$upload_log"
           cat "$upload_log"
 
       - name: Download from official HTTPS domain and verify manifest, size, and SHA-256
