@@ -15,7 +15,7 @@ A new deterministic regression held a worker in an in-flight request for 5.1 sec
 - Focused regression plus original failure case: PASS 2/2.
 - Complete `tests/test-ai-access-mcp-e2e.py`: PASS 22/22.
 - `py_compile`, `git diff --check`: PASS.
-- Fix commit: `c91e93c9`. Exact-head CI is pending after push.
+- Fix commit: `c91e93c9`. Exact-head CI at `95cb0532`: lint Fast deterministic gate, Windows, macOS and Engineering System all PASS; P0 skipped by policy. The subsequent `b63e93b9` fix candidate still needs CI.
 - A1–A15 suite receipts at `fd951932` are enumerated in the tracked ledger. Independent N-002/N-003/N-006 review and 244-row final behavioral proof remain open.
 
 ## Residuals

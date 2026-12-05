@@ -647,7 +647,7 @@ This is focused behavioral evidence only. Independent A1–A15 design/provenance
 
 | Finding | Domain | Disposition | Invariant | RED → GREEN evidence | Commit | Actual evidence |
 |---|---|---|---|---|---|---|
-| F-016 | MCP E2E test fixture AgentLoop teardown | FIXED; exact-head CI pending | Test teardown must wait for any bounded in-flight Agent HTTP request before closing shared ControlPlane state; the stop event cannot cancel an active urllib call | RED: exact-head lint run `47516574969`, job `145663340229`, Fast deterministic PR gate failed at `test_timeout_bounding_policy_timing_revocation_rotation` because `test-ai-agent-client-l` remained alive after the 5s join. Focused RED: new `AgentWorkerShutdownTests.test_stop_waits_for_an_inflight_claim_request` failed after a 5.1s blocked claim with old 5s join. GREEN: bounded join increased to 15s (beyond AgentLoop's 10s HTTP timeout); focused regression plus original revocation case PASS 2/2; complete affected `tests/test-ai-access-mcp-e2e.py` PASS 22/22; py_compile and `git diff --check` PASS. | `c91e93c9` | Test-only lifecycle margin change; no product authorization or timeout behavior changed. New exact-head CI must confirm the full Fast PR gate. |
+| F-016 | MCP E2E test fixture AgentLoop teardown | FIXED; Fast PR exact-head CI PASS at `95cb0532`; newer candidate CI pending | Test teardown must wait for any bounded in-flight Agent HTTP request before closing shared ControlPlane state; the stop event cannot cancel an active urllib call | RED: exact-head lint run `47516574969`, job `145663340229`, Fast deterministic PR gate failed at `test_timeout_bounding_policy_timing_revocation_rotation` because `test-ai-agent-client-l` remained alive after the 5s join. Focused RED: new `AgentWorkerShutdownTests.test_stop_waits_for_an_inflight_claim_request` failed after a 5.1s blocked claim with old 5s join. GREEN: bounded join increased to 15s (beyond AgentLoop's 10s HTTP timeout); focused regression plus original revocation case PASS 2/2; complete affected `tests/test-ai-access-mcp-e2e.py` PASS 22/22; py_compile and `git diff --check` PASS. GitHub Fast deterministic PR gate PASS in run `47517593800` at `95cb0532`. | `c91e93c9` | Test-only lifecycle margin change; no product authorization or timeout behavior changed. New exact-head CI must confirm the full Fast PR gate. |
 
 ### Phase 32 exact residuals
 
@@ -656,6 +656,38 @@ This is focused behavioral evidence only. Independent A1–A15 design/provenance
 - HSI-0..4 still lacks the current-runtime shared-stream live Control traffic fixture because supported nginx stream module binaries are absent; exact residuals remain in Phase 31.
 - MHJ-0..5, PKG-0..5 exhaustive audit and remaining platform acceptance remain OPEN.
 - P-1/P-4, H-1/H-2/H-5, final Fast PR, non-Docker `tests/run-all.sh`, retirement/restore/package-hash confirmation, exact-head artifact closure and final gate remain OPEN.
+- Governance `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`; no bypass was attempted.
+
+No final-gate file, merge, deployment, stable publication or release is claimed.
+
+
+## Phase 33 — exact-head retro verifier repairs and N-002 delta review (2026-12-05)
+
+### Current-head retro replay and repair
+
+- Full replay at `95cb053232be78af7c308d68719026d173f4f093` reported `31 DETECTED`, `2 VERIFIER_UNUSABLE`, and `2 WAIVED` (the existing IA-24b and F-06 waivers only). No waiver was added or broadened.
+- `IA-18` was unusable because `tests/test-upgrade-restart-closure.py` failed on the current tree: `lib/drlink_mcp_bridge.py` imports `frp_hostname.py`, but project-update restart lists omitted that helper for MCP Bridge, Access, Egress and allocator processes. RED: `RestartClosureTests.test_mcp_bridge_restarts_for_its_whole_import_closure` failed with the exact missing helper; the complete suite then identified the same missing helper in all four role lists. GREEN: add `frp_hostname.py` to all four closures; `tests/test-upgrade-restart-closure.py` PASS 8/8. Commit `b63e93b9`.
+- `F-01/03/04/05/08` was unusable because its scripted Remote Service wizard input omitted the existing Public Hostname and Enabled prompts. RED: `tests/test-v24-wizard-draft-fidelity.py WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit` failed with `No changes were applied`; the input `n` was consumed as hostname and the later `Edit` was consumed as an invalid yes/no response. GREEN: send `none`, then `n`, and supply the hostname/enabled answers on the edit pass; fidelity suite PASS 11/11. The product wizard behavior was unchanged. Commit `b63e93b9`.
+- Focused exact-head retro replay after that commit: `python3 tools/retro_detect.py --id IA-18 --id F-01/03/04/05/08 --verifier-ref HEAD --json` -> both `DETECTED`; for each, pre-fix failed with its expected invariant, current candidate passed. The other 31 entries were not repeated because their verifier/source inputs were unchanged since the full replay at `95cb0532`. Final-gate replay of all entries on one exact HEAD remains required.
+
+### N-002 current-source differential
+
+The original direct-handler-body predicate was reproduced at the independent audit snapshot `fbc146ef`: 686 qualifying handlers across 470 tracked Python files, with top counts `frp_egress_control.py=54`, `frp-port-allocator.py=42`, `drlink_control_plane.py=35`, `drlink_v24.py=32`. The same predicate at `95cb0532` found 711 handlers across 483 tracked Python files, a net increase of 25. Top counts were 54, 42, 40 and 32 respectively. The newer candidate locations are concentrated in Agent job process/cleanup paths, ControlPlane spool and legacy-policy paths, MCP job result parsing/sweeping, hostname/IP parsing, wizard input parsing, and their process-probe tests. Reviewed cases have narrow OS/data parsing conditions, retain explicit fail-closed or cleanup outcomes, and are covered by their owning tests; no new allowlist or waiver was added. The broader disposition review of all 711 candidates remains OPEN, so these totals are not a PASS and no blanket exception was introduced.
+
+### Exact-head evidence at `95cb0532`
+
+- A1–A15 focused suites: all 18 commands recorded above PASS on `fd951932`. The selected A1–A15 test files and product implementation were unchanged through `95cb0532`; the separate F-016 harness change was verified by the complete MCP E2E file (22/22).
+- PKG focused `tests/test-package-distribution.py`: PASS 14/14.
+- GitHub lint run `47517593800`: Fast deterministic PR gate PASS; full non-Docker suite skipped by workflow policy.
+- GitHub Windows client run `47517593783`: SUCCESS; macOS client run `47517593811`: SUCCESS; Engineering System run `47517594156`: SUCCESS; P0 derived bundle synchronization run `47517593752`: SKIPPED_BY_POLICY.
+- R2 TEST workflow run `47517584474`: all upload, pre/post secret hygiene, public HTTPS download/size/SHA verification, online bootstrap smoke, stable-sentinel, and receipt steps SUCCESS. Windows and macOS consumer jobs both SUCCESS. TEST namespace is bound to `test/pr-339/95cb053232be78af7c308d68719026d173f4f093/47517584474/`. Receipt artifacts: primary SHA256 `6d46e01b40bf4e3c4e0027b07e0838e4b811704afe02782a7673b22ca03b4032`; Windows `2e29a6c5a0e8e3d089df5592019cd499d851f1a2d2feadc14d41c8058c58496d`; macOS `2808961f3239f9d43af2c811209a33f8907be5c1f8de95dde99dfaf3e1c9be91`.
+
+### Exact residuals
+
+- New fix candidate `b63e93b9` needs derived artifact refresh, artifact closure and exact-head CI.
+- Full retro replay must be rerun at the eventual single final HEAD; current evidence is 31 entries at `95cb0532` plus two repaired entries at `b63e93b9`.
+- N-002 full candidate disposition remains OPEN; N-003/N-006 complete independent review remains OPEN.
+- 244/244 behavioral closure, remaining MHJ/HSI/PKG acceptance, H-1/H-2/H-5, P-1/P-4, final fail-fast non-Docker `tests/run-all.sh`, exact-head final CI and final gate remain OPEN.
 - Governance `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`; no bypass was attempted.
 
 No final-gate file, merge, deployment, stable publication or release is claimed.
