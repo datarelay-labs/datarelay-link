@@ -799,3 +799,17 @@ Candidate: `c0212753925d401ddd22088dcd53c486eca3a08d` (PR #339; branch/origin al
 - A1–A15, MHJ-0..5, HSI-0..4, PKG-0..5, N-002/N-003/N-006 reviews, H-1/H-2/H-5, P-1/P-4/P-5 terminal acceptance, and all 244 behavioral proof rows remain OPEN/PARTIAL according to their current evidence rows.
 - ChatGPT/Claude authenticated public-surface E2E, native Apple Silicon runtime, exhaustive HSI host-mode/cookie acceptance, terminal package qualification and one-final-HEAD retro replay remain open; fixture evidence does not substitute for those gates.
 - F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow bypass, merge, deployment, stable publication, or release is claimed.
+
+## Phase 40 — exact-head full-suite UX-06 expectation reconciliation (2026-12-05)
+
+- Candidate: `07fedda6fad8dfb3a153719a09c762bbc0369e3f` (branch `feat/structural-hardening-product-wide-20261204`; origin aligned before this test correction). The full non-Docker runner used `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and the previously authorized isolated loopback fixtures. It progressed through the UX-02 wizard regression, package/install/update/uninstall, rollback, MCP/OAuth, artifact integrity, release governance, and numerous additional groups, then exited 1 in `tests/test-v24-ux06-show-expiry.py`.
+- RED: `tests/test-v24-ux06-show-expiry.py::AiShow.test_list_and_detail_show_expiry` expected `ops-perm (enabled)`; actual CLI output was `ops-perm (enabled) inherits job cap`. The implementation at `lib/drlink_v24_cli.py:1246` intentionally shows inheritance for rules with no configured timeout, matching the owner-decided async Job default/inheritance policy. This was a stale output assertion, not a behavior defect.
+- GREEN: updated only the expected line to include `inherits job cap`; `python3 tests/test-v24-ux06-show-expiry.py` PASS 8/8 (1.168s). No product code, allowlist, baseline or timeout semantics changed.
+- Exact-head GitHub CI for the pre-correction candidate `07fedda6`: lint/Fast `47558288105` SUCCESS; Windows `47558288115` SUCCESS; macOS `47558288141` SUCCESS; Engineering System `47558288450` SUCCESS; P0 derived bundle synchronization `47558288166` SKIPPED_BY_POLICY. These receipts do not qualify the subsequent test/ledger correction.
+- The full runner output included external ChatGPT/Claude UI E2E as `NOT_RUN`, native Apple Silicon as skipped, and other explicit test skips; none is counted as PASS. The pre-correction full-run result is PARTIAL/FAIL (exit 1 at the stale assertion), not PASS. This phase's ledger and test edit require a refreshed SHA256SUMS/derived-artifact closure and new exact-head CI. A fresh full runner remains required after that closure HEAD.
+
+### Exact residual IDs after Phase 40
+
+- Refresh checksummed derived artifacts for this phase, push the closure, obtain exact-head CI, and rerun the full non-Docker suite after the closure HEAD.
+- A1–A15, MHJ-0..5, HSI-0..4, PKG-0..5, N-002/N-003/N-006 reviews, H-1/H-2/H-5, P-1/P-4/P-5 terminal acceptance, and all 244 behavioral proof rows remain OPEN/PARTIAL according to their existing row dispositions.
+- ChatGPT/Claude authenticated public-surface E2E, native Apple Silicon runtime, exhaustive HSI host-mode/cookie acceptance, terminal package qualification, and final one-HEAD retro replay remain open. F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow bypass, merge, deployment, stable publication, or release is claimed.

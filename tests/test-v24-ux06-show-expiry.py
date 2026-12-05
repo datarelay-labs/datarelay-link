@@ -100,7 +100,7 @@ class AiShow(ShowExpiryBase):
     def test_list_and_detail_show_expiry(self):
         text = _out(cli._show_ai_policy, self.plane, ["ai-access"])
         self.assertIn("ops-temp (enabled, expires 2026-12-02T12:00:00Z)", text)
-        self.assertIn("  ops-perm (enabled)\n", text)
+        self.assertIn("  ops-perm (enabled) inherits job cap\n", text)
         detail = _out(cli._show_ai_policy, self.plane, ["ai-access", "ops-temp"])
         self.assertIn("Expires     : expires 2026-12-02T12:00:00Z (1d 0h 0m remaining)", detail)
         self.assertIn("already admitted", detail)
