@@ -7502,31 +7502,31 @@ class ControlPlane:
         Mutating in-flight work becomes recovery_required; other nonterminal work
         becomes expired.
         """
-        ensure_ai_jobs_safety_schema_once(self.conn)
-        now = utc_now_iso()
-        rows = list(
-            self.conn.execute(
-                "SELECT id, capability, status, client_id, claim_token FROM ai_jobs "
-                "WHERE status IN ('queued', 'running')"
+        with self.batch():
+            ensure_ai_jobs_safety_schema_once(self.conn)
+            now = utc_now_iso()
+            rows = list(
+                self.conn.execute(
+                    "SELECT id, capability, status, client_id, claim_token FROM ai_jobs "
+                    "WHERE status IN ('queued', 'running')"
+                )
             )
-        )
-        expired = 0
-        recovery = 0
-        for row in rows:
-            capability = str(row["capability"] or "")
-            status = str(row["status"] or "")
-            if status == "running" and capability in AI_MUTATING_CAPABILITIES:
-                terminal = "recovery_required"
-                recovery += 1
-            else:
-                terminal = "expired"
-                expired += 1
-            _transitions.transition(
-                self.conn, "ai_jobs", row["id"], frm=status, to=terminal,
-                owner_id=row["client_id"],
-                expected_claim_token=row["claim_token"] if status == "running" else None,
-                updates={"updated_at": now, "claim_token": None, "attempt_id": None})
-        self.commit_if_autonomous()
+            expired = 0
+            recovery = 0
+            for row in rows:
+                capability = str(row["capability"] or "")
+                status = str(row["status"] or "")
+                if status == "running" and capability in AI_MUTATING_CAPABILITIES:
+                    terminal = "recovery_required"
+                    recovery += 1
+                else:
+                    terminal = "expired"
+                    expired += 1
+                _transitions.transition(
+                    self.conn, "ai_jobs", row["id"], frm=status, to=terminal,
+                    owner_id=row["client_id"],
+                    expected_claim_token=row["claim_token"] if status == "running" else None,
+                    updates={"updated_at": now, "claim_token": None, "attempt_id": None})
         return {"expired": expired, "recovery_required": recovery, "total": len(rows)}
 
     # --- backup / restore -------------------------------------------------
