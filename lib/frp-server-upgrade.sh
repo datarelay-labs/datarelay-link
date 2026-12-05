@@ -43,6 +43,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   frp_public_suffix.py
   frp_server_config.py
   frp_version_identity.py
+  frp_hostname.py
 )
 # Long-running Access plugin import closure (server/frp-access-plugin.py loads
 # its helpers by path, and they import each other, including lazily). The
@@ -81,6 +82,7 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_public_suffix.py
   frp_server_config.py
   frp_version_identity.py
+  frp_hostname.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -120,6 +122,7 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   frp_public_suffix.py
   frp_server_config.py
   frp_version_identity.py
+  frp_hostname.py
 )
 # Long-running drlink-mcp-bridge import closure. A project update must restart
 # the bridge when any of these files change; the process keeps them in memory.
@@ -165,6 +168,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   frp_mgmt_auth.py
   frp_public_suffix.py
   frp_version_identity.py
+  frp_hostname.py
 )
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0

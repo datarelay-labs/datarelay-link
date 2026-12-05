@@ -171,8 +171,8 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertEqual(dict(self.plane.get_object("lab")), before, text)
 
     def test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit(self):
-        rc, text = self._wizard("svc-draft", ["this-host", "ssh", "n", "Edit",
-                                              "this-host", "ssh", "", "Cancel"], family="remote-service")
+        rc, text = self._wizard("svc-draft", ["this-host", "ssh", "none", "n", "Edit",
+                                              "this-host", "ssh", "", "", "Cancel"], family="remote-service")
         self.assertEqual(rc, 0, text)
         self.assertEqual(text.count("Enabled     : NO"), 2, text)
         self.assertNotIn("Enabled     : YES", text)
