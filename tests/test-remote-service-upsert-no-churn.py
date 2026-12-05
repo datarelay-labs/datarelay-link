@@ -215,6 +215,18 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         self.assertIsNone(row["public_hostname"])
         self.assertEqual(cleared["endpoint_port"], row["public_port"])
 
+    def test_idna_hostname_repeat_sync_uses_server_canonical_value_without_revision_churn(self):
+        first = self._upsert(public_hostname="BÜCHER.Example.")
+        self.assertEqual(first["public_hostname"], "xn--bcher-kva.example")
+        revision = self._max_rev()
+        version = self._row_version()
+        snapshots = self._snapshot_count()
+        repeated = self._upsert(public_hostname="xn--bcher-kva.example")
+        self.assertEqual(repeated["public_hostname"], "xn--bcher-kva.example")
+        self.assertEqual(self._max_rev(), revision)
+        self.assertEqual(self._row_version(), version)
+        self.assertEqual(self._snapshot_count(), snapshots)
+
 
 if __name__ == "__main__":
     unittest.main()

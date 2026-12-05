@@ -408,6 +408,19 @@ absent SNI has no upstream and closes. The
 existing hostname-plus-allocated-port endpoint continues to work. In `direct`
 mode, only the hostname-plus-port endpoint is available.
 
+Client address forwarding is deliberately separate from Remote Service TLS
+passthrough. The generated HTTP reverse-proxy locations set `X-Forwarded-For`
+and `X-Real-IP` from nginx's peer address; the MCP Bridge trusts forwarded
+addresses only from its loopback proxy peer. Shared-443 Remote Service traffic
+is opaque TLS, so nginx cannot add HTTP forwarding headers without terminating
+TLS and changing the existing certificate and trust boundary. PROXY protocol is
+not enabled on the stream listener or FRP service listeners by default; adding
+it requires compatible receivers at every hop and an explicit protocol
+negotiation/configuration change. This preserves existing FRP and backend
+compatibility. Consequently, a passthrough backend sees its FRP-side peer, not
+the original browser address, unless the application has a separate trusted
+client-address mechanism.
+
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
 
 ## 17. Remote Service target modes

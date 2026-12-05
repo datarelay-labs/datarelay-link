@@ -80,14 +80,20 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_control_and_reserved_hostnames_are_rejected_before_database_write(self):
         config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({"role": "server", "public_host": "control.example.com"}))
+        config.write_text(json.dumps({"role": "server", "public_host": "BÜCHER.Example."}))
         before = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
-        for index, value in enumerate(("CONTROL.EXAMPLE.COM.", "localhost", "api.localhost", "api.internal")):
+        for index, value in enumerate(("XN--BCHER-KVA.EXAMPLE.", "localhost", "api.localhost", "api.internal")):
             with self.subTest(value=value):
                 with self.assertRaises(ControlPlaneError):
                     self._service(OWNER_A, "blocked-" + str(index), public_hostname=value)
                 after = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
                 self.assertEqual(after, before)
+        drlink_mcp_tls.configure_intent(self.plane, hostname="mcp.example.com")
+        with self.assertRaisesRegex(ControlPlaneError, "server control endpoint"):
+            self._service(OWNER_A, "blocked-mcp", public_hostname="MCP.EXAMPLE.COM.")
+        self.assertEqual(
+            self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0], before
+        )
 
     def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
         module = Path(self.tmp, "ngx_stream_module.so")
@@ -104,6 +110,7 @@ class HsiServiceHostnames(unittest.TestCase):
         port_mode = frp_frontend.render_nginx_conf(**args)
         self.assertIn("listen 443 ssl;", port_mode)
         self.assertNotIn("ssl_preread on;", port_mode)
+        self.assertNotIn("proxy_protocol", port_mode)
         shared = frp_frontend.render_nginx_conf(
             **args,
             service_sni_routes={"alpha.example.test": 6013, "beta.example.test": 6015},
@@ -118,6 +125,7 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("listen 127.0.0.1:6443 ssl;", shared)
         self.assertIn("ssl_preread on;", shared)
         self.assertIn("if ($host != $ssl_server_name)", shared)
+        self.assertNotIn("proxy_protocol", shared)
 
     def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
         args = {
