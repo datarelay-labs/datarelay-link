@@ -691,3 +691,23 @@ The original direct-handler-body predicate was reproduced at the independent aud
 - Governance `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`; no bypass was attempted.
 
 No final-gate file, merge, deployment, stable publication or release is claimed.
+
+## Phase 34 — current-candidate HSI live fixture and Claude handback review (2026-12-05)
+
+- Exact source candidate: `8d7908fb5ca048e80da1ab7a45b46dd18d68010c`, worktree clean and origin-aligned at start.
+- Real nginx/Chromium fixture rerun against the current checkout: `node /tmp/drlink-hsi-browser.js` — exit 0, structured result `PASS`; one Chromium context and two tabs, current `lib/frp_frontend.py` renderer, isolated extracted nginx stream module, temporary certificates and loopback TLS backends. Assertions verified same-host/different-port cookie collision, independent host-only cookies on alpha/beta FQDNs, refresh/logout isolation, parent-domain collision behavior, WebSocket to beta backend, unknown SNI denial, strict browser certificate rejection, and port-mode preservation. Cookie values were not emitted. This is real nginx and Chromium behavior using disposable fixture apps, not owner-authenticated Remote Service app-origin acceptance.
+- `python3 tests/test-hsi-service-hostnames.py` — PASS 24/24. Corrected-PATH loopback lifecycle case `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py McpTlsLifecycleTests.test_public_import_and_purge_converge_live_frontend_sni` — PASS 1/1. No host nginx service/config was used or changed.
+- Independent review of Claude handback implementation commits `7c4ca228`, `35fce266`, `1fc8c94c`, `fee075e3`: reviewed R2 PR/source-SHA/run-ID namespace validation, pre-network mismatch rejection, no-redirect download behavior and partial cleanup; reviewed spool-retention startup validation; reviewed MHJ invalid server-cap DENY/no-reservation behavior and rejection of externally forged internal job fields; reviewed associated focused regression cases. No actionable defect found in this bounded diff review. Existing suite receipts at `95cb0532` remain evidence for unchanged implementation files, not a new all-suite run on this candidate.
+- No OPEN entries are present in `AUDIT_FINDINGS.md` at this checkpoint. Historical audit notes N-002/N-003 and H/P plans remain unfinished as listed below; absence of new F- entries does not close those review obligations.
+- Exact-head GitHub check at capture: Engineering System `47520162167` SUCCESS; macOS client `47520161746` SUCCESS; lint `47520161777` IN_PROGRESS; Windows client `47520161786` IN_PROGRESS; R2 TEST namespace `47520152559` QUEUED; P0 derived bundle synchronization `47520161761` SKIPPED by policy; `pull_request_target` run `47520158256` STARTUP_FAILURE / `BLOCKED_PLATFORM_POLICY` per owner policy. All runs reference source SHA `8d7908fb5ca048e80da1ab7a45b46dd18d68010c`.
+
+### Exact residual IDs after Phase 34
+
+- A1–A15 independent review/provenance, N-002 full disposition, N-003/N-006 and final candidate-diff review remain OPEN; no final retro replay at one terminal HEAD.
+- 244 behavioral-closure rows remain OPEN for the specified per-row behavioral proof; baseline scanner shape and strict S1–S7=0 do not substitute.
+- HSI-1/H-1/H-2/H-3/H-5 remain PARTIAL/OPEN: current renderer/live fixture behavior is verified, but authenticated product-app origins/redirects and app-cookie/WebSocket acceptance are not; exact final-head checks remain.
+- MHJ residual native/client/transport and complete acceptance items remain OPEN/PARTIAL per existing rows.
+- PKG-0..5: current R2 run still pending at capture; exhaustive installer/upgrader/rollback inventory and acceptance remain OPEN.
+- P-1/P-4 cross-platform install/upgrade/rollback evidence, P-5 disposition/revalidation and H-1/H-2/H-5 remain OPEN; P-5's owner-approved stable transition remains out of scope.
+- F-016 newest exact-head lint/Fast PR gate remains pending; non-Docker `tests/run-all.sh`, final retirement/restore/package-hash receipts, artifact closure, exact-head CI and final gate remain OPEN.
+- `F-013` remains `BLOCKED_PLATFORM_POLICY`. No final-gate file, merge, deployment, stable publication or release is claimed.
