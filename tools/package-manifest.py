@@ -50,7 +50,9 @@ def main() -> int:
         else:
             value = load_manifest(args.manifest, expected_sha256=args.manifest_sha256)
             download_verified(args.base_url, value, args.path, args.output)
-            print("PACKAGE_DOWNLOAD_VERIFY=PASS path=" + args.path)
+            item = next(obj for obj in value["objects"] if obj["path"] == args.path)
+            print("PACKAGE_DOWNLOAD_VERIFY=PASS path=%s size=%d sha256=%s" %
+                  (args.path, item["size"], item["sha256"]))
         return 0
     except (PackageError, OSError) as exc:
         print("ERROR: package verification failed: " + str(exc), file=sys.stderr)

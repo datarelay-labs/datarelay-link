@@ -17,7 +17,13 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
     namespace = manifest["namespace"].rstrip("/")
     if not namespace.startswith("test/"):
         raise PackageError("refusing upload outside test/ namespace")
-    records = [(item["path"], root / item["path"]) for item in manifest["objects"]]
+    base = root.resolve()
+    records = []
+    for item in manifest["objects"]:
+        path = (base / item["path"]).resolve()
+        if base not in path.parents or not path.is_file():
+            raise PackageError("refusing package file outside package root")
+        records.append((item["path"], path))
     records.append(("manifest.json", manifest_path))
     uploaded = []
     for relative, path in records:
@@ -33,7 +39,8 @@ def upload_manifest_objects(client, bucket: str, root: Path, manifest: dict,
         with path.open("rb") as stream:
             client.put_object(Bucket=bucket, Key=key, Body=stream,
                               ContentType="application/json" if relative == "manifest.json"
-                              else "application/octet-stream")
+                              else "application/octet-stream",
+                              CacheControl="public, max-age=31536000, immutable")
         uploaded.append(key)
     return uploaded
 

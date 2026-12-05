@@ -1,0 +1,41 @@
+# Package distribution
+
+DataRelay Link packages are being moved from GitHub file delivery to a verified HTTPS object store. GitHub remains the source and provenance system. The current R2 automation is TEST-only; it does not publish a stable channel or alter the default URL used by installed systems.
+
+## Test namespace
+
+The `Package distribution R2 test namespace` workflow runs on pushes to the structural-hardening branch in the `datarelay-labs/datarelay-link` repository. It builds and verifies the checked-in bundles, creates a manifest bound to the pushed source SHA, and uploads objects under:
+
+```text
+test/pr-339/<full-source-sha>/<workflow-run-id>/
+```
+
+Each manifest entry binds a safe relative path, exact byte length and SHA-256. The workflow fetches the manifest and every object from `https://download.datarelay.run`, pins the manifest digest from the workflow output, rejects non-HTTPS or cross-origin redirects, and verifies package size and SHA-256 before accepting downloaded bytes. A failed download does not fall back to GitHub.
+
+The workflow checks that an object key does not already exist before upload. It writes no key outside `test/`; it does not delete objects, update `stable` or `latest`, or write a channel used by real installs. Stable promotion and official public release require separate owner approval.
+
+After package downloads, the workflow makes a read-only request to `stable/channel.json` and requires HTTP 404 as a sentinel that this TEST path did not populate the stable channel.
+
+## R2 test configuration
+
+The existing owner-managed bucket is `datarelay-link`; the public download origin is `https://download.datarelay.run`. The workflow reads these repository Actions Variables:
+
+- `R2_ENDPOINT`
+- `R2_BUCKET`
+- `R2_PUBLIC_URL`
+
+It reads `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` from repository Actions Secrets only in the upload step. Do not copy those values to a runner, developer machine, source file, workflow artifact or log. The workflow uses the same-repository `push` trigger and does not expose credentials to fork pull requests or `pull_request_target` workflows.
+
+The upload needs no browser CORS policy: GitHub Actions uploads through the S3-compatible HTTPS API, and clients fetch package bytes through ordinary HTTPS. Immutable objects receive `public, max-age=31536000, immutable` cache metadata. A mutable channel pointer must use a separate no-cache policy and is not part of this TEST workflow.
+
+Keep `test/` objects long enough to inspect their manifest, action receipt and download logs. Any bucket lifecycle policy or key rotation is an owner-operated infrastructure change; this repository workflow does not change either. Rotating keys means updating the two named Actions Secrets without changing package manifests or URLs. Never grant this test key access to stable objects or bucket configuration.
+
+## Package manifest and download rules
+
+`lib/drlink_package_distribution.py` validates the manifest schema, source SHA, test namespace, paths, size and SHA-256. Downloads require HTTPS and an externally pinned manifest digest. Resumed requests use an explicit byte range and still require the complete object to match both expected size and SHA-256. The temporary file is atomically placed only after verification. Missing objects, malformed manifests, mismatched content and unreachable origins fail closed.
+
+Release manifests and source provenance continue to identify the source revision that built each bundle. Do not use an unpinned mutable `latest` URL for package bytes. A future stable channel must pin a verified immutable manifest and preserve the existing installation, upgrade and rollback checks on Linux, Windows PowerShell 5.1/7 and macOS.
+
+## Rollback
+
+Before an approved promotion, retain the prior immutable versioned objects and manifest. Rollback selects a previously verified manifest and exact object paths; it does not overwrite package bytes. This repository's TEST workflow does not promote, roll back, or delete any object.

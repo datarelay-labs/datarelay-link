@@ -135,7 +135,8 @@ class PackageDistributionTests(unittest.TestCase):
                     raise MissingKey()
                 return {"ContentLength": len(inner.objects[Key])}
 
-            def put_object(inner, *, Bucket, Key, Body, ContentType):
+            def put_object(inner, *, Bucket, Key, Body, ContentType, CacheControl):
+                assert CacheControl.endswith("immutable")
                 inner.objects[Key] = Body.read()
 
         fake = FakeS3()
