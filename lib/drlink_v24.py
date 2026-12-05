@@ -24,6 +24,7 @@ from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 _LOG = logging.getLogger(__name__)
+_UNSET_JOB_TIMEOUT = object()
 RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy"})
 
 NETWORK_PUBLIC_TYPES = ("ip", "cidr", "fqdn")
@@ -189,6 +190,7 @@ CREATE TABLE IF NOT EXISTS ai_policy_rules (
   permission_ref_kind TEXT,
   permission_ref_id TEXT,
   description TEXT NOT NULL DEFAULT '',
+  job_timeout_seconds INTEGER,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -444,6 +446,8 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
     ai_rule_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(ai_policy_rules)")}
     if "execution_json" not in ai_rule_cols:
         conn.execute("ALTER TABLE ai_policy_rules ADD COLUMN execution_json TEXT")
+    if "job_timeout_seconds" not in ai_rule_cols:
+        conn.execute("ALTER TABLE ai_policy_rules ADD COLUMN job_timeout_seconds INTEGER")
     # Additive identity column for Managed Host Remote Service destinations.
     meta_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(remote_service_meta)")}
     if "destination_client_id" not in meta_cols:
@@ -5043,6 +5047,7 @@ def set_ai_access_rule(
     permission: Optional[str] = None,
     paths: Optional[list[str]] = None,
     execution: Optional[dict] = None,
+    job_timeout_seconds: Any = _UNSET_JOB_TIMEOUT,
     enabled: Optional[bool] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
@@ -5059,6 +5064,11 @@ def set_ai_access_rule(
         )
     if execution is not None:
         execution = normalize_ai_execution_binding(execution)
+    if job_timeout_seconds is not _UNSET_JOB_TIMEOUT and job_timeout_seconds is not None and (
+        isinstance(job_timeout_seconds, bool) or not isinstance(job_timeout_seconds, int)
+        or not 1 <= job_timeout_seconds <= 86400
+    ):
+        raise ControlPlaneError("Job timeout cap must be an integer from 1 to 86400 seconds.")
     server_target = (destination == SERVER_SELF_TARGET if destination is not None else
                      existing is not None and existing["destination_ref_kind"] == "server"
                      and existing["destination_ref_id"] == SERVER_SELF_REF_ID)
@@ -5192,6 +5202,11 @@ def set_ai_access_rule(
             plane_db.conn.execute(
                 "UPDATE ai_policy_rules SET execution_json=?, row_version=row_version+1, updated_at=? WHERE id=?",
                 (json.dumps(execution, sort_keys=True, separators=(",", ":")), now, rule_id),
+            )
+        if job_timeout_seconds is not _UNSET_JOB_TIMEOUT:
+            plane_db.conn.execute(
+                "UPDATE ai_policy_rules SET job_timeout_seconds=?, row_version=row_version+1, updated_at=? WHERE id=?",
+                (job_timeout_seconds, now, rule_id),
             )
         result = {"entity": {"type": "ai-access", "id": rule_id, "name": name}, "operation": op}
         if expiry_note is not None:
@@ -6181,11 +6196,16 @@ def authorize_ai_capability_v24(
     winner = None
     if matched_rows:
         row = matched_rows[0]
+        caps = [int(r["job_timeout_seconds"]) for r in matched_rows
+                if r["job_timeout_seconds"] is not None]
         winner = {
             "id": row["id"],
             "name": row["name"],
             "paths": list(patterns),
             "action": evaluation["result"],
+            "job_timeout_seconds": min(caps) if caps else None,
+            "job_timeout_rules": [r["name"] for r in matched_rows
+                                  if r["job_timeout_seconds"] is not None],
         }
 
     action = str(evaluation.get("result") or "DENY").upper()

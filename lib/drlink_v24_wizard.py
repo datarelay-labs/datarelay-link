@@ -1488,6 +1488,24 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 # the old management binding or add a selectable shell account.
                 execution = v24.normalize_ai_execution_binding({"default":reader,"accounts":[reader]})
                 _emit(io, "Read-only executor: " + reader + " (no command execution)")
+            current_job_timeout = (existing["job_timeout_seconds"]
+                                   if existing is not None and "job_timeout_seconds" in existing.keys()
+                                   else None)
+            def valid_job_timeout(value):
+                if not value or str(value).strip().lower() == "inherit":
+                    return None
+                try:
+                    seconds = int(value)
+                except ValueError:
+                    return "Enter 1..86400 seconds or 'inherit' to use the global cap."
+                return None if 1 <= seconds <= 86400 else "Enter 1..86400 seconds or 'inherit' to use the global cap."
+            timeout_text = _ask_text(
+                io, "Async Job timeout cap in seconds (blank inherits global cap)",
+                default=str(current_job_timeout) if current_job_timeout is not None else "",
+                validate=valid_job_timeout,
+            )
+            job_timeout_seconds = (int(timeout_text) if timeout_text and
+                                   timeout_text.strip().lower() != "inherit" else None)
             if "command-exec" in capabilities:
                 _emit(io, "Command execution uses the target OS account and is not a filesystem sandbox. Review the target execution controls.")
             enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
@@ -1497,6 +1515,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 "Permission": permission,
                 "Paths": ", ".join(paths) if paths else "-",
                 "Enabled": "YES" if enabled else "NO",
+                "Async Job cap": str(job_timeout_seconds) if job_timeout_seconds is not None else "inherit",
             }
             review_lines = [
                 "Name        : %s" % name,
@@ -1507,6 +1526,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 "Capabilities: %s" % ", ".join(sorted(capabilities)),
                 "Paths       : %s" % (", ".join(paths) if paths else "-"),
                 "Enabled     : %s" % ("YES" if enabled else "NO"),
+                "Async Job cap: %s" % ("%s seconds" % job_timeout_seconds if job_timeout_seconds is not None else "inherit global cap"),
             ]
             if execution is not None:
                 session.draft["Default account"] = execution["default"]
@@ -1544,6 +1564,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                     permission=permission,
                     paths=paths,
                     execution=execution,
+                    job_timeout_seconds=job_timeout_seconds,
                     enabled=enabled,
                     oneshot=True,
                 )

@@ -1238,15 +1238,14 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         if recovery:
             sys.stdout.write("Recovery    : %s\n" % recovery)
         sys.stdout.write("\nRules:\n")
-        rows = list(plane.conn.execute("SELECT name, enabled, expires_at FROM ai_policy_rules ORDER BY name"))
+        rows = list(plane.conn.execute("SELECT name, enabled, expires_at, job_timeout_seconds FROM ai_policy_rules ORDER BY name"))
         if not rows:
             sys.stdout.write("  No rules configured.\n")
         else:
             for row in rows:
-                sys.stdout.write(
-                    "  %s (%s)\n"
-                    % (row["name"], rx.list_status(row["enabled"], row["expires_at"]))
-                )
+                cap_label = " inherits job cap" if row["job_timeout_seconds"] is None else " job cap=%ss" % row["job_timeout_seconds"]
+                sys.stdout.write("  %s (%s)%s\n" %
+                                 (row["name"], rx.list_status(row["enabled"], row["expires_at"]), cap_label))
         archived = plane.conn.execute("SELECT COUNT(*) FROM ai_access_rules").fetchone()[0]
         if archived:
             sys.stdout.write("Retained pre-v2.4 records: %s (not effective AI Access rules; review before recreating in current policy).\n" % archived)
@@ -1283,6 +1282,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
             or "-"
         ),
         "Enabled     : %s" % ("YES" if row["enabled"] else "NO"),
+        "Async Job cap: %s" % ("inherit" if row["job_timeout_seconds"] is None else "%s seconds" % row["job_timeout_seconds"]),
     ]
     lines.extend(rx.detail_lines(row["expires_at"], pad=True))
     binding = v24.ai_rule_execution(row)
@@ -1720,9 +1720,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "ai-access", name)
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "enabled", "expires"},
+            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "job-timeout", "enabled", "expires"},
             resource="AI Access",
-            allowed_hint="source, destination, permission, paths, accounts, default-account, enabled|disabled, expires",
+            allowed_hint="source, destination, permission, paths, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1740,6 +1740,16 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "default": kv["default-account"],
                 "accounts": kv["accounts"].split(","),
             })
+        job_timeout_seconds = None
+        if "job-timeout" in kv:
+            token = str(kv["job-timeout"]).strip().lower()
+            if token not in ("inherit", "none", ""):
+                try:
+                    job_timeout_seconds = int(token)
+                except ValueError as exc:
+                    raise ControlPlaneError("job-timeout must be 1..86400 seconds or inherit.") from exc
+                if not 1 <= job_timeout_seconds <= 86400:
+                    raise ControlPlaneError("job-timeout must be 1..86400 seconds or inherit.")
         result = _run(
             v24.set_ai_access_rule,
             plane,
@@ -1749,6 +1759,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             permission=kv.get("permission"),
             paths=paths,
             execution=execution,
+            **({"job_timeout_seconds": job_timeout_seconds} if "job-timeout" in kv else {}),
             enabled=enabled,
             oneshot=True,
             expires=kv.get("expires"),

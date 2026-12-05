@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -27,6 +28,7 @@ from unittest import mock
 from mcp_dispatch_fixture import HOST, MACHINE, DispatchFixture
 
 import drlink_ai_agent as agent  # noqa: E402
+import drlink_agent_jobs as job_runtime  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_agent_jobs import JobSupervisor  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
@@ -94,6 +96,70 @@ class _JobFixture(DispatchFixture):
                                       execution_timeout=extra.pop("execution_timeout", 30), **extra)
         self.assertFalse(is_error, payload)
         return payload
+
+    def test_job_timeout_cap_uses_min_server_agent_rule_and_audits_deny(self):
+        self.supervisor.max_execution_seconds = 12
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"managed_job_timeout_cap_seconds": 20}), encoding="utf-8")
+        v24.set_ai_access_rule(self.plane, "other-run", job_timeout_seconds=15)
+        is_error, denied = self.call("job_start", principal=self.other, endpoint=HOST,
+                                     command="true", execution_timeout=13)
+        self.assertTrue(is_error)
+        self.assertIn("effective cap 12 seconds (source: agent)", denied["text"])
+        audit = self.plane.list_ai_activity(principal="other", endpoint=HOST)[0]
+        self.assertEqual(audit["result"], "DENY")
+        self.assertIn("requested=13 effective_cap=12 cap_source=agent", audit["operand_summary"])
+        config.write_text(json.dumps({"managed_job_timeout_cap_seconds": 10}), encoding="utf-8")
+        is_error, server_denied = self.call("job_start", principal=self.other, endpoint=HOST,
+                                            command="true", execution_timeout=11)
+        self.assertTrue(is_error)
+        self.assertIn("effective cap 10 seconds (source: server)", server_denied["text"])
+        audit = self.plane.list_ai_activity(principal="other", endpoint=HOST)[0]
+        self.assertIn("requested=11 effective_cap=10 cap_source=server", audit["operand_summary"])
+        config.write_text(json.dumps({"managed_job_timeout_cap_seconds": 20}), encoding="utf-8")
+        v24.set_ai_access_rule(self.plane, "other-run", job_timeout_seconds=8)
+        is_error, rule_denied = self.call("job_start", principal=self.other, endpoint=HOST,
+                                          command="true", execution_timeout=9)
+        self.assertTrue(is_error)
+        self.assertIn("effective cap 8 seconds (source: rule)", rule_denied["text"])
+        audit = self.plane.list_ai_activity(principal="other", endpoint=HOST)[0]
+        self.assertIn("requested=9 effective_cap=8 cap_source=rule", audit["operand_summary"])
+        is_error, started = self.call("job_start", principal=self.other, endpoint=HOST,
+                                      command="true", execution_timeout=12)
+        self.assertTrue(is_error, started)
+        is_error, started = self.call("job_start", principal=self.other, endpoint=HOST,
+                                      command="true", execution_timeout=8)
+        self.assertFalse(is_error, started)
+        completed, _out, _err = self.wait_done(started["job_id"], principal=self.other)
+        self.assertEqual(completed["state"], "DONE")
+
+    def test_server_job_timeout_cap_setting_persists_and_unsets(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"role": "server", "public_ip": "192.0.2.1"}), encoding="utf-8")
+        env = dict(os.environ, FRP_DEPLOY_TEST_ROOT=self.tmp,
+                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / "lib"))
+        tool = Path(__file__).resolve().parents[1] / "tools/frp-server-set"
+        set_result = subprocess.run([str(tool), "managed-job-timeout-cap", "123"],
+                                    env=env, text=True, capture_output=True)
+        self.assertEqual(set_result.returncode, 0, set_result.stderr)
+        self.assertEqual(json.loads(config.read_text())["managed_job_timeout_cap_seconds"], 123)
+        unset_result = subprocess.run([str(tool), "managed-job-timeout-cap", "--unset"],
+                                      env=env, text=True, capture_output=True)
+        self.assertEqual(unset_result.returncode, 0, unset_result.stderr)
+        self.assertNotIn("managed_job_timeout_cap_seconds", json.loads(config.read_text()))
+
+    def test_agent_local_timeout_cap_is_loaded_from_service_environment(self):
+        with mock.patch.object(job_runtime, "_default_supervisor", None), mock.patch.dict(
+                os.environ, {"DRLINK_AGENT_JOBS_DIR": self.jobs_root,
+                             "DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS": "17"}):
+            supervisor = job_runtime.default_supervisor()
+            try:
+                self.assertEqual(supervisor.max_execution_seconds, 17)
+                self.assertEqual(supervisor.dispatch("job_capabilities", {})["max_execution_seconds"], 17)
+            finally:
+                supervisor.shutdown_children()
 
     def wait_done(self, job_id, principal=None, seconds=20):
         end = time.monotonic() + seconds
@@ -287,7 +353,9 @@ class ManagedHostJobTests(_JobFixture):
 
     def test_command_never_travels_as_command_or_operand(self):
         self.start("echo secret-marker")
-        started = [j for j in self.jobs() if "secret-marker" in j["payload_json"]]
+        started = [j for j in self.jobs()
+                   if json.loads(j["payload_json"]).get("arguments", {}).get("op") == "job_start"
+                   and "secret-marker" in j["payload_json"]]
         self.assertTrue(started)
         for row in started:
             arguments = json.loads(row["payload_json"])["arguments"]

@@ -321,7 +321,7 @@ TOOL_DEFS = (
              "endpoint": {"type": "string", "description": "Exact name or full client_id returned by list_hosts; no ID prefixes."},
              "command": {"type": "string"},
              "execution_timeout": {"type": "integer", "minimum": 1, "maximum": 86400,
-                                   "description": "Execution deadline in seconds (default 3600)."}}},
+                                   "description": "Execution deadline in seconds (default 3600). Requests above the Server, Agent, or matched Rule cap are denied."}}},
         {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     ),
     (
@@ -1590,6 +1590,22 @@ class MCPBridge:
             (endpoint, endpoint)).fetchone()
         return row["client_id"] if row else None
 
+    def _server_job_timeout_cap(self) -> int:
+        """Read the operator-owned asynchronous job cap; absent means hard maximum."""
+        path = Path(self.root) / "etc/drlink/config.json"
+        if not path.is_file():
+            return MAX_JOB_EXECUTION_SECONDS
+        try:
+            from frp_server_config import load_config
+            raw = load_config(path).get("managed_job_timeout_cap_seconds")
+        except Exception as exc:
+            raise ControlPlaneError("Server job timeout configuration is unreadable.") from exc
+        if raw is None:
+            return MAX_JOB_EXECUTION_SECONDS
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_JOB_EXECUTION_SECONDS:
+            raise ControlPlaneError("managed_job_timeout_cap_seconds must be an integer from 1 to 86400.")
+        return raw
+
     def _call_managed_job(self, principal, name: str, arguments: dict) -> dict:
         """MHJ: job_start/poll/input/stop for Managed Hosts under the existing `exec` grant.
 
@@ -1614,6 +1630,16 @@ class MCPBridge:
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_JOB_EXECUTION_SECONDS:
             return _text_result("DENY: execution_timeout must be an integer of 1..%d seconds"
                                 % MAX_JOB_EXECUTION_SECONDS, is_error=True)
+        caps_result = self.call_tool(
+            principal, "exec",
+            {"endpoint": endpoint, "op": "job_capabilities"},
+            authz_operand=command,
+        )
+        caps = _result_payload(caps_result)
+        agent_cap = caps.get("max_execution_seconds") if isinstance(caps, dict) else None
+        if (caps_result.get("isError") or isinstance(agent_cap, bool)
+                or not isinstance(agent_cap, int) or not 1 <= agent_cap <= MAX_JOB_EXECUTION_SECONDS):
+            return _text_result("DENY: Agent job API unsupported or timeout capability unavailable/invalid", is_error=True)
         job_id = "mhj_" + uuid.uuid4().hex
         client_id = self._managed_client_id(endpoint) or endpoint
         if not self._reserve_managed_job(job_id, principal["id"], client_id, timeout):
@@ -1622,6 +1648,7 @@ class MCPBridge:
             "endpoint": endpoint, "op": "job_start", "job_key": job_id, "owner": principal["id"],
             "host_id": client_id,
             "job_command": command, "execution_timeout": timeout,
+            "agent_max_execution_seconds": agent_cap,
         }
         result = self.call_tool(principal, "exec", agent_args, authz_operand=command)
         finished = self._finish_managed_job(result, job_id)
@@ -1972,6 +1999,27 @@ class MCPBridge:
                 duration_ms=int((time.monotonic() - start) * 1000),
             )
             return _text_result("DENY\nReason: %s" % decision["reason"], is_error=True)
+        if name == "exec" and arguments.get("op") == "job_start":
+            requested = arguments.get("execution_timeout", DEFAULT_JOB_EXECUTION_SECONDS)
+            server_cap = self._server_job_timeout_cap()
+            rule_cap = (decision.get("winner") or {}).get("job_timeout_seconds")
+            agent_cap = arguments.get("agent_max_execution_seconds")
+            configured = [("server", server_cap), ("agent", agent_cap)]
+            if rule_cap is not None:
+                configured.append(("rule", rule_cap))
+            effective = min(value for _source, value in configured)
+            if requested > effective:
+                sources = ",".join(source for source, value in configured if value == effective)
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout requested=%s effective_cap=%s cap_source=%s" %
+                            (requested, effective, sources),
+                    duration_ms=int((time.monotonic() - start) * 1000),
+                )
+                return _text_result(
+                    "DENY: execution_timeout %d exceeds effective cap %d seconds (source: %s)" %
+                    (requested, effective, sources), is_error=True)
         ep = decision.get("endpoint_row")
         if ep is None:
             self.plane.record_ai_activity(

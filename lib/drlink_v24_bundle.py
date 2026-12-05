@@ -71,7 +71,7 @@ ACCESS_RULE_KEYS = frozenset(
     {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
 )
 AI_RULE_KEYS = frozenset(
-    {"name", "source", "destination", "permission", "paths", "execution", "enabled", "state", "mode", "expires"}
+    {"name", "source", "destination", "permission", "paths", "execution", "job_timeout_seconds", "enabled", "state", "mode", "expires"}
 )
 
 
@@ -501,6 +501,11 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
         if not isinstance(perm, str) or not perm.strip():
             _bundle_error("Rule '%s' is missing required field 'permission'." % name)
         out["permission"] = perm.strip()
+        if "job_timeout_seconds" in item:
+            cap = item["job_timeout_seconds"]
+            if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 86400):
+                _bundle_error("Rule '%s': job_timeout_seconds must be null or an integer from 1 to 86400." % name)
+            out["job_timeout_seconds"] = cap
         if "execution" in item:
             if out["destination"] != v24.SERVER_SELF_TARGET:
                 _bundle_error("Rule '%s': execution accounts apply only to server:self. Managed Hosts use central AI Access." % name)
@@ -668,6 +673,7 @@ def _ai_rule_view(plane: ControlPlane, row) -> dict:
         "source": principal["name"] if principal else "-",
         "destination": dest,
         "permission": perm,
+        "job_timeout_seconds": row["job_timeout_seconds"] if "job_timeout_seconds" in row.keys() else None,
         "enabled": bool(row["enabled"]),
         "expires_at": row["expires_at"] if "expires_at" in row.keys() else None,
         "destination_kind": kind,
@@ -696,7 +702,8 @@ def _materialize_existing_access_rule_patch(
         if existing is None:
             return item
         view = _ai_rule_view(plane, existing)
-        for field in ("source", "destination", "permission", "enabled", "paths", "execution"):
+        for field in ("source", "destination", "permission", "enabled", "paths", "execution",
+                      "job_timeout_seconds"):
             if field not in out and view[field] is not None:
                 out[field] = copy.deepcopy(view[field])
         if "expires" not in out and view.get("expires_at"):
@@ -766,6 +773,9 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
             if not _group_members_equal(list(view.get("paths") or []), list(desired.get("paths") or [])):
                 return False
         if "execution" in desired and desired["execution"] != view["execution"]:
+            return False
+        if ("job_timeout_seconds" in desired
+                and desired["job_timeout_seconds"] != view.get("job_timeout_seconds")):
             return False
         return True
     view = plane._rule_view(existing)
@@ -2274,6 +2284,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     permission=item.get("permission"),
                     paths=item.get("paths") if "paths" in item else None,
                     execution=item.get("execution"),
+                    **({"job_timeout_seconds": item["job_timeout_seconds"]}
+                       if "job_timeout_seconds" in item else {}),
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
@@ -2643,6 +2655,8 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                     rule_doc["expires"] = view["expires_at"]
                 if view["execution"] is not None:
                     rule_doc["execution"] = view["execution"]
+                if view.get("job_timeout_seconds") is not None:
+                    rule_doc["job_timeout_seconds"] = view["job_timeout_seconds"]
                 rules.append(rule_doc)
             body["aiAccess"] = {
                 "mode": pol["mode"],

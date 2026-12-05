@@ -88,6 +88,17 @@ unchanged synchronization even if they use a suffix that new input now rejects.
 Upgrade preflight reports legacy `.local` and localhost rows for operator review;
 it does not rewrite or delete them.
 
+Managed Host Async Jobs default to a 3,600-second execution deadline and cannot
+exceed 86,400 seconds. The Server-wide cap is stored as
+`managed_job_timeout_cap_seconds` in `/etc/drlink/config.json` and managed with
+`frp-server-set managed-job-timeout-cap <1..86400>`; when absent, it inherits
+the 86,400-second hard maximum. Each Agent may set its local cap through its
+service environment variable `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default
+86,400). A matching AI Access Rule may set a narrower `job-timeout` cap. A
+request above the minimum configured cap is denied and the audit records the
+requested duration, effective cap and limiting layer. Synchronous `exec`
+continues to use its existing 30-second timeout.
+
 An HTTPS Remote Service hostname is a separate browser origin; keep the
 hostname unique and configure operator-owned DNS and a matching certificate on
 the service backend. In `single443` deployment, shared-443 routing is disabled
@@ -99,7 +110,8 @@ port. Unknown or absent SNI is closed without plaintext fallback. Applications
 that deliberately set a parent-domain cookie still share that cookie across
 sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
-Shared-443 stream connections use a 3,600-second idle timeout by default;
+Shared-443 stream connections, including Control connections, use the same
+3,600-second idle timeout by default;
 operators may set `remote_service_idle_timeout_seconds` in server
 `config.json` from 60 to 86,400 seconds. The timeout resets while traffic is
 active and does not alter the existing port-based listener behavior.

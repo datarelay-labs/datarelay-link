@@ -153,6 +153,7 @@ set permission-group <GROUP>
 
 set ai-access
 set ai-access <RULE>
+set ai-access <RULE> job-timeout <seconds|inherit>
 set ai-access enabled
 set ai-access disabled
 
@@ -204,18 +205,31 @@ protocol/port values; those values do not replace the named selector.
 
 ### Optional Rule expiry (WHITELIST allow Rules)
 
-Remote Access, Internet Access and AI Access Rules accept one optional trailing field. There is no new
-command, resource or menu; omit it and nothing changes.
+Remote Access and Internet Access Rules, plus AI Access Rules, accept optional
+`expires` and AI-only `job-timeout` fields. Omit a field to preserve its current
+value; `job-timeout inherit` clears the Rule cap.
 
 ```text
 set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
 set internet-access allow-update source office destination updates.example.com expires 2026-12-31T09:00:00+09:00
 set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
+set ai-access managed-run source automation-ai destination ubuntu-prod permission command-exec job-timeout 1800 enabled
 ```
 
 - `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
   absolute time. `expires <RFC3339 with offset>` is stored as that instant in UTC. `expires never` clears it.
 - A new Rule is permanent. Editing a Rule without `expires` keeps its current value.
+
+### Managed Host Async Job deadline
+
+`job_start` defaults to 3,600 seconds; its hard maximum is 86,400 seconds. The
+requested timeout must be within the minimum configured Server, Agent and
+matching Rule caps or the Bridge denies the start and records the requested
+timeout, effective cap and limiting source. Use `frp-server-set managed-job-timeout-cap <1..86400>`
+for the Server setting and
+`job-timeout <seconds|inherit>` on an AI Access Rule. The Agent-local cap is
+`DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` in its service environment. These
+settings apply only to Async Jobs; synchronous `exec` remains 30 seconds.
 - Only an allow Rule in a WHITELIST can expire. A BLACKLIST Rule or a deny Rule is rejected with no change.
 - An expired Rule is kept and shown as `expired`, which is different from `disabled`. Setting a later
   `expires` (or `never`) on an enabled expired Rule reactivates it after the normal review.

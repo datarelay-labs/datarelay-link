@@ -70,6 +70,7 @@ def capabilities(*, output_limit: int, page_limit: int, max_execution_seconds: i
 
 JOB_OPERATIONS = ("job_capabilities", "job_start", "job_poll", "job_input", "job_stop")
 _DEFAULT_ROOT_ENV = "DRLINK_AGENT_JOBS_DIR"
+_MAX_EXECUTION_ENV = "DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS"
 _default_lock = threading.Lock()
 _default_supervisor: Optional["JobSupervisor"] = None
 
@@ -80,7 +81,14 @@ def default_supervisor() -> "JobSupervisor":
     with _default_lock:
         if _default_supervisor is None:
             root = os.environ.get(_DEFAULT_ROOT_ENV) or "/var/lib/drlink/agent-jobs"
-            sup = JobSupervisor(root)
+            raw_cap = os.environ.get(_MAX_EXECUTION_ENV, "86400")
+            try:
+                local_cap = int(raw_cap)
+            except (TypeError, ValueError) as exc:
+                raise JobError("configuration", "%s must be an integer from 1 to 86400" % _MAX_EXECUTION_ENV) from exc
+            if not 1 <= local_cap <= 86400:
+                raise JobError("configuration", "%s must be an integer from 1 to 86400" % _MAX_EXECUTION_ENV)
+            sup = JobSupervisor(root, max_execution_seconds=local_cap)
             sup.recover()
             _default_supervisor = sup
         return _default_supervisor

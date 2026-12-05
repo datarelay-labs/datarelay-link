@@ -426,8 +426,8 @@ compatibility. Consequently, a passthrough backend sees its FRP-side peer, not
 the original browser address, unless the application has a separate trusted
 client-address mechanism.
 
-Shared-443 TLS passthrough closes a connection after 3,600 seconds without
-traffic by default. This one-hour idle timeout supports long-lived HTTPS and
+Shared-443 stream connections, including Control connections, close after
+3,600 seconds without traffic by default. This one-hour idle timeout supports long-lived HTTPS and
 WebSocket sessions while bounding abandoned connections; active traffic resets
 the idle interval. Operators may set
 `remote_service_idle_timeout_seconds` in server `config.json` to an integer

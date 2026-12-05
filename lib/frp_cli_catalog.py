@@ -1654,6 +1654,7 @@ def domain_help(topic, role):
             "  set ai-access <RULE> source <IDENTITY> \\\n"
             "      destination <DEST> permission <PERM|GROUP> enabled\n"
             "  set ai-access <RULE> enabled|disabled\n"
+            "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
             "  test ai-access source <IDENTITY> destination <DEST> permission <PERM>\n"
             "  show ai-access\n"
