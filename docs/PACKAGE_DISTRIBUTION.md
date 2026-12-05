@@ -20,6 +20,8 @@ The Server online bootstrap accepts `FRP_SERVER_PACKAGE_BASE_URL` as an explicit
 
 After package downloads, the workflow makes a read-only request to `stable/channel.json` and requires HTTP 404 as a sentinel that this TEST path did not populate the stable channel.
 
+The Linux job also consumes the downloaded Server online bootstrap with `--help` under a private test root. Dependent Windows and macOS jobs download their OS-specific bootstrap/runtime packages from the same run namespace and verify them against the pinned manifest. Windows runs the downloaded installer help under both Windows PowerShell 5.1 and PowerShell 7; macOS runs the downloaded client bootstrap help with a temporary test root. These smoke actions do not install or change host state. Separate full install, upgrade, rollback and native Agent acceptance remains a tracked requirement.
+
 ## R2 test configuration
 
 The existing owner-managed bucket is `datarelay-link`; the public download origin is `https://download.datarelay.run`. The workflow reads these repository Actions Variables:

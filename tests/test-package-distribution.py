@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_package_distribution as pkg  # noqa: E402
 sys.path.insert(0, str(ROOT / "tools"))
 import r2_test_upload  # noqa: E402
+import r2_test_consumer_smoke as r2_consumer  # noqa: E402
 
 
 class PackageDistributionTests(unittest.TestCase):
@@ -204,6 +206,40 @@ class PackageDistributionTests(unittest.TestCase):
         identical_race.race_value = self.payload
         self.assertEqual(2, len(r2_test_upload.upload_manifest_objects(
             identical_race, "datarelay-link", self.root, self.manifest, manifest_path)))
+
+    def test_cross_platform_consumer_pins_manifest_and_records_verified_download(self):
+        namespace = "test/pr-339/" + "a" * 40 + "/123"
+        manifest = pkg.build_manifest(self.root, ["dist/client.bin"],
+                                      source_sha="a" * 40, namespace=namespace)
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        expected_digest = hashlib.sha256(raw).hexdigest()
+
+        class Response(io.BytesIO):
+            def geturl(inner):
+                return "https://download.datarelay.run/" + namespace + "/manifest.json"
+
+        def fake_download(_base, _manifest, _path, destination):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(self.payload)
+            return destination
+
+        with mock.patch.dict(r2_consumer.PROFILE_PATHS, {"macos": ("dist/client.bin",)}):
+            with mock.patch.object(r2_consumer.platform, "system", return_value="Darwin"):
+                with mock.patch.object(r2_consumer, "urlopen", return_value=Response(raw)):
+                    with mock.patch.object(r2_consumer, "download_verified",
+                                           side_effect=fake_download):
+                        receipt = r2_consumer.download_profile(
+                            public_url="https://download.datarelay.run",
+                            namespace=namespace, source_sha="a" * 40,
+                            manifest_sha256=expected_digest, profile="macos",
+                            output_dir=self.root / "verified",
+                        )
+        downloaded = self.root / "verified/dist/client.bin"
+        self.assertEqual(self.payload, downloaded.read_bytes())
+        self.assertEqual(expected_digest, receipt["manifest_sha256"])
+        self.assertEqual(namespace + "/dist/client.bin", receipt["objects"][0]["key"])
+        self.assertEqual(hashlib.sha256(self.payload).hexdigest(),
+                         receipt["objects"][0]["sha256"])
 
 
 if __name__ == "__main__":

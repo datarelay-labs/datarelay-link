@@ -10,6 +10,7 @@ on:
       - 'tools/package-manifest.py'
       - 'tools/r2_test_upload.py'
       - 'tools/check_r2_secret_hygiene.py'
+      - 'tools/r2_test_consumer_smoke.py'
       - 'tests/test-package-distribution.py'
       - 'tests/test-server-online-bootstrap.py'
       - 'scripts/bootstrap-server-online.sh'
@@ -29,6 +30,9 @@ jobs:
     if: github.repository == 'datarelay-labs/datarelay-link'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      namespace: ${{ steps.manifest.outputs.namespace }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
     steps:
       - name: Checkout pushed source without persisted credentials
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -211,7 +215,7 @@ jobs:
           package_base="$public_url/${{ steps.manifest.outputs.namespace }}"
           FRP_SERVER_PACKAGE_BASE_URL="$package_base" \
             FRP_SERVER_TEST_ROOT="$RUNNER_TEMP/drlink-server-bootstrap-test" \
-            bash dist/bootstrap-server-online.sh "$GITHUB_SHA" --help
+            bash "$RUNNER_TEMP/r2-packages/dist/bootstrap-server-online.sh" "$GITHUB_SHA" --help
           echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS (help only; no installation)'
 
       - name: Verify the stable channel sentinel remains absent
@@ -246,6 +250,97 @@ jobs:
         with:
           name: r2-test-receipt-${{ github.run_id }}
           path: ${{ runner.temp }}/r2-test-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-platform-download:
+    if: github.repository == 'datarelay-labs/datarelay-link'
+    needs: test-namespace
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout pushed source without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download and verify Windows packages from TEST namespace
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_TEST_NAMESPACE: ${{ needs.test-namespace.outputs.namespace }}
+          R2_TEST_MANIFEST_SHA256: ${{ needs.test-namespace.outputs.manifest_sha256 }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'r2-packages'
+          $receipt = Join-Path $env:RUNNER_TEMP 'r2-test-windows-receipt.json'
+          python tools/r2_test_consumer_smoke.py `
+            --public-url $env:R2_PUBLIC_URL `
+            --namespace $env:R2_TEST_NAMESPACE `
+            --source-sha $env:GITHUB_SHA `
+            --manifest-sha256 $env:R2_TEST_MANIFEST_SHA256 `
+            --output-dir $out --receipt $receipt --profile windows
+          if ($LASTEXITCODE -ne 0) { throw 'Windows R2 TEST download verification failed' }
+          $installer = Join-Path $out 'windows/install-client.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Help
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 installer help failed' }
+          & pwsh -NoProfile -File $installer -Help
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 installer help failed' }
+
+      - name: Download and verify macOS packages from TEST namespace
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_TEST_NAMESPACE: ${{ needs.test-namespace.outputs.namespace }}
+          R2_TEST_MANIFEST_SHA256: ${{ needs.test-namespace.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r2-packages"
+          receipt="$RUNNER_TEMP/r2-test-macos-receipt.json"
+          python3 tools/r2_test_consumer_smoke.py \
+            --public-url "$R2_PUBLIC_URL" \
+            --namespace "$R2_TEST_NAMESPACE" \
+            --source-sha "$GITHUB_SHA" \
+            --manifest-sha256 "$R2_TEST_MANIFEST_SHA256" \
+            --output-dir "$out" --receipt "$receipt" --profile macos
+          bash -n "$out/dist/bootstrap-client.sh"
+          FRP_CLIENT_TEST_ROOT="$RUNNER_TEMP/drlink-client-help" \
+            bash "$out/dist/bootstrap-client.sh" --help
+
+      - name: Scan Windows receipt for secrets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $receipt = Join-Path $env:RUNNER_TEMP 'r2-test-windows-receipt.json'
+          python tools/check_r2_secret_hygiene.py --root . --extra $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Cross-platform R2 receipt secret scan failed' }
+
+      - name: Scan macOS receipt for secrets
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$RUNNER_TEMP/r2-test-macos-receipt.json"
+
+      - name: Retain cross-platform TEST receipt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: r2-test-receipt-${{ github.run_id }}-${{ runner.os }}
+          path: ${{ runner.temp }}/r2-test-*-receipt.json
           if-no-files-found: error
           retention-days: 7
 
