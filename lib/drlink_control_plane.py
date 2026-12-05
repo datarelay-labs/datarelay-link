@@ -2991,6 +2991,43 @@ class ControlPlane:
                 if public_hostname is not None
                 else (existing["public_hostname"] if existing else None)
             )
+            if hostname:
+                control_names = set()
+                config_path = Path(self.root or "/") / "etc/drlink/config.json"
+                if config_path.is_file():
+                    from frp_server_config import load_config
+                    try:
+                        config = load_config(config_path)
+                        for value in (config.get("public_ip"), config.get("public_host"), config.get("public_hostname"),
+                                      config.get("bootstrap_hostname")):
+                            if value:
+                                try:
+                                    normalized = _normalize_public_hostname(value)
+                                except (ControlPlaneError, ValueError):
+                                    continue
+                                if normalized:
+                                    control_names.add(normalized)
+                    except Exception as exc:
+                        raise ControlPlaneError(
+                            "Cannot validate Remote Service hostname while server hostname configuration is unreadable"
+                        ) from exc
+                try:
+                    import drlink_mcp_tls
+                    mcp_hostname = drlink_mcp_tls.load_state(self).get("hostname")
+                    if mcp_hostname:
+                        normalized = _normalize_public_hostname(mcp_hostname)
+                        if normalized:
+                            control_names.add(normalized)
+                except (ControlPlaneError, ValueError):
+                    raise
+                except Exception as exc:
+                    raise ControlPlaneError(
+                        "Cannot validate Remote Service hostname while MCP hostname state is unreadable"
+                    ) from exc
+                if hostname in control_names:
+                    raise ControlPlaneError(
+                        "Public hostname %s is reserved for a server control endpoint" % hostname
+                    )
             refresh_sni = bool(
                 (existing and existing["public_hostname"])
                 or hostname

@@ -34,4 +34,8 @@ def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
         for label in labels
     ):
         raise ValueError("public hostname must be a valid DNS name")
+    reserved = {"localhost", "localdomain"}
+    reserved_suffixes = ("localhost", "local", "internal", "test", "invalid", "onion")
+    if host in reserved or any(host == suffix or host.endswith("." + suffix) for suffix in reserved_suffixes):
+        raise ValueError("public hostname uses a reserved or internal DNS suffix")
     return host

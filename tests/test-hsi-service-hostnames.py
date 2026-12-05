@@ -78,6 +78,17 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(len(after), 1)
         self.assertEqual((after[0]["id"], after[0]["row_version"]), (before["id"], before["row_version"]))
 
+    def test_control_and_reserved_hostnames_are_rejected_before_database_write(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "public_host": "control.example.com"}))
+        before = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
+        for index, value in enumerate(("CONTROL.EXAMPLE.COM.", "localhost", "api.localhost", "api.internal")):
+            with self.subTest(value=value):
+                with self.assertRaises(ControlPlaneError):
+                    self._service(OWNER_A, "blocked-" + str(index), public_hostname=value)
+                after = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
+                self.assertEqual(after, before)
+
     def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
         module = Path(self.tmp, "ngx_stream_module.so")
         module.write_bytes(b"test module path sentinel")
