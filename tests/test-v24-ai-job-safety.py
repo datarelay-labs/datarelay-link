@@ -604,6 +604,26 @@ class AiJobSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError, "contains a symlink"):
             self.plane._check_spool_path_components(alias / "nested")
 
+    def test_platform_standard_symlink_ancestor_is_canonicalized_but_leaf_is_checked(self):
+        root = Path(self.server_tmp) / "macos-root"
+        root.mkdir()
+        real_var = root / "private" / "var"
+        real_runtime = real_var / "lib" / "drlink" / "runtime"
+        real_runtime.mkdir(parents=True)
+        (root / "var").symlink_to(real_var, target_is_directory=True)
+
+        with mock.patch.object(self.plane, "root", str(root)):
+            spool = self.plane._ai_job_spool_dir()
+            self.assertEqual(spool, real_runtime / "ai-jobs")
+            self.plane._check_spool_path_components(spool, allow_missing_leaf=True)
+
+            outside = root / "outside-spool"
+            outside.mkdir()
+            leaf = real_runtime / "ai-jobs"
+            leaf.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ControlPlaneError, "contains a symlink"):
+                self.plane._check_spool_path_components(spool)
+
     def test_spool_retention_setting_is_bounded_and_configurable(self):
         import drlink_control_plane as cp
 

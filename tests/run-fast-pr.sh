@@ -97,6 +97,8 @@ python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-hsi-service-hostnames.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py RemoteServiceDistributedAtomicity.test_managed_request_applies_and_receipts_public_hostname
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_agent_hostname_value_is_validated_stored_and_returned
+python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn
+python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_legacy_noncanonical_hostname_is_canonicalized_once_then_stable
 python3 tests/test-v24-runtime-allocator.py RuntimeApplyRemoveTests.test_hsi_agent_cli_hostname_is_sent_and_persisted
 python3 tests/test-zero-touch-doc-contract.py
 bash tests/test-zero-touch-short-url.sh

@@ -215,17 +215,49 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         self.assertIsNone(row["public_hostname"])
         self.assertEqual(cleared["endpoint_port"], row["public_port"])
 
-    def test_idna_hostname_repeat_sync_uses_server_canonical_value_without_revision_churn(self):
-        first = self._upsert(public_hostname="BÜCHER.Example.")
-        self.assertEqual(first["public_hostname"], "xn--bcher-kva.example")
-        revision = self._max_rev()
-        version = self._row_version()
-        snapshots = self._snapshot_count()
-        repeated = self._upsert(public_hostname="xn--bcher-kva.example")
-        self.assertEqual(repeated["public_hostname"], "xn--bcher-kva.example")
-        self.assertEqual(self._max_rev(), revision)
-        self.assertEqual(self._row_version(), version)
-        self.assertEqual(self._snapshot_count(), snapshots)
+    def test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn(self):
+        # These vectors intentionally include IDNA2003/2008-divergent inputs.
+        # The Agent sends the source value once, then compares the Server's
+        # canonical echo on every subsequent synchronization.
+        vectors = (
+            ("BÜCHER.Example.", "xn--bcher-kva.example"),
+            ("straße.example", "strasse.example"),
+            ("faß.example", "fass.example"),
+            ("a\u200db.example", "ab.example"),
+        )
+        for requested, canonical in vectors:
+            with self.subTest(requested=requested):
+                first = self._upsert(public_hostname=requested)
+                self.assertEqual(first["public_hostname"], canonical)
+                revision = self._max_rev()
+                version = self._row_version()
+                snapshots = self._snapshot_count()
+                repeated = self._upsert(public_hostname=canonical)
+                self.assertEqual(repeated["public_hostname"], canonical)
+                self.assertEqual(self._max_rev(), revision)
+                self.assertEqual(self._row_version(), version)
+                self.assertEqual(self._snapshot_count(), snapshots)
+
+    def test_legacy_noncanonical_hostname_is_canonicalized_once_then_stable(self):
+        first = self._upsert(public_hostname="db-service.example.com")
+        self.assertEqual(first["public_hostname"], "db-service.example.com")
+        # Model a row persisted by the old client/server contract before
+        # canonical server echoes were used for subsequent comparisons.
+        self.plane.conn.execute(
+            "UPDATE published_services SET public_hostname=? WHERE name='svc-db'",
+            ("DB-SERVICE.Example.com.",),
+        )
+        self.plane.conn.commit()
+        before = self._max_rev()
+        migrated = self._upsert(public_hostname="DB-SERVICE.Example.com.")
+        self.assertEqual(migrated["public_hostname"], "db-service.example.com")
+        self.assertEqual(self._max_rev(), before + 1)
+        stable_revision = self._max_rev()
+        stable_version = self._row_version()
+        stable = self._upsert(public_hostname="db-service.example.com")
+        self.assertEqual(stable["public_hostname"], "db-service.example.com")
+        self.assertEqual(self._max_rev(), stable_revision)
+        self.assertEqual(self._row_version(), stable_version)
 
 
 if __name__ == "__main__":

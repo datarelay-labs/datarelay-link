@@ -103,10 +103,13 @@ try {
     # The Server normalizes hostnames before queuing and its ACK is persisted.
     # Run in the standard suite on Windows PowerShell 5.1 and 7 as well as on
     # the focused HostnameOnly path; never recompute IDNA with local APIs.
-    $serverCanonical = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='fass.de'}
-    $currentCanonical = ConvertTo-FrpV24ManagedDefinition -Record $serverCanonical
+    foreach ($canonicalHost in @('xn--bcher-kva.example', 'strasse.example', 'fass.de', 'ab.example')) {
+        $serverCanonical = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname=$canonicalHost}
+        $currentCanonical = ConvertTo-FrpV24ManagedDefinition -Record $serverCanonical
+        $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname=$canonicalHost}
+        Assert-FrpTrue (Test-FrpV24ManagedDefinitionEqual -Current $currentCanonical -Expected $expectedCanonical) "Server IDNA canonical echo is unchanged: $canonicalHost"
+    }
     $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname='fass.de'}
-    Assert-FrpTrue (Test-FrpV24ManagedDefinitionEqual -Current $currentCanonical -Expected $expectedCanonical) 'Server IDNA canonical echo is unchanged'
     $divergentLocal = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='FASS.DE.'}
     $divergentCurrent = ConvertTo-FrpV24ManagedDefinition -Record $divergentLocal
     Assert-FrpTrue (-not (Test-FrpV24ManagedDefinitionEqual -Current $divergentCurrent -Expected $expectedCanonical)) 'noncanonical local spelling is not treated as the Server canonical echo'

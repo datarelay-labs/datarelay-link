@@ -5842,7 +5842,12 @@ class ControlPlane:
 
     def _ai_job_spool_dir(self) -> Path:
         base = Path(self.root) if self.root else Path("/")
-        return base / "var" / "lib" / "drlink" / "runtime" / "ai-jobs"
+        # Canonicalize the parent so platform-standard ancestor links such as
+        # macOS /var -> /private/var are resolved once. The ai-jobs leaf is
+        # deliberately appended after resolution and remains lstat/O_NOFOLLOW
+        # checked by _check_spool_path_components and the file operations.
+        parent = base / "var" / "lib" / "drlink" / "runtime"
+        return parent.resolve(strict=False) / "ai-jobs"
 
     def _ai_job_spool_path(self, job_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
