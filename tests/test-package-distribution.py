@@ -131,6 +131,9 @@ class PackageDistributionTests(unittest.TestCase):
             identity(self.manifest, source_sha="a" * 40, run_id="124")
         with self.assertRaisesRegex(pkg.PackageError, "run ID"):
             identity(self.manifest, source_sha="a" * 40, run_id="12x")
+        with self.assertRaisesRegex(pkg.PackageError, "namespace"):
+            identity(dict(self.manifest, namespace="test/pr-339/" + "a" * 40 + "/0"),
+                     source_sha="a" * 40, run_id="0")
 
     def test_r2_workflow_scans_before_upload_and_after_upload_log(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()

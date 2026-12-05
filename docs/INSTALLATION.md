@@ -112,8 +112,10 @@ sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
 For the Control/MCP TLS frontend, the certificate SAN or CN must match the
 configured Control hostname exactly; wildcard certificates are not supported
-for this certificate-validation path. Remote Service certificates are owned by
-their backends and pass through unchanged.
+for this certificate-validation path. This validation rule applies to the
+Control/MCP frontend certificate. Remote Service certificates are owned and
+terminated by their backends; shared-443 routing passes the service TLS stream
+through unchanged and does not validate or replace the backend certificate.
 Shared-443 stream connections, including Control connections, use the same
 3,600-second idle timeout by default;
 operators may set `remote_service_idle_timeout_seconds` in server

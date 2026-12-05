@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
-TEST_NAMESPACE = re.compile(r"^test/pr-339/([0-9a-f]{40})/([0-9]+)$")
+TEST_NAMESPACE = re.compile(r"^test/pr-339/([0-9a-f]{40})/([1-9][0-9]*)$")
 sys.path.insert(0, str(ROOT / "lib"))
 from drlink_package_distribution import PackageError, load_manifest  # noqa: E402
 
@@ -67,7 +67,7 @@ def validate_upload_identity(manifest: dict, *, source_sha: str | None = None,
     if source_sha is not None and (
             not re.fullmatch(r"[0-9a-f]{40}", source_sha) or match.group(1) != source_sha):
         raise PackageError("TEST namespace source SHA does not match GITHUB_SHA")
-    if not re.fullmatch(r"[0-9]+", match.group(2)):
+    if not re.fullmatch(r"[1-9][0-9]*", match.group(2)):
         raise PackageError("TEST namespace run ID is invalid")
     if run_id is not None and (
             not re.fullmatch(r"[0-9]+", run_id) or match.group(2) != run_id):
