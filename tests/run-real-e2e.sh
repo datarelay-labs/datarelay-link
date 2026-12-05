@@ -98,6 +98,7 @@ apply_profile() {
   if [[ "$configured" == yes ]]; then
     row="$(python3 "$ROOT/tools/e2e_host_inventory.py" profile "$PROFILE")" || exit 2
     IFS=$'\t' read -r inv_profile inv_alias inv_hostname inv_user inv_kind <<<"$row"
+    [[ "$inv_hostname" != "-" ]] || inv_hostname=""
     # Explicit overrides cannot silently redirect an assigned disposable profile.
     if [[ -n "$CLIENT_ALIAS" && "$CLIENT_ALIAS" != "$inv_alias" ]] ||
        [[ -n "$EXPECTED_CLIENT_HOST" && "$EXPECTED_CLIENT_HOST" != "$inv_hostname" ]] ||

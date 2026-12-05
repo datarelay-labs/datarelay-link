@@ -12,11 +12,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import sys
 
 DEFAULT_PATH = Path.home() / '.config/drlink/e2e-hosts.json'
 ACTIVE = {'server', 'agent', 'native-agent'}
+FULL_ONLY = {'mcp-server'}
 PROTECTED = {'management', 'compatibility-readonly', 'reserved'}
 SAFE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
 PROFILE_ALIASES = {'baseline-linux':'ubuntu-24.04','linux':'ubuntu-24.04','ubuntu':'ubuntu-24.04',
@@ -40,7 +42,13 @@ def validate(data):
         if not isinstance(alias,str) or not SAFE.fullmatch(alias) or alias in seen:
             raise ValueError('invalid or duplicate SSH alias')
         seen.add(alias)
-        if role not in ACTIVE | PROTECTED: raise ValueError('invalid host role: '+alias)
+        if 'test_roles' in row and (not isinstance(row['test_roles'],list) or not row['test_roles'] or
+            any(not isinstance(x,str) or not SAFE.fullmatch(x) for x in row['test_roles'])):
+            raise ValueError('invalid test roles: '+alias)
+        if 'alias_of' in row and (not isinstance(row['alias_of'],str) or not SAFE.fullmatch(row['alias_of']) or
+            row['alias_of']==alias or role not in PROTECTED):
+            raise ValueError('invalid alternate alias: '+alias)
+        if role not in ACTIVE | PROTECTED | FULL_ONLY: raise ValueError('invalid host role: '+alias)
         if role in PROTECTED:
             if row.get('disposable') is not False or not row.get('reason'):
                 raise ValueError('protected host requires disposable=false and reason: '+alias)
@@ -48,18 +56,20 @@ def validate(data):
             continue
         if row.get('disposable') is not True:
             raise ValueError('test host needs explicit disposable assignment: '+alias)
-        if role == 'server':
+        if role in {'server','mcp-server'}:
             if row.get('profile'): raise ValueError('server cannot be an agent profile: '+alias)
             fields=('server_ip','public_hostname','server_purpose')
             if any(k in row for k in fields):
                 if not all(isinstance(row.get(k),str) and row[k] for k in fields):
                     raise ValueError('incomplete server target tuple: '+alias)
-                if row['server_purpose'] != 'functional-performance':
+                if row['server_purpose'] != ('mcp-only' if role=='mcp-server' else 'functional-performance'):
                     raise ValueError('invalid functional server purpose: '+alias)
                 if str(ipaddress.IPv4Address(row['server_ip'])) != row['server_ip']:
                     raise ValueError('invalid server IPv4: '+alias)
                 if not SAFE.fullmatch(row['public_hostname']) or '.' not in row['public_hostname']:
                     raise ValueError('invalid public hostname: '+alias)
+            if role=='mcp-server' and not all(k in row for k in fields):
+                raise ValueError('MCP Server requires explicit owner-assigned target tuple')
             continue
         profile = row.get('profile')
         if not isinstance(profile,str) or not SAFE.fullmatch(profile) or profile in profiles or profile in PROFILE_ALIASES:
@@ -72,9 +82,36 @@ def validate(data):
         if (role == 'agent') != (row['platform_kind']=='linux'):
             raise ValueError('role/platform mismatch: '+alias)
         for key in ('expected_hostname','tunnel_user'):
+            if key=='expected_hostname' and row['platform_kind']=='windows' and row.get(key)=='':
+                # Historical Windows route is explicit; observe current hostname
+                # in the actual scenario, not from an unrelated unit fixture.
+                continue
             if not isinstance(row.get(key),str) or not SAFE.fullmatch(row[key]):
                 raise ValueError('missing or invalid '+key+': '+alias)
+    by_alias={r['ssh_alias']:r for r in data['hosts']}
+    for row in data['hosts']:
+        if 'alias_of' in row and (row['alias_of'] not in by_alias or 'alias_of' in by_alias[row['alias_of']]):
+            raise ValueError('alias_of must refer to canonical inventory row')
     return data
+
+
+def config_aliases(path):
+    # Explicit Host names only. Wildcards/negations are SSH policy, not hosts.
+    names=set()
+    for line in Path(path).read_text().splitlines():
+        tokens=shlex.split(line,comments=True)
+        if tokens and tokens[0].lower()=='host':
+            names.update(a for a in tokens[1:] if not any(c in a for c in '*?!') )
+    return names
+
+
+def role_coverage(data, path):
+    rows={h['ssh_alias']:h for h in data['hosts']} if data else {}
+    aliases=config_aliases(path)
+    return {'configured_alias_count':len(aliases),'mapped_alias_count':len(aliases & rows.keys()),
+            'unmapped':sorted(aliases-rows.keys()),'without_test_roles':sorted(a for a in aliases & rows.keys() if not rows[a].get('test_roles')),
+            'hosts':[rows[a] for a in sorted(aliases & rows.keys())],
+            'readiness':'not-probed'}
 
 
 def load(path=None):
@@ -97,6 +134,8 @@ def assigned(data, roles=ACTIVE):
 
 
 def profile_row(data, name):
+    if name=='aws' and any(h.get('profile')=='amazon-linux-2023-external' for h in assigned(data)):
+        name='amazon-linux-2023-external'
     name=PROFILE_ALIASES.get(name,name)
     for row in assigned(data,{'agent','native-agent'}):
         if row['profile']==name: return row
@@ -140,7 +179,7 @@ def verify_frozen(root, receipt):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target'])
+    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target','coverage'])
     p.add_argument('value',nargs='?'); p.add_argument('--inventory',type=Path)
     p.add_argument('--server-ip'); p.add_argument('--public-hostname')
     args=p.parse_args()
@@ -150,7 +189,7 @@ def main():
         elif args.action=='profiles': print(','.join(matrix_profiles(data)))
         elif args.action=='profile':
             row=profile_row(data,args.value)
-            print('\t'.join(row[k] for k in ('profile','ssh_alias','expected_hostname','tunnel_user','platform_kind')))
+            print('\t'.join(row[k] or '-' for k in ('profile','ssh_alias','expected_hostname','tunnel_user','platform_kind')))
         elif args.action in ('agents','linux-agents'):
             roles={'agent'} if args.action=='linux-agents' else {'agent','native-agent'}
             print('\n'.join(h['ssh_alias'] for h in assigned(data,roles)))
@@ -167,6 +206,10 @@ def main():
                        and h.get('server_ip')==args.server_ip and h.get('public_hostname')==args.public_hostname
                        for h in assigned(data,{'server'})):
                 raise ValueError('functional server target does not match owner-private assignment')
+        elif args.action=='coverage':
+            report=role_coverage(data,Path(args.value) if args.value else Path.home()/'.ssh/config')
+            print(json.dumps(report,indent=2,sort_keys=True))
+            return 2 if report['unmapped'] or report['without_test_roles'] else 0
         elif args.action=='external-source':
             candidates=[h for h in assigned(data,{'agent'}) if h.get('network_scope')=='independent-external']
             if candidates: print(candidates[0]['ssh_alias'])

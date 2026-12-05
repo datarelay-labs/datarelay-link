@@ -18,6 +18,8 @@ import re
 import subprocess
 
 import e2e_host_inventory as host_registry
+import e2e_scenario_lifecycle as lifecycle
+from cli_only_e2e_inventory import criteria_catalog, MIXED, EXCLUDED
 
 REPO = Path(__file__).resolve().parents[1]
 CANONICAL = REPO / "docs/FULL_USER_E2E_SCENARIOS.md"
@@ -96,11 +98,19 @@ def write_inventory(*, root: Path, content: str, repo_head: str,
         "actual_codex_persona_test_completed": False,
     }
     if frozen_hosts is not None:
+        receipt["scenario_lifecycle_required"] = True
         receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     with meta.open("x", encoding="utf-8") as handle:
         os.chmod(meta, 0o600)
         json.dump(receipt, handle, indent=2)
         handle.write("\n")
+    if host_inventory is not None:
+        groups = criteria_catalog(content)
+        # Keep the complete original body authoritative for AI-only/mixed groups.
+        # The extra group explicitly covers all omitted AI/MCP assertions.
+        for sid in set(MIXED) | set(EXCLUDED):
+            groups[sid+".AI"] = "All applicable original AI/MCP assertions"
+        lifecycle.initialize(dest,[r["SCENARIO_ID"] for r in rows],host_inventory,"full",groups)
     return path
 
 

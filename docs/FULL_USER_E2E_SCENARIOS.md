@@ -36,12 +36,10 @@ All mandatory platform-native and previously discovered major regression checks,
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-11-02): LXC/LXD is excluded from Data Relay Link E2E.**
-Do not create, start, require, or retain LXC/LXD containers, images or lab snapshots as test prerequisites.
-Use authorized native Server/Agent hosts for real public-surface E2E. Bounded isolated
-processes and temporary loopback ports may support component/fault-injection evidence,
-but cannot substitute for installed-host Full User E2E or the two exact-HEAD release
-passes. Missing LXC infrastructure must never be recorded as an E2E blocker.
+**Owner execution-environment decision (2026-12-06): configured native hosts only.**
+Use exclusively the existing owner-designated test machines represented by explicit aliases in dev-drlink's `~/.ssh/config` and the private E2E host-role inventory. Docker, Podman, LXC/LXD, other container/sandbox substitutes, nested test hosts and newly provisioned VMs/cloud instances are prohibited as E2E test fixtures. Do not install a container runtime, pull an image, or create a replacement host for E2E. Ordinary native test applications, listeners and load processes on assigned hosts are allowed. The existing KVM guests are the test machines; their hypervisor is management infrastructure, not another product fixture.
+The configured test estate is sufficient for sequential reuse. A busy or previously used host is not a missing host: finish its current scenario, clean the prior test state, reinstall/reset the required native product role when needed, and immediately reuse it for the next applicable scenario. Prefer independent parallel lanes, queue conflicts, and do not demand another VM merely to avoid cleanup. Report a missing platform/capability only after all mapped compatible authorized alternatives and cleanup/reuse options have been exhausted. Actual denied operations must not be bypassed.
+For designated disposable test machines, the owner's standing authorization covers destructive product test lifecycle, reset, purge, reinstall, reboot, and loss of test data. No extra safety sandbox, backup of existing test settings/data, snapshot, rollback plan, restore to the old test configuration, or repeated approval is required for routine preparation/cleanup. Rebuild the next scenario's required state from scratch as needed. Preserve management reachability, unrelated/other-actor resources and immutable evidence. Product backup/restore, rollback, identity preservation and security behavior remain mandatory only where they are actual test assertions; they are not blanket preparation prerequisites.
 
 When the user asks for any of the following without explicitly narrowing scope:
 
@@ -71,6 +69,9 @@ USE_ACTUAL_PUBLIC_DRLINK_CLI=YES
 RETAIN_EVIDENCE=YES
 CURRENT_CONFIGURED_TEST_HOSTS_ONLY=YES
 NEW_TEST_HOST_PROVISIONING_REQUIRED=NO
+CONTAINER_TEST_FIXTURES=FORBIDDEN
+TEST_HOST_REUSE=REQUIRED
+PRE_TEST_BACKUP_OR_SNAPSHOT_REQUIRED=NO
 ACTING_PERSONA_MANUAL_FREE=YES
 MANDATORY_REPEAT_AND_SEQUENCE_PERMUTATION=YES
 FUNCTION_UNDER_LOAD_COLLISION=MANDATORY
@@ -631,6 +632,17 @@ Serialize only operations that intentionally mutate shared global state: policy 
 
 Concurrency contamination is not a product result. Record `INVALIDATED_BY_CONCURRENT_STATE`, allocate fresh namespaced state and rerun that scenario.
 
+### 1.5.1 Complete each started scenario before reusing its resources
+
+**Owner directive (2026-12-06): finish-first, parallel independent lanes.** The unit of scheduling is an original scenario ID with its complete applicable assertions, required repeats, native variants and (Full User only) separate Direct/AI receipts. Never move to an easier ID merely because one command worked. Intermediate progress is `IN_PROGRESS`; unfinished work is resumed, not closed as PARTIAL. Before beginning, assign actual hosts, a unique namespace, required target/traffic fixtures and resource ownership from the frozen per-run inventory. Do not fabricate future host availability.
+
+- Run different scenario IDs concurrently only on nonconflicting resources and namespaced shared Server state. Reserve a Server-exclusive window for Server restart, uninstall, restore/rollback, global policy/allocator changes, shared-runtime disruption, and aggregate load/Soak. Keep deliberately concurrent actors and fault windows **inside** their owning scenario, not as uncontrolled interference between scenarios. Do not serialize independent VM lanes; do not count logical clones as independent external networks.
+- For every started scenario, execute all runnable criteria, negative/recovery cases and mandatory repetitions before closing it. An observed product failure is FAIL (or FAIL_PRECONDITION for the affected dependency); record it and still execute unaffected runnable criteria. Correct self-caused setup, recover the owned target, or rerun after contamination instead of labeling it an environment blocker. Freeze actual failures before source changes and retain exact-candidate attribution.
+- A terminal PARTIAL is permitted only when some required criteria passed and a remaining criterion has a demonstrated concrete environment/tool/management/platform dependency that cannot currently be resolved within scope. Record the attempted operation, actual target, exact error, affected criteria and recovery attempted or reason unavailable. Never use PARTIAL for deferred runnable steps, missing bookkeeping, arbitrary time budget, an unfinished actor, optional unselected profile or absent numeric SLO. If no applicable criterion can run, report the attributable BLOCKED result, not PARTIAL. A known product assertion failure remains FAIL, not PARTIAL.
+- Before releasing the scenario's resources, stop and verify termination of owned processes/load/temporary target services, remove owned temporary publications/objects/files as applicable, clear disposable test configuration/policy/hostname/proxy/ports and recreate the next scenario's required baseline; preserve or restore previous values only when the current product assertion or management/another active lane explicitly requires it, and prove the next scenario's required state with the relevant public CLI/traffic observation. Preserve fixtures intentionally shared by an in-flight lane with explicit ownership and baseline receipts; no blanket uninstall between ordinary scenarios. Keep SSH, hypervisor, management routes, other actors and historical evidence intact. Record cleanup receipt even when no resources were created. Cleanup failure is not PASS: quarantine only affected resources until verified recovery, and continue independent lanes.
+- For new runs with a frozen host registry, use `tools/e2e_scenario_lifecycle.py begin` to reserve actual aliases and a unique namespace, `status` to resume active work, and `finish-full` with cleanup and distinct structured Direct/AI criterion disposition receipts. Each receipt includes scenario_id, role (direct/ai), and every applicable original criterion with id, result, actual evidence path and reason for non-PASS. This is auditor-side coordination only; it cannot replace real independent persona receipts or the existing final acceptance validator. `recover` records verified cleanup of an affected resource before reuse. All actors in a run use the same persistent private RUN_ID; independent runs must also respect existing owners. No new global LAB_GO, mandatory snapshot, or blanket connectivity preflight is introduced.
+
+
 ## 1.6 Final completion gate
 
 A User E2E run is not complete merely because the happy path worked. Before the final result, account for all role scenarios, command inventory rows, AI parity rows, negative/failure functional cases, platform cases, performance cases, and under-load functional cases.
@@ -982,9 +994,7 @@ not part of that authorization.
    BLOCKED and continue independently clean and authorized test lanes.
    Test-host disposability alone cannot override a security-tool denial.
 
-No new VM certification, extra snapshot, snapshot-restore or extra host
-requirement is created by this authorization. Existing operation-specific
-rollback/backup requirements for scenarios that actually test restore remain.
+No new VM certification, preparation backup, snapshot, snapshot-restore, old-state rollback or additional host is required. Clean disposable hosts and reuse them. Backup/restore and rollback are required only as product behavior under their own scenarios.
 The owner’s current two-Server split routes only MCP-specific criteria to MCP_SERVER; **all other** tests, including general DNS/public-hostname checks, normal installation and long Soak, use FUNCTION_PERFORMANCE_SERVER. Apply cleanup only after confirming the assigned host is authorized and disposable; MCP candidate assignment alone does not authorize destroying an existing service.
 
 Before a host begins its dependent FULL_USER_E2E product workflow, prepare that participating host so results cannot be contaminated by a previous run. **Historical product state, stale test services, cached endpoints, prior enrollment state, leftover load generators, or old temporary artifacts must never be accepted as the starting state of a new Full User E2E.**
@@ -2660,7 +2670,7 @@ Verify:
 - reboot after upgrade succeeds;
 - real Remote Access and Internet Access traffic succeeds after upgrade.
 
-If only an empty prior-stable install can be staged, the maximum disposition is `PARTIAL` with `PRIOR_STABLE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
+If only an empty prior-stable install is initially staged, create meaningful non-empty state on the assigned reusable test host and continue. If an actual dependency prevents staging, record the affected criterion BLOCKED with evidence; PARTIAL requires completed criteria plus that concrete blocker, not merely an empty fixture. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
 
@@ -3932,9 +3942,10 @@ Record the exact ChatGPT/Plugin environment and date. If the real ChatGPT surfac
 
 # 16. Evidence and result rules
 
-Every scenario result must be one of:
+Every scenario result must be one of (IN_PROGRESS is a nonterminal checkpoint):
 
 ~~~text
+IN_PROGRESS
 PASS
 FAIL
 PARTIAL
@@ -3954,7 +3965,7 @@ Rules:
 - BLOCKED_TOOLING means the test executor/tooling could not perform the real user action; it is not PASS and must block aggregate FULL_USER_E2E PASS for a mandatory applicable scenario.
 - NOT_APPLICABLE requires an explicit product/platform reason.
 - NOT_RUN_BY_SCOPE is allowed only for an explicitly narrowed request.
-- A FULL_USER_E2E aggregate PASS is invalid if any mandatory applicable scenario is FAIL, PARTIAL, FAIL_PRECONDITION, BLOCKED_ENVIRONMENT, BLOCKED_TOOLING, BLOCKED_MANAGEMENT_PATH, INVALIDATED_BY_CONCURRENT_STATE, or NOT_RUN. `INVALIDATED_BY_CONCURRENT_STATE` must be rerun from isolated/namespaced state before final completion.
+- A FULL_USER_E2E aggregate PASS is invalid if any mandatory applicable scenario is FAIL, PARTIAL, FAIL_PRECONDITION, BLOCKED_ENVIRONMENT, BLOCKED_TOOLING, BLOCKED_MANAGEMENT_PATH, INVALIDATED_BY_CONCURRENT_STATE, or NOT_RUN/IN_PROGRESS. `INVALIDATED_BY_CONCURRENT_STATE` must be rerun from isolated/namespaced state before final completion.
 - A numeric performance PASS is invalid when no approved numeric performance profile/SLO is defined; use MEASURED_NOT_QUALIFIED for the numeric qualification while still reporting functional load-test results.
 - A release PASS additionally follows all exact-HEAD and double-pass requirements in docs/RELEASE_VALIDATION.md.
 
@@ -4228,7 +4239,7 @@ A clean `FULL_USER_E2E=PASS` also requires no unresolved product defect or actio
 **intermediate scenario-results.tsv** throughout the run. As soon as a real
 scenario or role step is complete, record its observed status and evidence;
 do not leave completed work marked NOT_RUN until the final auditor pass.
-An unfinished/missing AI mirror stays PARTIAL/NOT_RUN/BLOCKED: **do not claim PASS without verified evidence**. Preserve separate actual Direct/AI
+An unfinished runnable AI mirror stays IN_PROGRESS; an actual dependency failure is BLOCKED and a terminal mixed result may be PARTIAL: **do not claim PASS without verified evidence**. Preserve separate actual Direct/AI
 logs and exact Source HEAD, and commit each private ledger update atomically.
 A local checkpoint is neither product PASS nor a GitHub Issue report; only
 the frozen final audit produces a release-gate verdict. Do not wait for every

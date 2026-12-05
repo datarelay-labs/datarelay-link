@@ -2,7 +2,7 @@
 
 These stable tracking groups cover all 100 original IDs. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
 
-Use the owner-configured test host inventory and actual product actions; no standalone connection checks. Reuse compatible same-run evidence across groups. Historical evidence can prioritize retests but cannot qualify a changed HEAD.
+Use the owner-configured test host inventory and actual product actions; no standalone connection checks. Reuse compatible same-run evidence across groups. Historical evidence can prioritize retests but cannot qualify a changed HEAD. Record every runnable group before closing the parent. In a new registry-bound run, group PARTIAL is not terminal: record actual PASS, FAIL or a demonstrated BLOCKED_* dependency with evidence; retain completed substeps in the receipt. A parent PARTIAL is allowed only for a mixture of passed and demonstrably blocked groups without an observed product failure. Record verified cleanup and release the scenario lease before reusing its resources.
 
 | Criterion ID | Coverage group |
 |---|---|
