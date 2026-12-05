@@ -1445,9 +1445,9 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
         if "public_hostname" in desired:
             if not public_hostname_present:
                 raise MgmtSyncError("Managed Remote Service hostname is missing from the Agent publication.")
-            from frp_hostname import normalize_public_hostname
+            from frp_hostname import normalize_stored_public_hostname
             try:
-                request_hostname = normalize_public_hostname(public_hostname)
+                request_hostname = normalize_stored_public_hostname(public_hostname)
             except ValueError as exc:
                 raise MgmtSyncError("Managed Remote Service hostname is invalid.") from exc
             if request_hostname != desired["public_hostname"]:
@@ -1656,13 +1656,20 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
             (client["id"], name),
         ).fetchone()
-        from frp_hostname import normalize_public_hostname
+        from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
         hostname_input = (
             body.get("public_hostname") if "public_hostname" in body
             else (existing["public_hostname"] if existing is not None else None)
         )
         try:
-            desired_hostname = normalize_public_hostname(hostname_input)
+            stored_hostname = normalize_stored_public_hostname(
+                existing["public_hostname"] if existing is not None else None
+            )
+            candidate = normalize_stored_public_hostname(hostname_input)
+            if candidate == stored_hostname:
+                desired_hostname = stored_hostname
+            else:
+                desired_hostname = normalize_public_hostname(hostname_input)
         except ValueError as exc:
             raise MgmtSyncError(str(exc)) from exc
         endpoint_port = None

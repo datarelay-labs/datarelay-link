@@ -6385,6 +6385,13 @@ frp_client_apply_upgrade() {
   # shellcheck disable=SC2064
   trap '_frp_client_upgrade_release_lock' RETURN
 
+  if [[ -f "$source/tools/frp_hostname_preflight.py" ]]; then
+    if ! python3 "$source/tools/frp_hostname_preflight.py" \
+      --db "$(frp_client_path /var/lib/drlink/drlink.db)"; then
+      echo "HOSTNAME_POLICY_PREFLIGHT=WARNING preflight failed; existing rows preserved" >&2
+    fi
+  fi
+
   local kind="${_FRP_CLIENT_UPDATE_KIND:-bundle}"
   local candidate_meta candidate_channel="unknown" candidate_ref="unknown"
   local candidate_head=""

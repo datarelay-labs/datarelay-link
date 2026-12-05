@@ -340,6 +340,15 @@ def _normalize_public_hostname(value: Optional[str]) -> Optional[str]:
         raise ControlPlaneError(str(exc)) from exc
 
 
+def _normalize_stored_public_hostname(value: Optional[str]) -> Optional[str]:
+    """Validate persisted/server-returned hostname syntax without new-input policy."""
+    try:
+        from frp_hostname import normalize_stored_public_hostname
+        return normalize_stored_public_hostname(value)
+    except ValueError as exc:
+        raise ControlPlaneError(str(exc)) from exc
+
+
 def display_position(position: int) -> int:
     if position >= POSITION_STEP and position % 100 == 0:
         return position // 100
@@ -3049,11 +3058,17 @@ class ControlPlane:
             en = existing["enabled"] if existing and enabled is None else (1 if enabled else 0 if enabled is not None else 1)
             preset = from_preset or (existing["preset_name"] if existing else None)
             rport = public_port if public_port is not None else (existing["public_port"] if existing else None)
-            hostname = (
-                _normalize_public_hostname(public_hostname)
-                if public_hostname is not None
-                else (existing["public_hostname"] if existing else None)
-            )
+            if public_hostname is None:
+                hostname = _normalize_stored_public_hostname(
+                    existing["public_hostname"] if existing else None
+                )
+            else:
+                candidate = _normalize_stored_public_hostname(public_hostname)
+                old_hostname = _normalize_stored_public_hostname(
+                    existing["public_hostname"] if existing else None
+                )
+                hostname = (old_hostname if candidate == old_hostname
+                            else _normalize_public_hostname(public_hostname))
             if hostname:
                 control_names = set()
                 config_path = Path(self.root or "/") / "etc/drlink/config.json"
@@ -3113,12 +3128,23 @@ class ControlPlane:
             if rport is None:
                 rport = self._allocate_port(client["id"], name)
             if existing:
-                self.conn.execute(
-                    "UPDATE published_services SET service_type = ?, target_mode = ?, target_host = ?, "
-                    "target_port = ?, public_port = ?, public_hostname = ?, enabled = ?, released = 0, row_version = row_version + 1, "
-                    "updated_at = ? WHERE id = ?",
-                    (stype, mode, host, port, rport, hostname, int(bool(en)), now, existing["id"]),
+                unchanged = (
+                    existing["service_type"] == stype
+                    and existing["target_mode"] == mode
+                    and existing["target_host"] == host
+                    and int(existing["target_port"]) == port
+                    and int(existing["public_port"] or 0) == int(rport)
+                    and existing["public_hostname"] == hostname
+                    and int(existing["enabled"]) == int(bool(en))
+                    and int(existing["released"]) == 0
                 )
+                if not unchanged:
+                    self.conn.execute(
+                        "UPDATE published_services SET service_type = ?, target_mode = ?, target_host = ?, "
+                        "target_port = ?, public_port = ?, public_hostname = ?, enabled = ?, released = 0, row_version = row_version + 1, "
+                        "updated_at = ? WHERE id = ?",
+                        (stype, mode, host, port, rport, hostname, int(bool(en)), now, existing["id"]),
+                    )
                 sid = existing["id"]
             else:
                 sid = _new_id("svc")

@@ -8657,12 +8657,15 @@ def set_remote_service_agent(
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
-    from frp_hostname import normalize_public_hostname
+    from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
     try:
-        desired_hostname = normalize_public_hostname(
-            public_hostname if public_hostname is not None
-            else (existing["public_hostname"] if existing else None)
+        old_hostname = normalize_stored_public_hostname(
+            existing["public_hostname"] if existing else None
         )
+        hostname_input = (public_hostname if public_hostname is not None else old_hostname)
+        candidate = normalize_stored_public_hostname(hostname_input)
+        desired_hostname = (old_hostname if candidate == old_hostname
+                            else normalize_public_hostname(hostname_input))
     except ValueError as exc:
         raise ControlPlaneError(str(exc)) from exc
     if reconcile_existing and (existing is None or int(existing["delete_pending"] or 0)):
@@ -9059,7 +9062,7 @@ def set_remote_service_agent(
                 endpoint_host = remote.get("endpoint_host") or endpoint_host
                 if "public_hostname" in remote:
                     try:
-                        desired_hostname = normalize_public_hostname(remote.get("public_hostname"))
+                        desired_hostname = normalize_stored_public_hostname(remote.get("public_hostname"))
                     except ValueError as exc:
                         raise ControlPlaneError(
                             "Server returned an invalid Remote Service hostname."

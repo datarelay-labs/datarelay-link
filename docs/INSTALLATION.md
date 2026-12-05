@@ -80,6 +80,14 @@ If installation allows a domain to be selected as the product public identity, t
 
 Changing a friendly Remote Service hostname alias must not silently change management identity.
 
+New or changed aliases must be fully qualified DNS names. `localhost`, `.localhost`,
+`.local`, `.test`, `.invalid`, and `.onion` names are rejected. `.internal` names
+are accepted for private DNS when the operator provides matching DNS and a TLS
+certificate covering the name. Existing stored aliases are preserved during
+unchanged synchronization even if they use a suffix that new input now rejects.
+Upgrade preflight reports legacy `.local` and localhost rows for operator review;
+it does not rewrite or delete them.
+
 An HTTPS Remote Service hostname is a separate browser origin; keep the
 hostname unique and configure operator-owned DNS and a matching certificate on
 the service backend. In `single443` deployment, shared-443 routing is disabled

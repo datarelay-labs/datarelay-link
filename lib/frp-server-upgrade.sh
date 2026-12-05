@@ -1601,6 +1601,12 @@ frp_server_apply_project_upgrade() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
+  if [[ -f "$source/tools/frp_hostname_preflight.py" ]]; then
+    if ! python3 "$source/tools/frp_hostname_preflight.py" \
+      --db "$(frp_server_fs /var/lib/drlink/drlink.db)"; then
+      echo "HOSTNAME_POLICY_PREFLIGHT=WARNING preflight failed; existing rows preserved" >&2
+    fi
+  fi
   # Read-only update checks must not migrate live paths or make symlinks.
   if [[ "$check_only" == "1" ]] &&
       [[ ! -f "$(frp_server_fs /etc/drlink/config.json)" ]] &&

@@ -6,8 +6,8 @@ import re
 from typing import Optional
 
 
-def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
-    """Return a canonical lowercase IDNA FQDN, or ``None`` when cleared.
+def normalize_stored_public_hostname(value: Optional[str]) -> Optional[str]:
+    """Canonicalize a stored/server-owned FQDN without reapplying new-input policy.
 
     The value is a DNS name only: URLs, ports, wildcards and IP literals are
     rejected. DNS and TLS certificates remain operator-managed.
@@ -34,8 +34,18 @@ def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
         for label in labels
     ):
         raise ValueError("public hostname must be a valid DNS name")
+    return host
+
+
+def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
+    """Validate a new/changed operator hostname and return its canonical value."""
+    host = normalize_stored_public_hostname(value)
+    if host is None:
+        return None
     reserved = {"localhost", "localdomain"}
-    reserved_suffixes = ("localhost", "local", "internal", "test", "invalid", "onion")
+    # `.internal` is supported for private DNS when the operator supplies a
+    # matching certificate. `.local` and localhost remain unsafe defaults.
+    reserved_suffixes = ("localhost", "local", "test", "invalid", "onion")
     if host in reserved or any(host == suffix or host.endswith("." + suffix) for suffix in reserved_suffixes):
-        raise ValueError("public hostname uses a reserved or internal DNS suffix")
+        raise ValueError("public hostname uses a reserved DNS suffix")
     return host

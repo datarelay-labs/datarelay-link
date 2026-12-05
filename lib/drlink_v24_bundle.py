@@ -426,10 +426,10 @@ def _validate_remote_service_item(item: dict) -> dict:
     if not isinstance(svc, str) or not svc.strip():
         _bundle_error("Remote Service '%s' is missing required field 'service'." % name)
     if "publicHostname" in item:
-        from frp_hostname import normalize_public_hostname
+        from frp_hostname import normalize_stored_public_hostname
         try:
             item = dict(item)
-            item["publicHostname"] = normalize_public_hostname(item["publicHostname"])
+            item["publicHostname"] = normalize_stored_public_hostname(item["publicHostname"])
         except (TypeError, ValueError) as exc:
             _bundle_error("Remote Service '%s': %s" % (name, exc))
     out = {
@@ -1819,6 +1819,17 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
                 if same:
                     changes.append({"op": "NO_CHANGE", "kind": "remote-service", "name": name})
                     continue
+            if "publicHostname" in item:
+                from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
+                try:
+                    previous = normalize_stored_public_hostname(
+                        existing["public_hostname"] if existing is not None else None
+                    )
+                    candidate = normalize_stored_public_hostname(item["publicHostname"])
+                    if candidate != previous:
+                        normalize_public_hostname(item["publicHostname"])
+                except (TypeError, ValueError) as exc:
+                    _bundle_error("Remote Service '%s': %s" % (name, exc))
             changes.append({"op": "SET", "kind": "remote-service", "name": name, "item": item})
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]

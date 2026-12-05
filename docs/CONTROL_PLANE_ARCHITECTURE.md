@@ -393,7 +393,12 @@ termination. DNS and the service's certificate remain operator-managed, and
 the backend continues to receive the original TLS stream. Hostname-only
 publication avoids browser cookie collisions between services on different
 ports of one hostname when applications accept their assigned host. Applications
-that set parent-domain cookies or redirect to a fixed origin still need their
+New or changed aliases reject `localhost`, `.localhost`, `.local`, `.test`,
+`.invalid`, and `.onion`. Private `.internal` names are accepted when operator
+DNS resolves them and the service certificate covers the name. Unchanged stored
+aliases are preserved during synchronization; upgrade preflight warns about
+legacy localhost and `.local` rows without modifying them. Applications that
+set parent-domain cookies or redirect to a fixed origin still need their
 own base-URL configuration. In `single443` mode, shared-443 routing is disabled by default and requires
 `remote_service_sni_enabled: true` in the server config. It requires a DNS
 control hostname. When enabled, the frontend routes the assigned hostname on

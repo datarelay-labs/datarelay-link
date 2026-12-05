@@ -6,6 +6,8 @@ import os
 import contextlib
 import io
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -82,7 +84,8 @@ class HsiServiceHostnames(unittest.TestCase):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.write_text(json.dumps({"role": "server", "public_host": "BÜCHER.Example."}))
         before = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
-        for index, value in enumerate(("XN--BCHER-KVA.EXAMPLE.", "localhost", "api.localhost", "api.internal")):
+        for index, value in enumerate(("XN--BCHER-KVA.EXAMPLE.", "localhost", "api.localhost",
+                                       "api.local", "api.test", "api.invalid", "api.onion")):
             with self.subTest(value=value):
                 with self.assertRaises(ControlPlaneError):
                     self._service(OWNER_A, "blocked-" + str(index), public_hostname=value)
@@ -94,6 +97,67 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(
             self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0], before
         )
+
+    def test_internal_hostname_supported_and_existing_local_rows_remain_usable(self):
+        self._service(OWNER_A, "private", public_hostname="console.internal")
+        row = self.plane.conn.execute(
+            "SELECT id, row_version FROM published_services WHERE name='private'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self._service(OWNER_A, "legacy")
+        self.plane.conn.execute(
+            "UPDATE published_services SET public_hostname='legacy.local' WHERE name='legacy'"
+        )
+        before = self.plane.conn.execute(
+            "SELECT id, row_version, public_hostname FROM published_services WHERE name='legacy'"
+        ).fetchone()
+        self._service(OWNER_A, "legacy")
+        after = self.plane.conn.execute(
+            "SELECT id, row_version, public_hostname FROM published_services WHERE name='legacy'"
+        ).fetchone()
+        self.assertEqual(tuple(after), tuple(before))
+        self.assertEqual(self.plane.conn.execute(
+            "SELECT COUNT(*) FROM published_services WHERE public_hostname='legacy.local'"
+        ).fetchone()[0], 1)
+
+    def test_agent_bundle_can_replay_legacy_local_row_but_new_local_is_denied(self):
+        v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services(name,destination,service_object,enabled,public_hostname,updated_at) "
+            "VALUES('legacy','this-host','ssh',1,'legacy.local','2026-01-01T00:00:00Z')"
+        )
+        saved = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: legacy
+      destination: this-host
+      service: ssh
+      enabled: true
+      publicHostname: legacy.local
+"""
+        plan = prepare_v24_plan(self.plane, saved, role="agent")
+        self.assertTrue(plan.no_change)
+        new = saved.replace("name: legacy", "name: fresh").replace("legacy.local", "fresh.local")
+        with self.assertRaisesRegex(BundleError, "reserved DNS suffix"):
+            prepare_v24_plan(self.plane, new, role="agent")
+
+    def test_upgrade_hostname_preflight_is_read_only_and_reports_legacy_rows(self):
+        db = Path(self.tmp, "legacy.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE published_services (public_hostname TEXT)")
+        conn.execute("INSERT INTO published_services VALUES ('api.local')")
+        conn.execute("INSERT INTO published_services VALUES ('localhost')")
+        conn.execute("INSERT INTO published_services VALUES ('service.example')")
+        conn.commit()
+        conn.close()
+        before = db.stat().st_mtime_ns
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/frp_hostname_preflight.py"), "--db", str(db)],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn("WARNING legacy_local_rows=2", result.stdout)
+        self.assertIn("rows preserved", result.stdout)
+        self.assertEqual(db.stat().st_mtime_ns, before)
 
     def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
         module = Path(self.tmp, "ngx_stream_module.so")
