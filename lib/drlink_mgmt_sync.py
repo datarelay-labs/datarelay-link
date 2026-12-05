@@ -1828,6 +1828,17 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         )
     except Exception:
         endpoint_host = os.environ.get("DRLINK_HOST") or endpoint_host
+    # A hostname belongs to this Remote Service, unlike the shared Server
+    # access alias. Returning it as the endpoint host lets the Agent persist
+    # and display the assigned origin while preserving the same FRP port and
+    # end-to-end TLS stream. Legacy publications retain the shared host.
+    service_host = plane.conn.execute(
+        "SELECT public_hostname FROM published_services "
+        "WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+        (client["id"], name),
+    ).fetchone()
+    if service_host and service_host["public_hostname"]:
+        endpoint_host = str(service_host["public_hostname"])
     return {
         "name": name,
         "destination": destination,

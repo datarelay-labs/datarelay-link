@@ -189,6 +189,16 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         self.assertEqual(again["status"], "DEGRADED")
         self.assertEqual(self._max_rev(), rev)
 
+    def test_server_assigned_hostname_is_returned_as_the_agent_endpoint_host(self):
+        first = self._upsert()
+        self.assertEqual(first["status"], "HEALTHY")
+        self.plane.set_published_service(
+            OWNER, "svc-db", public_hostname="db-access.example.com"
+        )
+        refreshed = self._upsert()
+        self.assertEqual(refreshed["endpoint_host"], "db-access.example.com")
+        self.assertEqual(refreshed["endpoint_port"], first["endpoint_port"])
+
 
 if __name__ == "__main__":
     unittest.main()
