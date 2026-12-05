@@ -784,3 +784,18 @@ Candidate: `c0212753925d401ddd22088dcd53c486eca3a08d` (PR #339; branch/origin al
 - A1–A15, MHJ-0..5, HSI-0..4, PKG-0..5, N-002/N-003/N-006 reviews, H-1/H-2/H-5, P-1/P-4/P-5 terminal acceptance, and all 244 behavioral proof rows remain OPEN/PARTIAL as specified in their row dispositions above.
 - ChatGPT/Claude authenticated public-surface E2E, native Apple Silicon runtime, exhaustive HSI host-mode/cookie acceptance, and terminal package qualification remain separate open receipts; no local fixture or platform matrix is substituted for those gates.
 - F-013 remains `BLOCKED_PLATFORM_POLICY`; no policy bypass, merge, deployment, stable publication, or release is claimed.
+
+## Phase 39 — fresh full-suite confirmation and integrity closure finding (2026-12-05)
+
+- Exact test candidate: `c5cf0b4abf2257bea0bab4c5cc0be78c952a5796`. `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash tests/run-all.sh` used the owner-approved isolated loopback fixture scope. It progressed through the prior UX-02 failure point: `tests/test-v24-ux02-remote-service-wizard.py` completed 7/7 after Phase 38's current-contract fixture answer. The run passed its recorded CLI, enrollment, MCP/OAuth, update/rollback, install/uninstall, bundle, documentation, SBOM, and release-governance groups; it exited 1 at the terminal `RELEASE_CHAIN_CONVERGES` check with `SHA256SUMS stale on a clean tree`.
+- Root cause: `scripts/verify-sha256sums.sh` hashes all tracked files except derived metadata. Phase 38 changed both this ledger and `tests/test-v24-ux02-remote-service-wizard.py`, but did not yet regenerate `SHA256SUMS` and the derived release artifact closure. Exact local reproduction: `./scripts/verify-sha256sums.sh` → exit 1; its diff identified only the ledger and UX-02 fixture hashes as stale. This is a required integrity closure, not a product runtime defect.
+- Scope boundary and outcome: the c5cf0b4a full runner is PARTIAL, not PASS. The test-fix regression is GREEN 7/7; the next authorized coherent batch is update SHA256SUMS, regenerate/verify the derived release artifacts, commit/push that closure, then obtain exact-HEAD CI and a fresh full-run confirmation on the closure HEAD. The prior candidate `a65348b3` run remains PARTIAL at UX-02 and is not substituted.
+- Exact-head GitHub CI for c5cf0b4a: Engineering System run `47548897910` SUCCESS; Windows `47548897547` SUCCESS; macOS `47548897635` SUCCESS; lint/Fast deterministic PR `47548897621` FAILURE at `SHA256SUMS_STALE` during derived-artifact closure; P0 bundle synchronization `47548897662` SKIPPED_BY_POLICY. No failed job was retried before repairing the tree.
+- Explicit non-PASS receipts from the runner: ChatGPT and Claude external UI E2E `NOT_RUN`; native Apple Silicon runtime skipped; governed `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. The suite also reported two skip groups (23 tests, 2 skipped; and 6 tests, 3 skipped); skips are not PASS evidence.
+
+### Exact residual IDs after Phase 39
+
+- SHA256SUMS and derived-artifact closure on all tracked Phase 38–39 edits; exact-HEAD GitHub CI after closure; fresh full non-Docker runner after closure remain OPEN.
+- A1–A15, MHJ-0..5, HSI-0..4, PKG-0..5, N-002/N-003/N-006 reviews, H-1/H-2/H-5, P-1/P-4/P-5 terminal acceptance, and all 244 behavioral proof rows remain OPEN/PARTIAL according to their current evidence rows.
+- ChatGPT/Claude authenticated public-surface E2E, native Apple Silicon runtime, exhaustive HSI host-mode/cookie acceptance, terminal package qualification and one-final-HEAD retro replay remain open; fixture evidence does not substitute for those gates.
+- F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow bypass, merge, deployment, stable publication, or release is claimed.
