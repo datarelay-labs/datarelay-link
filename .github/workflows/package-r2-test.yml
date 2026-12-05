@@ -5,6 +5,8 @@ on:
     branches: [feat/structural-hardening-product-wide-20261204]
     paths:
       - '.github/workflows/package-r2-test.yml'
+      - 'SHA256SUMS'
+      - 'release-manifest.json'
       - 'lib/drlink_package_distribution.py'
       - 'lib/frp_zero_touch.py'
       - 'tools/package-manifest.py'

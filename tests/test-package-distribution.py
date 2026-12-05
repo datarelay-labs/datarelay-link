@@ -135,6 +135,12 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertIn("Windows PowerShell 5.1 R2 bootstrap help failed", workflow)
         self.assertIn("PowerShell 7 R2 bootstrap help failed", workflow)
 
+    def test_r2_workflow_retests_checksum_and_release_manifest_changes(self):
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        trigger_paths = workflow.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
+        self.assertIn("- 'SHA256SUMS'", trigger_paths)
+        self.assertIn("- 'release-manifest.json'", trigger_paths)
+
     def test_download_verifies_tls_manifest_hash_size_and_content(self):
         dest = self.root / "downloaded.bin"
         result = pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,
