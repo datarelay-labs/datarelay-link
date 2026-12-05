@@ -262,6 +262,28 @@ class HsiServiceHostnames(unittest.TestCase):
                     {"remote_service_idle_timeout_seconds": value}
                 )
 
+    def test_shared443_idle_timeout_is_shared_by_control_and_service_stream_routes(self):
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        rendered = frp_frontend.render_nginx_conf(
+            public_host="control.example.test",
+            frontend_port=443,
+            allocator_listen_port=6099,
+            control_listen_port=7000,
+            ca_cert="/etc/drlink/pki/ca.crt",
+            server_cert="/etc/drlink/pki/server.crt",
+            server_key="/etc/drlink/pki/server.key",
+            service_sni_routes={"alpha.example.test": 6013},
+            stream_module_path=str(module),
+            service_idle_timeout_seconds=60,
+        )
+        stream = rendered.split("stream {", 1)[1]
+        self.assertIn("alpha.example.test 127.0.0.1:6013;", stream)
+        self.assertIn("control.example.test 127.0.0.1:6443;", stream)
+        # One proxy_timeout applies to every upstream in this shared TCP stream,
+        # including the Control TLS frontend and passthrough service routes.
+        self.assertEqual(stream.count("proxy_timeout 60s;"), 1)
+
     def test_frontend_refresh_uses_configured_service_idle_timeout(self):
         self._service(OWNER_A, "portal", public_hostname="portal.example.com")
         config = Path(self.tmp, "etc/drlink/config.json")

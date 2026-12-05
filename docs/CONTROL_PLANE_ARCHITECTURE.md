@@ -409,7 +409,13 @@ opaque to the frontend on service routes, each service application must reject
 an HTTP Host that does not match its TLS authority when its own security model
 requires strict binding. The control hostnames terminate on the existing
 private/public TLS frontend and their HTTP Host must match TLS SNI. Unknown or
-absent SNI has no upstream and closes. The
+absent SNI has no upstream and closes. The configured Control/MCP hostname
+must match a certificate SAN or CN exactly; wildcard certificates are not
+supported for that hostname. This constraint applies to the Control/MCP
+certificate validation path. Service certificates remain backend-managed and
+are passed through unchanged. The shared stream idle timeout applies equally
+to the Control TLS upstream and Remote Service passthrough upstreams; active
+traffic resets the configured interval for both. The
 existing hostname-plus-allocated-port endpoint continues to work. In `direct`
 mode, only the hostname-plus-port endpoint is available.
 

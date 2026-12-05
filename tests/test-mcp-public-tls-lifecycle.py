@@ -676,6 +676,13 @@ class McpTlsLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.failure_class, "HOSTNAME_MISMATCH")
 
+        wildcard_cert, wildcard_key = _synth_leaf("*.example.test")
+        with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+            mcp_tls.validate_cert_key_pair(
+                wildcard_cert, wildcard_key, hostname=host, require_chain=False
+            )
+        self.assertEqual(ctx.exception.failure_class, "HOSTNAME_MISMATCH")
+
         # expired
         exp_cert, exp_key = _synth_leaf(host, expired=True)
         ec = Path(self.tmp) / "exp.crt"

@@ -110,6 +110,10 @@ port. Unknown or absent SNI is closed without plaintext fallback. Applications
 that deliberately set a parent-domain cookie still share that cookie across
 sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
+For the Control/MCP TLS frontend, the certificate SAN or CN must match the
+configured Control hostname exactly; wildcard certificates are not supported
+for this certificate-validation path. Remote Service certificates are owned by
+their backends and pass through unchanged.
 Shared-443 stream connections, including Control connections, use the same
 3,600-second idle timeout by default;
 operators may set `remote_service_idle_timeout_seconds` in server
