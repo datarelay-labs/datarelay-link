@@ -60,8 +60,13 @@ def active_process_refs(paths: list[str]) -> dict[str, list[int]] | None:
             pid = int(p.name)
             cwd = os.readlink(p / "cwd")
             cmdline = (p / "cmdline").read_bytes()[:16384].replace(b"\0", b" ")
-        except (OSError, PermissionError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        except OSError:
+            # A process that disappeared is a benign /proc race; an entry we
+            # could not inspect makes the entire scan incomplete. Returning an
+            # empty reference list here could mislabel a live worktree as idle.
+            return None
         for path in paths:
             if cwd == path or cwd.startswith(path + os.sep) or os.fsencode(path) in cmdline:
                 hits[path].add(pid)
