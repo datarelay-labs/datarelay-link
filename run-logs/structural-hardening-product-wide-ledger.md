@@ -460,3 +460,15 @@ CI follow-up for source/test HEAD `b297512eee4852febdcc1d81a5a207443a74d2be`: li
 - Exact candidate: `757bff7dd61d4c56c49f5f4847bd942b4f0cb000`.
 - `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py` -> PASS, 37/37 in 72.786s. Includes `test_public_import_and_purge_converge_live_frontend_sni`; `/usr/sbin/nginx` was found and used by the isolated loopback fixture. No host nginx service/config was touched.
 - First default-sandbox attempt completed 37 cases but had 3 setup errors because `socket.socket()` was denied before assertions. The identical corrected-PATH command was rerun through the ordinary scoped loopback approval and passed. This is not classified as missing nginx or as NOT_RUN.
+
+## Phase 11 full-suite defect closure (2026-12-05)
+
+Candidate at discovery: `0f322b825fda7778d4cdde83355ca1dffc5e2d12`. The initial `bash tests/run-all.sh` stopped at `tests/test-egress-port-architecture.sh`; a subsequent diagnostic tail was run without fail-fast and emitted `RUN_ALL=PASS` despite a restore suite failure. That tail is not accepted as a full-suite PASS.
+
+| Finding | Domain | Disposition | Invariant | RED → GREEN evidence | Commit | Actual evidence |
+|---|---|---|---|---|---|---|
+| F-008 | `tests/test-egress-port-architecture.sh` / repository scanner scope | FIXED | Product architecture scan excludes only the repository's pinned `.venv` third-party dependency tree, while retaining product source checks | RED: full run stopped on vendored `pip/_vendor/chardet/jisfreq.py` containing `6080`; GREEN: `bash tests/test-egress-port-architecture.sh` PASS | `8d911373` | Test-harness false positive, not a product source exception. |
+| F-009 | `lib/frp-server-upgrade.sh` / restart closure | FIXED | Every runtime helper imported transitively by each FRP role is included in that role's restart closure | RED: `tests/test-upgrade-restart-closure.py` reported five failures because `drlink_agent_jobs.py` was absent from four role helper lists; GREEN: focused suite PASS 8/8 | `8d911373` | Added shared helper to allocator, access, egress and MCP Bridge arrays. |
+| F-010 | `ControlPlane.reconcile_ai_jobs_after_disaster_recovery` / restore transitions | FIXED | Disaster-recovery terminalization owns a transaction for all state transitions and rolls back atomically on failure | RED: `UnifiedDisasterRecoveryTests.test_07_ai_nonterminal_reconciled` failed with `State transition requires a caller-owned write transaction`; GREEN: targeted case PASS and full file PASS 11/11 | `8d911373` | Reconciliation now uses a reentrant `ControlPlane.batch()` around schema preparation and all job transitions. |
+
+Adjacent restore, restart-closure, egress-architecture and strict-structure focused validations are being recorded in the phase report. The fail-fast full suite must be rerun on the final implementation candidate before final qualification. The non-fail-fast diagnostic tail is only per-command evidence and cannot establish suite completion.
