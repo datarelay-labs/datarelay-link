@@ -80,6 +80,8 @@ jobs:
           fetch-depth: 0
       - name: Verify repeated hostname synchronization is a no-op on native macOS
         run: python3 tests/test-remote-service-upsert-no-churn.py
+      - name: Verify Agent upgrade rollback on native macOS filesystem semantics
+        run: /bin/bash tests/test-macos-update-rollback.sh
 
   apple-silicon:
     if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))
