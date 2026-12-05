@@ -29,12 +29,20 @@
 - Differential probe: Python's server IDNA2003 codec maps `faß.de` to `fass.de` and `ς.gr` to `xn--4xa.gr`; local PowerShell 7 `IdnMapping` maps them to `xn--fa-hia.de` and `xn--3xa.gr` respectively. The matching simple `bücher.example` vector does not cover the divergence. Do not ship client-local IdnMapping as the fix; server-canonical echo comparison remains OPEN.
 - RED/GREEN Linux sync regression: `RemoteServiceUpsertNoChurn.test_idna_hostname_repeat_sync_uses_server_canonical_value_without_revision_churn` first hit sandbox loopback denial before assertions, then passed 1/1 through ordinary scoped loopback approval. Full `python3 tests/test-remote-service-upsert-no-churn.py` passed 10/10. The second `BÜCHER.Example.` / punycode sync created no revision, row-version change or snapshot.
 - `pwsh -NoProfile -File tests/windows/test-v24-managed-remote-service-requests.ps1 -HostnameOnly` -> PASS (PowerShell 7 on Linux only; not native Windows PS 5.1/7 evidence).
+
+## Shared-443 idle timeout review/configuration
+
+- RED against pre-fix commit `0dac19b9ec20eb679547700ecfa753b2f87420dd`: loading its `frp_frontend.py` and passing `service_idle_timeout_seconds=7200` raised `TypeError: render_nginx_conf() got an unexpected keyword argument 'service_idle_timeout_seconds'`.
+- Root cause: the stream route had a literal `proxy_timeout 3600s;`, with no validated configuration path.
+- GREEN: `remote_service_idle_timeout_seconds` is optional in server config; default remains 3600 seconds. Values must be JSON integers from 60 through 86400. The renderer and frontend refresh carry the selected value to the stream proxy timeout; the setting applies only when service SNI routes exist. The minimum avoids very short idle disconnects; the one-day maximum bounds abandoned routes while allowing long sessions. Existing port listeners are unchanged.
+- `HsiServiceHostnames.test_shared443_idle_timeout_has_a_bounded_optional_config` covers default, minimum, maximum, bool/string/zero/out-of-range rejection. `test_frontend_refresh_uses_configured_service_idle_timeout` verifies server config reaches generated `proxy_timeout 7200s` using a mocked nginx syntax-check invocation; no host nginx service/config was used.
+- `python3 tests/test-hsi-service-hostnames.py` -> PASS 18/18; `python3 tools/structure_lint.py --check` -> PASS S1–S7=0; Python compile and `git diff --check` -> PASS.
 - Related unaffected regression suites: `python3 tests/test-v24-restore-client-inventory.py` PASS 17/17; `python3 tests/test-v24-unified-disaster-recovery.py` PASS 11/11.
 
 ## Residual IDs
 
 - HSI-0 remains PARTIAL: generic browser cookie collision is proven; actual Remote Service app-route session behavior is not.
-- HSI-1 remains PARTIAL: opt-in exact-SNI passthrough exists and the default-off PROXY protocol/client-IP forwarding behavior is documented/tested; backend Host/SNI enforcement, comprehensive negative live nginx stream cases and product acceptance remain.
+- HSI-1 remains PARTIAL: opt-in exact-SNI passthrough exists; default-off PROXY protocol/client-IP forwarding is documented/tested; the stream idle timeout remains 3600s by default and now has a bounded optional config. Backend Host/SNI enforcement, comprehensive negative live nginx stream cases and product acceptance remain.
 - HSI-2 remains PARTIAL: set-time normalized duplicate/reserved/control-host rejection now has RED/GREEN evidence. Restore/rollback value acceptance and cross-platform lifecycle evidence remain.
 - HSI-3 remains OPEN: required same-Chromium-profile two-service application login/refresh/logout and independent cookie acceptance remain.
 - HSI-4 remains OPEN: full exact-HEAD required CI and independent audit remain.
@@ -43,4 +51,4 @@
 
 ## Next action
 
-Continue HSI in owner order: F-012 canonical server-value comparison and repeat-sync tests, then PROXY protocol compatibility/default review, idle timeout review, isolated live nginx stream test, and Chromium application-session test. No final gate is claimed.
+Continue HSI: finish F-012 with server-canonical comparison and native Windows/macOS repeat-sync evidence; run the isolated live nginx stream routing matrix (valid multi-FQDN, unknown/absent SNI, SNI/Host mismatch and port regression); then run the same-browser two-service Chromium application-session matrix. No final gate is claimed.

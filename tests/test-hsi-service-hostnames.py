@@ -126,6 +126,52 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("ssl_preread on;", shared)
         self.assertIn("if ($host != $ssl_server_name)", shared)
         self.assertNotIn("proxy_protocol", shared)
+        self.assertIn("proxy_timeout 3600s;", shared)
+        configured = frp_frontend.render_nginx_conf(
+            **args,
+            service_sni_routes={"alpha.example.test": 6013},
+            stream_module_path=str(module),
+            service_idle_timeout_seconds=7200,
+        )
+        self.assertIn("proxy_timeout 7200s;", configured)
+
+    def test_shared443_idle_timeout_has_a_bounded_optional_config(self):
+        self.assertEqual(frp_frontend.remote_service_idle_timeout_seconds({}), 3600)
+        self.assertEqual(
+            frp_frontend.remote_service_idle_timeout_seconds(
+                {"remote_service_idle_timeout_seconds": 60}
+            ),
+            60,
+        )
+        self.assertEqual(
+            frp_frontend.remote_service_idle_timeout_seconds(
+                {"remote_service_idle_timeout_seconds": 86400}
+            ),
+            86400,
+        )
+        for value in (True, "3600", 0, 59, 86401):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be an integer"):
+                frp_frontend.remote_service_idle_timeout_seconds(
+                    {"remote_service_idle_timeout_seconds": value}
+                )
+
+    def test_frontend_refresh_uses_configured_service_idle_timeout(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({
+            "role": "server", "public_host": "control.example.com",
+            "deployment_mode": "single443", "remote_service_sni_enabled": True,
+            "remote_service_idle_timeout_seconds": 7200,
+        }))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("prior frontend")
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        with mock.patch.object(frp_frontend, "find_stream_module_path", return_value=str(module)), \
+                mock.patch.object(drlink_mcp_tls.shutil, "which", return_value="/usr/sbin/nginx"), \
+                mock.patch.object(drlink_mcp_tls.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            drlink_mcp_tls.refresh_frontend_config(self.tmp)
+        generated = Path(self.tmp, "etc/drlink/frontend.conf").read_text()
+        self.assertIn("proxy_timeout 7200s;", generated)
 
     def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
         args = {

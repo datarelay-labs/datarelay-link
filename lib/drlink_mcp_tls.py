@@ -1359,6 +1359,11 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         acme_http_hostname=acme_challenge_hostname or '',
         service_sni_routes=service_sni_routes,
         stream_module_path=stream_module_path,
+        service_idle_timeout_seconds=(
+            frontend.remote_service_idle_timeout_seconds(cfg)
+            if service_sni_routes
+            else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+        ),
     )
     nginx = shutil.which('nginx')
     if not nginx:

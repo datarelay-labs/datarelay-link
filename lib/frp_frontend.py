@@ -24,6 +24,9 @@ DEFAULT_ALLOCATOR_LISTEN_PORT = 6099
 DEFAULT_FRONTEND_PORT = 443
 DEFAULT_MCP_BRIDGE_PORT = 6103
 DEFAULT_SNI_HTTP_PORT = 6443
+DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 3600
+MIN_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 60
+MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 86400
 # Internal TLS identity for the loopback allocator backend. nginx
 # proxy_ssl_verify matches DNS names, not iPAddress SANs, so the frontend
 # verifies DNS:localhost rather than the public IP/hostname. This is not a
@@ -114,6 +117,24 @@ def service_sni_routes_from_db(root):
         }
     finally:
         plane.close()
+
+
+def remote_service_idle_timeout_seconds(config):
+    """Validate the idle timeout for shared-443 TLS passthrough routes."""
+    value = config.get(
+        'remote_service_idle_timeout_seconds',
+        DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
+    )
+    if type(value) is not int or not (
+        MIN_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+        <= value
+        <= MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            'remote_service_idle_timeout_seconds must be an integer from %d to %d'
+            % (MIN_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS, MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS)
+        )
+    return value
 
 
 def _require_error_log(value):
@@ -269,6 +290,7 @@ def render_nginx_conf(
     service_sni_routes=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
+    service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
 ):
     host = _require_host(public_host, 'public_host')
     frontend_port = _require_port(frontend_port, 'frontend_port')
@@ -314,6 +336,9 @@ def render_nginx_conf(
     http_frontend_listen = str(frontend_port)
     host_binding = ''
     if routes:
+        service_idle_timeout_seconds = remote_service_idle_timeout_seconds(
+            {'remote_service_idle_timeout_seconds': service_idle_timeout_seconds}
+        )
         module = _require_abs_path(stream_module_path, 'stream_module_path')
         if not Path(module).is_file():
             raise ValueError('nginx stream module is unavailable for service SNI routing')
@@ -351,10 +376,10 @@ def render_nginx_conf(
         ssl_preread on;
         proxy_pass $drlink_sni_upstream;
         proxy_connect_timeout 5s;
-        proxy_timeout 3600s;
+        proxy_timeout %ss;
     }
 }
-''' % ('\n'.join(route_lines), frontend_port)
+''' % ('\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
         http_frontend_listen = '127.0.0.1:%s' % sni_http_port
         host_binding = '''\
         # Control-plane TLS SNI and HTTP Host must select the same authority.

@@ -91,6 +91,10 @@ port. Unknown or absent SNI is closed without plaintext fallback. Applications
 that deliberately set a parent-domain cookie still share that cookie across
 sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
+Shared-443 stream connections use a 3,600-second idle timeout by default;
+operators may set `remote_service_idle_timeout_seconds` in server
+`config.json` from 60 to 86,400 seconds. The timeout resets while traffic is
+active and does not alter the existing port-based listener behavior.
 
 ### Zero-Touch entry readiness
 
