@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
 frp_require_release_target
-PUBLIC_MCP_ENDPOINT="https://${FRP_E2E_PUBLIC_HOSTNAME}/mcp"
+PUBLIC_MCP_ENDPOINT="$(frp_mcp_endpoint)"
 
 HEAD="$(git -C "$ROOT" rev-parse HEAD)"
 STATE_DIR="$ROOT/e2e-reports/release-qualification"
@@ -69,9 +69,8 @@ for key, want in required.items():
     got = str(gates.get(key) or "")
     if got.lower() != want.lower():
         raise SystemExit("ERROR: qualification summary %s=%s, expected %s" % (key, got or "<missing>", want))
-ssh_exception = re.compile(r"^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH$")
 for key, value in gates.items():
-    if str(value) in {"FAIL", "BLOCKED", "NOT_RUN"} and not ssh_exception.fullmatch(str(key)):
+    if str(value) in {"FAIL", "BLOCKED", "NOT_RUN"}:
         raise SystemExit("ERROR: terminal blocking gate %s=%s" % (key, value))
 paths = doc.get("evidence_paths")
 if not isinstance(paths, dict) or paths.get("summary.txt") is not True or paths.get("matrix.log") is not True:

@@ -30,7 +30,28 @@ frp_release_target_alias_hostname() {
   ssh -G "$alias" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }'
 }
 
+# Fill omitted inputs from the owner-private role, never override explicit
+# conflicting values. Legacy fixture tests can still supply their own tuple.
+frp_resolve_owner_target() {
+  local tool configured row alias ip host
+  tool="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/e2e_host_inventory.py"
+  configured="$(python3 "$tool" configured)" || return 1
+  [[ "$configured" == yes ]] || return 0
+  row="$(python3 "$tool" functional-target "${FRP_E2E_SERVER_ALIAS:-}")" || return 1
+  IFS=$'\t' read -r alias ip host <<<"$row"
+  export FRP_E2E_SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-$alias}"
+  export FRP_E2E_SERVER_IP="${FRP_E2E_SERVER_IP:-$ip}"
+  export FRP_E2E_PUBLIC_HOSTNAME="${FRP_E2E_PUBLIC_HOSTNAME:-$host}"
+}
+
+frp_mcp_endpoint() {
+  local tool
+  tool="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/e2e_host_inventory.py"
+  python3 "$tool" mcp-endpoint
+}
+
 frp_require_release_target() {
+  frp_resolve_owner_target || return 1
   local ip="${FRP_E2E_SERVER_IP:-}"
   local host="${FRP_E2E_PUBLIC_HOSTNAME:-}"
   local alias="${FRP_E2E_SERVER_ALIAS:-}"

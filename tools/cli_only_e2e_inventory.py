@@ -374,6 +374,7 @@ def record(
                 raise ValueError("failed scenario requires observed failed criterion or cleanup failure")
             if result != "NOT_APPLICABLE" and not (target and command and evidence):
                 raise ValueError("terminal scenario requires actual evidence")
+            cleanup_evidence = cleanup_evidence or evidence
             lifecycle.evidence(root,cleanup_evidence)
     if result == "NOT_APPLICABLE":
         if sid != "P-020" or not (skip_reason and target and command and evidence and evidence_file(root, evidence)):
@@ -443,7 +444,7 @@ def summary(rows: list[dict], plan=None):
     mandatory = [r for r in included if r["SCENARIO_ID"] != "P-019" or selected]
     def accepted_na(r):
         return r["SCENARIO_ID"] == "P-020" and r["RESULT"] == "NOT_APPLICABLE" and r.get("SKIP_REASON", "").startswith("INFRASTRUCTURE_UNSUPPORTED:") and bool(r.get("EVIDENCE"))
-    pending = any(r["RESULT"] in {"NOT_RUN", "IN_PROGRESS", "PARTIAL"} for r in mandatory)
+    pending = any(r["RESULT"] in {"NOT_RUN", "IN_PROGRESS"} or (r["RESULT"]=="PARTIAL" and not r.get("END_UTC")) for r in mandatory)
     all_dispositioned = not pending
     observed_failure = any(r["RESULT"] in {"FAIL", "FAIL_PRECONDITION"} for r in included)
     if plan is not None:
@@ -508,7 +509,7 @@ def main():
                target=args.target, installed_head=args.installed_head,
                command=args.actual_command, evidence=args.evidence,
                cleanup=args.cleanup, skip_reason=args.skip_reason,
-               notes=args.notes)
+               notes=args.notes, cleanup_evidence=args.cleanup_evidence)
     elif args.action == "record-criterion":
         if not args.criterion_id or not args.result:
             p.error("record-criterion requires --criterion-id and --result")
@@ -518,7 +519,7 @@ def main():
     rows = read_ledger(args.run_root)
     report = summary(rows, read_criteria(args.run_root))
     if lifecycle_enabled(args.run_root):
-        with lifecycle.transaction(args.run_root) as (state,_):
+        with lifecycle.transaction(args.run_root,audit=args.action=="summary") as (state,_):
             report["ACTIVE_SCENARIOS"] = sorted(state["sessions"])
             report["QUARANTINED_RESOURCES"] = sorted(state["quarantine"])
             if state["sessions"] or state["quarantine"]:

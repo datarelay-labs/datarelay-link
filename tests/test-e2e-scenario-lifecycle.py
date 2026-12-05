@@ -2,6 +2,8 @@
 """Hermetic scenario scheduler/ledger tests, no SSH or product mutation."""
 from pathlib import Path
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,10 +29,11 @@ def data():
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=Path.home());self.root=Path(self.tmp.name)
+        self.env=patch.dict(os.environ,{'DRLINK_E2E_COORDINATION_DIR':str(self.root/'coord')});self.env.start()
         cli.initialize(self.root,cli.CANONICAL.read_text(),'a'*40,host_inventory=data())
         (self.root/'action.txt').write_text('synthetic regression fixture only')
         (self.root/'cleanup.txt').write_text('synthetic cleanup fixture only')
-    def tearDown(self):self.tmp.cleanup()
+    def tearDown(self):self.env.stop();self.tmp.cleanup()
     def start(self,sid='U-001',agent='agent-a',ns='run-one'):
         return life.begin(self.root,sid,['server',agent],ns)
     def criteria(self,sid,statuses):
@@ -57,13 +60,14 @@ class LifecycleTest(unittest.TestCase):
         life.begin(self.root,'U-002',['server','agent-b'],'run-two')
         with self.assertRaisesRegex(ValueError,'unfinished scenario'):life.begin(self.root,'O-004',['server','agent-a'],'run-three')
         with self.assertRaisesRegex(ValueError,'unfinished scenario'):life.begin(self.root,'A-009',['server'],'restore')
-        with self.assertRaisesRegex(ValueError,'already active'):self.start()
+        self.assertEqual(self.start()['scenario_id'],'U-001')
+        with self.assertRaisesRegex(ValueError,'already active'):self.start(ns='other')
     def test_no_abandonment_partial_only_blockers_and_cleanup(self):
         with self.assertRaisesRegex(ValueError,'begin scenario'):self.record('U-001','PARTIAL')
         self.start()
         with self.assertRaisesRegex(ValueError,'finish every'):self.record('U-001','PARTIAL')
         self.criteria('U-001',['PASS','PASS','BLOCKED_ENVIRONMENT'])
-        with self.assertRaisesRegex(ValueError,'relative in-run evidence'):self.record('U-001','PARTIAL',cleanup_evidence='')
+        with self.assertRaisesRegex(ValueError,'missing or empty receipt'):self.record('U-001','PARTIAL',cleanup_evidence='missing.txt')
         with self.assertRaisesRegex(ValueError,'mixed PASS'):self.record('U-001','BLOCKED_ENVIRONMENT')
         self.record('U-001','PARTIAL')
         self.assertEqual(cli.summary(cli.read_ledger(self.root))['PARTIAL'],1)
@@ -123,10 +127,70 @@ class LifecycleTest(unittest.TestCase):
             self.assertIn('in_progress',doc)
             self.assertIn('partial',doc)
 
+    def test_cross_run_conflict_and_reuse(self):
+        self.start()
+        other=self.root/'other';other.mkdir(mode=0o700)
+        cli.initialize(other,cli.CANONICAL.read_text(),'a'*40,host_inventory=data())
+        self.assertIn('agent-a',life.available(other,'U-002')['busy_or_cleanup'])
+        self.assertIn('agent-b',life.available(other,'U-002')['free'])
+        with self.assertRaisesRegex(ValueError,'RESOURCE_BUSY'):
+            life.begin(other,'U-002',['server','agent-a'],'other-one')
+        life.begin(other,'U-002',['server','agent-b'],'other-two')
+        self.criteria('U-001',['PASS','PASS','PASS']);self.record('U-001','PASS')
+        self.assertIn('agent-a',life.available(other,'U-004')['free'])
+    def test_actual_cli_cleanup_option(self):
+        root=self.root/'entry';root.mkdir(mode=0o700)
+        head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+        cli.initialize(root,cli.CANONICAL.read_text(),head,host_inventory=data())
+        (root/'action.txt').write_text('synthetic regression output')
+        (root/'cleanup.txt').write_text('synthetic regression cleanup')
+        life.begin(root,'U-001',['server','agent-a'],'entry-one')
+        for cid in cli.criteria_catalog():
+            if cid.startswith('U-001.'):
+                cli.record_criterion(root,cid,result='PASS',installed_head=head,target='agent-a',command='fixture',evidence='action.txt',reason='')
+        proc=subprocess.run([sys.executable,str(ROOT/'tools/cli_only_e2e_inventory.py'),'record','--run-root',str(root),'--scenario-id','U-001','--result','PASS','--target','server;agent-a','--installed-head',head,'--actual-command','fixture','--evidence','action.txt','--cleanup','DONE','--cleanup-evidence','cleanup.txt'],capture_output=True,text=True)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        self.assertEqual(json.loads(life.path(root).read_text())['sessions'],{})
+
+    def test_shell_phase_failure_does_not_stop_independent_phase(self):
+        script=(ROOT/'tests/run-real-e2e.sh').read_text()
+        block=script[script.index('fail_stop() {'):script.index('cleanup_http_fixture() {')]
+        result=subprocess.run(['bash','-c',block+r'''
+note() { echo "$*"; }
+finish() { exit 91; }
+phase_fail() { false || { fail_stop; return 1; }; echo NEVER; }
+phase_ok() { echo INDEPENDENT_RAN; }
+run_profile_phase services MATRIX_SERVICE phase_fail || true
+run_profile_phase dns MATRIX_DNS phase_ok
+echo "SERVICE=$MATRIX_SERVICE"
+'''],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('SERVICE=FAIL',result.stdout)
+        self.assertIn('INDEPENDENT_RAN',result.stdout)
+        self.assertNotIn('NEVER',result.stdout)
+    def test_native_blocked_cannot_print_final_pass(self):
+        script=(ROOT/'tests/run-real-e2e.sh').read_text()
+        block=script[script.index('finish() {'):script.index('server_install_env() {')]
+        result=subprocess.run(['bash','-c',block+r'''
+note() { echo "$*"; }
+cleanup_http_fixture() { return 0; }
+write_matrix_row() { return 0; }
+FAILED=0; ABORTED=0; PASSED=0; SKIPPED=1
+MATRIX_INSTALL=BLOCKED; MATRIX_ENROLL=BLOCKED; MATRIX_SERVICE=BLOCKED
+MATRIX_REBOOT=BLOCKED; MATRIX_UNINSTALL=BLOCKED; MATRIX_DNS=BLOCKED
+finish 0
+'''],capture_output=True,text=True)
+        self.assertEqual(result.returncode,2,result.stderr)
+        self.assertIn('FINAL=BLOCKED',result.stdout)
+        self.assertNotIn('FINAL=PASS',result.stdout)
+
     def test_cleanup_receipt_frozen(self):
         self.start();self.criteria('U-001',['PASS','PASS','PASS'])
         self.record('U-001','PASS')
         (self.root/'cleanup.txt').write_text('changed')
-        with self.assertRaisesRegex(ValueError,'receipt changed'):life.begin(self.root,'U-002',['server','agent-a'],'next')
+        # An unrelated real action may proceed; final evidence audit must fail.
+        life.begin(self.root,'U-002',['server','agent-b'],'next')
+        with self.assertRaisesRegex(ValueError,'receipt changed'):
+            with life.transaction(self.root,audit=True):pass
 
 if __name__=='__main__':unittest.main()

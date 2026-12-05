@@ -153,7 +153,7 @@ print("ok")
 PY
 pass "production reboot gate requires evidence files"
 
-# --- ChatGPT owner/UI evidence must gate destructive qualification ---
+# --- ChatGPT owner/UI evidence affects final qualification, not independent tests ---
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
   || fail "ChatGPT owner/UI evidence gate ordering"
 from pathlib import Path
@@ -162,6 +162,9 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 owner = text.index("check-chatgpt-owner-acceptance.py")
 matrix = text.index('pq_note "==== REAL E2E MATRIX ===="')
 assert owner < matrix, (owner, matrix)
+assert "exit 1" not in text[owner:matrix]
+assert "independent functional tests continue" in text[owner:matrix]
+assert "pq_failed_gates" in text
 assert "CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED" in text
 assert '--expected-endpoint "$PUBLIC_MCP_ENDPOINT"' in text
 assert '"public_mcp_endpoint": public_mcp_endpoint' in text
@@ -175,7 +178,7 @@ for gate in (
     assert f"pq_gate {gate} BLOCKED" in text, gate
 print("ok")
 PY
-pass "ChatGPT owner/UI evidence blocks before destructive matrix and records detailed gates"
+pass "missing owner/UI evidence blocks final qualification without stopping independent matrix"
 
 # --- Finding E/F inventory ---
 python3 - "$ROOT" <<'PY' || fail "tcp egress missing from UNIT_NAMES"
@@ -291,7 +294,8 @@ assert '"A019_DISPOSABLE_TARGET_PRECHECK"' in text
 assert 'approved release target' in text
 assert 'UPGRADE_V230_TO_V240 PASS' in text
 assert 'UPGRADE_V230_TO_V240 BLOCKED' in text
-assert 'clean exact-HEAD A-019 evidence is required' in text
+assert 'BLOCKED A-019 qualification evidence; independent functional tests continue' in text
+assert 'exit 1' not in text[text.index('pq_gate UPGRADE_V230_TO_V240 BLOCKED'):text.index('CHATGPT_OWNER_EVIDENCE=')]
 print("ok")
 PY
 : >"$GATES"

@@ -118,6 +118,10 @@ JSON
 chmod 600 "$DRLINK_E2E_HOST_INVENTORY"
 frp_require_release_target || fail "explicitly reassigned functional server rejected"
 echo "PASS OWNER_ASSIGNED_FUNCTIONAL_SERVER"
+unset FRP_E2E_SERVER_ALIAS FRP_E2E_SERVER_IP FRP_E2E_PUBLIC_HOSTNAME
+frp_require_release_target || fail "registered server defaults failed"
+[[ "$FRP_E2E_SERVER_ALIAS" == frp-e2e-server && "$FRP_E2E_SERVER_IP" == 221.139.249.113 && "$FRP_E2E_PUBLIC_HOSTNAME" == xyz.example.test ]] || fail "functional role tuple mismatch"
+echo "PASS OWNER_ASSIGNED_DEFAULTS"
 export FRP_E2E_PUBLIC_HOSTNAME=221.139.249.113
 if frp_require_release_target; then fail "unassigned public hostname accepted"; fi
 export FRP_E2E_PUBLIC_HOSTNAME=xyz.example.test
@@ -136,25 +140,15 @@ unset DRLINK_E2E_HOST_INVENTORY
 
 
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
-import sys
 from pathlib import Path
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-lines = text.splitlines()
-call = next(
-    (index for index, line in enumerate(lines) if "pq_precheck_hosts" in line and not line.strip().startswith("#")),
-    None,
-)
-if call is None:
-    raise SystemExit("pq_precheck_hosts call missing")
-if "|| true" in lines[call]:
-    raise SystemExit("pq_precheck_hosts is non-fatal")
-window = "\n".join(lines[call:call + 6])
-if "exit 1" not in window:
-    raise SystemExit("pq_precheck_hosts failure does not exit")
-matrix = next(index for index, line in enumerate(lines) if "run-real-e2e" in line)
-if call > matrix:
-    raise SystemExit("precheck runs after a matrix path")
-print("PASS PRECHECK_FAIL_CLOSED")
+import sys
+text=Path(sys.argv[1]).read_text()
+assert 'if ! pq_precheck_hosts' not in text
+assert 'frp_require_release_target || exit 1' in text
+assert 'pq_gate UPGRADE_V230_TO_V240 BLOCKED' in text
+assert 'pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED' in text
+assert 'pq_failed_gates' in text
+print("PASS SCOPED_EXECUTION_AND_FINAL_QUALIFICATION")
 PY
 
 if ! grep -q 'PASS1' "$ROOT/tests/run-release-qualification-pass.sh" \

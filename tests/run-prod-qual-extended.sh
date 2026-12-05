@@ -19,7 +19,7 @@ SERVER="$PROD_QUAL_SERVER"
 SERVER_IP="$PROD_QUAL_SERVER_IP"
 EGRESS_PORT="${FRP_E2E_EGRESS_PORT:-16080}"
 SSH_KEY="$PROD_QUAL_SSH_KEY"
-SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-1800}"  # 30 minutes default
+SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-3600}"  # required qualification duration
 CHURN_SECONDS="${FRP_E2E_CHURN_SECONDS:-300}" # 5 minutes
 
 LINUX_CLIENTS=("${PROD_QUAL_LINUX_HOSTS[@]}")
@@ -2026,7 +2026,10 @@ PY
       avail_ok=1
     fi
   fi
-  if [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
+  if [[ "$SOAK_SECONDS" -lt 3600 ]]; then
+    pq_note "SOAK_UNQUALIFIED: shorter development measurement; 3600s required"
+    pq_gate SOAK_TEST NOT_RUN
+  elif [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
     pq_gate SOAK_TEST PASS
   else
     pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail"

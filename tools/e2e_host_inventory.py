@@ -179,7 +179,7 @@ def verify_frozen(root, receipt):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target','coverage'])
+    p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target','coverage','functional-target','mcp-endpoint'])
     p.add_argument('value',nargs='?'); p.add_argument('--inventory',type=Path)
     p.add_argument('--server-ip'); p.add_argument('--public-hostname')
     args=p.parse_args()
@@ -199,6 +199,16 @@ def main():
             roles={'server'} if args.action=='allows-server' else ACTIVE
             if not data or any(h['ssh_alias']==args.value for h in assigned(data,roles)): return 0
             raise ValueError('host not assigned for product mutation: '+str(args.value))
+        elif args.action=='functional-target':
+            choices=[h for h in assigned(data,{'server'}) if h.get('server_purpose')=='functional-performance'
+                     and (not args.value or h['ssh_alias']==args.value)]
+            if len(choices)!=1:raise ValueError('select the configured functional server role')
+            row=choices[0]
+            print('\t'.join(row[k] for k in ('ssh_alias','server_ip','public_hostname')))
+        elif args.action=='mcp-endpoint':
+            choices=assigned(data,FULL_ONLY)
+            if len(choices)!=1:raise ValueError('MCP endpoint not uniquely assigned')
+            print('https://'+choices[0]['public_hostname']+'/mcp')
         elif args.action=='server-target':
             if data is None:
                 raise ValueError('explicit owner-private server target required')
