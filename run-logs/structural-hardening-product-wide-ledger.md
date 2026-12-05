@@ -595,3 +595,32 @@ Sandbox-boundary receipts: initial package and spool invocations failed before a
 Phase 30 disposition: focused A1–A15 regression coverage is green at the reviewed source HEAD, and the four requested commit diffs have no new finding from this bounded review. Current-checkout product-rendered nginx config and Chromium fixture evidence is stronger for HSI routing, but the backends are fixtures and do not establish product-application cookie attributes, origins, redirects, or WebSocket behavior. This does not close A1–A15 independent inventory/N-002/N-003 review or the 244-row behavioral proof contract. Formal rule closure remains only S4. Exact residuals: `A1–A15` full independent re-audit and provenance reconciliation; `244-behavioral-closure`; `N-002/N-003/N-006`; F-014 final exact-head qualification; F-012 final exact-head native OS vector receipts; MHJ-0..5 remaining acceptance; HSI-0..4 product-app/origin/redirect/WebSocket and final exact-head acceptance; PKG-0..5 exhaustive callsite/install-upgrade-rollback acceptance and R2-4 accumulation documentation; P-1/P-4 cross-platform execution; H-1/H-2/H-5; final fail-fast non-Docker `run-all.sh`; final artifact closure and exact-head CI. F-013 remains `BLOCKED_PLATFORM_POLICY`. No final-gate file is created.
 
 **Phase 30 closure-verifier correction:** The initial sandbox run of `tests/test-change-closure-artifacts.sh` was denied at shared Git metadata. After the ordinary scoped Git metadata approval, the same verifier passed all five checks on `fee075e3`: `DERIVED_BUNDLE_PARITY`, `SHA256SUMS_PARITY`, `RELEASE_MANIFEST_PROVENANCE`, `RELEASE_ARTIFACT_ORDERING`, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY`. The verifier emitted the expected bundle source stamp `1fc8c94c` versus evidence HEAD `fee075e3`. This corrects the preceding sandbox-boundary paragraph: closure is PASS for `fee075e3`, but remains due again after the phase-30 evidence commit/artifact refresh.
+
+## Phase 31 — HSI timeout review and R2 accumulation / certificate constraints (2026-12-05)
+
+| Finding / ID | Domain | Disposition | Invariant | RED → GREEN tests | Commit | Actual evidence |
+|---|---|---|---|---|---|---|
+| HSI shared-443 timeout | nginx Control and Remote Service streams | IMPLEMENTED; isolated active Control stream confirmation NOT_RUN in this runtime | One rendered `proxy_timeout` applies to both Control and service SNI routes; any claim that application-level active traffic resets the interval requires an actual stream fixture | GREEN: `python3 tests/test-hsi-service-hostnames.py` PASS 24/24, including the new route-sharing assertion. Earlier idle Control route closed at 60.0s. The earlier “active” probe sent only an incomplete client request and is not accepted as active proxied traffic evidence. A corrected response-stream fixture was attempted but could not start: this runtime has `/usr/sbin/nginx` but no `ngx_stream_module.so` at the renderer's supported paths. | `796d3a8d` | No current-code Control active-stream PASS is claimed. Prior Chromium/WebSocket fixture evidence remains tied to its recorded prior checkout and does not close this exact-head limitation. |
+| H-4 Control certificate hostname | Control/MCP frontend certificate validation and operator docs | IMPLEMENTED | Control/MCP hostname requires exact SAN/CN match; wildcard cert does not satisfy this validation; Remote Service backend certificates remain TLS passthrough | GREEN: focused wildcard rejection test (`python3 tests/test-mcp-public-tls-lifecycle.py -k hostname`) PASS 1/1; corrected-PATH live frontend SNI lifecycle test PASS 1/1 on this checkout | `796d3a8d` | Isolated loopback fixture only; no host nginx service/config touched. |
+| R2-4 package accumulation | TEST namespace operational documentation | IMPLEMENTED | Each push creates an immutable TEST namespace; uploads accumulate; no client cleanup or cross-run object mutation | GREEN: documentation review plus prior exact-source R2 workflow PASS recorded in Phase 30 | `796d3a8d` | R2 lifecycle/bucket policy and workflow triggers were not changed. |
+
+### Phase 31 focused receipts
+
+- `python3 tests/test-hsi-service-hostnames.py` — PASS 24/24.
+- `python3 tests/test-mcp-public-tls-lifecycle.py -k hostname` — PASS 1/1, including exact wildcard-certificate rejection.
+- `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py McpTlsLifecycleTests.test_public_import_and_purge_converge_live_frontend_sni` — PASS 1/1.
+- A default-sandbox invocation of that live test failed during fixture socket creation (`PermissionError: [Errno 1] Operation not permitted`) before assertions; the same command under the normal narrowly scoped loopback approval passed.
+- The new long Control stream fixture was not run: its setup stopped because `ngx_stream_module.so` is not installed at the product renderer's supported paths in this runtime. No host nginx service or configuration was inspected or changed.
+- Earlier probe note: sending request bytes without completing the request does not establish ongoing proxied stream traffic, so its 60-second close is an invalid active-traffic test and is not treated as a product defect or a PASS.
+
+### Exact remaining work after Phase 31
+
+- A1–A15 independent full inventory/provenance re-audit, including N-002/N-003/N-006, remains OPEN.
+- All 244 baseline behavioral-closure rows remain OPEN pending the contract's per-row proof; strict analyzer zero is not a substitute.
+- MHJ residual native/client/transport acceptance remains OPEN/PARTIAL as previously itemized.
+- HSI-0..4: unit hostname/timeout and TLS lifecycle focused evidence is current; long active Control stream fixture NOT_RUN because the nginx stream module is unavailable; full app-specific browser origin/redirect requirements and exact final-head acceptance remain open.
+- PKG-0..5: R2 TEST CI was successful at the prior pushed exact source; exhaustive installer/upgrader/rollback/callsite audit remains OPEN. Stable/official publication is prohibited.
+- P-1/P-4 platform acceptance, H-1/H-2/H-5, exact-head Fast PR, fail-fast non-Docker `tests/run-all.sh`, artifact closure, all final-gate criteria and exact-head CI remain OPEN.
+- F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow bypass was attempted.
+
+No final gate, merge, deployment, stable publication or release is claimed.
