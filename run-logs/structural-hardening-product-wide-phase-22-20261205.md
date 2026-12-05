@@ -22,6 +22,8 @@ F-014 NEW-3: when one ControlPlane commits a completed AI job and a second Contr
 - Final affected suite after these additions: `python3 tests/test-v24-ai-job-safety.py` PASS 38/38 in 41.208s, including all prior crash and concurrency cases.
 - `python3 -m py_compile lib/drlink_control_plane.py tests/test-v24-ai-job-safety.py` and `git diff --check` passed.
 - `bash scripts/build-release-artifacts.sh` passed for source `3a007247` (980-file checksum inventory, SBOM, release-manifest provenance and governance checks). The first exact closure attempt correctly reported `DERIVED_BUNDLE_STALE` because the newly generated outputs were still uncommitted; commit the refresh, then rerun closure against that exact HEAD.
+- After the refresh commit `7294b6682ed8e6e076862b4b377be73ab8f8cde1`, `bash tests/test-change-closure-artifacts.sh` passed bundle parity, SHA256SUMS parity, release-manifest provenance and artifact ordering (`DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`). The expected provenance warning identifies the immediately preceding source/test commit `712c7c1db47b3be4e4771a979cd42011808f9c55` as the generated bundle source.
+- Exact-head CI at `7294b668`: Engineering System run `47500824610` SUCCESS; macOS `47500824404` SUCCESS; Windows `47500824330` was in progress at audit time (PowerShell 7 job SUCCESS, PowerShell 5.1 still running); P0 run `47500824344` SKIPPED_BY_POLICY. Lint run `47500824318` FAILED in Fast deterministic PR gate on two stale wizard test fixtures affected by the prior MHJ timeout prompt; the failures were not in spool code. The fixtures were corrected with targeted regressions PASS 2/2, and the next exact candidate must pass lint before F-014 is closed.
 
 ## Exact residual IDs
 
@@ -30,4 +32,4 @@ F-014 NEW-3: when one ControlPlane commits a completed AI job and a second Contr
 - HSI-0..4; PKG-0..5; MHJ-0..5 acceptance beyond the implemented timeout policy; A1–A15 current-head re-audit; N-002/N-003; retro replay; the 244 behavioral-closure rows.
 - F-013 remains `BLOCKED_PLATFORM_POLICY`; this does not stop independent work.
 
-No final-gate file is created. The two filesystem regression cases and updated receipts are in the current follow-up changes; their commit, artifact refresh, exact closure and exact-head CI remain pending.
+No final-gate file is created. The filesystem regression cases and artifact refresh are committed through `7294b668`; exact-head lint failed on the adjacent wizard fixtures described above. The follow-up candidate includes those fixture corrections and F-012 work, and needs its own artifact refresh, exact closure and exact-head CI.
