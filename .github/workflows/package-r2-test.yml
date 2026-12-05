@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --disable-pip-version-check \
-            boto3==1.37.38 botocore==1.37.38 s3transfer==0.11.5 \
+            boto3==1.44.19 botocore==1.44.19 s3transfer==0.19.0 \
             jmespath==1.0.1 python-dateutil==2.9.0.post0 urllib3==2.3.0 six==1.17.0
 
       - name: Create immutable TEST manifest
