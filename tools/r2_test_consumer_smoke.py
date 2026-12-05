@@ -90,9 +90,11 @@ def download_profile(*, public_url: str, namespace: str, source_sha: str,
     if not selected or not selected.issubset(known):
         raise PackageError("requested TEST package path is absent from manifest")
     output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists() or output.is_symlink():
+        raise PackageError("TEST consumer output path already exists")
     receipt_objects = []
-    with tempfile.TemporaryDirectory(prefix=".drlink-r2-download-", dir=output) as work:
+    with tempfile.TemporaryDirectory(prefix=".drlink-r2-download-", dir=output.parent) as work:
         for item in manifest["objects"]:
             if item["path"] not in selected:
                 continue
@@ -106,11 +108,10 @@ def download_profile(*, public_url: str, namespace: str, source_sha: str,
                     actual_size += len(block)
             if actual_size != item["size"] or digest_actual.hexdigest() != item["sha256"]:
                 raise PackageError("downloaded TEST package verification mismatch")
-            final_path = output / item["path"]
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(verified, final_path)
             receipt_objects.append({"key": namespace + "/" + item["path"],
                                     "size": actual_size, "sha256": digest_actual.hexdigest()})
+        # Publish the complete verified profile with one same-filesystem rename.
+        os.replace(work, output)
     return {"source_sha": source_sha, "namespace": namespace,
             "manifest_sha256": digest, "objects": receipt_objects}
 

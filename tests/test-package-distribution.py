@@ -290,6 +290,46 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.payload).hexdigest(),
                          receipt["objects"][0]["sha256"])
 
+    def test_cross_platform_consumer_failure_does_not_publish_partial_profile(self):
+        namespace = "test/pr-339/" + "a" * 40 + "/123"
+        second = self.root / "dist" / "second.bin"
+        second.write_bytes(self.payload + b"second")
+        manifest = pkg.build_manifest(
+            self.root, ["dist/client.bin", "dist/second.bin"],
+            source_sha="a" * 40, namespace=namespace,
+        )
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        expected_digest = hashlib.sha256(raw).hexdigest()
+
+        class Response(io.BytesIO):
+            def geturl(inner):
+                return "https://download.datarelay.run/" + namespace + "/manifest.json"
+
+        calls = []
+
+        def fail_on_second(_base, _manifest, path, destination):
+            calls.append(path)
+            if path == "dist/second.bin":
+                raise pkg.PackageError("simulated second object failure")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(self.payload)
+            return destination
+
+        output = self.root / "failed-profile"
+        with mock.patch.dict(r2_consumer.PROFILE_PATHS, {
+            "macos": ("dist/client.bin", "dist/second.bin"),
+        }), mock.patch.object(r2_consumer.platform, "system", return_value="Darwin"), \
+                mock.patch.object(r2_consumer, "urlopen", return_value=Response(raw)), \
+                mock.patch.object(r2_consumer, "download_verified", side_effect=fail_on_second):
+            with self.assertRaisesRegex(pkg.PackageError, "simulated second object failure"):
+                r2_consumer.download_profile(
+                    public_url="https://download.datarelay.run", namespace=namespace,
+                    source_sha="a" * 40, manifest_sha256=expected_digest,
+                    profile="macos", output_dir=output,
+                )
+        self.assertEqual(calls, ["dist/client.bin", "dist/second.bin"])
+        self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

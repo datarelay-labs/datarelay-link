@@ -340,6 +340,12 @@ These rows extend (and do not replace) all 244 original baseline rows above. Eac
 
 | PKG-2 | R2 package verification trigger coverage | IMPLEMENTED; next live run pending | Every change to manifest-bound `SHA256SUMS` and `release-manifest.json` reruns the immutable TEST uploader/downloader and its consumers | Added both artifact paths to `.github/workflows/package-r2-test.yml` push filters and a regression that checks the trigger list. `python3 tests/test-package-distribution.py` PASS 11/11 with approved loopback TLS fixtures; workflow YAML parse PASS. | pending | This corrects the first artifact refresh check: `dbbfe8d7` initially omitted the new phase report's hash because `scripts/update-sha256sums.sh` enumerates tracked paths and the report was not tracked when first run. Staging the report before regeneration fixed it; `scripts/verify-sha256sums.sh` and artifact closure PASS on `b387d114`. Next workflow must rerun from a candidate whose checksum includes all phase reports. |
 
+## PKG-5 consumer failure isolation regression (2026-12-05)
+
+| Finding / ID | Domain | Disposition | Invariant | RED → GREEN tests | Commit | Actual evidence |
+|---|---|---|---|---|---|---|
+| PKG-5 | Cross-platform manifest consumer output publication | FIXED; exact-head CI/R2 pending | A profile is not visible in its destination until all selected manifest-bound objects pass HTTPS origin, size and SHA-256 verification | RED: `test_cross_platform_consumer_failure_does_not_publish_partial_profile` failed because `failed-profile` existed after the second package download raised; the first verified object had already been moved into the visible output. GREEN: stage all selected files in a sibling temporary directory on the destination filesystem, then atomically rename the complete directory only after verification. `python3 tests/test-package-distribution.py` PASS 12/12; `python3 -m py_compile tools/r2_test_consumer_smoke.py tests/test-package-distribution.py` and `git diff --check` PASS. | pending | Regression uses a fake second-object download failure and asserts the output directory is absent. Full real TEST namespace upload/download remains governed by the R2 GitHub workflow; no live R2 access locally. |
+
 ### PKG-0 download-path inventory (first pass)
 
 | Path ID | Package path and platform | Current source / behavior | Required disposition |
