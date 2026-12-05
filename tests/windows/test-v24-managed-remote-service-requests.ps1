@@ -101,6 +101,15 @@ try {
         return
     }
     if ($HostnameOnly) {
+        # The Server normalizes this hostname before queuing and its ACK is the
+        # persisted value. Windows/.NET IDNA mappings must not be recomputed.
+        $serverCanonical = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='fass.de'}
+        $currentCanonical = ConvertTo-FrpV24ManagedDefinition -Record $serverCanonical
+        $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname='fass.de'}
+        Assert-FrpTrue (Test-FrpV24ManagedDefinitionEqual -Current $currentCanonical -Expected $expectedCanonical) 'Server IDNA canonical echo is unchanged'
+        $divergentLocal = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='FASS.DE.'}
+        $divergentCurrent = ConvertTo-FrpV24ManagedDefinition -Record $divergentLocal
+        Assert-FrpTrue (-not (Test-FrpV24ManagedDefinitionEqual -Current $divergentCurrent -Expected $expectedCanonical)) 'noncanonical local spelling is not treated as the Server canonical echo'
         $dHost = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; public_hostname='app.example.com'}
         $rc = Invoke-FrpV24ManagedRemoteServiceRequests -Requests @((New-Req 'rsreq_0000000000000011' 'set' 'web-host' $dHost $null))
         Assert-FrpEqual 0 $rc 'hostname request applies'

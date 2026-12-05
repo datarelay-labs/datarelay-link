@@ -435,7 +435,9 @@ function ConvertTo-FrpV24ManagedDefinition {
     }
     $hasPublicHostname = Test-FrpObjectHasProperty -Object $Record -Name 'public_hostname'
     if ($hasPublicHostname -and -not [string]::IsNullOrWhiteSpace([string]$Record.public_hostname)) {
-        $definition['public_hostname'] = ([string]$Record.public_hostname).TrimEnd('.').ToLowerInvariant()
+        # The Server owns IDNA normalization. Managed records are populated from
+        # its acknowledgement, so preserve that canonical spelling verbatim.
+        $definition['public_hostname'] = [string]$Record.public_hostname
     }
     return $definition
 }
@@ -456,8 +458,10 @@ function Test-FrpV24ManagedDefinitionEqual {
     if ($port -is [bool] -or $port -isnot [ValueType]) { return $false }
     if ([int64]$port -ne [int64]$Current['endpoint_port']) { return $false }
     if ($names -contains 'public_hostname') {
-        $wantHost = ([string](Get-FrpV24ManagedField $Expected 'public_hostname')).TrimEnd('.').ToLowerInvariant()
-        $haveHost = ([string]$Current['public_hostname']).TrimEnd('.').ToLowerInvariant()
+        # Compare the canonical Server echo to the persisted Server echo. Local
+        # IDNA APIs differ across Windows PowerShell/.NET and can create churn.
+        $wantHost = [string](Get-FrpV24ManagedField $Expected 'public_hostname')
+        $haveHost = [string]$Current['public_hostname']
         if ($wantHost -cne $haveHost) { return $false }
     }
     return $true
@@ -530,8 +534,8 @@ function Resolve-FrpV24StartedManagedRequest {
         (($selfAliases -contains $savedDest.ToLowerInvariant()) -and ($selfAliases -contains $wantDest.ToLowerInvariant()))
     $sameHostname = $true
     if ((Get-FrpV24ManagedFieldNames $desired) -contains 'public_hostname') {
-        $sameHostname = ([string]$saved.public_hostname).TrimEnd('.').ToLowerInvariant() -ceq
-            ([string](Get-FrpV24ManagedField $desired 'public_hostname')).TrimEnd('.').ToLowerInvariant()
+        $sameHostname = ([string]$saved.public_hostname) -ceq
+            ([string](Get-FrpV24ManagedField $desired 'public_hostname'))
     }
     if ($sameDest -and ([string]$saved.service_object -ieq [string](Get-FrpV24ManagedField $desired 'service')) -and
         ([bool]($saved.enabled -ne $false) -eq [bool](Get-FrpV24ManagedField $desired 'enabled')) -and $sameHostname) {
