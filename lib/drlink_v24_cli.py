@@ -990,7 +990,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write(
                 "%-18s %-14s %-10s %-24s %-28s %s\n"
                 % (row["name"], row["destination"], row["service_object"], endpoint,
-                   row["public_hostname"] or "-",
+                   (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-",
                    _agent_service_status(plane, row, runtime_level, management_verified))
             )
         sys.stdout.write(
@@ -1026,7 +1026,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 row["name"],
                 row["destination"],
                 row["service_object"],
-                row["public_hostname"] or "-",
+                (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-",
                 effective_status,
                 endpoint,
                 "YES" if row["enabled"] else "NO",
