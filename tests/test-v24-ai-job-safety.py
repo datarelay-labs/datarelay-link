@@ -357,26 +357,49 @@ class AiJobSafetyTests(unittest.TestCase):
             )
         self.assertEqual(self.plane.get_ai_job(job_id)["status"], "timeout")
 
-    def test_completion_race_does_not_publish_output_after_timeout(self):
+    def test_completion_transaction_serializes_competing_timeout(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
         token, attempt = claimed[0]["claim_token"], claimed[0]["attempt_id"]
         stage = self.plane._stage_ai_job_result_blob
+        competing_plane = ControlPlane(self.server_tmp)
+        started = threading.Event()
+        outcome = []
+        threads = []
 
-        def timeout_between_validation_and_cas(identifier, result):
-            self.plane.terminalize_ai_job(identifier, "timeout")
+        def timeout_after_transaction_starts():
+            started.set()
+            try:
+                competing_plane.terminalize_ai_job(job_id, "timeout")
+                outcome.append("timeout")
+            except ControlPlaneError as exc:
+                outcome.append(str(exc))
+
+        def start_competing_timeout(identifier, result):
+            thread = threading.Thread(target=timeout_after_transaction_starts)
+            threads.append(thread)
+            thread.start()
+            self.assertTrue(started.wait(2))
+            # The completion owns SQLite's writer transaction while staging;
+            # the other connection must wait until the completion CAS commits.
             return stage(identifier, result)
 
-        with mock.patch.object(self.plane, "_stage_ai_job_result_blob",
-                               side_effect=timeout_between_validation_and_cas):
-            with self.assertRaises(ControlPlaneError):
+        try:
+            with mock.patch.object(self.plane, "_stage_ai_job_result_blob",
+                                   side_effect=start_competing_timeout):
                 self.plane.complete_ai_job(
                     job_id, MACHINE_A, {"result": "ALLOW", "content_b64": "c2VjcmV0"},
                     claim_token=token, attempt_id=attempt,
                 )
-        self.assertEqual(self.plane.get_ai_job(job_id)["status"], "timeout")
-        self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
-        self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(self.plane.get_ai_job(job_id)["status"], "done")
+            self.assertTrue(self.plane._ai_job_spool_path(job_id).is_file())
+            self.assertTrue(outcome)
+            self.assertIn("already terminal (done)", outcome[0])
+        finally:
+            competing_plane.close()
 
     def test_partial_result_spool_write_failure_cleans_staged_file(self):
         import drlink_control_plane as cp
@@ -440,6 +463,96 @@ class AiJobSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
             self.plane.consume_ai_job_result(job_id)
 
+    def test_invalid_spool_directory_does_not_prevent_control_plane_startup(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "recoverable"},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        spool = self.plane._ai_job_spool_path(job_id).parent
+        self.plane.close()
+        shutil.rmtree(spool)
+        spool.write_text("not a directory", encoding="utf-8")
+        reopened = ControlPlane(self.server_tmp)
+        try:
+            self.assertEqual(reopened.get_ai_job(job_id)["status"], "done")
+            self.assertEqual(reopened.get_ai_job(job_id)["output_state"], "output_lost")
+        finally:
+            reopened.close()
+
+    def test_consume_recovers_only_target_job_not_every_unconsumed_output(self):
+        import drlink_control_plane as cp
+
+        job_ids = []
+        for index in range(12):
+            job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+            claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, {"stdout": "result-%d" % index},
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+            job_ids.append(job_id)
+        with mock.patch.object(cp.hashlib, "sha256", wraps=cp.hashlib.sha256) as digest:
+            self.assertEqual(
+                self.plane.consume_ai_job_result(job_ids[0]), {"stdout": "result-0"}
+            )
+        self.assertLessEqual(digest.call_count, 2, "consume work must be independent of other jobs")
+
+    def test_complete_publish_is_idempotent_when_recovery_wins_race(self):
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        expected = {"stdout": "race-safe", "content_b64": "c2VjcmV0"}
+        real_replace = os.replace
+        recovered = False
+
+        def recover_before_publish(source, destination):
+            nonlocal recovered
+            if not recovered:
+                recovered = True
+                with mock.patch.object(cp.os, "replace", real_replace):
+                    self.plane.recover_ai_job_result_spools(job_id=job_id)
+            return real_replace(source, destination)
+
+        with mock.patch.object(cp.os, "replace", side_effect=recover_before_publish):
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, expected,
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "available")
+        self.assertEqual(self.plane.consume_ai_job_result(job_id), expected)
+
+    def test_corrupt_final_spool_is_removed_by_bounded_sweeper(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "untrusted"},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        final = self.plane._ai_job_spool_path(job_id)
+        final.write_text('{"stdout":"tampered"}', encoding="utf-8")
+        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+            self.plane.consume_ai_job_result(job_id)
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_cleanup_pending"], 1)
+        self.plane.sweep_ai_job_result_spools()
+        self.assertFalse(final.exists())
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_cleanup_pending"], 0)
+
+    def test_invalid_retention_setting_fails_before_creating_stage_file(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        with mock.patch.dict(os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "invalid"}):
+            with self.assertRaisesRegex(ControlPlaneError, "must be an integer"):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"stdout": "not staged"},
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+        self.assertEqual(
+            list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
+        )
+
     def test_legacy_done_rows_migrate_to_verified_spool_or_explicit_loss(self):
         for keep_spool in (True, False):
             with self.subTest(keep_spool=keep_spool):
@@ -501,6 +614,23 @@ class AiJobSafetyTests(unittest.TestCase):
         self.assertEqual(job["output_state"], "output_expired")
         self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
         self.assertEqual(self.plane.ai_job_spool_status()["output_expired"]["jobs"], 1)
+        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
+            self.plane.consume_ai_job_result(job_id)
+
+    def test_real_oversize_result_is_explicitly_expired_without_staging(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "Z" * (5 * 1024 * 1024)},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        row = self.plane.get_ai_job(job_id)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["output_state"], "output_expired")
+        self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
+        self.assertEqual(
+            list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
+        )
         with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
             self.plane.consume_ai_job_result(job_id)
 
@@ -574,6 +704,49 @@ class AiJobSafetyTests(unittest.TestCase):
         status = self.plane.ai_job_spool_status()
         self.assertEqual(status["available"]["jobs"], 1)
         self.assertLessEqual(status["available"]["bytes"], payload_size + 1)
+
+    def test_concurrent_stage_writes_are_serialized_before_capacity_reservation(self):
+        import concurrent.futures
+        import drlink_control_plane as cp
+
+        payload = {"stdout": "x" * 65536}
+        jobs = []
+        for _ in range(3):
+            job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+            claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+            jobs.append((job_id, claimed["claim_token"], claimed["attempt_id"]))
+
+        guard = threading.Lock()
+        active = 0
+        maximum = 0
+        original = ControlPlane._stage_ai_job_result_blob
+
+        def observed_stage(plane, job_id, result):
+            nonlocal active, maximum
+            with guard:
+                active += 1
+                maximum = max(maximum, active)
+            try:
+                time.sleep(0.04)
+                return original(plane, job_id, result)
+            finally:
+                with guard:
+                    active -= 1
+
+        def finish(item):
+            job_id, token, attempt = item
+            other = ControlPlane(self.server_tmp)
+            try:
+                other.complete_ai_job(job_id, MACHINE_A, payload,
+                                      claim_token=token, attempt_id=attempt)
+            finally:
+                other.close()
+
+        with mock.patch.object(cp, "AI_JOB_SPOOL_TOTAL_MAX_BYTES", 1_000_000):
+            with mock.patch.object(ControlPlane, "_stage_ai_job_result_blob", observed_stage):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    list(pool.map(finish, jobs))
+        self.assertEqual(maximum, 1)
 
     def test_corrupt_json_with_matching_digest_is_explicit(self):
         import hashlib

@@ -62,6 +62,12 @@ The full terminal result is kept outside SQLite with size and SHA-256 metadata b
 stage or records `output_lost`. A malformed, truncated or digest-mismatched spool is an explicit
 error and is never replaced with the shortened SQLite summary.
 
+Consumption is at-most-once. The Control Plane validates the complete result,
+unlinks it, fsyncs the spool directory, and then records `consumed`. If the
+process stops after unlink but before the database update, a later read marks
+the result `output_lost` and returns an explicit error. The caller must not
+interpret that error as proof that no earlier response was delivered.
+
 Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
 expires after seven days by default. `DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS` may set a retention
 from 60 seconds through one year; malformed or out-of-range values are rejected. A result rejected by a size/capacity bound or expired by retention is
@@ -70,6 +76,12 @@ startup, at most once per minute during claims, and from the Bridge's existing p
 with a ten-minute age threshold and a 128-entry work limit per pass. `ControlPlane.ai_job_spool_status()` reports durable result counts,
 available bytes by state and the cumulative files-removed counter; cleanup and expiry counts are
 logged without output contents.
+
+Startup recovery errors are logged by error class and do not prevent the
+Control Plane from starting. Results affected by an unavailable or invalid
+spool location are marked `output_lost`; output is never silently downgraded to
+the SQLite summary. Recovery work is bounded to 16 rows and 16 MiB per pass,
+and consume recovery is limited to the requested job.
 
 ## Server concurrency bounds
 
