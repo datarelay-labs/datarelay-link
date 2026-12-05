@@ -105,6 +105,7 @@ try {
     # the focused HostnameOnly path; never recompute IDNA with local APIs.
     $idnaVectorsPath = Join-Path $PSScriptRoot '..\fixtures\f012-idna-vectors.json'
     $idnaVectors = Get-Content -LiteralPath $idnaVectorsPath -Raw | ConvertFrom-Json
+    $validIdnaVectorCount = 0
     foreach ($vector in $idnaVectors.valid) {
         $canonicalHost = [string]$vector.canonical
         $serverCanonical = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname=$canonicalHost}
@@ -116,7 +117,13 @@ try {
             $legacyCurrent = ConvertTo-FrpV24ManagedDefinition -Record $legacyLocal
             Assert-FrpTrue (-not (Test-FrpV24ManagedDefinitionEqual -Current $legacyCurrent -Expected $expectedCanonical)) "noncanonical local value must request server canonical migration: $($vector.input)"
         }
+        $inputHex = [System.BitConverter]::ToString(
+            [System.Text.Encoding]::UTF8.GetBytes([string]$vector.input)
+        ).Replace('-', '')
+        Write-Host ("F012_IDNA_VECTOR_PASS input_utf8_hex={0} server_canonical={1}" -f $inputHex, $canonicalHost)
+        $validIdnaVectorCount++
     }
+    Write-Host ("F012_IDNA_VECTOR_SUMMARY passed={0}" -f $validIdnaVectorCount)
     $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname='fass.de'}
     $divergentLocal = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='FASS.DE.'}
     $divergentCurrent = ConvertTo-FrpV24ManagedDefinition -Record $divergentLocal
