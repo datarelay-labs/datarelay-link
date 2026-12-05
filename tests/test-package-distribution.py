@@ -124,6 +124,17 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertLess(upload, after)
         self.assertIn("--extra \"$upload_log\"", workflow)
 
+    def test_windows_r2_consumer_executes_downloaded_bootstrap_on_both_powershells(self):
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        self.assertIn("$bootstrap = Join-Path $out 'dist/bootstrap-client.ps1'", workflow)
+        self.assertIn(
+            "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $bootstrap -Help",
+            workflow,
+        )
+        self.assertIn("& pwsh -NoProfile -File $bootstrap -Help", workflow)
+        self.assertIn("Windows PowerShell 5.1 R2 bootstrap help failed", workflow)
+        self.assertIn("PowerShell 7 R2 bootstrap help failed", workflow)
+
     def test_download_verifies_tls_manifest_hash_size_and_content(self):
         dest = self.root / "downloaded.bin"
         result = pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,

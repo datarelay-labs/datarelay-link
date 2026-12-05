@@ -306,6 +306,11 @@ jobs:
             --manifest-sha256 $env:R2_TEST_MANIFEST_SHA256 `
             --output-dir $out --receipt $receipt --profile windows
           if ($LASTEXITCODE -ne 0) { throw 'Windows R2 TEST download verification failed' }
+          $bootstrap = Join-Path $out 'dist/bootstrap-client.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $bootstrap -Help
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 R2 bootstrap help failed' }
+          & pwsh -NoProfile -File $bootstrap -Help
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 R2 bootstrap help failed' }
           $installer = Join-Path $out 'windows/install-client.ps1'
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Help
           if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 installer help failed' }
