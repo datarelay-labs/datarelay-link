@@ -3058,18 +3058,18 @@ class ControlPlane:
             en = existing["enabled"] if existing and enabled is None else (1 if enabled else 0 if enabled is not None else 1)
             preset = from_preset or (existing["preset_name"] if existing else None)
             rport = public_port if public_port is not None else (existing["public_port"] if existing else None)
-            if public_hostname is None:
-                hostname = _normalize_stored_public_hostname(
-                    existing["public_hostname"] if existing else None
+            from frp_hostname import normalize_public_hostname_change
+            try:
+                hostname = normalize_public_hostname_change(
+                    existing["public_hostname"] if existing else None,
+                    public_hostname,
                 )
-            else:
-                candidate = _normalize_stored_public_hostname(public_hostname)
-                old_hostname = _normalize_stored_public_hostname(
-                    existing["public_hostname"] if existing else None
-                )
-                hostname = (old_hostname if candidate == old_hostname
-                            else _normalize_public_hostname(public_hostname))
-            if hostname:
+            except ValueError as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            # Revalidate reserved/control collisions for new or changed input.
+            # Unchanged legacy stored values are grandfathered so an unrelated
+            # edit cannot make an otherwise recoverable row unusable.
+            if hostname and (existing is None or existing["public_hostname"] != hostname):
                 control_names = set()
                 config_path = Path(self.root or "/") / "etc/drlink/config.json"
                 if config_path.is_file():

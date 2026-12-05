@@ -426,12 +426,8 @@ def _validate_remote_service_item(item: dict) -> dict:
     if not isinstance(svc, str) or not svc.strip():
         _bundle_error("Remote Service '%s' is missing required field 'service'." % name)
     if "publicHostname" in item:
-        from frp_hostname import normalize_stored_public_hostname
-        try:
-            item = dict(item)
-            item["publicHostname"] = normalize_stored_public_hostname(item["publicHostname"])
-        except (TypeError, ValueError) as exc:
-            _bundle_error("Remote Service '%s': %s" % (name, exc))
+        if not isinstance(item["publicHostname"], str):
+            _bundle_error("Remote Service '%s': public hostname must be a string" % name)
     out = {
         "name": name,
         "destination": dest.strip(),
@@ -1099,6 +1095,7 @@ class V24Plan:
     current_revision: Optional[int] = None
     source_text: str = ""
     structured_security_impact: list[dict] = field(default_factory=list)
+    allow_legacy_hostname_restore: bool = False
 
     @property
     def mutating_changes(self) -> list[dict]:
@@ -1321,7 +1318,13 @@ def _absent_and_present_fields(item: dict) -> None:
         )
 
 
-def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] = None) -> V24Plan:
+def prepare_v24_plan(
+    plane: ControlPlane,
+    raw_text: str,
+    *,
+    role: Optional[str] = None,
+    allow_legacy_hostname_restore: bool = False,
+) -> V24Plan:
     parsed = parse_v24_bundle(raw_text)
     context = parsed["context"]
     body = parsed["body"]
@@ -1830,17 +1833,22 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
                     changes.append({"op": "NO_CHANGE", "kind": "remote-service", "name": name})
                     continue
             if "publicHostname" in item:
-                from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
+                from frp_hostname import normalize_public_hostname_change, preserve_stored_public_hostname
                 try:
-                    previous = normalize_stored_public_hostname(
-                        existing["public_hostname"] if existing is not None else None
+                    hostname = normalize_public_hostname_change(
+                        existing["public_hostname"] if existing is not None else None,
+                        item["publicHostname"],
                     )
-                    candidate = normalize_stored_public_hostname(item["publicHostname"])
-                    if candidate != previous:
-                        normalize_public_hostname(item["publicHostname"])
                 except (TypeError, ValueError) as exc:
-                    _bundle_error("Remote Service '%s': %s" % (name, exc))
-            changes.append({"op": "SET", "kind": "remote-service", "name": name, "item": item})
+                    if not allow_legacy_hostname_restore:
+                        _bundle_error("Remote Service '%s': %s" % (name, exc))
+                    hostname = preserve_stored_public_hostname(item["publicHostname"])
+                item = dict(item)
+                item["publicHostname"] = hostname
+            changes.append({
+                "op": "SET", "kind": "remote-service", "name": name, "item": item,
+                "allow_legacy_hostname_restore": allow_legacy_hostname_restore,
+            })
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]
     if mutating:
@@ -1856,6 +1864,7 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
         base_revision=base_revision,
         current_revision=int(plane.current_revision()),
         source_text=str(raw_text or ""),
+        allow_legacy_hostname_restore=allow_legacy_hostname_restore,
     )
 
 
@@ -1950,7 +1959,10 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
         # retain the strict revision conflict (never last-writer-wins).
         source = str(getattr(plan, "source_text", "") or "")
         if plan.no_change and source.strip():
-            refreshed = prepare_v24_plan(plane, source)
+            refreshed = prepare_v24_plan(
+                plane, source,
+                allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
+            )
             if refreshed.no_change:
                 return refreshed
         raise ConcurrencyError(
@@ -1963,7 +1975,10 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
         )
     source = str(getattr(plan, "source_text", "") or "")
     if source.strip():
-        fresh = prepare_v24_plan(plane, source)
+        fresh = prepare_v24_plan(
+            plane, source,
+            allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
+        )
         resolved_base = getattr(fresh, "base_revision", None)
         if resolved_base is not None and int(resolved_base) != current:
             raise ConcurrencyError(
@@ -2338,6 +2353,9 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                 root=plane.root,
                 server_reachable=reachable,
                 _local_validation=local_validation,
+                allow_legacy_hostname_restore=bool(
+                    change.get("allow_legacy_hostname_restore")
+                ),
             )
     else:
         raise ControlPlaneError("Unsupported bundle change: %s" % kind)

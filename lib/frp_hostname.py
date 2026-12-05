@@ -49,3 +49,36 @@ def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
     if host in reserved or any(host == suffix or host.endswith("." + suffix) for suffix in reserved_suffixes):
         raise ValueError("public hostname uses a reserved DNS suffix")
     return host
+
+
+def preserve_stored_public_hostname(value: Optional[str]) -> Optional[str]:
+    """Return a canonical stored FQDN, preserving legacy non-FQDN values."""
+    try:
+        return normalize_stored_public_hostname(value)
+    except (TypeError, ValueError):
+        return str(value) if value is not None else None
+
+
+def normalize_public_hostname_change(
+    stored: Optional[str], candidate: Optional[str]
+) -> Optional[str]:
+    """Normalize an edit while allowing an unchanged legacy stored value.
+
+    New and changed values still pass the strict input policy. This narrow
+    exception lets old single-label/localhost rows survive unrelated edits
+    and be replaced with a valid hostname.
+    """
+    try:
+        previous = normalize_stored_public_hostname(stored)
+        previous_invalid = False
+    except (TypeError, ValueError):
+        previous = str(stored) if stored is not None else None
+        previous_invalid = bool(stored)
+    if candidate is None:
+        return previous
+    if previous_invalid and candidate == stored:
+        return previous
+    parsed = normalize_stored_public_hostname(candidate)
+    if parsed == previous:
+        return previous
+    return normalize_public_hostname(candidate)

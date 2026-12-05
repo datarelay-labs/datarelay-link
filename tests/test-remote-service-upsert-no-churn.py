@@ -220,6 +220,23 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         self.assertIsNone(row["public_hostname"])
         self.assertEqual(cleared["endpoint_port"], row["public_port"])
 
+    def test_legacy_single_label_hostname_sync_is_preserved_and_replaceable(self):
+        self._upsert(public_hostname="initial.example.com")
+        self.plane.conn.execute(
+            "UPDATE published_services SET public_hostname='localhost' WHERE name='svc-db'"
+        )
+        before = self.plane.conn.execute(
+            "SELECT row_version, public_hostname FROM published_services WHERE name='svc-db'"
+        ).fetchone()
+        for body in ({}, {"public_hostname": "localhost"}):
+            self._upsert(**body)
+            current = self.plane.conn.execute(
+                "SELECT row_version, public_hostname FROM published_services WHERE name='svc-db'"
+            ).fetchone()
+            self.assertEqual(tuple(current), tuple(before))
+        replacement = self._upsert(public_hostname="recovered.example.com")
+        self.assertEqual(replacement["public_hostname"], "recovered.example.com")
+
     def test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn(self):
         # These vectors intentionally include IDNA2003/2008-divergent inputs.
         # The Agent sends the source value once, then compares the Server's

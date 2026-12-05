@@ -50,9 +50,9 @@ class HsiServiceHostnames(unittest.TestCase):
             os.environ.pop(key, None)
 
     def _service(self, owner, name, **kwargs):
-        return self.plane.set_published_service(
-            owner, name, service_type="https", target_mode="self", target_port=8443, **kwargs
-        )
+        options = {"service_type": "https", "target_mode": "self", "target_port": 8443}
+        options.update(kwargs)
+        return self.plane.set_published_service(owner, name, **options)
 
     def test_hostname_is_idna_normalized_and_keeps_port_mode(self):
         self._service(OWNER_A, "portal", public_hostname="BÜCHER.Example.")
@@ -122,25 +122,66 @@ class HsiServiceHostnames(unittest.TestCase):
             "SELECT COUNT(*) FROM published_services WHERE public_hostname='legacy.local'"
         ).fetchone()[0], 1)
 
+    def test_legacy_invalid_hostname_is_preserved_until_replaced(self):
+        for index, legacy in enumerate(("localhost", "localhost.", "foo")):
+            name = "legacy-invalid-" + str(index)
+            self._service(OWNER_A, name)
+            self.plane.conn.execute(
+                "UPDATE published_services SET public_hostname=? WHERE name=?",
+                (legacy, name),
+            )
+            before = self.plane.conn.execute(
+                "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                (name,),
+            ).fetchone()
+
+            with self.subTest(legacy=legacy, operation="unchanged"):
+                self._service(OWNER_A, name)
+                current = self.plane.conn.execute(
+                    "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                    (name,),
+                ).fetchone()
+                self.assertEqual(tuple(current), tuple(before))
+            with self.subTest(legacy=legacy, operation="same-value"):
+                self._service(OWNER_A, name, public_hostname=legacy)
+            with self.subTest(legacy=legacy, operation="non-host-field"):
+                self._service(OWNER_A, name, target_port=9443)
+                current = self.plane.conn.execute(
+                    "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                    (name,),
+                ).fetchone()
+                self.assertEqual(current[1], legacy)
+                self.assertEqual(current[2], 9443)
+            with self.subTest(legacy=legacy, operation="valid-replacement"):
+                replacement = "replacement-%s.example.com" % index
+                self._service(OWNER_A, name, public_hostname=replacement)
+                current = self.plane.conn.execute(
+                    "SELECT public_hostname FROM published_services WHERE name=?", (name,)
+                ).fetchone()
+                self.assertEqual(current[0], replacement)
+
     def test_agent_bundle_can_replay_legacy_local_row_but_new_local_is_denied(self):
         v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
-        self.plane.conn.execute(
-            "INSERT INTO agent_remote_services(name,destination,service_object,enabled,public_hostname,updated_at) "
-            "VALUES('legacy','this-host','ssh',1,'legacy.local','2026-01-01T00:00:00Z')"
-        )
-        saved = """configurationBundle:
+        for index, legacy in enumerate(("legacy.local", "localhost", "localhost.", "foo")):
+            name = "legacy-%d" % index
+            self.plane.conn.execute(
+                "INSERT INTO agent_remote_services(name,destination,service_object,enabled,public_hostname,updated_at) "
+                "VALUES(?, 'this-host','ssh',1,?,'2026-01-01T00:00:00Z')",
+                (name, legacy),
+            )
+            saved = """configurationBundle:
   context: agent
   remoteServices:
-    - name: legacy
+    - name: %s
       destination: this-host
       service: ssh
       enabled: true
-      publicHostname: legacy.local
-"""
-        plan = prepare_v24_plan(self.plane, saved, role="agent")
-        self.assertTrue(plan.no_change)
-        new = saved.replace("name: legacy", "name: fresh").replace("legacy.local", "fresh.local")
-        with self.assertRaisesRegex(BundleError, "reserved DNS suffix"):
+      publicHostname: %s
+""" % (name, legacy)
+            plan = prepare_v24_plan(self.plane, saved, role="agent")
+            self.assertTrue(plan.no_change)
+        new = saved.replace("name: legacy-3", "name: fresh").replace("publicHostname: foo", "publicHostname: localhost")
+        with self.assertRaisesRegex(BundleError, "fully qualified DNS name"):
             prepare_v24_plan(self.plane, new, role="agent")
 
     def test_upgrade_hostname_preflight_is_read_only_and_reports_legacy_rows(self):
@@ -332,7 +373,7 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIsNone(cleared["public_hostname"])
         self.assertEqual(cleared["public_port"], 6000)
 
-    def test_agent_bundle_hostname_is_normalized_and_validated(self):
+    def test_agent_bundle_hostname_validation_is_state_aware(self):
         document = """configurationBundle:
   context: agent
   remoteServices:
@@ -344,14 +385,14 @@ class HsiServiceHostnames(unittest.TestCase):
 """
         parsed = parse_v24_bundle(document)
         remote_service = _validate_remote_service_item(parsed["body"]["remoteServices"][0])
+        self.assertEqual(remote_service["publicHostname"], "PORTAL.Example.com.")
+        from frp_hostname import normalize_public_hostname_change
         self.assertEqual(
-            remote_service["publicHostname"],
+            normalize_public_hostname_change(None, remote_service["publicHostname"]),
             "portal.example.com",
         )
-        invalid = document.replace("PORTAL.Example.com.", '"*.example.com"')
-        invalid_item = parse_v24_bundle(invalid)["body"]["remoteServices"][0]
-        with self.assertRaisesRegex(BundleError, "public hostname"):
-            _validate_remote_service_item(invalid_item)
+        with self.assertRaisesRegex(ValueError, "public hostname"):
+            normalize_public_hostname_change(None, "*.example.com")
 
     def test_agent_one_shot_command_forwards_hostname(self):
         view = {
@@ -460,7 +501,7 @@ class HsiServiceHostnames(unittest.TestCase):
             "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
             "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
             "VALUES('portal','this-host','https',1,'DEGRADED','old.example.com',NULL,"
-            "'old.example.com',1,0,'normal','','now')"
+            "'localhost',1,0,'normal','','now')"
         )
         self.plane.commit_if_autonomous()
         target = export_configuration_v24(self.plane)
@@ -481,7 +522,9 @@ class HsiServiceHostnames(unittest.TestCase):
 """
         apply_v24_plan(self.plane, prepare_v24_plan(self.plane, changed, role="agent"), confirm=True)
         rollback = build_v24_rollback_bundle(self.plane, target)
-        plan = prepare_v24_plan(self.plane, rollback, role="agent")
+        plan = prepare_v24_plan(
+            self.plane, rollback, role="agent", allow_legacy_hostname_restore=True
+        )
         self.assertEqual(
             {(change["op"], change["name"]) for change in plan.changes},
             {("SET", "portal"), ("DELETE", "later")},
@@ -492,7 +535,7 @@ class HsiServiceHostnames(unittest.TestCase):
             "WHERE delete_pending = 0 ORDER BY name"
         ).fetchall()
         self.assertEqual([(row["name"], row["public_hostname"]) for row in rows],
-                         [("portal", "old.example.com")])
+                         [("portal", "localhost")])
 
 
 if __name__ == "__main__":

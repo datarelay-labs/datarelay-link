@@ -8631,6 +8631,7 @@ def set_remote_service_agent(
     preserve_verified: bool = False,
     _local_validation: bool = False,
     managed_request: Optional[dict] = None,
+    allow_legacy_hostname_restore: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Remote Service name")
     # Bundle previews execute local CRUD in a rollback-only savepoint. They
@@ -8663,6 +8664,7 @@ def set_remote_service_agent(
                         server_reachable=server_reachable,
                         reconcile_existing=False,
                         managed_request=managed_request,
+                        allow_legacy_hostname_restore=allow_legacy_hostname_restore,
                     )
                 finally:
                     _agent_synchronize_lock_restore(previous_lock_depth)
@@ -8677,17 +8679,16 @@ def set_remote_service_agent(
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
-    from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
+    from frp_hostname import normalize_public_hostname_change, preserve_stored_public_hostname
     try:
-        old_hostname = normalize_stored_public_hostname(
-            existing["public_hostname"] if existing else None
+        desired_hostname = normalize_public_hostname_change(
+            existing["public_hostname"] if existing else None,
+            public_hostname,
         )
-        hostname_input = (public_hostname if public_hostname is not None else old_hostname)
-        candidate = normalize_stored_public_hostname(hostname_input)
-        desired_hostname = (old_hostname if candidate == old_hostname
-                            else normalize_public_hostname(hostname_input))
     except ValueError as exc:
-        raise ControlPlaneError(str(exc)) from exc
+        if not allow_legacy_hostname_restore:
+            raise ControlPlaneError(str(exc)) from exc
+        desired_hostname = preserve_stored_public_hostname(public_hostname)
     if reconcile_existing and (existing is None or int(existing["delete_pending"] or 0)):
         # F024: a synchronizer's stale iteration row does not authorize a
         # CREATE after the operator has deleted it. Only an explicit public
@@ -9081,12 +9082,8 @@ def set_remote_service_agent(
                 )
                 endpoint_host = remote.get("endpoint_host") or endpoint_host
                 if "public_hostname" in remote:
-                    try:
-                        desired_hostname = normalize_stored_public_hostname(remote.get("public_hostname"))
-                    except ValueError as exc:
-                        raise ControlPlaneError(
-                            "Server returned an invalid Remote Service hostname."
-                        ) from exc
+                    from frp_hostname import preserve_stored_public_hostname
+                    desired_hostname = preserve_stored_public_hostname(remote.get("public_hostname"))
                 endpoint_port = remote.get("endpoint_port")
                 pending = int(remote.get("pending_allocation") or 0)
                 if en:
