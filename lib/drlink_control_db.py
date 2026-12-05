@@ -924,6 +924,11 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
             ("queue_ms", "ALTER TABLE ai_jobs ADD COLUMN queue_ms INTEGER"),
             ("run_ms", "ALTER TABLE ai_jobs ADD COLUMN run_ms INTEGER"),
             ("total_ms", "ALTER TABLE ai_jobs ADD COLUMN total_ms INTEGER"),
+            # Full result spool recovery metadata is committed with status=done.
+            ("output_size", "ALTER TABLE ai_jobs ADD COLUMN output_size INTEGER"),
+            ("output_sha256", "ALTER TABLE ai_jobs ADD COLUMN output_sha256 TEXT"),
+            ("output_stage_name", "ALTER TABLE ai_jobs ADD COLUMN output_stage_name TEXT"),
+            ("output_state", "ALTER TABLE ai_jobs ADD COLUMN output_state TEXT"),
         ):
             if name not in cols:
                 conn.execute(ddl)

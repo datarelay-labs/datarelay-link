@@ -68,7 +68,7 @@
 
 ## Next action
 
-Verify exact-head CI and R2 workflow for `401b8872`, then upload and verify the expanded metadata manifest. No stable/default channel pointer may be written. Resume unresolved HSI, MHJ, A1–A15 and 244-row behavioral closure, preserving exact residual IDs and evidence.
+The latest owner directive reordered work: complete F-014, then F-012/F-015, remaining MHJ, HSI, PKG-R2, A1–A15 audit and final gate. Phase 19 starts F-014; do not continue the earlier PKG-first next action. No stable/default channel pointer may be written. Preserve exact residual IDs and evidence.
 
 ## PKG consumer integration — Server online bootstrap
 
@@ -84,4 +84,11 @@ Verify exact-head CI and R2 workflow for `401b8872`, then upload and verify the 
 - The generated Server online bootstrap fetched its core and four FRP assets from this same TEST prefix, verified and reconstructed the offline bundle, then ran `--help` under `FRP_SERVER_TEST_ROOT`. Receipt: `R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS`. No installation or host state change occurred.
 - The expanded manifest's `SHA256SUMS`, `release-manifest.json`, and `dist/sbom.spdx.json` entries are not covered by this 19-object receipt; they await live verification on the next candidate.
 - F-013 is classified `BLOCKED_PLATFORM_POLICY` per owner decision. `pull_request_target` runs `47480716478`, `47481496778`, and `47482362987` each failed at startup in 0 seconds before steps under GitHub's public-repository default policy. No workflow bypass was attempted; ordinary `pull_request` Engineering System run `47482366200` passed.
+
+## Exact-head expanded metadata receipt — `0c8ef86c0a565b9e43cfd91067eef0ea0bb94c37`
+
+- Live TEST workflow [47483337356](https://github.com/datarelay-labs/datarelay-link/actions/runs/47483337356) completed SUCCESS. Prefix: `test/pr-339/0c8ef86c0a565b9e43cfd91067eef0ea0bb94c37/47483337356/`. Manifest SHA-256: `c01d164eee15d71e2754e9c824bd5837b6b9a006e2c46081f64d04f38d52cf76`.
+- All 22 package objects plus `manifest.json` uploaded and downloaded. Newly included metadata verified via public HTTPS: `SHA256SUMS` 99,752 bytes / SHA-256 `4f7394d6c50a3a180e366e9a3edc021a5bd0ceab8e2621e122f45fef1c4b311e`; `release-manifest.json` 5,872 bytes / SHA-256 `9088d0e8156a650b5de3ad02894466d6680df2048a186f48c137a50a122613a0`; `dist/sbom.spdx.json` 656,147 bytes / SHA-256 `17da79084b46ba98010c31857ffe143e06b8ecf4029a02e450aceb921afc9bce`.
+- Secret hygiene PASS (980 scanned paths); stable-channel sentinel 404. The generated Server online bootstrap consumed its TEST-prefix core/runtime objects and completed `--help` without installing. This remains package-byte and transport acceptance only; installer, Agent, Zero-Touch, update/rollback consumer coverage remains incomplete.
+- Exact-head artifact closure on `0c8ef86c`: PASS (`DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`). Exact-head Fast PR, Windows and macOS jobs are still running at this note; do not claim their completion until actual job results are available.
 

@@ -327,6 +327,61 @@ class AiJobSafetyTests(unittest.TestCase):
                 self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
+    def test_committed_done_spool_rolls_forward_after_publish_failure(self):
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        with mock.patch.object(cp.os, "replace", side_effect=OSError("injected publish crash")):
+            with self.assertRaisesRegex(OSError, "injected publish crash"):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A,
+                    {"stdout": "complete output", "content_b64": "c2VjcmV0"},
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+        row = self.plane.get_ai_job(job_id)
+        stage = self.plane._ai_job_spool_path(job_id).parent / row["output_stage_name"]
+        self.assertEqual(row["status"], "done")
+        self.assertTrue(stage.is_file())
+        self.assertEqual(row["output_size"], stage.stat().st_size)
+        self.assertEqual(row["output_sha256"], __import__("hashlib").sha256(stage.read_bytes()).hexdigest())
+
+        replacement = ControlPlane(self.server_tmp)
+        try:
+            self.assertTrue(replacement._ai_job_spool_path(job_id).is_file())
+            self.assertEqual(replacement.get_ai_job(job_id)["output_state"], "available")
+            self.assertEqual(
+                replacement.consume_ai_job_result(job_id),
+                {"stdout": "complete output", "content_b64": "c2VjcmV0"},
+            )
+        finally:
+            replacement.close()
+
+    def test_spool_digest_mismatch_is_explicit_and_never_summary_fallback(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "full result", "content_b64": "c2VjcmV0"},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        path = self.plane._ai_job_spool_path(job_id)
+        path.write_text('{"stdout":"tampered"}', encoding="utf-8")
+        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+            self.plane.consume_ai_job_result(job_id)
+
+    def test_spool_sweeper_removes_only_stale_unreferenced_stage_files(self):
+        spool = self.plane._ai_job_spool_dir()
+        spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stale = spool / "orphan.dead.tmp"
+        fresh = spool / "writer.active.tmp"
+        stale.write_bytes(b"orphan")
+        fresh.write_bytes(b"in progress")
+        os.utime(stale, (time.time() - 1200, time.time() - 1200))
+        result = self.plane.sweep_ai_job_result_spools(tmp_ttl_seconds=600)
+        self.assertEqual(result["removed"], 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
     def test_stale_attempt_rejection(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)

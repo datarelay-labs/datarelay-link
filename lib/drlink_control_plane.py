@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import tarfile
 import tempfile
 import threading
@@ -480,6 +481,25 @@ class ControlPlane:
         # reverse if the local transaction rolls back. Not a distributed txn.
         self._agent_mgmt_side_effects: list = []
         self._service_sni_refresh_pending = False
+        self._ai_spool_sweep_lock = threading.Lock()
+        self._ai_spool_sweep_at = 0.0
+        if not self._read_only and self.conn is not None:
+            # Recovery is bounded to committed done rows. It is safe to repeat
+            # after a crash and keeps a committed result from silently becoming
+            # a summary-only result on the next Server open.
+            try:
+                if self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+                ).fetchone():
+                    ensure_ai_jobs_safety_schema_once(self.conn)
+                    self.recover_ai_job_result_spools()
+                    self.sweep_ai_job_result_spools()
+                    self._ai_spool_sweep_at = time.monotonic()
+            except sqlite3.Error:
+                # Startup must not turn a spool-recovery read error into a
+                # successful result. The affected job remains queryable and
+                # explicit recovery is retried on its next consume.
+                pass
 
     # --- connection ownership ---------------------------------------------
     # One sqlite3 connection must never be used by two threads at once: that
@@ -6128,6 +6148,7 @@ class ControlPlane:
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
         ensure_ai_jobs_safety_schema_once(self.conn)
+        self._maybe_sweep_ai_job_result_spools()
         with self.batch():
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
@@ -6337,11 +6358,16 @@ class ControlPlane:
     def _stage_ai_job_result_blob(self, job_id: str, result: dict) -> Path:
         """Stage full output privately; publish only after the job CAS commits."""
         spool_dir = self._ai_job_spool_dir()
-        spool_dir.mkdir(parents=True, exist_ok=True)
+        spool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = spool_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ControlPlaneError("AI result spool path is not a directory")
+        if info.st_mode & 0o077:
+            os.chmod(str(spool_dir), 0o700)
         tmp = spool_dir / (job_id + "." + secrets.token_hex(12) + ".tmp")
         raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
         try:
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 view = memoryview(raw)
                 while view:
@@ -6352,6 +6378,7 @@ class ControlPlane:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            self._fsync_directory(spool_dir)
         except BaseException:
             try:
                 tmp.unlink()
@@ -6360,21 +6387,146 @@ class ControlPlane:
             raise
         return tmp
 
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        fd = os.open(str(path), flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def recover_ai_job_result_spools(self) -> dict:
+        """Roll forward committed result stages and mark unrecoverable output."""
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        directory = self._ai_job_spool_dir()
+        rows = list(self.conn.execute(
+            "SELECT id,output_size,output_sha256,output_stage_name,output_state "
+            "FROM ai_jobs WHERE status='done' AND output_size IS NOT NULL "
+            "AND COALESCE(output_state,'') NOT IN ('consumed','output_lost')"
+        ))
+        repaired = lost = 0
+        for row in rows:
+            final = self._ai_job_spool_path(row["id"])
+            stage_name = str(row["output_stage_name"] or "")
+            stage = directory / stage_name if stage_name and Path(stage_name).name == stage_name else None
+            candidate = final if final.exists() else stage
+            valid = False
+            if candidate is not None:
+                try:
+                    info = candidate.lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_size == int(row["output_size"]):
+                        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                        valid = secrets.compare_digest(digest, str(row["output_sha256"] or ""))
+                except OSError:
+                    valid = False
+            if valid and not final.exists() and stage is not None:
+                os.replace(str(stage), str(final))
+                self._fsync_directory(directory)
+                repaired += 1
+            elif not valid:
+                with self.batch():
+                    marked = self.conn.execute(
+                        "UPDATE ai_jobs SET output_state='output_lost',output_stage_name=NULL "
+                        "WHERE id=? AND status='done' AND output_size=? AND output_sha256=?",
+                        (row["id"], row["output_size"], row["output_sha256"]),
+                    )
+                if marked.rowcount == 1:
+                    lost += 1
+        return {"repaired": repaired, "output_lost": lost}
+
+    def sweep_ai_job_result_spools(self, *, max_entries: int = 128, tmp_ttl_seconds: int = 600) -> dict:
+        """Remove bounded orphan stages without following links or paths."""
+        directory = self._ai_job_spool_dir()
+        if not directory.exists():
+            return {"removed": 0, "deferred": 0}
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ControlPlaneError("AI result spool path is not a directory")
+        referenced = {
+            str(row[0]) for row in self.conn.execute(
+                "SELECT output_stage_name FROM ai_jobs WHERE output_stage_name IS NOT NULL"
+            )
+        }
+        removed = deferred = 0
+        with os.scandir(str(directory)) as entries:
+            for entry in entries:
+                if removed + deferred >= max(1, int(max_entries)):
+                    break
+                if not entry.name.endswith(".tmp") or entry.name in referenced:
+                    continue
+                try:
+                    entry_info = entry.stat(follow_symlinks=False)
+                    if time.time() - entry_info.st_mtime < max(1, int(tmp_ttl_seconds)):
+                        deferred += 1
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        deferred += 1
+                        continue
+                    # Unlinking a symlink removes only the link itself; it never
+                    # traverses its target. Other directories/files stay untouched.
+                    os.unlink(entry.path)
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    deferred += 1
+        if removed:
+            self._fsync_directory(directory)
+        if removed or deferred:
+            logging.getLogger(__name__).info(
+                "AI_RESULT_SPOOL_SWEEP removed=%d deferred=%d", removed, deferred
+            )
+        return {"removed": removed, "deferred": deferred}
+
+    def _maybe_sweep_ai_job_result_spools(self) -> None:
+        now = time.monotonic()
+        if now - self._ai_spool_sweep_at < 60:
+            return
+        with self._ai_spool_sweep_lock:
+            now = time.monotonic()
+            if now - self._ai_spool_sweep_at < 60:
+                return
+            self._ai_spool_sweep_at = now
+            self.sweep_ai_job_result_spools()
+
     def consume_ai_job_result(self, job_id: str) -> Optional[dict]:
-        """Return and delete the full AI job result (spool first, then SQLite summary)."""
-        path = self._ai_job_spool_path(job_id)
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                data = None
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            if isinstance(data, dict):
-                return data
+        """Return a verified full result; never hide corruption with a summary."""
+        self.recover_ai_job_result_spools()
         job = self.get_ai_job(job_id)
+        path = self._ai_job_spool_path(job_id)
+        if job and job.get("output_state") == "output_lost":
+            raise ControlPlaneError("AI job output is unavailable (output_lost)")
+        if path.exists():
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ControlPlaneError("AI job output is not a regular file")
+                raw = path.read_bytes()
+                expected_size = job.get("output_size") if job else None
+                expected_hash = job.get("output_sha256") if job else None
+                if expected_size is not None and len(raw) != int(expected_size):
+                    raise ControlPlaneError("AI job output size mismatch")
+                if expected_hash and not secrets.compare_digest(
+                    hashlib.sha256(raw).hexdigest(), str(expected_hash)
+                ):
+                    raise ControlPlaneError("AI job output digest mismatch")
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ControlPlaneError("AI job output is invalid JSON")
+            except (OSError, UnicodeError, ValueError, TypeError) as exc:
+                raise ControlPlaneError("AI job output is corrupt") from exc
+            path.unlink()
+            self._fsync_directory(path.parent)
+            if job:
+                with self.batch():
+                    self.conn.execute(
+                        "UPDATE ai_jobs SET output_state='consumed',output_stage_name=NULL WHERE id=?",
+                        (job_id,),
+                    )
+            return data
+        if job and job.get("output_size") is not None and job.get("output_state") != "consumed":
+            raise ControlPlaneError("AI job output is unavailable (output_lost)")
         if job and isinstance(job.get("result"), dict):
             return dict(job["result"])
         return None
@@ -6455,6 +6607,10 @@ class ControlPlane:
         now = utc_now_iso()
         done_ms = _epoch_ms()
         staged = self._stage_ai_job_result_blob(job_id, full)
+        raw_spool = staged.read_bytes()
+        output_size = len(raw_spool)
+        output_sha256 = hashlib.sha256(raw_spool).hexdigest()
+        output_stage_name = staged.name
         try:
             with self.batch():
                 _transitions.transition(
@@ -6462,6 +6618,10 @@ class ControlPlane:
                     owner_id=client_id, expected_claim_token=expected_token,
                     updates={"result_json": json.dumps(safe, sort_keys=True)[:8000],
                              "updated_at": now,
+                             "output_size": output_size,
+                             "output_sha256": output_sha256,
+                             "output_stage_name": output_stage_name,
+                             "output_state": "available",
                              "total_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)),
                              "run_ms": max(0, done_ms - int(row["enqueued_ms"] or 0)
                                            - int(row["queue_ms"] or 0))})
@@ -6473,7 +6633,9 @@ class ControlPlane:
             raise
         # A terminal timeout/cancel can never leave readable output behind: the
         # immutable spool becomes visible only after the exact attempt commits.
-        os.replace(str(staged), str(self._ai_job_spool_path(job_id)))
+        final = self._ai_job_spool_path(job_id)
+        os.replace(str(staged), str(final))
+        self._fsync_directory(final.parent)
 
     def get_ai_job(self, job_id: str) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()

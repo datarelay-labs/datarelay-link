@@ -1,0 +1,27 @@
+# Structural hardening product-wide — phase 19 (F-014 initial recovery batch)
+
+## Scope and state
+
+- Selected repo/worktree/branch: this repository, `feat/structural-hardening-product-wide-20261204`.
+- Frozen owner E2E candidate `5e562292`, PR #338 and other worker/lab state were not touched.
+- Exact source under test: working tree based on `0c8ef86c0a565b9e43cfd91067eef0ea0bb94c37`; implementation commit/push is pending at report creation.
+- Owner’s newest ordered directive in `HANDOFF.md`: F-014 → F-012 → F-015 → MHJ → remaining HSI → PKG-R2 → A1–A15 audit → final gate. This batch starts F-014.
+
+## F-014 RED → fix → GREEN
+
+- RED: a failure after `ai_jobs.status='done'` committed but before `os.replace(stage, final)` left a completed job with only an unreferenced random stage file. The previous schema had no committed output size, digest, stage identity or explicit loss state.
+- Fix: additive `ai_jobs` output metadata columns are written in the same transition CAS that marks `done`. Server initialization rolls forward a committed stage only after exact size/SHA-256 verification; absent or mismatched output is marked `output_lost`. Output consumption checks regular-file type, size, SHA-256 and JSON and raises an explicit error instead of silently returning the bounded SQLite summary. Stage files use 0600, the spool directory is tightened to 0700, writes are fsynced, replacement/unlink is followed by directory fsync, and stage creation uses `O_NOFOLLOW`. A bounded sweeper removes stale unreferenced temporary files without following symlinks. The shared ai_jobs transition-column registry was extended for the metadata.
+- GREEN: `python3 tests/test-v24-ai-job-safety.py` — final PASS 18/18, 24.071s, exact working-tree code with periodic bounded claim-time sweep. Includes existing claimant/timeout/revocation cases plus post-CAS publish failure and restart roll-forward, digest corruption to `output_lost`, and stale orphan removal while preserving a fresh stage. Fixture uses a local ephemeral management listener. Initial unapproved run failed before assertions at loopback bind (`PermissionError`); identical command ran through ordinary scoped loopback approval and passed.
+- Adjacent: `python3 tests/test-transition-registry-contract.py` — PASS 2/2; `python3 tests/test-ai-jobs-schema-once.py` — PASS 8/8; `python3 tests/test-v24-ai-jobs-json1-independence.py` — PASS 5/5. `python3 tools/structure_lint.py --check` — PASS S1–S7=0 after checking guarded update rowcount. `git diff --check` — PASS. `python3 -m py_compile` — PASS for changed Python files.
+- `bash scripts/build-release-artifacts.sh` — PASS (bundles, SHA256SUMS 974 files, release metadata, SBOM and governance). `bash tests/test-change-closure-artifacts.sh` — PASS `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS` after ordinary scoped Git metadata approval. The reported source-stamp warning is expected before the pending implementation commit; artifacts will be regenerated against the committed source SHA.
+- A first intermediate test run exposed missing transition registry columns and timed out two product cases because completion was rejected; registry was corrected and the final 18/18 run passed. This failure is retained as RED evidence, not counted as green.
+
+## Exact residual IDs
+
+- `F-014`: PARTIAL. Not yet run: actual `kill -9` crash matrix covering before/during stage write, stage-before-CAS, CAS-before-replace, replace-before-consume and consume interruption; legacy output migration semantics; all symlink/ancestor path cases; precise corrupt-JSON error case; result/output total/file-count caps; unconsumed spool TTL aligned to job retention; periodic sweep scheduling and persistent/auditable cleanup/expiry/rejection counters; separate longer-duration matrix. These remain OPEN in the ledger.
+- `F-012`, `F-015`, `MHJ-0..5`, remaining `HSI-0..4`, `PKG-0..5`, `A1..A15` independent re-audit, `N-002/N-003`, 244 behavioral-closure evidence, retro current-HEAD verifier audit, and final exact-HEAD gate remain OPEN/PARTIAL per ledger. No final gate is claimed.
+- `F-013`: `BLOCKED_PLATFORM_POLICY`; no workflow/event bypass attempted.
+
+## Next action
+
+Finish the remaining F-014 spool invariants and fault-injection tests, then proceed to F-012 and F-015 per the newest owner order. Keep exact residual IDs in the ledger; regenerate derived artifacts and verify exact-head CI after source changes. No merge, deployment, production, stable package publication, or release.
