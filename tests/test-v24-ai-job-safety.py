@@ -420,6 +420,17 @@ class AiJobSafetyTests(unittest.TestCase):
                 self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
+    def test_read_only_spool_filesystem_fails_before_leaving_stage(self):
+        import errno
+        import drlink_control_plane as cp
+
+        job_id = "job_read_only"
+        with mock.patch.object(cp.os, "open", side_effect=OSError(errno.EROFS, "read-only filesystem")):
+            with self.assertRaises(OSError) as raised:
+                self.plane._stage_ai_job_result_blob(job_id, {"stdout": "must not persist"})
+        self.assertEqual(raised.exception.errno, errno.EROFS)
+        self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
+
     def test_committed_done_spool_rolls_forward_after_publish_failure(self):
         import drlink_control_plane as cp
 
@@ -608,6 +619,27 @@ class AiJobSafetyTests(unittest.TestCase):
         self.plane.sweep_ai_job_result_spools()
         self.assertFalse(final.exists())
         self.assertEqual(self.plane.get_ai_job(job_id)["output_cleanup_pending"], 0)
+
+    def test_final_spool_symlink_is_rejected_and_swept_without_touching_target(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, {"stdout": "verified before replacement"},
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        final = self.plane._ai_job_spool_path(job_id)
+        outside = Path(self.server_tmp) / "outside-result.json"
+        outside.write_text('{"stdout":"outside"}', encoding="utf-8")
+        final.unlink()
+        final.symlink_to(outside)
+
+        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+            self.plane.consume_ai_job_result(job_id)
+        self.assertEqual(outside.read_text(encoding="utf-8"), '{"stdout":"outside"}')
+        self.plane.sweep_ai_job_result_spools()
+        self.assertFalse(final.is_symlink())
+        self.assertTrue(outside.is_file())
+        self.assertEqual(outside.read_text(encoding="utf-8"), '{"stdout":"outside"}')
 
     def test_invalid_retention_setting_fails_before_creating_stage_file(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
