@@ -624,3 +624,38 @@ Phase 30 disposition: focused A1–A15 regression coverage is green at the revie
 - F-013 remains `BLOCKED_PLATFORM_POLICY`; no workflow bypass was attempted.
 
 No final gate, merge, deployment, stable publication or release is claimed.
+
+## Phase 32 — exact-head A1–A15 refresh and CI teardown finding (2026-12-05)
+
+### A1–A15 current-source regression refresh
+
+On exact source/artifact candidate `fd95193202d37365e400e18b6a95e2f5414d4a15`, the owner-requested focused refresh completed successfully:
+
+| Area | Current-head evidence |
+|---|---|
+| A1 OAuth error handling | `tests/test-mcp-public-endpoint-e2e.py -k malformed_basic` PASS 1/1 |
+| A2/A6 transaction and mutation ownership | `tests/test-batch-transaction-ownership.py` PASS 11/11 |
+| A3 analyzer and transition registry | `tests/test-structure-lint-rules-v2.py` PASS 16/16; `tests/test-transition-registry-contract.py` PASS 2/2; strict S1–S7 all zero |
+| A5 retro verifier contract | `tests/test-retro-detect-report.py` PASS 7/7; `tools/retro_detect.py --verify-manifest` PASS, 35 entries |
+| A6/A10 Remote Service lifecycle/reference closure | `tests/test-v24-remote-service-distributed-atomicity.py` PASS 48/48; `tests/test-server-epoch-protocol.py` PASS 11/11 |
+| A7–A9 AI claim and job safety | `tests/test-v24-ai-job-safety.py` PASS 41/41; `tests/test-v24-ai-claim-revalidation.py` PASS 28/28 |
+| A11/A12/A14 restore and retirement | `tests/test-v24-restore-client-inventory.py` PASS 17/17; `tests/test-v24-managed-host-retirement.py` PASS 12/12 |
+| A13 retention reporting | `tests/test-enrollment-retention-recovery-guidance.py` PASS 4/4; retention policy all 8 markers PASS |
+| A15 schema boundaries | `tests/test-schema-migration-transaction-boundaries.py` PASS 5/5; `tests/test-ai-jobs-schema-once.py` PASS 8/8; `tests/test-v24-ai-jobs-json1-independence.py` PASS 5/5 |
+
+This is focused behavioral evidence only. Independent A1–A15 design/provenance re-audit, N-002/N-003/N-006, and the 244-row final behavioral proof remain OPEN.
+
+| Finding | Domain | Disposition | Invariant | RED → GREEN evidence | Commit | Actual evidence |
+|---|---|---|---|---|---|---|
+| F-016 | MCP E2E test fixture AgentLoop teardown | FIXED; exact-head CI pending | Test teardown must wait for any bounded in-flight Agent HTTP request before closing shared ControlPlane state; the stop event cannot cancel an active urllib call | RED: exact-head lint run `47516574969`, job `145663340229`, Fast deterministic PR gate failed at `test_timeout_bounding_policy_timing_revocation_rotation` because `test-ai-agent-client-l` remained alive after the 5s join. Focused RED: new `AgentWorkerShutdownTests.test_stop_waits_for_an_inflight_claim_request` failed after a 5.1s blocked claim with old 5s join. GREEN: bounded join increased to 15s (beyond AgentLoop's 10s HTTP timeout); focused regression plus original revocation case PASS 2/2; complete affected `tests/test-ai-access-mcp-e2e.py` PASS 22/22; py_compile and `git diff --check` PASS. | `c91e93c9` | Test-only lifecycle margin change; no product authorization or timeout behavior changed. New exact-head CI must confirm the full Fast PR gate. |
+
+### Phase 32 exact residuals
+
+- A1–A15 focused current-source regressions are refreshed at `fd951932`; full independent re-audit, N-002/N-003/N-006 and 244-row behavioral closure remain OPEN.
+- F-016 exact-head lint CI remains pending at `c91e93c9`.
+- HSI-0..4 still lacks the current-runtime shared-stream live Control traffic fixture because supported nginx stream module binaries are absent; exact residuals remain in Phase 31.
+- MHJ-0..5, PKG-0..5 exhaustive audit and remaining platform acceptance remain OPEN.
+- P-1/P-4, H-1/H-2/H-5, final Fast PR, non-Docker `tests/run-all.sh`, retirement/restore/package-hash confirmation, exact-head artifact closure and final gate remain OPEN.
+- Governance `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`; no bypass was attempted.
+
+No final-gate file, merge, deployment, stable publication or release is claimed.
