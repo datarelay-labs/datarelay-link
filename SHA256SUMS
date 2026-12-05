@@ -184,7 +184,7 @@ e0000bbeb483b01ae2e7c05458b0f6ada06a278eadcb6a180155e703f5970ab4  native/drlink-
 3fa06e612c44bf1b3046a198320d46d4bf420db760acb8c6a170092cb3e2513e  native/drlink-mcp-runtime/src/lib.rs
 be24a3f1f6d7fd94b99a8e684c2107a8b433d65575307c52e6ea1496076fc4a5  packaging/homebrew/Formula/data-relay-link.rb
 b54924ff2082d90130a429ab3a99f518285c32be7c39d1bf41c4823ae55495f5  run-logs/structural-hardening-20261203.md
-ce045321cd88e3b7b43b26772403f4d400662d1b49aee074a1ba21b2a9c74eb7  run-logs/structural-hardening-product-wide-ledger.md
+f840cd6af880e13d9194fa6d0fccd919f294946e992f79e729e10aeec36bed8f  run-logs/structural-hardening-product-wide-ledger.md
 03865169ee07064f6af180a59b3d3b3ae609bb1f348b909042702a4506150926  run-logs/structural-hardening-product-wide-phase-1.md
 8fd0ff9d8e3315a67cc1e4d916a2b25bb5f66e74f4f87fb6b4f7c66c7a25e9fb  run-logs/structural-hardening-product-wide-phase-10-20261205.md
 27ca868a79b0135785da77c547e5957657bca583233995451e3dd774d70f9c45  run-logs/structural-hardening-product-wide-phase-11-20261205.md
@@ -205,7 +205,7 @@ fe0b320425d9a1a52ac26d528bca00496ecd937d537339256b1fe0a6b4862506  run-logs/struc
 d26bc0b35e289012830e3ce973f46aa47655dafe10ed203a8be4dd29bff47344  run-logs/structural-hardening-product-wide-phase-25-20261205.md
 52337015afd699b63726a04e219884da958978a1d2a942eb20cd5df62eea459e  run-logs/structural-hardening-product-wide-phase-26-20261205.md
 9bd7f426866a3fe2d01d5d31345fec1742a9c50051a3309e437b72af904a451b  run-logs/structural-hardening-product-wide-phase-27-20261205.md
-99a11070e11c413059b91827c9883b7c9096738742e78556d97286c31380693c  run-logs/structural-hardening-product-wide-phase-28-20261205.md
+a725bf6b5dd8444526c824112c43c13bfd2b203103b680e3d30c7eef59efc801  run-logs/structural-hardening-product-wide-phase-28-20261205.md
 dd2077dac4bc8c5059e6e61cedbe0a3066322f51ff0a1c2894dd7403af831239  run-logs/structural-hardening-product-wide-phase-3.md
 ecda748e62b84f83c913e07290b185f6c14f1fa36b69611d04bcbbd58bad561d  run-logs/structural-hardening-product-wide-phase-4.md
 adaac9d2ccd8a53ffe619e5bd24235ae05682acacbd9bc6a994206e2cb6a1dba  run-logs/structural-hardening-product-wide-phase-5.md
