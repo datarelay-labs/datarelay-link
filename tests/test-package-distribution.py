@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Fail-closed package manifest, HTTPS download, and resume regressions."""
+import hashlib
+import http.server
+import json
+import os
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import drlink_package_distribution as pkg  # noqa: E402
+sys.path.insert(0, str(ROOT / "tools"))
+import r2_test_upload  # noqa: E402
+
+
+class PackageDistributionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="drlink-pkg-")
+        self.root = Path(self.tmp.name)
+        self.payload = b"immutable-package-content" * 100
+        (self.root / "dist").mkdir()
+        (self.root / "dist" / "client.bin").write_bytes(self.payload)
+        self.manifest = pkg.build_manifest(
+            self.root, ["dist/client.bin"], source_sha="a" * 40,
+            namespace="test/pr-339/" + "a" * 40 + "/123",
+        )
+        self.cert = self.root / "cert.pem"
+        self.key = self.root / "key.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(self.key), "-out", str(self.cert), "-days", "1",
+            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        payload = self.payload
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(inner):
+                if not inner.path.endswith("dist/client.bin"):
+                    inner.send_error(404)
+                    return
+                body = payload
+                start = 0
+                range_header = inner.headers.get("Range", "")
+                if range_header.startswith("bytes="):
+                    start = int(range_header[6:].split("-", 1)[0])
+                    body = payload[start:]
+                    inner.send_response(206)
+                    inner.send_header("Content-Range", "bytes %d-%d/%d" %
+                                      (start, len(payload) - 1, len(payload)))
+                else:
+                    inner.send_response(200)
+                inner.send_header("Content-Length", str(len(body)))
+                inner.end_headers()
+                inner.wfile.write(body)
+
+            def log_message(inner, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self.cert, self.key)
+        self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = "https://127.0.0.1:%d" % self.server.server_address[1]
+        self.test_tls = ssl._create_unverified_context()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def test_manifest_binds_source_size_sha_and_test_namespace(self):
+        item = self.manifest["objects"][0]
+        self.assertEqual(len(self.payload), item["size"])
+        self.assertEqual(hashlib.sha256(self.payload).hexdigest(), item["sha256"])
+        with self.assertRaisesRegex(pkg.PackageError, "namespace"):
+            pkg.build_manifest(self.root, ["dist/client.bin"], source_sha="a" * 40,
+                               namespace="releases/stable")
+        with self.assertRaisesRegex(pkg.PackageError, "namespace"):
+            pkg.validate_manifest(dict(self.manifest, namespace="test/../stable"))
+
+    def test_download_verifies_tls_manifest_hash_size_and_content(self):
+        dest = self.root / "downloaded.bin"
+        result = pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,
+                                       ssl_context=self.test_tls)
+        self.assertEqual(self.payload, result.read_bytes())
+        wrong = dict(self.manifest)
+        wrong["objects"] = [dict(self.manifest["objects"][0], size=len(self.payload) + 1)]
+        with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
+            pkg.download_verified(self.base, wrong, "dist/client.bin", self.root / "bad.bin",
+                                  ssl_context=self.test_tls)
+        with self.assertRaisesRegex(pkg.PackageError, "HTTPS"):
+            pkg.download_verified(self.base.replace("https:", "http:"), self.manifest,
+                                  "dist/client.bin", self.root / "http.bin")
+
+    def test_resume_uses_range_and_verifies_complete_object(self):
+        dest = self.root / "resumed.bin"
+        dest.with_name(dest.name + ".part").write_bytes(self.payload[:17])
+        pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,
+                              ssl_context=self.test_tls)
+        self.assertEqual(self.payload, dest.read_bytes())
+        self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+    def test_manifest_pin_and_tamper_fail_closed(self):
+        path = self.root / "manifest.json"
+        raw = json.dumps(self.manifest, sort_keys=True, indent=2).encode() + b"\n"
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.manifest, pkg.load_manifest(path, expected_sha256=digest))
+        with self.assertRaisesRegex(pkg.PackageError, "digest mismatch"):
+            pkg.load_manifest(path, expected_sha256="0" * 64)
+        tampered = self.root / "tampered.bin"
+        tampered.write_bytes(self.payload + b"x")
+        with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
+            pkg.verify_file(tampered, self.manifest["objects"][0])
+
+    def test_uploader_writes_only_test_prefix_and_refuses_overwrite(self):
+        class MissingKey(Exception):
+            response = {"Error": {"Code": "404"}}
+
+        class FakeS3:
+            def __init__(inner):
+                inner.objects = {}
+
+            def head_object(inner, *, Bucket, Key):
+                if Key not in inner.objects:
+                    raise MissingKey()
+                return {"ContentLength": len(inner.objects[Key])}
+
+            def put_object(inner, *, Bucket, Key, Body, ContentType):
+                inner.objects[Key] = Body.read()
+
+        fake = FakeS3()
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        written = r2_test_upload.upload_manifest_objects(
+            fake, "datarelay-link", self.root, self.manifest, manifest_path)
+        self.assertEqual(2, len(written))
+        self.assertTrue(all(key.startswith("test/") for key in fake.objects))
+        with self.assertRaisesRegex(pkg.PackageError, "overwrite"):
+            r2_test_upload.upload_manifest_objects(
+                fake, "datarelay-link", self.root, self.manifest, manifest_path)
+        self.assertEqual(2, len(fake.objects))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

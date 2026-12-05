@@ -1,0 +1,130 @@
+name: Package distribution R2 test namespace
+
+on:
+  push:
+    branches: [feat/structural-hardening-product-wide-20261204]
+    paths:
+      - '.github/workflows/package-r2-test.yml'
+      - 'lib/drlink_package_distribution.py'
+      - 'tools/package-manifest.py'
+      - 'tools/r2_test_upload.py'
+      - 'tools/check_r2_secret_hygiene.py'
+      - 'tests/test-package-distribution.py'
+      - 'scripts/build-release-artifacts.sh'
+      - 'dist/**'
+      - 'install-server.sh'
+      - 'install-client.sh'
+      - 'windows/install-client.ps1'
+      - 'uninstall-*.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  test-namespace:
+    if: github.repository == 'datarelay-labs/datarelay-link'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout pushed source without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and verify source artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-release-artifacts.sh
+          scripts/verify-sha256sums.sh
+          python3 tests/test-package-distribution.py
+
+      - name: Install pinned S3 client dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check \
+            boto3==1.37.38 botocore==1.37.38 s3transfer==0.11.5 \
+            jmespath==1.0.1 python-dateutil==2.9.0.post0 urllib3==2.3.0 six==1.17.0
+
+      - name: Create immutable TEST manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          namespace="test/pr-339/${GITHUB_SHA}/${GITHUB_RUN_ID}"
+          manifest="$RUNNER_TEMP/package-manifest.json"
+          python3 tools/package-manifest.py create \
+            --root . --source-sha "$GITHUB_SHA" --namespace "$namespace" \
+            --output "$manifest" \
+            dist/bootstrap-server-core.tar \
+            dist/bootstrap-server.sh \
+            dist/bootstrap-server-online.sh \
+            dist/bootstrap-client.sh \
+            dist/bootstrap-client.ps1 \
+            install-server.sh install-client.sh \
+            windows/install-client.ps1 uninstall-server.sh uninstall-client.sh
+          digest="$(sha256sum "$manifest" | awk '{print $1}')"
+          printf 'manifest_path=%s\nmanifest_sha256=%s\nnamespace=%s\n' \
+            "$manifest" "$digest" "$namespace" >> "$GITHUB_OUTPUT"
+          echo "R2_TEST_NAMESPACE=$namespace"
+          echo "R2_TEST_MANIFEST_SHA256=$digest"
+
+      - name: Upload only immutable TEST namespace objects
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$R2_ENDPOINT" || -z "$R2_BUCKET" || -z "$R2_ACCESS_KEY_ID" || -z "$R2_SECRET_ACCESS_KEY" ]]; then
+            echo 'ERROR: R2 TEST upload configuration is unavailable' >&2
+            exit 1
+          fi
+          upload_log="$RUNNER_TEMP/r2-test-upload.log"
+          python3 tools/r2_test_upload.py \
+            --root . \
+            --manifest '${{ steps.manifest.outputs.manifest_path }}' \
+            --manifest-sha256 '${{ steps.manifest.outputs.manifest_sha256 }}' \
+            --endpoint "$R2_ENDPOINT" --bucket "$R2_BUCKET" > "$upload_log" 2>&1
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$upload_log" '${{ steps.manifest.outputs.manifest_path }}'
+          cat "$upload_log"
+
+      - name: Download from official HTTPS domain and verify manifest, size, and SHA-256
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "$R2_PUBLIC_URL" != https://* ]]; then
+            echo 'ERROR: official R2 download URL must use HTTPS' >&2
+            exit 1
+          fi
+          prefix="$R2_PUBLIC_URL/${{ steps.manifest.outputs.namespace }}"
+          downloaded="$RUNNER_TEMP/downloaded-manifest.json"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            "$prefix/manifest.json" --output "$downloaded"
+          manifest_digest="$(sha256sum "$downloaded" | awk '{print $1}')"
+          [[ "$manifest_digest" == '${{ steps.manifest.outputs.manifest_sha256 }}' ]]
+          mkdir -p "$RUNNER_TEMP/r2-packages"
+          while IFS= read -r package_path; do
+            [[ -n "$package_path" ]] || continue
+            python3 tools/package-manifest.py download \
+              --manifest "$downloaded" --manifest-sha256 "$manifest_digest" \
+              --base-url "$R2_PUBLIC_URL" --path "$package_path" \
+              --output "$RUNNER_TEMP/r2-packages/$package_path"
+          done < <(python3 - "$downloaded" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              manifest = json.load(f)
+          for item in manifest['objects']:
+              print(item['path'])
+          PY
+          )
+          echo 'R2_TEST_PUBLIC_DOWNLOAD_AND_SHA_SIZE_VERIFY=PASS'
+          echo 'R2_STABLE_CHANNEL_WRITE=NOT_RUN'
+
