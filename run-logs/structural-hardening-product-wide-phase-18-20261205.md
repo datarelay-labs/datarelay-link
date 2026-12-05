@@ -29,6 +29,7 @@
 - Workflow YAML parse -> PASS. `git diff --check` -> PASS.
 - `python3 tools/check_r2_secret_hygiene.py --root .` plus explicit untracked package files/workflow -> PASS, scanned 975 paths, no credential or signed-URL material found. No local R2 credential values were accessed or printed.
 - Live R2 test has not run yet; this exact branch push workflow will perform only TEST namespace upload and public-domain download/verification. Stable promotion remains NOT_RUN pending separate owner approval.
+- Initial workflow run `47478527280` on exact `5a158bf4192f8f4b7ff55e4add901b3d151e9d97` failed before any secret-bearing step: shallow checkout omitted a Git object referenced by a native runtime provenance file (`ERROR: source HEAD is unavailable ... runtime-build.json`). The workflow now fetches full history. No R2 write occurred in the failed run.
 
 ## Exact residual IDs after this phase
 
