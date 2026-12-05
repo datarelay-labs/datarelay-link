@@ -14,6 +14,8 @@ Each manifest entry binds a safe relative path, exact byte length and SHA-256. C
 
 The workflow checks that an object key does not already exist before upload. It writes no key outside `test/`; it does not delete objects, update `stable` or `latest`, or write a channel used by real installs. Stable promotion and official public release require separate owner approval.
 
+The Server online bootstrap accepts `FRP_SERVER_PACKAGE_BASE_URL` as an explicit HTTPS prefix. When set, it fetches all pinned core and runtime objects only from that prefix; it does not fall back to GitHub. The R2 workflow exercises this consumer against the run's TEST prefix with `--help` and an isolated test root, which verifies transport and package hashes without installing or changing host state. When unset, existing source-ref GitHub behavior remains in place until a stable R2 manifest and consumer rollout are separately qualified.
+
 After package downloads, the workflow makes a read-only request to `stable/channel.json` and requires HTTP 404 as a sentinel that this TEST path did not populate the stable channel.
 
 ## R2 test configuration

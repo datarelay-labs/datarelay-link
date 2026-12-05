@@ -25,7 +25,10 @@ drlink_online_install() (
   trap 'rm -rf -- "$work"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  base="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$ref"
+  base="${FRP_SERVER_PACKAGE_BASE_URL:-https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$ref}"
+  [[ "$base" == https://* && "$base" != *'?'* && "$base" != *'#'* && "$base" != *@* ]] ||
+    fail 'Package base URL must be HTTPS and must not contain credentials, a query, or a fragment.'
+  base="${base%/}"
   fetch() {
     local rel="$1" digest="$2" size="$3" dest="$4"
     printf '\nDownloading %s (%s bytes)...\n' "${rel##*/}" "$size" >&2
@@ -47,7 +50,7 @@ drlink_online_install() (
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip|9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f|13933256"
   )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
-  fetch 'dist/bootstrap-server-core.tar' '6e1d662f9aa6484fc30b9293b4a24a0450c6565e2261635a48ca7ad2c5128955' '20408320' "$work/core.tar"
+  fetch 'dist/bootstrap-server-core.tar' '4adf34a4bf8d5c3f91ec9b99b6865e40920403281b40e7e2f1b2b808bcc843bf' '20408320' "$work/core.tar"
   mkdir "$work/core"
   tar -xf "$work/core.tar" -C "$work/core" || fail 'Core extraction failed.'
   # Native FRP first. The other three archives are required by the existing
@@ -75,11 +78,11 @@ drlink_online_install() (
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' '06503b9a70d25002b9d060f88f5182cf1723811e948ae00db729514b4c7e143f' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' '0cb991db860a64bd3a620e592830166e6559a8bd60ce529d0fa567ef396965db' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='06503b9a70d25002b9d060f88f5182cf1723811e948ae00db729514b4c7e143f'
+  export FRP_BUNDLE_SHA256='0cb991db860a64bd3a620e592830166e6559a8bd60ce529d0fa567ef396965db'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"

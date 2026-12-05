@@ -11,6 +11,8 @@ on:
       - 'tools/r2_test_upload.py'
       - 'tools/check_r2_secret_hygiene.py'
       - 'tests/test-package-distribution.py'
+      - 'tests/test-server-online-bootstrap.py'
+      - 'scripts/bootstrap-server-online.sh'
       - 'scripts/build-release-artifacts.sh'
       - 'dist/**'
       - 'install-server.sh'
@@ -163,6 +165,20 @@ jobs:
           )
           echo 'R2_TEST_PUBLIC_DOWNLOAD_AND_SHA_SIZE_VERIFY=PASS'
           echo 'R2_STABLE_CHANNEL_WRITE=NOT_RUN'
+
+      - name: Exercise online Server bootstrap against this TEST namespace
+        shell: bash
+        env:
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          public_url="${R2_PUBLIC_URL%/}"
+          [[ "$public_url" == 'https://download.datarelay.run' ]]
+          package_base="$public_url/${{ steps.manifest.outputs.namespace }}"
+          FRP_SERVER_PACKAGE_BASE_URL="$package_base" \
+            FRP_SERVER_TEST_ROOT="$RUNNER_TEMP/drlink-server-bootstrap-test" \
+            bash dist/bootstrap-server-online.sh "$GITHUB_SHA" --help
+          echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS (help only; no installation)'
 
       - name: Verify the stable channel sentinel remains absent
         shell: bash

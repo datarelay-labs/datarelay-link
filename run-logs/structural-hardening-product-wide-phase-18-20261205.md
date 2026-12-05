@@ -68,5 +68,12 @@
 
 ## Next action
 
-Regenerate artifacts/checksums, commit and push the runner-registration correction and receipt updates, then verify exact-head lint/Windows/macOS/Engineering CI. Continue PKG consumer migration while preserving per-manifest trusted pins and current rollback semantics; do not write stable/default channel pointers. Resume unresolved HSI, MHJ, A1–A15 and 244-row behavioral closure, preserving exact residual IDs and evidence.
+Verify exact-head CI and R2 workflow for `95645995`, then finish PKG consumer integrations. No stable/default channel pointer may be written. Resume unresolved HSI, MHJ, A1–A15 and 244-row behavioral closure, preserving exact residual IDs and evidence.
+
+## PKG consumer integration — Server online bootstrap
+
+- `scripts/bootstrap-server-online.sh` now accepts `FRP_SERVER_PACKAGE_BASE_URL` as an explicit HTTPS object prefix. Credentials, query strings and fragments are rejected. When configured, downloads stay under that prefix and fail without falling back to GitHub. Existing exact-source-ref GitHub behavior remains the default until a stable manifest and consumer rollout are separately qualified.
+- `tests/test-server-online-bootstrap.py` initially exercised the stale generated `dist/bootstrap-server-online.sh` and exposed that the override was absent from the bundle. After regenerating the bundle from the changed source, the complete test passed 11/11. Added cases prove explicit TEST-prefix selection and reject HTTP, credential-bearing, query and fragment bases before any download.
+- `.github/workflows/package-r2-test.yml` now runs the generated bootstrap against that run's immutable TEST prefix with `--help` and an isolated `FRP_SERVER_TEST_ROOT`; this exercises the actual public R2 path, embedded SHA/size checks and reconstruction without installing or changing host state. This change is pending exact-head R2 workflow verification.
+- PKG-3 remains PARTIAL: Linux Server online bootstrap is the first integrated consumer. Linux/macOS/Windows Agent bootstrap, Zero-Touch, self-update and rollback integrations remain open. No TEST URL becomes a real user default.
 
