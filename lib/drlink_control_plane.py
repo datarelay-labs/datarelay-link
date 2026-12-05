@@ -479,6 +479,7 @@ class ControlPlane:
         # Agent Bundle / nested Apply: Server-side Remote Service creates to
         # reverse if the local transaction rolls back. Not a distributed txn.
         self._agent_mgmt_side_effects: list = []
+        self._service_sni_refresh_pending = False
 
     # --- connection ownership ---------------------------------------------
     # One sqlite3 connection must never be used by two threads at once: that
@@ -1115,6 +1116,44 @@ class ControlPlane:
         if self._batch_mode:
             return
         self._commit_open_transaction()
+        self._flush_service_sni_refresh()
+
+    def _refresh_service_sni_routes(self) -> None:
+        """Regenerate the project-owned frontend after a committed route edit."""
+        if self._batch_mode or self.conn.in_transaction:
+            self._service_sni_refresh_pending = True
+            return
+        from frp_server_config import load_config
+        import frp_frontend
+        root = Path(self.root or '/')
+        config_path = root / 'etc/drlink/config.json'
+        frontend_path = root / 'etc/drlink/frontend.conf'
+        if not frontend_path.is_file() or not config_path.is_file():
+            return
+        config = load_config(config_path)
+        if frp_frontend.normalize_deployment_mode(config.get('deployment_mode')) != 'single443':
+            return
+        if config.get('remote_service_sni_enabled') is not True:
+            return
+        try:
+            import drlink_mcp_tls
+            drlink_mcp_tls.refresh_frontend_config(self.root or '/')
+        except Exception as exc:
+            raise ControlPlaneError(
+                'Remote Service state was saved, but the shared-443 hostname routes '
+                'could not be refreshed. Port-based endpoints remain available; '
+                'shared-443 access is not active.'
+            ) from exc
+
+    def _flush_service_sni_refresh(self) -> None:
+        if not self._service_sni_refresh_pending or self._batch_mode or self.conn.in_transaction:
+            return
+        self._service_sni_refresh_pending = False
+        try:
+            self._refresh_service_sni_routes()
+        except BaseException:
+            self._service_sni_refresh_pending = True
+            raise
 
     @contextlib.contextmanager
     def batch(self, *, isolated: bool = False, transactional: bool = True):
@@ -1135,6 +1174,8 @@ class ControlPlane:
         Yields the active result list.
         """
         previous = (self._batch_mode, self._batch_results)
+        pending_sni_before = self._service_sni_refresh_pending
+        succeeded = False
         owns = bool(transactional and not self._batch_mode and self.conn is not None
                     and not self.conn.in_transaction)
         savepoint = None
@@ -1160,7 +1201,9 @@ class ControlPlane:
                 self._commit_open_transaction()
             elif savepoint:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
+            succeeded = True
         except BaseException:
+            self._service_sni_refresh_pending = pending_sni_before
             if owns:
                 self._rollback_open_transaction()
             elif savepoint:
@@ -1170,6 +1213,8 @@ class ControlPlane:
             raise
         finally:
             self._batch_mode, self._batch_results = previous
+            if succeeded and not self._batch_mode:
+                self._flush_service_sni_refresh()
 
     def _public_expected_revision(self) -> Optional[int]:
         """Return an operator-supplied direct-mutation revision precondition.
@@ -2917,8 +2962,10 @@ class ControlPlane:
         name = str(name or "").strip()
         if not name:
             raise ControlPlaneError("Published Service name is required")
+        refresh_sni = False
 
         def write():
+            nonlocal refresh_sni
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
@@ -2943,6 +2990,15 @@ class ControlPlane:
                 _normalize_public_hostname(public_hostname)
                 if public_hostname is not None
                 else (existing["public_hostname"] if existing else None)
+            )
+            refresh_sni = bool(
+                (existing and existing["public_hostname"])
+                or hostname
+            ) and (
+                existing is None
+                or existing["public_hostname"] != hostname
+                or int(existing["enabled"]) != int(bool(en))
+                or int(existing["public_port"] or 0) != int(rport)
             )
             if hostname:
                 conflict = self.conn.execute(
@@ -2987,7 +3043,13 @@ class ControlPlane:
             )
             return {"entity": {"type": "published-service", "id": sid, "name": name}, "operation": "set"}
 
-        return self._mutate("set published-service %s" % name, "set published service", write)
+        result = self._mutate("set published-service %s" % name, "set published service", write)
+        if refresh_sni:
+            if self._batch_mode:
+                self._service_sni_refresh_pending = True
+            else:
+                self._refresh_service_sni_routes()
+        return result
 
     def _allocate_port(self, client_id: str, service_name: str) -> int:
         used = {r[0] for r in self.conn.execute("SELECT public_port FROM port_reservations WHERE released = 0")}
@@ -3004,14 +3066,17 @@ class ControlPlane:
 
     def unset_published_service(self, client_sel: str, name: str, *, release: bool = True) -> dict:
         client = self.require_client(client_sel)
+        refresh_sni = False
 
         def write():
+            nonlocal refresh_sni
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
             ).fetchone()
             if existing is None:
                 raise ControlPlaneError("Published Service not found: %s" % name)
+            refresh_sni = bool(existing["public_hostname"])
             if release:
                 if existing["public_port"]:
                     self.conn.execute(
@@ -3026,7 +3091,13 @@ class ControlPlane:
                 )
             return {"entity": {"type": "published-service", "id": existing["id"], "name": name}, "operation": "unset"}
 
-        return self._mutate("unset published-service %s" % name, "unset published service", write)
+        result = self._mutate("unset published-service %s" % name, "unset published service", write)
+        if refresh_sni:
+            if self._batch_mode:
+                self._service_sni_refresh_pending = True
+            else:
+                self._refresh_service_sni_routes()
+        return result
 
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:
         return self.set_published_service(client_sel, name, enabled=enabled)

@@ -394,8 +394,19 @@ the backend continues to receive the original TLS stream. Hostname-only
 publication avoids browser cookie collisions between services on different
 ports of one hostname when applications accept their assigned host. Applications
 that set parent-domain cookies or redirect to a fixed origin still need their
-own base-URL configuration. Shared TCP/443 SNI routing is a separate optional
-frontend capability and must fail closed for unknown names.
+own base-URL configuration. In `single443` mode, shared-443 routing is disabled by default and requires
+`remote_service_sni_enabled: true` in the server config. It requires a DNS
+control hostname. When enabled, the frontend routes the assigned hostname on
+shared TCP/443 by exact TLS SNI to that
+service's allocated FRP port. The backend still terminates TLS and receives the
+original SNI and HTTP Host; certificates remain service-owned. Because TLS is
+opaque to the frontend on service routes, each service application must reject
+an HTTP Host that does not match its TLS authority when its own security model
+requires strict binding. The control hostnames terminate on the existing
+private/public TLS frontend and their HTTP Host must match TLS SNI. Unknown or
+absent SNI has no upstream and closes. The
+existing hostname-plus-allocated-port endpoint continues to work. In `direct`
+mode, only the hostname-plus-port endpoint is available.
 
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
 

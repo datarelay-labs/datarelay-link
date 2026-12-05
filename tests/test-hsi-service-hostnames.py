@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,8 @@ from drlink_v24_bundle import (
 )
 import drlink_v24_cli as cli
 import drlink_v24 as v24
+import frp_frontend
+import drlink_mcp_tls
 from unittest import mock
 
 OWNER_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -54,6 +57,10 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["public_hostname"], "xn--bcher-kva.example")
         self.assertEqual(row["public_port"], 6000)
+        self.assertEqual(
+            frp_frontend.service_sni_routes_from_db(self.tmp),
+            {"xn--bcher-kva.example": 6000},
+        )
         shown = self.plane.format_published_service(OWNER_A, "portal")
         self.assertIn("Public Hostname  : xn--bcher-kva.example", shown)
         self.assertIn("Public Port      : 6000", shown)
@@ -70,6 +77,101 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchall()
         self.assertEqual(len(after), 1)
         self.assertEqual((after[0]["id"], after[0]["row_version"]), (before["id"], before["row_version"]))
+
+    def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        args = {
+            "public_host": "control.example.test",
+            "frontend_port": 443,
+            "allocator_listen_port": 6099,
+            "control_listen_port": 7000,
+            "ca_cert": "/etc/drlink/pki/ca.crt",
+            "server_cert": "/etc/drlink/pki/server.crt",
+            "server_key": "/etc/drlink/pki/server.key",
+        }
+        port_mode = frp_frontend.render_nginx_conf(**args)
+        self.assertIn("listen 443 ssl;", port_mode)
+        self.assertNotIn("ssl_preread on;", port_mode)
+        shared = frp_frontend.render_nginx_conf(
+            **args,
+            service_sni_routes={"alpha.example.test": 6013, "beta.example.test": 6015},
+            stream_module_path=str(module),
+        )
+        self.assertIn("load_module %s;" % module, shared)
+        self.assertIn('listen 443;', shared)
+        self.assertIn('default "";', shared)
+        self.assertIn("alpha.example.test 127.0.0.1:6013;", shared)
+        self.assertIn("beta.example.test 127.0.0.1:6015;", shared)
+        self.assertIn("control.example.test 127.0.0.1:6443;", shared)
+        self.assertIn("listen 127.0.0.1:6443 ssl;", shared)
+        self.assertIn("ssl_preread on;", shared)
+        self.assertIn("if ($host != $ssl_server_name)", shared)
+
+    def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
+        args = {
+            "public_host": "control.example.test",
+            "frontend_port": 443,
+            "allocator_listen_port": 6099,
+            "control_listen_port": 7000,
+            "ca_cert": "/etc/drlink/pki/ca.crt",
+            "server_cert": "/etc/drlink/pki/server.crt",
+            "server_key": "/etc/drlink/pki/server.key",
+        }
+        with self.assertRaisesRegex(ValueError, "stream module is unavailable"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"alpha.example.test": 6013},
+                stream_module_path=str(Path(self.tmp, "missing.so")),
+            )
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        with self.assertRaisesRegex(ValueError, "conflicts with a control hostname"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"CONTROL.example.test": 6013},
+                stream_module_path=str(module),
+            )
+        with self.assertRaisesRegex(ValueError, "duplicated"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"alpha.example.test": 6013, "ALPHA.example.test": 6014},
+                stream_module_path=str(module),
+            )
+        with self.assertRaisesRegex(ValueError, "requires a DNS control hostname"):
+            frp_frontend.render_nginx_conf(
+                **{**args, "public_host": "192.0.2.10"},
+                service_sni_routes={"alpha.example.test": 6013},
+                stream_module_path=str(module),
+            )
+
+    def test_shared443_sni_is_disabled_without_explicit_server_opt_in(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443"}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        refresh.assert_not_called()
+
+    def test_shared443_sni_route_refresh_runs_after_committed_hostname_edit(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        refresh.assert_called_once_with(self.tmp)
+
+    def test_shared443_sni_routes_refresh_once_after_outer_batch_commit(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            with self.plane.batch():
+                self._service(OWNER_A, "portal", public_hostname="portal-a.example.com")
+                self._service(OWNER_B, "portal", public_hostname="portal-b.example.com")
+                refresh.assert_not_called()
+            refresh.assert_called_once_with(self.tmp)
+            self.assertFalse(self.plane.conn.in_transaction)
 
     def test_invalid_hostnames_are_rejected_without_mutation(self):
         for value in ("*.example.com", "example.com:443", "127.0.0.1", "a..example.com", "-bad.example.com"):

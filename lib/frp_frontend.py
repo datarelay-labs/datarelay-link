@@ -12,6 +12,7 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 
 import argparse
+import ipaddress
 import os
 import re
 from pathlib import Path
@@ -22,6 +23,7 @@ DEFAULT_BACKEND_CONTROL_PORT = 7000
 DEFAULT_ALLOCATOR_LISTEN_PORT = 6099
 DEFAULT_FRONTEND_PORT = 443
 DEFAULT_MCP_BRIDGE_PORT = 6103
+DEFAULT_SNI_HTTP_PORT = 6443
 # Internal TLS identity for the loopback allocator backend. nginx
 # proxy_ssl_verify matches DNS names, not iPAddress SANs, so the frontend
 # verifies DNS:localhost rather than the public IP/hostname. This is not a
@@ -75,6 +77,43 @@ def _require_abs_path(value, name):
     if not path.startswith('/') or '..' in path.split('/'):
         raise ValueError('%s must be an absolute path' % name)
     return path
+
+
+def find_stream_module_path():
+    """Return the installed nginx stream module without consulting host config."""
+    configured = str(os.environ.get('DRLINK_NGINX_STREAM_MODULE') or '').strip()
+    candidates = ([configured] if configured else []) + [
+        '/usr/lib/nginx/modules/ngx_stream_module.so',
+        '/usr/lib64/nginx/modules/ngx_stream_module.so',
+        '/usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so',
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return ''
+
+
+def service_sni_routes_from_db(root):
+    """Read enabled HTTPS publication hostname→port routes from the Control DB."""
+    from drlink_control_db import db_path
+    from drlink_control_plane import ControlPlane
+
+    database = Path(db_path(root))
+    if not database.is_file():
+        return {}
+    plane = ControlPlane(str(root), read_only=True)
+    try:
+        return {
+            str(row['public_hostname']): int(row['public_port'])
+            for row in plane.conn.execute(
+                "SELECT public_hostname, public_port FROM published_services "
+                "WHERE service_type='https' AND enabled=1 AND released=0 "
+                "AND public_hostname IS NOT NULL AND public_port IS NOT NULL "
+                "ORDER BY public_hostname COLLATE NOCASE"
+            )
+        }
+    finally:
+        plane.close()
 
 
 def _require_error_log(value):
@@ -227,6 +266,9 @@ def render_nginx_conf(
     acme_webroot='',
     acme_http_port=80,
     acme_http_hostname='',
+    service_sni_routes=None,
+    stream_module_path='',
+    sni_http_port=DEFAULT_SNI_HTTP_PORT,
 ):
     host = _require_host(public_host, 'public_host')
     frontend_port = _require_port(frontend_port, 'frontend_port')
@@ -259,6 +301,67 @@ def render_nginx_conf(
     if webroot:
         webroot = _require_abs_path(webroot, 'acme_webroot')
     public_mcp = bool(mcp_host and mcp_cert and mcp_key)
+
+    routes = {}
+    for raw_name, raw_port in (service_sni_routes or {}).items():
+        route_name = _require_host(raw_name, 'service_sni_hostname').lower()
+        route_port = _require_port(raw_port, 'service_sni_port')
+        if route_name in routes:
+            raise ValueError('service SNI hostname is duplicated')
+        routes[route_name] = route_port
+    stream_block = ''
+    load_module = ''
+    http_frontend_listen = str(frontend_port)
+    host_binding = ''
+    if routes:
+        module = _require_abs_path(stream_module_path, 'stream_module_path')
+        if not Path(module).is_file():
+            raise ValueError('nginx stream module is unavailable for service SNI routing')
+        sni_http_port = _require_port(sni_http_port, 'sni_http_port')
+        if sni_http_port == frontend_port or sni_http_port in routes.values():
+            raise ValueError('service SNI internal port conflicts with a public listener')
+        control_names = {host.lower()}
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError('shared-443 service SNI requires a DNS control hostname')
+        if public_mcp:
+            control_names.add(mcp_host.lower())
+        if set(routes).intersection(control_names):
+            raise ValueError('service SNI hostname conflicts with a control hostname')
+        route_lines = [
+            '        %s 127.0.0.1:%s;' % (name, port)
+            for name, port in sorted(routes.items())
+        ]
+        route_lines.extend(
+            '        %s 127.0.0.1:%s;' % (name, sni_http_port)
+            for name in sorted(control_names)
+        )
+        load_module = 'load_module %s;\n' % module
+        stream_block = '''\nstream {
+    # Empty default has no upstream; nginx closes unknown and absent SNI.
+    map $ssl_preread_server_name $drlink_sni_upstream {
+        default "";
+%s
+    }
+    server {
+        listen %s;
+        ssl_preread on;
+        proxy_pass $drlink_sni_upstream;
+        proxy_connect_timeout 5s;
+        proxy_timeout 3600s;
+    }
+}
+''' % ('\n'.join(route_lines), frontend_port)
+        http_frontend_listen = '127.0.0.1:%s' % sni_http_port
+        host_binding = '''\
+        # Control-plane TLS SNI and HTTP Host must select the same authority.
+        if ($host != $ssl_server_name) {
+            return 421;
+        }
+'''
 
     mcp_block = _mcp_location_block(mcp_bridge_port)
     allocator_block = allocator_proxy_locations(allocator_listen_port, ca_cert)
@@ -304,11 +407,12 @@ def render_nginx_conf(
         ssl_prefer_server_ciphers off;
 %s
 %s
+%s
         location / {
             return 404;
         }
     }
-''' % (frontend_port, mcp_host, mcp_cert, mcp_key, mcp_block, allocator_block)
+''' % (http_frontend_listen, mcp_host, mcp_cert, mcp_key, host_binding, mcp_block, allocator_block)
     elif public_mcp and mcp_host == host:
         # Same hostname: present the public MCP certificate on the control
         # server block instead of the private CA leaf for this server_name.
@@ -322,6 +426,7 @@ def render_nginx_conf(
     # Allocator endpoints are an anchored allowlist so arbitrary paths are not
     # proxied to localhost services. Exact '=' locations outrank this regex.
     return '''\
+%s\
 pid %s;
 error_log %s warn;
 worker_processes 1;
@@ -354,6 +459,7 @@ http {
         ssl_certificate_key %s;
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_prefer_server_ciphers off;
+%s
 
         location = "%s" {
             proxy_pass http://127.0.0.1:%s;
@@ -380,7 +486,9 @@ http {
     }
 %s
 }
+%s
 ''' % (
+        load_module,
         pid_path,
         error_log,
         temp_root,
@@ -389,15 +497,17 @@ http {
         temp_root,
         temp_root,
         acme_server,
-        frontend_port,
+        http_frontend_listen,
         host,
         server_cert,
         server_key,
+        host_binding,
         websocket_path,
         control_listen_port,
         allocator_block,
         control_mcp,
         public_mcp_server,
+        stream_block,
     )
 
 
@@ -593,6 +703,7 @@ def main(argv=None):
     parser.add_argument('--mcp-tls-key', default='')
     parser.add_argument('--acme-webroot', default='')
     parser.add_argument('--acme-http-port', type=int, default=80)
+    parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
     if args.verify_proxy:
         ok, message = verify_frontend_proxy(
@@ -626,6 +737,7 @@ def main(argv=None):
     ]
     if missing:
         parser.error('missing required arguments: %s' % ', '.join(missing))
+    routes = service_sni_routes_from_db(args.service_routes_root) if args.service_routes_root else {}
     write_nginx_conf(
         args.dest,
         public_host=args.public_host,
@@ -643,6 +755,8 @@ def main(argv=None):
         mcp_tls_key=args.mcp_tls_key,
         acme_webroot=args.acme_webroot,
         acme_http_port=args.acme_http_port,
+        service_sni_routes=routes,
+        stream_module_path=find_stream_module_path() if routes else '',
     )
 
 

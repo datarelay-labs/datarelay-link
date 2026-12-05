@@ -1334,6 +1334,13 @@ def refresh_frontend_config(root, *, enabled: bool = True,
     meta = json.loads(active_meta.read_text()) if enabled and active_meta.is_file() else {}
     host = str(meta.get('hostname') or '')
     port = int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)
+    service_sni_routes = {}
+    stream_module_path = ''
+    if (frontend.normalize_deployment_mode(cfg.get('deployment_mode')) == 'single443'
+            and cfg.get('remote_service_sni_enabled') is True):
+        service_sni_routes = frontend.service_sni_routes_from_db(str(base))
+        if service_sni_routes:
+            stream_module_path = frontend.find_stream_module_path()
     rendered = frontend.render_nginx_conf(
         public_host=server_config.control_host(cfg), frontend_port=port,
         allocator_listen_port=int(cfg.get('allocator_listen_port') or frontend.DEFAULT_ALLOCATOR_LISTEN_PORT),
@@ -1350,6 +1357,8 @@ def refresh_frontend_config(root, *, enabled: bool = True,
             meta.get('mode') == MODE_AUTO_ACME or acme_challenge_hostname
         ) else '',
         acme_http_hostname=acme_challenge_hostname or '',
+        service_sni_routes=service_sni_routes,
+        stream_module_path=stream_module_path,
     )
     nginx = shutil.which('nginx')
     if not nginx:

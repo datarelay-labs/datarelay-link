@@ -80,6 +80,18 @@ If installation allows a domain to be selected as the product public identity, t
 
 Changing a friendly Remote Service hostname alias must not silently change management identity.
 
+An HTTPS Remote Service hostname is a separate browser origin; keep the
+hostname unique and configure operator-owned DNS and a matching certificate on
+the service backend. In `single443` deployment, shared-443 routing is disabled
+by default and requires `remote_service_sni_enabled: true` in server config plus
+a DNS control hostname. When enabled, the project-owned frontend passes TLS through by exact SNI to the service's allocated FRP port. It does not
+rewrite cookies or terminate service TLS. The prior hostname-plus-port endpoint
+remains available, while `direct` mode continues to require its allocated
+port. Unknown or absent SNI is closed without plaintext fallback. Applications
+that deliberately set a parent-domain cookie still share that cookie across
+sibling service hostnames, and applications with fixed redirects or origins
+must be configured with the assigned hostname.
+
 ### Zero-Touch entry readiness
 
 The fixed eight-character entry target (not yet installed-product qualified) is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` on Linux/macOS, or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` in administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. Initial `-k` skips peer certificate authentication; see [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the explicit risk and automatic first-claim policy.
