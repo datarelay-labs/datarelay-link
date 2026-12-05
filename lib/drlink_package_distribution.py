@@ -182,7 +182,10 @@ def download_verified(base_url: str, manifest: dict, package_path: str,
         return dest
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
         raise PackageError("package download failed") from exc
-    except Exception:
+    except PackageError:
         # A failed verification leaves no candidate that could be mistaken for a package.
         partial.unlink(missing_ok=True)
         raise
+    except Exception as exc:
+        partial.unlink(missing_ok=True)
+        raise PackageError("package download failed") from exc

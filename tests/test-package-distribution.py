@@ -38,6 +38,7 @@ class PackageDistributionTests(unittest.TestCase):
             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         payload = self.payload
+        mode = {"truncate": False}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(inner):
@@ -55,7 +56,11 @@ class PackageDistributionTests(unittest.TestCase):
                                       (start, len(payload) - 1, len(payload)))
                 else:
                     inner.send_response(200)
-                inner.send_header("Content-Length", str(len(body)))
+                declared = len(body)
+                if mode["truncate"]:
+                    body = body[:17]
+                    inner.close_connection = True
+                inner.send_header("Content-Length", str(declared))
                 inner.end_headers()
                 inner.wfile.write(body)
 
@@ -70,6 +75,7 @@ class PackageDistributionTests(unittest.TestCase):
         self.thread.start()
         self.base = "https://127.0.0.1:%d" % self.server.server_address[1]
         self.test_tls = ssl._create_unverified_context()
+        self.mode = mode
 
     def tearDown(self):
         self.server.shutdown()
@@ -108,6 +114,23 @@ class PackageDistributionTests(unittest.TestCase):
                               ssl_context=self.test_tls)
         self.assertEqual(self.payload, dest.read_bytes())
         self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+    def test_truncation_and_unavailable_origin_fail_closed(self):
+        truncated = self.root / "truncated.bin"
+        self.mode["truncate"] = True
+        try:
+            with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
+                pkg.download_verified(self.base, self.manifest, "dist/client.bin", truncated,
+                                      ssl_context=self.test_tls)
+        finally:
+            self.mode["truncate"] = False
+        self.assertFalse(truncated.exists())
+        self.assertFalse(truncated.with_name(truncated.name + ".part").exists())
+        with self.assertRaisesRegex(pkg.PackageError, "download failed"):
+            pkg.download_verified("https://127.0.0.1:1", self.manifest,
+                                  "dist/client.bin", self.root / "offline.bin",
+                                  timeout=2, ssl_context=self.test_tls)
+        self.assertFalse((self.root / "offline.bin").exists())
 
     def test_manifest_pin_and_tamper_fail_closed(self):
         path = self.root / "manifest.json"

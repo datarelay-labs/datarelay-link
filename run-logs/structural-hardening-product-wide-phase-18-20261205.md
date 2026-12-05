@@ -28,19 +28,37 @@
 - `python3 tools/structure_lint.py --check` -> PASS, S1–S7=0.
 - Workflow YAML parse -> PASS. `git diff --check` -> PASS.
 - `python3 tools/check_r2_secret_hygiene.py --root .` plus explicit untracked package files/workflow -> PASS, scanned 975 paths, no credential or signed-URL material found. No local R2 credential values were accessed or printed.
-- Live R2 test has not run yet; this exact branch push workflow will perform only TEST namespace upload and public-domain download/verification. Stable promotion remains NOT_RUN pending separate owner approval.
+- Live R2 TEST upload/download/verification PASS on exact candidate `c8d9f86aa9c83eb0a4d1c5e24f0b9925f762e5c7`, workflow run [47479830871](https://github.com/datarelay-labs/datarelay-link/actions/runs/47479830871). Downloaded manifest SHA-256 `9dd6c323811bf4327778853289c3972df4c45e8ea97b38f7325d99d583f9e13f` matched the generated pin. Secret hygiene PASS, scanned 979 paths; stable sentinel `stable/channel.json` returned 404; no stable promotion.
+- Exact TEST object prefix: `test/pr-339/c8d9f86aa9c83eb0a4d1c5e24f0b9925f762e5c7/47479830871/`. Uploaded keys: `dist/bootstrap-server-core.tar`, `dist/bootstrap-server.sh`, `dist/bootstrap-server-online.sh`, `dist/bootstrap-client.sh`, `dist/bootstrap-client.ps1`, `install-server.sh`, `install-client.sh`, `windows/install-client.ps1`, `uninstall-server.sh`, `uninstall-client.sh`, and `manifest.json` under that prefix. Each package download from `https://download.datarelay.run` passed exact manifest size and SHA-256 checks:
+
+| Package | Size (bytes) | SHA-256 |
+|---|---:|---|
+| `dist/bootstrap-server-core.tar` | 20408320 | `45367df0367601ec9d95e4af09f74e9054ddb165b02f09c50f90567f7f3b7840` |
+| `dist/bootstrap-server.sh` | 91890415 | `402dcd8c48c6bda5c1f21d619ced82808ecb3f5105c55f691629c692f540d5c0` |
+| `dist/bootstrap-server-online.sh` | 4286 | `e2bd405caca15c03cbc6348e428d90099a519f50ef3259cd2de2ef351eb6c76f` |
+| `dist/bootstrap-client.sh` | 7391062 | `f6b63174331f47462697eb17dceab0b0c050621e9d325193393540c833e28e89` |
+| `dist/bootstrap-client.ps1` | 680238 | `686b938f5296ba458a1bd9d3c50a3916c508bf1de3d4fb2e1740ccd76e309d6f` |
+| `install-server.sh` | 117420 | `3161dd995dba4d8c6b7dba1e4fa93cbccb46f387e7cb8046b8dd1d6238790b95` |
+| `install-client.sh` | 43786 | `52440365841b2eb7693c3cedf61a11edbf288595ec0d8c1f68c4fa7f789051d2` |
+| `windows/install-client.ps1` | 6998 | `ccdcde943b30eef6ea33a8d2077b0064c01bb3f481777829144e7ab1ed7abbbb` |
+| `uninstall-server.sh` | 24366 | `6b268bb042d719ed7d2138f2636c5091e8cd1c7e644ed501ac7f0d67e2ca31ec` |
+| `uninstall-client.sh` | 18912 | `f42fee9270cbade0d79c55532b0c0a09c246b2b40b74a5c33e6036787bb979a9` |
+
+- This successful run predates the current pending extension to include pinned FRP/Python runtime packages. It does not qualify installer/update/rollback consumption or stable publication.
 - Initial workflow run `47478527280` on exact `5a158bf4192f8f4b7ff55e4add901b3d151e9d97` failed before any secret-bearing step: shallow checkout omitted a Git object referenced by a native runtime provenance file (`ERROR: source HEAD is unavailable ... runtime-build.json`). The workflow now fetches full history. No R2 write occurred in the failed run.
 - Corrected-checkout workflow run `47478752020` on exact `c5d586ecd90ed7c901f6b34dda230b5d42ecae87` built artifacts and created the pinned manifest. Its uploader completed 11 PUTs under `test/pr-339/c5d586ecd90ed7c901f6b34dda230b5d42ecae87/47478752020/`; the next secret-hygiene command failed before output because the workflow passed the manifest path without a second `--extra`. Public downloads and stable sentinel read were skipped. No key outside this TEST prefix was written. The command line is corrected; the next push uses a distinct run-id prefix and will emit keys only after the secret scan passes.
 - Added `docs/PACKAGE_DISTRIBUTION.md`, exact official public-domain enforcement, immutable cache metadata, root-contained upload file checks, per-object downloaded size/SHA receipts, and a read-only `stable/channel.json` 404 sentinel. These updates await the next exact push.
 - The exact-canonical Windows assertions are now part of the standard managed-request suite rather than its focused-only option. Added a `macos-14` PR job running `tests/test-remote-service-upsert-no-churn.py` so IDNA repeat-sync evidence is collected on native macOS even when the existing Apple Silicon job is skipped by policy. These wiring changes await the next exact push.
+- The first native macOS job attempt on run `47479836481` was cancelled before any step began (no native test executed). The job label is changed to `macos-15`, already used by the existing native Apple Silicon workflow, and remains pending a fresh exact-HEAD result.
+- Expanded the TEST manifest inventory to include pinned FRP v0.71.0 Linux/Windows/macOS archives, source archive, qualification metadata, checksums and license; this mirrors only already-qualified bytes and does not imply that installer defaults have migrated yet.
 
 ## Exact residual IDs after this phase
 
 - F-012 remains PARTIAL: exact server-canonical echo implementation is pushed at `ad64fd19594a74ea8beee68e0d6a35d6480f4bdc`; Linux repeat-sync and Windows PowerShell managed-request RED/GREEN pass. Native Windows PS 5.1/7 and macOS repeat-sync CI receipts still need exact-HEAD review; latest workflow at `dd529563` is in progress.
 - HSI-0 remains PARTIAL; HSI-1 remains PARTIAL; HSI-2 remains PARTIAL; HSI-3 and HSI-4 remain OPEN. B5 live nginx and B6 real same-browser product app acceptance are NOT_RUN as above.
-- PKG-0 through PKG-5 remain PARTIAL/OPEN: first-pass inventory and local tooling/workflow are implemented, but exact pushed live R2 run, exhaustive path migration/removal of GitHub package downloads, cross-platform installer/update/rollback parity, negative/truncation/outage/old-Agent coverage, docs, and independent audit remain.
+- PKG-0 through PKG-5 remain PARTIAL/OPEN: first-pass inventory, local tooling/docs and live first-party TEST upload/download run `47479830871` are recorded. Current local batch extends coverage to pinned FRP and macOS Python runtime packages. Exhaustive path migration/removal of GitHub package downloads, cross-platform installer/update/rollback parity, old-Agent acceptance, complete negative gates on exact pushed HEAD, and independent audit remain.
 - MHJ-0 through MHJ-5 remaining rows, A1–A15, N-002/N-003, the full 244 behavioral-closure rows, F-001 through F-013 audit dispositions, and final exact-HEAD gate remain as recorded in the ledger. No final gate or project PASS is claimed.
 
 ## Next action
 
-Regenerate tracked bundles and provenance for this phase's source, commit/push the coherent batch, inspect the TEST-only R2 workflow and exact-HEAD GitHub CI, record every object key and downloaded digest/size from the action, then continue PKG-0..5 path migrations and acceptance. Revisit HSI B5/B6 if exact environment evidence becomes available. After PKG, resume remaining MHJ, A1–A15, and the final gate per owner order.
+Commit and push the current third-party package mirror and native macOS runner updates; regenerate tracked bundles and provenance; inspect the new exact-HEAD TEST-only R2 workflow, record the pinned FRP/Python object keys and downloaded digest/size, and verify the native macOS no-churn result. Then continue PKG-0..5 install/update/rollback migrations. Revisit HSI B5/B6 if exact environment evidence becomes available. After PKG, resume remaining MHJ, A1–A15, and the final gate per owner order.

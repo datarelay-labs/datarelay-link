@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/package-r2-test.yml'
       - 'lib/drlink_package_distribution.py'
+      - 'lib/frp_zero_touch.py'
       - 'tools/package-manifest.py'
       - 'tools/r2_test_upload.py'
       - 'tools/check_r2_secret_hygiene.py'
@@ -16,6 +17,7 @@ on:
       - 'install-client.sh'
       - 'windows/install-client.ps1'
       - 'uninstall-*.sh'
+      - 'third_party/frp/v0.71.0/**'
 
 permissions:
   contents: read
@@ -41,6 +43,26 @@ jobs:
           scripts/verify-sha256sums.sh
           python3 tests/test-package-distribution.py
 
+      - name: Fetch and verify pinned macOS Zero-Touch Python runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          readarray -t pinned_runtime < <(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'lib')
+          import frp_zero_touch
+          print(frp_zero_touch.MACOS_RUNTIME_URL)
+          print(frp_zero_touch.MACOS_RUNTIME_SHA256)
+          PY
+          )
+          [[ "${#pinned_runtime[@]}" == 2 ]]
+          mkdir -p r2-package-runtime
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            "${pinned_runtime[0]}" --output r2-package-runtime/macos-python-runtime.tar.gz
+          printf '%s  %s\n' "${pinned_runtime[1]}" \
+            r2-package-runtime/macos-python-runtime.tar.gz | sha256sum --check --status
+          echo 'PINNED_MACOS_PYTHON_RUNTIME=PASS'
+
       - name: Install pinned S3 client dependency
         shell: bash
         run: |
@@ -65,7 +87,16 @@ jobs:
             dist/bootstrap-client.sh \
             dist/bootstrap-client.ps1 \
             install-server.sh install-client.sh \
-            windows/install-client.ps1 uninstall-server.sh uninstall-client.sh
+            windows/install-client.ps1 uninstall-server.sh uninstall-client.sh \
+            third_party/frp/v0.71.0/QUALIFICATION.json \
+            third_party/frp/v0.71.0/SHA256SUMS \
+            third_party/frp/v0.71.0/LICENSE \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz \
+            third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip \
+            third_party/frp/v0.71.0/source/frp-4a23aa181c1d7e28eecaa8216024ed753b9d27c8.tar.gz \
+            r2-package-runtime/macos-python-runtime.tar.gz
           digest="$(sha256sum "$manifest" | awk '{print $1}')"
           printf 'manifest_path=%s\nmanifest_sha256=%s\nnamespace=%s\n' \
             "$manifest" "$digest" "$namespace" >> "$GITHUB_OUTPUT"
@@ -93,7 +124,8 @@ jobs:
             --endpoint "$R2_ENDPOINT" --bucket "$R2_BUCKET" > "$upload_log" 2>&1
           python3 tools/check_r2_secret_hygiene.py \
             --root . --extra "$upload_log" \
-            --extra '${{ steps.manifest.outputs.manifest_path }}'
+            --extra '${{ steps.manifest.outputs.manifest_path }}' \
+            --extra r2-package-runtime/macos-python-runtime.tar.gz
           cat "$upload_log"
 
       - name: Download from official HTTPS domain and verify manifest, size, and SHA-256
@@ -113,6 +145,7 @@ jobs:
             "$prefix/manifest.json" --output "$downloaded"
           manifest_digest="$(sha256sum "$downloaded" | awk '{print $1}')"
           [[ "$manifest_digest" == '${{ steps.manifest.outputs.manifest_sha256 }}' ]]
+          echo "R2_DOWNLOADED_MANIFEST_SHA256=$manifest_digest"
           mkdir -p "$RUNNER_TEMP/r2-packages"
           while IFS= read -r package_path; do
             [[ -n "$package_path" ]] || continue

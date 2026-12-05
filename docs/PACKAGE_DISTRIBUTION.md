@@ -10,7 +10,7 @@ The `Package distribution R2 test namespace` workflow runs on pushes to the stru
 test/pr-339/<full-source-sha>/<workflow-run-id>/
 ```
 
-Each manifest entry binds a safe relative path, exact byte length and SHA-256. The workflow fetches the manifest and every object from `https://download.datarelay.run`, pins the manifest digest from the workflow output, rejects non-HTTPS or cross-origin redirects, and verifies package size and SHA-256 before accepting downloaded bytes. A failed download does not fall back to GitHub.
+Each manifest entry binds a safe relative path, exact byte length and SHA-256. Current TEST manifests include first-party Server/Agent installers, pinned FRP v0.71.0 archives, source archive, license and qualification metadata, and the pinned macOS Zero-Touch Python runtime. CI verifies third-party source hashes before mirroring. The workflow fetches the manifest and every object from `https://download.datarelay.run`, pins the manifest digest from the workflow output, rejects non-HTTPS or cross-origin redirects, and verifies package size and SHA-256 before accepting downloaded bytes. A failed download does not fall back to GitHub.
 
 The workflow checks that an object key does not already exist before upload. It writes no key outside `test/`; it does not delete objects, update `stable` or `latest`, or write a channel used by real installs. Stable promotion and official public release require separate owner approval.
 
