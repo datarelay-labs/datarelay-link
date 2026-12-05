@@ -500,6 +500,8 @@ CI follow-up for source/test HEAD `b297512eee4852febdcc1d81a5a207443a74d2be`: li
 
 The `c86d7b95` lint failure was a deterministic derived-artifact mismatch, not a test failure; after implementing MHJ timeout policy at `c6b348a6`, regenerate checked-in derived bundles, checksums and provenance before reporting a green fast gate. Exact `c6b348a6` workflows are required and will be appended after completion.
 
+- Artifact refresh note: the first closure attempt on `c471a262` passed bundle parity but correctly rejected `SHA256SUMS_STALE`, because phase 21 had been added to the Git index after its checksum build. Rebuilt after phase evidence became tracked: `scripts/build-release-artifacts.sh` PASS at source `c471a26295a18dbab92728a5201f817f69ce1eee`, including bundle generation, 979-file checksum inventory, release artifact hashes, SBOM, source provenance and governance assertions. Exact closure is rerun after the artifact/checksum refresh commit.
+
 ### Corrected PATH TLS lifecycle rerun — Phase 9
 
 - Exact candidate: `757bff7dd61d4c56c49f5f4847bd942b4f0cb000`.
