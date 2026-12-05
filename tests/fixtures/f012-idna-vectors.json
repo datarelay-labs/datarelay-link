@@ -1,0 +1,36 @@
+{
+  "valid": [
+    {"input": "Bücher.Example.", "canonical": "xn--bcher-kva.example"},
+    {"input": "EXAMPLE.COM", "canonical": "example.com"},
+    {"input": "straße.example", "canonical": "strasse.example"},
+    {"input": "STRASSE.example", "canonical": "strasse.example"},
+    {"input": "faß.example", "canonical": "fass.example"},
+    {"input": "ΑΣ.example", "canonical": "xn--mxa0b.example"},
+    {"input": "ὈΔΥΣΣΕΎΣ.example", "canonical": "xn--pxac5babi3d8526a.example"},
+    {"input": "例え.jp", "canonical": "xn--r8jz45g.jp"},
+    {"input": "テスト.example", "canonical": "xn--zckzah.example"},
+    {"input": "bücher。example", "canonical": "xn--bcher-kva.example"},
+    {"input": "xn--bcher-kva.example", "canonical": "xn--bcher-kva.example"},
+    {"input": "XN--BCHER-KVA.EXAMPLE", "canonical": "xn--bcher-kva.example"},
+    {"input": "münchen.de.", "canonical": "xn--mnchen-3ya.de"},
+    {"input": "ＥＸＡＭＰＬＥ.ｃｏｍ", "canonical": "example.com"},
+    {"input": "é.example", "canonical": "xn--9ca.example"},
+    {"input": "é.example", "canonical": "xn--9ca.example"},
+    {"input": "😀.example", "canonical": "xn--e28h.example"},
+    {"input": "a.b", "canonical": "a.b"},
+    {"input": "İstanbul.example", "canonical": "xn--istanbul-o0e.example"},
+    {"input": "ǅ.example", "canonical": "xn--d-toa.example"},
+    {"input": "a‍b.example", "canonical": "ab.example"}
+  ],
+  "invalid": [
+    "a..b.example",
+    "-bad.example",
+    "bad-.example",
+    "a_b.example",
+    "localhost",
+    "192.0.2.1",
+    "exa mple.com",
+    "*.example.com",
+    "svc.example.com:8443"
+  ]
+}

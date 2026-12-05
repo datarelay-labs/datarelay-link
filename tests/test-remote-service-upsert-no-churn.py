@@ -17,6 +17,7 @@ Contract under test:
 from __future__ import annotations
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -86,6 +87,10 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         row = self.plane.conn.execute(
             "SELECT COUNT(*) AS c FROM revision_snapshots"
         ).fetchone()
+        return int(row["c"])
+
+    def _audit_count(self) -> int:
+        row = self.plane.conn.execute("SELECT COUNT(*) AS c FROM audit_events").fetchone()
         return int(row["c"])
 
     def _row_version(self) -> int:
@@ -219,24 +224,28 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         # These vectors intentionally include IDNA2003/2008-divergent inputs.
         # The Agent sends the source value once, then compares the Server's
         # canonical echo on every subsequent synchronization.
-        vectors = (
-            ("BÜCHER.Example.", "xn--bcher-kva.example"),
-            ("straße.example", "strasse.example"),
-            ("faß.example", "fass.example"),
-            ("a\u200db.example", "ab.example"),
+        vectors = json.loads(
+            (ROOT / "tests/fixtures/f012-idna-vectors.json").read_text(encoding="utf-8")
         )
-        for requested, canonical in vectors:
+        for vector in vectors["valid"]:
+            requested, canonical = vector["input"], vector["canonical"]
             with self.subTest(requested=requested):
                 first = self._upsert(public_hostname=requested)
                 self.assertEqual(first["public_hostname"], canonical)
                 revision = self._max_rev()
                 version = self._row_version()
                 snapshots = self._snapshot_count()
+                audit = self._audit_count()
                 repeated = self._upsert(public_hostname=canonical)
                 self.assertEqual(repeated["public_hostname"], canonical)
                 self.assertEqual(self._max_rev(), revision)
                 self.assertEqual(self._row_version(), version)
                 self.assertEqual(self._snapshot_count(), snapshots)
+                self.assertEqual(self._audit_count(), audit)
+
+        for requested in vectors["invalid"]:
+            with self.subTest(invalid=requested), self.assertRaises(mgmt.MgmtSyncError):
+                self._upsert(public_hostname=requested)
 
     def test_legacy_noncanonical_hostname_is_canonicalized_once_then_stable(self):
         first = self._upsert(public_hostname="db-service.example.com")

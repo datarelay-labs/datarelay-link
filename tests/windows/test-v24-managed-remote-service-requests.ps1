@@ -103,11 +103,19 @@ try {
     # The Server normalizes hostnames before queuing and its ACK is persisted.
     # Run in the standard suite on Windows PowerShell 5.1 and 7 as well as on
     # the focused HostnameOnly path; never recompute IDNA with local APIs.
-    foreach ($canonicalHost in @('xn--bcher-kva.example', 'strasse.example', 'fass.de', 'ab.example')) {
+    $idnaVectorsPath = Join-Path $PSScriptRoot '..\fixtures\f012-idna-vectors.json'
+    $idnaVectors = Get-Content -LiteralPath $idnaVectorsPath -Raw | ConvertFrom-Json
+    foreach ($vector in $idnaVectors.valid) {
+        $canonicalHost = [string]$vector.canonical
         $serverCanonical = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname=$canonicalHost}
         $currentCanonical = ConvertTo-FrpV24ManagedDefinition -Record $serverCanonical
         $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname=$canonicalHost}
         Assert-FrpTrue (Test-FrpV24ManagedDefinitionEqual -Current $currentCanonical -Expected $expectedCanonical) "Server IDNA canonical echo is unchanged: $canonicalHost"
+        if ([string]$vector.input -cne $canonicalHost) {
+            $legacyLocal = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname=[string]$vector.input}
+            $legacyCurrent = ConvertTo-FrpV24ManagedDefinition -Record $legacyLocal
+            Assert-FrpTrue (-not (Test-FrpV24ManagedDefinitionEqual -Current $legacyCurrent -Expected $expectedCanonical)) "noncanonical local value must request server canonical migration: $($vector.input)"
+        }
     }
     $expectedCanonical = [pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; endpoint_port=6001; public_hostname='fass.de'}
     $divergentLocal = [pscustomobject]@{destination='this-host'; service_object='ssh'; enabled=$true; remote_port=6001; public_hostname='FASS.DE.'}
