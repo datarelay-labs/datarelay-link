@@ -711,3 +711,20 @@ No final-gate file, merge, deployment, stable publication or release is claimed.
 - P-1/P-4 cross-platform install/upgrade/rollback evidence, P-5 disposition/revalidation and H-1/H-2/H-5 remain OPEN; P-5's owner-approved stable transition remains out of scope.
 - F-016 newest exact-head lint/Fast PR gate remains pending; non-Docker `tests/run-all.sh`, final retirement/restore/package-hash receipts, artifact closure, exact-head CI and final gate remain OPEN.
 - `F-013` remains `BLOCKED_PLATFORM_POLICY`. No final-gate file, merge, deployment, stable publication or release is claimed.
+
+## Phase 35 — Zero-Touch Windows cross-origin redirect hardening (2026-12-05)
+
+| Finding / ID | Domain | Disposition | Invariant | RED → GREEN tests | Commit | Actual evidence |
+|---|---|---|---|---|---|---|
+| PKG-3-WIN-REDIRECT | Windows Zero-Touch package bootstrap | FIXED | Manifest and installer downloads may follow same-origin HTTPS redirects within the existing bounded hop limit, but must deny cross-origin redirects in both public-root-trust and pinned private-CA modes; TLS and manifest SHA-256 verification remain required | RED: new test `WindowsPinnedCaCommandTests.test_public_zero_touch_download_pins_https_redirect_origin` failed because public flow emitted `Net.WebClient` and had no initial-origin policy. After routing public and private downloads through the request-local downloader, it failed again at the behavioral probe: `EntryDownloadV1` discarded `pinnedOrigin` when CA was null. GREEN: store the pinned HTTPS origin independently of optional private CA; same-origin target accepted and cross-origin HTTPS target denied by the actual compiled C# helper. `python3 tests/test-zero-touch-windows-pin.py` PASS 7/7 (41.373s) under ordinary loopback fixture approval, including valid TLS, wrong CA, tampered installer, and insecure HTTP redirect cases. `python3 -m py_compile lib/frp_zero_touch.py tests/test-zero-touch-windows-pin.py` and `git diff --check` PASS. | `77d9463b` | The origin boundary applies before existing size/hash/provenance checks and `-File` execution. No stable package endpoint, credential, TLS trust root, or installed host was changed. Exact-head CI and derived artifact closure after the commit are pending. |
+
+### Exact residual IDs after Phase 35
+
+- A1–A15 independent review/provenance, N-002 full candidate disposition, N-003/N-006 and one-final-HEAD retro replay remain OPEN.
+- 244 baseline behavioral closure rows remain OPEN for their specified behavior proofs.
+- HSI-1/H-1/H-2/H-3/H-5 remain PARTIAL/OPEN for owner-authenticated product-app origin/redirect and application cookie behavior, plus exact-final-HEAD checks. Fixture-backed route/WebSocket evidence is not product app acceptance.
+- MHJ residual native/client/transport acceptance remains OPEN/PARTIAL per existing ledger rows.
+- PKG-0..5 remain PARTIAL/OPEN: this closes one cross-origin redirect defect; exhaustive download-path audit, install/upgrade/rollback acceptance and exact-head R2 receipts remain.
+- P-1/P-4 cross-platform install/upgrade/rollback and P-5 final disposition remain OPEN.
+- New source commit `77d9463b` needs release-artifact refresh, artifact closure, push, exact-head CI and R2 TEST namespace run. F-016 exact-head Fast PR, non-Docker `tests/run-all.sh`, terminal retirement/restore/package-hash receipts, and final gate remain open.
+- `F-013` remains `BLOCKED_PLATFORM_POLICY`; no workflow policy bypass was attempted. No final gate, merge, deployment, stable publication or release is claimed.
