@@ -164,6 +164,39 @@ jobs:
               print(item['path'])
           PY
           )
+          python3 - "$downloaded" "$RUNNER_TEMP/r2-packages" \
+            "$RUNNER_TEMP/r2-test-receipt.json" \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "${{ steps.manifest.outputs.manifest_sha256 }}" <<'PY'
+          import hashlib, json, pathlib, sys
+          manifest_path, download_root, receipt_path, source_sha, run_id, pinned_digest = sys.argv[1:]
+          manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+          records = []
+          manifest_bytes = pathlib.Path(manifest_path).read_bytes()
+          observed_manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+          if observed_manifest_sha != pinned_digest:
+              raise SystemExit("downloaded TEST manifest digest changed before receipt")
+          records.append({"key": manifest["namespace"] + "/manifest.json",
+                          "size": len(manifest_bytes), "sha256": observed_manifest_sha})
+          root = pathlib.Path(download_root)
+          for item in manifest["objects"]:
+              path = root / item["path"]
+              digest = hashlib.sha256()
+              size = 0
+              with path.open("rb") as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(block)
+                      size += len(block)
+              actual = digest.hexdigest()
+              if size != item["size"] or actual != item["sha256"]:
+                  raise SystemExit("downloaded TEST package receipt verification failed")
+              records.append({"key": manifest["namespace"] + "/" + item["path"],
+                              "size": size, "sha256": actual})
+          receipt = {"source_sha": source_sha, "run_id": int(run_id),
+                     "namespace": manifest["namespace"], "manifest_sha256": pinned_digest,
+                     "objects": records}
+          pathlib.Path(receipt_path).write_text(
+              json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          PY
           echo 'R2_TEST_PUBLIC_DOWNLOAD_AND_SHA_SIZE_VERIFY=PASS'
           echo 'R2_STABLE_CHANNEL_WRITE=NOT_RUN'
 
@@ -197,4 +230,22 @@ jobs:
             exit 1
           fi
           echo 'R2_STABLE_CHANNEL_SENTINEL=404 (read-only; no promotion performed)'
+
+      - name: Scan the machine-readable R2 receipt for secrets
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_r2_secret_hygiene.py \
+            --root . --extra "$RUNNER_TEMP/r2-test-receipt.json"
+
+      - name: Retain TEST namespace receipt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: r2-test-receipt-${{ github.run_id }}
+          path: ${{ runner.temp }}/r2-test-receipt.json
+          if-no-files-found: error
+          retention-days: 7
 
