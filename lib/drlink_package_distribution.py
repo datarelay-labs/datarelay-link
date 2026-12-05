@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 
 class PackageError(ValueError):
@@ -18,6 +18,7 @@ class PackageError(ValueError):
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_SHA = re.compile(r"^[0-9a-f]{40}$")
+_TEST_NAMESPACE = re.compile(r"^test/pr-339/([0-9a-f]{40})/([1-9][0-9]*)$")
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 
@@ -29,13 +30,29 @@ def _safe_relative_path(value: object) -> str:
     return value
 
 
-def _validate_test_namespace(value: object) -> str:
-    if not isinstance(value, str) or not value.startswith("test/"):
-        raise PackageError("package namespace must be under test/")
-    try:
-        return _safe_relative_path(value.rstrip("/"))
-    except PackageError as exc:
-        raise PackageError("package namespace is invalid") from exc
+def validate_test_namespace(value: object, *, source_sha: str | None = None) -> str:
+    if not isinstance(value, str):
+        raise PackageError("package TEST namespace is invalid")
+    match = _TEST_NAMESPACE.fullmatch(value)
+    if not match:
+        raise PackageError("package TEST namespace must bind PR, source SHA, and run ID")
+    if source_sha is not None and match.group(1) != source_sha:
+        raise PackageError("package TEST namespace source SHA mismatch")
+    return value
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        return None
+
+
+def open_https_no_redirect(request: Request, *, timeout: int = 60,
+                           ssl_context=None):
+    """Open a package URL without sending a second request after any redirect."""
+    handlers = [_NoRedirectHandler()]
+    if ssl_context is not None:
+        handlers.append(HTTPSHandler(context=ssl_context))
+    return build_opener(*handlers).open(request, timeout=timeout)
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
@@ -52,7 +69,7 @@ def build_manifest(root: os.PathLike[str] | str, paths: list[str], *, source_sha
                    namespace: str) -> dict:
     if not _SOURCE_SHA.fullmatch(source_sha):
         raise PackageError("source_sha must be a full lowercase Git SHA")
-    _validate_test_namespace(namespace)
+    validate_test_namespace(namespace, source_sha=source_sha)
     base = Path(root).resolve()
     objects = []
     seen = set()
@@ -80,11 +97,12 @@ def validate_manifest(value: object, *, expected_sha256: str | None = None) -> d
     if value["schema_version"] != 1:
         raise PackageError("package manifest version is unsupported")
     try:
-        _validate_test_namespace(value["namespace"])
+        validate_test_namespace(value["namespace"])
     except PackageError as exc:
         raise PackageError("package manifest " + str(exc)) from exc
     if not isinstance(value["source_sha"], str) or not _SOURCE_SHA.fullmatch(value["source_sha"]):
         raise PackageError("package manifest source SHA is invalid")
+    validate_test_namespace(value["namespace"], source_sha=value["source_sha"])
     if not isinstance(value["objects"], list) or not value["objects"]:
         raise PackageError("package manifest has no objects")
     seen = set()
@@ -158,7 +176,8 @@ def download_verified(base_url: str, manifest: dict, package_path: str,
         headers["Range"] = "bytes=%d-" % offset
     request = Request(url, headers=headers)
     try:
-        with urlopen(request, timeout=timeout, context=ssl_context) as response:
+        with open_https_no_redirect(request, timeout=timeout,
+                                    ssl_context=ssl_context) as response:
             final = urlparse(response.geturl())
             if final.scheme != "https" or final.netloc != parsed.netloc:
                 raise PackageError("package download redirected outside its HTTPS origin")
@@ -180,7 +199,13 @@ def download_verified(base_url: str, manifest: dict, package_path: str,
         verify_file(partial, item)
         os.replace(partial, dest)
         return dest
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+    except HTTPError as exc:
+        partial.unlink(missing_ok=True)
+        if 300 <= exc.code < 400:
+            raise PackageError("package download redirect was refused") from exc
+        raise PackageError("package download failed") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        partial.unlink(missing_ok=True)
         raise PackageError("package download failed") from exc
     except PackageError:
         # A failed verification leaves no candidate that could be mistaken for a package.

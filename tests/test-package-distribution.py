@@ -41,10 +41,22 @@ class PackageDistributionTests(unittest.TestCase):
             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         payload = self.payload
-        mode = {"truncate": False}
+        mode = {"truncate": False, "redirect_target_hits": 0}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(inner):
+                if inner.path == "/served.bin":
+                    mode["redirect_target_hits"] += 1
+                    inner.send_response(200)
+                    inner.send_header("Content-Length", str(len(payload)))
+                    inner.end_headers()
+                    inner.wfile.write(payload)
+                    return
+                if inner.path.endswith("/dist/redirect.bin"):
+                    inner.send_response(302)
+                    inner.send_header("Location", "/served.bin")
+                    inner.end_headers()
+                    return
                 if not inner.path.endswith("dist/client.bin"):
                     inner.send_error(404)
                     return
@@ -95,6 +107,11 @@ class PackageDistributionTests(unittest.TestCase):
                                namespace="releases/stable")
         with self.assertRaisesRegex(pkg.PackageError, "namespace"):
             pkg.validate_manifest(dict(self.manifest, namespace="test/../stable"))
+        with self.assertRaisesRegex(pkg.PackageError, "source SHA"):
+            pkg.build_manifest(
+                self.root, ["dist/client.bin"], source_sha="b" * 40,
+                namespace="test/pr-339/" + "a" * 40 + "/123",
+            )
 
     def test_r2_upload_namespace_is_bound_to_source_and_run(self):
         identity = r2_test_upload.validate_upload_identity
@@ -154,6 +171,21 @@ class PackageDistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(pkg.PackageError, "HTTPS"):
             pkg.download_verified(self.base.replace("https:", "http:"), self.manifest,
                                   "dist/client.bin", self.root / "http.bin")
+
+    def test_download_rejects_redirect_before_following_it(self):
+        redirected_package = self.root / "dist" / "redirect.bin"
+        redirected_package.write_bytes(self.payload)
+        manifest = pkg.build_manifest(
+            self.root, ["dist/redirect.bin"], source_sha="a" * 40,
+            namespace="test/pr-339/" + "a" * 40 + "/123",
+        )
+        with self.assertRaisesRegex(pkg.PackageError, "redirect"):
+            pkg.download_verified(
+                self.base, manifest, "dist/redirect.bin", self.root / "redirected.bin",
+                ssl_context=self.test_tls,
+            )
+        self.assertEqual(0, self.mode["redirect_target_hits"])
+        self.assertFalse((self.root / "redirected.bin").exists())
 
     def test_resume_uses_range_and_verifies_complete_object(self):
         dest = self.root / "resumed.bin"
@@ -274,7 +306,8 @@ class PackageDistributionTests(unittest.TestCase):
 
         with mock.patch.dict(r2_consumer.PROFILE_PATHS, {"macos": ("dist/client.bin",)}):
             with mock.patch.object(r2_consumer.platform, "system", return_value="Darwin"):
-                with mock.patch.object(r2_consumer, "urlopen", return_value=Response(raw)):
+                with mock.patch.object(r2_consumer, "open_https_no_redirect",
+                                       return_value=Response(raw)):
                     with mock.patch.object(r2_consumer, "download_verified",
                                            side_effect=fake_download):
                         receipt = r2_consumer.download_profile(
@@ -285,10 +318,26 @@ class PackageDistributionTests(unittest.TestCase):
                         )
         downloaded = self.root / "verified/dist/client.bin"
         self.assertEqual(self.payload, downloaded.read_bytes())
+        if os.name == "posix":
+            self.assertEqual(0o700, downloaded.parents[1].stat().st_mode & 0o777)
         self.assertEqual(expected_digest, receipt["manifest_sha256"])
         self.assertEqual(namespace + "/dist/client.bin", receipt["objects"][0]["key"])
         self.assertEqual(hashlib.sha256(self.payload).hexdigest(),
                          receipt["objects"][0]["sha256"])
+
+    def test_cross_platform_consumer_rejects_source_sha_mismatch_before_network(self):
+        namespace = "test/pr-339/" + "a" * 40 + "/123"
+        with mock.patch.dict(r2_consumer.PROFILE_PATHS, {"macos": ("dist/client.bin",)}):
+            with mock.patch.object(r2_consumer.platform, "system", return_value="Darwin"):
+                with mock.patch.object(r2_consumer, "open_https_no_redirect") as open_url:
+                    with self.assertRaisesRegex(pkg.PackageError, "source SHA"):
+                        r2_consumer.download_profile(
+                            public_url="https://download.datarelay.run",
+                            namespace=namespace, source_sha="b" * 40,
+                            manifest_sha256="0" * 64, profile="macos",
+                            output_dir=self.root / "mismatched-source",
+                        )
+        open_url.assert_not_called()
 
     def test_cross_platform_consumer_failure_does_not_publish_partial_profile(self):
         namespace = "test/pr-339/" + "a" * 40 + "/123"
@@ -319,7 +368,8 @@ class PackageDistributionTests(unittest.TestCase):
         with mock.patch.dict(r2_consumer.PROFILE_PATHS, {
             "macos": ("dist/client.bin", "dist/second.bin"),
         }), mock.patch.object(r2_consumer.platform, "system", return_value="Darwin"), \
-                mock.patch.object(r2_consumer, "urlopen", return_value=Response(raw)), \
+                mock.patch.object(r2_consumer, "open_https_no_redirect",
+                                  return_value=Response(raw)), \
                 mock.patch.object(r2_consumer, "download_verified", side_effect=fail_on_second):
             with self.assertRaisesRegex(pkg.PackageError, "simulated second object failure"):
                 r2_consumer.download_profile(

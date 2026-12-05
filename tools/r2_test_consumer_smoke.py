@@ -9,12 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from drlink_package_distribution import (  # noqa: E402
-    PackageError, download_verified, validate_manifest,
+    PackageError, download_verified, open_https_no_redirect, validate_manifest,
+    validate_test_namespace,
 )
 
 PROFILE_PATHS = {
@@ -67,12 +68,11 @@ def download_profile(*, public_url: str, namespace: str, source_sha: str,
     if profile not in PROFILE_PATHS:
         raise PackageError("consumer profile is invalid")
     base = public_url.rstrip("/")
-    namespace = namespace.strip("/")
-    if not namespace.startswith("test/") or ".." in namespace.split("/"):
-        raise PackageError("TEST namespace is invalid")
+    validate_test_namespace(namespace, source_sha=source_sha)
     manifest_url = base + "/" + quote(namespace + "/manifest.json", safe="/")
-    with urlopen(Request(manifest_url, headers={"User-Agent": "DRLink-R2-TEST/1"}),
-                 timeout=60) as response:
+    with open_https_no_redirect(
+            Request(manifest_url, headers={"User-Agent": "DRLink-R2-TEST/1"}),
+            timeout=60) as response:
         final = urlparse(response.geturl())
         if final.scheme != "https" or final.netloc != urlparse(base).netloc:
             raise PackageError("manifest redirected outside official HTTPS origin")
@@ -94,6 +94,9 @@ def download_profile(*, public_url: str, namespace: str, source_sha: str,
     if output.exists() or output.is_symlink():
         raise PackageError("TEST consumer output path already exists")
     receipt_objects = []
+    # TemporaryDirectory uses mkdtemp mode 0700 on POSIX so a partially
+    # downloaded package profile is private until verification completes.
+    # On Windows, the runner's inherited directory ACL provides the boundary.
     with tempfile.TemporaryDirectory(prefix=".drlink-r2-download-", dir=output.parent) as work:
         for item in manifest["objects"]:
             if item["path"] not in selected:
