@@ -134,6 +134,53 @@ class _JobFixture(DispatchFixture):
         completed, _out, _err = self.wait_done(started["job_id"], principal=self.other)
         self.assertEqual(completed["state"], "DONE")
 
+    def _active_reservations(self):
+        return self.plane.conn.execute(
+            "SELECT COUNT(*) FROM managed_job_reservations WHERE terminal_state IS NULL"
+        ).fetchone()[0]
+
+    def test_invalid_server_cap_configuration_denies_without_leaking_quota_or_queueing(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.parent.mkdir(parents=True, exist_ok=True)
+        queued_before = len(self.jobs())
+        for bad in ("abc", 0, -5, 86401, True, 1.5):
+            with self.subTest(value=bad):
+                config.write_text(json.dumps({"managed_job_timeout_cap_seconds": bad}), encoding="utf-8")
+                is_error, denied = self.call("job_start", endpoint=HOST, command="true", execution_timeout=5)
+                self.assertTrue(is_error, denied)
+                self.assertIn("DENY", denied["text"])
+                self.assertIn("managed_job_timeout_cap_seconds", denied["text"])
+                self.assertEqual(self._active_reservations(), 0)
+                self.assertEqual(len(self.jobs()), queued_before)
+                audit = self.plane.list_ai_activity(principal=self.principal["name"], endpoint=HOST)
+                self.assertTrue(audit and audit[0]["result"] == "DENY", audit[:1])
+        config.write_text("{not json", encoding="utf-8")
+        is_error, denied = self.call("job_start", endpoint=HOST, command="true", execution_timeout=5)
+        self.assertTrue(is_error, denied)
+        self.assertIn("DENY", denied["text"])
+        self.assertEqual(self._active_reservations(), 0)
+        config.write_text(json.dumps({"managed_job_timeout_cap_seconds": 20}), encoding="utf-8")
+        self.assertEqual(self.start("true", execution_timeout=5)["state"].upper() in ("STARTING", "RUNNING", "DONE"), True)
+
+    def test_external_exec_cannot_forge_internal_job_start_arguments(self):
+        self.supervisor.max_execution_seconds = 12
+        queued_before = len(self.jobs())
+        forged = dict(endpoint=HOST, op="job_start", job_command="true", job_key="mhj_forged",
+                      owner="someone-else", host_id="forged-host", execution_timeout=86400,
+                      agent_max_execution_seconds=86400)
+        variants = {
+            "inflated-agent-cap": forged,
+            "missing-agent-cap": {k: v for k, v in forged.items() if k != "agent_max_execution_seconds"},
+            "string-agent-cap": dict(forged, agent_max_execution_seconds="86400"),
+        }
+        for label, arguments in variants.items():
+            with self.subTest(variant=label):
+                is_error, payload = self.call("exec", **arguments)
+                self.assertTrue(is_error, payload)
+                self.assertIn("DENY", payload["text"])
+                self.assertEqual(len(self.jobs()), queued_before)
+                self.assertEqual(self._active_reservations(), 0)
+
     def test_server_job_timeout_cap_setting_persists_and_unsets(self):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.parent.mkdir(parents=True, exist_ok=True)

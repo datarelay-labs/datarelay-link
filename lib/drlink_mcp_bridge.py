@@ -47,6 +47,7 @@ from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
     ControlPlane,
+    ai_job_spool_retention_seconds,
     path_allowed,
     MCP_AUTH_MODEL,
     OAuthPendingCapacityError,
@@ -400,6 +401,13 @@ TOOL_DEFS = (
 )
 
 MANAGED_JOB_TOOLS = frozenset({"job_start", "job_poll", "job_input", "job_stop"})
+# Arguments only the Server itself may put on an Agent `exec` payload. A model-supplied
+# `exec` call carrying any of them is refused: the managed job tools assign owner, host,
+# job key and the Agent capability, and enforce the Server/Agent/Rule timeout caps.
+INTERNAL_EXEC_ARGUMENTS = frozenset({
+    "op", "job_key", "owner", "host_id", "job_command", "execution_timeout",
+    "agent_max_execution_seconds",
+})
 DEFAULT_JOB_EXECUTION_SECONDS = 3600
 MAX_JOB_EXECUTION_SECONDS = 24 * 3600
 MAX_JOB_POLL_WAIT_MS = 5000
@@ -1599,7 +1607,8 @@ class MCPBridge:
             from frp_server_config import load_config
             raw = load_config(path).get("managed_job_timeout_cap_seconds")
         except Exception as exc:
-            raise ControlPlaneError("Server job timeout configuration is unreadable.") from exc
+            raise ControlPlaneError(
+                "Server job timeout configuration (managed_job_timeout_cap_seconds) is unreadable.") from exc
         if raw is None:
             return MAX_JOB_EXECUTION_SECONDS
         if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_JOB_EXECUTION_SECONDS:
@@ -1630,6 +1639,15 @@ class MCPBridge:
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_JOB_EXECUTION_SECONDS:
             return _text_result("DENY: execution_timeout must be an integer of 1..%d seconds"
                                 % MAX_JOB_EXECUTION_SECONDS, is_error=True)
+        try:
+            self._server_job_timeout_cap()
+        except ControlPlaneError as exc:
+            # Decide before any quota is reserved or job queued: an invalid operator setting
+            # must fail closed without leaking a reservation.
+            self.plane.record_ai_activity(
+                principal=principal["name"], endpoint=endpoint, capability="exec",
+                result="DENY", operand="job-timeout server configuration invalid")
+            return _text_result("DENY: %s" % exc, is_error=True)
         caps_result = self.call_tool(
             principal, "exec",
             {"endpoint": endpoint, "op": "job_capabilities"},
@@ -1903,6 +1921,16 @@ class MCPBridge:
     def call_tool(self, principal, name: str, arguments: dict, *, authz_operand: Optional[str] = None) -> dict:
         if name in MANAGED_JOB_TOOLS and authz_operand is None:
             return self._call_managed_job(principal, name, arguments)
+        if name == "exec" and authz_operand is None and isinstance(arguments, dict):
+            forged = sorted(INTERNAL_EXEC_ARGUMENTS.intersection(arguments))
+            if forged:
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=str(arguments.get("endpoint") or "-"),
+                    capability="exec", result="DENY",
+                    operand="internal job arguments refused: %s" % ",".join(forged))
+                return _text_result(
+                    "DENY: exec does not accept internal job arguments (%s); use job_start, job_poll, "
+                    "job_input or job_stop" % ",".join(forged), is_error=True)
         if name in SERVER_TOOLS:
             return self._call_server_self(principal, name, arguments)
         if name not in AI_CAPABILITIES:
@@ -2001,9 +2029,25 @@ class MCPBridge:
             return _text_result("DENY\nReason: %s" % decision["reason"], is_error=True)
         if name == "exec" and arguments.get("op") == "job_start":
             requested = arguments.get("execution_timeout", DEFAULT_JOB_EXECUTION_SECONDS)
-            server_cap = self._server_job_timeout_cap()
+            try:
+                server_cap = self._server_job_timeout_cap()
+            except ControlPlaneError as exc:
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout server configuration invalid",
+                    duration_ms=int((time.monotonic() - start) * 1000))
+                return _text_result("DENY: %s" % exc, is_error=True)
             rule_cap = (decision.get("winner") or {}).get("job_timeout_seconds")
             agent_cap = arguments.get("agent_max_execution_seconds")
+            if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_JOB_EXECUTION_SECONDS
+                   for value in (requested, agent_cap)):
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=endpoint, capability=name,
+                    result="DENY", rule=self._rule_name(decision),
+                    operand="job-timeout arguments invalid",
+                    duration_ms=int((time.monotonic() - start) * 1000))
+                return _text_result("DENY: job timeout arguments are invalid", is_error=True)
             configured = [("server", server_cap), ("agent", agent_cap)]
             if rule_cap is not None:
                 configured.append(("rule", rule_cap))
@@ -3047,6 +3091,9 @@ def _supervise(host, port, root, count) -> None:
 
 
 def serve(host=DEFAULT_LISTEN, port=DEFAULT_PORT, root=None, workers=None):
+    # Refuse to start on an invalid spool retention setting instead of failing later, at the
+    # first job completion. This runs before the supervisor forks workers so it cannot crash-loop.
+    ai_job_spool_retention_seconds()
     count = _worker_count(os.environ.get("DRLINK_MCP_WORKERS", "1") if workers is None else workers)
     if count > 1:
         _supervise(host, int(port), root, count)
@@ -3074,7 +3121,10 @@ def main(argv=None):
         help="Bridge worker processes (1..32 or opt-in auto; default 1)",
     )
     args = parser.parse_args(argv)
-    serve(args.listen, args.port, workers=args.workers)
+    try:
+        serve(args.listen, args.port, workers=args.workers)
+    except ControlPlaneError as exc:
+        raise SystemExit("drlink-mcp-bridge: configuration error: %s" % exc)
 
 
 if __name__ == "__main__":

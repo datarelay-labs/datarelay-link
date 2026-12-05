@@ -654,6 +654,66 @@ class AiJobSafetyTests(unittest.TestCase):
             list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
         )
 
+    def test_bridge_serve_refuses_invalid_spool_retention_before_listening(self):
+        import drlink_mcp_bridge as bridge_mod
+
+        for value in ("invalid", "0", "-1", str(366 * 24 * 60 * 60)):
+            for workers in (1, 2):
+                with self.subTest(value=value, workers=workers), mock.patch.dict(
+                    os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": value}
+                ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd, mock.patch.object(
+                    bridge_mod, "_supervise"
+                ) as supervise, mock.patch.object(bridge_mod, "MCPBridge") as bridge_cls:
+                    with self.assertRaisesRegex(
+                        ControlPlaneError, "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS"
+                    ):
+                        bridge_mod.serve("127.0.0.1", 0, root=self.server_tmp, workers=workers)
+                    httpd.assert_not_called()
+                    supervise.assert_not_called()
+                    bridge_cls.assert_not_called()
+
+    def test_bridge_main_reports_invalid_spool_retention_as_configuration_error(self):
+        import drlink_mcp_bridge as bridge_mod
+
+        with mock.patch.dict(
+            os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "abc"}
+        ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd:
+            with self.assertRaises(SystemExit) as raised:
+                bridge_mod.main(["--listen", "127.0.0.1", "--port", "0", "--workers", "1"])
+        self.assertIn("configuration error", str(raised.exception))
+        self.assertIn("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", str(raised.exception))
+        httpd.assert_not_called()
+
+    def test_invalid_retention_setting_does_not_turn_legacy_rows_into_output_lost(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        expected = {"stdout": "legacy result kept across a bad setting"}
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, expected,
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        self.plane.conn.execute(
+            "UPDATE ai_jobs SET output_size=NULL,output_sha256=NULL,"
+            "output_stage_name=NULL,output_state=NULL,output_expires_at=NULL WHERE id=?",
+            (job_id,),
+        )
+        self.plane.commit_if_autonomous()
+        with mock.patch.dict(os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "invalid"}):
+            bad_start = ControlPlane(self.server_tmp)
+            try:
+                state = bad_start.conn.execute(
+                    "SELECT output_state FROM ai_jobs WHERE id=?", (job_id,)
+                ).fetchone()[0]
+                self.assertIn(state, (None, ""))
+            finally:
+                bad_start.close()
+        fixed = ControlPlane(self.server_tmp)
+        try:
+            self.assertEqual(fixed.get_ai_job(job_id)["output_state"], "available")
+            self.assertEqual(fixed.consume_ai_job_result(job_id), expected)
+        finally:
+            fixed.close()
+
     def test_legacy_done_rows_migrate_to_verified_spool_or_explicit_loss(self):
         for keep_spool in (True, False):
             with self.subTest(keep_spool=keep_spool):

@@ -516,7 +516,7 @@ class ControlPlane:
         self._service_sni_refresh_pending = False
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
-        if not self._read_only and self.conn is not None:
+        if not self._read_only and self.conn is not None and self._ai_spool_retention_valid():
             # Recovery is bounded to committed done rows. It is safe to repeat
             # after a crash and keeps a committed result from silently becoming
             # a summary-only result on the next Server open.
@@ -6524,6 +6524,25 @@ class ControlPlane:
             return secrets.compare_digest(digest, str(expected_sha256 or ""))
         except (OSError, ControlPlaneError, ValueError, TypeError):
             return False
+
+    @staticmethod
+    def _ai_spool_retention_valid() -> bool:
+        """False when the retention setting is invalid.
+
+        A mistyped ``DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS`` is an operator error, not
+        spool damage. Startup recovery is skipped so committed results stay untouched
+        instead of being recorded as ``output_lost``; the Bridge refuses to start on the
+        same error (see ``drlink_mcp_bridge.serve``).
+        """
+        try:
+            ai_job_spool_retention_seconds()
+        except ControlPlaneError:
+            logging.getLogger(__name__).error(
+                "AI_RESULT_SPOOL_RETENTION_INVALID startup recovery skipped; "
+                "existing results are unchanged until DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS is corrected"
+            )
+            return False
+        return True
 
     def recover_ai_job_result_spools(
         self, *, job_id: Optional[str] = None,

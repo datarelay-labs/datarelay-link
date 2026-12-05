@@ -28,6 +28,32 @@ ChatGPT Web, Claude Web, Claude Code and Codex has not been qualified by that sc
 - The command travels to the Agent only as `job_command`, never as `command`/`operand`. An Agent
   that predates the job API therefore runs nothing and the Bridge reports `UNSUPPORTED`.
 
+## Timeout caps
+
+`execution_timeout` is the lowest of three limits; a request above the lowest one is denied
+(`DENY: execution_timeout N exceeds effective cap M seconds (source: ...)`) and audited with the
+requested value, the effective cap and its source:
+
+- Server: `managed_job_timeout_cap_seconds` in the Server configuration. When unset the Server adds
+  no cap below the 86400 s hard maximum; the default `execution_timeout` itself is 3600 s.
+- Agent: the Agent-local maximum from `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS`, reported to the
+  Server through `job_capabilities` before each start.
+- Rule: `job_timeout_seconds` of the matched AI Access Rule.
+
+A malformed, unreadable or out-of-range Server setting (not an integer 1..86400, a boolean, a
+non-JSON file) denies every `job_start` with an audited `DENY` before any capacity is reserved
+or any job is queued, so it cannot consume quota. A fixed setting takes effect on the next call.
+
+An Agent that predates the job API, or reports no valid `max_execution_seconds`, is denied with
+`Agent job API unsupported or timeout capability unavailable/invalid`; there is no fallback to a
+Server-only cap. Upgrade that Agent to use `job_start`. The synchronous `exec` is unaffected and
+keeps its 30 s limit.
+
+The internal job arguments (`op`, `job_key`, `owner`, `host_id`, `job_command`,
+`execution_timeout`, `agent_max_execution_seconds`) are accepted only from the Bridge's own
+managed-job path. A model-supplied `exec` call carrying any of them is denied and audited, so a
+caller cannot forge an Agent capability or bypass the caps and quotas.
+
 ## Authorization on every operation
 
 `job_poll`, `job_input` and `job_stop` re-run AI Access authorization for `exec` on the job's
@@ -70,7 +96,9 @@ interpret that error as proof that no earlier response was delivered.
 
 Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
 expires after seven days by default. `DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS` may set a retention
-from 60 seconds through one year; malformed or out-of-range values are rejected. A result rejected by a size/capacity bound or expired by retention is
+from 60 seconds through one year; malformed or out-of-range values are rejected. The Bridge refuses to start (exit with a configuration error, before
+any worker is forked or port opened) when the value is invalid, instead of failing at the first job completion. A Control Plane
+opened with an invalid value skips startup recovery and leaves existing results unchanged. A result rejected by a size/capacity bound or expired by retention is
 recorded as `output_expired`; it is never silently truncated. Orphan stage files are swept at
 startup, at most once per minute during claims, and from the Bridge's existing periodic job sweep,
 with a ten-minute age threshold and a 128-entry work limit per pass. `ControlPlane.ai_job_spool_status()` reports durable result counts,
