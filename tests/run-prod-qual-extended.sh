@@ -19,11 +19,11 @@ SERVER="$PROD_QUAL_SERVER"
 SERVER_IP="$PROD_QUAL_SERVER_IP"
 EGRESS_PORT="${FRP_E2E_EGRESS_PORT:-16080}"
 SSH_KEY="$PROD_QUAL_SSH_KEY"
-SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-1800}"  # 30 minutes default
+SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-3600}"  # required qualification duration
 CHURN_SECONDS="${FRP_E2E_CHURN_SECONDS:-300}" # 5 minutes
 
-LINUX_CLIENTS=(frp-e2e-client frp-e2e-linux114 frp-e2e-rocky8 frp-e2e-aws)
-ALL_CLIENTS=(frp-e2e-client frp-e2e-linux114 frp-e2e-rocky8 frp-e2e-aws frp-e2e-macos frp-e2e-windows)
+LINUX_CLIENTS=("${PROD_QUAL_LINUX_HOSTS[@]}")
+ALL_CLIENTS=("${PROD_QUAL_AGENT_HOSTS[@]}")
 
 pq_note "EXTENDED_PHASE=$PHASE OUT=$OUT STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 pq_note "HEAD=$(pq_head_sha)"
@@ -170,7 +170,7 @@ EOF
 
   local fails=0
   local host
-  for host in frp-e2e-client frp-e2e-rocky8 frp-e2e-aws frp-e2e-macos; do
+  for host in "${LINUX_CLIENTS[@]}" ${PQ_MAC:+"$PQ_MAC"}; do
     local log="$OUT/extended/egress-$host.log"
     set +e
     pq_ssh "$host" "bash -s" >"$log" 2>&1 <<EOF
@@ -258,7 +258,7 @@ PY
 
   local app_allow_rc
   set +e
-  pq_ssh frp-e2e-client "bash -s" >"$OUT/extended/egress-real-app-allow.log" 2>&1 <<EOF
+  pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-real-app-allow.log" 2>&1 <<EOF
 set -euo pipefail
 for tool in curl wget git apt-get; do
   command -v "\$tool" >/dev/null 2>&1 || { echo "MISSING_REQUIRED_TOOL=\$tool"; exit 1; }
@@ -331,7 +331,7 @@ EOF
   set +e
   pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' disabled" >"$OUT/extended/git-rule-disable.log" 2>&1
   git_disable_rc=$?
-  pq_ssh frp-e2e-client "bash -s" >"$OUT/extended/egress-git-deny.log" 2>&1 <<EOF
+  pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-deny.log" 2>&1 <<EOF
 set -euo pipefail
 export https_proxy=http://${SERVER_IP}:${EGRESS_PORT}
 export HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}
@@ -344,7 +344,7 @@ EOF
   git_deny_rc=$?
   pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' enabled" >"$OUT/extended/git-rule-enable.log" 2>&1
   git_enable_rc=$?
-  pq_ssh frp-e2e-client "bash -s" >"$OUT/extended/egress-git-recover.log" 2>&1 <<EOF
+  pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-recover.log" 2>&1 <<EOF
 set -euo pipefail
 export https_proxy=http://${SERVER_IP}:${EGRESS_PORT}
 export HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}
@@ -365,7 +365,7 @@ EOF
   set +e
   pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink unset internet-access '$apt_rule'" >"$OUT/extended/apt-rule-remove.log" 2>&1
   apt_remove_rc=$?
-  pq_ssh frp-e2e-client "bash -s" >"$OUT/extended/egress-apt-deny.log" 2>&1 <<EOF
+  pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-apt-deny.log" 2>&1 <<EOF
 set -euo pipefail
 set +e
 APT_CONFIG=/tmp/pq-apt/apt.conf apt-get \
@@ -386,7 +386,7 @@ EOF
   apt_deny_rc=$?
   pq_ssh "$SERVER" "sudo drlink set internet-access '$apt_rule' source '$source_obj' destination '$apt_destination_obj' service '$http_obj' enabled" >"$OUT/extended/apt-rule-restore.log" 2>&1
   apt_restore_rc=$?
-  pq_ssh frp-e2e-client "bash -s" >"$OUT/extended/egress-apt-recover.log" 2>&1 <<EOF
+  pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-apt-recover.log" 2>&1 <<EOF
 set -euo pipefail
 APT_CONFIG=/tmp/pq-apt/apt.conf apt-get \
   -o APT::Update::Error-Mode=any \
@@ -490,8 +490,13 @@ PY
   fi
 
   set +e
-  pq_ssh frp-e2e-windows "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
-  local wrc=$?
+  if [[ -n "$PQ_WINDOWS" ]]; then
+    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
+    local wrc=$?
+  else
+    local wrc=255
+    printf "No assigned Windows fixture\n" >"$OUT/extended/egress-windows.log"
+  fi
   set -uo pipefail
 
   if [[ "$wrc" -eq 0 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
@@ -535,6 +540,7 @@ PY
     fails=$((fails + 1))
   else
     pq_note "INTERNET_OS_windows=BLOCKED"
+    fails=$((fails + 1))
   fi
 
   # v2.4 Internet Access disable preserves rules but shuts the plane fail-closed (DENY ALL).
@@ -542,11 +548,11 @@ PY
   pq_ssh "$SERVER" "sudo drlink set internet-access disabled" >"$OUT/extended/internet-disabled.log" 2>&1
   local disable_rc=$?
   local disabled_code
-  disabled_code="$(pq_ssh frp-e2e-client "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
+  disabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
   pq_ssh "$SERVER" "sudo drlink set internet-access enabled" >"$OUT/extended/internet-enabled.log" 2>&1
   local enable_rc=$?
   local reenabled_code
-  reenabled_code="$(pq_ssh frp-e2e-client "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
+  reenabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
   set -uo pipefail
   if [[ "$disable_rc" -eq 0 && "$enable_rc" -eq 0 && "$disabled_code" == "403" && "$reenabled_code" =~ ^[23][0-9][0-9]$ ]]; then
     pq_note "INTERNET_ENFORCEMENT_TOGGLE=PASS disabled=$disabled_code reenabled=$reenabled_code"
@@ -714,7 +720,7 @@ phase_noisy_neighbor() {
   sleep 2
   local fails=0
   # Victim checks
-  if pq_ssh frp-e2e-rocky8 'echo rocky-ok' >/dev/null 2>&1; then
+  if pq_ssh "$PQ_ROCKY" 'echo rocky-ok' >/dev/null 2>&1; then
     pq_note "NOISY_VICTIM_ROCKY_SSH_MGMT=PASS"
   else
     fails=$((fails + 1))
@@ -772,7 +778,7 @@ phase_connection_churn() {
   for rate in 10 25 50 100; do
     local log="$OUT/extended/churn-${rate}.log"
     set +e
-    pq_ssh frp-e2e-client "python3 -" >"$log" 2>&1 <<PY
+    pq_ssh "$PQ_BASELINE" "python3 -" >"$log" 2>&1 <<PY
 import socket, time, threading, collections
 proxy=("${SERVER_IP}", ${EGRESS_PORT})
 rate=${rate}
@@ -891,7 +897,7 @@ print('failstorm-host-done')
   pq_sample_server_resources "$OUT/resources/fail-after.json"
   # Recovery: allow example.com:443 again via main profile and succeed
   local recover
-  recover="$(pq_ssh frp-e2e-client "curl -sS -o /dev/null -w '%{http_code}' --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT} https://example.com/ || true")"
+  recover="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT} https://example.com/ || true")"
   local status_ok=0 doctor_ok=0
   pq_ssh "$SERVER" 'sudo drlink show status >/dev/null' && status_ok=1
   pq_ssh "$SERVER" 'sudo drlink system diagnostics >/dev/null' && doctor_ok=1
@@ -922,7 +928,7 @@ phase_simultaneous_mutation() {
   (
     local ok=0 fail=0
     for _ in $(seq 1 60); do
-      if pq_ssh frp-e2e-client "curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/" 2>/dev/null | grep -qx '200'; then
+      if pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/" 2>/dev/null | grep -qx '200'; then
         ok=$((ok + 1))
       else
         fail=$((fail + 1))
@@ -1025,7 +1031,7 @@ phase_perf_baseline() {
   local tmp="$OUT/perf/raw"
   mkdir -p "$tmp"
   # Direct vs proxy HTTPS TTFB/throughput-ish via curl
-  for host in frp-e2e-client frp-e2e-rocky8 frp-e2e-aws; do
+  for host in "${LINUX_CLIENTS[@]}"; do
     pq_ssh "$host" "bash -s" >"$tmp/$host.txt" 2>&1 <<EOF
 set +e
 echo OS=\$(uname -s)
@@ -1650,7 +1656,7 @@ phase_component_restart() {
 # ---------------------------------------------------------------------------
 phase_network_flap() {
   pq_note "==== NETWORK FLAP ===="
-  local client=frp-e2e-linux114
+  local client="$PQ_RECOVERY"
   # Prefer OUTPUT drop to server IP:443 for 10s then restore
   set +e
   pq_ssh "$client" "sudo bash -s" >"$OUT/extended/network-flap.log" 2>&1 <<EOF
@@ -1735,6 +1741,12 @@ EOF
 # Fixed TCP Egress qualification (v2.4 product capability)
 # ---------------------------------------------------------------------------
 phase_fixed_tcp_remote_service() {
+  if [[ -z "$PQ_AWS" ]]; then
+    pq_note "BLOCKED: fixed TCP external-source qualification needs an assigned independent external host"
+    pq_gate FIXED_TCP_EXTERNAL_SOURCE BLOCKED
+    for gate in FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT FIXED_TCP_REMOTE_SERVICE_QUALIFICATION; do pq_gate "$gate" BLOCKED; done
+    return 1
+  fi
   pq_note "==== FIXED_TCP_REMOTE_SERVICE ===="
   local fixed_obj="pq-fixed-target"
   local normal_obj="pq-normal-target"
@@ -1751,20 +1763,20 @@ phase_fixed_tcp_remote_service() {
 
   # Prepare real target services on the Agent and clean any residue from a prior run.
   set +e
-  pq_ssh_confirm_yes frp-e2e-client "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh_confirm_yes frp-e2e-client "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh frp-e2e-client "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/; curl -fsS http://127.0.0.1:$normal_target_port/" >>"$evidence" 2>&1
+  pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
+  pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
+  pq_ssh "$PQ_BASELINE" "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/; curl -fsS http://127.0.0.1:$normal_target_port/" >>"$evidence" 2>&1
   local target_rc=$?
   pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port; sudo /usr/local/bin/drlink set service-object '$normal_obj' type tcp port $normal_target_port" >>"$evidence" 2>&1
   local object_rc=$?
-  pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink system synchronize && sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled && sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled && sudo /usr/local/bin/drlink show remote-service '$fixed_rs' && sudo /usr/local/bin/drlink show remote-service '$normal_rs'" >>"$evidence" 2>&1
+  pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink system synchronize && sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled && sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled && sudo /usr/local/bin/drlink show remote-service '$fixed_rs' && sudo /usr/local/bin/drlink show remote-service '$normal_rs'" >>"$evidence" 2>&1
   local create_rc=$?
   set -uo pipefail
 
   local fixed_port="" normal_port=""
   if [[ "$create_rc" -eq 0 ]]; then
-    fixed_port="$(pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-    normal_port="$(pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink show remote-service '$normal_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
+    fixed_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
+    normal_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
   fi
   pq_note "FIXED_TCP_ENDPOINT=$fixed_port NORMAL_TCP_ENDPOINT=$normal_port"
 
@@ -1775,11 +1787,11 @@ phase_fixed_tcp_remote_service() {
     pq_ssh "$SERVER" "sudo python3 -c \"import sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute(\'SELECT s.name,s.public_port,m.pool_class FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name IN (?,?) AND s.released=0 ORDER BY s.name\', (\'$fixed_rs\',\'$normal_rs\')).fetchall(); print(rows); d={r[0]:r for r in rows}; assert d[\'$fixed_rs\'][2]==\'fixed-tcp\'; assert d[\'$normal_rs\'][2]==\'normal\'; assert d[\'$fixed_rs\'][1] != d[\'$normal_rs\'][1]\"" >>"$evidence" 2>&1
     pool_ok=$?
 
-    pq_ssh frp-e2e-aws "curl -fsS --max-time 15 http://${SERVER_IP}:$fixed_port/ | grep -q fixed-tcp-ok" >>"$evidence" 2>&1
+    pq_ssh "$PQ_AWS" "curl -fsS --max-time 15 http://${SERVER_IP}:$fixed_port/ | grep -q fixed-tcp-ok" >>"$evidence" 2>&1
     byte_ok=$?
 
     # Capture latency/concurrency evidence while the Fixed TCP endpoint is live.
-    pq_ssh frp-e2e-aws "python3 -" >"$tcp_perf_raw" 2>>"$evidence" <<PY
+    pq_ssh "$PQ_AWS" "python3 -" >"$tcp_perf_raw" 2>>"$evidence" <<PY
 import concurrent.futures, socket, time
 HOST, PORT = "${SERVER_IP}", int("${fixed_port}")
 REQ = b"GET / HTTP/1.0\r\nHost: fixed.test\r\n\r\n"
@@ -1807,27 +1819,27 @@ PY
     if [[ "$perf_rc" -ne 0 ]]; then byte_ok=1; fi
 
     # Disable must close the endpoint; re-enable must retain the same allocation.
-    pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled disabled" >>"$evidence" 2>&1
+    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled disabled" >>"$evidence" 2>&1
     local disable_cmd_rc=$?
-    pq_ssh frp-e2e-aws "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/" >>"$evidence" 2>&1
+    pq_ssh "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/" >>"$evidence" 2>&1
     local disabled_traffic_rc=$?
-    pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled enabled" >>"$evidence" 2>&1
+    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled enabled" >>"$evidence" 2>&1
     local enable_cmd_rc=$?
     local fixed_port_after
-    fixed_port_after="$(pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
+    fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
     if [[ "$disable_cmd_rc" -eq 0 && "$disabled_traffic_rc" -ne 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" ]]; then disable_ok=0; fi
 
     # Existing normal Remote Service must reject an in-place move to Fixed TCP.
-    pq_ssh frp-e2e-client "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" >>"$evidence" 2>&1
+    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" >>"$evidence" 2>&1
     local cross_rc=$?
     if [[ "$cross_rc" -ne 0 ]]; then cross_pool_ok=0; fi
     set -uo pipefail
   fi
 
   set +e
-  pq_ssh_confirm_yes frp-e2e-client "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh_confirm_yes frp-e2e-client "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh frp-e2e-client "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
+  pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
+  pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
+  pq_ssh "$PQ_BASELINE" "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   local agent_cleanup_rc=$?
   pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   local server_cleanup_rc=$?
@@ -1954,7 +1966,7 @@ phase_soak() {
   : >"$soak_probe_log"
   while [[ "$(date +%s)" -lt "$end" ]]; do
     local host pids=()
-    for host in frp-e2e-client frp-e2e-aws frp-e2e-rocky8; do
+    for host in "${LINUX_CLIENTS[@]}"; do
       (
         code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/" 2>/dev/null || echo 000)"
         if [[ "$code" == "200" ]]; then
@@ -2014,7 +2026,10 @@ PY
       avail_ok=1
     fi
   fi
-  if [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
+  if [[ "$SOAK_SECONDS" -lt 3600 ]]; then
+    pq_note "SOAK_UNQUALIFIED: shorter development measurement; 3600s required"
+    pq_gate SOAK_TEST NOT_RUN
+  elif [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
     pq_gate SOAK_TEST PASS
   else
     pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail"
@@ -2089,7 +2104,7 @@ echo EXTENDED_CLEANUP=PASS
 EOF
   local rc=$?
   # Remove qualification-owned temporary application state from the protected host.
-  pq_ssh frp-e2e-client "rm -rf /tmp/pq-apt /tmp/pq-wget.body /tmp/pq-git.out /tmp/pq-git-deny.out /tmp/pq-git-deny.err" >>"$OUT/extended/cleanup.log" 2>&1
+  pq_ssh "$PQ_BASELINE" "rm -rf /tmp/pq-apt /tmp/pq-wget.body /tmp/pq-git.out /tmp/pq-git-deny.out /tmp/pq-git-deny.err" >>"$OUT/extended/cleanup.log" 2>&1
   local client_cleanup_rc=$?
   set -uo pipefail
   if [[ "$rc" -eq 0 && "$client_cleanup_rc" -eq 0 ]]; then

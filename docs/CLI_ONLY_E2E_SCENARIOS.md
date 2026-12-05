@@ -4,11 +4,11 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `0f816955cdd7877f56cca1c6ede1776706603067df87a72495ac6b731d061239`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02). Use authorized native hosts for user E2E; isolated processes/temporary ports provide supporting evidence only.
+> **Test environment (owner 2026-12-06):** Only existing native test hosts explicitly mapped from dev-drlink SSH Config and the private inventory. Docker, Podman, LXC/LXD and other container/sandbox substitute fixtures are forbidden; never install a runtime, pull images or provision another VM/cloud host for E2E. Native applications/listeners on assigned hosts are allowed.
 
 ## 1. Scope and complete original-ID traceability
 
@@ -39,8 +39,14 @@
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
+- Resolve test assignments from the same owner-private E2E host inventory as Full User E2E (`~/.config/drlink/e2e-hosts.json` or `DRLINK_E2E_HOST_INVENTORY`). Freeze the selected registry per RUN_ID; SSH config supplies routes, not authorization. Set `DRLINK_E2E_HOST_INVENTORY` to the frozen `ledger/host-inventory.json` for the supporting harnesses. Use the owner-designated functional Server with an explicit private `server` role, disposable assignment and exact `server_purpose: functional-performance`, `server_ip`, `public_hostname` tuple; do not automatically assign protected or reserved hosts. KVM guests on the same NAT are not independent external/cloud networks. Use every applicable disposable guest; exclude management, reserved and compatibility-readonly hosts from mutating lanes. Report missing mandatory platform evidence honestly.
+- **Reuse the existing test estate:** A busy or previously tested host is not missing. Finish its current scenario, clean/reset its disposable product state, reinstall the required native role where needed, then reuse it. Queue conflicting operations; do not ask for another host or create a substitute merely to avoid cleanup. Exhaust mapped compatible alternatives and cleanup/reuse before declaring a concrete host capability unavailable.
+- **Standing destructive test-host authorization:** No separate sandbox, pre-test backup, snapshot, rollback plan, restoration of old disposable test settings/data, or repeated owner approval for designated test machines. Delete stale test data and create the next scenario's required state. Preserve the management path, unrelated/other-actor state and immutable evidence. Backup/restore, rollback, identity-preservation and security assertions remain when they are the product behavior being tested. Actual current platform/tool denials remain binding for the denied effect.
+- **Finish-first execution (owner 2026-12-06):** For each started original ID, complete all applicable criterion groups, negative/recovery steps, native variants and repeats before releasing its resources. Record interim progress as IN_PROGRESS. Do not close as PARTIAL because runnable work was deferred or only an easy substep was tested. A terminal PARTIAL requires actual PASS evidence for completed groups and concrete BLOCKED_* evidence for every remaining affected group; a product assertion failure stays FAIL. If no criterion ran successfully, report its actual blocker, not PARTIAL. Unknown numeric SLO follows the existing separate numeric qualification disposition. Do not re-run a denied effect via another route.
+- Use `python3 tools/e2e_scenario_lifecycle.py begin --run-root <RUN_ID> --scenario-id <ID> --targets <semicolon-separated canonical aliases> --namespace <unique-name>` before actual actions. Reserve the shared Server plus actual Agent/target resources; independent namespaced lanes may overlap on distinct guests, while shared Server/global policy/restore/outage/load cases reserve an exclusive window. Keep required race/parallel/Soak actors inside their scenario. The short controller-local coordinator tracks conflicting resources across cooperating RUN_IDs, not external actors or real execution. RESOURCE_BUSY is a queue condition; use available to select free candidates and resume the same namespace without extra approval. Check existing owner scopes and preserve frozen evidence.
+- Record each criterion result using the existing `record-criterion` action. Complete all runnable groups; for a genuine dependency failure, record its actual attempted operation/evidence and affected groups. Close the parent after all runnable groups are dispositioned; use the existing action receipt when it contains cleanup, or pass `--cleanup-evidence <relative receipt>` when separate evidence is useful. For cleanup, stop owned processes/traffic/helpers, remove temporary owned publications/objects/files, clear disposable settings/policy/ports/proxy and build the next scenario baseline; preserve/restore old state only when a product assertion, management path or another active lane requires it, and confirm the required post-scenario state with relevant public readback/traffic; preserve deliberate shared fixtures and management infrastructure. Record no-owned-resources with evidence when applicable. A failed cleanup quarantines affected resources; recover with verified receipt using `tools/e2e_scenario_lifecycle.py recover`. Continue other independent lanes, not a blanket global stop. Resume unfinished leases via `status` rather than starting unrelated work on the same resources.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
-- Before each host's first **mutating** CLI test, inventory previous actors' immutable evidence and resources. Clean **only resources of the current run or expressly disposable test-owned resources**, via documented public lifecycle paths. Do not delete other worker resources, customer data, management tunnels/SSH, preserved previous-run evidence, or globally reset a host merely to obtain a label. If a clean-install scenario really requires a clean host, use an independently owner-authorized disposable host; inability to obtain it blocks **that** fresh-install scenario, not all existing-installed behavior.
+- Before each host's first **mutating** CLI test, inventory previous actors' immutable evidence and resources. Clean **current-run and stale disposable test-owned resources**, via documented public lifecycle paths. Do not delete other worker resources, customer data, management tunnels/SSH, preserved previous-run evidence, or globally reset a host merely to obtain a label. If a clean-install scenario really requires a clean host, use an independently owner-authorized disposable host; inability to obtain it blocks **that** fresh-install scenario, not all existing-installed behavior.
 - Preserve persistent client identity, Service IDs, allocated public ports, security policy and rollback state according to each scenario. Include genuine negative tests and recovery; valid pre-existing tests are not repeated merely for different ledger IDs when direct same-run evidence legitimately satisfies both.
 - When a candidate mismatch exists, record stale runtime as correlation only. After fixes freeze old evidence; install a new immutable qualified candidate on a separately authorized host and re-run affected conditions at its exact HEAD.
 - Any currently denied Functional Server uninstall (historically B014) or other high-risk native effect must be re-evaluated on the **same authorized tool/target under current policy**. If the current attempt is denied, retain the precise denial and leave only the dependent test blocked; never alter route or use an alternative actor to defeat it.
@@ -1189,7 +1195,7 @@ unset server bootstrap-hostname
 
 Exercise explicit Bootstrap hostname, inherited public hostname, and neither hostname (allocator HTTPS authority). Installer URLs are automatically derived from qualified Server-local artifacts; legacy overrides cannot influence issuance or rendering.
 
-Before the first mutation, capture the current values of both hostname settings. The scenario may exercise clear/unset behavior, but **cleanup is part of PASS**: before leaving A-018, restore every setting to its exact pre-scenario value (including an originally configured `bootstrap_hostname`) and re-read the resulting onboarding output. A scenario that leaves the Server in its temporary cleared/test value is FAIL because it contaminates later Zero-Touch and provenance tests.
+Exercise each hostname variant and its actual onboarding effects. Before leaving A-018, set the owner-assigned functional FQDN and the bootstrap configuration needed by the next scenario (clear the bootstrap override if none is needed), and re-read the resulting onboarding output. No backup or restoration of an arbitrary previous disposable test configuration is required. A scenario that leaves the Server in its temporary cleared/test value is FAIL because it contaminates later Zero-Touch and provenance tests.
 
 After each relevant change, regenerate or inspect:
 
@@ -1229,7 +1235,7 @@ Verify:
 - reboot after upgrade succeeds;
 - real Remote Access and Internet Access traffic succeeds after upgrade.
 
-If only an empty prior-stable install can be staged, the maximum disposition is `PARTIAL` with `PRIOR_STABLE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
+If only an empty prior-stable install is initially staged, create meaningful non-empty state on the assigned reusable test host and continue. If an actual dependency prevents staging, record the affected criterion BLOCKED with evidence; PARTIAL requires completed criteria plus that concrete blocker, not merely an empty fixture. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
 
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
@@ -1404,12 +1410,13 @@ Bring every available supported-platform test host online at the same time.
 Target matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 Each applicable host must simultaneously maintain:
@@ -2087,12 +2094,13 @@ For CLI_ONLY_E2E, record every claimed platform at its actual qualification leve
 Current release validation includes this matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 For each platform record one of:
@@ -2108,7 +2116,7 @@ FAIL
 
 Do not upgrade container/userspace evidence into Real E2E PASS.
 
-Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
+Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only. Newly assigned OS versions are compatibility test targets, not supported-platform claims; determine their actual support from candidate behavior. An enrolled Proxmox management Agent can be observed read-only; clean install, upgrade and uninstall require an independent management path and explicit disposable assignment.
 
 At least one CLI_ONLY_E2E pass must also prove the entire available matrix concurrently via C-001 through C-012; per-platform serial PASS alone is insufficient for the all-host simultaneous gate.
 

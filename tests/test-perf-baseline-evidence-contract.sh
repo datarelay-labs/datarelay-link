@@ -2,11 +2,15 @@
 # Negative regression: PERFORMANCE_BASELINE must require real measurements.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+# Deterministic fixture; never consume the operator live lab inventory.
+export HOME="$WORKDIR/home"
+mkdir -p "$HOME"
+unset DRLINK_E2E_HOST_INVENTORY
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 OUT="$WORKDIR/out"
 mkdir -p "$OUT/perf/raw" "$OUT/resources"
 PROD_QUAL_SUMMARY="$OUT/summary.txt"

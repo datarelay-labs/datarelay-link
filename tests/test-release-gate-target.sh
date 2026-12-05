@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release-gate targets must be explicit and must not fall back to historical .113.
+# Release-gate targets must be explicit, owner-assigned and identity-consistent.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/require-release-target.sh
@@ -26,6 +26,10 @@ if grep -q '129\.225\.184\.60' "$ROOT/tests/lib/require-release-target.sh"; then
   fail "require-release-target.sh commits the live release address"
 fi
 
+FIXTURE_HOME="$(mktemp -d)"
+trap 'rm -rf "$FIXTURE_HOME"' EXIT
+export HOME="$FIXTURE_HOME"
+unset DRLINK_E2E_HOST_INVENTORY
 unset FRP_E2E_SERVER_IP FRP_E2E_PUBLIC_HOSTNAME FRP_E2E_SERVER_ALIAS
 if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
   fail "empty target was accepted"
@@ -58,6 +62,7 @@ if [ "$1" != "ahostsv4" ]; then
   exit 2
 fi
 case "$2" in
+  xyz.example.test) printf '%s\n' "221.139.249.113 STREAM xyz.example.test" ;;
   match.example.test) printf '%s\n' "203.0.113.10 STREAM match.example.test" ;;
   mismatch.example.test) printf '%s\n' "198.51.100.20 STREAM mismatch.example.test" ;;
   *) exit 2 ;;
@@ -74,6 +79,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 case "$alias_name" in
+  frp-e2e-server) printf '%s\n' "hostname 221.139.249.113" ;;
   frp-release-example) printf '%s\n' "hostname match.example.test" ;;
   frp-mismatch-alias) printf '%s\n' "hostname 198.51.100.21" ;;
   *) exit 1 ;;
@@ -100,26 +106,49 @@ grep -q 'FRP_E2E_SERVER_ALIAS' /tmp/release-target.err || fail "alias mismatch e
 export FRP_E2E_SERVER_ALIAS=frp-release-example
 frp_require_release_target || fail "matching alias/hostname/IP rejected"
 
+# The explicitly reassigned functional server is valid only for the exact
+# owner-private tuple. Test with mocked DNS/ssh -G; no host is contacted.
+export FRP_E2E_SERVER_IP=221.139.249.113
+export FRP_E2E_PUBLIC_HOSTNAME=xyz.example.test
+export FRP_E2E_SERVER_ALIAS=frp-e2e-server
+export DRLINK_E2E_HOST_INVENTORY="$FIXTURE_HOME/hosts.json"
+cat >"$DRLINK_E2E_HOST_INVENTORY" <<'JSON'
+{"version":1,"hosts":[{"ssh_alias":"frp-e2e-server","role":"server","disposable":true,"server_purpose":"functional-performance","server_ip":"221.139.249.113","public_hostname":"xyz.example.test"}]}
+JSON
+chmod 600 "$DRLINK_E2E_HOST_INVENTORY"
+frp_require_release_target || fail "explicitly reassigned functional server rejected"
+echo "PASS OWNER_ASSIGNED_FUNCTIONAL_SERVER"
+unset FRP_E2E_SERVER_ALIAS FRP_E2E_SERVER_IP FRP_E2E_PUBLIC_HOSTNAME
+frp_require_release_target || fail "registered server defaults failed"
+[[ "$FRP_E2E_SERVER_ALIAS" == frp-e2e-server && "$FRP_E2E_SERVER_IP" == 221.139.249.113 && "$FRP_E2E_PUBLIC_HOSTNAME" == xyz.example.test ]] || fail "functional role tuple mismatch"
+echo "PASS OWNER_ASSIGNED_DEFAULTS"
+export FRP_E2E_PUBLIC_HOSTNAME=221.139.249.113
+if frp_require_release_target; then fail "unassigned public hostname accepted"; fi
+export FRP_E2E_PUBLIC_HOSTNAME=xyz.example.test
+export FRP_E2E_SERVER_IP=221.139.249.112
+if frp_require_release_target; then fail "retired .112 accepted"; fi
+export FRP_E2E_SERVER_IP=221.139.249.113
+chmod 644 "$DRLINK_E2E_HOST_INVENTORY"
+if frp_require_release_target; then fail "non-private inventory accepted"; fi
+chmod 600 "$DRLINK_E2E_HOST_INVENTORY"
+# An otherwise matching tuple is insufficient if the registry protects the host.
+cat >"$DRLINK_E2E_HOST_INVENTORY" <<'JSON'
+{"version":1,"hosts":[{"ssh_alias":"frp-e2e-server","role":"reserved","disposable":false,"reason":"protected test fixture","server_purpose":"functional-performance","server_ip":"221.139.249.113","public_hostname":"xyz.example.test"}]}
+JSON
+if frp_require_release_target; then fail "protected server accepted"; fi
+unset DRLINK_E2E_HOST_INVENTORY
+
+
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
-import sys
 from pathlib import Path
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-lines = text.splitlines()
-call = next(
-    (index for index, line in enumerate(lines) if "pq_precheck_hosts" in line and not line.strip().startswith("#")),
-    None,
-)
-if call is None:
-    raise SystemExit("pq_precheck_hosts call missing")
-if "|| true" in lines[call]:
-    raise SystemExit("pq_precheck_hosts is non-fatal")
-window = "\n".join(lines[call:call + 6])
-if "exit 1" not in window:
-    raise SystemExit("pq_precheck_hosts failure does not exit")
-matrix = next(index for index, line in enumerate(lines) if "run-real-e2e" in line)
-if call > matrix:
-    raise SystemExit("precheck runs after a matrix path")
-print("PASS PRECHECK_FAIL_CLOSED")
+import sys
+text=Path(sys.argv[1]).read_text()
+assert 'if ! pq_precheck_hosts' not in text
+assert 'frp_require_release_target || exit 1' in text
+assert 'pq_gate UPGRADE_V230_TO_V240 BLOCKED' in text
+assert 'pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED' in text
+assert 'pq_failed_gates' in text
+print("PASS SCOPED_EXECUTION_AND_FINAL_QUALIFICATION")
 PY
 
 if ! grep -q 'PASS1' "$ROOT/tests/run-release-qualification-pass.sh" \
