@@ -6609,15 +6609,49 @@ class ControlPlane:
                     valid = False
             if valid:
                 if not final.exists() and stage is not None:
+                    did_publish = False
                     try:
                         os.replace(str(stage), str(final))
+                        did_publish = True
                     except FileNotFoundError:
-                        if not self._ai_job_spool_file_matches(
+                        if self._ai_job_spool_file_matches(
                             final, int(row["output_size"]), str(row["output_sha256"] or "")
                         ):
-                            raise
+                            # Another recovery already published the same
+                            # immutable bytes. Continue through the row CAS.
+                            pass
+                        else:
+                            current = self.conn.execute(
+                                "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?",
+                                (row["id"],),
+                            ).fetchone()
+                            if current and (
+                                current["output_state"] == "consumed"
+                                and current["output_stage_name"] is None
+                            ):
+                                # A concurrent consumer won after a competing
+                                # recovery published the stage. Its durable
+                                # state is authoritative; this row is complete.
+                                continue
+                            if current and current["output_stage_name"] != stage_name:
+                                # The row changed while filesystem work was in
+                                # flight. Let the next bounded sweep reconcile
+                                # any remaining state instead of aborting all
+                                # other jobs in this pass.
+                                continue
+                            with self.batch():
+                                marked = self.conn.execute(
+                                    "UPDATE ai_jobs SET output_state='output_lost',"
+                                    "output_cleanup_pending=0 WHERE id=? AND status='done' "
+                                    "AND output_state='available' AND output_stage_name=?",
+                                    (row["id"], stage_name),
+                                )
+                            if marked.rowcount:
+                                lost += 1
+                            continue
                     self._fsync_directory(directory)
-                    repaired += 1
+                    if did_publish:
+                        repaired += 1
                 with self.batch():
                     cleared = self.conn.execute(
                         "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=? "
@@ -7014,7 +7048,18 @@ class ControlPlane:
                 os.replace(str(staged), str(final))
             except FileNotFoundError:
                 if not self._ai_job_spool_file_matches(final, output_size, output_sha256):
-                    raise
+                    # Recovery may have published and a second ControlPlane
+                    # may already have consumed those verified bytes. In that
+                    # case completion remains successful: the committed job
+                    # and its output lifecycle both reached a valid terminal
+                    # state despite this process losing the stage pathname.
+                    current = self.conn.execute(
+                        "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?",
+                        (job_id,),
+                    ).fetchone()
+                    if not current or current["output_state"] != "consumed" \
+                            or current["output_stage_name"] is not None:
+                        raise
             self._fsync_directory(final.parent)
         elif staged is not None:
             staged.unlink()

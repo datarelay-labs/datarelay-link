@@ -524,6 +524,75 @@ class AiJobSafetyTests(unittest.TestCase):
         self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "available")
         self.assertEqual(self.plane.consume_ai_job_result(job_id), expected)
 
+    def test_complete_publish_tolerates_recovery_and_consume_on_second_plane(self):
+        """A concurrent reader may recover and consume between commit and publish."""
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        expected = {"stdout": "concurrently consumed", "content_b64": "c2VjcmV0"}
+        competing = ControlPlane(self.server_tmp)
+        real_replace = os.replace
+        interleaved = False
+
+        def recover_and_consume_before_publish(source, destination):
+            nonlocal interleaved
+            if not interleaved:
+                interleaved = True
+                with mock.patch.object(cp.os, "replace", real_replace):
+                    competing.recover_ai_job_result_spools(job_id=job_id)
+                self.assertEqual(competing.consume_ai_job_result(job_id), expected)
+            return real_replace(source, destination)
+
+        try:
+            with mock.patch.object(cp.os, "replace", side_effect=recover_and_consume_before_publish):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, expected,
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+            self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+        finally:
+            competing.close()
+
+    def test_two_planes_recover_same_stage_and_consume_repeatedly(self):
+        """Repeated competing recoveries are idempotent across DB connections."""
+        import concurrent.futures
+        import drlink_control_plane as cp
+
+        competing = ControlPlane(self.server_tmp)
+        try:
+            for sequence in range(3):
+                job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+                claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+                expected = {"stdout": "recovery-%d" % sequence}
+                with mock.patch.object(os, "replace", side_effect=OSError("publish paused")):
+                    with self.assertRaisesRegex(OSError, "publish paused"):
+                        self.plane.complete_ai_job(
+                            job_id, MACHINE_A, expected,
+                            claim_token=claimed["claim_token"],
+                            attempt_id=claimed["attempt_id"],
+                        )
+
+                rendezvous = threading.Barrier(2)
+                real_replace = os.replace
+
+                def simultaneous_replace(source, destination):
+                    rendezvous.wait(timeout=5)
+                    return real_replace(source, destination)
+
+                with mock.patch.object(cp.os, "replace", side_effect=simultaneous_replace):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        outcomes = list(pool.map(
+                            lambda plane: plane.recover_ai_job_result_spools(job_id=job_id),
+                            (self.plane, competing),
+                        ))
+                self.assertEqual(sum(row["repaired"] for row in outcomes), 1)
+                self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "available")
+                self.assertEqual(competing.consume_ai_job_result(job_id), expected)
+                self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+        finally:
+            competing.close()
+
     def test_corrupt_final_spool_is_removed_by_bounded_sweeper(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
