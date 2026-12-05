@@ -301,6 +301,38 @@ def _validate_name(value: str, kind: str = "name") -> str:
     return text
 
 
+def _normalize_public_hostname(value: Optional[str]) -> Optional[str]:
+    """Validate and canonicalize a service-owned public DNS hostname.
+
+    This is an operator-provided DNS identity, never a URL, wildcard, IP
+    literal, or listener configuration. TLS remains end-to-end on the
+    existing allocated public port.
+    """
+    text = str(value or "").strip().rstrip(".").lower()
+    if not text:
+        return None
+    try:
+        host = text.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError) as exc:
+        raise ControlPlaneError("public hostname must be a valid DNS name") from exc
+    if len(host) > 253 or "." not in host:
+        raise ControlPlaneError("public hostname must be a fully qualified DNS name")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ControlPlaneError("public hostname must not be an IP address")
+    labels = host.split(".")
+    if any(
+        len(label) > 63
+        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+        for label in labels
+    ):
+        raise ControlPlaneError("public hostname must be a valid DNS name")
+    return host
+
+
 def display_position(position: int) -> int:
     if position >= POSITION_STEP and position % 100 == 0:
         return position // 100
@@ -2896,6 +2928,7 @@ class ControlPlane:
         target_port: Optional[int] = None,
         enabled: Optional[bool] = None,
         public_port: Optional[int] = None,
+        public_hostname: Optional[str] = None,
         from_preset: Optional[str] = None,
     ) -> dict:
         client = self.require_client(client_sel)
@@ -2924,23 +2957,38 @@ class ControlPlane:
             en = existing["enabled"] if existing and enabled is None else (1 if enabled else 0 if enabled is not None else 1)
             preset = from_preset or (existing["preset_name"] if existing else None)
             rport = public_port if public_port is not None else (existing["public_port"] if existing else None)
+            hostname = (
+                _normalize_public_hostname(public_hostname)
+                if public_hostname is not None
+                else (existing["public_hostname"] if existing else None)
+            )
+            if hostname:
+                conflict = self.conn.execute(
+                    "SELECT name FROM published_services WHERE public_hostname=? COLLATE NOCASE "
+                    "AND released=0 AND id<>? LIMIT 1",
+                    (hostname, existing["id"] if existing else ""),
+                ).fetchone()
+                if conflict:
+                    raise ControlPlaneError(
+                        "Public hostname %s is already assigned to another Remote Service" % hostname
+                    )
             if rport is None:
                 rport = self._allocate_port(client["id"], name)
             if existing:
                 self.conn.execute(
                     "UPDATE published_services SET service_type = ?, target_mode = ?, target_host = ?, "
-                    "target_port = ?, public_port = ?, enabled = ?, released = 0, row_version = row_version + 1, "
+                    "target_port = ?, public_port = ?, public_hostname = ?, enabled = ?, released = 0, row_version = row_version + 1, "
                     "updated_at = ? WHERE id = ?",
-                    (stype, mode, host, port, rport, int(bool(en)), now, existing["id"]),
+                    (stype, mode, host, port, rport, hostname, int(bool(en)), now, existing["id"]),
                 )
                 sid = existing["id"]
             else:
                 sid = _new_id("svc")
                 self.conn.execute(
                     "INSERT INTO published_services(id, client_id, name, service_type, target_mode, target_host, "
-                    "target_port, public_port, enabled, released, preset_name, row_version, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)",
-                    (sid, client["id"], name, stype, mode, host, port, rport, int(bool(en)), preset, now, now),
+                    "target_port, public_port, public_hostname, enabled, released, preset_name, row_version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)",
+                    (sid, client["id"], name, stype, mode, host, port, rport, hostname, int(bool(en)), preset, now, now),
                 )
             # Enrollment and signed reconciliation share this authoritative
             # setter. Retire obsolete claims for this exact publication when
@@ -3038,6 +3086,7 @@ class ControlPlane:
             lines.append("Target           : %s:%s" % (svc["target_host"], svc["target_port"]))
             lines.append("Via              : %s" % endpoint_name)
         lines.append("Public Port      : %s" % (svc["public_port"] or "-"))
+        lines.append("Public Hostname  : %s" % (svc["public_hostname"] or "-"))
         lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
         return "\n".join(lines) + "\n"
 

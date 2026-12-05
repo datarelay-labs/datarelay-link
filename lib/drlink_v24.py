@@ -428,6 +428,14 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
     from drlink_control_db import execute_schema_script
 
     execute_schema_script(conn, V2_SCHEMA_SQL)
+    published_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(published_services)")}
+    if "public_hostname" not in published_cols:
+        conn.execute("ALTER TABLE published_services ADD COLUMN public_hostname TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS published_services_public_hostname_unique "
+        "ON published_services(public_hostname COLLATE NOCASE) "
+        "WHERE public_hostname IS NOT NULL AND released = 0"
+    )
     import drlink_rule_expiry
 
     drlink_rule_expiry.ensure_expiry_schema(conn)

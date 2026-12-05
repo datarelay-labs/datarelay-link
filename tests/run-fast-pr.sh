@@ -93,6 +93,7 @@ bash tests/test-zero-touch-installer-readiness.sh
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
 python3 tests/test-remote-service-activation-exit.py
+python3 tests/test-hsi-service-hostnames.py
 python3 tests/test-zero-touch-doc-contract.py
 bash tests/test-zero-touch-short-url.sh
 python3 tests/test-cli-feature-scenario-remediation.py

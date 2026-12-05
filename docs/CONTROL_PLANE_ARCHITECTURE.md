@@ -386,6 +386,17 @@ created_at
 updated_at
 ```
 
+An HTTPS Remote Service may also have an operator-assigned `public_hostname`.
+It is a unique, fully-qualified DNS name and is published alongside the
+existing allocated `public_port`; this does not change port allocation or TLS
+termination. DNS and the service's certificate remain operator-managed, and
+the backend continues to receive the original TLS stream. Hostname-only
+publication avoids browser cookie collisions between services on different
+ports of one hostname when applications accept their assigned host. Applications
+that set parent-domain cookies or redirect to a fixed origin still need their
+own base-URL configuration. Shared TCP/443 SNI routing is a separate optional
+frontend capability and must fail closed for unknown names.
+
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
 
 ## 17. Remote Service target modes

@@ -876,7 +876,7 @@ def _set(plane: ControlPlane, rest, client_sel):
     if res == "published-service":
         # Client form: set published-service <SERVICE> ...
         # Test/server form: set published-service <CLIENT> <SERVICE> ...
-        if len(rest) >= 3 and rest[2] in ("type", "target-mode", "target-host", "target-port", "enabled"):
+        if len(rest) >= 3 and rest[2] in ("type", "target-mode", "target-host", "target-port", "hostname", "enabled"):
             svc = rest[1]
             client = client_sel
             idx = 2
@@ -900,6 +900,10 @@ def _set(plane: ControlPlane, rest, client_sel):
                 idx += 2
             elif key == "target-port":
                 fields["target_port"] = int(rest[idx + 1])
+                idx += 2
+            elif key == "hostname":
+                value = rest[idx + 1]
+                fields["public_hostname"] = "" if value.lower() in ("none", "off", "clear") else value
                 idx += 2
             elif key == "enabled":
                 fields["enabled"] = True

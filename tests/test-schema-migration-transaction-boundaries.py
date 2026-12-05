@@ -51,6 +51,27 @@ class SchemaTransactionBoundaryTests(unittest.TestCase):
     def test_v24_schema_preserves_outer_transaction_and_rolls_back_ddl(self):
         self._assert_upgrade_joins_transaction(v24.ensure_v2_schema, "server_epoch")
 
+    def test_remote_service_hostname_migration_is_additive_and_transactional(self):
+        conn = self.plane.conn
+        conn.execute("DROP INDEX published_services_public_hostname_unique")
+        conn.execute("ALTER TABLE published_services DROP COLUMN public_hostname")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        v24.ensure_v2_schema(conn)
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(published_services)")}
+        self.assertIn("public_hostname", cols)
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+            ("published_services_public_hostname_unique",),
+        ).fetchone())
+        conn.execute("ROLLBACK")
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(published_services)")}
+        self.assertNotIn("public_hostname", cols)
+        self.assertIsNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+            ("published_services_public_hostname_unique",),
+        ).fetchone())
+
     def test_initial_schema_migration_preserves_outer_transaction(self):
         conn = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(conn.close)
