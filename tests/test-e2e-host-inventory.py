@@ -68,6 +68,91 @@ class HostInventoryTest(unittest.TestCase):
             for expected in ('PLATFORM_DEBIAN_13_REAL_E2E=BLOCKED','PLATFORM_MACOS_ARM64_REAL_E2E=BLOCKED','PLATFORM_WINDOWS_10_REAL_E2E=BLOCKED'):
                 self.assertIn(expected,proc.stdout)
 
+    def test_matrix_protected_server_never_reaches_ssh(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            inv=root/'registry.json'; inv.write_text(json.dumps(registry())); inv.chmod(0o600)
+            trace=root/'ssh.trace'
+            for name, body in {
+                'ssh':'if [[ "$1" == -G ]]; then echo "hostname 203.0.113.10"; exit 0; fi\nprintf "%s\\n" "$*" >> "$SSH_TRACE"; exit 1',
+                'sleep':'exit 0',
+                'dig':'exit 0',
+            }.items():
+                stub=root/name
+                stub.write_text('#!/bin/bash\n'+body+'\n'); stub.chmod(0o700)
+            env=dict(os.environ,PATH=str(root)+':'+os.environ['PATH'],
+                     DRLINK_E2E_HOST_INVENTORY=str(inv), SSH_TRACE=str(trace),
+                     FRP_E2E_SERVER_ALIAS='hypervisor', FRP_E2E_SERVER_IP='203.0.113.10',
+                     FRP_E2E_PUBLIC_HOSTNAME='203.0.113.10', FRP_E2E_MATRIX_TARGETS='ubuntu-24.04',
+                     FRP_E2E_MATRIX_OUT=str(root/'out'), FRP_E2E_MATRIX_FLEET='1',
+                     FRP_E2E_MATRIX_IP_FALLBACK='0')
+            proc=subprocess.run(['bash','tests/run-real-e2e-matrix.sh'],cwd=ROOT,env=env,
+                                capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(proc.returncode,0)
+            self.assertFalse(trace.exists(),trace.read_text() if trace.exists() else '')
+            self.assertFalse((root/'out').exists())
+
+    def test_windows_egress_assigned_alias_and_blocked_evidence(self):
+        text=(ROOT/'tests/run-prod-qual-extended.sh').read_text()
+        start=text.index('  # Windows via curl.exe')
+        end=text.index('  # v2.4 Internet Access disable',start)
+        block=text[start:end]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); (root/'extended').mkdir()
+            for alias, rc, expected, fails in [('custom-windows',0,'PASS',0),
+                                               ('custom-windows',255,'BLOCKED',1),
+                                               ('',255,'BLOCKED',1)]:
+                script=r"""
+set -uo pipefail
+OUT="$1"; PQ_WINDOWS="$2"; mock_rc="$3"; SERVER=fixture-server
+SERVER_IP=203.0.113.10; EGRESS_PORT=8080; audit_snapshot_ok=1
+audit_log_path_b64=mock; fails=0
+pq_note() { printf '%s\n' "$*"; }
+pq_ssh() {
+  if [[ "$1" == "$SERVER" ]]; then
+    cat >/dev/null
+    echo 1
+    return 0
+  fi
+  printf 'CALLED=%s\n' "$1" >> "$OUT/trace"
+  if [[ "$mock_rc" == 0 ]]; then
+    printf 'PROXY_CONFIGURATION_VERIFIED=PASS\n200\n'
+  else
+    echo 'SSH unavailable'
+  fi
+  return "$mock_rc"
+}
+run_case() {
+"""+block+r"""
+  echo "FAILS=$fails"
+}
+run_case
+"""
+                (root/'trace').write_text('')
+                result=subprocess.run(['bash','-c',script,'_',str(root),alias,str(rc)],
+                                      capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertIn('INTERNET_OS_windows='+expected,result.stdout)
+                self.assertIn('FAILS='+str(fails),result.stdout)
+                self.assertEqual((root/'trace').read_text(),('CALLED='+alias+'\n') if alias else '')
+
+    def test_dynamic_ssh_gates_reconcile_only_same_platform_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); data=registry()
+            data['hosts'].append(dict(ssh_alias='custom-windows',role='native-agent',disposable=True,
+                profile='windows-10',platform_kind='windows',expected_hostname='WIN-TEST',tunnel_user='aella'))
+            inv=root/'registry.json'; inv.write_text(json.dumps(data)); inv.chmod(0o600)
+            gates=root/'gates.env'
+            gates.write_text('UBUNTU_24_04_SSH=FAIL\nPLATFORM_UBUNTU_24_04_REAL_E2E=PASS\nWINDOWS_10_SSH=FAIL\nPLATFORM_WINDOWS_10_REAL_E2E=BLOCKED\nDEBIAN_13_SSH=FAIL\nSERVER_SSH=FAIL\n')
+            env=dict(os.environ,DRLINK_E2E_HOST_INVENTORY=str(inv))
+            proc=subprocess.run(['bash','-c','source tests/lib/prod-qual-common.sh; PROD_QUAL_GATES="$1"; pq_reconcile_client_ssh_gates; pq_failed_gates', '_',str(gates)],
+                                cwd=ROOT,env=env,capture_output=True,text=True)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            self.assertIn('UBUNTU_24_04_SSH=PASS',gates.read_text())
+            for x in ('WINDOWS_10_SSH=FAIL','DEBIAN_13_SSH=FAIL','SERVER_SSH=FAIL'):
+                self.assertIn(x,proc.stdout)
+            self.assertNotIn('UBUNTU_24_04_SSH=FAIL',proc.stdout)
+
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
         with tempfile.TemporaryDirectory(dir=Path.home()) as temp:

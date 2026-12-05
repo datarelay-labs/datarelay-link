@@ -130,6 +130,41 @@ print(json.dumps(sample))
 PY
 }
 
+pq_gate_token() {
+  local token="${1^^}"
+  token="${token//-/_}"
+  printf '%s' "${token//./_}"
+}
+
+# A later real E2E PASS for the same assigned profile can reconcile a
+# transient client SSH failure. Never exclude unresolved SSH failures.
+pq_reconcile_client_ssh_gates() {
+  local entry label profile key
+  for entry in "${PROD_QUAL_HOSTS[@]}"; do
+    profile="${entry%%:*}"
+    label="$(pq_gate_token "$profile")"
+    if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" != yes ]]; then
+      case "$profile" in
+        ubuntu) profile=baseline-linux ;;
+        ubuntu24) profile=ubuntu-24.04 ;;
+        rocky) profile=rocky-linux-8.10 ;;
+        aws_linux) profile=amazon-linux-2023 ;;
+        macos) profile=macos-arm64 ;;
+        windows) profile=windows-10 ;;
+      esac
+    fi
+    key="PLATFORM_$(pq_gate_token "$profile")_REAL_E2E"
+    if grep -Fxq "$key=PASS" "$PROD_QUAL_GATES" &&
+       grep -Fxq "${label}_SSH=FAIL" "$PROD_QUAL_GATES"; then
+      pq_gate "${label}_SSH" PASS
+    fi
+  done
+}
+
+pq_failed_gates() {
+  grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
+}
+
 pq_precheck_hosts() {
   local fails=0
   local stale
@@ -154,7 +189,7 @@ pq_precheck_hosts() {
   fi
   local entry alias label
   for entry in "${PROD_QUAL_HOSTS[@]}"; do
-    label="${entry%%:*}"; label="${label^^}"; label="${label//-/_}"
+    label="$(pq_gate_token "${entry%%:*}")"
     alias="${entry#*:}"; alias="${alias%%:*}"
     if pq_ssh "$alias" 'echo ok' >/dev/null 2>&1; then
       pq_gate "${label}_SSH" PASS
@@ -284,7 +319,7 @@ pq_matrix_platform_gate() {
         fi
       done
     fi
-    local profile_gate="${plat^^}"; profile_gate="${profile_gate//-/_}"; profile_gate="${profile_gate//./_}"
+    local profile_gate; profile_gate="$(pq_gate_token "$plat")"
     pq_gate "PLATFORM_${profile_gate}_REAL_E2E" "$status"
     case "$plat" in
       ubuntu-24.04|baseline-linux) pq_gate UBUNTU_REAL_E2E "$status" ;;
@@ -300,7 +335,7 @@ pq_matrix_platform_gate() {
     # Do not turn a missing native platform or omitted assigned guest into a release PASS.
     for required in "${required_profiles[@]}" macos-arm64 windows-10; do
       if [[ -z "${observed[$required]+x}" ]]; then
-        local missing_gate="${required^^}"; missing_gate="${missing_gate//-/_}"; missing_gate="${missing_gate//./_}"
+        local missing_gate; missing_gate="$(pq_gate_token "$required")"
         pq_gate "PLATFORM_${missing_gate}_REAL_E2E" BLOCKED
         any_fail=1
       fi

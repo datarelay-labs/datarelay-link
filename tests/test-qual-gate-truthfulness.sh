@@ -206,10 +206,10 @@ pass "NOT_RUN and BLOCKED stay non-PASS"
 # Mandatory NOT_RUN must count as a final qualification failure.
 : >"$GATES"
 pq_gate LINT_CI NOT_RUN
-fail_count="$(grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$GATES" | wc -l | tr -d ' ')"
+fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
 [[ "$fail_count" -eq 1 ]] || fail "mandatory NOT_RUN did not count as failure"
-grep -q "FAIL|BLOCKED|NOT_RUN" "$ROOT/tests/run-production-realistic-qualification.sh" \
-  || fail "production final gate does not count NOT_RUN"
+grep -Fq 'FAIL_COUNT="$(pq_failed_gates | wc -l' "$ROOT/tests/run-production-realistic-qualification.sh" \
+  || fail "production final gate does not consume mandatory failure helper"
 pass "mandatory NOT_RUN prevents qualification PASS"
 
 # Simulate orchestrator HEAD check semantics

@@ -8,6 +8,8 @@ RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${FRP_E2E_MATRIX_OUT:-$ROOT/e2e-reports/matrix-$RUN_ID}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+# Authorize the orchestrator itself, before any SSH or fleet operation.
+python3 "$ROOT/tools/e2e_host_inventory.py" allows-server "${FRP_E2E_SERVER_ALIAS:-}" || exit 2
 frp_require_release_target || exit 1
 PUBLIC_HOSTNAME="$FRP_E2E_PUBLIC_HOSTNAME"
 SERVER_IP="$FRP_E2E_SERVER_IP"

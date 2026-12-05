@@ -505,19 +505,10 @@ else
   echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
 fi
 
-# Determine pass result.
-# Client *_SSH precheck flaps (esp. macOS reverse tunnel) must not fail the pass
-# when the corresponding *_REAL_E2E gate later PASSes.
-if grep -q '^MACOS_REAL_E2E=PASS$' "$PROD_QUAL_GATES" && grep -q '^MACOS_SSH=FAIL$' "$PROD_QUAL_GATES"; then
-  pq_gate MACOS_SSH PASS
-fi
-# Mandatory gates may never disappear into NOT_RUN. FAIL, BLOCKED, and NOT_RUN
-# all prevent a qualification PASS; HEADROOM_LIMIT remains an explicitly bounded
-# capacity outcome handled separately.
-FAIL_COUNT="$(grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" \
-  | grep -Ev '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH=' \
-  | grep -Ev '=HEADROOM_LIMIT$' \
-  | wc -l | tr -d ' ')"
+# Determine pass result. Reconcile only same-platform real evidence.
+pq_reconcile_client_ssh_gates
+# Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
+FAIL_COUNT="$(pq_failed_gates | wc -l | tr -d ' ')"
 FINAL_RC=0
 if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
   pq_gate "$PASS_NAME" PASS
@@ -525,7 +516,7 @@ if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
 else
   pq_gate "$PASS_NAME" FAIL
   pq_note "FINAL_${PASS_NAME}=FAIL FAIL_COUNT=$FAIL_COUNT"
-  grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" | grep -Ev '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH=' | tee "$OUT/failures.txt" || true
+  pq_failed_gates | tee "$OUT/failures.txt"
   FINAL_RC=1
 fi
 

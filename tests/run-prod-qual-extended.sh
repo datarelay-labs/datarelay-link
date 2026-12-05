@@ -490,8 +490,13 @@ PY
   fi
 
   set +e
-  pq_ssh frp-e2e-windows "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
-  local wrc=$?
+  if [[ -n "$PQ_WINDOWS" ]]; then
+    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
+    local wrc=$?
+  else
+    local wrc=255
+    printf "No assigned Windows fixture\n" >"$OUT/extended/egress-windows.log"
+  fi
   set -uo pipefail
 
   if [[ "$wrc" -eq 0 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
@@ -535,6 +540,7 @@ PY
     fails=$((fails + 1))
   else
     pq_note "INTERNET_OS_windows=BLOCKED"
+    fails=$((fails + 1))
   fi
 
   # v2.4 Internet Access disable preserves rules but shuts the plane fail-closed (DENY ALL).
