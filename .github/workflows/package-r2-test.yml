@@ -86,9 +86,10 @@ jobs:
             dist/bootstrap-server-core.tar \
             dist/bootstrap-server.sh \
             dist/bootstrap-server-online.sh \
+            dist/sbom.spdx.json \
             dist/bootstrap-client.sh \
             dist/bootstrap-client.ps1 \
-            install-server.sh install-client.sh \
+            install-server.sh install-client.sh SHA256SUMS release-manifest.json \
             windows/install-client.ps1 uninstall-server.sh uninstall-client.sh \
             third_party/frp/v0.71.0/QUALIFICATION.json \
             third_party/frp/v0.71.0/SHA256SUMS \

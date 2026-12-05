@@ -68,7 +68,7 @@
 
 ## Next action
 
-Verify exact-head CI and R2 workflow for `95645995`, then finish PKG consumer integrations. No stable/default channel pointer may be written. Resume unresolved HSI, MHJ, A1–A15 and 244-row behavioral closure, preserving exact residual IDs and evidence.
+Verify exact-head CI and R2 workflow for `401b8872`, then upload and verify the expanded metadata manifest. No stable/default channel pointer may be written. Resume unresolved HSI, MHJ, A1–A15 and 244-row behavioral closure, preserving exact residual IDs and evidence.
 
 ## PKG consumer integration — Server online bootstrap
 
@@ -76,4 +76,12 @@ Verify exact-head CI and R2 workflow for `95645995`, then finish PKG consumer in
 - `tests/test-server-online-bootstrap.py` initially exercised the stale generated `dist/bootstrap-server-online.sh` and exposed that the override was absent from the bundle. After regenerating the bundle from the changed source, the complete test passed 11/11. Added cases prove explicit TEST-prefix selection and reject HTTP, credential-bearing, query and fragment bases before any download.
 - `.github/workflows/package-r2-test.yml` now runs the generated bootstrap against that run's immutable TEST prefix with `--help` and an isolated `FRP_SERVER_TEST_ROOT`; this exercises the actual public R2 path, embedded SHA/size checks and reconstruction without installing or changing host state. This change is pending exact-head R2 workflow verification.
 - PKG-3 remains PARTIAL: Linux Server online bootstrap is the first integrated consumer. Linux/macOS/Windows Agent bootstrap, Zero-Touch, self-update and rollback integrations remain open. No TEST URL becomes a real user default.
+
+## Exact-head R2 Server bootstrap receipt — `401b88720c20867833de1ccbe37a0e615516ab70`
+
+- Live TEST workflow [47482356314](https://github.com/datarelay-labs/datarelay-link/actions/runs/47482356314) completed SUCCESS. Prefix: `test/pr-339/401b88720c20867833de1ccbe37a0e615516ab70/47482356314/`. Manifest SHA-256: `14425e47b23b75c3bbde87e415c93e54de91abe615410d9dcf2db20394ec4361`.
+- Nineteen package objects plus `manifest.json` were uploaded with HEAD-before-PUT and downloaded through `https://download.datarelay.run`; all matched manifest size and SHA-256. This includes first-party bundles/scripts, FRP v0.71.0 archives/metadata/source and the pinned macOS Python runtime. Secret hygiene PASS (980 scanned paths); stable-channel sentinel 404.
+- The generated Server online bootstrap fetched its core and four FRP assets from this same TEST prefix, verified and reconstructed the offline bundle, then ran `--help` under `FRP_SERVER_TEST_ROOT`. Receipt: `R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS`. No installation or host state change occurred.
+- The expanded manifest's `SHA256SUMS`, `release-manifest.json`, and `dist/sbom.spdx.json` entries are not covered by this 19-object receipt; they await live verification on the next candidate.
+- F-013 is classified `BLOCKED_PLATFORM_POLICY` per owner decision. `pull_request_target` runs `47480716478`, `47481496778`, and `47482362987` each failed at startup in 0 seconds before steps under GitHub's public-repository default policy. No workflow bypass was attempted; ordinary `pull_request` Engineering System run `47482366200` passed.
 
