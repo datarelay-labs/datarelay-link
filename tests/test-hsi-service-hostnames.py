@@ -18,7 +18,9 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError
 from drlink_v24_bundle import (
-    BundleError, _validate_remote_service_item, parse_v24_bundle, prepare_v24_plan,
+    BundleError, _validate_remote_service_item, apply_v24_plan,
+    build_v24_rollback_bundle, export_configuration_v24, parse_v24_bundle,
+    prepare_v24_plan,
 )
 import drlink_v24_cli as cli
 import drlink_v24 as v24
@@ -446,6 +448,51 @@ class HsiServiceHostnames(unittest.TestCase):
         omitted = bundle.replace("      publicHostname: new.example.com\n", "")
         preserved = prepare_v24_plan(self.plane, omitted, role="agent")
         self.assertEqual([change["op"] for change in preserved.changes], ["NO_CHANGE"])
+
+    def test_agent_rollback_restores_hostname_and_removes_later_service(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.unlink()
+        Path(self.tmp, "etc/frp").mkdir(parents=True, exist_ok=True)
+        Path(self.tmp, "etc/frp/client-state.json").write_text("{}\n")
+        v24.set_service_object(self.plane, "https", type="tcp", port=443)
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','old.example.com',NULL,"
+            "'old.example.com',1,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        target = export_configuration_v24(self.plane)
+
+        changed = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: new.example.com
+    - name: later
+      destination: another-host
+      service: https
+      enabled: true
+      publicHostname: later.example.com
+"""
+        apply_v24_plan(self.plane, prepare_v24_plan(self.plane, changed, role="agent"), confirm=True)
+        rollback = build_v24_rollback_bundle(self.plane, target)
+        plan = prepare_v24_plan(self.plane, rollback, role="agent")
+        self.assertEqual(
+            {(change["op"], change["name"]) for change in plan.changes},
+            {("SET", "portal"), ("DELETE", "later")},
+        )
+        apply_v24_plan(self.plane, plan, confirm=True)
+        rows = self.plane.conn.execute(
+            "SELECT name, public_hostname FROM agent_remote_services "
+            "WHERE delete_pending = 0 ORDER BY name"
+        ).fetchall()
+        self.assertEqual([(row["name"], row["public_hostname"]) for row in rows],
+                         [("portal", "old.example.com")])
 
 
 if __name__ == "__main__":
