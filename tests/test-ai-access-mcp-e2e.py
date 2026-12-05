@@ -46,8 +46,12 @@ def start_endpoint_workers(bridge: MCPBridge, base_url: str):
     return stops, threads
 
 
-def stop_endpoint_workers(stops, threads, *, join_timeout=5.0):
-    """Signal AgentLoop workers, then join them before closing shared ControlPlane state."""
+def stop_endpoint_workers(stops, threads, *, join_timeout=15.0):
+    """Wait out in-flight AgentLoop HTTP calls before closing shared state.
+
+    The stop event cannot interrupt urllib's request, which can wait up to its
+    10-second timeout. Keep a small teardown margin beyond that bound.
+    """
     for stop in stops or []:
         stop.set()
     alive = []
@@ -56,6 +60,30 @@ def stop_endpoint_workers(stops, threads, *, join_timeout=5.0):
         if thread.is_alive():
             alive.append(thread.name or "unnamed-agent-worker")
     return alive
+
+
+class AgentWorkerShutdownTests(unittest.TestCase):
+    def test_stop_waits_for_an_inflight_claim_request(self):
+        """The stop event cannot cancel a urllib request already in flight."""
+        stop = threading.Event()
+        request_started = threading.Event()
+        response_ready = threading.Event()
+
+        def blocked_claim():
+            request_started.set()
+            response_ready.wait()
+
+        worker = threading.Thread(target=blocked_claim, name="test-ai-agent-client-blocked")
+        worker.start()
+        self.assertTrue(request_started.wait(timeout=1.0))
+        release = threading.Timer(5.1, response_ready.set)
+        release.start()
+        try:
+            self.assertEqual(stop_endpoint_workers([stop], [worker]), [])
+        finally:
+            response_ready.set()
+            release.cancel()
+            worker.join(timeout=1.0)
 
 sys.path.insert(0, str(ROOT / "tests"))
 from mcp_sdk_env import resolve_mcp_sdk_python  # noqa: E402
