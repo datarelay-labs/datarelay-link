@@ -134,6 +134,7 @@ configurationBundle:
       destination: internal-db
       service: postgres
       enabled: true
+      publicHostname: db.example.net
 ```
 
 The current Agent Host is the implicit owner. When destination is not `this-host`, the current Agent Host acts as the Relay Host.
@@ -373,6 +374,12 @@ Internet Access v2.4 is TCP/HTTP/HTTPS-oriented. Unsupported UDP selections fail
 ## 11. Remote Service rules
 
 Agent `remoteServices` use exactly one Service Object.
+
+An optional `publicHostname` is a canonical fully qualified DNS name. It must
+be unique among active Server Remote Services; DNS and the backend TLS
+certificate are operator-managed. The Server allocated port remains in use.
+Omitting the field preserves an existing assignment; set it to `null` to clear
+it.
 
 Supported:
 

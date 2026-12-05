@@ -971,7 +971,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if not rows:
             sys.stdout.write("No Remote Services configured.\n")
             return 0
-        sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
+        sys.stdout.write("%-18s %-14s %-10s %-24s %-28s %s\n" % (
+            "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
             _agent_authenticated_management(plane, runtime_level)
@@ -985,8 +986,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 else "%s:%s" % (_public_endpoint_host(plane, row["endpoint_host"]), row["endpoint_port"])
             )
             sys.stdout.write(
-                "%-18s %-14s %-10s %-24s %s\n"
-                % (row["name"], row["destination"], row["service_object"], endpoint, _agent_service_status(plane, row, runtime_level, management_verified))
+                "%-18s %-14s %-10s %-24s %-28s %s\n"
+                % (row["name"], row["destination"], row["service_object"], endpoint,
+                   row["public_hostname"] or "-",
+                   _agent_service_status(plane, row, runtime_level, management_verified))
             )
         sys.stdout.write(
             "Note: Status verifies the Agent/FRP proxy, not application availability at the target.\n"
@@ -1016,11 +1019,12 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             plane, row, runtime_level, management_verified
         )
         sys.stdout.write(
-            "Remote Service: %s\nDestination: %s\nService: %s\nStatus: %s\nEndpoint: %s\nEnabled: %s\n"
+            "Remote Service: %s\nDestination: %s\nService: %s\nHostname: %s\nStatus: %s\nEndpoint: %s\nEnabled: %s\n"
             % (
                 row["name"],
                 row["destination"],
                 row["service_object"],
+                row["public_hostname"] or "-",
                 effective_status,
                 endpoint,
                 "YES" if row["enabled"] else "NO",
@@ -1772,9 +1776,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "remote-service", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"destination", "service", "enabled"},
+            allowed={"destination", "service", "enabled", "hostname"},
             resource="Remote Service",
-            allowed_hint="destination, service, enabled|disabled",
+            allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled",
         )
         enabled = None
         if "enabled" in kv:
@@ -1787,6 +1791,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 name,
                 destination=kv.get("destination"),
                 service=kv.get("service"),
+                public_hostname=(
+                    "" if str(kv["hostname"]).lower() in ("none", "off", "clear")
+                    else kv["hostname"]
+                ) if "hostname" in kv else None,
                 enabled=enabled,
                 oneshot=True,
                 root=plane.root,

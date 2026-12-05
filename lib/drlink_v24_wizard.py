@@ -1822,6 +1822,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 "Destination": existing["destination"],
                 "Service": existing["service_object"],
                 "Enabled": "YES" if existing["enabled"] else "NO",
+                "Public Hostname": existing["public_hostname"] or "-",
             }
             if existing
             else {}
@@ -1864,6 +1865,17 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                             "SELECT name FROM agent_object_catalog WHERE kind = 'service-object'")),
                     plane=plane,
                 )
+            hostname = _ask_text(
+                io,
+                "Public hostname (optional; enter none to clear)",
+                default=(
+                    session.draft.get("public_hostname")
+                    if "public_hostname" in session.draft
+                    else session.before.get("Public Hostname", "-")
+                ),
+                help_text="FQDN only. Configure its DNS and TLS certificate to reach this Server endpoint.",
+            )
+            hostname = "" if hostname.strip().lower() in ("-", "none", "off", "clear") else hostname.strip()
             enabled = _ask_yes_no(
                 io,
                 "Enabled",
@@ -1873,7 +1885,10 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     else session.before.get("Enabled", "YES") == "YES"
                 ),
             )
-            session.draft = {"destination": dest, "service": service, "enabled": enabled}
+            session.draft = {
+                "destination": dest, "service": service, "public_hostname": hostname,
+                "enabled": enabled,
+            }
             action = _review_menu(
                 io,
                 session,
@@ -1881,6 +1896,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     "Name        : %s" % name,
                     "Destination : %s" % dest,
                     "Service     : %s" % service,
+                    "Public Hostname: %s" % (hostname or "-"),
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
                 ],
             )
@@ -1898,6 +1914,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     name,
                     destination=dest,
                     service=service,
+                    public_hostname=hostname,
                     enabled=enabled,
                     oneshot=True,
                     root=plane.root,

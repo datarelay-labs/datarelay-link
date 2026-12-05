@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS agent_remote_services (
   status TEXT NOT NULL DEFAULT 'DEGRADED',
   endpoint_host TEXT,
   endpoint_port INTEGER,
+  public_hostname TEXT,
   pending_allocation INTEGER NOT NULL DEFAULT 1,
   delete_pending INTEGER NOT NULL DEFAULT 0,
   pool_class TEXT NOT NULL DEFAULT 'normal',
@@ -452,6 +453,8 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
             "ALTER TABLE remote_service_meta ADD COLUMN runtime_verified INTEGER NOT NULL DEFAULT 0"
         )
     agent_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(agent_remote_services)")}
+    if "public_hostname" not in agent_cols:
+        conn.execute("ALTER TABLE agent_remote_services ADD COLUMN public_hostname TEXT")
     if "destination_client_id" not in agent_cols:
         conn.execute("ALTER TABLE agent_remote_services ADD COLUMN destination_client_id TEXT")
     if "runtime_verified" not in agent_cols:
@@ -8573,6 +8576,7 @@ def set_remote_service_agent(
     destination: Optional[str] = None,
     service: Optional[str] = None,
     enabled: Optional[bool] = None,
+    public_hostname: Optional[str] = None,
     oneshot: bool = False,
     root: Optional[str] = None,
     server_reachable: bool = True,
@@ -8606,6 +8610,7 @@ def set_remote_service_agent(
                         destination=destination,
                         service=service,
                         enabled=enabled,
+                        public_hostname=public_hostname,
                         oneshot=oneshot,
                         root=root,
                         server_reachable=server_reachable,
@@ -8625,6 +8630,14 @@ def set_remote_service_agent(
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
+    from frp_hostname import normalize_public_hostname
+    try:
+        desired_hostname = normalize_public_hostname(
+            public_hostname if public_hostname is not None
+            else (existing["public_hostname"] if existing else None)
+        )
+    except ValueError as exc:
+        raise ControlPlaneError(str(exc)) from exc
     if reconcile_existing and (existing is None or int(existing["delete_pending"] or 0)):
         # F024: a synchronizer's stale iteration row does not authorize a
         # CREATE after the operator has deleted it. Only an explicit public
@@ -8636,9 +8649,10 @@ def set_remote_service_agent(
         destination = existing["destination"]
         service = existing["service_object"]
         enabled = bool(existing["enabled"])
+        desired_hostname = existing["public_hostname"]
 
     intent_fields = ("destination", "destination_client_id", "service_object",
-                     "enabled", "endpoint_port", "delete_pending", "updated_at")
+                     "enabled", "public_hostname", "endpoint_port", "delete_pending", "updated_at")
 
     def reconciliation_intent_changed():
         if not reconcile_existing:
@@ -9011,10 +9025,18 @@ def set_remote_service_agent(
                     target_port=sport,
                     target_mode=target_mode,
                     preserve_endpoint_port=endpoint_port,
+                    public_hostname=(desired_hostname or "") if public_hostname is not None else None,
                     runtime_verified=False,
                     **({"managed_request": managed_request} if managed_request is not None else {}),
                 )
                 endpoint_host = remote.get("endpoint_host") or endpoint_host
+                if "public_hostname" in remote:
+                    try:
+                        desired_hostname = normalize_public_hostname(remote.get("public_hostname"))
+                    except ValueError as exc:
+                        raise ControlPlaneError(
+                            "Server returned an invalid Remote Service hostname."
+                        ) from exc
                 endpoint_port = remote.get("endpoint_port")
                 pending = int(remote.get("pending_allocation") or 0)
                 if en:
@@ -9165,6 +9187,7 @@ def set_remote_service_agent(
                     target_port=sport,
                     enabled=en,
                     public_port=endpoint_port,
+                    public_hostname=desired_hostname,
                 )
                 pub = plane_db.conn.execute(
                     "SELECT id FROM published_services WHERE client_id = ? AND name = ?",
@@ -9201,6 +9224,7 @@ def set_remote_service_agent(
                         "enabled": 1 if en else 0,
                         "endpoint_host": endpoint_host,
                         "endpoint_port": endpoint_port,
+                        "public_hostname": desired_hostname,
                         "pending_allocation": pending,
                         "delete_pending": 0,
                         "pool_class": pool_class,
@@ -9216,8 +9240,8 @@ def set_remote_service_agent(
                     "INSERT OR REPLACE INTO agent_remote_services"
                     "(name, destination, destination_client_id, service_object, enabled, status, "
                     "endpoint_host, endpoint_port, pending_allocation, delete_pending, pool_class, "
-                    "reason, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                    "public_hostname, reason, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
                     (
                         name,
                         dest_token,
@@ -9229,6 +9253,7 @@ def set_remote_service_agent(
                         endpoint_port,
                         pending,
                         pool_class,
+                        desired_hostname,
                         reason,
                         now,
                     ),
@@ -9566,6 +9591,7 @@ def set_remote_service_agent(
         "destination": dest_token,
         "relay_host": host_name if relay else "-",
         "service": svc_name,
+        "public_hostname": desired_hostname,
         "enabled": en,
         "status": status if en else "DISABLED",
         "endpoint": (
@@ -9761,6 +9787,7 @@ def format_remote_service_view(view: dict) -> str:
     lines.extend(
         [
             "Service     : %s" % view["service"],
+            "Hostname    : %s" % (view.get("public_hostname") or "-"),
             "Status      : %s" % view["status"],
             "Endpoint    : %s" % view["endpoint"],
         ]

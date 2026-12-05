@@ -65,7 +65,7 @@ SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "state"})
 SERVICE_GROUP_KEYS = frozenset({"name", "members", "state"})
 PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
-REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "state"})
+REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "publicHostname", "state"})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
 ACCESS_RULE_KEYS = frozenset(
     {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
@@ -425,6 +425,13 @@ def _validate_remote_service_item(item: dict) -> dict:
         _bundle_error("Remote Service '%s' is missing required field 'destination'." % name)
     if not isinstance(svc, str) or not svc.strip():
         _bundle_error("Remote Service '%s' is missing required field 'service'." % name)
+    if "publicHostname" in item:
+        from frp_hostname import normalize_public_hostname
+        try:
+            item = dict(item)
+            item["publicHostname"] = normalize_public_hostname(item["publicHostname"])
+        except (TypeError, ValueError) as exc:
+            _bundle_error("Remote Service '%s': %s" % (name, exc))
     out = {
         "name": name,
         "destination": dest.strip(),
@@ -432,6 +439,8 @@ def _validate_remote_service_item(item: dict) -> dict:
     }
     if "enabled" in item:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
+    if "publicHostname" in item:
+        out["publicHostname"] = item["publicHostname"]
     return out
 
 
@@ -1801,6 +1810,11 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
                     str(existing["destination"]).lower() == dest_norm.lower()
                     and str(existing["service_object"]).lower() == str(item["service"]).lower()
                     and bool(existing["enabled"]) == bool(item["enabled"])
+                    and (
+                        "publicHostname" not in item
+                        or str(existing["public_hostname"] or "")
+                        == str(item.get("publicHostname") or "")
+                    )
                 )
                 if same:
                     changes.append({"op": "NO_CHANGE", "kind": "remote-service", "name": name})
@@ -2292,6 +2306,10 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                 name,
                 destination=item.get("destination"),
                 service=item.get("service"),
+                public_hostname=(
+                    (item.get("publicHostname") or "")
+                    if "publicHostname" in item else None
+                ),
                 enabled=bool(item["enabled"]),
                 oneshot=True,
                 root=plane.root,
@@ -2465,6 +2483,7 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                     "destination": row["destination"],
                     "service": row["service_object"],
                     "enabled": bool(row["enabled"]),
+                    **({"publicHostname": row["public_hostname"]} if row["public_hostname"] else {}),
                 }
             )
         doc = {

@@ -123,7 +123,7 @@ tools\drlink.cmd show status
 tools\drlink.cmd show agent
 tools\drlink.cmd show remote-services
 tools\drlink.cmd show remote-service <NAME>
-tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
+tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled
 tools\drlink.cmd unset remote-service <NAME>
 tools\drlink.cmd system info
 tools\drlink.cmd system pause

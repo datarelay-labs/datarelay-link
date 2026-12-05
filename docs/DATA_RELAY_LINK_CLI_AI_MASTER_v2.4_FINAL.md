@@ -116,6 +116,13 @@ Agent-local ConfigurationBundle
 
 Remote Service mutation happens on the Agent Host that owns the Remote Service, including authenticated, typed Server-operator requests.
 
+An Agent operator may assign an optional public service hostname when creating
+or editing a Remote Service. The hostname is a fully qualified DNS name owned
+by that service; configure DNS and a matching backend certificate yourself.
+The Server continues to allocate the public port and relay the TLS stream
+without terminating or rewriting it. Apps that set parent-domain cookies or
+redirect to a fixed origin may need their own base-URL configuration.
+
 If the Remote Service destination is another host, the current Agent Host acts as the Relay Host.
 
 ---
@@ -5261,6 +5268,16 @@ On `ubuntu-prod`:
 ```text
 set remote-service ssh-access destination this-host service ssh enabled
 ```
+
+Optional unique HTTPS origin:
+
+```text
+set remote-service portal destination this-host service https hostname portal.example.net enabled
+```
+
+Enter `hostname none` to clear an assignment. The HTTPS endpoint continues to
+use its Server-allocated port; shared-443 SNI routing is not implied by setting
+a hostname.
 
 ---
 

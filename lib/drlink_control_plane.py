@@ -308,29 +308,11 @@ def _normalize_public_hostname(value: Optional[str]) -> Optional[str]:
     literal, or listener configuration. TLS remains end-to-end on the
     existing allocated public port.
     """
-    text = str(value or "").strip().rstrip(".").lower()
-    if not text:
-        return None
     try:
-        host = text.encode("idna").decode("ascii").lower()
-    except (UnicodeError, ValueError) as exc:
-        raise ControlPlaneError("public hostname must be a valid DNS name") from exc
-    if len(host) > 253 or "." not in host:
-        raise ControlPlaneError("public hostname must be a fully qualified DNS name")
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        raise ControlPlaneError("public hostname must not be an IP address")
-    labels = host.split(".")
-    if any(
-        len(label) > 63
-        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
-        for label in labels
-    ):
-        raise ControlPlaneError("public hostname must be a valid DNS name")
-    return host
+        from frp_hostname import normalize_public_hostname
+        return normalize_public_hostname(value)
+    except ValueError as exc:
+        raise ControlPlaneError(str(exc)) from exc
 
 
 def display_position(position: int) -> int:

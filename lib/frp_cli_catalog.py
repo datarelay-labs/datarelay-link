@@ -1599,7 +1599,7 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":

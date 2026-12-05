@@ -793,6 +793,7 @@ def upsert_remote_service_on_server(
     target_host: str,
     target_port: int,
     target_mode: str,
+    public_hostname: Optional[str] = None,
     preserve_endpoint_port: Optional[int] = None,
     runtime_verified: bool = False,
     destination_client_id: Optional[str] = None,
@@ -817,6 +818,8 @@ def upsert_remote_service_on_server(
     }
     if destination_client_id:
         body["destination_client_id"] = str(destination_client_id)
+    if public_hostname is not None:
+        body["public_hostname"] = str(public_hostname)
     if preserve_endpoint_port is not None:
         body["preserve_endpoint_port"] = int(preserve_endpoint_port)
     if managed_request is not None:
@@ -1316,7 +1319,8 @@ def _publication_receipt(row):
 def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_host,
                                   target_port, enabled, endpoint_port, status, reason,
                                   pool_class, service_object_id, destination,
-                                  destination_client_id, runtime_verified):
+                                  destination_client_id, runtime_verified,
+                                  public_hostname):
     """Return the stored (status, reason) when the stored publication, meta and
     port claim already equal the desired Remote Service state, so an upsert
     would only churn the revision; otherwise None.
@@ -1343,6 +1347,7 @@ def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_
             or int(pub["enabled"]) != int(bool(enabled))
             or pub["public_port"] is None
             or int(pub["public_port"]) != int(endpoint_port)
+            or str(pub["public_hostname"] or "") != str(public_hostname or "")
         ):
             return None
         meta = plane.conn.execute(
@@ -1539,10 +1544,11 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         )
 
     endpoint_port = proxy_id = publication = None
+    desired_hostname = None
     status = reason = ""
 
     def write():
-        nonlocal endpoint_port, proxy_id, publication, status, reason
+        nonlocal endpoint_port, proxy_id, publication, status, reason, desired_hostname
         # The initial dependency lookup happens before BEGIN IMMEDIATE. A public
         # Server deletion/edit can commit before this Agent publication acquires
         # the write lock. Re-resolve under the same transaction as the insert,
@@ -1633,10 +1639,19 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
         existing = plane.conn.execute(
-            "SELECT s.id, s.public_port FROM published_services s "
+            "SELECT s.id, s.public_port, s.public_hostname FROM published_services s "
             "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
             (client["id"], name),
         ).fetchone()
+        from frp_hostname import normalize_public_hostname
+        hostname_input = (
+            body.get("public_hostname") if "public_hostname" in body
+            else (existing["public_hostname"] if existing is not None else None)
+        )
+        try:
+            desired_hostname = normalize_public_hostname(hostname_input)
+        except ValueError as exc:
+            raise MgmtSyncError(str(exc)) from exc
         endpoint_port = None
         proxy_id = None
         # The Server reservation is authoritative. An Agent's cached port hint
@@ -1758,6 +1773,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 destination=destination,
                 destination_client_id=destination_client_id,
                 runtime_verified=runtime_verified,
+                public_hostname=desired_hostname,
             )
             if stored_state is not None:
                 status, reason = stored_state
@@ -1773,6 +1789,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 target_port=target_port,
                 enabled=enabled,
                 public_port=endpoint_port,
+                public_hostname=(desired_hostname or "") if "public_hostname" in body else None,
             )
             pub = plane.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
@@ -1839,6 +1856,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     ).fetchone()
     if service_host and service_host["public_hostname"]:
         endpoint_host = str(service_host["public_hostname"])
+    assigned_hostname = (
+        str(service_host["public_hostname"])
+        if service_host and service_host["public_hostname"] else None
+    )
     return {
         "name": name,
         "destination": destination,
@@ -1847,6 +1868,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "enabled": enabled,
         "status": status,
         "endpoint_host": endpoint_host,
+        "public_hostname": assigned_hostname,
         "endpoint_port": endpoint_port,
         "pool_class": pool_class,
         "pending_allocation": 0 if endpoint_port is not None else 1,

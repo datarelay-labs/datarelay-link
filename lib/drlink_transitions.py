@@ -109,7 +109,7 @@ TRANSITION_COLUMNS = {
     "agent_remote_services": frozenset({
         "runtime_verified", "updated_at", "destination", "destination_client_id",
         "service_object", "enabled", "endpoint_host", "endpoint_port",
-        "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
+        "public_hostname", "pending_allocation", "delete_pending", "pool_class", "enrollment_seed",
     }),
     "remote_service_meta": frozenset({
         "runtime_verified", "pending_allocation", "destination_name", "destination_client_id",

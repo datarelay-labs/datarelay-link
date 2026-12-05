@@ -99,6 +99,7 @@ files=[
  'lib/frp_bounded_server.py',
  'lib/drlink_db_watch.py',
  'lib/frp_public_suffix.py',
+ 'lib/frp_hostname.py',
  'lib/frp_policy_fingerprint.py',
  'lib/data/public_suffix_list.dat',
  'lib/data/egress-recipes/https-api.json',

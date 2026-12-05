@@ -199,6 +199,22 @@ class RemoteServiceUpsertNoChurn(unittest.TestCase):
         self.assertEqual(refreshed["endpoint_host"], "db-access.example.com")
         self.assertEqual(refreshed["endpoint_port"], first["endpoint_port"])
 
+    def test_agent_hostname_value_is_validated_stored_and_returned(self):
+        result = self._upsert(public_hostname="DB-SERVICE.Example.com.")
+        self.assertEqual(result["endpoint_host"], "db-service.example.com")
+        row = self.plane.conn.execute(
+            "SELECT public_hostname, public_port FROM published_services WHERE name='svc-db'"
+        ).fetchone()
+        self.assertEqual(row["public_hostname"], "db-service.example.com")
+        self.assertEqual(result["endpoint_port"], row["public_port"])
+        self.assertEqual(result["public_hostname"], "db-service.example.com")
+        cleared = self._upsert(public_hostname="")
+        row = self.plane.conn.execute(
+            "SELECT public_hostname, public_port FROM published_services WHERE name='svc-db'"
+        ).fetchone()
+        self.assertIsNone(row["public_hostname"])
+        self.assertEqual(cleared["endpoint_port"], row["public_port"])
+
 
 if __name__ == "__main__":
     unittest.main()

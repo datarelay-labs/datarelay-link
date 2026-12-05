@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError
+from drlink_v24_bundle import (
+    BundleError, _validate_remote_service_item, parse_v24_bundle, prepare_v24_plan,
+)
+import drlink_v24_cli as cli
+import drlink_v24 as v24
+from unittest import mock
 
 OWNER_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OWNER_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -90,6 +98,98 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchone()
         self.assertIsNone(cleared["public_hostname"])
         self.assertEqual(cleared["public_port"], 6000)
+
+    def test_agent_bundle_hostname_is_normalized_and_validated(self):
+        document = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: PORTAL.Example.com.
+"""
+        parsed = parse_v24_bundle(document)
+        remote_service = _validate_remote_service_item(parsed["body"]["remoteServices"][0])
+        self.assertEqual(
+            remote_service["publicHostname"],
+            "portal.example.com",
+        )
+        invalid = document.replace("PORTAL.Example.com.", '"*.example.com"')
+        invalid_item = parse_v24_bundle(invalid)["body"]["remoteServices"][0]
+        with self.assertRaisesRegex(BundleError, "public hostname"):
+            _validate_remote_service_item(invalid_item)
+
+    def test_agent_one_shot_command_forwards_hostname(self):
+        view = {
+            "name": "portal", "destination": "this-host", "service": "https",
+            "public_hostname": "portal.example.com", "status": "DEGRADED",
+            "endpoint": "Pending allocation", "reason": "", "connection": None,
+        }
+        with mock.patch.object(cli, "_require_agent"), \
+             mock.patch.object(v24, "detect_server_reachable", return_value=False), \
+             mock.patch.object(v24, "set_remote_service_agent", return_value={"view": view}) as setter:
+            code = cli.handle_set(self.plane, [
+                "remote-service", "portal", "destination", "this-host", "service", "https",
+                "hostname", "portal.example.com", "enabled",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(setter.call_args.kwargs["public_hostname"], "portal.example.com")
+        with mock.patch.object(cli, "_require_agent"), \
+             mock.patch.object(v24, "detect_server_reachable", return_value=False), \
+             mock.patch.object(v24, "set_remote_service_agent", return_value={"view": view}) as setter:
+            cli.handle_set(self.plane, [
+                "remote-service", "portal", "destination", "this-host", "service", "https",
+                "hostname", "none", "enabled",
+            ])
+        self.assertEqual(setter.call_args.kwargs["public_hostname"], "")
+
+    def test_agent_show_surfaces_hostname_in_list_and_detail(self):
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','portal.example.com',NULL,"
+            "'portal.example.com',1,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_agent"), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["remote-services"]), 0)
+        self.assertIn("portal.example.com", output.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_agent"), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["remote-service", "portal"]), 0)
+        self.assertIn("Hostname: portal.example.com", output.getvalue())
+
+    def test_bundle_diff_does_not_ignore_hostname_change(self):
+        self.plane.conn.execute(
+            "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+            ("service-object", "https", '{"name":"https","type":"tcp","port":443}', "now"),
+        )
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','old.example.com',6000,"
+            "'old.example.com',0,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        bundle = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: new.example.com
+"""
+        plan = prepare_v24_plan(self.plane, bundle, role="agent")
+        self.assertEqual([change["op"] for change in plan.changes], ["SET"])
+        self.assertFalse(plan.no_change)
+        omitted = bundle.replace("      publicHostname: new.example.com\n", "")
+        preserved = prepare_v24_plan(self.plane, omitted, role="agent")
+        self.assertEqual([change["op"] for change in preserved.changes], ["NO_CHANGE"])
 
 
 if __name__ == "__main__":
