@@ -4,7 +4,7 @@
 
 - Bound worktree: `/home/aella/datarelay-link-worktrees/structural-hardening-product-wide-20261204`.
 - Branch: `feat/structural-hardening-product-wide-20261204`; starting HEAD `36b79c4befe0edf627bbcb798e83825216eb66bf`.
-- Frozen candidate `5e562292` / PR #338, PRs #331/#332, other worktrees, installed nginx service/config, production and live hosts were not touched.
+- Implementation commit: `83d66b8270bd61df06e41219da1496487d74c518`, pushed to the existing PR #339 branch. Frozen candidate `5e562292` / PR #338, PRs #331/#332, other worktrees, installed nginx service/config, production and live hosts were not touched.
 - Implemented single443 shared-443 Remote Service TLS passthrough routing behind `remote_service_sni_enabled: true`. Default remains off; DNS control hostname is required. Unknown/absent SNI has no upstream. Existing port-based routing remains unchanged. Committed service hostname/enable/port changes schedule a frontend refresh; batched changes refresh once after commit.
 - nginx stream module installation is conditional on explicit opt-in, and only package-manager install paths are used by the installer. Backend TLS remains end-to-end; service applications must enforce HTTP Host/SNI binding when required by their own policy.
 
@@ -17,7 +17,7 @@
 - Python compile, `bash -n install-server.sh`, and `git diff --check` -> PASS.
 - `python3 tools/structure_lint.py --check` -> PASS, S1–S7=0.
 - `./scripts/build-release-artifacts.sh` -> PASS; manifest/SHA256SUMS/SBOM rebuilt from pre-batch source HEAD `36b79c4b`.
-- `bash tests/test-change-closure-artifacts.sh` -> PASS: derived bundle parity, SHA256SUMS parity, release manifest provenance/order, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. Sandbox initially blocked temporary worktree metadata creation; same validation passed after ordinary Git metadata approval.
+- `bash tests/test-change-closure-artifacts.sh` at source HEAD `36b79c4b` -> PASS: derived bundle parity, SHA256SUMS parity, release manifest provenance/order, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. Sandbox initially blocked temporary worktree metadata creation; same validation passed after ordinary Git metadata approval. At pushed implementation HEAD `83d66b82`, exact-HEAD workflows 47470625722 (Engineering System), 47470625411 (lint), 47470625380 (Windows), 47470625450 (macOS) were IN_PROGRESS at last fetch; 47470625417 (P0 derived synchronization) was SKIPPED by policy. Engineering System run 47470625722 later completed SUCCESS; lint/Windows/macOS were still running at last fetch. Exact-HEAD artifact closure found SHA256SUMS stale after the report/ledger update; refresh and rerun required. Run 47470624453 (pull_request_target Engineering System) had startup_failure and is not counted as a pass.
 - Generic browser fixture receipt from the prior continuation: one Chromium profile, two loopback TLS backends; same-host cookie collision reproduced, distinct host-only cookies independent, parent-domain collision reproduced, WSS selected backend B, strict TLS rejected untrusted certificate, unknown SNI failed closed, port mode preserved. Fixture is synthetic and does not close product app acceptance.
 
 ## Exact residual IDs
@@ -31,4 +31,4 @@
 
 ## Next action
 
-Commit/push this coherent HSI frontend batch, verify exact-HEAD GitHub CI and artifact closure, then resume independent A/MHJ/HSI residuals. Do not start PKG before HSI acceptance.
+Refresh SHA256SUMS, rerun exact-HEAD artifact closure, then poll remaining CI and resume independent A/MHJ/HSI residuals. Do not start PKG before HSI acceptance.
