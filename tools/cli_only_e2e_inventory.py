@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 
 from e2e_candidate_identity import bound_installed_head
+import e2e_host_inventory as host_registry
 import re
 import tempfile
 
@@ -177,12 +178,10 @@ def utc_now():
 
 
 def default_targets(group: str) -> str:
-    if group in {"A"}:
-        return "frp-e2e-server"
-    return "frp-e2e-server;owner-assigned-applicable-native-hosts"
+    return host_registry.targets(None, group)
 
 
-def scopes(content: str) -> list[dict[str, str]]:
+def scopes(content: str, host_inventory=None) -> list[dict[str, str]]:
     result = []
     for match in SCENARIO_RE.finditer(content):
         sid, heading = match.groups()
@@ -200,7 +199,7 @@ def scopes(content: str) -> list[dict[str, str]]:
                 "Owner-explicit AI-support/MCP/Plugin exclusion" if sid in EXCLUDED
                 else MIXED.get(sid, "")
             ),
-            "TARGET_HOSTS": "excluded" if sid in EXCLUDED else default_targets(group),
+            "TARGET_HOSTS": "excluded" if sid in EXCLUDED else host_registry.targets(host_inventory, group),
         })
     identifiers = [x["SCENARIO_ID"] for x in result]
     actual_groups = collections.Counter(x["SCENARIO_ID"][0] for x in result)
@@ -247,7 +246,7 @@ def write_atomic(path: Path, rows: list[dict]):
 
 
 @serialized
-def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False):
+def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None):
     if not HEAD_RE.fullmatch(source_head):
         raise ValueError("source_head must be exact 40-hex Git SHA")
     root = safe_root(root)
@@ -255,7 +254,7 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
     meta = root / "ledger/contract-source.json"
     if dst.exists() or meta.exists() or criterion_path(root).exists():
         raise FileExistsError("current-run CLI-only inventory already initialized")
-    inventory = scopes(canonical_text)
+    inventory = scopes(canonical_text, host_inventory)
     catalog = criteria_catalog(canonical_text)
     run_id = root.name
     rows = []
@@ -272,6 +271,7 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
                 if scenario["SCENARIO_ID"] == "P-019" else "",
             "NOTES": "",
         })
+    frozen_hosts = host_registry.freeze(root, host_inventory)
     write_atomic(dst, rows)
     receipt = {
         "canonical_path": "docs/FULL_USER_E2E_SCENARIOS.md",
@@ -287,6 +287,8 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
         "not_a_full_user_e2e": True,
         "not_product_pass": True,
     }
+    if frozen_hosts is not None:
+        receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     meta.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with meta.open("x", encoding="utf-8") as fh:
         os.chmod(meta, 0o600)
@@ -297,6 +299,9 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
 
 
 def read_ledger(root: Path):
+    meta = safe_root(root) / "ledger/contract-source.json"
+    if meta.is_file():
+        host_registry.verify_frozen(root, json.loads(meta.read_text(encoding="utf-8")))
     with ledger_path(root).open(newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         if tuple(reader.fieldnames or ()) != FIELDS:
@@ -455,7 +460,7 @@ def main():
     if args.action == "init":
         if not args.source_head:
             p.error("init needs --source-head")
-        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak)
+        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak, host_inventory=host_registry.load())
     elif args.action == "record":
         if not args.scenario_id or not args.result:
             p.error("record requires --scenario-id and --result")

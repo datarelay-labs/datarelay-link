@@ -153,7 +153,7 @@ else
 fi
 
 # macOS reverse SSH is intermittent; wait before matrix so we do not claim PASS on BLOCKED.
-if ! pq_ssh frp-e2e-macos 'echo ok' >/dev/null 2>&1; then
+if ! pq_ssh "$PQ_MAC" 'echo ok' >/dev/null 2>&1; then
   # Short wait: Linux matrix profiles run first and give the tunnel more time.
   pq_wait_macos 24 || pq_note "WARN proceeding; macOS may BLOCKED and will be retried"
 fi
@@ -169,7 +169,7 @@ env \
   FRP_E2E_PUBLIC_HOSTNAME="$FRP_E2E_PUBLIC_HOSTNAME" \
   FRP_E2E_SERVER_IP="$FRP_E2E_SERVER_IP" \
   FRP_E2E_SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS" \
-  FRP_E2E_MATRIX_TARGETS="${FRP_E2E_MATRIX_TARGETS:-ubuntu-24.04,amazon-linux-2023,rocky-linux-8.10,macos-arm64,windows-10}" \
+  FRP_E2E_MATRIX_TARGETS="${FRP_E2E_MATRIX_TARGETS:-$PROD_QUAL_MATRIX_TARGETS}" \
   FRP_E2E_MATRIX_FLEET=1 \
   FRP_E2E_MATRIX_IP_FALLBACK=1 \
   bash "$ROOT/tests/run-real-e2e-matrix.sh" \
@@ -214,7 +214,7 @@ else
       pq_gate MACOS_REAL_E2E BLOCKED
     fi
   fi
-  if grep -Eq '=(FAIL|BLOCKED)$' <(grep -E '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS)_REAL_E2E=' "$PROD_QUAL_GATES"); then
+  if ! pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
     pq_gate FUNCTIONAL_FULL_MATRIX FAIL
   else
     pq_gate FUNCTIONAL_FULL_MATRIX PASS
@@ -228,7 +228,11 @@ pq_note "==== LIVE FLEET REBUILD (macos/windows keep) ===="
 set +e
 pq_wait_macos 30 || true
 for profile in macos-arm64 windows-10; do
-  [[ "$profile" == "macos-arm64" ]] && ! pq_ssh frp-e2e-macos 'echo ok' >/dev/null 2>&1 && {
+  if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" == yes ]] && ! pq_inventory_alias "$profile" >/dev/null 2>&1; then
+    pq_note "BLOCKED fleet-keep $profile: no owner-assigned native host"
+    continue
+  fi
+  [[ "$profile" == "macos-arm64" ]] && ! pq_ssh "$PQ_MAC" 'echo ok' >/dev/null 2>&1 && {
     pq_note "SKIP fleet-keep macos: SSH down"
     continue
   }

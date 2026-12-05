@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `5137604c66a66087fe8d9ec869d8d4d1937b9602e945c534314dd152bcb5f88d`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -39,6 +39,7 @@
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
+- Resolve test assignments from the same owner-private E2E host inventory as Full User E2E (`~/.config/drlink/e2e-hosts.json` or `DRLINK_E2E_HOST_INVENTORY`). Freeze the selected registry per RUN_ID; SSH config supplies routes, not authorization. Set `DRLINK_E2E_HOST_INVENTORY` to the frozen `ledger/host-inventory.json` for the supporting harnesses. Keep existing explicit Server assignments; do not automatically assign historical or reserved hosts. KVM guests on the same NAT are not independent external/cloud networks. Use every applicable disposable guest; exclude management, reserved and compatibility-readonly hosts from mutating lanes. Report missing mandatory platform evidence honestly.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
 - Before each host's first **mutating** CLI test, inventory previous actors' immutable evidence and resources. Clean **only resources of the current run or expressly disposable test-owned resources**, via documented public lifecycle paths. Do not delete other worker resources, customer data, management tunnels/SSH, preserved previous-run evidence, or globally reset a host merely to obtain a label. If a clean-install scenario really requires a clean host, use an independently owner-authorized disposable host; inability to obtain it blocks **that** fresh-install scenario, not all existing-installed behavior.
 - Preserve persistent client identity, Service IDs, allocated public ports, security policy and rollback state according to each scenario. Include genuine negative tests and recovery; valid pre-existing tests are not repeated merely for different ledger IDs when direct same-run evidence legitimately satisfies both.
@@ -1404,12 +1405,13 @@ Bring every available supported-platform test host online at the same time.
 Target matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 Each applicable host must simultaneously maintain:
@@ -2087,12 +2089,13 @@ For CLI_ONLY_E2E, record every claimed platform at its actual qualification leve
 Current release validation includes this matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 For each platform record one of:
@@ -2108,7 +2111,7 @@ FAIL
 
 Do not upgrade container/userspace evidence into Real E2E PASS.
 
-Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
+Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only. Newly assigned OS versions are compatibility test targets, not supported-platform claims; determine their actual support from candidate behavior. An enrolled Proxmox management Agent can be observed read-only; clean install, upgrade and uninstall require an independent management path and explicit disposable assignment.
 
 At least one CLI_ONLY_E2E pass must also prove the entire available matrix concurrently via C-001 through C-012; per-platform serial PASS alone is insufficient for the all-host simultaneous gate.
 

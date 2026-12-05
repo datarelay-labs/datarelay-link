@@ -93,6 +93,22 @@ SSH_PUBLIC_PORT="6000"
 ACCESS_HOST="$SERVER_IP"
 
 apply_profile() {
+  local configured row inv_profile inv_alias inv_hostname inv_user inv_kind
+  configured="$(python3 "$ROOT/tools/e2e_host_inventory.py" configured)" || exit 2
+  if [[ "$configured" == yes ]]; then
+    row="$(python3 "$ROOT/tools/e2e_host_inventory.py" profile "$PROFILE")" || exit 2
+    IFS=$'\t' read -r inv_profile inv_alias inv_hostname inv_user inv_kind <<<"$row"
+    # Explicit overrides cannot silently redirect an assigned disposable profile.
+    if [[ -n "$CLIENT_ALIAS" && "$CLIENT_ALIAS" != "$inv_alias" ]] ||
+       [[ -n "$EXPECTED_CLIENT_HOST" && "$EXPECTED_CLIENT_HOST" != "$inv_hostname" ]] ||
+       [[ -n "$TUNNEL_SSH_USER" && "$TUNNEL_SSH_USER" != "$inv_user" ]]; then
+      echo "ERROR: client override conflicts with owner-assigned inventory profile" >&2; exit 2
+    fi
+    PROFILE="$inv_profile"; CLIENT_ALIAS="$inv_alias"; EXPECTED_CLIENT_HOST="$inv_hostname"
+    TUNNEL_SSH_USER="$inv_user"; PLATFORM_KIND="$inv_kind"
+    CLIENT_LABEL="${CLIENT_LABEL:-real-e2e-$PROFILE}"
+    python3 "$ROOT/tools/e2e_host_inventory.py" allows-server "$SERVER_ALIAS" || exit 2
+  else
   case "$PROFILE" in
     baseline-linux|linux|ubuntu)
       PROFILE=baseline-linux
@@ -155,6 +171,7 @@ apply_profile() {
       exit 2
       ;;
   esac
+  fi
   if [[ -z "$TUNNEL_SSH_USER" ]]; then
     TUNNEL_SSH_USER="$SSH_USER"
   fi

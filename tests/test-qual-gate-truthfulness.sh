@@ -5,12 +5,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+# Deterministic fixture; never consume the operator live lab inventory.
+export HOME="$WORKDIR/home"
+mkdir -p "$HOME"
+unset DRLINK_E2E_HOST_INVENTORY
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
 
 GATES="$WORKDIR/gates.env"
 SUMMARY="$WORKDIR/summary.txt"

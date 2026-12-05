@@ -88,6 +88,7 @@ python3 tests/test-cli-only-e2e-delta-triage.py
 python3 tests/test-e2e-candidate-identity.py
 python3 tests/test-cli-only-e2e-contract.py
 python3 tests/test-e2e-lab-readiness.py
+python3 tests/test-e2e-host-inventory.py
 python3 tests/test-guided-configuration-input.py
 python3 tests/test-human-ux-cli-session-timeout.py
 python3 tests/test-access-plugin-newuserconn-burst.py

@@ -888,7 +888,7 @@ Tracked public documentation must **not** embed lab-specific live IPv4/IPv6 addr
 Resolve hosts and SSH routes in this order:
 
 1. development host `~/.ssh/config` Host entries (HostName, User, Port, ProxyJump/ProxyCommand, IdentityFile);
-2. optional untracked local inventory/evidence input for the current run (for example under the run evidence directory or an operator-local config path outside the repository);
+2. owner-private E2E host inventory (`~/.config/drlink/e2e-hosts.json`, or `DRLINK_E2E_HOST_INVENTORY` pointing to the selected per-run file); resolve role, native platform, disposable assignment, and scenario applicability from that single registry; freeze it with the RUN_ID evidence; never infer destructive authorization from an SSH alias alone;
 3. observed results of actual scenario actions recorded into the current RUN_ID evidence.
 
 Operational rules:
@@ -899,6 +899,8 @@ Operational rules:
 4. if only the management path fails while the product path is independently observable, classify `BLOCKED_MANAGEMENT_PATH` for management-dependent actions and continue product-path evaluation separately.
 
 Lab CIDR/port conventions that change between environments belong in untracked local inventory, not in this tracked contract.
+
+Use `python3 tools/e2e_host_inventory.py report` for local assignment discovery (no network probe). Use `plan` for independent agent lanes and protected-host reasons. The functional Server remains the explicitly owner-assigned current-run Server; do not silently reassign a historical or reserved Server, external host, or another actor’s fixture. For a new run select the owner-approved registry, initialize the RUN_ID ledger, then point `DRLINK_E2E_HOST_INVENTORY` at its frozen `ledger/host-inventory.json` for supporting harnesses. A configured inventory is authoritative for test allocation; invalid files fail explicitly. A KVM hypervisor or other management host is management-only, and an enrolled hypervisor with a shared management tunnel is compatibility-readonly until independently managed and explicitly assigned disposable. Exclude these roles and reserved hosts from automated install, uninstall, reset, reboot, failure injection, and load. Record the exclusion reason; do not claim missing mandatory platform evidence as PASS. Assign independent eligible guest VMs in parallel; serialize only shared Server state or conflicting lanes. Guest VMs on one KVM NAT network are separate OS instances, not independent external/cloud network paths. Reserve external-source qualification for an explicitly assigned host with `network_scope: independent-external`. An Amazon Linux image running locally does not qualify an actual AWS network path.
 
 ### 5.2 Maximum real-host utilization gate
 
@@ -948,8 +950,8 @@ The current configured estate is sufficient by contract: do not stop a run or as
 **Profile isolation:** This complete-run clean-room contract applies to expressly assigned disposable `FULL_USER_E2E` qualification hosts. It is NOT a prerequisite for the separately selected `CLI_ONLY_E2E` or non-destructive FCS. Those profiles use prospective RUN_ID ownership, per-scenario clean-fixture prerequisites and isolation instead. Do not reset another worker's host, processes or state merely because the Full User E2E uses a clean-room starting condition. A host's failed preparation blocks only that host's dependent scenarios; no global launch veto.
 
 **Owner-authorized destructive TEST HOST scope (2026-10-11):** Every host
-explicitly assigned in the current owner-private E2E host inventory is a
-**disposable test host**. The owner accepts complete loss of explicitly designated DRLink test state,
+explicitly assigned as `disposable: true` in the current owner-private E2E host inventory is a
+**disposable test host**. Protected, management, compatibility-readonly and reserved roles are never disposable. The owner accepts complete loss of explicitly designated DRLink test state,
 temporary test data, service interruption, failed installs, reboots and even
 a host becoming unusable as outcomes of legitimate test operations. **Do not
 pause to ask for another owner approval merely because one of those test hosts
@@ -2811,12 +2813,13 @@ Bring every available supported-platform test host online at the same time.
 Target matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 Each applicable host must simultaneously maintain:
@@ -3489,12 +3492,13 @@ For FULL_USER_E2E, test every platform currently claimed by the candidate at its
 Current release validation includes this matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 For each platform record one of:
@@ -3510,7 +3514,7 @@ FAIL
 
 Do not upgrade container/userspace evidence into Real E2E PASS.
 
-Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
+Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only. Newly assigned OS versions are compatibility test targets, not supported-platform claims; determine their actual support from candidate behavior. An enrolled Proxmox management Agent can be observed read-only; clean install, upgrade and uninstall require an independent management path and explicit disposable assignment.
 
 At least one FULL_USER_E2E pass must also prove the entire available matrix concurrently via C-001 through C-012; per-platform serial PASS alone is insufficient for the all-host simultaneous gate.
 

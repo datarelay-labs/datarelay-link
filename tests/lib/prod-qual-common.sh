@@ -10,15 +10,54 @@ PROD_QUAL_SERVER="${FRP_E2E_SERVER_ALIAS:-}"
 PROD_QUAL_SERVER_IP="${FRP_E2E_SERVER_IP:-}"
 PROD_QUAL_PUBLIC_HOSTNAME="${FRP_E2E_PUBLIC_HOSTNAME:-}"
 
-# Real E2E fleet aliases (discoverable; stale .112 must never appear).
+# Existing historical defaults remain available only without a configured registry.
+PROD_QUAL_INVENTORY="$PROD_QUAL_ROOT/tools/e2e_host_inventory.py"
+PROD_QUAL_INVENTORY_CONFIGURED="$(python3 "$PROD_QUAL_INVENTORY" configured)" || exit 2
+PROD_QUAL_MATRIX_TARGETS="ubuntu-24.04,amazon-linux-2023,rocky-linux-8.10,macos-arm64,windows-10"
 PROD_QUAL_HOSTS=(
   "ubuntu:frp-e2e-client:aella"
   "ubuntu24:frp-e2e-linux114:aella"
   "rocky:frp-e2e-rocky8:root"
-  "aws:frp-e2e-aws:ec2-user"
+  "aws_linux:frp-e2e-aws:ec2-user"
   "macos:frp-e2e-macos:leeruda"
   "windows:frp-e2e-windows:aella"
 )
+PQ_BASELINE=frp-e2e-client; PQ_RECOVERY=frp-e2e-linux114
+PQ_AWS=frp-e2e-aws; PQ_ROCKY=frp-e2e-rocky8; PQ_MAC=frp-e2e-macos; PQ_WINDOWS=frp-e2e-windows
+PROD_QUAL_LINUX_HOSTS=("$PQ_BASELINE" "$PQ_RECOVERY" "$PQ_ROCKY" "$PQ_AWS")
+PROD_QUAL_AGENT_HOSTS=("${PROD_QUAL_LINUX_HOSTS[@]}" "$PQ_MAC" "$PQ_WINDOWS")
+pq_inventory_alias() {
+  local row
+  row="$(python3 "$PROD_QUAL_INVENTORY" profile "$1")" || return 1
+  cut -f2 <<<"$row"
+}
+if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" == yes ]]; then
+  PROD_QUAL_MATRIX_TARGETS="$(python3 "$PROD_QUAL_INVENTORY" profiles)" || exit 2
+  _pq_entries="$(python3 "$PROD_QUAL_INVENTORY" entries)" || exit 2
+  _pq_linux="$(python3 "$PROD_QUAL_INVENTORY" linux-agents)" || exit 2
+  _pq_agents="$(python3 "$PROD_QUAL_INVENTORY" agents)" || exit 2
+  [[ -n "$_pq_linux" ]] || { echo "ERROR: no assigned Linux agents" >&2; exit 2; }
+  mapfile -t PROD_QUAL_HOSTS <<<"$_pq_entries"
+  mapfile -t PROD_QUAL_LINUX_HOSTS <<<"$_pq_linux"
+  mapfile -t PROD_QUAL_AGENT_HOSTS <<<"$_pq_agents"
+  PQ_BASELINE="$(pq_inventory_alias ubuntu-24.04 || true)"
+  PQ_RECOVERY="$(pq_inventory_alias ubuntu-22.04 || true)"
+  PQ_AWS="$(python3 "$PROD_QUAL_INVENTORY" external-source)" || exit 2
+  PQ_ROCKY="$(pq_inventory_alias rocky-linux-8.10 || true)"
+  PQ_MAC="$(pq_inventory_alias macos-arm64 2>/dev/null || true)"
+  PQ_WINDOWS="$(pq_inventory_alias windows-10 2>/dev/null || true)"
+fi
+
+pq_allow_target() {
+  if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" == yes ]]; then
+    [[ -n "$1" ]] || return 2
+    if [[ "$1" == "$PROD_QUAL_SERVER" ]]; then
+      python3 "$PROD_QUAL_INVENTORY" allows-server "$1"
+    else
+      python3 "$PROD_QUAL_INVENTORY" allows "$1"
+    fi
+  fi
+}
 
 pq_note() {
   local msg="$*"
@@ -31,12 +70,14 @@ pq_note() {
 pq_ssh() {
   local alias="$1"
   shift
+  pq_allow_target "$alias" || return 2
   ssh "${PROD_QUAL_SSH_OPTS[@]}" "$alias" "$@"
 }
 
 pq_ssh_confirm_yes() {
   local alias="$1"
   shift
+  pq_allow_target "$alias" || return 2
   printf 'y\n' | ssh -tt "${PROD_QUAL_SSH_OPTS[@]}" "$alias" "$@"
 }
 
@@ -112,10 +153,9 @@ pq_precheck_hosts() {
     fails=$((fails + 1))
   fi
   local entry alias label
-  for entry in "UBUNTU:frp-e2e-client" "ROCKY:frp-e2e-rocky8" "AWS_LINUX:frp-e2e-aws" \
-               "WINDOWS:frp-e2e-windows" "MACOS:frp-e2e-macos" "UBUNTU24:frp-e2e-linux114"; do
-    label="${entry%%:*}"
-    alias="${entry##*:}"
+  for entry in "${PROD_QUAL_HOSTS[@]}"; do
+    label="${entry%%:*}"; label="${label^^}"; label="${label//-/_}"
+    alias="${entry#*:}"; alias="${alias%%:*}"
     if pq_ssh "$alias" 'echo ok' >/dev/null 2>&1; then
       pq_gate "${label}_SSH" PASS
     else
@@ -165,11 +205,12 @@ pq_macos_listener_owned() {
 }
 
 pq_wait_macos() {
+  [[ -n "$PQ_MAC" ]] || return 1
   local max="${1:-60}"
   local t
   pq_note "Waiting for macOS reverse SSH (max ${max} tries)..."
   for t in $(seq 1 "$max"); do
-    if ssh "${PROD_QUAL_SSH_OPTS[@]}" -o ConnectTimeout=6 frp-e2e-macos 'echo ok' >/dev/null 2>&1; then
+    if ssh "${PROD_QUAL_SSH_OPTS[@]}" -o ConnectTimeout=6 "$PQ_MAC" 'echo ok' >/dev/null 2>&1; then
       pq_note "MACOS_SSH_READY try=$t"
       return 0
     fi
@@ -199,9 +240,13 @@ pq_matrix_platform_gate() {
   [[ -f "$tsv" ]] || return 1
   local plat install enroll service reboot uninstall dns
   local any_fail=0
+  local -A observed=()
   local allowed_skip='^(PASS|SKIP|HEADROOM_LIMIT)$'
   while IFS=$'\t' read -r plat install enroll service reboot uninstall dns; do
     [[ "$plat" == "PLATFORM" || -z "$plat" ]] && continue
+    [[ "$plat" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { any_fail=1; continue; }
+    [[ -z "${observed[$plat]+x}" ]] || { any_fail=1; continue; }
+    observed[$plat]=1
     local status=PASS
     # Normalize empties to UNKNOWN so they cannot slip through as PASS.
     [[ -n "$install" ]] || install=UNKNOWN
@@ -239,6 +284,8 @@ pq_matrix_platform_gate() {
         fi
       done
     fi
+    local profile_gate="${plat^^}"; profile_gate="${profile_gate//-/_}"; profile_gate="${profile_gate//./_}"
+    pq_gate "PLATFORM_${profile_gate}_REAL_E2E" "$status"
     case "$plat" in
       ubuntu-24.04|baseline-linux) pq_gate UBUNTU_REAL_E2E "$status" ;;
       rocky-linux-8.10) pq_gate ROCKY_REAL_E2E "$status" ;;
@@ -247,5 +294,17 @@ pq_matrix_platform_gate() {
       windows-10) pq_gate WINDOWS_REAL_E2E "$status" ;;
     esac
   done <"$tsv"
+  if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" == yes ]]; then
+    local required_profiles=() required
+    IFS=',' read -r -a required_profiles <<<"$PROD_QUAL_MATRIX_TARGETS"
+    # Do not turn a missing native platform or omitted assigned guest into a release PASS.
+    for required in "${required_profiles[@]}" macos-arm64 windows-10; do
+      if [[ -z "${observed[$required]+x}" ]]; then
+        local missing_gate="${required^^}"; missing_gate="${missing_gate//-/_}"; missing_gate="${missing_gate//./_}"
+        pq_gate "PLATFORM_${missing_gate}_REAL_E2E" BLOCKED
+        any_fail=1
+      fi
+    done
+  fi
   return "$any_fail"
 }

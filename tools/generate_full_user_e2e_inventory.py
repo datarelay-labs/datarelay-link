@@ -17,7 +17,9 @@ from pathlib import Path
 import re
 import subprocess
 
-REPO = Path("/home/aella/datarelay-link-current")
+import e2e_host_inventory as host_registry
+
+REPO = Path(__file__).resolve().parents[1]
 CANONICAL = REPO / "docs/FULL_USER_E2E_SCENARIOS.md"
 PATTERN = re.compile(
     r"^## ((?:U|O|A|S|C|P|X)-[0-9]{3})\s+[—:-]\s+(.+)$",
@@ -58,7 +60,7 @@ def parse_scenarios(content: str) -> list[dict]:
 
 
 def write_inventory(*, root: Path, content: str, repo_head: str,
-                    document_path: Path = CANONICAL) -> Path:
+                    document_path: Path = CANONICAL, host_inventory=None) -> Path:
     if root.is_symlink():
         raise ValueError("E2E RUN_ID root may not be a symlink")
     dest = root.resolve()
@@ -76,6 +78,7 @@ def write_inventory(*, root: Path, content: str, repo_head: str,
     meta = ledger / "scenario-inventory-source.json"
     if path.exists() or meta.exists():
         raise FileExistsError("E2E contract inventory already frozen for this RUN_ID")
+    frozen_hosts = host_registry.freeze(dest, host_inventory)
     with path.open("x", newline="", encoding="utf-8") as handle:
         os.chmod(path, 0o600)
         writer = csv.DictWriter(handle, delimiter="\t", fieldnames=FIELDS)
@@ -92,6 +95,8 @@ def write_inventory(*, root: Path, content: str, repo_head: str,
         "evidence_kind": "AUDITOR_SUPPORTING_INVENTORY_NOT_ACTUAL_E2E",
         "actual_codex_persona_test_completed": False,
     }
+    if frozen_hosts is not None:
+        receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     with meta.open("x", encoding="utf-8") as handle:
         os.chmod(meta, 0o600)
         json.dump(receipt, handle, indent=2)
@@ -110,7 +115,7 @@ def main() -> int:
     ).strip()
     try:
         outfile = write_inventory(root=args.run_root, content=source,
-                                  repo_head=head)
+                                  repo_head=head, host_inventory=host_registry.load())
     except (OSError, ValueError) as exc:
         print("SCENARIO_INVENTORY_BLOCKED=" + type(exc).__name__ + ": " + str(exc))
         return 2
