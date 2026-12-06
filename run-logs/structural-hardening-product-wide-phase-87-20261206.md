@@ -30,6 +30,7 @@ Branch: `feat/structural-hardening-product-wide-20261204`; worktree was clean an
 - TEST-only R2 `47665953957`: SUCCESS.
 - P0 derived synchronization `47665965048`: SKIPPED by policy.
 - Engineering System `pull_request_target` `47665960705`: startup failure, retained as `BLOCKED_PLATFORM_POLICY`; no workflow bypass or policy change.
+- Cross-platform update/rollback regression evidence (P-1/P-4): Windows 5.1 and 7 jobs both ran the checked-in Windows suite, which includes `tests/windows/test-update-rollback.ps1`, and succeeded. Native macOS job `146133870640` succeeded at both `macos-idna-repeat-sync` steps, including `tests/test-macos-update-rollback.sh`. These are isolated regression fixtures, not full package installation receipts; that wider install/update/rollback scope remains in PKG-0..5.
 
 ## MHJ full acceptance run
 
@@ -39,10 +40,10 @@ Branch: `feat/structural-hardening-product-wide-20261204`; worktree was clean an
 
 - A1–A15 have current focused regression receipts; independent terminal disposition/provenance and N-003/N-006 remain OPEN.
 - All 244 structural-baseline behavioral rows remain tracked and OPEN/PARTIAL; only S4 is formally closed under the existing proof contract. N-002 full candidate disposition and N-003/N-006 remain OPEN.
-- MHJ-0..5 remain PARTIAL for native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance; the full duration suite result is pending above.
+- MHJ-0..5 deterministic current-source suite is PASS 39/39; native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance remains PARTIAL.
 - HSI-0..4 remain PARTIAL for owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP acceptance. Synthetic app fixtures do not close those owner-app criteria.
 - PKG-0..5 remain PARTIAL for full Windows/macOS Agent install/update/rollback and exhaustive package-path closure. Stable/official publication is NOT_RUN and unauthorized.
-- F-014/F-012 terminal exact-candidate review, P-1/P-4, H-1/H-2/H-5, final full non-Docker `tests/run-all.sh`, full retro replay, retirement/restore/package hash closure on the terminal candidate, and final same-HEAD gate remain outstanding.
+- F-014/F-012 terminal exact-candidate review, H-1/H-2/H-5 owner-app acceptance, final full non-Docker `tests/run-all.sh`, full retro replay, retirement/restore/package hash closure on the terminal candidate, and final same-HEAD gate remain outstanding. P-1/P-4's cross-platform rollback regression fixtures passed; actual full package installation/update/rollback remains under PKG-0..5.
 - External Full User E2E and Apple Silicon runtime remain NOT_RUN; Docker distro matrix remains NOT_RUN; P0 is policy-skipped; `pull_request_target` is BLOCKED_PLATFORM_POLICY.
 
 No frozen candidate, other worktree, shared host, production, credential, permission, live configuration, stable R2 namespace, merge or release action occurred.

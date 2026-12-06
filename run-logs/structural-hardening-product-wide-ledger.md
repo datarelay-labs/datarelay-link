@@ -1358,6 +1358,7 @@ Exact source HEAD `178d26952a618f16369464938a3b7d86359a9b1f`; current branch was
 - F-012/HSI focused current-source receipts: hostname contract PASS 24/24; repeated synchronization PASS 12/12. Exact-head Windows 5.1/7 and native macOS IDNA repeat-sync jobs are SUCCESS. The first local no-churn attempt was denied during ephemeral-port probing before assertions; the normal narrowly scoped loopback rerun passed.
 - Phase 86 release-doc regression PASS; corrected-PATH public TLS suite PASS 37/37 using installed `/usr/sbin/nginx` in loopback fixtures only. No host nginx service/config was touched.
 - Exact-head CI for `178d2695`: lint `47665964972`, Windows `47665965071`, macOS `47665964980`, Engineering System `47665965275`, TEST-only R2 `47665953957` SUCCESS; P0 `47665965048` SKIPPED_BY_POLICY; `pull_request_target` `47665960705` BLOCKED_PLATFORM_POLICY.
+- P-1/P-4 cross-platform rollback fixtures: Windows PowerShell 5.1 and 7 jobs both succeeded with `tests/windows/test-update-rollback.ps1` included in `tests/windows/run-all.ps1`; native macOS job `146133870640` succeeded with `tests/test-macos-update-rollback.sh`. These close the named regression execution check only; full package installation/update/rollback remains open under PKG-0..5.
 
 The initial unapproved socket-bound attempts for package, no-churn and distributed-atomicity suites are not counted; each was rerun with normal scoped loopback approval. No code regression or test assertion failure was observed in this audit batch.
 
@@ -1367,7 +1368,7 @@ The initial unapproved socket-bound attempts for package, no-churn and distribut
 - All 244 baseline behavioral rows remain OPEN/PARTIAL; only S4 is formally closed. N-002 full candidate disposition and N-003/N-006 remain OPEN.
 - MHJ-0..5 deterministic current-source suite is PASS 39/39; native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance remains PARTIAL.
 - HSI-0..4 remains PARTIAL for owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP acceptance. PKG-0..5 remains PARTIAL for exhaustive Windows/macOS Agent install/update/rollback. Stable/official publication is NOT_RUN and unauthorized.
-- F-014/F-012 terminal exact-candidate review, P-1/P-4, H-1/H-2/H-5, final full non-Docker `tests/run-all.sh`, terminal retirement/restore/package hash closure, retro replay, and final same-HEAD gate remain outstanding.
+- F-014/F-012 terminal exact-candidate review, H-1/H-2/H-5, final full non-Docker `tests/run-all.sh`, terminal retirement/restore/package hash closure, retro replay, and final same-HEAD gate remain outstanding. P-1/P-4 regression fixtures passed as above; full package installation/update/rollback remains in PKG-0..5.
 - External Full User E2E, Apple Silicon runtime and Docker distro matrix remain NOT_RUN; P0 is policy-skipped; `pull_request_target` is BLOCKED_PLATFORM_POLICY.
 
 See `run-logs/structural-hardening-product-wide-phase-87-20261206.md`.
