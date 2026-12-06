@@ -1,6 +1,6 @@
 # Structural hardening product-wide — Phase 106
 
-Source and focused-test commit: `286e03db` (`fix: preserve direct-only bundle acceptance in verifier`).
+Source commits: `286e03db` (`fix: preserve direct-only bundle acceptance in verifier`), `aaf76973` (`feat: validate full e2e command traceability`).
 Current evidence HEAD: pending ledger commit.
 
 ## ACR-3 verifier convergence
@@ -13,6 +13,18 @@ RED/GREEN:
 - GREEN: `python3 tests/test-pre-release-exhaustive-gates.py` — PASS 52/52.
 - `git diff --check` — PASS.
 - No Full User E2E, release gate, full CI, or actual persona lane was run or claimed.
+
+## A-016 evidence schema validation
+
+The Full User E2E contract now defines `ledger/cli-command-traceability.tsv`; the exact-HEAD release verifier requires it. Each row is bound to an existing scenario and matching use case and must retain a passing Direct result with evidence. Retained AI/MCP behavior requires PASS plus evidence, while an inapplicable row requires an explicit reason. Scenarios marked `AI_REQUIRED=YES` cannot be waived; O-013/O-014 require Direct-only scenario status and reason-coded A-016 N/A rows.
+
+RED/GREEN:
+
+- RED: deleting the A-016 trace ledger from the focused evidence fixture was accepted by the prior validator.
+- GREEN: `python3 tests/test-pre-release-exhaustive-gates.py` — PASS 55/55.
+- `python3 -m py_compile scripts/check-pre-release-exhaustive-gates.py` — PASS.
+- `git diff --check` — PASS.
+- The test fixture also proves actual AI/MCP required scenarios cannot use the N/A disposition.
 
 ## Exact residual IDs
 
