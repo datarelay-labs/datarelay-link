@@ -202,14 +202,29 @@ def main(argv=None):
             if hook_after and len(issued) >= hook_after:
                 raise RuntimeError('simulated bulk mid-batch failure')
     except Exception as exc:
-        allocator.revoke_bootstrap_tickets_by_batch(bootstrap, batch_id)
+        revoke_failures = []
+        cleanup_failures = []
+        try:
+            if os.environ.get('FRP_ENROLL_BULK_HOOK_REVOKE_FAIL'):
+                raise PermissionError('simulated batch revoke persistence failure')
+            allocator.revoke_bootstrap_tickets_by_batch(bootstrap, batch_id)
+        except Exception as revoke_exc:
+            revoke_failures.append(type(revoke_exc).__name__)
         # Commands were never emitted; remove this unused batch so rollback
         # leaves no leftover Zero-Touch pairs.
-        for path in list(bootstrap.glob('*.json')):
+        try:
+            batch_paths = list(bootstrap.glob('*.json'))
+        except OSError as scan_exc:
+            batch_paths = []
+            cleanup_failures.append(type(scan_exc).__name__)
+        for path in batch_paths:
             try:
                 rec = json.loads(path.read_text(encoding='utf-8'))
             except (OSError, ValueError, UnicodeError) as read_exc:
-                print('WARNING: cannot inspect ticket during bulk rollback (%s)' % type(read_exc).__name__, file=sys.stderr)
+                cleanup_failures.append(type(read_exc).__name__)
+                continue
+            if not isinstance(rec, dict):
+                cleanup_failures.append('InvalidTicketRecord')
                 continue
             if str(rec.get('batch_id') or '') != str(batch_id):
                 continue
@@ -218,20 +233,30 @@ def main(argv=None):
             index_path = allocator.short_handle_index_path(bootstrap, handle_hash[:16])
             try:
                 path.unlink()
-            except OSError:
-                pass
+            except OSError as unlink_exc:
+                cleanup_failures.append(type(unlink_exc).__name__)
             if index_path is not None:
                 try:
                     index_path.unlink()
-                except OSError:
-                    pass
+                except OSError as unlink_exc:
+                    cleanup_failures.append(type(unlink_exc).__name__)
             if enroll_id:
                 try:
                     (enrollments / (enroll_id + '.json')).unlink()
-                except OSError:
-                    pass
-        _audit_emit('enrollment.bulk_failed', details={'batch_id': batch_id, 'created': len(issued)})
-        raise SystemExit(f'ERROR: bulk enrollment failed; issued tickets from this batch were revoked: {exc}')
+                except OSError as unlink_exc:
+                    cleanup_failures.append(type(unlink_exc).__name__)
+        if cleanup_failures:
+            rollback_result = 'rollback incomplete (cleanup error types: %s)' % ','.join(
+                sorted(set(cleanup_failures)))
+        elif revoke_failures:
+            rollback_result = 'rollback completed by removing unused batch files after revoke error'
+        else:
+            rollback_result = 'issued tickets from this batch were removed'
+        _audit_emit('enrollment.bulk_failed', details={
+            'batch_id': batch_id, 'created': len(issued),
+            'rollback_result': rollback_result,
+        })
+        raise SystemExit('ERROR: bulk enrollment failed; %s: %s' % (rollback_result, exc))
 
     print('This credential will not be shown again.', file=sys.stderr)
     print('label,enrollment_id,expires,bootstrap_command')
