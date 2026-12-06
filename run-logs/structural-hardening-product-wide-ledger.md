@@ -1279,3 +1279,18 @@ Artifact follow-up receipt: generation at source `5186fc895332a92f4e48d683bf1c70
 GREEN: after tracking all Phase 82 evidence and rebuilding, `tests/test-change-closure-artifacts.sh` at `bd9e7f1460fbbed3ff051ad8f8953912e7ef335c` passed `DERIVED_BUNDLE_PARITY`, `SHA256SUMS_PARITY`, `RELEASE_MANIFEST_PROVENANCE`, `RELEASE_ARTIFACT_ORDERING` and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. The checker reported the expected embedded source `d811df7ed3567d356f27872901ce63e92a92263a` differs from artifact-only HEAD `bd9e7f14`; no integrity failure resulted. The ledger update itself must be included in the next artifact refresh and closure run.
 
 The subsequent artifact refresh at source `a286127c2fbf5111bb0d36951e30d5d743c5c016` included the closure receipt above; its artifact-only HEAD `a339a1a372ea6b48928e1135a42b567cc8e42180` again passed `tests/test-change-closure-artifacts.sh` with bundle parity, checksum parity, manifest provenance, ordering and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. This test is equivalent unchanged validation, so it does not replace any pending full-run or exact-head CI requirement.
+
+## Phase 83 — complete non-Docker suite and exact-head qualification (2026-12-06)
+
+| Requirement | Domain | Disposition | Current exact-source evidence | Source SHA | Residual |
+|---|---|---|---|---|---|
+| Complete `tests/run-all.sh` | Full non-Docker deterministic suite | PASS | `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash tests/run-all.sh` exited 0 and printed `RUN_ALL=PASS`. Included the repaired zero-touch and pending-enrollment tests, MCP public TLS lifecycle 39/39 in 515.298s, release-chain convergence, structure lint, 35-entry retro manifest validation, backup/restore, transaction and package regressions. Terminal evidence: `POST_RUN_ALL_TEST_ALLOCATORS=0`, `SECRET_SCAN=PASS`, `PUBLIC_METADATA_SCAN=PASS`, whitespace completed. Explicit native skips remain NOT_RUN; ChatGPT/Claude real UI E2E reported `NOT_RUN / EXTERNAL_UI_NOT_EXERCISED`. | `f097a780f92d9e9a8b73c9a205c3ce9578234387` | Final candidate still requires same-HEAD behavior/artifact/CI qualification after subsequent evidence-only artifact refresh. Docker distro and Apple Silicon native runs remain NOT_RUN. |
+| Exact-head GitHub CI and R2 TEST | PR checks and package test namespace | PASS (except policy skip) | PR checks: Engineering System run `47629348580` SUCCESS; lint `47629348411` SUCCESS; Windows `47629348504` SUCCESS; macOS `47629348453` SUCCESS. P0 derived sync `47629348424` SKIPPED by policy. TEST-only package distribution run `47629340403` SUCCESS. PR #339 remained open/draft with exact head `f097a780...`; no merge or stable publication. | `f097a780f92d9e9a8b73c9a205c3ce9578234387` | Any subsequent pushed HEAD requires its own exact-head CI and TEST R2 status. `pull_request_target` startup policy remains not bypassed. |
+
+### Phase 83 residual IDs
+
+- All 244 behavioral rows; N-002 full inventory; N-003/N-006; formal structural closure beyond S4; A1–A15 final proof; MHJ-0..5 remaining external/native acceptance.
+- HSI-0..4 owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP review; H-1/H-2/H-5 app acceptance. The 3600s soak passed at `5186fc89`, not the current final source.
+- PKG-0..5 complete platform install/upgrade/rollback; TEST R2 passed for `f097a780` only. Stable/official publication remains unauthorized.
+- F-014, final F-012, P-1/P-4 cross-platform, complete retro replay, retirement 12/12, restore 17/17 and remaining per-row behavioral proofs.
+- This checkpoint is not the final gate. Do not create the final-gate file until all contract obligations pass on one exact candidate.
