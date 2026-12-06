@@ -1545,3 +1545,15 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Record CI state for the direct O-013/O-014 contract migration without delaying unrelated DEV work | ACR-3 focused batch CI | MIXED / IN_PROGRESS; no overall CI PASS claim | PR lint `47702323566` IN_PROGRESS; Windows `47702323414` IN_PROGRESS; macOS `47702323558` IN_PROGRESS; Engineering System `47702323907` SUCCESS; P0 derived bundle synchronization `47702323812` SKIPPED by policy. No push-event workflow runs returned at capture. | `8e3cc73b3b15526e1231a3c1aa2d78244ef706c7` | Recheck once in the next bounded status pass; do not wait on these jobs before continuing independent DEV tasks. |
+
+### ACR-2 direct ConfigurationBundle export help
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Remove the separate AI-configuration-adviser wording from the live `system export configuration` CLI detail while retaining redaction and Bundle behavior | ACR-2 runtime command catalog | IMPLEMENTED; focused regression PASS | RED: new `bash tests/test-cli-catalog-parity.sh` assertion failed against the prior catalog because the public detail said “suitable for review and AI-assisted editing.” GREEN: catalog describes review and direct operator editing, preserves secret redaction and existing ConfigurationBundle semantics. `bash tests/test-cli-catalog-parity.sh` PASS; `bash tests/test-cli-information-architecture.sh` PASS; `python3 tests/test-v24-doc-consistency.py` PASS 9/9; `git diff --check` PASS. | `c3b7b04436f63ae12c44b933148197e5f56c6f37` | ACR-2 remains PARTIAL: migrate all callers before removing `tools/validate_codex_dual_role_pairs.py` and its dedicated checks; reconcile AI-only static validation and the remaining generated/help references. No ConfigurationBundle behavior or AI Identity/Access functionality was removed. |
+
+### Exact-HEAD CI status for `c3b7b04436f63ae12c44b933148197e5f56c6f37`
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Record checks for the direct Bundle export help change without stopping integrated DEV | ACR-2 focused batch CI | IN_PROGRESS; no overall CI PASS claim | PR macOS `47702858548` QUEUED; lint `47702858649` IN_PROGRESS; Engineering System `47702858843` IN_PROGRESS; P0 derived bundle synchronization `47702858524` SKIPPED by policy. No Windows run or push-event run was returned at capture. | `c3b7b04436f63ae12c44b933148197e5f56c6f37` | Recheck once in the next bounded status pass; continue independent contract/runtime work before that. |
