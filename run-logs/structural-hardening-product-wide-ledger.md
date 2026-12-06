@@ -1347,3 +1347,27 @@ Phase 85 does not close any of the 244 behavioral rows or final-gate obligations
 - External Full User E2E remains owner-run/NOT_RUN; Apple Silicon and Docker distro matrix remain NOT_RUN; P0 remains policy-skipped and `pull_request_target` remains BLOCKED_PLATFORM_POLICY. No frozen candidate, other worktree, shared host, production, credentials, live configuration, permission, stable namespace, merge or release was changed.
 
 See `run-logs/structural-hardening-product-wide-phase-86-20261206.md`.
+
+## Phase 87 — current-head audit and independent checkpoint verification (2026-12-06)
+
+Exact source HEAD `178d26952a618f16369464938a3b7d86359a9b1f`; current branch was clean and equal to origin before this evidence update.
+
+- Independent review of `7c4ca228`/`35fce266` and `1fc8c94c`/`fee075e3` found the R2 consumer namespace/source-SHA/redirect boundaries and MHJ timeout/internal-argument gates represented by focused regressions. Package distribution PASS 15/15; AI job safety PASS 28/28; full Managed Host Job suite PASS 39/39 (514.630s), including long-duration cases.
+- A1–A15 focused current-source receipts: malformed Basic OAuth 1/1; public TLS lifecycle 37/37; batch transaction ownership 11/11; schema migration boundaries 5/5; AI access reference integrity 11/11; AI claim revalidation 28/28; AI authorization equivalence 3/3; Server epoch 11/11; remote-service distributed atomicity 48/48; restore inventory 17/17; Managed Host retirement 12/12; enrollment listing and retention checks PASS; AI schema-once 8/8; JSON1 independence 5/5. Structural analyzer suites PASS 15/15 and 16/16; strict S1–S7 scan=0. Retro verifier contract PASS 7/7 and manifest PASS (35 entries); full terminal replay remains open.
+- A4 machine audit: 244/244 expected baseline IDs, unique; no missing/extra/duplicate rows. All 25 implementation commits resolve, are ancestors of this HEAD, and touch the source path named by their ledger row; zero mismatches.
+- F-012/HSI focused current-source receipts: hostname contract PASS 24/24; repeated synchronization PASS 12/12. Exact-head Windows 5.1/7 and native macOS IDNA repeat-sync jobs are SUCCESS. The first local no-churn attempt was denied during ephemeral-port probing before assertions; the normal narrowly scoped loopback rerun passed.
+- Phase 86 release-doc regression PASS; corrected-PATH public TLS suite PASS 37/37 using installed `/usr/sbin/nginx` in loopback fixtures only. No host nginx service/config was touched.
+- Exact-head CI for `178d2695`: lint `47665964972`, Windows `47665965071`, macOS `47665964980`, Engineering System `47665965275`, TEST-only R2 `47665953957` SUCCESS; P0 `47665965048` SKIPPED_BY_POLICY; `pull_request_target` `47665960705` BLOCKED_PLATFORM_POLICY.
+
+The initial unapproved socket-bound attempts for package, no-churn and distributed-atomicity suites are not counted; each was rerun with normal scoped loopback approval. No code regression or test assertion failure was observed in this audit batch.
+
+### Phase 87 exact residual IDs
+
+- A1–A15 focused regressions are refreshed. Independent terminal disposition/provenance and N-003/N-006 remain OPEN; full retro replay at the final candidate remains NOT_RUN.
+- All 244 baseline behavioral rows remain OPEN/PARTIAL; only S4 is formally closed. N-002 full candidate disposition and N-003/N-006 remain OPEN.
+- MHJ-0..5 deterministic current-source suite is PASS 39/39; native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance remains PARTIAL.
+- HSI-0..4 remains PARTIAL for owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP acceptance. PKG-0..5 remains PARTIAL for exhaustive Windows/macOS Agent install/update/rollback. Stable/official publication is NOT_RUN and unauthorized.
+- F-014/F-012 terminal exact-candidate review, P-1/P-4, H-1/H-2/H-5, final full non-Docker `tests/run-all.sh`, terminal retirement/restore/package hash closure, retro replay, and final same-HEAD gate remain outstanding.
+- External Full User E2E, Apple Silicon runtime and Docker distro matrix remain NOT_RUN; P0 is policy-skipped; `pull_request_target` is BLOCKED_PLATFORM_POLICY.
+
+See `run-logs/structural-hardening-product-wide-phase-87-20261206.md`.
