@@ -752,7 +752,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
     root = _resolve_evidence_root(repo_root, data)
     scenario_rows, errors = _read_tsv(
         root / "ledger" / "scenario-results.tsv",
-        ("SCENARIO_ID", "USE_CASE_ID", "APPLICABLE", "MANDATORY", "DIRECT_RESULT", "AI_REQUIRED", "AI_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
+        ("SCENARIO_ID", "USE_CASE_ID", "APPLICABLE", "MANDATORY", "DIRECT_RESULT", "RETAINED_AI_MCP_REQUIRED", "RETAINED_AI_MCP_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
         label,
     )
     finding_rows, finding_errors = _read_tsv(
@@ -784,7 +784,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         if not str(row.get("USE_CASE_ID") or "").strip():
             errors.append(f"{label}: {sid} USE_CASE_ID must be non-empty")
         flags = {key: str(row.get(key) or "").strip().upper()
-                 for key in ("APPLICABLE", "MANDATORY", "AI_REQUIRED")}
+                 for key in ("APPLICABLE", "MANDATORY", "RETAINED_AI_MCP_REQUIRED")}
         for key, value in flags.items():
             if value not in {"YES", "NO"}:
                 errors.append(f"{label}: {sid} {key} must be YES or NO")
@@ -796,12 +796,12 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
                     errors.append(f"{label}: {sid} NOT_APPLICABLE requires an explicit product/platform reason")
             continue
         applicable_count += 1
-        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and flags["AI_REQUIRED"] != "NO":
-            errors.append(f"{label}: {sid} is direct-only and requires AI_REQUIRED=NO")
+        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and flags["RETAINED_AI_MCP_REQUIRED"] != "NO":
+            errors.append(f"{label}: {sid} is direct-only and requires RETAINED_AI_MCP_REQUIRED=NO")
         if not _pass(row.get("DIRECT_RESULT")):
             errors.append(f"{label}: {sid} DIRECT_RESULT must be PASS")
-        if str(row.get("AI_REQUIRED") or "").strip().upper() == "YES" and not _pass(row.get("AI_RESULT")):
-            errors.append(f"{label}: {sid} AI_RESULT must be PASS")
+        if str(row.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES" and not _pass(row.get("RETAINED_AI_MCP_RESULT")):
+            errors.append(f"{label}: {sid} RETAINED_AI_MCP_RESULT must be PASS")
         if not _pass(row.get("FINAL_RESULT")):
             errors.append(f"{label}: {sid} FINAL_RESULT must be PASS")
     if not applicable_count:
@@ -857,7 +857,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
                 errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result requires NOT_APPLICABLE_REASON")
             if retained_evidence:
                 errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result cannot claim retained AI/MCP evidence")
-            if sid not in FULL_E2E_DIRECT_ONLY_SCENARIOS and scenario is not None and str(scenario.get("AI_REQUIRED") or "").strip().upper() == "YES":
+            if sid not in FULL_E2E_DIRECT_ONLY_SCENARIOS and scenario is not None and str(scenario.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES":
                 errors.append(f"{label}: A-016 {command or '<missing>'} omits required AI/MCP evidence for {sid}")
         else:
             errors.append(f"{label}: A-016 {command or '<missing>'} RETAINED_AI_MCP_RESULT must be PASS or NOT_APPLICABLE_WITH_REASON")
@@ -866,7 +866,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
     required_trace_scenarios = {
         sid for sid, row in scenario_by_id.items()
         if str(row.get("APPLICABLE") or "").strip().upper() == "YES"
-        and (sid in FULL_E2E_DIRECT_ONLY_SCENARIOS or str(row.get("AI_REQUIRED") or "").strip().upper() == "YES")
+        and (sid in FULL_E2E_DIRECT_ONLY_SCENARIOS or str(row.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES")
     }
     missing_trace_scenarios = sorted(required_trace_scenarios - trace_scenario_ids)
     if missing_trace_scenarios:

@@ -206,7 +206,7 @@ def write_full_ledgers(root: Path, scenario_rows: str | None = None, trace_rows:
     ledger.mkdir(parents=True, exist_ok=True)
     rows = "U-001\tUC-01\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tevidence-u1\n" + (scenario_rows or "")
     (ledger / "scenario-results.tsv").write_text(
-        "SCENARIO_ID\tUSE_CASE_ID\tAPPLICABLE\tMANDATORY\tDIRECT_RESULT\tAI_REQUIRED\tAI_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n"
+        "SCENARIO_ID\tUSE_CASE_ID\tAPPLICABLE\tMANDATORY\tDIRECT_RESULT\tRETAINED_AI_MCP_REQUIRED\tRETAINED_AI_MCP_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n"
         + rows,
         encoding="utf-8",
     )
@@ -908,7 +908,7 @@ class EvidenceInputIntegrityTests(unittest.TestCase):
                     self.assertTrue(errors)
 
     def test_full_scenario_flags_fail_closed(self):
-        for field in ("APPLICABLE", "MANDATORY", "AI_REQUIRED"):
+        for field in ("APPLICABLE", "MANDATORY", "RETAINED_AI_MCP_REQUIRED"):
             for value in ("", "YSE", "UNKNOWN"):
                 with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as td:
                     repo = Path(td)
@@ -923,6 +923,20 @@ class EvidenceInputIntegrityTests(unittest.TestCase):
                     data["evidence_root"] = "run"
                     errors = MOD._validate_full_ledgers(data, repo, "TEST")
                     self.assertTrue(any(field in x for x in errors), errors)
+
+    def test_full_scenario_ledger_rejects_legacy_ai_column_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            write_full_ledgers(repo / "run")
+            path = repo / "run/ledger/scenario-results.tsv"
+            text = path.read_text(encoding="utf-8")
+            text = text.replace("RETAINED_AI_MCP_REQUIRED", "AI_REQUIRED")
+            text = text.replace("RETAINED_AI_MCP_RESULT", "AI_RESULT")
+            path.write_text(text, encoding="utf-8")
+            data = full_evidence("PASS1")
+            data["evidence_root"] = "run"
+            errors = MOD._validate_full_ledgers(data, repo, "TEST")
+            self.assertTrue(any("missing columns RETAINED_AI_MCP_REQUIRED,RETAINED_AI_MCP_RESULT" in x for x in errors), errors)
 
     def test_full_nonapplicable_cannot_be_counted_as_pass(self):
         with tempfile.TemporaryDirectory() as td:
