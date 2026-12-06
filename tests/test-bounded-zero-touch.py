@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -125,6 +126,24 @@ class BoundedZeroTouchTests(unittest.TestCase):
         revoked = self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
         self.assertEqual(len(revoked), 3)
         self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 0)
+
+    def test_batch_revoke_reports_persistence_failure(self):
+        batch_id, issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "revoke-failure"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-write-denied",
+        )
+        ticket_path = self.boot / (issued[0][2]["id"] + ".json")
+        with mock.patch.object(self.alloc, "atomic_write_json",
+                               side_effect=PermissionError("injected ticket write denial")):
+            with self.assertRaisesRegex(RuntimeError, "refusing to report batch revocation success"):
+                self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
+        record = json.loads(ticket_path.read_text(encoding="utf-8"))
+        self.assertFalse(record.get("revoked_at"))
+        self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 1)
 
     def test_corrupt_ticket_blocks_capacity_calculation(self):
         self._issue(1, label_prefix="corrupt")

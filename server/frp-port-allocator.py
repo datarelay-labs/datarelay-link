@@ -1090,6 +1090,7 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     bootstrap_dir = Path(bootstrap_dir)
     now_iso = now_iso or utc_now_iso()
     revoked = []
+    write_failures = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
     except OSError:
@@ -1108,9 +1109,16 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
         record['revoked_at'] = now_iso
         try:
             atomic_write_json(path, record, mode=0o600)
-        except OSError:
+        except OSError as exc:
+            write_failures.append(type(exc).__name__)
             continue
         revoked.append(str(record.get('id') or path.stem))
+    if write_failures:
+        kinds = ','.join(sorted(set(write_failures)))
+        raise RuntimeError(
+            'failed to persist %d bootstrap ticket revocation(s); refusing to report batch revocation success '
+            '(error_types=%s)' % (len(write_failures), kinds)
+        ) from None
     return revoked
 
 
