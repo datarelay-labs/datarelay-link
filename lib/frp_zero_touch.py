@@ -319,7 +319,7 @@ entry_macos_python_path() {
   printf '%s' "$bin"
 }
 entry_macos_install_python() (
-  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got
+  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
     echo "ERROR: the managed runtime requires Apple Silicon macOS" >&2; return 1
   }
@@ -337,8 +337,20 @@ entry_macos_install_python() (
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
   archive="$scratch/drlink-macos-python.tar.gz"
+  runtime_url='@MACOS_URL@'
+  if [[ -n "${FRP_MACOS_RUNTIME_URL:-}" ]]; then
+    runtime_url="$FRP_MACOS_RUNTIME_URL"
+    test_runtime=1
+    [[ "$runtime_url" =~ ^https://download\.datarelay\.run/test/pr-339/[0-9a-f]{40}/[1-9][0-9]*/r2-package-runtime/macos-python-runtime\.tar\.gz$ ]] || {
+      echo "ERROR: invalid TEST macOS runtime URL" >&2; return 1
+    }
+  fi
   echo "Preparing Data Relay Link managed Python runtime ..." >&2
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 @MACOS_URL@ -o "$archive" || return 1
+  if [[ "$test_runtime" == 1 ]]; then
+    curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  fi
   got="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')" || return 1
   [[ "$got" == @MACOS_SHA@ ]] || {
     echo "ERROR: managed Python archive SHA256 mismatch" >&2; return 1

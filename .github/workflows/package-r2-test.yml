@@ -356,6 +356,12 @@ jobs:
           bash -n "$out/dist/bootstrap-client.sh"
           FRP_CLIENT_TEST_ROOT="$RUNNER_TEMP/drlink-client-help" \
             bash "$out/dist/bootstrap-client.sh" --help
+          if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+            FRP_MACOS_RUNTIME_URL="${R2_PUBLIC_URL%/}/$R2_TEST_NAMESPACE/r2-package-runtime/macos-python-runtime.tar.gz" \
+              python3 tests/test-zero-touch-entry-fields.py EntryFields.test_native_macos_managed_runtime
+          else
+            echo "MACOS_MANAGED_RUNTIME_NATIVE=NOT_RUN (runner $(uname -s)/$(uname -m) is not Apple Silicon)"
+          fi
 
       - name: Scan Windows receipt for secrets
         if: runner.os == 'Windows'
