@@ -1109,3 +1109,11 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 | N-002 bootstrap wrap-key short write | Credential bootstrap key persistence | FIXED (narrow sample) | Success means the complete durable key exists; failed writes leave no partial key, and rollback errors do not expose paths/raw messages | RED on old implementation; GREEN focused short-write and failure-injection cases; full bootstrap-ticket suite PASS; py_compile; structure lint S1–S7=0; diff check | `d6f45e2e51c02c865f74cd9b3c29bba2e833628a` | N-002 inventory remains OPEN; exact artifact closure and exact-head CI/R2 pending |
 
 See `run-logs/structural-hardening-product-wide-phase-70-20261206.md`. Remaining obligations continue unchanged: N-002 full inventory; N-003/N-006; A1–A15; all 244 behavioral proof rows; MHJ-0..5; HSI-0..4; PKG-0..5; P-1/P-4; H-1/H-2/H-5; current-head full non-Docker suite, retro replay, retirement/restore/package hashes and final gate. Authenticated ChatGPT/Claude E2E, Apple Silicon and Docker distro matrix remain NOT_RUN; `pull_request_target` remains BLOCKED_PLATFORM_POLICY; stable publication remains NOT_RUN.
+
+## Phase 71 — A1 current-source public endpoint revalidation (2026-12-06)
+
+| Finding | Domain | Disposition | Invariant | Tests and evidence | Commit | Residual |
+|---|---|---|---|---|---|---|
+| A1 | MCP public endpoint OAuth Basic parsing | FIXED; current-source focused regression PASS | Malformed Basic credentials produce a controlled 401 `invalid_client` without an application warning or credential disclosure | On source `68ab394c5999f3f52fe9ebe7c6d0ed7a05842740`, corrected sbin PATH; isolated loopback fixture and installed nginx; focused unittest PASS 1/1 (1.756s). Initial unapproved socket attempt denied before setup; approved retry passed. | Source receipt at `68ab394c5999f3f52fe9ebe7c6d0ed7a05842740`; evidence recorded in Phase 71 | Focused revalidation only; A1 remains in terminal N-003 review. A2–A15 and all listed global residuals remain open/partial. |
+
+See `run-logs/structural-hardening-product-wide-phase-71-20261206.md`. This evidence-only phase leaves the final gate open.
