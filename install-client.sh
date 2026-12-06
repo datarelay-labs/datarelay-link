@@ -631,6 +631,10 @@ frp_client_existing_install_message() {
 }
 
 frp_client_upgrade_from_this_tree() {
+  if ! frp_require_single_host_role client; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
   local source="${FRP_CLIENT_UPDATE_SOURCE:-${_FRP_INSTALL_CLIENT_DIR}}"
   local check_only=0
   local kind="bundle"
@@ -647,6 +651,10 @@ frp_client_main() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     echo "ERROR: run as root, e.g. curl ... | sudo env FRP_ALLOCATOR_URL=... bash" >&2
     exit 1
+  fi
+  if ! frp_require_single_host_role client; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
   fi
 
   # Resolve machine ID without creating client directories yet. Missing URL must

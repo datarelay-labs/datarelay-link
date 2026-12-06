@@ -1508,6 +1508,9 @@ frp_detect_host_role
 [[ "$FRP_HOST_ROLE" == client ]] || fail "detect client role got $FRP_HOST_ROLE"
 pass "ROLE_DETECTION"
 
+bash "$ROOT/tests/test-single-role-preflight.sh" || fail "SINGLE_ROLE_PREFLIGHT"
+pass "SINGLE_ROLE_PREFLIGHT"
+
 # systemd unit update uses atomic install helpers
 grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "unit writer"
 pass "SYSTEMD_UNIT_UPDATE_SAFE"

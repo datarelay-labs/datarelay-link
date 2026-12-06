@@ -2564,6 +2564,12 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
+  # Enforce the host's single product role before legacy-path migration,
+  # locking, preparation or any installer state change.
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
   # Identity migration for upgrades from pre-rename legacy product installs.
   frp_migrate_legacy_product_paths || return 1
 

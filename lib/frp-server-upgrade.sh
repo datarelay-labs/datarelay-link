@@ -1605,6 +1605,10 @@ frp_server_apply_project_upgrade() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
   if [[ -f "$source/tools/frp_hostname_preflight.py" ]]; then
     if ! python3 "$source/tools/frp_hostname_preflight.py" \
       --db "$(frp_server_fs /var/lib/drlink/drlink.db)"; then

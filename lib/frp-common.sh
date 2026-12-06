@@ -2888,36 +2888,83 @@ frp_role_fs() {
 
 frp_detect_host_role() {
   local server_signals=0 client_signals=0
-  local has_server_config=0 has_client_state=0
+  local has_server_config=0 has_server_token=0 has_registry=0 has_control_db=0
+  local has_client_state=0 has_client_identity=0 has_frpc_config=0
+  local server_config_path client_state_path marker
   FRP_HOST_ROLE=absent
-  [[ -f "$(frp_role_fs /etc/drlink/config.json)" ]] && { has_server_config=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/server_token)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$(frp_role_fs /var/lib/drlink/registry.json)" ]] && server_signals=$((server_signals + 1))
+  server_config_path="$(frp_role_fs /etc/drlink/config.json)"
+  client_state_path="$(frp_role_fs /etc/frp/client-state.json)"
+  for marker in "$server_config_path" "$client_state_path"; do
+    if [[ -e "$marker" || -L "$marker" ]]; then
+      if [[ ! -f "$marker" || -L "$marker" ]] || ! python3 - "$marker" <<'PY' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(value, dict):
+    raise SystemExit(1)
+PY
+      then
+        FRP_HOST_ROLE=unknown
+        return 0
+      fi
+    fi
+  done
+  [[ -f "$server_config_path" ]] && { has_server_config=1; server_signals=$((server_signals + 1)); }
+  [[ -f "$(frp_role_fs /etc/frp/server_token)" ]] && { has_server_token=1; server_signals=$((server_signals + 1)); }
+  [[ -f "$(frp_role_fs /var/lib/drlink/registry.json)" ]] && { has_registry=1; server_signals=$((server_signals + 1)); }
+  [[ -f "$(frp_role_fs /var/lib/drlink/drlink.db)" ]] && { has_control_db=1; server_signals=$((server_signals + 1)); }
   [[ -f "$(frp_role_fs /etc/frp/frps.toml)" ]] && server_signals=$((server_signals + 1))
   [[ -x "$(frp_role_fs /usr/local/bin/frps)" ]] && server_signals=$((server_signals + 1))
   [[ -x "$(frp_role_fs /usr/local/lib/drlink/frp-create-client)" || -x "$(frp_role_fs /usr/local/sbin/frp-create-client)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$(frp_role_fs /etc/frp/client-state.json)" ]] && { has_client_state=1; client_signals=$((client_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/frpc.toml)" ]] && client_signals=$((client_signals + 1))
-  [[ -f "$(frp_role_fs /etc/frp/client-identity.key)" ]] && client_signals=$((client_signals + 1))
+  [[ -f "$client_state_path" ]] && { has_client_state=1; client_signals=$((client_signals + 1)); }
+  [[ -f "$(frp_role_fs /etc/frp/frpc.toml)" ]] && { has_frpc_config=1; client_signals=$((client_signals + 1)); }
+  [[ -f "$(frp_role_fs /etc/frp/client-identity.key)" ]] && { has_client_identity=1; client_signals=$((client_signals + 1)); }
   [[ -x "$(frp_role_fs /usr/local/bin/frpc)" ]] && client_signals=$((client_signals + 1))
   [[ -x "$(frp_role_fs /usr/local/bin/frp-client)" ]] && client_signals=$((client_signals + 1))
-  if (( server_signals >= 2 && client_signals >= 2 )); then
+
+  # Strong canonical evidence matches the user-facing installation identity.
+  # Ignore leftover binaries/units when a complete opposite-role identity is
+  # present, but never let one role's authoritative state mask the other's.
+  local strong_server=0 strong_agent=0
+  [[ "$has_server_config" == 1 || ( "$has_server_token" == 1 && ( "$has_registry" == 1 || "$has_control_db" == 1 ) ) ]] && strong_server=1
+  [[ "$has_client_state" == 1 || ( "$has_frpc_config" == 1 && "$has_client_identity" == 1 ) ]] && strong_agent=1
+  if (( strong_server == 1 && strong_agent == 1 )); then
     FRP_HOST_ROLE=both
-  elif (( server_signals >= 2 )); then
+  elif (( strong_server == 1 )); then
     FRP_HOST_ROLE=server
-  elif (( client_signals >= 2 )); then
+  elif (( strong_agent == 1 )); then
     FRP_HOST_ROLE=client
-  elif [[ "$has_server_config" == "1" ]]; then
-    FRP_HOST_ROLE=server
-  elif [[ "$has_client_state" == "1" ]]; then
-    FRP_HOST_ROLE=client
+  elif (( server_signals > 0 && client_signals > 0 )); then
+    FRP_HOST_ROLE=both
   elif (( server_signals == 1 )); then
     FRP_HOST_ROLE=partial-server
-  elif (( client_signals == 1 )); then
+  elif (( client_signals > 0 )); then
     FRP_HOST_ROLE=partial-client
-  else
-    FRP_HOST_ROLE=absent
   fi
+}
+
+frp_require_single_host_role() {
+  local expected="${1:-}"
+  case "$expected" in
+    server|client) ;;
+    *) echo "ERROR: installation role must be server or client" >&2; return 2 ;;
+  esac
+  frp_detect_host_role || return 1
+  case "$FRP_HOST_ROLE" in
+    absent) return 0 ;;
+    server|partial-server)
+      [[ "$expected" == server ]] && return 0
+      ;;
+    client|partial-client)
+      [[ "$expected" == client ]] && return 0
+      ;;
+  esac
+  if [[ "$FRP_HOST_ROLE" == both ]]; then
+    echo "ERROR: Server and Agent installation state conflicts; refusing role changes before any mutation." >&2
+  else
+    echo "ERROR: existing ${FRP_HOST_ROLE} state conflicts with requested ${expected} role; refusing before any mutation." >&2
+  fi
+  return 1
 }
 
 # Load platform helpers after the common primitives they use are defined.

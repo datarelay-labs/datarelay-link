@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$ROOT/lib/frp-common.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+expect_role() {
+  local root="$1" expected="$2"
+  FRP_ROLE_TEST_ROOT="$root"
+  frp_detect_host_role
+  [[ "$FRP_HOST_ROLE" == "$expected" ]] || {
+    echo "FAIL expected role=$expected got=$FRP_HOST_ROLE root=$root" >&2
+    return 1
+  }
+}
+
+empty="$WORK/empty"
+mkdir -p "$empty"
+expect_role "$empty" absent
+FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role server
+FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role client
+
+server="$WORK/server"
+mkdir -p "$server/etc/drlink" "$server/usr/local/bin"
+printf '{}\n' >"$server/etc/drlink/config.json"
+: >"$server/usr/local/bin/frpc" # stale opposite-role binary is not an Agent identity
+expect_role "$server" server
+FRP_ROLE_TEST_ROOT="$server" frp_require_single_host_role server
+if FRP_ROLE_TEST_ROOT="$server" frp_require_single_host_role client >/dev/null 2>&1; then
+  echo "FAIL Agent installer accepted Server identity" >&2
+  exit 1
+fi
+
+agent="$WORK/agent"
+mkdir -p "$agent/etc/frp" "$agent/usr/local/bin"
+printf '{}\n' >"$agent/etc/frp/client-state.json"
+: >"$agent/usr/local/bin/frps" # stale opposite-role binary is not a Server identity
+expect_role "$agent" client
+FRP_ROLE_TEST_ROOT="$agent" frp_require_single_host_role client
+if FRP_ROLE_TEST_ROOT="$agent" frp_require_single_host_role server >/dev/null 2>&1; then
+  echo "FAIL Server installer accepted Agent identity" >&2
+  exit 1
+fi
+
+conflict="$WORK/conflict"
+mkdir -p "$conflict/etc/drlink" "$conflict/etc/frp"
+printf '{}\n' >"$conflict/etc/drlink/config.json"
+printf '{}\n' >"$conflict/etc/frp/client-state.json"
+expect_role "$conflict" both
+for role in server client; do
+  if FRP_ROLE_TEST_ROOT="$conflict" frp_require_single_host_role "$role" >/dev/null 2>&1; then
+    echo "FAIL $role installer accepted conflicting role identities" >&2
+    exit 1
+  fi
+done
+[[ -f "$conflict/etc/drlink/config.json" && -f "$conflict/etc/frp/client-state.json" ]]
+
+corrupt="$WORK/corrupt"
+mkdir -p "$corrupt/etc/drlink"
+printf '{malformed\n' >"$corrupt/etc/drlink/config.json"
+expect_role "$corrupt" unknown
+if FRP_ROLE_TEST_ROOT="$corrupt" frp_require_single_host_role server >/dev/null 2>&1; then
+  echo "FAIL Server installer accepted corrupt role state" >&2
+  exit 1
+fi
+
+python3 - "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" <<'PY'
+import sys
+server = open(sys.argv[1], encoding="utf-8").read()
+client = open(sys.argv[2], encoding="utf-8").read()
+upgrade = open(sys.argv[3], encoding="utf-8").read()
+server_main = server.split("frp_server_main() {", 1)[1].split("\n}\n", 1)[0]
+client_main = client.split("frp_client_main() {", 1)[1].split("\n}\n", 1)[0]
+client_upgrade = client.split("frp_client_upgrade_from_this_tree() {", 1)[1].split("\n}\n", 1)[0]
+server_upgrade = upgrade.split("frp_server_apply_project_upgrade() {", 1)[1]
+assert server_main.index("frp_require_single_host_role server") < server_main.index("frp_migrate_legacy_product_paths")
+assert client_main.index("frp_require_single_host_role client") < client_main.index("MACHINE_ID=")
+assert client_upgrade.index("frp_require_single_host_role client") < client_upgrade.index("frp_client_apply_upgrade")
+assert server_upgrade.index("frp_require_single_host_role server") < server_upgrade.index("frp_hostname_preflight.py")
+PY
+
+echo "SINGLE_ROLE_PREFLIGHT=PASS"
