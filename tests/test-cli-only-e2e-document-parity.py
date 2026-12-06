@@ -45,12 +45,26 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertNotIn("Export -> AI -> Reapply", source)
         self.assertNotIn("AI ConfigurationBundle", source)
         # Retain the distinct AI/MCP product acceptance and applicable mirrors.
-        self.assertIn("real AI Identity, AI Access, MCP-client, OAuth", source)
-        self.assertIn("AI/MCP user workflow is applicable", source)
+        self.assertIn("separate actual AI/MCP user evidence only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior", source)
+        self.assertIn("only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior", source)
         section=source.split("## A-016 —",1)[1].split("## A-017 —",1)[0]
         self.assertIn("RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON", section)
         self.assertIn("Do not require an external AI configuration adviser or mirror", section)
         self.assertNotIn("one AI-assisted use-case record", section)
+
+    def test_full_user_e2e_requires_ai_mcp_evidence_only_where_applicable(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        dimension_b = source.split("### Dimension B —", 1)[1].split("### Dimension C —", 1)[0]
+        self.assertIn("actual AI/MCP user evidence only for scenarios that exercise", dimension_b)
+        self.assertIn("O-013 and O-014 are direct CLI/Bundle scenarios", dimension_b)
+        self.assertNotIn("For **every applicable Direct CLI semantic intent", dimension_b)
+
+        section = source.split("### 6.8 Use-case-driven functional completeness", 1)[1].split("# 7. User scenarios", 1)[0]
+        self.assertIn("do not repeat every ordinary cli use case through an external adviser", section.lower())
+        self.assertIn("required AI/MCP scenarios cannot use N/A", section)
+        self.assertNotIn("Every applicable use case above must be executed twice", section)
+        self.assertNotIn("PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE", source)
+        self.assertNotIn("USE_CASES_WITHOUT_AI_MIRROR", source)
 
     def test_a016_maps_retained_ai_mcp_and_direct_bundle_scenarios(self):
         source=SOURCE.read_text(encoding="utf-8")

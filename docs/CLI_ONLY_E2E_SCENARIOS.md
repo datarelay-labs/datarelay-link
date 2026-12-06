@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `2ea308c47dd53ac74148be68bd6a0fa609822f3d7f1b4e96b3f7d74cde730214`
+> **Canonical Full User E2E SHA256:** `106d4e40324af3364b6f7b695fdfc5d3c7a9c35fd4b247ca5693bf1f47d69a41`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -87,9 +87,10 @@ RESTART_RECONNECT_RECOVERY=AT_LEAST_3_CYCLES_WHERE_SAFE
 RACE_CONTENTION_CASES=AT_LEAST_3_ROUNDS
 FAILURE_INJECTION_RECOVERY=AT_LEAST_2_INJECT_RECOVER_CYCLES
 PERFORMANCE_POINT_SAMPLES=AT_LEAST_3_AFTER_WARMUP_WHERE_MEASURABLE
+RETAINED_AI_MCP_HIGH_RISK_REPETITION=AT_LEAST_2_EQUIVALENT_STARTING_STATES_WHERE_APPLICABLE
 ~~~
 
-Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct CLI execution; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
+Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct or applicable retained AI/MCP workflow; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
 
 Every repeated state-changing scenario records `REPEAT_INDEX`, `STARTING_STATE`, `SEQUENCE_VARIANT`, `CONCURRENT_BACKGROUND_ACTIVITY`, and whether the final authoritative state matches intent.
 
@@ -105,19 +106,20 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, private CLI Master, source code, test code, or hidden state. They may use only the installed product's public UX; this direct-only profile does not include an AI Adviser.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, private CLI Master, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
 ACTING_PERSONA_RUNBOOK_ACCESS=FORBIDDEN
 ACTING_PERSONA_SOURCE_ACCESS=FORBIDDEN
 ACTING_PERSONA_ALLOWED_DISCOVERY=DRLINK_ENTRY|MENU|QUESTION_MARK|HELP|HELP_COMMANDS|TAB|WIZARD|ERROR_OUTPUT|STATUS_OUTPUT
+RETAINED_AI_MCP_INPUT=SCENARIO_GOAL_AND_AUTHORIZED_PUBLIC_CONTEXT_WHERE_APPLICABLE
 AUDITOR_CANONICAL_DOC_RECONCILIATION=POST_HOC_ONLY
 ~~~
 
 Deliberately inject realistic mistakes across all roles. At minimum, when the relevant surface exists, cover wrong role/context, shell-vs-REPL/menu/wizard confusion, privilege mistakes, blank/typo/case/reserved/duplicate/ambiguous/stale selectors, malformed or out-of-range addresses/ports/URLs/TTLs/files/Bundles/stdin, wrong dependency/order, referenced-object deletion, repeated apply/delete/create, stale revisions, cancel/back/interruption, expired/reused enrollment, wrong hostname/server URL, omitted optional fields, wrong SSH username assumption, revoked credentials, DNS/TLS/target/Agent/Server/network failures, and concurrent same-name/same-object/last-slot/delete-vs-traffic/edit-vs-traffic/restart-vs-mutation races.
 
-Mistakes must stay inside the designated test estate. Recovery must come from public CLI guidance using only user-visible output; source-level knowledge does not count.
+Mistakes must stay inside the designated test estate. Direct CLI recovery must come from public CLI guidance using only user-visible output; retained AI/MCP behavior applies only when the scenario exercises that product behavior. Source-level knowledge does not count.
 
 Required gate:
 
@@ -1462,7 +1464,7 @@ Use a clean Agent enrollment with an initial Remote Service whose local target i
 
 ## S-024 — Human/operator/admin misconfiguration and recovery matrix — MANDATORY
 
-Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing, and recovery must use only public CLI guidance grounded in user-visible output.
+Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing. Direct CLI recovery must use public CLI guidance grounded in user-visible output.
 
 For each applicable mistake class, verify truthful/atomic failure, actionable recovery guidance, no duplicate/ghost state, preservation of prior valid state, successful corrected retry, and real traffic/effect matching the intended final state.
 
@@ -1667,7 +1669,7 @@ Verify isolation between hosts and deterministic final state. A lifecycle operat
 
 ## C-015 — Parallel role-and-mistake storm — MANDATORY
 
-Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere, and direct CLI work in parallel with a Direct lane on isolated namespaced state.
+Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere.
 
 Run at least three rounds with rotated roles/hosts when topology allows. Per-lane timestamps must prove the overlap rather than infer it.
 
@@ -2145,7 +2147,7 @@ CPS_CHURN + LONG_LIVED_CONNECTIONS + FILE_TRANSFER
 CPS_CHURN + ENDPOINT_ALLOCATION_CONTENTION
 NETWORK_IMPAIRMENT + READ_ONLY_CONTROL_OPERATIONS + TRAFFIC_RECOVERY
 MIXED_PROTOCOL_LOAD + DELIBERATE_INVALID_OPERATOR_INPUT_AND_RECOVERY
-MIXED_PROTOCOL_LOAD + DIRECT_CLI_CONTROL_OPERATION_ON_ISOLATED_STATE
+MIXED_PROTOCOL_LOAD + RETAINED_AI_MCP_OPERATION_ON_ISOLATED_STATE
 ~~~
 
 For every row capture idle/baseline behavior, background load/resource state, the concurrent functional or recovery action, command latency and authoritative final state, real traffic effect during/after the action, and post-load recovery/resource return. A row may share a continuous load window with another row, but each functional assertion requires distinct evidence.

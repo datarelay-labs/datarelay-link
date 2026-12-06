@@ -162,8 +162,17 @@ def patch_section(sid: str, text: str) -> str:
         )
         text = re.sub(r"(?m)^- (?:AI Identity/AI Access|AI one-shot|cross-context (?:AI request|request through retained Native MCP/AI Access, where applicable)|Export -> AI -> Reapply);\n", "", text)
     elif sid == "S-024":
-        text = text.replace("and/or AI assistance grounded in user-visible output", "grounded in user-visible output")
+        text = text.replace(
+            "Direct CLI recovery must use public CLI guidance grounded in user-visible output; actual AI/MCP behavior is exercised only where the scenario requires it.",
+            "Direct CLI recovery must use public CLI guidance grounded in user-visible output.",
+        )
     elif sid == "C-015":
+        text = text.replace(
+            ", and applicable retained AI/MCP product work in parallel with Direct lanes on isolated namespaced state",
+            "",
+        )
+        text = text.replace("applicable retained AI/MCP, and isolated-load lanes", "isolated-load lanes")
+        text = re.sub(r"(?m)^MIXED_PROTOCOL_LOAD \+ RETAINED_AI_MCP_OPERATION_ON_ISOLATED_STATE\n", "", text)
         text = text.replace("AI-assisted, and isolated-load lanes", "isolated-load lanes")
         text = text.replace("AI-assisted", "direct CLI")
     elif sid == "P-023":
