@@ -699,6 +699,16 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         label,
     )
     errors += finding_errors
+    trace_rows, trace_errors = _read_tsv(
+        root / "ledger" / "cli-command-traceability.tsv",
+        (
+            "PUBLIC_CLI_COMMAND_OR_VARIANT", "DISCOVERY_SOURCE", "USE_CASE_ID", "SCENARIO_ID",
+            "HOST_ROLE", "DIRECT_RESULT", "DIRECT_EVIDENCE", "RETAINED_AI_MCP_RESULT",
+            "RETAINED_AI_MCP_EVIDENCE", "NOT_APPLICABLE_REASON",
+        ),
+        label,
+    )
+    errors += trace_errors
     ids = [str(row.get("SCENARIO_ID") or "").strip() for row in scenario_rows]
     if not ids:
         errors.append(f"{label}: scenario-results.tsv must not be empty")
@@ -741,6 +751,64 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         "blocked": sum(str(row.get("FINAL_RESULT") or "").strip().upper().startswith("BLOCKED") for row in scenario_rows),
     }
     errors += _compare_count_map(scenario_counts, data.get("scenario_counts"), label, "scenario_counts")
+    scenario_by_id = {str(row.get("SCENARIO_ID") or "").strip(): row for row in scenario_rows}
+    trace_keys: set[tuple[str, str]] = set()
+    trace_scenario_ids: set[str] = set()
+    if not trace_rows:
+        errors.append(f"{label}: cli-command-traceability.tsv must not be empty")
+    valid_discovery_sources = {"MENU", "?", "HELP", "TAB", "ERROR", "DOC-RECONCILIATION"}
+    for row in trace_rows:
+        command = str(row.get("PUBLIC_CLI_COMMAND_OR_VARIANT") or "").strip()
+        sid = str(row.get("SCENARIO_ID") or "").strip()
+        use_case = str(row.get("USE_CASE_ID") or "").strip()
+        key = (command, sid)
+        if not command:
+            errors.append(f"{label}: A-016 command trace requires PUBLIC_CLI_COMMAND_OR_VARIANT")
+        if key in trace_keys:
+            errors.append(f"{label}: A-016 command trace duplicates command/scenario {command!r}/{sid!r}")
+        trace_keys.add(key)
+        trace_scenario_ids.add(sid)
+        discovery = str(row.get("DISCOVERY_SOURCE") or "").strip().upper()
+        if discovery not in valid_discovery_sources:
+            errors.append(f"{label}: A-016 {command or '<missing>'} has invalid DISCOVERY_SOURCE")
+        scenario = scenario_by_id.get(sid)
+        if scenario is None:
+            errors.append(f"{label}: A-016 {command or '<missing>'} references unknown SCENARIO_ID {sid or '<missing>'}")
+        elif use_case != str(scenario.get("USE_CASE_ID") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} USE_CASE_ID does not match {sid}")
+        if not str(row.get("HOST_ROLE") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} requires HOST_ROLE")
+        if not _pass(row.get("DIRECT_RESULT")):
+            errors.append(f"{label}: A-016 {command or '<missing>'} DIRECT_RESULT must be PASS")
+        if not str(row.get("DIRECT_EVIDENCE") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} requires DIRECT_EVIDENCE")
+        retained = str(row.get("RETAINED_AI_MCP_RESULT") or "").strip().upper()
+        retained_evidence = str(row.get("RETAINED_AI_MCP_EVIDENCE") or "").strip()
+        not_applicable_reason = str(row.get("NOT_APPLICABLE_REASON") or "").strip()
+        if retained == "PASS":
+            if not retained_evidence:
+                errors.append(f"{label}: A-016 {command or '<missing>'} PASS requires RETAINED_AI_MCP_EVIDENCE")
+            if not_applicable_reason:
+                errors.append(f"{label}: A-016 {command or '<missing>'} PASS cannot include NOT_APPLICABLE_REASON")
+        elif retained == "NOT_APPLICABLE_WITH_REASON":
+            if not not_applicable_reason:
+                errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result requires NOT_APPLICABLE_REASON")
+            if retained_evidence:
+                errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result cannot claim retained AI/MCP evidence")
+            if sid not in FULL_E2E_DIRECT_ONLY_SCENARIOS and scenario is not None and str(scenario.get("AI_REQUIRED") or "").strip().upper() == "YES":
+                errors.append(f"{label}: A-016 {command or '<missing>'} omits required AI/MCP evidence for {sid}")
+        else:
+            errors.append(f"{label}: A-016 {command or '<missing>'} RETAINED_AI_MCP_RESULT must be PASS or NOT_APPLICABLE_WITH_REASON")
+        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and retained != "NOT_APPLICABLE_WITH_REASON":
+            errors.append(f"{label}: A-016 {command or '<missing>'} for {sid} must use NOT_APPLICABLE_WITH_REASON")
+    required_trace_scenarios = {
+        sid for sid, row in scenario_by_id.items()
+        if str(row.get("APPLICABLE") or "").strip().upper() == "YES"
+        and (sid in FULL_E2E_DIRECT_ONLY_SCENARIOS or str(row.get("AI_REQUIRED") or "").strip().upper() == "YES")
+    }
+    missing_trace_scenarios = sorted(required_trace_scenarios - trace_scenario_ids)
+    if missing_trace_scenarios:
+        errors.append(f"{label}: A-016 command trace missing required scenario mappings: {','.join(missing_trace_scenarios)}")
     findings = _finding_counts(finding_rows)
     errors += _compare_count_map(findings, data.get("finding_counts"), label, "finding_counts")
     if findings["open"] != 0:

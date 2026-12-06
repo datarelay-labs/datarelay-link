@@ -22,6 +22,7 @@ HEAD = subprocess.check_output(
     ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
 ).strip().lower()
 CONTRACT = ROOT / "docs" / "CLI_FEATURE_SCENARIO_RECONCILIATION.md"
+FULL_E2E_CONTRACT = ROOT / "docs" / "FULL_USER_E2E_SCENARIOS.md"
 CONTRACT_SHA = hashlib.sha256(CONTRACT.read_bytes()).hexdigest()
 
 
@@ -194,12 +195,10 @@ def write_cli_catalog(root: Path, count: int = 19):
     )
 
 
-def write_full_ledgers(root: Path, scenario_rows: str | None = None):
+def write_full_ledgers(root: Path, scenario_rows: str | None = None, trace_rows: str = ""):
     ledger = root / "ledger"
     ledger.mkdir(parents=True, exist_ok=True)
-    rows = scenario_rows or (
-        "U-001\tUC-01\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tevidence-u1\n"
-    )
+    rows = "U-001\tUC-01\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tevidence-u1\n" + (scenario_rows or "")
     (ledger / "scenario-results.tsv").write_text(
         "SCENARIO_ID\tUSE_CASE_ID\tAPPLICABLE\tMANDATORY\tDIRECT_RESULT\tAI_REQUIRED\tAI_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n"
         + rows,
@@ -207,6 +206,14 @@ def write_full_ledgers(root: Path, scenario_rows: str | None = None):
     )
     (ledger / "findings.tsv").write_text(
         "FINDING_ID\tSEVERITY\tUSER_BLOCKING\tSTATUS\tCLASSIFICATION\tSURFACE\tEVIDENCE\n",
+        encoding="utf-8",
+    )
+    (ledger / "cli-command-traceability.tsv").write_text(
+        "PUBLIC_CLI_COMMAND_OR_VARIANT\tDISCOVERY_SOURCE\tUSE_CASE_ID\tSCENARIO_ID\tHOST_ROLE\t"
+        "DIRECT_RESULT\tDIRECT_EVIDENCE\tRETAINED_AI_MCP_RESULT\tRETAINED_AI_MCP_EVIDENCE\t"
+        "NOT_APPLICABLE_REASON\n"
+        "show status\thelp\tUC-01\tU-001\tserver/operator\tPASS\tdirect-001\t"
+        "PASS\tai-mcp-001\t\n" + trace_rows,
         encoding="utf-8",
     )
 
@@ -454,9 +461,14 @@ class PreReleaseExhaustiveGateTests(unittest.TestCase):
             rows = (
                 "O-013\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-013\n"
                 "O-014\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-014\n"
-                "A-006\tUC-08\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tai-mcp-006\n"
             )
-            write_full_ledgers(report_root, rows)
+            traces = (
+                "drlink set remote-service test\thelp\tUC-10\tO-013\tagent/operator\tPASS\tdirect-013\t"
+                "NOT_APPLICABLE_WITH_REASON\t\tDirect CLI resource workflow; no AI/MCP behavior\n"
+                "drlink system export configuration\thelp\tUC-10\tO-014\tserver/operator\tPASS\tdirect-014\t"
+                "NOT_APPLICABLE_WITH_REASON\t\tDirect ConfigurationBundle workflow; no AI/MCP behavior\n"
+            )
+            write_full_ledgers(report_root, rows, traces)
             data = full_evidence("PASS1")
             data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
             data["scenario_counts"] = {"total": 3, "pass": 3, "fail": 0, "blocked": 0}
@@ -469,12 +481,52 @@ class PreReleaseExhaustiveGateTests(unittest.TestCase):
             write_full_ledgers(
                 report_root,
                 "O-013\tUC-10\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tai-013\n",
+                "drlink set remote-service test\thelp\tUC-10\tO-013\tagent/operator\tPASS\tdirect-013\t"
+                "NOT_APPLICABLE_WITH_REASON\t\tDirect CLI resource workflow; no AI/MCP behavior\n",
             )
             data = full_evidence("PASS1")
             data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
+            data["scenario_counts"] = {"total": 2, "pass": 2, "fail": 0, "blocked": 0}
             self.assertTrue(
                 any("O-013 is direct-only" in item for item in MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E"))
             )
+
+    def test_full_e2e_requires_a016_command_traceability_ledger(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            report_root = repo / "e2e-reports" / "full-user-e2e-pass1"
+            write_full_ledgers(report_root)
+            (report_root / "ledger" / "cli-command-traceability.tsv").unlink()
+            data = full_evidence("PASS1")
+            data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
+            errors = MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E")
+            self.assertTrue(any("cli-command-traceability.tsv" in item for item in errors), errors)
+
+    def test_full_e2e_a016_cannot_waive_ai_mcp_on_required_scenario(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            report_root = repo / "e2e-reports" / "full-user-e2e-pass1"
+            write_full_ledgers(
+                report_root,
+                trace_rows=(
+                    "show ai identity\thelp\tUC-01\tU-001\tserver/operator\tPASS\tdirect-001\t"
+                    "NOT_APPLICABLE_WITH_REASON\t\tNo AI/MCP behavior\n"
+                ),
+            )
+            data = full_evidence("PASS1")
+            data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
+            errors = MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E")
+            self.assertTrue(any("omits required AI/MCP evidence for U-001" in item for item in errors), errors)
+
+    def test_full_e2e_a016_trace_schema_is_documented(self):
+        contract = FULL_E2E_CONTRACT.read_text(encoding="utf-8")
+        self.assertIn("ledger/cli-command-traceability.tsv", contract)
+        for field in (
+            "PUBLIC_CLI_COMMAND_OR_VARIANT", "DISCOVERY_SOURCE", "USE_CASE_ID", "SCENARIO_ID",
+            "HOST_ROLE", "DIRECT_RESULT", "DIRECT_EVIDENCE", "RETAINED_AI_MCP_RESULT",
+            "RETAINED_AI_MCP_EVIDENCE", "NOT_APPLICABLE_REASON",
+        ):
+            self.assertIn(field, contract)
 
     def test_cli_feature_required_doc_surface_missing_blocks(self):
         with tempfile.TemporaryDirectory() as td:

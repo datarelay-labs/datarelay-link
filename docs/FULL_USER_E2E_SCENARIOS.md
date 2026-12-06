@@ -3998,6 +3998,11 @@ ledger/scenario-results.tsv
 
 ledger/findings.tsv
   FINDING_ID  SEVERITY  USER_BLOCKING  STATUS  CLASSIFICATION  SURFACE  EVIDENCE
+
+ledger/cli-command-traceability.tsv  # required by A-016
+  PUBLIC_CLI_COMMAND_OR_VARIANT  DISCOVERY_SOURCE  USE_CASE_ID  SCENARIO_ID
+  HOST_ROLE  DIRECT_RESULT  DIRECT_EVIDENCE  RETAINED_AI_MCP_RESULT
+  RETAINED_AI_MCP_EVIDENCE  NOT_APPLICABLE_REASON
 ~~~
 
 Rules:
@@ -4010,6 +4015,7 @@ Rules:
 6. any mismatch between ledger, summary, release JSON, or GitHub report is `REPORT_CONSISTENCY_FAIL` and prevents a clean final report;
 7. evidence is authoritative; regenerate summaries from it rather than editing evidence to fit a previously published summary;
 8. a late manual spot-check does not convert an earlier scripted/wrapper-run scenario into actual-user evidence. Invalid persona evidence must be rerun from a clean persona context, and run-wide contamination requires a new RUN_ID.
+9. A-016 command-trace rows reference an existing scenario and matching use case, have a passing Direct result with evidence, and record either retained AI/MCP PASS with evidence or `NOT_APPLICABLE_WITH_REASON` with a reason. Scenarios marked `AI_REQUIRED=YES` cannot be waived in A-016. O-013/O-014 remain direct-only and must use `AI_REQUIRED=NO`.
 
 ~~~text
 EVIDENCE_LEDGER_SCHEMA=PASS|FAIL
