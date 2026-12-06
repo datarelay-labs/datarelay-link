@@ -1609,6 +1609,8 @@ set remote-service ssh-access destination this-host service ssh enabled
 
 `SERVICE` is a Server-defined TCP or Fixed TCP Service Object. The Server owns endpoint allocation/reservation; the Agent does not choose the public endpoint port.
 
+The Agent Host accepts `this-host` or a registered Network Object / supported Managed Host name as the destination. A literal IP or FQDN must first be registered as a Network Object on the Server, then synchronized to the Agent; the Agent never creates Server-owned objects. A new Remote Service name creates a service; an existing name opens its edit Wizard and Review shows Before / After.
+
 ---
 
 # 33. Relay Host Remote Service

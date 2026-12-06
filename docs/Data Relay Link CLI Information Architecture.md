@@ -241,6 +241,13 @@ name absent  → Create Wizard
 name exists  → Edit Wizard
 ```
 
+On an Agent Host, `set remote-service <NAME>` follows the same rule: a new
+name creates a Remote Service and an existing name opens its edit Wizard.
+The destination must be `this-host` or a registered Network Object / supported
+Managed Host name from the synchronized Server catalog. A literal IP or FQDN
+must first be registered as a Server-owned Network Object and synchronized to
+the Agent; the Agent never creates that object implicitly.
+
 Wizard rules:
 
 - invalid input stays on the current step;

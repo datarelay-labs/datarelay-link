@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
+import frp_cli_catalog as cli_catalog  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, run_remote_service_wizard, set_wizard_io  # noqa: E402
 
@@ -44,9 +45,12 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         # Destination, Service Object, Enabled, Review == 4 answers, no extra prompt.
         rc, text = _run(self.plane, ["this-host", "1", "y", "1"])
         self.assertEqual(rc, 0)
-        self.assertEqual(text.count("Destination (this-host or Network Object)"), 1)
+        self.assertEqual(
+            text.count("Destination (this-host or registered Network Object / Managed Host)"), 1
+        )
         self.assertNotIn("Service Object name", text)
         self.assertIn("Destination : this-host", text)
+        self.assertIn("Creating new Remote Service 'web-svc'", text)
 
     def test_service_choice_offers_inline_create(self):
         _rc, text = _run(self.plane, ["this-host", "0"])
@@ -95,7 +99,67 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
             set_wizard_io(None)
         text = "".join(out)
         self.assertIn("this-host", text)
-        self.assertIn("host name or IP", text)
+        self.assertIn("registered Network Object / Managed Host name", text)
+
+    def test_unregistered_literal_ip_is_rejected_before_review_with_server_fix(self):
+        v24.set_network_object(
+            self.plane, "lan-ssh-125", type="ip", value="192.168.219.125", oneshot=True
+        )
+        rc, text = _run(
+            self.plane,
+            ["192.168.219.125", "lan-ssh-125", "1", "y", "1"],
+        )
+        self.assertEqual(rc, 0, text)
+        self.assertIn("not registered in the synchronized Server catalog", text)
+        self.assertIn(
+            "sudo drlink set network-object lan-192-168-219-125 type ip value 192.168.219.125",
+            text,
+        )
+        self.assertIn("sudo drlink system synchronize", text)
+        self.assertIn("Destination : lan-ssh-125", text)
+        self.assertNotIn("Destination : 192.168.219.125", text)
+
+    def test_existing_name_is_identified_as_edit_and_review_shows_before_after(self):
+        v24.set_remote_service_agent(
+            self.plane, "ssh", destination="this-host", service="ssh",
+            enabled=True, root=self.plane.root, server_reachable=False,
+        )
+        rc, text = _run(self.plane, ["", "5", "", "y", "1"], name="ssh")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Editing existing Remote Service 'ssh'", text)
+        self.assertIn("Before\n------", text)
+        self.assertIn("After\n-----", text)
+
+    def test_unregistered_destination_cancel_leaves_authoritative_state_unchanged(self):
+        before_services = self.plane.conn.execute(
+            "SELECT COUNT(*) FROM agent_remote_services"
+        ).fetchone()[0]
+        before_objects = sorted(self._service_names())
+        rc, text = _run(self.plane, ["192.168.219.125", "0"], name="unsafe-target")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("No changes were applied", text)
+        self.assertEqual(
+            self.plane.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],
+            before_services,
+        )
+        self.assertEqual(sorted(self._service_names()), before_objects)
+
+    def test_destination_help_distinguishes_this_host_and_registered_objects(self):
+        out: list = []
+        set_wizard_io(ScriptedIO(["?", "this-host", "0"], out=out))
+        try:
+            run_remote_service_wizard(self.plane, "web-svc")
+        finally:
+            set_wizard_io(None)
+        text = "".join(out)
+        self.assertIn("Use this-host or a registered Network Object / Managed Host name", text)
+        self.assertIn("Literal IP/FQDN values must first be registered on the Server", text)
+
+    def test_public_help_states_create_edit_and_server_owned_destination_rules(self):
+        text = cli_catalog.domain_help("remote-services", "agent")
+        self.assertIn("A new Remote Service name creates one", text)
+        self.assertIn("an existing name opens its edit Wizard", text)
+        self.assertIn("Literal IP/FQDN values must first be registered", text)
 
 
 if __name__ == "__main__":

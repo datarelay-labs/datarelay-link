@@ -7,6 +7,7 @@ Inline Object drafts are part of the same Change Plan as the parent Wizard.
 from __future__ import annotations
 
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -1829,11 +1830,55 @@ def _remote_service_destination_names(plane: ControlPlane) -> list:
     return names
 
 
+def _remote_service_destination_error(plane: ControlPlane, value: str, names: list) -> Optional[str]:
+    """Require a destination selector the Server can resolve before Review/Apply."""
+    token = str(value or "").strip()
+    identity = v24.load_agent_identity(getattr(plane, "root", None))
+    host_name = str(identity.get("hostname") or identity.get("label") or "").strip()
+    if token.lower() in {"this-host", "this_host", "self", host_name.lower()}:
+        return None
+    if token.casefold() in {str(name).casefold() for name in names}:
+        return None
+
+    try:
+        address = str(ipaddress.ip_address(token))
+        object_name = "lan-" + re.sub(r"[^A-Za-z0-9_-]+", "-", address).strip("-")
+        guidance = (
+            "On the Server, register this IP as a Network Object first:\n"
+            "  sudo drlink set network-object %s type ip value %s"
+            % (object_name[:64], address)
+        )
+    except ValueError:
+        if FQDN_RE.fullmatch(token):
+            object_name = "lan-" + re.sub(r"[^A-Za-z0-9_-]+", "-", token.rstrip(".")).strip("-")
+            guidance = (
+                "On the Server, register this FQDN as a Network Object first:\n"
+                "  sudo drlink set network-object %s type fqdn value %s"
+                % (object_name[:64], token.rstrip("."))
+            )
+        else:
+            return (
+                "'%s' is not a registered Network Object or supported Managed Host. "
+                "Enter a name shown in the synchronized catalog, or register the target on the Server."
+                % token
+            )
+    return (
+        "'%s' is not registered in the synchronized Server catalog. Literal IP/FQDN values "
+        "are not Remote Service destinations. %s\n"
+        "Then run on this Agent Host:\n  sudo drlink system synchronize\n"
+        "and retry using the registered Network Object name. No changes were applied."
+        % (token, guidance)
+    )
+
+
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = plane.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
+    _emit(io, "%s Remote Service '%s'." % (
+        "Editing existing" if existing else "Creating new", name
+    ))
     session = WizardSession(
         "remote-service",
         name,
@@ -1855,13 +1900,19 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             known_destinations = _remote_service_destination_names(plane)
             dest = _ask_text(
                 io,
-                "Destination (this-host or Network Object)",
+                "Destination (this-host or registered Network Object / Managed Host)",
                 default=session.draft.get("destination") or session.before.get("Destination"),
+                validate=lambda value: _remote_service_destination_error(
+                    plane, value, known_destinations
+                ),
                 help_text=(
-                    "Existing Network Objects: %s. A literal host name or IP address also works."
+                    "Use this-host or a registered Network Object / Managed Host name. "
+                    "Literal IP/FQDN values are not Remote Service destinations. "
+                    "Synchronized names: %s."
                     % ", ".join(known_destinations[:12])
                     if known_destinations
-                    else "Use this-host or type a host name or IP address."
+                    else "Use this-host or a registered Network Object / Managed Host name. "
+                         "Literal IP/FQDN values must first be registered on the Server."
                 ),
             )
             # TCP / Fixed TCP only, judged by the effective type (Server definition first).
