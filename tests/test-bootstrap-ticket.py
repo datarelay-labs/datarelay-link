@@ -1432,6 +1432,36 @@ def test_retention_cleanup_failure_is_logged_without_changing_best_effort_result
     pass_('RETENTION_CLEANUP_FAILURE_LOGGED_WITHOUT_RECORD_DETAILS')
 
 
+def test_ticket_completion_read_failure_log_excludes_path_and_raw_error():
+    env = Env()
+    original_load_json = MOD.load_json
+    output = io.StringIO()
+
+    def fail_ticket_read(path, *args, **kwargs):
+        if Path(path).parent == env.allocator.bootstrap_dir:
+            raise PermissionError('fixture sensitive path ' + str(path))
+        return original_load_json(path, *args, **kwargs)
+
+    try:
+        _ticket, _enrollment, record = env.issue()
+        MOD.load_json = fail_ticket_read
+        with redirect_stdout(output):
+            completed = env.allocator.complete_bootstrap_for_enrollment(
+                record['enrollment_id'], 'fixture-machine'
+            )
+        if completed:
+            fail('ticket completion accepted unreadable ticket state')
+            return
+        message = output.getvalue()
+        if 'PermissionError' not in message or 'fixture sensitive path' in message:
+            fail('ticket completion log was not sanitized', message)
+            return
+        pass_('TICKET_COMPLETION_READ_FAILURE_LOG_SANITIZED')
+    finally:
+        MOD.load_json = original_load_json
+        env.cleanup()
+
+
 def test_secret_directory_symlink_is_rejected_without_changing_target():
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / 'outside'
@@ -1572,6 +1602,7 @@ def main():
     test_secret_directory_mode_failure_blocks_use()
     test_allocator_startup_enforces_private_enrollment_directory()
     test_retention_cleanup_failure_is_logged_without_changing_best_effort_result()
+    test_ticket_completion_read_failure_log_excludes_path_and_raw_error()
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()

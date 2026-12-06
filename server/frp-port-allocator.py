@@ -2956,7 +2956,11 @@ class Allocator:
                 # Unknown ticket state may include the enrollment being
                 # completed; do not report success while a reusable ticket
                 # could not be inspected.
-                print('cannot inspect bootstrap ticket during enrollment completion: %s' % exc, flush=True)
+                print(
+                    'cannot inspect bootstrap ticket during enrollment completion (%s)'
+                    % type(exc).__name__,
+                    flush=True,
+                )
                 return False
             if not isinstance(record, dict):
                 continue
