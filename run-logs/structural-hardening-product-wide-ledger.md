@@ -1273,3 +1273,5 @@ See `run-logs/structural-hardening-product-wide-phase-81-20261206.md`.
 - `pull_request_target` stays `BLOCKED_PLATFORM_POLICY`; frozen candidate/PR #338, other worktrees, lab hosts, production, permissions, live config, stable R2, merge and release were untouched.
 
 See `run-logs/structural-hardening-product-wide-phase-82-20261206.md`.
+
+Artifact follow-up receipt: generation at source `5186fc895332a92f4e48d683bf1c70456f5fdb7a` passed, but first `tests/test-change-closure-artifacts.sh` at evidence commit `d06a9194` passed `DERIVED_BUNDLE_PARITY` then correctly failed `SHA256SUMS_STALE`, because the newly created Phase 82 report was untracked during artifact enumeration. The report is now tracked; rebuild artifacts after this evidence commit and rerun closure. No checksum exception is granted.
