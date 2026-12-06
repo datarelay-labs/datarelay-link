@@ -309,6 +309,77 @@ grep -q 'refusing upstream download' "$NO_PKG_OUT" || fail "missing fail-closed 
 [[ "$("$NO_PKG/usr/local/bin/frps" --version)" == *"0.70.0"* ]] || fail "fail-closed update changed installed FRP"
 pass "SERVER_FRP_UPDATE_FAILS_CLOSED_WITHOUT_QUALIFIED_PACKAGE"
 
+# --- PKG-4: Agent FRP upgrades use the enrolled paired Server's HTTPS artifact ---
+PAIRED="$WORKDIR/paired-server-client"
+setup_tree "$PAIRED" "0.70.0"
+mkdir -p "$PAIRED/usr/local/share/drlink/artifacts/frp/0.71.0" \
+  "$PAIRED/usr/local/bin" "$PAIRED/etc/frp" "$WORKDIR/paired-archive" "$WORKDIR/paired-curl-bin"
+write_dummy_frpc "$PAIRED/usr/local/bin/frpc" "0.70.0"
+printf 'server-ca-fixture\n' >"$PAIRED/etc/drlink/allocator-ca.crt"
+write_dummy_frpc "$WORKDIR/paired-archive/frpc" "0.71.0"
+write_dummy_frps "$WORKDIR/paired-archive/frps" "0.71.0"
+tar -czf "$WORKDIR/paired-server-frp.tar.gz" -C "$WORKDIR/paired-archive" frpc frps
+PAIRED_SHA="$(file_sha "$WORKDIR/paired-server-frp.tar.gz")"
+cat >"$PAIRED/etc/frp/client-state.json" <<'EOF'
+{"allocator_url":"https://paired.example.test:6099/enroll","frp_transport":"wss","frp_server_port":6002}
+EOF
+cat >"$PAIRED/etc/frp/frpc.toml" <<'EOF'
+serverAddr = "paired.example.test"
+serverPort = 6002
+auth.method = "token"
+auth.token = "paired-client-token-fixture"
+EOF
+cat >"$WORKDIR/paired-curl-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+saw_cacert=0
+saw_https_protocol=0
+while (($#)); do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --cacert) [[ -s "$2" ]] || exit 98; saw_cacert=1; shift 2 ;;
+    --proto) [[ "$2" == "=https" ]] || exit 99; saw_https_protocol=1; shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+[[ "$saw_cacert" == "1" && "$saw_https_protocol" == "1" ]] || exit 100
+printf '%s\n' "$url" >>"$FRP_UPDATE_TEST_CURL_LOG"
+case "$url" in
+  */artifacts/SHA256SUMS)
+    printf '%s  %s\n' "$FRP_UPDATE_TEST_ARCHIVE_SHA" "$FRP_UPDATE_TEST_SUMS_PATH" >"$out"
+    ;;
+  */artifacts/frp/*)
+    cp "$FRP_UPDATE_TEST_ARCHIVE" "$out"
+    ;;
+  *) exit 97 ;;
+esac
+EOF
+chmod 0755 "$WORKDIR/paired-curl-bin/curl"
+PAIRED_LOG="$WORKDIR/paired-curl.log"
+if ! env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$PAIRED" \
+  FRP_CLIENT_TEST_ROOT="$PAIRED" \
+  FRP_UPDATE_ROOT="$PAIRED" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_TEST_CURL_LOG="$PAIRED_LOG" \
+  FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
+  FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  PATH="$WORKDIR/paired-curl-bin:$PATH" \
+  "$UPDATE" --role client >"$WORKDIR/paired-client-update.out" 2>&1; then
+  cat "$WORKDIR/paired-client-update.out" >&2
+  fail "Agent FRP update failed using paired Server artifact"
+fi
+[[ "$("$PAIRED/usr/local/bin/frpc" --version)" == *"0.71.0"* ]] || fail "paired Server FRP artifact was not installed on Agent"
+grep -q '^https://paired.example.test:6002/artifacts/SHA256SUMS$' "$PAIRED_LOG" || fail "Agent did not resolve paired Server public port"
+grep -q '^https://paired.example.test:6002/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server FRP artifact"
+pass "AGENT_FRP_UPDATE_USES_PAIRED_SERVER_QUALIFIED_PACKAGE"
+
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
 setup_tree "$A" "0.71.0"
