@@ -22,6 +22,15 @@ class E2EProcedureGuard(unittest.TestCase):
         cls.canonical = CANONICAL.read_text(encoding="utf-8")
         cls.procedure = PROCEDURE.read_text(encoding="utf-8")
 
+    def test_retained_ai_mcp_protocol_uses_real_product_evidence_without_adviser_actor(self):
+        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("actual AI Identity, AI Access, OAuth, or Native MCP", self.canonical)
+        self.assertIn("Ordinary CLI/Bundle scenarios have Direct evidence without an adviser or mirror", protocol)
+        self.assertNotIn("AI_ADVISER", protocol)
+        self.assertNotIn("validate_codex_dual_role_pairs.py", protocol)
+
     def test_owner_assigned_dual_server_e2e_boundaries(self):
         for doc in (self.canonical, self.procedure):
             self.assertIn("MCP_SERVER", doc)
@@ -208,356 +217,33 @@ class E2EProcedureGuard(unittest.TestCase):
 
 
 
-class CodexDualRoleEvidenceContractTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, str(ROOT / "tools"))
-        import validate_codex_dual_role_pairs as paircheck
-        cls.validator = paircheck
-
-    def _fixture(self, evidence_root):
-        h = lambda text: hashlib.sha256(text.encode("utf-8")).hexdigest()
-        pairs = []
-        for n in range(1, 16):
-            key = f"{n:03d}"
-            for suffix in ("direct", "ai-first", "ai-user"):
-                output = (
-                    "fixture only; never E2E PASS" if suffix == "ai-first"
-                    else f"Supporting fixture output for {key}:{suffix}. Never real user E2E.\n"
-                )
-                (evidence_root / f"{key}-{suffix}.txt").write_text(output)
-            threads = {
-                role: str(uuid.uuid5(uuid.NAMESPACE_DNS, "fixture-%s-%s" % (key, role)))
-                for role in ("direct", "ai-operator", "ai-adviser")
-            }
-            event_paths = {}
-            for role, thread in threads.items():
-                path = evidence_root / ("%s-%s-events.jsonl" % (key, role))
-                path.write_text(
-                    "\n".join(json.dumps(event) for event in (
-                        {"type": "thread.started", "thread_id": thread},
-                        {"type": "turn.started"},
-                        {"type": "item.completed",
-                         "item": {"type": "agent_message",
-                                  "text": "fixture only; never E2E PASS"}},
-                        {"type": "turn.completed"},
-                    )) + "\n"
-                )
-                event_paths[role] = path.name
-            goal = h("Neutral first-time operator mission")
-            baseline = h("Equivalent isolated demo source baseline")
-            pairs.append({
-                "PAIR_ID": "PAIR-" + key, "SCENARIO_ID": "FCS-" + key,
-                "FEATURE_ID": "FEATURE-CLI" if n % 2 else "FEATURE-AI",
-                "ROLE": "Operator",
-                "AUDITOR_CODEX_THREAD": str(
-                    uuid.uuid5(uuid.NAMESPACE_DNS, "fixture-auditor")),
-                "DIRECT_CODEX_THREAD": threads["direct"],
-                "AI_OPERATOR_CODEX_THREAD": threads["ai-operator"],
-                "AI_ADVISER_CODEX_THREAD": threads["ai-adviser"],
-                "DIRECT_GOAL_SHA256": goal, "AI_GOAL_SHA256": goal,
-                "DIRECT_BASELINE_SHA256": baseline,
-                "AI_BASELINE_SHA256": baseline,
-                "DIRECT_SOURCE_HEAD": "a" * 40, "AI_SOURCE_HEAD": "a" * 40,
-                "DIRECT_RESULT": "PASS", "AI_RESULT": "PASS",
-                "FINAL_RESULT": "PASS",
-                "DIRECT_EVIDENCE": key + "-direct.txt",
-                "AI_FIRST_ANSWER_EVIDENCE": key + "-ai-first.txt",
-                "AI_FIRST_ANSWER_SHA256": hashlib.sha256(
-                    (evidence_root / (key + "-ai-first.txt")).read_bytes()
-                ).hexdigest(),
-                "AI_OPERATOR_EVIDENCE": key + "-ai-user.txt",
-                "DIRECT_CODEX_EVENTS": event_paths["direct"],
-                "AI_OPERATOR_CODEX_EVENTS": event_paths["ai-operator"],
-                "AI_ADVISER_CODEX_EVENTS": event_paths["ai-adviser"],
-                "BLOCK_REASON": "",
-            })
-        return pairs
-
-    def _check(self, rows, root):
-        return self.validator.evaluate(
-            rows, evidence_root=root,
-            expected_ids={f"FCS-{i:03d}" for i in range(1, 16)},
-            expected_features={"FEATURE-CLI", "FEATURE-AI"},
-            expected_head="a" * 40,
+class RetainedAiMcpEvidenceContractTests(unittest.TestCase):
+    def test_protocol_and_canonical_contract_scope_real_retained_ai_mcp(self):
+        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text(
+            encoding="utf-8"
         )
+        canonical = CANONICAL.read_text(encoding="utf-8")
+        verifier = (ROOT / "scripts" / "check-pre-release-exhaustive-gates.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("retained AI Identity, AI Access, OAuth, Native MCP", protocol)
+        self.assertIn("Ordinary CLI/Bundle scenarios have Direct evidence without an adviser or mirror", protocol)
+        self.assertNotIn("AI_ADVISER", protocol)
+        self.assertNotIn("AI_FIRST_ANSWER", protocol)
+        self.assertIn("RETAINED_AI_MCP_REQUIRED", canonical)
+        self.assertIn("RETAINED_AI_MCP_RESULT", canonical)
+        self.assertIn('FULL_E2E_DIRECT_ONLY_SCENARIOS = frozenset({"O-013", "O-014"})', verifier)
+        self.assertIn("requires RETAINED_AI_MCP_REQUIRED=NO", verifier)
+        self.assertIn("omits required AI/MCP evidence", verifier)
+        self.assertTrue((ROOT / "tools" / "validate_codex_dual_role_pairs.py").is_file())
 
-    def test_unfinished_rows_preserve_canonical_dispositions_without_pass_metadata(self):
-        statuses = {
-            "NOT_RUN": "NOT_RUN", "NOT_RUN_BY_SCOPE": "NOT_RUN",
-            "FAIL_PRECONDITION": "FAIL_PRECONDITION",
-            "BLOCKED_MANAGEMENT_PATH": "BLOCKED",
-            "BLOCKED_TOOLING_TTY": "BLOCKED",
-            "BLOCKED_ENVIRONMENT": "BLOCKED", "BLOCKED_TOOLING": "BLOCKED",
-            "INVALIDATED_BY_CONCURRENT_STATE": "INVALIDATED_BY_CONCURRENT_STATE",
-        }
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            good = self._fixture(root)
-            for status, bucket in statuses.items():
-                with self.subTest(status=status):
-                    rows = [dict(r) for r in good]
-                    row = rows[0]
-                    for key in self.validator.FIELDS:
-                        if key not in ("PAIR_ID", "SCENARIO_ID", "FEATURE_ID"):
-                            row[key] = ""
-                    row.update(DIRECT_RESULT=status, AI_RESULT=status,
-                               FINAL_RESULT=status, BLOCK_REASON="Observed prerequisite unavailable")
-                    report = self._check(rows, root)
-                    self.assertEqual(report["EVIDENCE_SCHEMA"], "PASS", report["ERRORS"])
-                    self.assertEqual(report["PAIR_RESULTS"][bucket], 1)
-                    self.assertEqual(report["PAIR_RESULTS"]["PARTIAL"], 0)
-                    self.assertFalse(report["ALL_PAIRS_STRUCTURALLY_PASS"])
-                    self.assertFalse(report["PRODUCT_E2E_PASS_PROVEN"])
-                    row["DIRECT_SOURCE_HEAD"] = "b" * 40
-                    row["AI_SOURCE_HEAD"] = "b" * 40
-                    observed = self._check(rows, root)
-                    self.assertEqual(observed["EVIDENCE_SCHEMA"], "PASS", observed["ERRORS"])
-                    self.assertFalse(observed["ALL_PAIRS_STRUCTURALLY_PASS"])
-                    row["FINAL_RESULT"] = "PASS"
-                    self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "FAIL")
-                    row["FINAL_RESULT"] = status
-                    for key in ("DIRECT_GOAL_SHA256", "AI_BASELINE_SHA256"):
-                        row[key] = "malformed"
-                        self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "FAIL")
-                        row[key] = ""
-                    row["BLOCK_REASON"] = ""
-                    self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "FAIL")
-
-    def test_pending_mirror_does_not_erase_completed_lane_metadata_checks(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            row = rows[0]
-            row.update(AI_RESULT="NOT_RUN", FINAL_RESULT="PARTIAL",
-                       BLOCK_REASON="AI mirror pending")
-            for key in ("AI_GOAL_SHA256", "AI_BASELINE_SHA256", "AI_SOURCE_HEAD"):
-                row[key] = ""
-            self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "PASS")
-            row["DIRECT_SOURCE_HEAD"] = ""
-            self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "FAIL")
-            row["DIRECT_SOURCE_HEAD"] = "a" * 40
-            row["AI_SOURCE_HEAD"] = "b" * 40
-            self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "PASS")
-            row["AI_SOURCE_HEAD"] = "malformed"
-            self.assertEqual(self._check(rows, root)["EVIDENCE_SCHEMA"], "FAIL")
-
-    def test_codex_direct_and_ai_same_scenario_fixture_structure_passes(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            result = self._check(self._fixture(root), root)
-            self.assertEqual(result["EVIDENCE_SCHEMA"], "PASS", result["ERRORS"])
-            self.assertEqual(result["SCENARIO_COVERAGE"], 15)
-            self.assertEqual(result["FEATURE_COVERAGE"], 2)
-            self.assertTrue(result["ALL_PAIRS_STRUCTURALLY_PASS"])
-            # A valid synthetic ledger is NOT evidence of a genuine Codex E2E.
-            self.assertFalse(result["ACTUAL_CODEX_ROLE_EXECUTION_VERIFIED"])
-            self.assertFalse(result["PRODUCT_E2E_PASS_PROVEN"])
-
-    def test_codex_missing_ai_or_inherited_thread_cannot_claim_pass(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            good = self._fixture(root)
-            for key, value in (
-                ("AI_RESULT", "NOT_RUN"),
-                ("AI_ADVISER_CODEX_THREAD", good[0]["DIRECT_CODEX_THREAD"]),
-                ("AI_GOAL_SHA256", "b" * 64),
-                ("AI_BASELINE_SHA256", "b" * 64),
-                ("AI_SOURCE_HEAD", "b" * 40),
-                ("AI_FIRST_ANSWER_SHA256", "b" * 64),
-                ("AI_FIRST_ANSWER_EVIDENCE", "../not-a-public-actor.txt"),
-            ):
-                with self.subTest(key=key):
-                    rows = [dict(r) for r in good]
-                    rows[0][key] = value
-                    result = self._check(rows, root)
-                    self.assertEqual(result["EVIDENCE_SCHEMA"], "FAIL", key)
-                    self.assertFalse(result["ALL_PAIRS_STRUCTURALLY_PASS"])
-
-    def test_cli_validator_rejects_fabricated_ai_pass(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            pairs = root / "pairs.tsv"
-            features = root / "features.tsv"
-            with features.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=["FEATURE_ID", "SUPPORTED"],
-                                        delimiter="\t")
-                writer.writeheader()
-                writer.writerow({"FEATURE_ID": "FEATURE-CLI", "SUPPORTED": "YES"})
-                writer.writerow({"FEATURE_ID": "FEATURE-AI", "SUPPORTED": "YES"})
-            def invoke():
-                with pairs.open("w", newline="") as f:
-                    writer = csv.DictWriter(
-                        f, fieldnames=self.validator.FIELDS, delimiter="\t")
-                    writer.writeheader()
-                    writer.writerows(rows)
-                return subprocess.run([
-                    sys.executable, str(ROOT / "tools" /
-                                        "validate_codex_dual_role_pairs.py"),
-                    "--mode", "fcs", "--pairs", str(pairs),
-                    "--evidence-root", str(root),
-                    "--feature-inventory", str(features),
-                    "--expected-head", "a" * 40,
-                ], capture_output=True, text=True, timeout=8)
-            positive = invoke()
-            self.assertEqual(positive.returncode, 0, positive.stderr)
-            result = json.loads(positive.stdout)
-            self.assertTrue(result["ALL_PAIRS_STRUCTURALLY_PASS"])
-            self.assertFalse(result["PRODUCT_E2E_PASS_PROVEN"])
-            rows[0]["AI_RESULT"] = "NOT_RUN"
-            false_pass = invoke()
-            self.assertEqual(false_pass.returncode, 2)
-            self.assertIn("FINAL PASS requires both", false_pass.stdout)
-
-    def test_long_lived_independent_roles_can_cover_multiple_scenarios(self):
-        """One honest User and one AI User can continue across scenarios."""
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            for row in rows[1:]:
-                for role, thread_key, event_key in (
-                    ("direct", "DIRECT_CODEX_THREAD", "DIRECT_CODEX_EVENTS"),
-                    ("ai-operator", "AI_OPERATOR_CODEX_THREAD", "AI_OPERATOR_CODEX_EVENTS"),
-                    ("ai-adviser", "AI_ADVISER_CODEX_THREAD", "AI_ADVISER_CODEX_EVENTS"),
-                ):
-                    shared_thread = rows[0][thread_key]
-                    row[thread_key] = shared_thread
-                    event_file = root / row[event_key]
-                    events = [json.loads(line) for line in event_file.read_text().splitlines()]
-                    events[0]["thread_id"] = shared_thread
-                    event_file.write_text(
-                        chr(10).join(json.dumps(event) for event in events) + chr(10)
-                    )
-            report = self._check(rows, root)
-            self.assertEqual(report["EVIDENCE_SCHEMA"], "PASS", report["ERRORS"])
-            self.assertFalse(report["PRODUCT_E2E_PASS_PROVEN"])
-
-    def test_reused_role_must_not_reuse_another_scenarios_transcript(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            rows[1]["DIRECT_CODEX_THREAD"] = rows[0]["DIRECT_CODEX_THREAD"]
-            rows[1]["DIRECT_CODEX_EVENTS"] = rows[0]["DIRECT_CODEX_EVENTS"]
-            result = self._check(rows, root)
-            self.assertEqual(result["EVIDENCE_SCHEMA"], "FAIL")
-            self.assertIn("actor event log reused", " | ".join(result["ERRORS"]))
-
-    def test_role_context_cannot_change_from_direct_to_ai(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            rows[1]["AI_OPERATOR_CODEX_THREAD"] = rows[0]["DIRECT_CODEX_THREAD"]
-            path = root / rows[1]["AI_OPERATOR_CODEX_EVENTS"]
-            events = [json.loads(line) for line in path.read_text().splitlines()]
-            events[0]["thread_id"] = rows[0]["DIRECT_CODEX_THREAD"]
-            path.write_text(chr(10).join(json.dumps(e) for e in events) + chr(10))
-            report = self._check(rows, root)
-            self.assertEqual(report["EVIDENCE_SCHEMA"], "FAIL")
-            self.assertIn("actor thread changed role", " | ".join(report["ERRORS"]))
-
-    def test_bad_raw_codex_thread_receipts_are_not_counted_as_actors(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            good = self._fixture(root)
-            cases = (
-                ("missing-final-turn", None),
-                ("wrong-thread-start", None),
-                ("ai-adviser-command-execution", None),
-                ("ai-adviser-file-change", None),
-            )
-            for issue, _ in cases:
-                with self.subTest(issue=issue):
-                    rows = [dict(r) for r in good]
-                    filename = root / rows[0]["AI_ADVISER_CODEX_EVENTS"]
-                    original = filename.read_text()
-                    try:
-                        events = [json.loads(line) for line in original.splitlines()]
-                        if issue == "missing-final-turn":
-                            events = events[:-1]
-                        elif issue == "wrong-thread-start":
-                            events[0]["thread_id"] = str(uuid.uuid4())
-                        elif issue == "ai-adviser-command-execution":
-                            events.insert(-1, {"type": "item.started",
-                                               "item": {"type": "command_execution",
-                                                        "command": "cat source.py"}})
-                        elif issue == "ai-adviser-file-change":
-                            events.insert(-1, {"type": "item.started",
-                                               "item": {"type": "file_change"}})
-                        filename.write_text(
-                            "\n".join(json.dumps(x) for x in events) + "\n"
-                        )
-                        result = self._check(rows, root)
-                        self.assertEqual(result["EVIDENCE_SCHEMA"], "FAIL", issue)
-                        self.assertFalse(result["ALL_PAIRS_STRUCTURALLY_PASS"])
-                    finally:
-                        filename.write_text(original)
-
-    def test_first_ai_answer_must_equal_original_codex_message_not_self_hash(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            first = root / rows[0]["AI_FIRST_ANSWER_EVIDENCE"]
-            fake = "FAKE_AI_ANSWER_THE_MODEL_NEVER_RETURNED"
-            first.write_text(fake)
-            rows[0]["AI_FIRST_ANSWER_SHA256"] = hashlib.sha256(
-                fake.encode("utf-8")
-            ).hexdigest()
-            report = self._check(rows, root)
-            self.assertEqual(report["EVIDENCE_SCHEMA"], "FAIL")
-            self.assertIn(
-                "first AI answer differs from original Codex",
-                " | ".join(report["ERRORS"]),
-            )
-
-    def test_unknown_ai_adviser_tool_type_is_rejected_fail_closed(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            path = root / rows[0]["AI_ADVISER_CODEX_EVENTS"]
-            events = [json.loads(line) for line in path.read_text().splitlines()]
-            events.insert(-1, {
-                "type": "item.started",
-                "item": {"type": "new_future_tool_not_in_blacklist"},
-            })
-            path.write_text("\n".join(json.dumps(x) for x in events) + "\n")
-            report = self._check(rows, root)
-            self.assertEqual(report["EVIDENCE_SCHEMA"], "FAIL")
-            self.assertIn("Codex AI Adviser used tools", " | ".join(report["ERRORS"]))
-
-    def test_no_missing_fcs_or_feature_accepted(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rows = self._fixture(root)
-            dropped = [r for r in rows if r["SCENARIO_ID"] != "FCS-015"]
-            report = self._check(dropped, root)
-            self.assertIn("missing scenario FCS-015", report["ERRORS"])
-            dropped = [r for r in rows if r["FEATURE_ID"] == "FEATURE-CLI"]
-            report = self._check(dropped, root)
-            self.assertIn("missing feature FEATURE-AI", report["ERRORS"])
-
-    def test_canonical_documents_preserve_applicable_ai_mcp_role_evidence(self):
-        fcs = (ROOT / "docs" / "CLI_FEATURE_SCENARIO_RECONCILIATION.md"
-               ).read_text(encoding="utf-8")
-        full = CANONICAL.read_text(encoding="utf-8")
-        plan = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md"
-                ).read_text(encoding="utf-8")
-        for text in (fcs, full, plan):
-            self.assertIn("owner-selected", text.lower())
-        self.assertIn("docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md", full)
-        self.assertIn("Current explicit owner instruction selects the implementer", fcs)
-        self.assertIn("FCS_CLI_ONLY", fcs)
-        self.assertIn("FCS_FULL", fcs)
-        self.assertIn("USER_E2E_EXECUTOR=OWNER_SELECTED_RUNTIME", full)
-        self.assertIn("All **15** Direct workflows", fcs)
-        self.assertIn("RETAINED_AI_MCP_FEATURE_COVERAGE", fcs)
-        self.assertIn("FCS-003/007/008", fcs)
-        self.assertIn("Do not create an external AI configuration adviser/mirror for ordinary CLI workflows", fcs)
-        self.assertIn("AI parity rows", full)
-        self.assertIn("same business goal", plan)
-        self.assertIn("different fresh", plan.lower())
-        self.assertIn("LAB_GO", plan)
-        self.assertIn("NON-DESTRUCTIVE", plan)
+    def test_required_ai_mcp_rows_and_direct_only_rows_have_regressions(self):
+        tests = (ROOT / "tests" / "test-pre-release-exhaustive-gates.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("test_full_e2e_direct_bundle_cases_do_not_require_ai_mirror", tests)
+        self.assertIn("test_full_e2e_rejects_ai_mirror_requirement_for_direct_bundle_case", tests)
+        self.assertIn("test_full_e2e_a016_cannot_waive_ai_mcp_on_required_scenario", tests)
 
 
 class Canonical116E2EInventoryTests(unittest.TestCase):
