@@ -1625,3 +1625,10 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Make the pre-release Full User E2E ledger verifier consume the canonical `RETAINED_AI_MCP_REQUIRED` / `RETAINED_AI_MCP_RESULT` columns and enforce required retained evidence without changing direct-only or applicable-scenario semantics | ACR-3 release verifier | IMPLEMENTED; focused verifier suite PASS | RED: after canonical contract migration, `python3 tests/test-pre-release-exhaustive-gates.py` failed 18/56 because `_validate_full_ledgers` still demanded `AI_REQUIRED`/`AI_RESULT`; also the verifier could not validate a canonical-schema fixture. GREEN: checker now requires and evaluates the explicit retained AI/MCP columns; fixture headers and fail-closed flag tests use canonical names; regression confirms legacy generic headers are rejected with missing-column errors. `python3 tests/test-pre-release-exhaustive-gates.py` PASS 57/57; `git diff --check` PASS. | pending | Actual Full User/FCS evidence, mixed-scenario report reconciliation, exact-candidate full qualification and terminal P0/ACR/SRE remain open; this unit suite does not qualify release. |
+
+
+### Exact-HEAD CI status — `807add581db4ac857bdb3b68a8aec2dcf97077d2`
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Capture the current scenario-ledger verifier batch CI without treating pending or policy-skipped checks as PASS | ACR-3 focused batch CI | IN_PROGRESS; no overall PASS claim | PR run lookup for exact HEAD returned Engineering System `47712509940` SUCCESS; lint `47712509597`, Windows `47712509602`, and macOS `47712509586` IN_PROGRESS; P0 derived bundle synchronization `47712509656` SKIPPED by policy. | `807add581db4ac857bdb3b68a8aec2dcf97077d2` | Recheck at the next bounded status pass; development continues without waiting. `pull_request_target` remains subject to existing BLOCKED_PLATFORM_POLICY disposition. |
