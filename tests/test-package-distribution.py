@@ -161,6 +161,15 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertIn("- 'SHA256SUMS'", trigger_paths)
         self.assertIn("- 'release-manifest.json'", trigger_paths)
 
+    def test_r2_server_consumer_performs_isolated_install_from_test_namespace(self):
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        self.assertIn("Install Server from this TEST namespace into isolated runner state", workflow)
+        self.assertIn('FRP_SERVER_TEST_ROOT="$test_root"', workflow)
+        self.assertIn('"$RUNNER_TEMP/r2-packages/dist/bootstrap-server-online.sh" "$GITHUB_SHA"', workflow)
+        self.assertIn('grep -Fx "SOURCE_HEAD=$GITHUB_SHA" "$version_file"', workflow)
+        self.assertIn("R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_INSTALL=PASS", workflow)
+        self.assertNotIn('bootstrap-server-online.sh" "$GITHUB_SHA" --help', workflow)
+
     def test_download_verifies_tls_manifest_hash_size_and_content(self):
         dest = self.root / "downloaded.bin"
         result = pkg.download_verified(self.base, self.manifest, "dist/client.bin", dest,

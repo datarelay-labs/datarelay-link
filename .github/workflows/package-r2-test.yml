@@ -225,7 +225,7 @@ jobs:
           echo 'R2_TEST_PUBLIC_DOWNLOAD_AND_SHA_SIZE_VERIFY=PASS'
           echo 'R2_STABLE_CHANNEL_WRITE=NOT_RUN'
 
-      - name: Exercise online Server bootstrap against this TEST namespace
+      - name: Install Server from this TEST namespace into isolated runner state
         shell: bash
         env:
           R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
@@ -234,10 +234,27 @@ jobs:
           public_url="${R2_PUBLIC_URL%/}"
           [[ "$public_url" == 'https://download.datarelay.run' ]]
           package_base="$public_url/${{ steps.manifest.outputs.namespace }}"
+          test_root="$RUNNER_TEMP/drlink-server-install-test"
           FRP_SERVER_PACKAGE_BASE_URL="$package_base" \
-            FRP_SERVER_TEST_ROOT="$RUNNER_TEMP/drlink-server-bootstrap-test" \
-            bash "$RUNNER_TEMP/r2-packages/dist/bootstrap-server-online.sh" "$GITHUB_SHA" --help
-          echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_DOWNLOAD=PASS (help only; no installation)'
+          FRP_SERVER_TEST_ROOT="$test_root" \
+          FRP_PUBLIC_IP=203.0.113.10 \
+          FRP_PUBLIC_HOSTNAME= \
+          FRP_DEPLOYMENT_MODE=direct \
+          FRP_CONTROL_PUBLIC_PORT=443 \
+          FRP_CONTROL_LISTEN_PORT=443 \
+          FRP_ALLOCATOR_PUBLIC_PORT=6099 \
+          FRP_ALLOCATOR_LISTEN_PORT=6099 \
+          FRP_PORT_START=6000 \
+          FRP_PORT_END=6098 \
+            bash "$RUNNER_TEMP/r2-packages/dist/bootstrap-server-online.sh" "$GITHUB_SHA" \
+            > "$RUNNER_TEMP/r2-server-install.log" 2>&1
+          version_file="$test_root/etc/drlink/version"
+          test -x "$test_root/usr/local/bin/frps"
+          test -x "$test_root/usr/local/bin/drlink"
+          test -s "$test_root/etc/drlink/config.json"
+          grep -Fx "SOURCE_HEAD=$GITHUB_SHA" "$version_file"
+          grep -Fx 'FRP_VERSION=0.71.0' "$version_file"
+          echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_INSTALL=PASS (isolated runner root)'
 
       - name: Verify the stable channel sentinel remains absent
         shell: bash
