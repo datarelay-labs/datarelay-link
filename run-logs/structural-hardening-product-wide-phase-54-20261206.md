@@ -24,7 +24,7 @@ Changed `_BodySpool` to hold `tempfile.TemporaryFile(mode="w+b")` for large bodi
 - `bash tests/test-orphan-suite-coverage.sh`: PASS (438 top-level + 68 Windows candidates).
 - `git diff --check`: PASS.
 
-The focused case is registered in Fast PR; the complete egress suite is already registered in `tests/run-all.sh`. `bash scripts/build-release-artifacts.sh` exited 0 on source HEAD `9d949039`: native asset provenance, bundles, SHA256SUMS over 1005 files, seven release artifact hashes, SBOM, release manifest provenance, and release governance all passed. The exact-commit closure script and GitHub CI are pending.
+The focused case is registered in Fast PR; the complete egress suite is already registered in `tests/run-all.sh`. `bash scripts/build-release-artifacts.sh` exited 0 on source HEAD `9d949039`: native asset provenance, bundles, SHA256SUMS over 1005 files, seven release artifact hashes, SBOM, release manifest provenance, and release governance all passed. `bash tests/test-change-closure-artifacts.sh` then passed on exact implementation/artifact commit `acd652397ba870cf7b98b2601ab603f71095867c`, covering derived bundle parity, SHA256SUMS parity, manifest provenance, and release artifact ordering. Its `source_head 9d94903 != HEAD acd65239` warning is expected because generated bundles bind to their source commit before the artifact commit. GitHub CI is pending.
 
 ## Exact residual IDs
 
