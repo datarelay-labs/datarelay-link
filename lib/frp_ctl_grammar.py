@@ -111,6 +111,12 @@ def read_only_completion_inventory(role, root=""):
                     (CATALOG.C_AI_RULE, "ai_policy_rules"),
                 )
             }
+            result["inventory"][CATALOG.C_REMOTE_RULE] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM policy_rules WHERE plane = 'remote' ORDER BY name"
+            )]
+            result["inventory"][CATALOG.C_INTERNET_RULE] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM policy_rules WHERE plane = 'internet' ORDER BY name"
+            )]
             result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
@@ -4411,12 +4417,37 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
     matches = [m.rstrip() for m in (matches or []) if m is not None and str(m).strip()]
     if not matches:
         return ""
-    if line.rstrip() == "set ai-access" and line[-1:].isspace():
-        return "\n".join(["<Enter>  Create or configure an AI Access Rule", "<RULE>   Type a new Rule name to create; select an existing Rule to edit"] + [
-            "%s  %s" % (item, {
+    access_rule_titles = {
+        "remote-access": "Remote Access Rule",
+        "internet-access": "Internet Access Rule",
+        "ai-access": "AI Access Rule",
+    }
+    parts = line.rstrip().split()
+    if (len(parts) == 2 and parts[0] == "set" and parts[1] in access_rule_titles
+            and line[-1:].isspace()):
+        resource = parts[1]
+        title = access_rule_titles[resource]
+        if resource == "remote-access":
+            toggle_help = {
+                "enabled": "Global enforcement ON; saved mode and Rules apply",
+                "disabled": "Global enforcement OFF (ALLOW ALL)",
+            }
+        elif resource == "internet-access":
+            toggle_help = {
+                "enabled": "Global enforcement ON; saved WHITELIST Rules apply",
+                "disabled": "Global enforcement OFF (DENY ALL)",
+            }
+        else:
+            toggle_help = {
                 "enabled": "Global enforcement ON; this does not create or enable a Rule",
                 "disabled": "Global enforcement OFF (DENY ALL)",
-            }.get(item, "Edit this AI Access Rule")) for item in matches
+            }
+        return "\n".join([
+            "<Enter>  Create or configure %s" % title,
+            "<RULE>   Type a new Rule name to create; select an existing Rule to edit",
+        ] + [
+            "%s  %s" % (item, toggle_help.get(item, "Edit this %s" % title))
+            for item in matches
         ])
     if line.rstrip() == "unset ai-access" and line[-1:].isspace():
         return "\n".join([
@@ -4520,8 +4551,8 @@ def _inventory(
         CATALOG.C_ACCESS_LIST: list(access_lists or []),
         CATALOG.C_PROFILE: list(service_profiles or []),
     }
-    for kind in (CATALOG.C_OBJECT, CATALOG.C_OBJECT_GROUP,
-                 CATALOG.C_AI_PRINCIPAL, CATALOG.C_AI_RULE):
+    for kind in (CATALOG.C_OBJECT, CATALOG.C_OBJECT_GROUP, CATALOG.C_AI_PRINCIPAL,
+                 CATALOG.C_AI_RULE, CATALOG.C_REMOTE_RULE, CATALOG.C_INTERNET_RULE):
         pools[kind] = list((inventory or {}).get(kind) or [])
     return pools
 
@@ -4615,10 +4646,15 @@ def _catalog_candidates(
         if child_candidates:
             return child_candidates
         return None if root in FALLTHROUGH_ROOTS else []
-    if probe == ["set", "ai-access"]:
-        # Keep the global enforcement tokens visible, along with existing
-        # Rule selectors. The Tab display explains how to type a new name.
-        rules = list((inventory or {}).get(CATALOG.C_AI_RULE) or [])
+    if probe in (["set", "remote-access"], ["set", "internet-access"], ["set", "ai-access"]):
+        # Keep global enforcement tokens visible alongside existing Rule
+        # selectors. The Tab display explains how to type a new name.
+        rule_pool = {
+            "remote-access": CATALOG.C_REMOTE_RULE,
+            "internet-access": CATALOG.C_INTERNET_RULE,
+            "ai-access": CATALOG.C_AI_RULE,
+        }[probe[1]]
+        rules = list((inventory or {}).get(rule_pool) or [])
         candidates = ["enabled", "disabled"] + [
             name for name in rules
             if str(name).casefold() not in {"enabled", "disabled"}

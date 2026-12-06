@@ -1564,6 +1564,9 @@ def domain_help(topic, role):
             "  show remote-access\n"
             "  set remote-access <RULE>\n"
             "  set remote-access enabled|disabled\n"
+            "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
+            "The root enabled|disabled form controls global enforcement; disabled means ALLOW ALL.\n"
+            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test remote-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "managed-services":
@@ -1619,6 +1622,9 @@ def domain_help(topic, role):
             "  show internet-access\n"
             "  set internet-access <RULE>\n"
             "  set internet-access enabled|disabled\n"
+            "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
+            "The root enabled|disabled form controls global enforcement; disabled means DENY ALL.\n"
+            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test internet-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "mcp-server":

@@ -15,7 +15,11 @@ from frp_ctl_grammar import completion_candidates, context_help, format_tab_cand
 
 class AiAccessRuleDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.inventory = {catalog.C_AI_RULE: ["existing-rule", "zeta-rule"]}
+        self.inventory = {
+            catalog.C_AI_RULE: ["existing-rule", "zeta-rule"],
+            catalog.C_REMOTE_RULE: ["remote-existing"],
+            catalog.C_INTERNET_RULE: ["internet-existing"],
+        }
 
     def _complete(self, line, *, trailing=True):
         return completion_candidates(
@@ -51,6 +55,18 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(candidates, ["configuration"])
 
+    def test_remote_and_internet_rule_completion_teaches_selector_vs_global_toggle(self):
+        for resource, rule in (("remote-access", "remote-existing"),
+                               ("internet-access", "internet-existing")):
+            with self.subTest(resource=resource):
+                line = "set %s " % resource
+                candidates = self._complete(line)
+                self.assertIn(rule, candidates)
+                text = format_tab_candidates(line, candidates, "server")
+                self.assertIn("<RULE>", text)
+                self.assertIn("existing Rule to edit", text)
+                self.assertIn("global enforcement", text.lower())
+
     def test_tab_display_teaches_arbitrary_new_name_without_executing_it(self):
         candidates = self._complete("set ai-access ")
         text = format_tab_candidates("set ai-access ", candidates, "server")
@@ -61,15 +77,19 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         self.assertIn("DENY ALL", text)
 
     def test_help_separates_global_and_rule_local_enabled_state(self):
-        for text in (
-            catalog.domain_help("ai-access", "server"),
-            context_help(["set", "ai-access"], "server"),
-            catalog.command_help(catalog.find(["set", "ai-access"])),
-        ):
-            self.assertIn("global enforcement", text.lower())
-            self.assertIn("Rule-local", text)
-            self.assertIn("enabled and disabled", text)
-            self.assertIn("Rule names", text)
+        cases = (
+            (catalog.domain_help("ai-access", "server"), "global enforcement"),
+            (context_help(["set", "ai-access"], "server"), "global enforcement"),
+            (catalog.command_help(catalog.find(["set", "ai-access"])), "global enforcement"),
+            (catalog.domain_help("remote-access", "server"), "ALLOW ALL"),
+            (catalog.domain_help("internet-access", "server"), "DENY ALL"),
+        )
+        for text, consequence in cases:
+            with self.subTest(consequence=consequence):
+                self.assertIn(consequence.lower(), text.lower())
+                self.assertIn("Rule-local", text)
+                self.assertIn("enabled and disabled", text)
+                self.assertIn("Rule names", text)
 
 
 if __name__ == "__main__":
