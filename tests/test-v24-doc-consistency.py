@@ -83,6 +83,12 @@ class DocConsistencyV24(unittest.TestCase):
         self.assertIn("canonical `configurationBundle` mapping", checklist)
         self.assertNotIn("kind: ConfigurationBundle", bundle)
 
+    def test_release_checklist_scopes_retained_ai_mcp_to_applicable_surfaces(self):
+        checklist = (ROOT / "docs" / "RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
+        self.assertIn("retained AI/MCP evidence is required only for the product surfaces specified by the canonical FCS contract", checklist)
+        self.assertIn("Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror", checklist)
+        self.assertNotIn("Every applicable feature/FCS requires 100% Direct-user and AI-assisted persona coverage", checklist)
+
     def test_changelog_target_matches_current_policy_and_agent_menu(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         target = changelog.split("## 2.4.0 — development target", 1)[1].split("## Historical releases", 1)[0]
@@ -108,7 +114,7 @@ class DocConsistencyV24(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "lib"))
         import frp_cli_catalog as catalog
         paths = [ROOT / "README.md", ROOT / "README.ko.md", *(ROOT / "docs").glob("*.md")]
-        obsolete = re.compile(r"\bai-mcp\b|AI MCP Setup|Connect or manage AI service|MCP Bridge settings / diagnostics")
+        obsolete = re.compile(r"(?<!retained-)\bai-mcp\b|AI MCP Setup|Connect or manage AI service|MCP Bridge settings / diagnostics")
         for path in paths:
             text = path.read_text(encoding="utf-8")
             with self.subTest(path=path.name):

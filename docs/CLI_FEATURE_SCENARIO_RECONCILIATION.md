@@ -854,7 +854,7 @@ Every applicable FCS in **FCS_FULL** has a Direct persona-led receipt. Retained 
 
 ~~~text
 FCS-xxx-DIRECT = operator pursues the scenario through public drlink discovery
-FCS-003/007/008-AI-MCP = FCS_FULL only: retain actual Permission, AI Identity/Access, MCP TLS/OAuth behavior and evidence as applicable
+FCS-003/007/008 retained AI/MCP = FCS_FULL only: retain actual Permission, AI Identity/Access, MCP TLS/OAuth behavior and evidence as applicable
 ~~~
 
 For FCS-003/007/008, the retained AI/MCP evidence must cover the applicable non-mutating Permission, AI Access, identity, TLS, and OAuth behavior and authorization boundaries. Mutation-bearing operations remain read-only in this audit. Other FCS rows are Direct-only.
