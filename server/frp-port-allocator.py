@@ -1029,8 +1029,8 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     count = 0
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return 0
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing capacity calculation') from exc
     for path in entries:
         try:
             record = load_json(path)
@@ -1093,8 +1093,8 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     write_failures = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return revoked
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing batch revocation') from exc
     for path in entries:
         try:
             record = load_json(path)

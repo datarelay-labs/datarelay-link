@@ -167,6 +167,28 @@ class BoundedZeroTouchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
             self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, "batch-corrupt")
 
+    def test_ticket_directory_scan_failure_blocks_capacity_and_revocation(self):
+        batch_id, _issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "scan-failure"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-scan-denied",
+        )
+        original_glob = Path.glob
+
+        def fail_bootstrap_scan(path, pattern):
+            if path == self.boot and pattern == "*.json":
+                raise PermissionError("injected ticket directory scan denial")
+            return original_glob(path, pattern)
+
+        with mock.patch.object(Path, "glob", fail_bootstrap_scan):
+            with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+                self.alloc.count_active_unused_bootstrap_tickets(self.boot)
+            with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
+                self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
+
     def test_concurrent_capacity_race(self):
         errors = []
         issued_counts = []
