@@ -359,6 +359,7 @@ python3 tests/test-stable-publication-projection.py
 python3 tests/test-release-manifest-schema.py
 ./scripts/check-release-governance.sh
 ./tests/test-install-txn-rollback.sh
+python3 tests/test-install-txn-state-query.py
 ./tests/test-fresh-install-sandbox-rollback.sh
 python3 tests/test-audit-log.py
 python3 tests/test-audit-tail-validation.py

@@ -77,6 +77,10 @@ LEGACY_CLI_NAMES = (
 )
 
 
+class ServiceStateQueryError(RuntimeError):
+    """The pre-mutation systemd snapshot could not be read reliably."""
+
+
 def legacy_recovery_rels():
     rels = ['etc/systemd/system/%s' % name for name in LEGACY_UNIT_NAMES]
     rels.extend('etc/systemd/system/%s' % name for name in MIGRATION_CREATED_UNITS)
@@ -179,28 +183,35 @@ def _unit_state(unit):
         'active': None,
         'load_state': None,
         'existed': False,
+        'query_errors': [],
     }
     if not _systemctl_executable():
         return state
     try:
         loaded = _run_systemctl_query(['show', '-p', 'LoadState', '--value', unit])
-        if loaded is not None:
+        if loaded is not None and (loaded.stdout or '').strip():
             state['load_state'] = (loaded.stdout or '').strip() or None
             state['existed'] = _unit_existed_from_load(state['load_state'])
+        else:
+            state['query_errors'].append('load_state')
     except (OSError, subprocess.SubprocessError):
-        pass
+        state['query_errors'].append('load_state')
     try:
         enabled = _run_systemctl_query(['is-enabled', unit])
-        if enabled is not None:
+        if enabled is not None and (enabled.stdout or '').strip():
             state['enabled'] = (enabled.stdout or '').strip() or None
+        else:
+            state['query_errors'].append('enabled')
     except (OSError, subprocess.SubprocessError):
-        pass
+        state['query_errors'].append('enabled')
     try:
         active = _run_systemctl_query(['is-active', unit])
-        if active is not None:
+        if active is not None and (active.stdout or '').strip():
             state['active'] = (active.stdout or '').strip() or None
+        else:
+            state['query_errors'].append('active')
     except (OSError, subprocess.SubprocessError):
-        pass
+        state['query_errors'].append('active')
     if not state['existed'] and state.get('enabled') not in (None, 'not-found'):
         # Some systemd versions report is-enabled before LoadState is useful.
         state['existed'] = True
@@ -217,9 +228,28 @@ def capture_service_states(root):
     return {'units': units, 'nginx': nginx, 'skipped': False}
 
 
+def _service_state_query_failures(services):
+    failures = []
+    items = list(services.get('units') or [])
+    if services.get('nginx'):
+        items.append(services['nginx'])
+    for item in items:
+        errors = item.get('query_errors') or []
+        if errors:
+            failures.append('%s (%s)' % (item.get('unit') or 'unknown unit', ', '.join(errors)))
+    return failures
+
+
 def snapshot(root, dest, extra=None):
     root = Path(root)
     dest = Path(dest)
+    service_states = capture_service_states(root)
+    if not service_states.get('skipped'):
+        failures = _service_state_query_failures(service_states)
+        if failures:
+            raise ServiceStateQueryError(
+                'cannot capture pre-install service state: ' + '; '.join(failures)
+            )
     files_dir = dest / 'files'
     files_dir.mkdir(parents=True, exist_ok=True)
     present = []
@@ -236,7 +266,6 @@ def snapshot(root, dest, extra=None):
             present.append({'path': rel, 'mode': _mode(src)})
         else:
             absent.append(rel)
-    service_states = capture_service_states(root)
     meta = {
         'present': present,
         'absent': absent,
@@ -317,12 +346,18 @@ def _restore_active(unit, item):
         # reset-failed clears leftover NAMESPACE/start failures; ignore not-found.
         _systemctl(['reset-failed', unit], timeout=30)
         current = _unit_state(unit)
+        if current.get('query_errors'):
+            return False
         if current.get('active') != 'active':
             return True
         if not _systemctl(['stop', unit], timeout=60):
             current = _unit_state(unit)
+            if current.get('query_errors'):
+                return False
             return current.get('active') != 'active'
         current = _unit_state(unit)
+        if current.get('query_errors'):
+            return False
         return current.get('active') != 'active'
     if active == 'active':
         return _systemctl(['restart', unit], timeout=60)
@@ -330,6 +365,8 @@ def _restore_active(unit, item):
         if not _systemctl(['stop', unit], timeout=60):
             return False
         current = _unit_state(unit)
+        if current.get('query_errors'):
+            return False
         return current.get('active') != 'active'
     return True
 
@@ -343,6 +380,18 @@ def apply_service_states(meta, skip=False):
         return True
     if not _systemctl_executable():
         return True
+    # Do not mutate services when their current state cannot be observed.
+    # Later verification must not confuse a query failure with an absent unit.
+    items = list(services.get('units') or [])
+    if services.get('nginx'):
+        items.append(services['nginx'])
+    for item in items:
+        unit = str(item.get('unit') or '')
+        if not unit:
+            continue
+        current = _unit_state(unit)
+        if current.get('query_errors'):
+            return False
     if not _systemctl(['daemon-reload'], timeout=30):
         return False
     for item in services.get('units') or []:
@@ -377,6 +426,8 @@ def verify_service_states(meta, skip=False):
         if not unit:
             continue
         current = _unit_state(unit)
+        if current.get('query_errors'):
+            return False
         if not _unit_existed(item):
             if current.get('active') == 'active':
                 return False
@@ -389,6 +440,11 @@ def verify_service_states(meta, skip=False):
         if expected_active == 'active' and current.get('active') != 'active':
             return False
         if expected_active in ('inactive', 'failed') and current.get('active') == 'active':
+            return False
+    nginx = services.get('nginx') or {}
+    if nginx:
+        current = _unit_state('nginx.service')
+        if current.get('query_errors'):
             return False
     return True
 
@@ -405,7 +461,11 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     if args.action == 'snapshot':
-        snapshot(args.root, args.dest)
+        try:
+            snapshot(args.root, args.dest)
+        except ServiceStateQueryError as exc:
+            sys.stderr.write('ERROR: %s\n' % exc)
+            return 1
         return 0
     meta = restore(args.root, args.dest)
     if meta is None:

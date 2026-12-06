@@ -79,6 +79,7 @@ python3 tests/test-mcp-owner-default-access.py
 python3 tests/test-client-installer-url-hostname.py
 python3 tests/test-server-online-bootstrap.py
 python3 tests/test-package-distribution.py
+python3 tests/test-install-txn-state-query.py
 python3 tests/test-zero-touch-entry-fields.py
 python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
