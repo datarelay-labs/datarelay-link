@@ -154,6 +154,9 @@ ln -sfn "$ALLOC_ROOT/server_token" "$LIVE_TREE/etc/frp/server_token"
 
 issue_ticket() {
   local note="$1"
+  for state_dir in "$LIVE_TREE/var/lib/drlink/enrollments" "$LIVE_TREE/var/lib/drlink/bootstrap"; do
+    [[ -d "$state_dir" && ! -L "$state_dir" ]] || fail "protected test state directory is not a real directory"
+  done
   FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-create-client" \
     --one-line --ssh --ssh-port "$SSH_PROBE_PORT" --note "$note"
 }
