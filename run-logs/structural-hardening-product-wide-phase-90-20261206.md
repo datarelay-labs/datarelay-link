@@ -12,6 +12,7 @@ Phase source base: `946156e07bca0fb3553bf868f70ada5ca2097774`.
 
 ### RED / GREEN and local receipts
 
+- Baseline RED reproduction: the shell generated from `946156e0` ignored `FRP_MACOS_RUNTIME_URL` and passed the pinned GitHub URL to curl (`BASELINE_RED_REPRODUCTION=PASS`).
 - Regression covers TEST URL selection, `--max-redirs 0`, and rejection of HTTP, a foreign host, query strings, and a non-TEST path before curl.
 - Focused regression: `python3 tests/test-zero-touch-entry-fields.py EntryFields.test_macos_runtime_test_override_is_exact_and_no_redirect` — PASS.
 - Full affected suite with authorized localhost fixtures: `python3 tests/test-zero-touch-entry-fields.py` — PASS, 10 tests run, 9 passed, 1 native Apple Silicon test skipped on this Linux x86_64 host. The test reports `LOOPBACK_LINUX_PWSH=PASS`.
@@ -22,7 +23,9 @@ Phase source base: `946156e07bca0fb3553bf868f70ada5ca2097774`.
 
 At prior artifact HEAD `946156e07bca0fb3553bf868f70ada5ca2097774`, Engineering System run `47674355939` and macOS client run `47674355656` succeeded; P0 run `47674355679` was skipped by repository policy. Lint `47674355633`, Windows `47674355693`, and R2 TEST push run `47674345673` were still in progress at the last query. These are prior-HEAD receipts and do not qualify this phase. The new source/artifact candidate requires exact-HEAD CI and a fresh live TEST namespace run.
 
-Implementation commit `d5cf56c9fb09af473521b2572a04b9691ca39e5c` was pushed to PR #339. Its exact-head lint `47675371348`, Windows `47675371337`, macOS `47675371340`, and R2 TEST run `47675362635` were queued/in progress at the last query. Engineering System `47675371644` succeeded and P0 `47675371365` was skipped by repository policy. `scripts/build-release-artifacts.sh` passed against exact source `d5cf56c9`, rebuilding generated client/server bootstrap bundles and integrity metadata; the derived artifact refresh is being committed separately. No exact-head result is inferred from prior runs.
+Implementation commit `d5cf56c9fb09af473521b2572a04b9691ca39e5c` was pushed to PR #339. Its exact-head lint `47675371348`, Windows `47675371337`, macOS `47675371340`, and R2 TEST run `47675362635` were queued/in progress at the last query. Engineering System `47675371644` succeeded and P0 `47675371365` was skipped by repository policy. `scripts/build-release-artifacts.sh` passed against exact source `d5cf56c9`, rebuilding generated client/server bootstrap bundles and integrity metadata. No exact-head result is inferred from prior runs.
+
+Artifact refresh `422c65266118d37e68d0bd7c104f59ac1acab700` is pushed. Its artifact-closure suite passes bundle parity, SHA256SUMS parity, release-manifest provenance, artifact ordering, and derived integrity; the only output warning is that the immutable bundles were stamped with source `d5cf56c9` and artifact-only HEAD is `422c6526`. At exact HEAD `422c6526`, Engineering System `47675689341` succeeded, P0 `47675688860` was skipped by repository policy, and lint `47675688921`, Windows `47675689133`, macOS `47675688966`, and live R2 TEST run `47675679363` were still in progress.
 
 `bash tests/test-change-closure-artifacts.sh` was invoked before the separate artifact refresh commit and returned `FAIL DERIVED_BUNDLE_STALE` at source-only HEAD `d5cf56c9`; this is the expected intermediate state because generated bundle files are not part of the source commit. Re-run after the derived artifact commit; no closure PASS is claimed here.
 
