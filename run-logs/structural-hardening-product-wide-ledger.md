@@ -1025,3 +1025,22 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 - N-002 full exception-handler disposition, N-003 full independent A1–A15/MHJ audit, N-006 current-head review, and all 244 baseline behavioral proof rows remain OPEN/PARTIAL. This egress spool correction is a narrow sample disposition only.
 - MHJ-0..5 native/remote/transport/four-client residuals; HSI-0..4 owner-authenticated app acceptance; PKG-0..5 terminal package acceptance; P-1/P-4; H-1/H-2/H-5; exact-head F-012 3-OS receipts; final current-head full non-Docker suite, retro replay, terminal retirement/restore/package hashes and final exact-head gate remain outstanding.
 - Authenticated ChatGPT/Claude E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No production action, live config, stable publication, permission change, merge/release, or frozen-candidate mutation occurred.
+
+## Phase 55 — make egress effective-snapshot chmod failure observable (2026-12-06)
+
+- N-002 sample review found `server/frp-egress-gateway.py::_write_effective_config` silently ignored failure to apply mode `0600` to its runtime status snapshot. The snapshot contains status/path metadata, not credentials. Stopping gateway traffic for a diagnostics-file chmod error would be disproportionate, but silence falsely suggested the intended mode was applied.
+- RED: `EgressPolicyTests.test_effective_snapshot_chmod_failure_is_reported_without_secrets` injected `PermissionError`; before the fix, the file was written and no diagnostic appeared.
+- Root fix/disposition: emit the exception type and concise permission-failure diagnostic, do not log snapshot data, and continue serving traffic. This is an explicit narrow disposition for this handler only; it does not close the N-002 exception inventory.
+- GREEN on source commit `296c939c177b4b22839bd18b67b013f111c67a60`: focused regression PASS 1/1; `python3 tests/test-egress-control.py` PASS 111/111 in 94.293s using isolated loopback fixtures (fixture socket ResourceWarnings, zero failures); py_compile PASS; orphan coverage PASS (438 top-level + 68 Windows candidates); structure lint PASS S1–S7=0; `git diff --check` PASS. `bash scripts/build-release-artifacts.sh` PASS at source HEAD 296c939c (1005-file checksums, 7 release artifact hashes, SBOM, provenance and release governance).
+- Phase details: `run-logs/structural-hardening-product-wide-phase-55-20261206.md`.
+
+### Exact residual IDs after Phase 55
+
+- `N-002` full exception-handler inventory/dispositions remains OPEN; `N-003` independent A1–A15/MHJ re-audit, `N-006` current-head review, and all 244 baseline behavioral proof rows/formal closure remain OPEN/PARTIAL. The prior baseline inventory was not altered.
+- `F-014` remains PARTIAL (sweeper/consume crash race, persistent counter crash consistency, capacity characterization and final independent/exact-head qualification).
+- `MHJ-0..5` remain OPEN/PARTIAL (native Windows/macOS/remote Agent, PTY/ConPTY, real transport disconnect/restart and four-client acceptance).
+- `HSI-0..4` remain PARTIAL/OPEN (owner-authenticated application cookie/origin/redirect/WebSocket acceptance and final exact-head review).
+- `PKG-0..5` remain PARTIAL/OPEN (exhaustive consumer/install/update/rollback acceptance, cross-platform live TEST receipts and package-download dependency disposition); stable/official publication remains NOT_RUN.
+- `P-1/P-4`, `H-1/H-2/H-5`, final-head non-Docker suite, retro replay, retirement/restore/package hashes and final exact-head gate remain outstanding. Authenticated ChatGPT/Claude E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`.
+- Exact-head GitHub CI must be refreshed after this source/artifact/evidence batch; no final-gate claim is made.
+- Artifact closure harness safety: its first attempt stopped before assertions when `git worktree add` targeted shared metadata at `/home/aella/datarelay-link-dev/.git/worktrees/repo`; no external metadata changed. Updated `tests/test-change-closure-artifacts.sh` to use a temporary no-hardlinks clone under its own `/tmp` directory, keeping exact-HEAD artifact checks isolated from another checkout's shared Git metadata. Exact committed closure receipt follows in the closure commit.
