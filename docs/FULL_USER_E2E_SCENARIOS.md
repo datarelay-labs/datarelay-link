@@ -2568,7 +2568,7 @@ Prove:
 - reinstall creates or restores the correct authoritative state;
 - real User E2E traffic is revalidated after recovery.
 
-## A-016 — AI workflow and CLI traceability audit — MANDATORY
+## A-016 — Retained AI/MCP workflow and CLI traceability audit — MANDATORY
 
 At the end of FULL_USER_E2E, produce a machine-readable or clearly auditable mapping:
 
@@ -2598,14 +2598,13 @@ Separately map every canonical CLI/AI Master scenario relevant to the current ca
 - UDP rejection;
 - Internet Access Managed Host source and invalid Managed Host destination;
 - AI Identity/AI Access;
-- AI one-shot;
 - missing dependency;
 - Server and Agent ConfigurationBundle;
-- cross-context AI request;
+- cross-context request through retained Native MCP/AI Access, where applicable;
 - final-Resource Bundle failure;
 - idempotent reapply;
 - test A/apply B;
-- Export -> AI -> Reapply;
+- direct export, edit, test, diff, apply, and reapply;
 - referenced Object deletion;
 - last Rule semantics;
 - runtime activation rollback;

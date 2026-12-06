@@ -47,6 +47,16 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("real AI Identity, AI Access, MCP-client, OAuth", source)
         self.assertIn("AI/MCP user workflow is applicable", source)
 
+    def test_a016_maps_retained_ai_mcp_and_direct_bundle_scenarios(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        section=source.split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertIn("Retained AI/MCP workflow", section)
+        self.assertIn("AI Identity/AI Access", section)
+        self.assertIn("retained Native MCP/AI Access", section)
+        self.assertIn("direct export, edit, test, diff, apply, and reapply", section)
+        self.assertNotIn("AI one-shot", section)
+        self.assertNotIn("Export -> AI -> Reapply", section)
+
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()
         self.assertEqual(CLI.read_text(encoding="utf-8"),m.render())

@@ -150,8 +150,9 @@ def patch_section(sid: str, text: str) -> str:
         )
         text = text.replace(", certificate lifecycle state is coherent", "")
     elif sid == "A-016":
-        text = text.replace("## A-016 — AI workflow and CLI traceability audit",
-                            "## A-016 — Direct CLI workflow and traceability audit")
+        text = re.sub(r"^## A-016 — .*? — MANDATORY$",
+                      "## A-016 — Direct CLI workflow and traceability audit — MANDATORY",
+                      text, count=1, flags=re.M)
         text = text.replace("At the end of FULL_USER_E2E", "At the end of CLI_ONLY_E2E")
         text = text.replace("Every applicable runtime-discovered/reconciled public command and behavior-changing variant", "Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference)")
         text = re.sub(r"(?m)^-> AI_ASSISTED_RESULT/EVIDENCE\n", "", text)
@@ -159,7 +160,7 @@ def patch_section(sid: str, text: str) -> str:
             " and one AI-assisted use-case record unless an explicit permitted AI_NOT_APPLICABLE reason is retained",
             ""
         )
-        text = re.sub(r"(?m)^- (?:AI Identity/AI Access|AI one-shot|cross-context AI request|Export -> AI -> Reapply);\n", "", text)
+        text = re.sub(r"(?m)^- (?:AI Identity/AI Access|AI one-shot|cross-context (?:AI request|request through retained Native MCP/AI Access, where applicable)|Export -> AI -> Reapply);\n", "", text)
     elif sid == "S-024":
         text = text.replace("and/or AI assistance grounded in user-visible output", "grounded in user-visible output")
     elif sid == "C-015":
