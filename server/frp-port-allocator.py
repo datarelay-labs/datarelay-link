@@ -2044,11 +2044,7 @@ class Allocator:
         self._entry_rate_sources = {}
         self.cfg = {}
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
-        self.enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(self.enrollments_dir), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
     def _config_mtime_ns(self):

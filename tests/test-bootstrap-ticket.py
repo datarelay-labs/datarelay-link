@@ -1372,6 +1372,37 @@ def test_secret_directory_mode_failure_blocks_use():
                 os.fchmod = original_fchmod
 
 
+def test_allocator_startup_enforces_private_enrollment_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        enrollments = root / 'enrollments'
+        enrollments.mkdir(mode=0o755)
+        os.chmod(enrollments, 0o755)
+        registry = root / 'registry.json'
+        token = root / 'server_token'
+        token.write_text('fixture-token\n', encoding='utf-8')
+        cfg_path = root / 'config.json'
+        cfg = {
+            'registry_file': str(registry),
+            'enrollments_dir': str(enrollments),
+            'bootstrap_dir': str(root / 'bootstrap'),
+            'token_file': str(token),
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        MOD.atomic_write_json(registry, MOD.empty_registry())
+        original_chmod = os.chmod
+        os.chmod = lambda *_args, **_kwargs: None
+        try:
+            allocator = MOD.Allocator(str(cfg_path))
+            actual = stat.S_IMODE(enrollments.stat().st_mode)
+            if actual != 0o700:
+                fail('allocator startup left enrollment directory insufficiently private', oct(actual))
+                return
+            pass_('ALLOCATOR_STARTUP_ENFORCES_PRIVATE_ENROLLMENT_DIRECTORY')
+        finally:
+            os.chmod = original_chmod
+
+
 def test_secret_directory_symlink_is_rejected_without_changing_target():
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / 'outside'
@@ -1510,6 +1541,7 @@ def main():
     test_issue_hashed_and_entropy()
     test_unreadable_configured_wrap_token_fails_closed()
     test_secret_directory_mode_failure_blocks_use()
+    test_allocator_startup_enforces_private_enrollment_directory()
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
