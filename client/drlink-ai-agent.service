@@ -5,6 +5,7 @@ After=network-online.target drlink-client.service
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client
 Type=simple
 # Production Managed Host executor: claims AI jobs with enrolled management
 # identity and executes them on this host only. Never set DRLINK_AI_TEST_* here.

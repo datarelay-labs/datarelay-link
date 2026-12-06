@@ -382,6 +382,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_frpc_supervisor.py
 Restart=always
 RestartSec=5

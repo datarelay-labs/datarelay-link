@@ -4,6 +4,7 @@ After=network-online.target drlink-client.service
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client
 Type=simple
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_agent_lifecycle.py worker
 Restart=always

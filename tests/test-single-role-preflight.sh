@@ -117,9 +117,55 @@ assert "frp_host_role_lock_path" in client
 assert "flock -n \"$lock_fd\"" in client_upgrade
 sys.path.insert(0, str(root / "lib"))
 from frp_doctor import Paths, detect_role
+# The service-start guard refuses conflicting or corrupt role state.
+for fixture in (sys.argv[7], sys.argv[8]):
+    for expected_role in ("server", "client"):
+        result = subprocess.run(
+            [sys.executable, str(root / "lib/frp_doctor.py"), "--root", fixture,
+             "--require-role", expected_role], capture_output=True, text=True,
+        )
+        assert result.returncode != 0 and "requires single" in result.stderr, (
+            fixture, expected_role, result.returncode, result.stderr,
+        )
 from frp_support_bundle import BundleBuilder
 from frp_cli_catalog import role_parts
 expected = ("partial_server", "partial_client", "conflict", "unknown")
+with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
+    base = Path(temp)
+    server_root = base / "server"
+    for relative, content in (
+        ("etc/drlink/config.json", "{}\n"),
+        ("etc/frp/server_token", "token\n"),
+        ("var/lib/drlink/registry.json", "{}\n"),
+        ("etc/systemd/system/drlink-server.service", "[Service]\n"),
+    ):
+        target = server_root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    client_root = base / "client"
+    for relative, content in (
+        ("etc/frp/client-state.json", '{"schema_version":1}\n'),
+        ("etc/frp/frpc.toml", "serverAddr = '127.0.0.1'\n"),
+        ("etc/frp/client-identity.key", "fixture\n"),
+        ("etc/systemd/system/drlink-client.service", "[Service]\n"),
+        ("usr/local/bin/frpc", "fixture\n"),
+    ):
+        target = client_root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    for role, fixture in (("server", server_root), ("client", client_root)):
+        result = subprocess.run(
+            [sys.executable, str(root / "lib/frp_doctor.py"), "--root", str(fixture),
+             "--require-role", role], capture_output=True, text=True,
+        )
+        assert result.returncode == 0, (role, result.returncode, result.stderr)
+    for role in ("server", "client"):
+        units = sorted((root / role).glob("drlink-*.service"))
+        assert units, role
+        for unit in units:
+            assert "--require-role %s" % role in unit.read_text(encoding="utf-8"), unit
+    fallback = (root / "install-client.sh").read_text(encoding="utf-8")
+    assert "ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client" in fallback
 assert role_parts("partial_server") == (False, True)
 assert role_parts("partial_client") == (True, False)
 assert role_parts("conflict") == (False, False)

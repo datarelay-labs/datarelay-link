@@ -4315,6 +4315,8 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Read-only Data Relay Link doctor')
     parser.add_argument('--root', default='', help='test-root prefix; empty for live paths')
+    parser.add_argument('--require-role', choices=('server', 'client'), default='',
+                        help='read-only service-start preflight for the required host role')
     parser.add_argument('--facts', default='', help='JSON facts from the shell wrapper')
     parser.add_argument('--format', choices=('human', 'json'), default='human')
     parser.add_argument('--verbose', action='store_true')
@@ -4324,6 +4326,20 @@ def main(argv=None):
     parser.add_argument('--pinned-frp', default=PINNED_FRP_DEFAULT)
     parser.add_argument('--scope', choices=PUBLIC_DIAGNOSTIC_SCOPES, default='')
     args = parser.parse_args(argv)
+
+    if args.require_role:
+        try:
+            actual_role = detect_role(Paths(args.root)).get('role') or 'unknown'
+        except Exception as exc:
+            sys.stderr.write('ERROR: service role preflight failed; refusing startup: %s\n' % redact(str(exc)))
+            return 1
+        if actual_role != args.require_role:
+            sys.stderr.write(
+                'ERROR: service requires single %s role; detected %s. Refusing startup.\n'
+                % (args.require_role, actual_role)
+            )
+            return 1
+        return 0
 
     facts = {}
     if args.facts:
