@@ -1192,7 +1192,7 @@ pass "DUAL_ROLE_SERVER_UNINSTALL_PRESERVES_CLIENT_CLI"
 # ---------------------------------------------------------------------------
 # Client installer re-run
 # ---------------------------------------------------------------------------
-unset FRP_UNINSTALL_TEST_ROOT FRP_ROLE_TEST_ROOT
+unset FRP_SERVER_TEST_ROOT FRP_UNINSTALL_TEST_ROOT FRP_ROLE_TEST_ROOT
 export FRP_CLIENT_SOURCED=1
 # shellcheck source=../install-client.sh
 . "$ROOT/install-client.sh"
