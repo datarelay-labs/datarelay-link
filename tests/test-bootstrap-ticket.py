@@ -1373,10 +1373,43 @@ def test_secret_directory_mode_failure_blocks_use():
                 os.chmod = original_chmod
 
 
+def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
+    env = Env()
+    original_chmod = os.chmod
+
+    def fail_enrollment_chmod(path, mode):
+        if Path(path) == env.enrollments:
+            raise PermissionError('injected batch enrollment chmod failure')
+        return original_chmod(path, mode)
+
+    os.chmod = fail_enrollment_chmod
+    try:
+        try:
+            MOD.issue_bootstrap_ticket_batch(
+                env.enrollments,
+                env.allocator.bootstrap_dir,
+                [{'services': env.ssh_services()}],
+                600,
+                cfg=json.loads(env.cfg.read_text(encoding='utf-8')),
+                entry_platform='linux',
+            )
+        except PermissionError:
+            if list(env.enrollments.glob('*.json')) or list(env.allocator.bootstrap_dir.glob('*.json')):
+                fail('batch issuance left credentials after mode failure')
+                return
+            pass_('BATCH_TICKET_ISSUE_BLOCKS_INSECURE_ENROLLMENT_DIRECTORY')
+        else:
+            fail('batch issuance accepted insecure enrollment directory')
+    finally:
+        os.chmod = original_chmod
+        env.cleanup()
+
+
 def main():
     test_issue_hashed_and_entropy()
     test_unreadable_configured_wrap_token_fails_closed()
     test_secret_directory_mode_failure_blocks_use()
+    test_batch_ticket_issue_blocks_insecure_enrollment_directory()
     test_wrap_without_optional_cryptography()
     test_obsolete_unwrapped_ticket_is_rejected()
     test_compact_collision_does_not_overwrite()

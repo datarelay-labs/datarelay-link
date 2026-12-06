@@ -1476,10 +1476,7 @@ def issue_bootstrap_ticket_batch(
     batch_id = str(batch_id or secrets.token_hex(8))
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
