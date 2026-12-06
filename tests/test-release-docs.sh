@@ -34,6 +34,19 @@ pass "README_VERSION"
 [[ -f docs/RELEASE_VALIDATION.md ]] || fail "docs/RELEASE_VALIDATION.md missing"
 pass "RELEASE_DOCS_PRESENT"
 
+# Keep the package guide bound to the actual TEST workflow effects: Linux
+# installs the downloaded Server package under an isolated root, while the
+# Windows/macOS client bootstrap checks are help-only and are not install proof.
+grep -qF 'installs the Server package there' docs/PACKAGE_DISTRIBUTION.md \
+  || fail "R2 package docs omit the isolated Server installation"
+grep -qF 'Full Agent install, upgrade, rollback and native client lifecycle acceptance remain tracked requirements.' \
+  docs/PACKAGE_DISTRIBUTION.md || fail "R2 package docs overstate Agent lifecycle coverage"
+grep -qF 'FRP_SERVER_TEST_ROOT="$test_root"' .github/workflows/package-r2-test.yml \
+  || fail "R2 workflow no longer isolates Server installation state"
+grep -qF 'test -x "$test_root/usr/local/bin/frps"' .github/workflows/package-r2-test.yml \
+  || fail "R2 workflow does not verify the installed Server binary"
+pass "R2_WORKFLOW_DOCS_MATCH_ISOLATED_SERVER_INSTALL"
+
 for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md; do
   for cmd in \
     'set server public-hostname <FQDN>' \
