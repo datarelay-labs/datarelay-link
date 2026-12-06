@@ -43,7 +43,12 @@ payload = {
     "services": {"aabbccdd0011": ["ssh"]},
     "local_services": [],
     "groups": ["Office", "Example"],
-    "inventory": {"ai-access-rules": ["existing-rule"]},
+    "inventory": {
+        "ai-access-rules": ["existing-rule"],
+        "remote-access-rules": ["remote-existing"],
+        "internet-access-rules": ["internet-existing"],
+        "configuration-revisions": ["14", "13", "12"],
+    },
 }
 env["FRP_CTL_GRAMMAR_PAYLOAD"] = json.dumps(payload)
 
@@ -218,6 +223,33 @@ for expected in (
 if "STUB_FRPCTL" in observed:
     raise SystemExit("AI Access Tab dispatched a mutation")
 print("PTY_AI_ACCESS_RULE_DISCOVERY=PASS")
+
+# Rule deletion completion must distinguish one Rule from the bulk reset.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"unset remote-access \t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in ("remote-existing", "Delete only this Remote Access Rule", "policy",
+                 "DANGER: reset ALL Remote Access rules and policy"):
+    if expected not in observed:
+        raise SystemExit("Remote Access deletion discovery missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("Remote Access deletion Tab dispatched a mutation")
+print("PTY_ACCESS_RULE_DELETE_SCOPE=PASS")
+
+# Server revision diff and Agent configuration Bundle diff remain discoverable.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"system diff \t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in ("configuration", "14", "Use two revision IDs"):
+    if expected not in observed:
+        raise SystemExit("Server revision diff discovery missing %r: %s" % (expected, observed))
+print("PTY_SYSTEM_REVISION_DIFF_DISCOVERY=PASS")
 
 try:
     os.write(master, b"\x04")
