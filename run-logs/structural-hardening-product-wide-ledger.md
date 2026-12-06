@@ -1275,3 +1275,5 @@ See `run-logs/structural-hardening-product-wide-phase-81-20261206.md`.
 See `run-logs/structural-hardening-product-wide-phase-82-20261206.md`.
 
 Artifact follow-up receipt: generation at source `5186fc895332a92f4e48d683bf1c70456f5fdb7a` passed, but first `tests/test-change-closure-artifacts.sh` at evidence commit `d06a9194` passed `DERIVED_BUNDLE_PARITY` then correctly failed `SHA256SUMS_STALE`, because the newly created Phase 82 report was untracked during artifact enumeration. The report is now tracked; rebuild artifacts after this evidence commit and rerun closure. No checksum exception is granted.
+
+GREEN: after tracking all Phase 82 evidence and rebuilding, `tests/test-change-closure-artifacts.sh` at `bd9e7f1460fbbed3ff051ad8f8953912e7ef335c` passed `DERIVED_BUNDLE_PARITY`, `SHA256SUMS_PARITY`, `RELEASE_MANIFEST_PROVENANCE`, `RELEASE_ARTIFACT_ORDERING` and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. The checker reported the expected embedded source `d811df7ed3567d356f27872901ce63e92a92263a` differs from artifact-only HEAD `bd9e7f14`; no integrity failure resulted. The ledger update itself must be included in the next artifact refresh and closure run.
