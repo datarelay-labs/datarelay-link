@@ -18,7 +18,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 bootstrap_record_id() {
-  python3 - "$1" "$TREE/var/lib/drlink/bootstrap" "${ALLOC_ROOT:-/nonexistent}/bootstrap" <<'PYID'
+  python3 - "$1" "$TREE/var/lib/drlink/bootstrap" "${LIVE_BOOTSTRAP:-${ALLOC_ROOT:-/nonexistent}/bootstrap}" <<'PYID'
 import hashlib,json,sys
 from pathlib import Path
 digest=hashlib.sha256(sys.argv[1].encode()).hexdigest()
@@ -594,18 +594,23 @@ pass "USED_MANUAL_CODE_REJECTED_BEFORE_SERVICE_WIZARD"
 ALLOC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 LISTEN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 ALLOC_ROOT="$WORKDIR/allocator"
-mkdir -p "$ALLOC_ROOT/enrollments" "$ALLOC_ROOT/bootstrap"
+LIVE_TREE="$WORKDIR/live-server"
+LIVE_ENROLLMENTS="$LIVE_TREE/var/lib/drlink/enrollments"
+LIVE_BOOTSTRAP="$LIVE_TREE/var/lib/drlink/bootstrap"
+LIVE_REGISTRY="$LIVE_TREE/var/lib/drlink/registry.json"
+mkdir -p "$LIVE_TREE/etc/drlink" "$LIVE_ENROLLMENTS" "$LIVE_BOOTSTRAP" "$LIVE_TREE/etc/frp"
 python3 "$ROOT/lib/frp_pki.py" ensure --pki-dir "$ALLOC_ROOT/pki" --public-host 127.0.0.1 >/dev/null
 LIVE_CA_FP="$(python3 "$ROOT/lib/frp_pki.py" fingerprint --cert "$ALLOC_ROOT/pki/ca.crt")"
-python3 - "$ALLOC_ROOT" "$ALLOC_PORT" <<'PY'
+python3 - "$ALLOC_ROOT" "$ALLOC_PORT" "$LIVE_TREE" <<'PY'
 import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 port = int(sys.argv[2])
+live_tree = Path(sys.argv[3])
 pki = root / 'pki'
 (root / 'server_token').write_text('test-enroll-token-do-not-use\n')
 (root / 'server_token').chmod(0o600)
-(root / 'registry.json').write_text(json.dumps({
+(live_tree / 'var/lib/drlink/registry.json').write_text(json.dumps({
     'schema_version': 2, 'reserved': [], 'clients': {},
 }, indent=2) + '\n')
 (root / 'config.json').write_text(json.dumps({
@@ -622,9 +627,9 @@ pki = root / 'pki'
     'tls_ca_cert': str(pki / 'ca.crt'),
     'tls_server_cert': str(pki / 'server.crt'),
     'tls_server_key': str(pki / 'server.key'),
-    'registry_file': str(root / 'registry.json'),
-    'enrollments_dir': str(root / 'enrollments'),
-    'bootstrap_dir': str(root / 'bootstrap'),
+    'registry_file': str(live_tree / 'var/lib/drlink/registry.json'),
+    'enrollments_dir': str(live_tree / 'var/lib/drlink/enrollments'),
+    'bootstrap_dir': str(live_tree / 'var/lib/drlink/bootstrap'),
     'token_file': str(root / 'server_token'),
     'control_plane_root': str(root),
     'client_installer_url': 'https://example.test/bootstrap-client.sh',
@@ -639,7 +644,7 @@ start_allocator "$ALLOC_ROOT/config.json"
 # consumed. This exercises the real client helper + allocator HTTPS endpoint.
 PREFLIGHT_ID="feedfacecafebeef"
 PREFLIGHT_SECRET="manual-preflight-secret-feedface"
-python3 - "$ALLOC_ROOT/enrollments/$PREFLIGHT_ID.json" "$PREFLIGHT_ID" "$PREFLIGHT_SECRET" <<'PY'
+python3 - "$LIVE_ENROLLMENTS/$PREFLIGHT_ID.json" "$PREFLIGHT_ID" "$PREFLIGHT_SECRET" <<'PY'
 import json, sys, time
 from pathlib import Path
 path=Path(sys.argv[1])
@@ -665,7 +670,7 @@ set -euo pipefail
 frp_enrollment_preflight "$ALLOC_URL" "$PREFLIGHT_ID" "$PREFLIGHT_SECRET" "manual-preflight-live"
 ' >"$WORKDIR/preflight-fresh.out" 2>"$WORKDIR/preflight-fresh.err" \
   || { cat "$WORKDIR/preflight-fresh.err" >&2; fail "fresh manual preflight"; }
-python3 - "$ALLOC_ROOT/enrollments/$PREFLIGHT_ID.json" <<'PY'
+python3 - "$LIVE_ENROLLMENTS/$PREFLIGHT_ID.json" <<'PY'
 import json, sys
 d=json.load(open(sys.argv[1]))
 assert d.get('used_at') in (None, ''), d
@@ -673,7 +678,7 @@ assert d.get('bound_machine_id') in (None, ''), d
 PY
 pass "MANUAL_PREFLIGHT_FRESH_READ_ONLY"
 
-python3 - "$ALLOC_ROOT/enrollments/$PREFLIGHT_ID.json" <<'PY'
+python3 - "$LIVE_ENROLLMENTS/$PREFLIGHT_ID.json" <<'PY'
 import json, sys
 from datetime import datetime, timezone
 p=sys.argv[1]
@@ -705,8 +710,6 @@ start_listener "$LISTEN_PORT"
 SSH_USER="$(id -un)"
 
 # Point create-client at the live allocator tree.
-LIVE_TREE="$WORKDIR/live-server"
-mkdir -p "$LIVE_TREE/etc/drlink" "$LIVE_TREE/var/lib/drlink" "$LIVE_TREE/etc/frp"
 cp -a "$ALLOC_ROOT/pki" "$LIVE_TREE/etc/drlink/pki"
 python3 - "$LIVE_TREE" "$ALLOC_PORT" "$LIVE_CA_FP" <<'PY'
 import json, sys
@@ -731,9 +734,6 @@ port = int(sys.argv[2])
     'control_plane_root': str(tree),
 }, indent=2) + '\n')
 PY
-ln -sfn "$ALLOC_ROOT/enrollments" "$LIVE_TREE/var/lib/drlink/enrollments"
-ln -sfn "$ALLOC_ROOT/bootstrap" "$LIVE_TREE/var/lib/drlink/bootstrap"
-ln -sfn "$ALLOC_ROOT/registry.json" "$LIVE_TREE/var/lib/drlink/registry.json"
 ln -sfn "$ALLOC_ROOT/server_token" "$LIVE_TREE/etc/frp/server_token"
 
 issue_ticket() {
@@ -817,7 +817,7 @@ for path in root.rglob('*'):
 if hits:
     raise SystemExit('ticket found in %s' % hits)
 PY
-python3 - "$ALLOC_ROOT/registry.json" <<'PY' || fail "registry reservation"
+python3 - "$LIVE_REGISTRY" <<'PY' || fail "registry reservation"
 import json, sys
 from pathlib import Path
 state = json.loads(Path(sys.argv[1]).read_text())
@@ -879,14 +879,14 @@ if ! run_zero_touch "$RETRY" "$RETRY_TICKET" 'ccddeeff00112233445566778899aa' "$
   cat "$WORKDIR/retry1.out" "$WORKDIR/retry1.err" >&2
   fail "retry first run"
 fi
-PORT_BEFORE="$(python3 -c 'import json; print(json.load(open("'"$ALLOC_ROOT"'/registry.json"))["clients"]["ccddeeff00112233445566778899aa"]["services"]["ssh"]["remote_port"])')"
+PORT_BEFORE="$(python3 -c 'import json; print(json.load(open("'"$LIVE_REGISTRY"'"))["clients"]["ccddeeff00112233445566778899aa"]["services"]["ssh"]["remote_port"])')"
 rm -rf "$RETRY"
 if run_zero_touch "$RETRY" "$RETRY_TICKET" 'ccddeeff00112233445566778899aa' "$WORKDIR/retry2.out"; then
   fail "post-success ticket reuse should fail"
 fi
 grep -q 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/retry2.out" "$WORKDIR/retry2.err" \
   || fail "post-success reuse class"
-PORT_AFTER="$(python3 -c 'import json; print(json.load(open("'"$ALLOC_ROOT"'/registry.json"))["clients"]["ccddeeff00112233445566778899aa"]["services"]["ssh"]["remote_port"])')"
+PORT_AFTER="$(python3 -c 'import json; print(json.load(open("'"$LIVE_REGISTRY"'"))["clients"]["ccddeeff00112233445566778899aa"]["services"]["ssh"]["remote_port"])')"
 [[ "$PORT_BEFORE" == "$PORT_AFTER" ]] || fail "failed reuse mutated port"
 pass "REDEEM_AFTER_SUCCESS_REJECTED"
 pass "SAME_MACHINE_POST_SUCCESS_REJECTED"
@@ -898,7 +898,7 @@ if run_zero_touch "$OTHER" "$RETRY_TICKET" 'ffffffffffffffffffffffffffffffff' "$
 fi
 grep -qE 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/other.out" "$WORKDIR/other.err" \
   || fail "second-machine reject class"
-python3 - "$ALLOC_ROOT/registry.json" <<'PY' || fail "second machine created client"
+python3 - "$LIVE_REGISTRY" <<'PY' || fail "second machine created client"
 import json, sys
 from pathlib import Path
 state = json.loads(Path(sys.argv[1]).read_text())
@@ -1002,7 +1002,7 @@ if grep -q bootstrap_redeem "$WORKDIR/badca.hook"; then
   fail "wrong CA redeemed ticket"
 fi
 BC_ID="$(bootstrap_record_id "$BC_TICKET")"
-python3 - "$ALLOC_ROOT/bootstrap/${BC_ID}.json" <<'PY' || fail "wrong CA bound ticket"
+python3 - "$LIVE_BOOTSTRAP/${BC_ID}.json" <<'PY' || fail "wrong CA bound ticket"
 import json, sys
 from pathlib import Path
 rec = json.loads(Path(sys.argv[1]).read_text())
@@ -1125,7 +1125,7 @@ EXP="$WORKDIR/client-exp"
 issue_ticket >"$WORKDIR/exp-create.out"
 EXP_TICKET="$(extract_bootstrap_ticket "$WORKDIR/exp-create.out" "$LIVE_TREE")"
 EXP_ID="$(bootstrap_record_id "$EXP_TICKET")"
-python3 - "$ALLOC_ROOT/bootstrap/${EXP_ID}.json" "$ALLOC_ROOT/enrollments" <<'PY'
+python3 - "$LIVE_BOOTSTRAP/${EXP_ID}.json" "$LIVE_ENROLLMENTS" <<'PY'
 import json, sys, time
 from pathlib import Path
 path = Path(sys.argv[1])
