@@ -536,7 +536,7 @@ class CodexDualRoleEvidenceContractTests(unittest.TestCase):
             report = self._check(dropped, root)
             self.assertIn("missing feature FEATURE-AI", report["ERRORS"])
 
-    def test_canonical_documents_preserve_owner_selected_independent_roles(self):
+    def test_canonical_documents_preserve_applicable_ai_mcp_role_evidence(self):
         fcs = (ROOT / "docs" / "CLI_FEATURE_SCENARIO_RECONCILIATION.md"
                ).read_text(encoding="utf-8")
         full = CANONICAL.read_text(encoding="utf-8")
@@ -544,14 +544,16 @@ class CodexDualRoleEvidenceContractTests(unittest.TestCase):
                 ).read_text(encoding="utf-8")
         for text in (fcs, full, plan):
             self.assertIn("owner-selected", text.lower())
-        self.assertIn("docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md", fcs)
         self.assertIn("docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md", full)
         self.assertIn("Current explicit owner instruction selects the implementer", fcs)
         self.assertIn("FCS_CLI_ONLY", fcs)
         self.assertIn("FCS_FULL", fcs)
         self.assertIn("USER_E2E_EXECUTOR=OWNER_SELECTED_RUNTIME", full)
-        self.assertIn("same-scenario AI parity", fcs)
-        self.assertIn("All **15** with truly independent AI-supported role evidence", fcs)
+        self.assertIn("All **15** Direct workflows", fcs)
+        self.assertIn("RETAINED_AI_MCP_FEATURE_COVERAGE", fcs)
+        self.assertIn("FCS-003/007/008", fcs)
+        self.assertIn("Do not create an external AI configuration adviser/mirror for ordinary CLI workflows", fcs)
+        self.assertIn("AI parity rows", full)
         self.assertIn("same business goal", plan)
         self.assertIn("different fresh", plan.lower())
         self.assertIn("LAB_GO", plan)
