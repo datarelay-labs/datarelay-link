@@ -1601,3 +1601,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Capture the focused FCS contract regression commit's exact-head CI state without delaying independent development | ACR-3 focused batch CI | NO STATUS REPORTED; not a CI PASS | GitHub `get_commit_combined_status` for this SHA returned `statuses: []`. `git ls-remote origin refs/heads/feat/structural-hardening-product-wide-20261204` failed with `Temporary failure in name resolution`; branch equality could not be freshly verified through Git transport at this lookup. | `d10946824a360014f2e48f64029604bce38a9817` | Recheck at the next bounded status lookup; no workflow result has been inferred. |
+
+### Exact-HEAD workflow lookup — `810fd5c07b9852e219a095bbaab3e2139d5ef759`
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Capture workflows created after the prior empty combined-status lookup | ACR-3 focused batch CI | IN_PROGRESS; no CI PASS claim | GitHub `fetch_commit_workflow_runs` returned Engineering System `47709843807` IN_PROGRESS, lint `47709843325` IN_PROGRESS, macos-client `47709843279` IN_PROGRESS, windows-client `47709843331` IN_PROGRESS, and P0 derived bundle synchronization `47709843285` SKIPPED by policy. | `810fd5c07b9852e219a095bbaab3e2139d5ef759` | Development continues without waiting. These checks bind to the evidence-only HEAD, not any later source commit. |
