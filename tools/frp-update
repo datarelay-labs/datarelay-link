@@ -25,15 +25,15 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: frp-update [--check] [--role server|client|both]
+Usage: frp-update [--check] [--role server|client]
 
 Upgrade the local FRP binary (frps on server, frpc on client) to the version
-tested by Data Relay Link. Dual-role hosts update both binaries by default.
+tested by Data Relay Link. The detected single host role is updated.
 If the new binary fails health checks, the previous binary is restored
 automatically.
 
   --check, --dry-run   report current/target versions without changing anything
-  --role ROLE          override detected role (server, client, or both)
+  --role ROLE          confirm the detected single role (server or client)
   -h, --help           show this help
 
 Upstream latest FRP releases are not installed. This command only installs the
@@ -63,9 +63,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$ROLE_OVERRIDE" in
-  ""|server|client|both) ;;
+  ""|server|client) ;;
   *)
-    echo "ERROR: invalid --role value: ${ROLE_OVERRIDE} (use server, client, or both)" >&2
+    echo "ERROR: invalid --role value: ${ROLE_OVERRIDE} (use server or client)" >&2
     exit 2
     ;;
 esac
@@ -121,19 +121,13 @@ require_cmd() {
 }
 
 token_preservation_fingerprint() {
-  local server_hash client_hash
   # Agent authentication is embedded in frpc.toml. Preserving its complete
   # bytes proves the embedded token is unchanged; Agents have no server_token.
-  case "$UPDATE_ROLE" in
-    client) frp_file_sha256 "$FRPC_CONFIG" ;;
-    both)
-      server_hash="$(frp_file_sha256 "$TOKEN_FILE")"
-      client_hash="$(frp_file_sha256 "$FRPC_CONFIG")"
-      [[ -n "$server_hash" && -n "$client_hash" ]] || return 0
-      printf '%s:%s' "$server_hash" "$client_hash"
-      ;;
-    *) frp_file_sha256 "$TOKEN_FILE" ;;
-  esac
+  if [[ "$UPDATE_ROLE" == "client" ]]; then
+    frp_file_sha256 "$FRPC_CONFIG"
+  else
+    frp_file_sha256 "$TOKEN_FILE"
+  fi
 }
 
 snapshot_preservation() {
@@ -232,14 +226,11 @@ health_check_client() {
 }
 
 health_check() {
-  case "${UPDATE_ROLE:-server}" in
-    client) health_check_client ;;
-    both)
-      health_check_server || return 1
-      health_check_client
-      ;;
-    *) health_check_server ;;
-  esac
+  if [[ "${UPDATE_ROLE:-server}" == "client" ]]; then
+    health_check_client
+  else
+    health_check_server
+  fi
 }
 
 create_backup() {
@@ -257,19 +248,6 @@ create_backup() {
       if [[ -f "$cfg" ]]; then
         cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")"
         chmod 600 "${BACKUP_DIR}/$(basename "$cfg")"
-      fi
-      ;;
-    both)
-      cp "$FRPS_BIN" "${BACKUP_DIR}/frps"
-      cp "$FRPC_BIN" "${BACKUP_DIR}/frpc"
-      chmod 0755 "${BACKUP_DIR}/frps" "${BACKUP_DIR}/frpc"
-      if [[ -f "$FRPS_CONFIG" ]]; then
-        cp "$FRPS_CONFIG" "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")"
-      fi
-      if [[ -f "$FRPC_CONFIG" ]]; then
-        cp "$FRPC_CONFIG" "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")"
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")"
       fi
       ;;
     *)
@@ -307,20 +285,6 @@ do_rollback() {
       fi
       frp_atomic_install "${BACKUP_DIR}/${name}" "$dest" 0755 || {
         echo "ERROR: rollback restore failed" >&2
-        return 1
-      }
-      ;;
-    both)
-      if [[ -z "$BACKUP_DIR" || ! -x "${BACKUP_DIR}/frps" || ! -x "${BACKUP_DIR}/frpc" ]]; then
-        echo "ERROR: rollback backup is missing" >&2
-        return 1
-      fi
-      frp_atomic_install "${BACKUP_DIR}/frps" "$FRPS_BIN" 0755 || {
-        echo "ERROR: rollback restore failed for frps" >&2
-        return 1
-      }
-      frp_atomic_install "${BACKUP_DIR}/frpc" "$FRPC_BIN" 0755 || {
-        echo "ERROR: rollback restore failed for frpc" >&2
         return 1
       }
       ;;
@@ -390,40 +354,39 @@ precheck() {
   HAS_CLIENT=0
   [[ -x "$FRPS_BIN" && -f "$FRPS_CONFIG" ]] && HAS_SERVER=1
   [[ -x "$FRPC_BIN" && -f "$CLIENT_STATE" ]] && HAS_CLIENT=1
-  if [[ -n "$ROLE_OVERRIDE" ]]; then
-    UPDATE_ROLE="$ROLE_OVERRIDE"
-  elif [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]]; then
-    UPDATE_ROLE=both
-  elif [[ "$HAS_CLIENT" == "1" ]]; then
-    UPDATE_ROLE=client
-  elif [[ "$HAS_SERVER" == "1" ]]; then
-    UPDATE_ROLE=server
-  else
-    echo "ERROR: no installed FRP server or client was detected" >&2
+  frp_detect_host_role
+  case "$FRP_HOST_ROLE" in
+    server|partial_server) detected_role=server ;;
+    client|partial_client) detected_role=client ;;
+    conflict)
+      echo "ERROR: Server and Agent identity state conflicts; refusing FRP update." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+      ;;
+    *)
+      echo "ERROR: host role is ${FRP_HOST_ROLE}; refusing FRP update." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+      ;;
+  esac
+  if [[ -n "$ROLE_OVERRIDE" && "$ROLE_OVERRIDE" != "$detected_role" ]]; then
+    echo "ERROR: --role ${ROLE_OVERRIDE} does not match detected ${detected_role} role." >&2
     frp_emit_failure_class INSTALL_PRECHECK_FAILED
     return 1
   fi
+  UPDATE_ROLE="$detected_role"
   case "$UPDATE_ROLE" in
     server)
       [[ "$HAS_SERVER" == "1" ]] || {
-        echo "ERROR: --role server requested but frps is not installed" >&2
+        echo "ERROR: detected Server role is missing the FRP server binary or config" >&2
+        frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
       ;;
     client)
       [[ "$HAS_CLIENT" == "1" ]] || {
-        echo "ERROR: --role client requested but frpc is not installed" >&2
-        return 1
-      }
-      [[ -f "$FRPC_CONFIG" ]] || {
-        echo "ERROR: missing FRP client config: ${FRPC_CONFIG}" >&2
+        echo "ERROR: detected Agent role is missing the FRP client binary or state" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
-        return 1
-      }
-      ;;
-    both)
-      [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]] || {
-        echo "ERROR: --role both requested but dual-role installation was not detected" >&2
         return 1
       }
       [[ -f "$FRPC_CONFIG" ]] || {
@@ -448,11 +411,7 @@ precheck() {
     echo "ERROR: not enough disk space to install FRP" >&2
     return 1
   fi
-  if [[ "$UPDATE_ROLE" == "both" ]] && ! frp_has_disk_kb "$(dirname "$FRPC_BIN")" 65536; then
-    echo "ERROR: not enough disk space to install FRP client binary" >&2
-    return 1
-  fi
-  if ! frp_has_disk_kb "$BACKUP_ROOT" 65536; then
+    if ! frp_has_disk_kb "$BACKUP_ROOT" 65536; then
     echo "ERROR: not enough disk space for an FRP rollback backup" >&2
     return 1
   fi
@@ -480,11 +439,6 @@ prepare_new_binary() {
       client)
         cp "$fixture_client" "$EXTRACTED_FRPC"
         chmod 0755 "$EXTRACTED_FRPC"
-        ;;
-      both)
-        cp "$fixture" "$EXTRACTED_FRPS"
-        cp "$fixture_client" "$EXTRACTED_FRPC"
-        chmod 0755 "$EXTRACTED_FRPS" "$EXTRACTED_FRPC"
         ;;
       *)
         cp "$fixture" "$EXTRACTED_FRPS"
@@ -582,20 +536,6 @@ PY
       cp "$extracted" "$EXTRACTED_FRPC"
       chmod 0755 "$EXTRACTED_FRPC"
       ;;
-    both)
-      extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frps)" || {
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      cp "$extracted" "$EXTRACTED_FRPS"
-      chmod 0755 "$EXTRACTED_FRPS"
-      extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frpc)" || {
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      cp "$extracted" "$EXTRACTED_FRPC"
-      chmod 0755 "$EXTRACTED_FRPC"
-      ;;
     *)
       extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frps)" || {
         UPDATE_FAIL_CLASS=STAGING_FAILED
@@ -619,26 +559,6 @@ validate_new_binary() {
         UPDATE_FAIL_CLASS=INTEGRITY_FAILED
         return 1
       fi
-      "$EXTRACTED_FRPC" verify -c "$FRPC_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      ;;
-    both)
-      if ! frp_validate_frp_binary "$EXTRACTED_FRPS" "$TARGET_VERSION" "$FRP_ARCH"; then
-        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
-        return 1
-      fi
-      if ! frp_validate_frp_binary "$EXTRACTED_FRPC" "$TARGET_VERSION" "$FRP_ARCH"; then
-        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
-        return 1
-      fi
-      "$EXTRACTED_FRPS" verify -c "$FRPS_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
       "$EXTRACTED_FRPC" verify -c "$FRPC_CONFIG" || {
         echo "ERROR: configuration is not valid for the target FRP version" >&2
         UPDATE_FAIL_CLASS=STAGING_FAILED
@@ -686,14 +606,11 @@ restart_frp_client_unit() {
 }
 
 restart_frp_unit() {
-  case "${UPDATE_ROLE:-server}" in
-    client) restart_frp_client_unit ;;
-    both)
-      restart_frps || return 1
-      restart_frp_client_unit
-      ;;
-    *) restart_frps ;;
-  esac
+  if [[ "${UPDATE_ROLE:-server}" == "client" ]]; then
+    restart_frp_client_unit
+  else
+    restart_frps
+  fi
 }
 
 # --- main ---
@@ -748,26 +665,15 @@ fi
 snapshot_preservation
 
 echo "Update role : ${UPDATE_ROLE}"
-if [[ "$UPDATE_ROLE" == "both" ]]; then
-  echo "Current frps: ${PREVIOUS_VERSION}"
-  echo "Current frpc: ${PREVIOUS_FRPC_VERSION}"
-else
-  echo "Current FRP : ${PREVIOUS_VERSION}"
-fi
+echo "Current FRP : ${PREVIOUS_VERSION}"
 echo "Target FRP  : ${TARGET_VERSION}"
 
 update_needed=0
-case "$UPDATE_ROLE" in
-  both)
-    [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" || "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
-    ;;
-  client)
-    [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
-    ;;
-  *)
-    [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
-    ;;
-esac
+if [[ "$UPDATE_ROLE" == "client" ]]; then
+  [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
+else
+  [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
+fi
 
 if [[ "$CHECK_ONLY" == "1" ]]; then
   if [[ "$update_needed" == "0" ]]; then
@@ -813,10 +719,6 @@ case "$UPDATE_ROLE" in
   client)
     frp_atomic_install "$EXTRACTED_FRPC" "$FRPC_BIN" 0755 || fail_update FILE_COMMIT_FAILED
     ;;
-  both)
-    frp_atomic_install "$EXTRACTED_FRPS" "$FRPS_BIN" 0755 || fail_update FILE_COMMIT_FAILED
-    frp_atomic_install "$EXTRACTED_FRPC" "$FRPC_BIN" 0755 || fail_update FILE_COMMIT_FAILED
-    ;;
   *)
     frp_atomic_install "$EXTRACTED_FRPS" "$FRPS_BIN" 0755 || fail_update FILE_COMMIT_FAILED
     ;;
@@ -838,12 +740,7 @@ frp_audit_emit frp_update.completed
 echo
 echo "FRP update completed successfully."
 echo
-if [[ "$UPDATE_ROLE" == "both" ]]; then
-  echo "Previous frps: ${PREVIOUS_VERSION}"
-  echo "Previous frpc: ${PREVIOUS_FRPC_VERSION}"
-  echo "Current frps : $(frp_parse_binary_version "$FRPS_BIN")"
-  echo "Current frpc : $(frp_parse_binary_version "$FRPC_BIN")"
-elif [[ "$UPDATE_ROLE" == "client" ]]; then
+if [[ "$UPDATE_ROLE" == "client" ]]; then
   echo "Previous : ${PREVIOUS_FRPC_VERSION}"
   echo "Current  : $(frp_parse_binary_version "$FRPC_BIN")"
 else

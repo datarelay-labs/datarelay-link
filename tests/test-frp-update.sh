@@ -312,6 +312,7 @@ pass "SERVER_FRP_UPDATE_FAILS_CLOSED_WITHOUT_QUALIFIED_PACKAGE"
 # --- PKG-4: Agent FRP upgrades use the enrolled paired Server's HTTPS artifact ---
 PAIRED="$WORKDIR/paired-server-client"
 setup_tree "$PAIRED" "0.70.0"
+rm -f "$PAIRED/usr/local/bin/frps" "$PAIRED/etc/frp/server_token"   "$PAIRED/etc/frp/frps.toml" "$PAIRED/etc/drlink/config.json"   "$PAIRED/var/lib/drlink/registry.json"
 mkdir -p "$PAIRED/usr/local/share/drlink/artifacts/frp/0.71.0" \
   "$PAIRED/usr/local/bin" "$PAIRED/etc/frp" "$WORKDIR/paired-archive" "$WORKDIR/paired-curl-bin"
 write_dummy_frpc "$PAIRED/usr/local/bin/frpc" "0.70.0"
@@ -384,6 +385,7 @@ pass "AGENT_FRP_UPDATE_USES_PAIRED_SERVER_QUALIFIED_PACKAGE"
 # it must not rewrite the origin to the public FRP port.
 PAIRED_TCP="$WORKDIR/paired-server-client-tcp"
 setup_tree "$PAIRED_TCP" "0.70.0"
+rm -f "$PAIRED_TCP/usr/local/bin/frps" "$PAIRED_TCP/etc/frp/server_token"   "$PAIRED_TCP/etc/frp/frps.toml" "$PAIRED_TCP/etc/drlink/config.json"   "$PAIRED_TCP/var/lib/drlink/registry.json"
 mkdir -p "$PAIRED_TCP/usr/local/bin" "$PAIRED_TCP/etc/frp"
 write_dummy_frpc "$PAIRED_TCP/usr/local/bin/frpc" "0.70.0"
 printf 'server-ca-fixture\n' >"$PAIRED_TCP/etc/drlink/allocator-ca.crt"
@@ -649,7 +651,7 @@ else
 fi
 pass "test hooks require harness marker"
 
-# --- CASE K: dual-role host updates both binaries ---
+# --- CASE K: conflicting Server+Agent identity is rejected without mutation ---
 setup_dual_tree() {
   local tree="$1" installed_ver="${2:-0.70.0}"
   setup_tree "$tree" "$installed_ver"
@@ -668,45 +670,33 @@ EOF
 }
 
 K="$WORKDIR/case-k"
-CLIENT_NOOP="$WORKDIR/client-noop"
-setup_dual_tree "$CLIENT_NOOP" "0.71.0"
-rm "$CLIENT_NOOP/usr/local/bin/frps" "$CLIENT_NOOP/etc/frp/server_token" "$CLIENT_NOOP/etc/drlink/config.json"
-cp "$CLIENT_NOOP/etc/frp/frpc.toml" "$WORKDIR/client-noop.toml.before"
-run_update "$CLIENT_NOOP" --role client >"$WORKDIR/client-noop.out"
-grep -q 'TOKEN_PRESERVED=PASS' "$WORKDIR/client-noop.out" || fail "Agent no-op token falsely reports failure"
-! grep -q 'TOKEN_PRESERVED=FAIL' "$WORKDIR/client-noop.out" || fail "Agent no-op contradictory preservation output"
-bytes_equal "$WORKDIR/client-noop.toml.before" "$CLIENT_NOOP/etc/frp/frpc.toml" || fail "Agent no-op changed token/config"
-assert_no_leak "$WORKDIR/client-noop.out" "test-update-token-do-not-use"
-pass "AGENT_NOOP_TOKEN_PRESERVATION"
-
 setup_dual_tree "$K" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-0.71.0-dual" "0.71.0"
-write_dummy_frpc "$WORKDIR/frpc-0.71.0-dual" "0.71.0"
-K_OUT="$WORKDIR/case-k.out"
-if ! env \
-  FRP_UPDATE_TEST_HARNESS=1 \
-  FRP_UPDATE_TEST_MARKER="$MARKER" \
-  FRP_DEPLOY_TEST_ROOT="$K" \
-  FRP_UPDATE_ROOT="$K" \
-  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-dual" \
-  FRP_UPDATE_HOOK_NEW_BINARY_FRPC="$WORKDIR/frpc-0.71.0-dual" \
-  "$UPDATE" >"$K_OUT"; then
-  fail "CASE K dual-role update failed"
+cp -a "$K" "$WORKDIR/case-k.before"
+for args in "--check" "--check --role both" "--check --role server"; do
+  log="$WORKDIR/case-k-$(printf '%s' "$args" | tr ' ' '-').out"
+  if run_update "$K" $args >"$log" 2>&1; then
+    fail "dual-role updater accepted: $args"
+  fi
+  if [[ "$args" == *"--role both"* ]]; then
+    grep -q 'invalid --role value' "$log" || fail "both role override was not explicitly refused"
+  else
+    grep -q 'identity state conflicts' "$log" || fail "dual identity was not explicitly refused"
+  fi
+done
+if grep -Eiq 'both|dual' "$UPDATE"; then
+  fail "FRP updater retains coexistence dispatch"
 fi
-grep -q "Update role : both" "$K_OUT" || fail "CASE K missing both role"
-grep -q "FRP update completed successfully" "$K_OUT" || fail "CASE K success message"
-[[ "$(frp_parse_binary_version "$K/usr/local/bin/frps")" == "0.71.0" ]] || fail "CASE K frps version"
-[[ "$(frp_parse_binary_version "$K/usr/local/bin/frpc")" == "0.71.0" ]] || fail "CASE K frpc version"
-python3 - "$K/var/lib/drlink/backups" <<'PY' || fail "CASE K backup missing both binaries"
+python3 - "$K" "$WORKDIR/case-k.before" <<'PY'
+import hashlib, sys
 from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-found = {p.name for p in root.rglob("*") if p.is_file()}
-if "frps" not in found or "frpc" not in found:
+def tree(root):
+    root = Path(root)
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file()}
+if tree(sys.argv[1]) != tree(sys.argv[2]):
     raise SystemExit(1)
 PY
-pass "CASE K dual-role update"
+pass "CASE K conflicting role update rejected without mutation"
 
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"
