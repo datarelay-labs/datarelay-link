@@ -1145,3 +1145,11 @@ Exact-head CI at source `20ffb26d093fec0f8a5b7cdea9447d030c965e47`: Engineering 
 | HSI-4 | Shared SNI idle timeout | PARTIAL | Default is 3600 seconds, bounded override is configurable, active Control traffic is not closed before timeout, idle connections close afterward | Hostname renderer suite PASS 24/24; active Control fixture: 5 requests 15s apart, 60s override, idle close after 62s | `dc42d2370502fad30defe360eae0f872048c72a2` | No 3600-second soak; owner app acceptance and final review remain open |
 
 See `run-logs/structural-hardening-product-wide-phase-74-20261206.md` for fixture limitations, exact receipts, and all remaining IDs.
+
+## Phase 75 — qualified FRP update package enforcement (2026-12-06)
+
+| Requirement/finding | Domain | Disposition | Invariant | RED → GREEN evidence | Source commit | Residual |
+|---|---|---|---|---|---|---|
+| PKG-0e / PKG-4 | Server/Agent FRP update package origin | FIXED for Server path; Agent paired-Server route implemented but requires separate integration coverage | A Server update consumes the release-qualified local package and verifies its pinned digest; without it the updater fails closed without contacting GitHub or changing the installed binary. Legacy direct GitHub retrieval requires explicit per-invocation operator opt-in. | RED: before fix, Server update attempted upstream download despite the qualified local package. GREEN: `bash tests/test-frp-update.sh` PASS including local-package selection and missing-package fail-closed regressions; `bash tests/test-release-docs.sh` PASS; bash syntax and diff checks PASS. Release artifact build PASS at source `222edb9428a8de54950b86d0c19eca916204c679`; artifact closure is pending re-run after artifact commit (initial uncommitted-tree check reported `DERIVED_BUNDLE_STALE`). | `222edb9428a8de54950b86d0c19eca916204c679` | PKG-0..5 remain PARTIAL/OPEN. Paired-Server Agent route needs an integration regression; exact-head CI/R2 and artifact closure remain pending. No stable publish/live config change. |
+
+See `run-logs/structural-hardening-product-wide-phase-75-20261206.md`. Phase 75 does not close the overall gate.
