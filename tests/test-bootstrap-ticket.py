@@ -1350,9 +1350,33 @@ def test_unreadable_configured_wrap_token_fails_closed():
         pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY')
 
 
+def test_secret_directory_mode_failure_blocks_use():
+    with tempfile.TemporaryDirectory() as tmp:
+        original_chmod = os.chmod
+        for name in ('bootstrap', 'enrollments'):
+            target = Path(tmp) / name
+
+            def fail_target_chmod(path, mode):
+                if Path(path) == target:
+                    raise PermissionError('injected private-directory chmod failure')
+                return original_chmod(path, mode)
+
+            os.chmod = fail_target_chmod
+            try:
+                try:
+                    MOD.ensure_secret_dir(target, 0o700)
+                except PermissionError:
+                    pass_('SECRET_DIRECTORY_CHMOD_FAILURE_BLOCKS_' + name.upper())
+                else:
+                    fail('secret directory accepted without private mode', name)
+            finally:
+                os.chmod = original_chmod
+
+
 def main():
     test_issue_hashed_and_entropy()
     test_unreadable_configured_wrap_token_fails_closed()
+    test_secret_directory_mode_failure_blocks_use()
     test_wrap_without_optional_cryptography()
     test_obsolete_unwrapped_ticket_is_rejected()
     test_compact_collision_does_not_overwrite()

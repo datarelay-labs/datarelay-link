@@ -1144,7 +1144,9 @@ def ensure_secret_dir(path, mode=0o700):
     try:
         os.chmod(str(p), mode)
     except OSError:
-        pass
+        # Bootstrap tickets and enrollment records contain credential material;
+        # never continue when the directory's private mode cannot be enforced.
+        raise
     return p
 
 
@@ -1416,14 +1418,7 @@ def issue_bootstrap_ticket(
     """
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(enrollments_dir), 0o700)
-        except OSError:
-            pass
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
