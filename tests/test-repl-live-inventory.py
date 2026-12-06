@@ -177,11 +177,23 @@ class ReplLiveInventoryTests(unittest.TestCase):
                 conn.execute('INSERT INTO %s (id,name,created_at,updated_at%s) '
                              'VALUES (?,?,?,?%s)' % (table, extra_columns, extra_values),
                              (table + '-id', table + '-name', timestamp, timestamp))
+            for revision in (12, 13, 14):
+                conn.execute(
+                    'INSERT INTO config_revisions(revision,actor,command,created_at,summary) '
+                    'VALUES (?,?,?,?,?)',
+                    (revision, 'fixture', 'fixture', timestamp, 'completion inventory test'))
+            conn.commit()
             conn.close()
             target = db.db_path(temp)
             before = target.read_bytes()
             inventory = self.editor.grammar.read_only_completion_inventory('server', temp)
             self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(inventory['inventory']['configuration-revisions'], ['14', '13', '12'])
+            editor = REPL.LineEditor(dict(inventory, role='server'))
+            self.assertEqual(editor.grammar.completion_candidates(
+                'system diff ', editor.role, editor.names, editor.services,
+                editor.local_services, **editor._completion_kwargs()),
+                ['configuration', '14', '13', '12'])
             self.assertNotIn('ai_access_rules-name', inventory['inventory'][self.editor.grammar.CATALOG.C_AI_RULE])
             config = Path(temp) / 'etc/drlink/config.json'
             config.parent.mkdir(parents=True, exist_ok=True)
