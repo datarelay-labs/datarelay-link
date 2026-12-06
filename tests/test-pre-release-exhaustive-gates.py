@@ -858,6 +858,12 @@ class EvidenceInputIntegrityTests(unittest.TestCase):
                     errors = MOD.validate_full_user(data, HEAD, "PASS1")
                     self.assertTrue(any(key in error for error in errors), errors)
 
+    def test_full_report_does_not_require_retired_blanket_ai_mirror_counter(self):
+        data = full_evidence("PASS1")
+        data.pop("use_cases_without_ai_mirror", None)
+        errors = MOD.validate_full_user(data, HEAD, "PASS1")
+        self.assertEqual(errors, [])
+
     def test_cli_numeric_summary_fields_require_json_integers(self):
         cases = {
             "feature_inventory_total": (19.5, "19", float("inf")),

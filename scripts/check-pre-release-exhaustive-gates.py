@@ -187,7 +187,6 @@ CLI_HIDDEN_METRIC_TO_COUNTER = {
 FULL_ZERO_FIELDS = (
     "commands_without_use_case",
     "public_commands_without_direct_use",
-    "use_cases_without_ai_mirror",
     "oracle_only_commands_not_discoverable",
     "discoverability_defects",
     "doc_runtime_command_drift",
