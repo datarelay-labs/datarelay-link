@@ -1301,11 +1301,7 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     if enroll_path.exists() or ticket_path.exists() or (index_path is not None and index_path.exists()):
         raise BootstrapPathExists('bootstrap ticket path already exists')
     if index_path is not None:
-        index_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(index_path.parent), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(index_path.parent, 0o700)
     try:
         atomic_write_json(enroll_path, enroll_record, mode=0o600)
         try:
