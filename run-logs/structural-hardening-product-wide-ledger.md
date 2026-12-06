@@ -1126,3 +1126,11 @@ See `run-logs/structural-hardening-product-wide-phase-71-20261206.md`. This evid
 | A3 | Structural analyzer and transition registry contract | FIXED; current-source focused contract PASS | Analyzer rejects registered-shape violations and all declared transition edges remain executable/conditional | On source HEAD `d1ab144d91b4371f328a50a46e3d314e1ea46715`: transition registry PASS 2/2; structure tests PASS 13/13; v2 rules contract PASS 16/16; strict scan S1–S7=0 | Existing implementation receipts in A3 row; current revalidation documented in Phase 72 | No new findings in this focused contract set; N-003, adoption/behavioral proof and formal closures remain open |
 
 See `run-logs/structural-hardening-product-wide-phase-72-20261206.md`. A4–A5 and A7–A15 plus all global acceptance residuals remain open/partial.
+
+## Phase 73 — A1–A15 focused current-source refresh (2026-12-06)
+
+| Finding set | Domain | Disposition | Invariant | Tests and evidence | Commit/source | Residual |
+|---|---|---|---|---|---|---|
+| A1–A15 | OAuth, transactions, analyzer, evidence registry, retro replay, AI authorization/jobs, epoch, restore, retirement, retention, schema boundaries | Existing fixes revalidated in focused suites; not terminally closed | Preserve each recorded per-finding behavioral invariant and proof contract | Current-source focused suite receipts are enumerated in `run-logs/structural-hardening-product-wide-phase-73-20261206.md`; 244 unique baseline IDs confirmed; CI captured by exact SHA | Source `20ffb26d093fec0f8a5b7cdea9447d030c965e47` (A1 test ran on source `68ab394c5999f3f52fe9ebe7c6d0ed7a05842740`) | N-003, full binding audit, full retro replay, all 244 behavioral closures, global acceptance and final gate remain open/partial |
+
+Exact-head CI at source `20ffb26d093fec0f8a5b7cdea9447d030c965e47`: Engineering System `47601969187` success; lint `47601968893`, Windows `47601968926`, macOS `47601968910`, and TEST-only R2 `47601961486` in progress; P0 `47601968953` skipped by policy. See Phase 73 for scope and exact residual IDs.
