@@ -22,4 +22,4 @@ P0 #302 terminal integration/acceptance; A1–A15 independent current-candidate 
 
 Next development action: continue the next unfinished P0/A1–A15/ACR/SRE item in roadmap order with focused regression only; do not run integrated final qualification before all in-scope DEV work is complete.
 
-Source commit: pending. Evidence/report commit: pending.
+Source/evidence commit: `cc3fbc02b29f596b0c4465fd6d340b858b18b2e6`.
