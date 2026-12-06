@@ -82,6 +82,44 @@ grep -Eq 'identities conflict|installation state conflicts' "$WORK/race.err" || 
 [[ ! -e "$race/etc/frp/frps.toml" && ! -e "$race/var/lib/drlink/server-update-pending.json" ]]
 echo "SERVER_ROLE_RECHECK_AFTER_LOCK=PASS"
 
+# Exercise the actual Server lock helper against the Agent installer's
+# nonblocking flock protocol in separate processes, using a disposable lock path.
+shared_lock="$WORK/server-agent-shared.lock"
+shared_ready="$WORK/server-agent-shared.ready"
+(
+  export DRLINK_HOST_ROLE_LOCK_FILE="$shared_lock"
+  export FRP_SERVER_SOURCED=1
+  . "$ROOT/install-server.sh"
+  frp_acquire_server_lock || exit 1
+  : >"$shared_ready"
+  sleep 2
+  frp_release_server_lock
+) &
+lock_holder=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$shared_ready" ]] && break
+  sleep 0.05
+done
+if [[ ! -f "$shared_ready" ]]; then
+  kill "$lock_holder" 2>/dev/null || true
+  wait "$lock_holder" 2>/dev/null || true
+  echo "FAIL Server helper did not acquire its disposable lock" >&2
+  exit 1
+fi
+set +e
+flock -n -o -E 75 "$shared_lock" bash -c 'exit 0'
+agent_lock_rc=$?
+set -e
+[[ "$agent_lock_rc" -eq 75 ]] || {
+  echo "FAIL Agent lock protocol was not excluded by Server helper (rc=$agent_lock_rc)" >&2
+  kill "$lock_holder" 2>/dev/null || true
+  wait "$lock_holder" 2>/dev/null || true
+  exit 1
+}
+wait "$lock_holder"
+flock -n -E 75 "$shared_lock" bash -c 'exit 0'
+echo "SERVER_AGENT_SHARED_LOCK=PASS"
+
 corrupt="$WORK/corrupt"
 mkdir -p "$corrupt/etc/drlink"
 printf '{malformed\n' >"$corrupt/etc/drlink/config.json"
@@ -115,6 +153,12 @@ server_lock = server.split("frp_server_lock_path() {", 1)[1].split("\n}", 1)[0]
 assert "frp_host_role_lock_path" in server_lock
 assert "frp_host_role_lock_path" in client
 assert "flock -n \"$lock_fd\"" in client_upgrade
+windows_installer = (root / "windows/install-client.ps1").read_text(encoding="utf-8")
+windows_lock = (root / "windows/lib/FrpLock.ps1").read_text(encoding="utf-8")
+windows_lock_test = (root / "tests/windows/test-client-lock.ps1").read_text(encoding="utf-8")
+assert windows_installer.index("Enter-FrpClientLock") < windows_installer.index("Initialize-FrpDirectories")
+assert "[System.IO.FileShare]::None" in windows_lock
+assert "exactly one concurrent process owns the lock" in windows_lock_test
 sys.path.insert(0, str(root / "lib"))
 from frp_doctor import Paths, detect_role
 # The service-start guard refuses conflicting or corrupt role state.
@@ -159,6 +203,34 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
              "--require-role", role], capture_output=True, text=True,
         )
         assert result.returncode == 0, (role, result.returncode, result.stderr)
+
+    def snapshot(fixture):
+        return {
+            str(path.relative_to(fixture)): path.read_bytes()
+            for path in fixture.rglob("*") if path.is_file()
+        }
+
+    # Run each real installer entry function against the opposite installed
+    # role. Both installation orders must reject before changing any fixture.
+    for role, fixture, script, main_fn in (
+        ("server", client_root, "install-server.sh", "frp_server_main"),
+        ("client", server_root, "install-client.sh", "frp_client_main"),
+    ):
+        before = snapshot(fixture)
+        env = dict(os.environ, FRP_ROLE_TEST_ROOT=str(fixture))
+        if role == "server":
+            env.update(FRP_SERVER_SOURCED="1", FRP_SERVER_TEST_ROOT=str(fixture))
+        else:
+            env.update(FRP_CLIENT_SOURCED="1", FRP_CLIENT_TEST_ROOT=str(fixture))
+        result = subprocess.run(
+            ["bash", "-c", '. "$1/%s"; %s' % (script, main_fn),
+             "bash", str(root)], env=env, capture_output=True, text=True,
+        )
+        assert result.returncode != 0, (role, "accepted opposite role", result.stdout, result.stderr)
+        assert "refusing" in result.stderr.lower(), (role, result.stderr)
+        assert snapshot(fixture) == before, (role, "opposite-role install changed fixture")
+    print("OPPOSITE_ROLE_INSTALL_NO_MUTATION=PASS")
+
     for role in ("server", "client"):
         units = sorted((root / role).glob("drlink-*.service"))
         assert units, role
