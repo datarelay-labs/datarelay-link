@@ -4596,17 +4596,6 @@ def _catalog_candidates(
         if nxt:
             return _filter(nxt, prefix)
         return None if root in FALLTHROUGH_ROOTS else []
-    if not CATALOG.role_allows(cmd["roles"], role):
-        return None if root in FALLTHROUGH_ROOTS else []
-    if probe == ["set", "ai-access"]:
-        # Keep the global enforcement tokens visible, along with existing
-        # Rule selectors. The Tab display explains how to type a new name.
-        rules = list((inventory or {}).get(CATALOG.C_AI_RULE) or [])
-        candidates = ["enabled", "disabled"] + [
-            name for name in rules
-            if str(name).casefold() not in {"enabled", "disabled"}
-        ]
-        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
     def _longer_path_children():
         nxt = []
         for row in CATALOG.COMMANDS:
@@ -4621,6 +4610,20 @@ def _catalog_candidates(
                     nxt.append(tok)
         return _filter(nxt, prefix)
 
+    if not CATALOG.role_allows(cmd["roles"], role):
+        child_candidates = _longer_path_children()
+        if child_candidates:
+            return child_candidates
+        return None if root in FALLTHROUGH_ROOTS else []
+    if probe == ["set", "ai-access"]:
+        # Keep the global enforcement tokens visible, along with existing
+        # Rule selectors. The Tab display explains how to type a new name.
+        rules = list((inventory or {}).get(CATALOG.C_AI_RULE) or [])
+        candidates = ["enabled", "disabled"] + [
+            name for name in rules
+            if str(name).casefold() not in {"enabled", "disabled"}
+        ]
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
     index = len(probe) - len(cmd["path"])
     # Hidden / arity-1 flags take precedence over positional arg completion so
     # Tab never advertises preset/property overlays after `--preset `.

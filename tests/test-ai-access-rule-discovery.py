@@ -45,6 +45,12 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "ok")
 
+    def test_agent_tab_finds_role_valid_child_below_server_only_parent(self):
+        candidates = completion_candidates(
+            "system diff ", "client", [], {}, [], trailing=True
+        )
+        self.assertEqual(candidates, ["configuration"])
+
     def test_tab_display_teaches_arbitrary_new_name_without_executing_it(self):
         candidates = self._complete("set ai-access ")
         text = format_tab_candidates("set ai-access ", candidates, "server")
