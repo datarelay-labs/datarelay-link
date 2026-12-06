@@ -47,6 +47,10 @@ class CLIDerivationContractTest(unittest.TestCase):
         # Retain the distinct AI/MCP product acceptance and applicable mirrors.
         self.assertIn("real AI Identity, AI Access, MCP-client, OAuth", source)
         self.assertIn("AI/MCP user workflow is applicable", source)
+        section=source.split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertIn("RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON", section)
+        self.assertIn("Do not require an external AI configuration adviser or mirror", section)
+        self.assertNotIn("one AI-assisted use-case record", section)
 
     def test_a016_maps_retained_ai_mcp_and_direct_bundle_scenarios(self):
         source=SOURCE.read_text(encoding="utf-8")
@@ -57,6 +61,9 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("direct export, edit, test, diff, apply, and reapply", section)
         self.assertNotIn("AI one-shot", section)
         self.assertNotIn("Export -> AI -> Reapply", section)
+        cli_section=CLI.read_text(encoding="utf-8").split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertNotIn("RETAINED_AI_MCP_RESULT/EVIDENCE", cli_section)
+        self.assertIn("This direct-only profile does not require external AI configuration adviser or mirror evidence", cli_section)
 
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()

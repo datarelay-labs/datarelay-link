@@ -155,10 +155,10 @@ def patch_section(sid: str, text: str) -> str:
                       text, count=1, flags=re.M)
         text = text.replace("At the end of FULL_USER_E2E", "At the end of CLI_ONLY_E2E")
         text = text.replace("Every applicable runtime-discovered/reconciled public command and behavior-changing variant", "Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference)")
-        text = re.sub(r"(?m)^-> AI_ASSISTED_RESULT/EVIDENCE\n", "", text)
+        text = re.sub(r"(?m)^-> RETAINED_AI_MCP_RESULT/EVIDENCE\|NOT_APPLICABLE_WITH_REASON\n", "", text)
         text = text.replace(
-            " and one AI-assisted use-case record unless an explicit permitted AI_NOT_APPLICABLE reason is retained",
-            ""
+            "Record retained AI/MCP evidence for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP; use `NOT_APPLICABLE_WITH_REASON` for a Direct CLI scenario that does not exercise those capabilities. Do not require an external AI configuration adviser or mirror for ordinary CLI/Bundle work.",
+            "Record Direct CLI execution inside a real use case for each applicable command and behavior-changing variant. This direct-only profile does not require external AI configuration adviser or mirror evidence."
         )
         text = re.sub(r"(?m)^- (?:AI Identity/AI Access|AI one-shot|cross-context (?:AI request|request through retained Native MCP/AI Access, where applicable)|Export -> AI -> Reapply);\n", "", text)
     elif sid == "S-024":

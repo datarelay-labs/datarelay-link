@@ -2579,10 +2579,10 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 -> SCENARIO_ID
 -> HOST/ROLE
 -> DIRECT_RESULT/EVIDENCE
--> AI_ASSISTED_RESULT/EVIDENCE
+-> RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON
 ~~~
 
-Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have at least one current-run Direct execution record **inside a real use case** and one AI-assisted use-case record unless an explicit permitted AI_NOT_APPLICABLE reason is retained. Section 14 is reconciled after public discovery; it is not the human operator's command script.
+Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have a current-run Direct execution record **inside a real use case**. Record retained AI/MCP evidence for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP; use `NOT_APPLICABLE_WITH_REASON` for a Direct CLI scenario that does not exercise those capabilities. Do not require an external AI configuration adviser or mirror for ordinary CLI/Bundle work. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
 Separately map every canonical CLI/AI Master scenario relevant to the current candidate, including:
 

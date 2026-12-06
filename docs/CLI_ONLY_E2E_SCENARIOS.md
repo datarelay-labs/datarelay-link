@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `30b37474aa32458d5b43e9ec2d2b2251f74561425b48114ae50cbd240241f020`
+> **Canonical Full User E2E SHA256:** `2ea308c47dd53ac74148be68bd6a0fa609822f3d7f1b4e96b3f7d74cde730214`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -1204,7 +1204,7 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 -> DIRECT_RESULT/EVIDENCE
 ~~~
 
-Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have at least one current-run Direct execution record **inside a real use case**. Section 14 is reconciled after public discovery; it is not the human operator's command script.
+Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have a current-run Direct execution record **inside a real use case**. Record Direct CLI execution inside a real use case for each applicable command and behavior-changing variant. This direct-only profile does not require external AI configuration adviser or mirror evidence. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
 Separately map every canonical current v2.4.0 CLI Reference scenario relevant to the current candidate, including:
 
