@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import re
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1403,6 +1405,33 @@ def test_allocator_startup_enforces_private_enrollment_directory():
             os.chmod = original_chmod
 
 
+def test_retention_cleanup_failure_is_logged_without_changing_best_effort_result():
+    original_cleanup = MOD.ELC.maybe_run_retention_cleanup
+
+    def fail_cleanup(*_args, **_kwargs):
+        raise PermissionError('fixture includes no user data')
+
+    MOD.ELC.maybe_run_retention_cleanup = fail_cleanup
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            result = MOD.cleanup_expired_bootstrap_tickets(
+                '/unused/bootstrap', cfg={'enrollments_dir': '/unused/enrollments'}, force=True
+            )
+    finally:
+        MOD.ELC.maybe_run_retention_cleanup = original_cleanup
+    if result is not None:
+        fail('retention cleanup failure changed best-effort result', repr(result))
+        return
+    if 'allocator enrollment retention cleanup failed (PermissionError)' not in output.getvalue():
+        fail('retention cleanup failure was not observable', output.getvalue())
+        return
+    if 'fixture includes no user data' in output.getvalue():
+        fail('retention cleanup logged raw exception text')
+        return
+    pass_('RETENTION_CLEANUP_FAILURE_LOGGED_WITHOUT_RECORD_DETAILS')
+
+
 def test_secret_directory_symlink_is_rejected_without_changing_target():
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / 'outside'
@@ -1542,6 +1571,7 @@ def main():
     test_unreadable_configured_wrap_token_fails_closed()
     test_secret_directory_mode_failure_blocks_use()
     test_allocator_startup_enforces_private_enrollment_directory()
+    test_retention_cleanup_failure_is_logged_without_changing_best_effort_result()
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()

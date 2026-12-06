@@ -1216,7 +1216,11 @@ def cleanup_expired_bootstrap_tickets(
             now=now,
             already_locked=already_locked,
         )
-    except Exception:
+    except Exception as exc:
+        print(
+            'allocator enrollment retention cleanup failed (%s)' % type(exc).__name__,
+            flush=True,
+        )
         return
 
 
