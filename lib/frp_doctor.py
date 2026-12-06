@@ -147,7 +147,7 @@ def _recovery_for_role(role, kind):
         return 'sudo drlink system update engine'
     if role in ('client', 'partial_client'):
         return 'sudo drlink system update product'
-    if role in ('server', 'partial_server', 'dual'):
+    if role in ('server', 'partial_server', 'conflict'):
         return 'sudo drlink system update product'
     return ''
 
@@ -170,7 +170,7 @@ def _recovery_for_operation(operation, role):
             + extra
         )
     if op == 'update':
-        if role in ('client', 'partial_client', 'dual'):
+        if role in ('client', 'partial_client', 'conflict'):
             return 'sudo drlink system update product' + extra
         return 'sudo drlink system update engine' + extra
     return (
@@ -1576,8 +1576,8 @@ def check_versions(report, paths, facts):
         report.add('project_version', PASS, 'project version is %s' % installed_proj, '', '', 'installation')
 
     role = report.role
-    bin_path = '/usr/local/bin/frps' if role in ('server', 'dual', 'partial_server') else '/usr/local/bin/frpc'
-    if role == 'dual':
+    bin_path = '/usr/local/bin/frps' if role in ('server', 'conflict', 'partial_server') else '/usr/local/bin/frpc'
+    if role == 'conflict':
         for label, bpath in (('frps', '/usr/local/bin/frps'), ('frpc', '/usr/local/bin/frpc')):
             ver = parse_binary_version(paths, bpath)
             if ver == 'unknown' and not paths.is_file(bpath):
@@ -1736,11 +1736,11 @@ def check_pending(report, paths):
 def check_backups_and_locks(report, paths, role):
     keep = BACKUP_KEEP_DEFAULT
     dirs = []
-    if role in ('server', 'dual', 'partial_server'):
+    if role in ('server', 'conflict', 'partial_server'):
         bdir = paths.p('/var/lib/drlink/backups')
         if bdir.is_dir():
             dirs.append(('/var/lib/drlink/backups', bdir))
-    if role in ('client', 'dual', 'partial_client'):
+    if role in ('client', 'conflict', 'partial_client'):
         bdir = paths.p('/etc/frp/backups')
         if bdir.is_dir():
             dirs.append(('/etc/frp/backups', bdir))
@@ -1809,7 +1809,7 @@ def check_backups_and_locks(report, paths, role):
                 'do not remove the lock from doctor; retry sudo drlink after confirming no other operator session is running',
                 'state',
             )
-    elif role in ('client', 'dual', 'partial_client'):
+    elif role in ('client', 'conflict', 'partial_client'):
         report.add('stale_lock', PASS, 'no Agent management lock is present', '', '', 'state')
 
     for dpath, label in (
@@ -3851,7 +3851,7 @@ def check_client(report, paths, facts, skip_network):
             )
         else:
             report.add('access_info', PASS, 'access-info.txt is present', '', '', 'state')
-    elif not paths.is_file(toml_path) and report.role in ('client', 'dual', 'partial_client'):
+    elif not paths.is_file(toml_path) and report.role in ('client', 'conflict', 'partial_client'):
         report.add('frpc_config', FAIL, 'frpc.toml is missing', '', 'sudo drlink system synchronize, or restore from backup', 'state')
 
     check_agent_runtime_projection(report, paths, state)
@@ -3996,7 +3996,7 @@ def check_mcp_tls(report, paths):
             )
         if plane is not None:
             try:
-                if report.role in ('server', 'partial_server', 'dual'):
+                if report.role in ('server', 'partial_server', 'conflict'):
                     native = plane.native_mcp_runtime_status()
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
@@ -4266,10 +4266,10 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
     client_identity_present = paths.exists('/etc/frp/client-state.json') or (
         paths.exists('/etc/frp/frpc.toml') and paths.exists('/etc/frp/client-identity.key')
     )
-    if report.role in ('server', 'dual', 'conflict', 'partial_server') or (
+    if report.role in ('server', 'conflict', 'partial_server') or (
             report.role == 'unknown' and server_identity_present):
         checks.append(('Server', lambda: check_server(report, paths, facts, skip_network)))
-    if report.role in ('client', 'dual', 'conflict', 'partial_client') or (
+    if report.role in ('client', 'conflict', 'partial_client') or (
             report.role == 'unknown' and client_identity_present):
         checks.append(('Agent', lambda: check_client(report, paths, facts, skip_network)))
     checks.append(('MCP', lambda: check_mcp_tls(report, paths)))

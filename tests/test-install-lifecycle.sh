@@ -1192,6 +1192,7 @@ pass "DUAL_ROLE_SERVER_UNINSTALL_PRESERVES_CLIENT_CLI"
 # ---------------------------------------------------------------------------
 # Client installer re-run
 # ---------------------------------------------------------------------------
+unset FRP_UNINSTALL_TEST_ROOT FRP_ROLE_TEST_ROOT
 export FRP_CLIENT_SOURCED=1
 # shellcheck source=../install-client.sh
 . "$ROOT/install-client.sh"
@@ -1502,11 +1503,12 @@ pass "BACKUP_RETENTION"
 # Role detection
 export FRP_ROLE_TEST_ROOT="$SRV"
 frp_detect_host_role
-[[ "$FRP_HOST_ROLE" == server || "$FRP_HOST_ROLE" == both ]] || fail "detect server role got $FRP_HOST_ROLE"
+[[ "$FRP_HOST_ROLE" == server ]] || fail "detect server role got $FRP_HOST_ROLE"
 export FRP_ROLE_TEST_ROOT="$UP"
 frp_detect_host_role
 [[ "$FRP_HOST_ROLE" == client ]] || fail "detect client role got $FRP_HOST_ROLE"
 pass "ROLE_DETECTION"
+unset FRP_ROLE_TEST_ROOT
 
 bash "$ROOT/tests/test-single-role-preflight.sh" || fail "SINGLE_ROLE_PREFLIGHT"
 pass "SINGLE_ROLE_PREFLIGHT"

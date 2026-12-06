@@ -17,7 +17,7 @@ expect_role() {
 
 empty="$WORK/empty"
 mkdir -p "$empty"
-expect_role "$empty" absent
+expect_role "$empty" uninstalled
 FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role server
 FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role client
 
@@ -25,7 +25,7 @@ server="$WORK/server"
 mkdir -p "$server/etc/drlink" "$server/usr/local/bin"
 printf '{}\n' >"$server/etc/drlink/config.json"
 : >"$server/usr/local/bin/frpc" # stale opposite-role binary is not an Agent identity
-expect_role "$server" server
+expect_role "$server" partial_server
 FRP_ROLE_TEST_ROOT="$server" frp_require_single_host_role server
 if FRP_ROLE_TEST_ROOT="$server" frp_require_single_host_role client >/dev/null 2>&1; then
   echo "FAIL Agent installer accepted Server identity" >&2
@@ -36,7 +36,7 @@ agent="$WORK/agent"
 mkdir -p "$agent/etc/frp" "$agent/usr/local/bin"
 printf '{}\n' >"$agent/etc/frp/client-state.json"
 : >"$agent/usr/local/bin/frps" # stale opposite-role binary is not a Server identity
-expect_role "$agent" client
+expect_role "$agent" partial_client
 FRP_ROLE_TEST_ROOT="$agent" frp_require_single_host_role client
 if FRP_ROLE_TEST_ROOT="$agent" frp_require_single_host_role server >/dev/null 2>&1; then
   echo "FAIL Server installer accepted Agent identity" >&2
@@ -44,10 +44,11 @@ if FRP_ROLE_TEST_ROOT="$agent" frp_require_single_host_role server >/dev/null 2>
 fi
 
 conflict="$WORK/conflict"
-mkdir -p "$conflict/etc/drlink" "$conflict/etc/frp"
+mkdir -p "$conflict/etc/drlink" "$conflict/etc/frp" "$conflict/var/lib/drlink"
 printf '{}\n' >"$conflict/etc/drlink/config.json"
 printf '{}\n' >"$conflict/etc/frp/client-state.json"
-expect_role "$conflict" both
+printf '{}\n' >"$conflict/var/lib/drlink/registry.json"
+expect_role "$conflict" conflict
 for role in server client; do
   if FRP_ROLE_TEST_ROOT="$conflict" frp_require_single_host_role "$role" >/dev/null 2>&1; then
     echo "FAIL $role installer accepted conflicting role identities" >&2
@@ -68,8 +69,10 @@ fi
 python3 - "$ROOT" "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" "$server" "$agent" "$conflict" "$corrupt" <<'PY'
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 root = Path(sys.argv[1])
 server = open(sys.argv[2], encoding="utf-8").read()
 client = open(sys.argv[3], encoding="utf-8").read()
@@ -88,11 +91,16 @@ assert "frp_host_role_lock_path" in client
 assert "flock -n \"$lock_fd\"" in client_upgrade
 sys.path.insert(0, str(root / "lib"))
 from frp_doctor import Paths, detect_role
+from frp_support_bundle import BundleBuilder
+from frp_cli_catalog import role_parts
 expected = ("partial_server", "partial_client", "conflict", "unknown")
+assert role_parts("partial_server") == (False, True)
+assert role_parts("partial_client") == (True, False)
+assert role_parts("conflict") == (False, False)
 for fixture, want in zip(sys.argv[5:9], expected):
     got = detect_role(Paths(fixture))["role"]
     assert got == want, (fixture, got, want)
-expected_cli = ("server", "client", "both", "unknown")
+expected_cli = ("partial_server", "partial_client", "conflict", "unknown")
 for fixture, want in zip(sys.argv[5:9], expected_cli):
     env = dict(os.environ, FRP_CTL_SOURCED="1", FRP_CTL_TEST_ROOT=fixture)
     got = subprocess.check_output(
@@ -100,6 +108,20 @@ for fixture, want in zip(sys.argv[5:9], expected_cli):
         env=env, text=True,
     ).strip()
     assert got == want, (fixture, got, want)
+    role_checks = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; frpctl_is_server && echo server || echo not-server; frpctl_is_client && echo client || echo not-client', "bash", str(root / "tools/frpctl")],
+        env=env, text=True,
+    ).splitlines()
+    if want == "conflict":
+        assert role_checks == ["not-server", "not-client"], (fixture, role_checks)
+        builder = BundleBuilder(Path(fixture))
+        role_info = builder._doctor.detect_role(builder._doctor.Paths(str(fixture)))
+        builder.role = role_info["role"]
+        with tempfile.TemporaryDirectory(prefix="role-conflict-bundle-") as stage:
+            builder.stage = Path(stage)
+            builder._write_registry_summary()
+            builder._write_client_summary()
+            assert {"registry-summary", "client-summary"}.issubset(set(builder.sections))
 PY
 
 echo "SINGLE_ROLE_PREFLIGHT=PASS"

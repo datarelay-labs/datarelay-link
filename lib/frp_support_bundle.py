@@ -595,7 +595,7 @@ class BundleBuilder:
     def _write_registry_summary(self) -> None:
         data, err = self.safe_read_json("/var/lib/drlink/registry.json")
         if data is None:
-            if self.role in ("server", "dual", "partial_server"):
+            if self.role in ("server", "conflict", "partial_server"):
                 self.skip("registry-summary", err or "missing")
             return
         clients_in = (data or {}).get("clients") or {}
@@ -640,7 +640,7 @@ class BundleBuilder:
     def _write_client_summary(self) -> None:
         state, err = self.safe_read_json("/etc/frp/client-state.json")
         if state is None:
-            if self.role in ("client", "dual", "partial_client"):
+            if self.role in ("client", "conflict", "partial_client"):
                 self.skip("client-summary", err or "missing")
             return
         if not isinstance(state, dict):
@@ -1173,7 +1173,7 @@ class BundleBuilder:
                 )
             )
 
-        if self.role in ("server", "dual", "partial_server"):
+        if self.role in ("server", "conflict", "partial_server"):
             registry, _rerr = self.safe_read_json("/var/lib/drlink/registry.json")
             clients = (registry or {}).get("clients") if isinstance(registry, dict) else None
             if isinstance(clients, dict):

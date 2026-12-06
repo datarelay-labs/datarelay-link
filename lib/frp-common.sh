@@ -2887,60 +2887,30 @@ frp_role_fs() {
 }
 
 frp_detect_host_role() {
-  local server_signals=0 client_signals=0
-  local has_server_config=0 has_server_token=0 has_registry=0 has_control_db=0
-  local has_client_state=0 has_client_identity=0 has_frpc_config=0
-  local server_config_path client_state_path marker
-  FRP_HOST_ROLE=absent
-  server_config_path="$(frp_role_fs /etc/drlink/config.json)"
-  client_state_path="$(frp_role_fs /etc/frp/client-state.json)"
-  for marker in "$server_config_path" "$client_state_path"; do
-    if [[ -e "$marker" || -L "$marker" ]]; then
-      if [[ ! -f "$marker" || -L "$marker" ]] || ! python3 - "$marker" <<'PY' >/dev/null 2>&1
-import json, sys
-from pathlib import Path
-value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if not isinstance(value, dict):
-    raise SystemExit(1)
-PY
-      then
-        FRP_HOST_ROLE=unknown
-        return 0
-      fi
-    fi
-  done
-  [[ -f "$server_config_path" ]] && { has_server_config=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/server_token)" ]] && { has_server_token=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /var/lib/drlink/registry.json)" ]] && { has_registry=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /var/lib/drlink/drlink.db)" ]] && { has_control_db=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/frps.toml)" ]] && server_signals=$((server_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/bin/frps)" ]] && server_signals=$((server_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/lib/drlink/frp-create-client)" || -x "$(frp_role_fs /usr/local/sbin/frp-create-client)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$client_state_path" ]] && { has_client_state=1; client_signals=$((client_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/frpc.toml)" ]] && { has_frpc_config=1; client_signals=$((client_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/client-identity.key)" ]] && { has_client_identity=1; client_signals=$((client_signals + 1)); }
-  [[ -x "$(frp_role_fs /usr/local/bin/frpc)" ]] && client_signals=$((client_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/bin/frp-client)" ]] && client_signals=$((client_signals + 1))
-
-  # Strong canonical evidence matches the user-facing installation identity.
-  # Ignore leftover binaries/units when a complete opposite-role identity is
-  # present, but never let one role's authoritative state mask the other's.
-  local strong_server=0 strong_agent=0
-  [[ "$has_server_config" == 1 || ( "$has_server_token" == 1 && ( "$has_registry" == 1 || "$has_control_db" == 1 ) ) ]] && strong_server=1
-  [[ "$has_client_state" == 1 || ( "$has_frpc_config" == 1 && "$has_client_identity" == 1 ) ]] && strong_agent=1
-  if (( strong_server == 1 && strong_agent == 1 )); then
-    FRP_HOST_ROLE=both
-  elif (( strong_server == 1 )); then
-    FRP_HOST_ROLE=server
-  elif (( strong_agent == 1 )); then
-    FRP_HOST_ROLE=client
-  elif (( server_signals > 0 && client_signals > 0 )); then
-    FRP_HOST_ROLE=both
-  elif (( server_signals == 1 )); then
-    FRP_HOST_ROLE=partial-server
-  elif (( client_signals > 0 )); then
-    FRP_HOST_ROLE=partial-client
+  local here doctor root detected
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  doctor="${here}/frp_doctor.py"
+  [[ -f "$doctor" ]] || doctor=/usr/local/lib/drlink/frp_doctor.py
+  root="${FRP_ROLE_TEST_ROOT:-${FRP_SERVER_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}}}"
+  FRP_HOST_ROLE=unknown
+  [[ -f "$doctor" ]] || return 0
+  if declare -F frp_select_compatible_python >/dev/null 2>&1; then
+    frp_select_compatible_python || return 0
   fi
+  detected="$(python3 - "$doctor" "$root" <<'PY' 2>/dev/null || true
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from frp_doctor import Paths, detect_role
+print(detect_role(Paths(sys.argv[2]))['role'])
+PY
+  )"
+  case "$detected" in
+    server|client|partial_server|partial_client|conflict|unknown|uninstalled)
+      FRP_HOST_ROLE="$detected"
+      ;;
+    *) FRP_HOST_ROLE=unknown ;;
+  esac
 }
 
 frp_host_role_lock_path() {
@@ -2955,15 +2925,15 @@ frp_require_single_host_role() {
   esac
   frp_detect_host_role || return 1
   case "$FRP_HOST_ROLE" in
-    absent) return 0 ;;
-    server|partial-server)
+    uninstalled) return 0 ;;
+    server|partial_server)
       [[ "$expected" == server ]] && return 0
       ;;
-    client|partial-client)
+    client|partial_client)
       [[ "$expected" == client ]] && return 0
       ;;
   esac
-  if [[ "$FRP_HOST_ROLE" == both ]]; then
+  if [[ "$FRP_HOST_ROLE" == conflict ]]; then
     echo "ERROR: Server and Agent installation state conflicts; refusing role changes before any mutation." >&2
   else
     echo "ERROR: existing ${FRP_HOST_ROLE} state conflicts with requested ${expected} role; refusing before any mutation." >&2

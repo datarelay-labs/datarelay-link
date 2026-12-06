@@ -663,7 +663,7 @@ HIDDEN_COMPAT_ALIASES = {}
 # --- role helpers ---------------------------------------------------------
 def role_parts(role):
     role = (role or "").strip().lower()
-    return role in ("client", "both", "dual"), role in ("server", "both", "dual")
+    return role in ("client", "partial_client", "both", "dual"), role in ("server", "partial_server", "both", "dual")
 
 
 def role_allows(roles, role):
