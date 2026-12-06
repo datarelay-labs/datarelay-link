@@ -6194,16 +6194,27 @@ def authorize_ai_capability_v24(
 
     patterns = _path_scopes_for_rules(plane_db, matched_rows)
     winner = None
+    rule_timeout_caps = [r["job_timeout_seconds"] for r in matched_rows
+                         if r["job_timeout_seconds"] is not None]
+    invalid_rule_timeout_cap = any(
+        type(value) is not int or not 1 <= value <= 86400
+        for value in rule_timeout_caps
+    )
+    if invalid_rule_timeout_cap:
+        # Persisted rule state is operator policy. A malformed cap must never
+        # be cast, ignored, or converted into an uncapped managed job.
+        evaluation = dict(evaluation, result="DENY")
     if matched_rows:
         row = matched_rows[0]
-        caps = [int(r["job_timeout_seconds"]) for r in matched_rows
-                if r["job_timeout_seconds"] is not None]
         winner = {
             "id": row["id"],
             "name": row["name"],
             "paths": list(patterns),
             "action": evaluation["result"],
-            "job_timeout_seconds": min(caps) if caps else None,
+            "job_timeout_seconds": (
+                min(rule_timeout_caps)
+                if rule_timeout_caps and not invalid_rule_timeout_cap else None
+            ),
             "job_timeout_rules": [r["name"] for r in matched_rows
                                   if r["job_timeout_seconds"] is not None],
         }
@@ -6221,6 +6232,8 @@ def authorize_ai_capability_v24(
             reason = "AI Access enforcement disabled"
         else:
             reason = "AI Access policy ALLOW"
+    elif invalid_rule_timeout_cap:
+        reason = "invalid job timeout cap in AI Access rule %s" % matched_rows[0]["name"]
     elif matched_rows:
         reason = "AI Access rule %s" % matched_rows[0]["name"]
     else:

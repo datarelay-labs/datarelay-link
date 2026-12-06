@@ -134,6 +134,23 @@ class _JobFixture(DispatchFixture):
         completed, _out, _err = self.wait_done(started["job_id"], principal=self.other)
         self.assertEqual(completed["state"], "DONE")
 
+    def test_malformed_persisted_rule_timeout_cap_denies_without_queue_or_reservation(self):
+        v24.set_ai_access_rule(self.plane, "other-run", job_timeout_seconds=15)
+        self.plane.conn.execute(
+            "UPDATE ai_policy_rules SET job_timeout_seconds='broken' WHERE name='other-run'"
+        )
+        self.plane.commit_if_autonomous()
+        queued_before = len(self.jobs())
+        is_error, denied = self.call("job_start", principal=self.other, endpoint=HOST,
+                                     command="true", execution_timeout=10)
+        self.assertTrue(is_error, denied)
+        self.assertIn("DENY", denied["text"])
+        self.assertIn("timeout cap", denied["text"].lower())
+        self.assertEqual(len(self.jobs()), queued_before)
+        self.assertEqual(self._active_reservations(), 0)
+        audit = self.plane.list_ai_activity(principal="other", endpoint=HOST)[0]
+        self.assertEqual(audit["result"], "DENY")
+
     def _active_reservations(self):
         return self.plane.conn.execute(
             "SELECT COUNT(*) FROM managed_job_reservations WHERE terminal_state IS NULL"
