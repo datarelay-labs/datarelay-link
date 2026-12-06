@@ -10,6 +10,7 @@ GREEN evidence:
 
 - Source commit: `588704f76dd2b56844b1de2297c300fdbbabf9ac`.
 - `python3 tests/test-v24-doc-consistency.py` — PASS 10/10 (0.221s).
+- `bash tests/test-release-docs.sh` — PASS (`RELEASE_DOCS_TEST=PASS`, including retained-AI/MCP scope and public-doc parity checks).
 - `git diff --check` — PASS.
 
 No runtime persona/FCS execution, full test, exhaustive audit, artifact regeneration, merge, or release was performed.
