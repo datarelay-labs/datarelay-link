@@ -25,7 +25,7 @@ The `chmod` exception now emits only its exception type and a concise diagnostic
 - `python3 tools/structure_lint.py --check`: PASS S1–S7=0.
 - `git diff --check`: PASS.
 - `bash scripts/build-release-artifacts.sh`: PASS on source commit `296c939c177b4b22839bd18b67b013f111c67a60`; bundle generation, 1005-file SHA256SUMS, seven release artifact hashes, SBOM/provenance and release governance all passed.
-- The first `bash tests/test-change-closure-artifacts.sh` attempt stopped before assertions because its temporary `git worktree add` targeted shared metadata under `/home/aella/datarelay-link-dev/.git/worktrees/repo`, which is outside this worktree's writable scope. No external metadata changed. Updated the verifier to clone the committed source into its own `/tmp` directory and check out the exact HEAD there; exact-candidate result is recorded below after the evidence commit.
+- The first `bash tests/test-change-closure-artifacts.sh` attempt stopped before assertions because its temporary `git worktree add` targeted shared metadata under `/home/aella/datarelay-link-dev/.git/worktrees/repo`, which is outside this worktree's writable scope. No external metadata changed. Replaced it with a temporary `git clone --shared` checkout: the clone keeps its own refs/worktree in `/tmp`, reads existing Git objects without copying the multi-gigabyte object store, and does not write shared Git metadata. The first no-hardlinks clone experiment was stopped before checkout after it began copying 4.7 GB; that attempt is not a test result.
 
 ### Exact residual IDs
 

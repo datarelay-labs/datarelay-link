@@ -20,7 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-git clone --no-hardlinks --no-checkout "$ROOT" "$WT" >/dev/null
+git clone --shared --no-checkout "$ROOT" "$WT" >/dev/null
 git -C "$WT" checkout --detach "$HEAD_COMMIT" >/dev/null
 cd "$WT"
 
