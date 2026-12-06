@@ -4449,10 +4449,19 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
             "%s  %s" % (item, toggle_help.get(item, "Edit this %s" % title))
             for item in matches
         ])
-    if line.rstrip() == "unset ai-access" and line[-1:].isspace():
+    unset_access_titles = {
+        "remote-access": "Remote Access",
+        "internet-access": "Internet Access",
+        "ai-access": "AI Access",
+    }
+    parts = line.rstrip().split()
+    if (len(parts) == 2 and parts[0] == "unset" and parts[1] in unset_access_titles
+            and line[-1:].isspace()):
+        title = unset_access_titles[parts[1]]
         return "\n".join([
-            "%s  %s" % (item, "DANGER: reset ALL AI Access rules and policy" if item == "policy"
-                         else "Delete only this AI Access Rule") for item in matches
+            "%s  %s" % (item, "DANGER: reset ALL %s rules and policy" % title
+                         if item == "policy" else "Delete only this %s Rule" % title)
+            for item in matches
         ])
     descs, style = _tab_desc_map(line, role, names=names, clients=clients)
     if style == "clients":
@@ -4659,6 +4668,15 @@ def _catalog_candidates(
             name for name in rules
             if str(name).casefold() not in {"enabled", "disabled"}
         ]
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if probe in (["unset", "remote-access"], ["unset", "internet-access"], ["unset", "ai-access"]):
+        rule_pool = {
+            "remote-access": CATALOG.C_REMOTE_RULE,
+            "internet-access": CATALOG.C_INTERNET_RULE,
+            "ai-access": CATALOG.C_AI_RULE,
+        }[probe[1]]
+        rules = list((inventory or {}).get(rule_pool) or [])
+        candidates = rules + ["policy"]
         return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
     index = len(probe) - len(cmd["path"])
     # Hidden / arity-1 flags take precedence over positional arg completion so

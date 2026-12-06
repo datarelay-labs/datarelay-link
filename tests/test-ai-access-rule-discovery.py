@@ -67,6 +67,23 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                 self.assertIn("existing Rule to edit", text)
                 self.assertIn("global enforcement", text.lower())
 
+    def test_unset_completion_separates_single_rule_from_bulk_policy_reset(self):
+        for resource, rule in (
+            ("remote-access", "remote-existing"),
+            ("internet-access", "internet-existing"),
+            ("ai-access", "existing-rule"),
+        ):
+            with self.subTest(resource=resource):
+                line = "unset %s " % resource
+                candidates = self._complete(line)
+                self.assertIn(rule, candidates)
+                self.assertIn("policy", candidates)
+                text = format_tab_candidates(line, candidates, "server")
+                title = {"remote-access": "Remote Access", "internet-access": "Internet Access",
+                         "ai-access": "AI Access"}[resource]
+                self.assertIn("Delete only this %s Rule" % title, text)
+                self.assertIn("DANGER: reset ALL", text)
+
     def test_tab_display_teaches_arbitrary_new_name_without_executing_it(self):
         candidates = self._complete("set ai-access ")
         text = format_tab_candidates("set ai-access ", candidates, "server")
