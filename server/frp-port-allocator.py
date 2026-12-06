@@ -875,24 +875,46 @@ def bootstrap_wrap_secret(cfg=None, bootstrap_dir=None, create=False):
     if not bootstrap_dir:
         return ''
     key_path = Path(bootstrap_dir) / BOOTSTRAP_WRAP_KEY_NAME
+    ensure_secret_dir(key_path.parent, 0o700)
     secret = _read_text_secret(key_path)
     if secret or not create:
         return secret
     secret = secrets.token_hex(32)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         fd = os.open(str(key_path), flags, 0o600)
     except FileExistsError:
         return _read_text_secret(key_path)
     try:
-        os.write(fd, (secret + '\n').encode('utf-8'))
-    finally:
+        payload = (secret + '\n').encode('ascii')
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError('bootstrap wrap-key write made no progress')
+            offset += written
+        os.fsync(fd)
         os.close(fd)
-    try:
-        os.chmod(str(key_path), 0o600)
-    except OSError:
-        pass
+        fd = None
+    except Exception as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            key_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_exc:
+            raise RuntimeError(
+                'BOOTSTRAP_WRAP_KEY_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+                (type(exc).__name__, type(cleanup_exc).__name__)
+            ) from None
+        raise
     return secret
 
 

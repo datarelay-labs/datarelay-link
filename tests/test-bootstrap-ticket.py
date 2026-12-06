@@ -1462,6 +1462,51 @@ def test_ticket_completion_read_failure_log_excludes_path_and_raw_error():
         env.cleanup()
 
 
+def test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key():
+    with tempfile.TemporaryDirectory() as tmp:
+        bootstrap = Path(tmp) / 'bootstrap'
+        original_write = os.write
+        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
+        calls = 0
+
+        def short_write(fd, data):
+            return original_write(fd, data[:1])
+
+        os.write = short_write
+        try:
+            secret = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
+            stored = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=False)
+            if stored != secret or len(stored) != 64:
+                fail('wrap key short write was not completed', 'stored key did not match generated key')
+                return
+            pass_('WRAP_KEY_SHORT_WRITE_COMPLETED')
+        finally:
+            os.write = original_write
+        key_path.unlink()
+
+        def fail_after_partial(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_write(fd, data[:1])
+            raise OSError('fixture wrap-key write failure')
+
+        os.write = fail_after_partial
+        try:
+            try:
+                MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
+            except OSError:
+                if key_path.exists():
+                    fail('partial wrap key remained after write failure')
+                    return
+                pass_('WRAP_KEY_WRITE_FAILURE_REMOVES_PARTIAL_KEY')
+            else:
+                fail('wrap key write failure was not propagated')
+                return
+        finally:
+            os.write = original_write
+
+
 def test_secret_directory_symlink_is_rejected_without_changing_target():
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / 'outside'
@@ -1603,6 +1648,7 @@ def main():
     test_allocator_startup_enforces_private_enrollment_directory()
     test_retention_cleanup_failure_is_logged_without_changing_best_effort_result()
     test_ticket_completion_read_failure_log_excludes_path_and_raw_error()
+    test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key()
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
