@@ -1022,8 +1022,10 @@ class ControlPlane:
                 if path.is_file():
                     try:
                         runtime_snap[path.name] = path.read_bytes()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        raise ControlPlaneError(
+                            "Cannot capture complete runtime activation snapshot; no changes were applied."
+                        ) from exc
         return runtime_snap
 
     def _restore_runtime_activation_snapshot(self, runtime_snap: dict[str, bytes]) -> None:
@@ -1035,15 +1037,19 @@ class ControlPlane:
             if path.is_file() and path.name not in wanted:
                 try:
                     path.unlink()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    raise ControlPlaneError(
+                        "Cannot complete runtime rollback: stale artifact could not be removed."
+                    ) from exc
         for name, data in runtime_snap.items():
             target = self.runtime / name
             target.write_bytes(data)
             try:
                 os.chmod(target, 0o600)
-            except OSError:
-                pass
+            except OSError as exc:
+                raise ControlPlaneError(
+                    "Cannot complete runtime rollback: artifact permissions could not be restored."
+                ) from exc
 
     def _rollback_precommit_runtime(self, runtime_snapshot: dict[str, bytes]) -> None:
         try:
@@ -1115,21 +1121,7 @@ class ControlPlane:
         if not backup_path:
             raise ControlPlaneError("activation checkpoint missing")
         self._restore_db_only(str(backup_path))
-        self.runtime.mkdir(parents=True, exist_ok=True)
-        wanted = set((checkpoint.get("runtime") or {}).keys())
-        for path in list(self.runtime.iterdir()):
-            if path.is_file() and path.name not in wanted:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        for name, data in (checkpoint.get("runtime") or {}).items():
-            target = self.runtime / name
-            target.write_bytes(data)
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
+        self._restore_runtime_activation_snapshot(checkpoint.get("runtime") or {})
 
     def _cleanup_activation_checkpoint(self, checkpoint: Optional[dict]) -> None:
         if not checkpoint:

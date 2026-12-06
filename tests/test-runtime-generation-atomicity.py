@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 from drlink_control_plane import ControlPlane
+from drlink_control_db import ControlPlaneError
 import drlink_v24 as v24
 import drlink_transitions as transitions
 import drlink_runtime_policy as policy
@@ -17,6 +18,69 @@ from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
 
 
 class GenerationAtomicity(unittest.TestCase):
+    def test_unreadable_runtime_artifact_blocks_activation_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                protected = next(path for path in plane.runtime.iterdir() if path.is_file())
+                read_bytes = Path.read_bytes
+
+                def fail_one_runtime_read(path):
+                    if path == protected:
+                        raise PermissionError("fixture read denial")
+                    return read_bytes(path)
+
+                with patch.object(Path, "read_bytes", fail_one_runtime_read):
+                    with self.assertRaisesRegex(ControlPlaneError, "runtime activation snapshot"):
+                        plane._runtime_activation_snapshot()
+            finally:
+                plane.close()
+
+    def test_failed_runtime_artifact_removal_is_not_reported_as_rollback_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                artifact = plane.runtime / "unexpected-runtime.json"
+                artifact.write_text("stale", encoding="utf-8")
+                original_unlink = Path.unlink
+
+                def fail_one_remove(path, *args, **kwargs):
+                    if path == artifact:
+                        raise PermissionError("fixture remove denial")
+                    return original_unlink(path, *args, **kwargs)
+
+                with patch.object(Path, "unlink", fail_one_remove):
+                    with self.assertRaisesRegex(ControlPlaneError, "automatic rollback was not fully successful"):
+                        plane._rollback_precommit_runtime({})
+                self.assertTrue(plane.status()["mismatch"])
+            finally:
+                plane.close()
+
+    def test_failed_runtime_permission_restore_is_not_reported_as_rollback_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                artifact = plane.runtime / "existing-runtime.json"
+                artifact.write_text("original", encoding="utf-8")
+                original_chmod = os.chmod
+
+                def fail_one_chmod(path, mode, *args, **kwargs):
+                    if Path(path) == artifact:
+                        raise PermissionError("fixture chmod denial")
+                    return original_chmod(path, mode, *args, **kwargs)
+
+                with patch("os.chmod", fail_one_chmod):
+                    with self.assertRaisesRegex(ControlPlaneError, "automatic rollback was not fully successful"):
+                        plane._rollback_precommit_runtime({artifact.name: b"original"})
+                self.assertTrue(plane.status()["mismatch"])
+            finally:
+                plane.close()
+
     def test_runtime_generation_transition_enforces_edge_and_expected_state(self):
         with tempfile.TemporaryDirectory() as root:
             plane = ControlPlane(root)
