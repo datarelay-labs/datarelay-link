@@ -37,6 +37,16 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("## O-013 — Direct one-resource CLI workflow", CLI.read_text(encoding="utf-8"))
         self.assertIn("## O-014 — Direct multi-resource ConfigurationBundle workflow", CLI.read_text(encoding="utf-8"))
 
+    def test_configuration_workflow_does_not_require_ai_configuration_adviser(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        self.assertIn("direct operator editing, atomicity", source)
+        self.assertIn("exercise the supported direct CLI and ConfigurationBundle workflows", source)
+        self.assertNotIn("Export->AI->Reapply", source)
+        self.assertNotIn("AI ConfigurationBundle", source)
+        # Retain the distinct AI/MCP product acceptance and applicable mirrors.
+        self.assertIn("real AI Identity, AI Access, MCP-client, OAuth", source)
+        self.assertIn("AI/MCP user workflow is applicable", source)
+
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()
         self.assertEqual(CLI.read_text(encoding="utf-8"),m.render())

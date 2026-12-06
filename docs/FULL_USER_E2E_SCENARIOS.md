@@ -1395,7 +1395,7 @@ The mandatory v2.4 use-case catalog is:
 | UC-07 Internet Access control | Allow approved web/package/git traffic and deny everything else from protected hosts | Internet selectors, Managed Host source, FQDN/IP/CIDR, policy lifecycle, real applications | U-006, U-012, A-005, C-005 |
 | UC-08 AI/MCP authorization | Onboard an AI identity, grant least privilege, perform allowed work and prove denied work/audit | AI Identity, Permission Object/Group, AI Access, OAuth approval, MCP TLS, access log | U-007, U-011, A-006, A-016, C-006, X-003..X-010 |
 | UC-09 Inventory/group/reference administration | Organize Managed Hosts and reusable selectors, inspect references, safely delete | Managed Host Group, Network/Service/Permission Groups, references, protected deletion | A-001, A-002, A-003, A-007, S-014 |
-| UC-10 Configuration as code | Export working state, have it changed, validate/diff/apply, reapply idempotently and recover from invalid bundles | Server/Agent ConfigurationBundle, file/stdin, Export->AI->Reapply, atomicity | O-007, O-014, A-010, S-018, C-010 |
+| UC-10 Configuration as code | Export working state, edit and validate it, review the diff, apply atomically, reapply idempotently and recover from invalid bundles | Server/Agent ConfigurationBundle, file/stdin, direct operator editing, atomicity | O-007, O-014, A-010, S-018, C-010 |
 | UC-11 Observe/audit/recover Server | Diagnose incidents, inspect history/revisions, back up, validate, restore, rollback, collect support evidence | diagnostics, audit, history, revisions, diff, backup/validate/restore, support bundle, clear | O-008, A-008, A-009, A-011, S-010, S-021 |
 | UC-12 Agent operations and recovery | Pause/resume/restart/synchronize/autostart/update/reboot and preserve identity/endpoints | Agent lifecycle, product/engine update separation, outage/reconnect | O-005, O-006, O-009, O-010, O-011, S-007, S-015, C-008, C-012, C-013 |
 | UC-13 Upgrade and reinstall | Move a prior stable install to the candidate, handle failed update, uninstall/reinstall without false success | Server/Agent update, engine check/update, uninstall/reinstall, recovery | A-015, A-019, A-020, O-009, O-011 |
@@ -4331,7 +4331,7 @@ USER_E2E_REQUEST
 -> start each independent use-case lane as soon as enough public UX has been discovered; do not wait for serial happy-path completion
 -> keep all DRLink control/configuration/lifecycle actions CLI-only
 -> execute every applicable use case again through AI assistance from the same natural-language goal, using only user-visible CLI/menu/help/wizard/error/status output for recovery; acting personas do not consult manuals/runbooks
--> exercise AI one-shot, AI error-correction, AI ConfigurationBundle, Export->AI->Reapply, and cross-context split workflows
+-> exercise the supported direct CLI and ConfigurationBundle workflows, including error correction, atomic apply, idempotent reapply, and Server/Agent ownership boundaries
 -> continuously audit every user-visible surface for terminology drift, ambiguity, role/context confusion, misleading state, invalid/stale generated guidance, unclear impact, and missing next actions
 -> retain evidence
 -> report every skipped/blocked scenario honestly
