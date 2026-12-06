@@ -1658,6 +1658,8 @@ def domain_help(topic, role):
             "  set ai-access <RULE> enabled|disabled\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
+            "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"
+            "The Rule-local enabled|disabled form changes only that Rule. Reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test ai-access source <IDENTITY> destination <DEST> permission <PERM>\n"
             "  show ai-access\n"
             "  show ai-access-log\n"

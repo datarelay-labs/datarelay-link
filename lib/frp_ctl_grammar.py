@@ -4414,8 +4414,8 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
     if line.rstrip() == "set ai-access" and line[-1:].isspace():
         return "\n".join(["<Enter>  Create or configure an AI Access Rule", "<RULE>   Type a new Rule name to create; select an existing Rule to edit"] + [
             "%s  %s" % (item, {
-                "enabled": "Enable AI Access enforcement",
-                "disabled": "Disable AI Access enforcement (DENY ALL)",
+                "enabled": "Global enforcement ON; this does not create or enable a Rule",
+                "disabled": "Global enforcement OFF (DENY ALL)",
             }.get(item, "Edit this AI Access Rule")) for item in matches
         ])
     if line.rstrip() == "unset ai-access" and line[-1:].isspace():
@@ -4598,6 +4598,15 @@ def _catalog_candidates(
         return None if root in FALLTHROUGH_ROOTS else []
     if not CATALOG.role_allows(cmd["roles"], role):
         return None if root in FALLTHROUGH_ROOTS else []
+    if probe == ["set", "ai-access"]:
+        # Keep the global enforcement tokens visible, along with existing
+        # Rule selectors. The Tab display explains how to type a new name.
+        rules = list((inventory or {}).get(CATALOG.C_AI_RULE) or [])
+        candidates = ["enabled", "disabled"] + [
+            name for name in rules
+            if str(name).casefold() not in {"enabled", "disabled"}
+        ]
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
     def _longer_path_children():
         nxt = []
         for row in CATALOG.COMMANDS:

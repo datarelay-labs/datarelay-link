@@ -43,6 +43,7 @@ payload = {
     "services": {"aabbccdd0011": ["ssh"]},
     "local_services": [],
     "groups": ["Office", "Example"],
+    "inventory": {"ai-access-rules": ["existing-rule"]},
 }
 env["FRP_CTL_GRAMMAR_PAYLOAD"] = json.dumps(payload)
 
@@ -196,6 +197,27 @@ for prefix in ("show managed-host-group ", "set managed-host aabbccdd0011 group 
     if prefix + "Example" not in observed or "STUB_FRPCTL" in observed:
         raise SystemExit("Managed Host Group Tab failed: " + observed)
 print("PTY_MANAGED_HOST_GROUP_COMPLETION=PASS")
+
+# AI Access Rule discovery shares its root with global enforcement toggles.
+# Tab must explain the free-form new Rule selector and identify global effects.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access \t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in (
+    "<RULE>",
+    "Type a new Rule name to create",
+    "existing-rule",
+    "Global enforcement ON",
+    "DENY ALL",
+):
+    if expected not in observed:
+        raise SystemExit("AI Access Rule discovery missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("AI Access Tab dispatched a mutation")
+print("PTY_AI_ACCESS_RULE_DISCOVERY=PASS")
 
 try:
     os.write(master, b"\x04")
