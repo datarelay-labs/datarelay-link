@@ -1065,3 +1065,19 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 | N-002 batch bootstrap directory permissions | Managed batch ticket issuance | FIXED (narrow sample) | Batch issuance fails closed if the enrollment directory cannot be confirmed mode 0700; no credential files remain | RED: actual batch issue API accepted injected chmod failure. GREEN: shared `ensure_secret_dir` rejects it; focused regression PASS; `python3 tests/test-bootstrap-ticket.py` PASS; py_compile/diff check PASS. Artifact build PASS at source cc776293 (1008-file SHA256SUMS, 7 hashes, SBOM, provenance, governance). | `cc7762934528b1bba260f73c4949ea30ca096f62` | N-002 inventory remains open; exact-head CI/R2 pending after evidence commit. |
 
 | N-002 bootstrap handle index directory permissions | Compact-handle index during batch ticket persistence | FIXED (narrow sample) | Issuance fails closed if `handles/` cannot be confirmed mode 0700; pair rollback removes all created records | RED: old mkdir/chmod-suppress accepted injected failure. GREEN: focused public batch regression PASS and no JSON residue; full `python3 tests/test-bootstrap-ticket.py` PASS; py_compile/diff check PASS. Artifact build PASS at source ad0e50e7 (1009-file SHA256SUMS, 7 hashes, SBOM, provenance, governance). | `ad0e50e738246fee3d8753cd90233615b6817113` | N-002 inventory remains open; latest exact-head CI/R2 pending after evidence commit. |
+
+## Exact-head A1–A15 audit refresh (source HEAD `f571084d90e6044d3277528445815c71c7dae225`)
+
+| Finding(s) | Current-head evidence | Disposition/remaining obligation |
+|---|---|---|
+| A1 | malformed Basic OAuth HTTP regression PASS 1/1 (corrected PATH; scoped loopback approval) | Focused current-head check passed; terminal full review remains under N-003. |
+| A2, A6 | batch transaction ownership PASS 11/11 | Focused current-head check passed; terminal full review remains under N-003. |
+| A3 | analyzer contract PASS 16/16; strict structure lint S1–S7=0 | Focused checks passed; terminal adoption/review remains under N-003 and 244-row proof. |
+| A4 | Read-only binding audit: 244 rows, 244 unique IDs, zero source/implementation commit mismatches | Current ledger provenance is consistent; terminal behavioral proof remains open. |
+| A5 | Retro manifest verification PASS (35 entries); retro report tests 7/7 | Full final-candidate retro replay remains OPEN. |
+| A7–A9 | AI claim revalidation 28/28; AI job safety 41/41; authorization equivalence 3/3 | Focused current-head checks passed; terminal full review remains under N-003. |
+| A10 | Server epoch protocol 11/11; Remote Service distributed atomicity 48/48 | Focused current-head checks passed; terminal full review remains under N-003. |
+| A11 | Restore Client inventory 17/17 | Focused current-head check passed; terminal restore inventory gate remains required. |
+| A12, A14 | Managed Host retirement 12/12 | Focused current-head checks passed; terminal retirement gate remains required. |
+| A13 | `test-show-enrollments.sh` and enrollment retention policy suite PASS | Focused current-head checks passed; terminal full review remains under N-003. |
+| A15 | Schema migration transaction boundaries 5/5; AI schema once 8/8; JSON1 independence 5/5 | Focused current-head checks passed; terminal full review remains under N-003. |
