@@ -26,6 +26,7 @@ The `chmod` exception now emits only its exception type and a concise diagnostic
 - `git diff --check`: PASS.
 - `bash scripts/build-release-artifacts.sh`: PASS on source commit `296c939c177b4b22839bd18b67b013f111c67a60`; bundle generation, 1005-file SHA256SUMS, seven release artifact hashes, SBOM/provenance and release governance all passed.
 - The first `bash tests/test-change-closure-artifacts.sh` attempt stopped before assertions because its temporary `git worktree add` targeted shared metadata under `/home/aella/datarelay-link-dev/.git/worktrees/repo`, which is outside this worktree's writable scope. No external metadata changed. Replaced it with a temporary `git clone --shared` checkout: the clone keeps its own refs/worktree in `/tmp`, reads existing Git objects without copying the multi-gigabyte object store, and does not write shared Git metadata. The first no-hardlinks clone experiment was stopped before checkout after it began copying 4.7 GB; that attempt is not a test result.
+- Exact artifact closure at candidate `cf631b998bc672d38749f1bb5577419852426238`: `bash tests/test-change-closure-artifacts.sh` PASS — derived bundle parity, SHA256SUMS parity, release-manifest provenance, release artifact ordering, and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. Expected warning: the generated artifacts bind to source commit `296c939c`, preceding the docs/artifact closure commit.
 
 ### Exact residual IDs
 
