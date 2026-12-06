@@ -92,6 +92,10 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         text = format_tab_candidates("system diff ", candidates, "server")
         self.assertIn("Use two revision IDs", text)
         self.assertEqual(self._complete("system diff 14 "), ["13", "12"])
+        agent_candidates = completion_candidates(
+            "system diff ", "client", [], {}, [], trailing=True, inventory=self.inventory
+        )
+        self.assertEqual(agent_candidates, ["configuration"])
 
     def test_tab_display_teaches_arbitrary_new_name_without_executing_it(self):
         candidates = self._complete("set ai-access ")
