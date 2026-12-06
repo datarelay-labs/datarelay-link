@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -106,12 +108,115 @@ def build_archive(staging: Path, payload: Path) -> Path:
 
 def main() -> int:
     mod = load_restore()
+    source = (ROOT / "tools" / "frp-restore").read_text(encoding="utf-8")
+    restore_main = source.split("def main() -> int:", 1)[1].split("\nif __name__", 1)[0]
+    assert restore_main.index("require_single_server_role(root)") < restore_main.index("_write_txn(root, snapshot")
+    assert restore_main.index("require_single_server_role(root)") < restore_main.index("restart_services(root")
     with tempfile.TemporaryDirectory() as tmp:
         staging = Path(tmp)
+        lock_path = staging / "host-role.lock"
+        previous_lock_path = os.environ.get("DRLINK_HOST_ROLE_LOCK_FILE")
+        os.environ["DRLINK_HOST_ROLE_LOCK_FILE"] = str(lock_path)
+        first_lock = mod.acquire_host_role_lock("")
+        assert first_lock is not None
+        try:
+            try:
+                mod.acquire_host_role_lock("")
+            except mod.RestoreError as exc:
+                assert "already running" in str(exc)
+            else:
+                raise AssertionError("restore did not join the shared host-role lock")
+        finally:
+            mod.release_host_role_lock(first_lock)
+            if previous_lock_path is None:
+                os.environ.pop("DRLINK_HOST_ROLE_LOCK_FILE", None)
+            else:
+                os.environ["DRLINK_HOST_ROLE_LOCK_FILE"] = previous_lock_path
+        assert mod.acquire_host_role_lock(str(staging)) is None
+        print("RESTORE_SHARED_ROLE_LOCK=PASS")
+
+        # Server restore may initialize an empty host or repair one Server.
+        # It must never reinterpret an Agent, dual-role, or corrupt host as a
+        # Server destination before the restore transaction starts.
+        role_empty = staging / "role-empty"
+        role_empty.mkdir()
+        assert mod.require_single_server_role(role_empty) == "uninstalled"
+        role_server = staging / "role-server"
+        (role_server / "etc/drlink").mkdir(parents=True)
+        (role_server / "etc/drlink/config.json").write_text("{}\n", encoding="utf-8")
+        assert mod.require_single_server_role(role_server) == "partial_server"
+        role_agent = staging / "role-agent"
+        (role_agent / "etc/frp").mkdir(parents=True)
+        agent_marker = role_agent / "etc/frp/client-state.json"
+        agent_marker.write_text("{}\n", encoding="utf-8")
+        role_conflicting = staging / "role-conflicting"
+        for name, marker in (
+            ("Agent", role_agent),
+            ("conflicting", role_conflicting),
+            ("corrupt", None),
+        ):
+            candidate = marker or (staging / ("role-" + name))
+            if name == "conflicting":
+                (candidate / "etc/drlink").mkdir(parents=True)
+                (candidate / "etc/frp").mkdir(parents=True)
+                (candidate / "etc/drlink/config.json").write_text("{}\n", encoding="utf-8")
+                (candidate / "etc/frp/client-state.json").write_text("{}\n", encoding="utf-8")
+            elif name == "corrupt":
+                (candidate / "etc/frp").mkdir(parents=True)
+                (candidate / "etc/frp/client-state.json").write_text("{bad\n", encoding="utf-8")
+            before = {
+                str(path.relative_to(candidate)): path.read_bytes()
+                for path in candidate.rglob("*") if path.is_file()
+            }
+            try:
+                mod.require_single_server_role(candidate)
+            except mod.RestoreError:
+                pass
+            else:
+                raise AssertionError("%s role accepted a Server restore" % name)
+            after = {
+                str(path.relative_to(candidate)): path.read_bytes()
+                for path in candidate.rglob("*") if path.is_file()
+            }
+            assert after == before, (name, "role guard mutated its destination")
+        print("RESTORE_SINGLE_ROLE_GUARD=PASS")
+
         payload = staging / "payload"
         payload.mkdir()
         write_min_payload(payload)
         archive = build_archive(staging, payload)
+        restore_target = staging / "restore-conflict-target"
+        (restore_target / "etc/drlink").mkdir(parents=True)
+        (restore_target / "etc/frp").mkdir(parents=True)
+        (restore_target / "etc/drlink/config.json").write_text("{}\n", encoding="utf-8")
+        (restore_target / "etc/frp/client-state.json").write_text("{}\n", encoding="utf-8")
+        target_before = {
+            str(path.relative_to(restore_target)): path.read_bytes()
+            for path in restore_target.rglob("*") if path.is_file()
+        }
+        old_root = os.environ.get("FRP_DEPLOY_TEST_ROOT")
+        old_argv = sys.argv[:]
+        os.environ["FRP_DEPLOY_TEST_ROOT"] = str(restore_target)
+        sys.argv = ["frp-restore", "--yes", str(archive)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                assert mod.main() == 1
+        finally:
+            sys.argv = old_argv
+            if old_root is None:
+                os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
+            else:
+                os.environ["FRP_DEPLOY_TEST_ROOT"] = old_root
+        assert "identities conflict" in stderr.getvalue()
+        target_after = {
+            str(path.relative_to(restore_target)): path.read_bytes()
+            for path in restore_target.rglob("*") if path.is_file()
+        }
+        assert target_after == target_before
+        assert not (restore_target / "var/lib/drlink/restore-pending.json").exists()
+        print("RESTORE_CONFLICT_BEFORE_MUTATION=PASS")
+
         mod.validate_to_temp(archive)
         print("RESTORE_PREFLIGHT_VALID=PASS")
 

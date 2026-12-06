@@ -1029,6 +1029,73 @@ def installed_client_role(root: Path) -> bool:
     return (root / "etc/systemd/system/drlink-client.service").is_file()
 
 
+def require_single_server_role(root: Path) -> str:
+    """Fail closed before applying a Server backup to Agent/conflicting state."""
+    try:
+        doctor = _load_module("frp_doctor_restore_role", "frp_doctor.py")
+        if doctor is None:
+            raise RuntimeError("frp_doctor.py is unavailable")
+        doctor_root = "" if root == Path("/") else str(root)
+        role = doctor.detect_role(doctor.Paths(doctor_root)).get("role") or "unknown"
+    except Exception as exc:
+        raise RestoreError(
+            "role diagnostics failed; refusing Server restore"
+        ) from exc
+    if role in ("uninstalled", "server", "partial_server"):
+        return role
+    if role == "conflict":
+        raise RestoreError(
+            "Server restore is refused because Server and Agent identities conflict"
+        )
+    raise RestoreError(
+        "Server restore requires a single Server or uninstalled host; detected %s" % role
+    )
+
+
+def acquire_host_role_lock(test_root: str = "") -> int | None:
+    """Join the installer/update host-role lock for a live Server restore."""
+    if test_root:
+        return None
+    try:
+        import fcntl
+
+        path = Path(os.environ.get(
+            "DRLINK_HOST_ROLE_LOCK_FILE", "/run/drlink-host-role-install.lock"
+        ))
+        if path.is_symlink():
+            raise RestoreError("unsafe host role installation lock path")
+        fd = os.open(
+            str(path),
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise RestoreError("host role installation lock is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise RestoreError(
+                "another Server or Agent install/update/restore is already running"
+            ) from exc
+        return fd
+    except RestoreError:
+        raise
+    except Exception as exc:
+        raise RestoreError("could not acquire host role installation lock") from exc
+
+
+def release_host_role_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def verify_restored_control_state(
     root: Path,
     in_rollback: bool = False,
@@ -1485,6 +1552,15 @@ def main() -> int:
             if candidate_temp is not None:
                 candidate_temp.cleanup()
 
+    host_role_lock_fd = None
+    try:
+        host_role_lock_fd = acquire_host_role_lock(test_root)
+        require_single_server_role(root)
+    except RestoreError as exc:
+        release_host_role_lock(host_role_lock_fd)
+        error(str(exc))
+        return 1
+
     candidate_temp = None
     rollback_temp = None
     locks = _load_module("frp_control_locks", "frp_control_locks.py")
@@ -1584,6 +1660,7 @@ def main() -> int:
             rollback_temp.cleanup()
         if candidate_temp is not None:
             candidate_temp.cleanup()
+        release_host_role_lock(host_role_lock_fd)
 
 
 if __name__ == "__main__":
