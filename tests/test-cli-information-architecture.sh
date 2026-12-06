@@ -45,14 +45,22 @@ for label in Status Diagnostics "Support Bundle" "Version Information" Updates; 
 done
 pass CLIENT_ROOT_DOMAINS
 
-BOTH_MENU="$(python3 - <<'PY'
+INVALID_ROLE_MENU="$(python3 - <<'PY'
 import frp_cli_catalog as c
 print(c.render_guided_menu("both"))
 PY
 )"
-echo "$BOTH_MENU" | grep -q 'Managed Hosts' || fail "dual-role must use server domain root"
-! echo "$BOTH_MENU" | grep -q 'Client operations' || fail "dual-role must not split Client/Server ops"
-pass DUAL_ROLE_SERVER_DOMAIN_ROOT
+[[ -z "$INVALID_ROLE_MENU" ]] || fail "unsupported both-role menu must be empty"
+python3 - <<'PY' || fail "unsupported role must not resolve to a product role"
+import frp_cli_catalog as c
+import frp_ctl_grammar as g
+assert c.role_parts("both") == (False, False)
+assert c.role_parts("dual") == (False, False)
+assert c._nav_key_for_role("conflict") == ""
+assert g._role_parts("both") == (False, False)
+assert g._role_parts("dual") == (False, False)
+PY
+pass REJECT_UNSUPPORTED_COMBINED_ROLE
 
 # --- ROOT ? / help domain-oriented ---
 QMARK="$(python3 - <<'PY'

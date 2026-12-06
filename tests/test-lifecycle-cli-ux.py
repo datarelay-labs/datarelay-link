@@ -36,10 +36,10 @@ class LifecycleCliUx(unittest.TestCase):
         labels = [row[1] for row in catalog.navigation_entries("server.system")]
         self.assertIn("Uninstall Data Relay Link", labels)
 
-    def test_both_system_menu_has_client_lifecycle_and_uninstall(self):
-        labels = [row[1] for row in catalog.navigation_entries("both.system")]
-        for need in ("Pause Agent", "Resume Agent", "Uninstall Data Relay Link"):
-            self.assertIn(need, labels)
+    def test_combined_role_has_no_product_menu(self):
+        self.assertEqual(catalog.navigation_entries("both"), [])
+        self.assertEqual(catalog.navigation_entries("both.system"), [])
+        self.assertEqual(catalog._nav_key_for_role("both"), "")
 
     def test_client_lifecycle_match_actions(self):
         cases = {

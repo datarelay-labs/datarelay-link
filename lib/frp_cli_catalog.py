@@ -663,7 +663,7 @@ HIDDEN_COMPAT_ALIASES = {}
 # --- role helpers ---------------------------------------------------------
 def role_parts(role):
     role = (role or "").strip().lower()
-    return role in ("client", "partial_client", "both", "dual"), role in ("server", "partial_server", "both", "dual")
+    return role in ("client", "partial_client"), role in ("server", "partial_server")
 
 
 def role_allows(roles, role):
@@ -2527,108 +2527,13 @@ NAVIGATION_TREE = {
     ),
 }
 
-# Dual-role hosts use the server product-domain root (not Client/Server ops),
-# and distinguish published vs local services inside Services.
-NAVIGATION_TREE["both"] = (
-    (
-        "both_hosts",
-        "Managed Hosts",
-        "Connect and manage Managed Hosts / Agents",
-        "submenu",
-        "server.hosts",
-    ),
-    (
-        "both_network_objects",
-        "Network Objects",
-        "IP, CIDR, FQDN Network Objects and Groups",
-        "submenu",
-        "server.network_objects",
-    ),
-    (
-        "both_service_objects",
-        "Service Objects",
-        "TCP, UDP and Fixed TCP Service Objects and Groups",
-        "submenu",
-        "server.service_objects",
-    ),
-    (
-        "both_remote",
-        "Remote Access",
-        "Remote Access policy rules and tests",
-        "submenu",
-        "server.remote",
-    ),
-    (
-        "both_remote_services",
-        "Remote Services",
-        "Agent-local Remote Services on this host",
-        "submenu",
-        "client.remote_services",
-    ),
-    (
-        "both_internet",
-        "Internet Access",
-        "Internet Access policy rules and tests",
-        "submenu",
-        "server.internet",
-    ),
-    (
-        "both_ai",
-        "AI Access",
-        "MCP Server, AI Identities, Access Rules, Permissions and Log",
-        "submenu",
-        "server.ai",
-    ),
-    (
-        "both_system",
-        "System",
-        "Status, settings, backup, updates, agent lifecycle and diagnostics",
-        "submenu",
-        "both.system",
-    ),
-    ("both_help", "Help", "", "help", None),
-    ("exit", "Exit", "", "exit", None),
-)
-NAVIGATION_TREE["both.system"] = (
-    ("both_sys_status", "Status", "", "command", "system status"),
-    ("both_sys_settings", "Server Settings", "", "submenu", "server.system.settings"),
-    ("both_sys_backup", "Backup & Restore", "", "submenu", "server.system.backup"),
-    ("both_sys_pause", "Pause Agent", "", "command", "system pause"),
-    ("both_sys_resume", "Resume Agent", "", "command", "system resume"),
-    ("both_sys_restart", "Restart Agent", "", "command", "system restart"),
-    ("both_sys_autostart", "Agent Autostart", "", "submenu", "client.agent.autostart"),
-    ("both_sys_updates", "Updates", "", "submenu", "server.system.updates"),
-    ("both_sys_diag", "Diagnostics", "", "submenu", "server.system.diagnostics"),
-    ("both_sys_audit", "Audit Log", "", "command", "system audit"),
-    ("both_sys_version", "Version Information", "", "command", "system version"),
-    ("both_sys_uninstall", "Uninstall Data Relay Link", "", "command", "system uninstall"),
-    ("both_sys_config", "Configuration", "", "submenu", "server.system.configuration"),
-    ("both_sys_revisions", "Revisions / Rollback", "", "submenu", "server.system.revisions"),
-    ("both_sys_certificates", "Certificates", "", "submenu", "server.system.certificates"),
-    ("both_sys_agent", "Agent status", "", "command", "show agent"),
-    ("both_sys_sync", "Synchronize Remote Services", "", "command", "system synchronize"),
-    ("back", "Back", "", "back", None),
-)
-NAVIGATION_TREE["both.services"] = (
-    ("both_svc_published", "Remote Services (Agent)", "", "command", "show remote-services"),
-    (
-        "both_svc_local",
-        "Remote Services on this machine",
-        "",
-        "submenu",
-        "client.remote_services",
-    ),
-    ("back", "Back", "", "back", None),
-)
-
-
 def _nav_key_for_role(role):
     client, server = role_parts(role)
-    if client and server:
-        return "both"
     if client:
         return "client"
-    return "server"
+    if server:
+        return "server"
+    return ""
 
 
 def navigation_entries(menu_key):
@@ -2671,7 +2576,7 @@ def navigation_resolve(menu_key, choice):
 # --- U-013: consistent navigation semantics -----------------------------------
 #   ?  context help for the current menu (stay in the menu)
 #   0  previous menu (submenus); not available at a top-level menu
-NAV_ROOT_KEYS = frozenset({"client", "server", "both"})
+NAV_ROOT_KEYS = frozenset({"client", "server"})
 
 
 def navigation_is_root(menu_key):
@@ -2724,6 +2629,8 @@ def navigation_classify(menu_key, choice):
       select  -- a valid number; entry is the navigation row
       invalid -- anything else; stay
     """
+    if not navigation_entries(menu_key):
+        return ("invalid", None)
     text = str(choice or "").strip()
     if text == "?":
         return ("help", None)
@@ -2840,6 +2747,8 @@ def guided_menu_entries(role):
 def render_guided_menu(role):
     """Text block for the numbered guided menu (root domains only)."""
     key = _guided_menu_key(role)
+    if not key:
+        return ""
     title = "Data Relay Link — " + (
         "Agent Host" if key == "client" else "DRLink Server"
     )

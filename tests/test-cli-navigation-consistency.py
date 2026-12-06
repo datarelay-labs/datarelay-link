@@ -108,10 +108,11 @@ class NavigationSemantics(unittest.TestCase):
             self.assertEqual(entry[3], "back", key)
 
     def test_zero_is_not_exit_at_top_menu(self):
-        for key in ("client", "server", "both"):
+        for key in ("client", "server"):
             kind, entry = catalog.navigation_classify(key, "0")
             self.assertEqual(kind, "top", key)
             self.assertIsNone(entry, key)
+        self.assertEqual(catalog.navigation_classify("both", "0"), ("invalid", None))
 
     def test_digits_and_garbage(self):
         kind, entry = catalog.navigation_classify("server", "7")

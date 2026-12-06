@@ -248,16 +248,11 @@ frpctl_audit_tail
             self.assertIn("client.enrolled", out)
             self.assertNotIn('"event":', out)
 
-    def test_dual_role_lifecycle_labels_are_client_scoped(self):
-        tree = CATALOG.NAVIGATION_TREE["both.system"]
-        labels = {row[1]: row[4] for row in tree if row[3] == "command"}
-        self.assertEqual(labels.get("Pause Agent"), "system pause")
-        self.assertEqual(labels.get("Resume Agent"), "system resume")
-        self.assertEqual(labels.get("Restart Agent"), "system restart")
-        autostart = [row for row in tree if row[0] == "both_sys_autostart"]
-        self.assertEqual(len(autostart), 1)
-        self.assertEqual(autostart[0][1], "Agent Autostart")
-        self.assertEqual(autostart[0][3:], ("submenu", "client.agent.autostart"))
+    def test_combined_role_has_no_public_navigation(self):
+        self.assertNotIn("both", CATALOG.NAVIGATION_TREE)
+        self.assertNotIn("both.system", CATALOG.NAVIGATION_TREE)
+        self.assertEqual(CATALOG.role_parts("both"), (False, False))
+        self.assertEqual(CATALOG.render_guided_menu("both"), "")
         commands = {row[4] for row in CATALOG.NAVIGATION_TREE["client.agent.autostart"]
                     if row[3] == "command"}
         self.assertEqual(commands, {"system autostart", "system autostart enable",
@@ -272,12 +267,12 @@ frpctl_audit_tail
             self.assertEqual(cmd.get("roles"), "client")
             self.assertIn("agent", cmd.get("summary", "").lower())
 
-    def test_dual_role_product_update_fail_fast_in_source(self):
+    def test_conflicting_role_is_rejected_before_dispatch(self):
         src = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        self.assertIn("DUAL_ROLE_PRODUCT_UPDATE=FAIL_FAST", src)
-        self.assertIn("frpctl_verify_dual_role_shared_runtime", src)
-        # Must not continue server update after client failure.
-        self.assertIn("Server role update was not started", src)
+        guard = src.index('case "$(frpctl_role_token)" in', src.index("frpctl_dispatch()"))
+        dispatch = src.index("frpctl_dispatch_canonical", guard)
+        self.assertLess(guard, dispatch)
+        self.assertIn("conflicting Server and Agent role markers", src[guard:dispatch])
 
     def test_rollback_guidance_preserves_markers(self):
         common = (LIB / "frp-common.sh").read_text(encoding="utf-8")
@@ -390,101 +385,25 @@ frpctl_audit_tail
         self.assertIn("restore", help_txt)
 
 
-    def test_dual_role_update_fail_fast_runtime(self):
-        """Client failure must not start server project update on dual-role hosts."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # Minimal dual-role markers.
-            for rel in (
-                "etc/systemd/system/drlink-client.service",
-                "etc/systemd/system/drlink-server.service",
-                "usr/local/lib/drlink",
-                "usr/local/bin",
-                "etc/drlink",
-            ):
-                path = root / rel
-                if rel.endswith(".service"):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text("[Unit]\nDescription=fixture\n")
-                else:
-                    path.mkdir(parents=True, exist_ok=True)
-            (root / "etc/drlink/version").write_text(
-                "PROJECT_VERSION=2.4.0\nSOURCE_REF=test\nBUNDLE_SHA256=abc\n"
-            )
-            for rel in (
-                "usr/local/lib/drlink/frpctl",
-                "usr/local/lib/drlink/frp_cli_final_commands.json",
-                "usr/local/lib/drlink/frp_cli_catalog.py",
-                "usr/local/bin/drlink",
-            ):
-                p = root / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("fixture-" + rel + "\n")
-                p.chmod(0o755 if "frpctl" in rel or rel.endswith("drlink") else 0o644)
-
-            env = os.environ.copy()
-            env.update(
-                {
-                    "FRP_CTL_SOURCED": "1",
-                    "FRP_DEPLOY_TEST_ROOT": str(root),
-                    "FRP_CTL_TEST_ROOT": str(root),
-                    "FRP_CLIENT_TEST_ROOT": str(root),
-                    "FRP_SERVER_TEST_ROOT": str(root),
-                    "PATH": str(root / "usr/local/bin") + ":" + env.get("PATH", ""),
-                }
-            )
-            # Stub client update failure and server update success markers.
-            (root / "usr/local/bin/frp-client").write_text(
-                "#!/bin/sh\necho CLIENT_UPDATE_RAN >&2\nexit 41\n"
-            )
-            (root / "usr/local/bin/frp-client").chmod(0o755)
-            (root / "usr/local/bin/frp-project-update").write_text(
-                "#!/bin/sh\necho SERVER_UPDATE_RAN >&2\nexit 0\n"
-            )
-            (root / "usr/local/bin/frp-project-update").chmod(0o755)
-
-            script = r"""
+    def test_conflict_dispatch_is_runtime_fail_closed(self):
+        script = r"""
 set -euo pipefail
 export FRP_CTL_SOURCED=1
 . "%s/tools/frpctl"
-# Force dual-role detection.
-frpctl_is_client() { return 0; }
-frpctl_is_server() { return 0; }
-frpctl_client_update() { echo CLIENT_UPDATE_RAN >&2; return 41; }
-frpctl_run() {
-  local name="$1"; shift || true
-  if [[ "$name" == "frp-project-update" ]]; then
-    echo SERVER_UPDATE_RAN >&2
-    return 0
-  fi
-  command "$name" "$@"
-}
-result='{"passthrough":[]}'
-_frpctl_pt=()
+frpctl_role_token() { echo conflict; }
+frpctl_dispatch_canonical() { echo MUTATION_REACHED >&2; return 0; }
 set +e
-_frp_up_rc=0
-frpctl_with_pt frpctl_client_update || _frp_up_rc=$?
-if [[ "${_frp_up_rc}" -ne 0 ]]; then
-  echo "ERROR: client role product update failed; server role update was not started." >&2
-  echo "DUAL_ROLE_PRODUCT_UPDATE=FAIL_FAST" >&2
-else
-  frpctl_with_pt frpctl_run frp-project-update || _frp_up_rc=$?
-  echo SERVER_CONTINUED >&2
-fi
-echo RC=$_frp_up_rc
+frpctl_dispatch system update product
+rc=$?
+set -e
+test "$rc" -eq 1
 """ % ROOT
-            proc = subprocess.run(
-                ["bash", "-c", script],
-                env=env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            combined = proc.stdout + proc.stderr
-            self.assertIn("CLIENT_UPDATE_RAN", combined)
-            self.assertIn("DUAL_ROLE_PRODUCT_UPDATE=FAIL_FAST", combined)
-            self.assertNotIn("SERVER_UPDATE_RAN", combined)
-            self.assertIn("RC=41", combined)
+        proc = subprocess.run(["bash", "-c", script], text=True,
+                              capture_output=True, check=False)
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+        self.assertIn("conflicting Server and Agent role markers", combined)
+        self.assertNotIn("MUTATION_REACHED", combined)
 
     def test_rollback_guidance_is_human_executable(self):
         common = (LIB / "frp-common.sh").read_text(encoding="utf-8")

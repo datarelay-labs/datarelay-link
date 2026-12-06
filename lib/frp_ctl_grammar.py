@@ -743,8 +743,8 @@ def quote_token(token):
 
 def _role_parts(role):
     role = (role or "").strip().lower()
-    client = role in ("client", "both", "dual")
-    server = role in ("server", "both", "dual")
+    client = role in ("client", "partial_client")
+    server = role in ("server", "partial_server")
     return client, server
 
 
