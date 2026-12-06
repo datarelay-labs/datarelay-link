@@ -984,3 +984,17 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 - A1–A15 independent full review/provenance remains OPEN/PARTIAL; A13 has RED/GREEN on `28c511fa`; N-002 full exception disposition remains OPEN despite these sampled fixes; N-003/N-006 and all 244 behavioral proof rows remain OPEN/PARTIAL.
 - MHJ-0..5 residual native/client/transport acceptance; HSI-0..4 product-origin/cookie/WebSocket acceptance; PKG-0..5 exhaustive install/update/rollback and migration acceptance; P-1/P-4; H-1/H-2/H-5; terminal full non-Docker suite, retro replay and final exact-HEAD gate remain open.
 - ChatGPT/Claude authenticated E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No merge, stable publication, release, production action or permission change occurred.
+
+## Phase 52 — rerun F-001 TLS lifecycle with corrected PATH (2026-12-06)
+
+- At exact source HEAD `857f435b2c7c68c95ddf5aa131ac18e07e9ae520`, ran `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-mcp-public-tls-lifecycle.py` under the owner-authorized ordinary loopback-fixture approval. Result: exit 0, 37 tests passed in 73.733s, including `test_public_import_and_purge_converge_live_frontend_sni` using the installed `/usr/sbin/nginx`. The test's nginx process uses its isolated temporary prefix; no host nginx service/config was touched. This confirms the earlier F-001 missing-nginx result was caused by the runner PATH, not an absent dependency.
+- The same command was first attempted without escalation; 34 cases ran and three loopback fixtures errored at `socket()` with `PermissionError: [Errno 1] Operation not permitted`. That sandbox denial was not treated as a product failure or PASS. The identical command was then approved and completed with all 37 passing.
+- Reviewed direct test subprocess/tool references. `test-mcp-public-tls-lifecycle.py` resolves nginx through PATH and therefore requires the corrected PATH above; `test-oauth-manual-consent-browser.py`, `test-mcp-public-endpoint-e2e.py`, and `test-frontend-proxy.py` try `/usr/sbin/nginx` before PATH lookup. No direct test shell-out to `ip`, `ss`, `iptables`, or `sysctl` was identified. No repository PATH change or test skip was added.
+- This is current-source evidence for the F-001 rerun only. It does not close the independent A1–A15/N-002/N-003/N-006 review, other baseline rows, HSI/PKG/MHJ acceptance, or final gate.
+
+### Exact residual IDs after Phase 52
+
+- Close the tracked report/checksum artifact state, push, and obtain exact-head lint, Windows, macOS, Engineering System and TEST-only R2 CI for the evidence commit. The preceding `857f435b` workflow set is not transferable to a new artifact commit.
+- A1–A15 independent review/provenance, broad N-002/N-003/N-006 disposition, and all 244 behavioral closure rows remain OPEN/PARTIAL. MHJ-0..5 native/transport/client acceptance remains partial; HSI-0..4 product-app acceptance and PKG-0..5 terminal acceptance remain partial. P-1/P-4 and H-1/H-2/H-5 remain open.
+- Final same-HEAD full non-Docker suite, retro replay, cross-platform F-012 current-head receipts and final exact-head gate remain outstanding. Authenticated ChatGPT/Claude E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`.
+- No merge, stable publication, release, production action, live configuration change or permission change occurred.
