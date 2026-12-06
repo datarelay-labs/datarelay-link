@@ -1019,13 +1019,25 @@ class ControlPlane:
         runtime_snap: dict[str, bytes] = {}
         if self.runtime.exists():
             for path in self.runtime.iterdir():
-                if path.is_file():
-                    try:
-                        runtime_snap[path.name] = path.read_bytes()
-                    except OSError as exc:
+                try:
+                    info = path.lstat()
+                    if stat.S_ISLNK(info.st_mode):
                         raise ControlPlaneError(
-                            "Cannot capture complete runtime activation snapshot; no changes were applied."
-                        ) from exc
+                            "Cannot capture runtime activation snapshot containing a symlink; no changes were applied."
+                        )
+                    if stat.S_ISDIR(info.st_mode):
+                        continue
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ControlPlaneError(
+                            "Cannot capture runtime activation snapshot containing a non-regular artifact; no changes were applied."
+                        )
+                    runtime_snap[path.name] = path.read_bytes()
+                except ControlPlaneError:
+                    raise
+                except OSError as exc:
+                    raise ControlPlaneError(
+                        "Cannot inspect or read complete runtime activation snapshot; no changes were applied."
+                    ) from exc
         return runtime_snap
 
     def _restore_runtime_activation_snapshot(self, runtime_snap: dict[str, bytes]) -> None:
@@ -1034,21 +1046,36 @@ class ControlPlane:
         self.runtime.mkdir(parents=True, exist_ok=True)
         wanted = set(runtime_snap)
         for path in list(self.runtime.iterdir()):
-            if path.is_file() and path.name not in wanted:
-                try:
-                    path.unlink()
-                except OSError as exc:
-                    raise ControlPlaneError(
-                        "Cannot complete runtime rollback: stale artifact could not be removed."
-                    ) from exc
-        for name, data in runtime_snap.items():
-            target = self.runtime / name
-            target.write_bytes(data)
             try:
-                os.chmod(target, 0o600)
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    raise ControlPlaneError("Cannot complete runtime rollback: symlink artifact found.")
+                if stat.S_ISREG(info.st_mode) and path.name not in wanted:
+                    path.unlink()
+                elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    raise ControlPlaneError("Cannot complete runtime rollback: non-regular artifact found.")
+            except ControlPlaneError:
+                raise
             except OSError as exc:
                 raise ControlPlaneError(
-                    "Cannot complete runtime rollback: artifact permissions could not be restored."
+                    "Cannot complete runtime rollback: stale artifact could not be inspected or removed."
+                ) from exc
+        for name, data in runtime_snap.items():
+            target = self.runtime / name
+            try:
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    info = None
+                if info is not None and not stat.S_ISREG(info.st_mode):
+                    raise ControlPlaneError("Cannot complete runtime rollback: artifact path is not a regular file.")
+                target.write_bytes(data)
+                os.chmod(target, 0o600)
+            except ControlPlaneError:
+                raise
+            except OSError as exc:
+                raise ControlPlaneError(
+                    "Cannot complete runtime rollback: artifact could not be inspected, written, or secured."
                 ) from exc
 
     def _rollback_precommit_runtime(self, runtime_snapshot: dict[str, bytes]) -> None:

@@ -37,6 +37,53 @@ class GenerationAtomicity(unittest.TestCase):
             finally:
                 plane.close()
 
+    def test_runtime_snapshot_rejects_uninspectable_artifact_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.compile_runtime()
+                protected = next(path for path in plane.runtime.iterdir() if path.is_file())
+                lstat = Path.lstat
+
+                def fail_one_stat(path, *args, **kwargs):
+                    if path == protected:
+                        raise PermissionError("fixture metadata denial")
+                    return lstat(path, *args, **kwargs)
+
+                with patch.object(Path, "is_file", return_value=False), \
+                        patch.object(Path, "lstat", fail_one_stat):
+                    with self.assertRaisesRegex(ControlPlaneError, "runtime activation snapshot"):
+                        plane._runtime_activation_snapshot()
+            finally:
+                plane.close()
+
+    def test_runtime_snapshot_rejects_symlink_artifact(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                outside = Path(root) / "outside-runtime-secret"
+                outside.write_text("outside", encoding="utf-8")
+                link = plane.runtime / "linked-runtime-artifact"
+                link.symlink_to(outside)
+                with self.assertRaisesRegex(ControlPlaneError, "runtime activation snapshot"):
+                    plane._runtime_activation_snapshot()
+            finally:
+                plane.close()
+
+    def test_runtime_rollback_rejects_symlink_artifact(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                outside = Path(root) / "outside-runtime-secret"
+                outside.write_text("outside", encoding="utf-8")
+                (plane.runtime / "linked-runtime-artifact").symlink_to(outside)
+                with self.assertRaisesRegex(ControlPlaneError, "runtime rollback"):
+                    plane._restore_runtime_activation_snapshot({})
+            finally:
+                plane.close()
+
     def test_failed_runtime_artifact_removal_is_not_reported_as_rollback_success(self):
         with tempfile.TemporaryDirectory() as root:
             plane = ControlPlane(root)
