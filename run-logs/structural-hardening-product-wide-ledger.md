@@ -1372,3 +1372,22 @@ The initial unapproved socket-bound attempts for package, no-churn and distribut
 - External Full User E2E, Apple Silicon runtime and Docker distro matrix remain NOT_RUN; P0 is policy-skipped; `pull_request_target` is BLOCKED_PLATFORM_POLICY.
 
 See `run-logs/structural-hardening-product-wide-phase-87-20261206.md`.
+
+## Phase 88 — full retro replay (2026-12-06)
+
+| Requirement | Domain | Disposition | Evidence | Source SHA | Residual |
+|---|---|---|---|---|---|
+| Full retro-detection replay | Historical RED/current GREEN | PASS | `PATH=/home/aella/.nvm/versions/node/v22.23.2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tools/retro_detect.py --json` exited 0: 33 DETECTED, 2 WAIVED, 0 UNUSABLE, 0 NOT_RUN. All executable entries reported `post: pass`; the two existing waivers retain their rationale and remain separately counted. Full-history detached worktrees were created/removed through scoped Git metadata approval. | `76041bf3b9deaef2dabdb86340e21fdfafcc70e1` | Does not close A1–A15 independent disposition, N-002 inventory disposition or the 244 behavioral-proof contract. |
+| Exact-head CI | PR checks and TEST-only package distribution | PASS with policy exclusions | lint `47670435032`, Windows `47670435095`, macOS `47670435039`, Engineering System `47670435543`, TEST R2 `47670423804`: SUCCESS. P0 `47670435067`: SKIPPED by policy. `pull_request_target` remains BLOCKED_PLATFORM_POLICY. | `76041bf3b9deaef2dabdb86340e21fdfafcc70e1` | Evidence/artifact follow-up HEAD requires its own exact-head checks. |
+
+### Phase 88 residual IDs
+
+- A1–A15 focused checks remain; independent terminal disposition/provenance, N-003/N-006 and N-002 full candidate disposition remain open. Full retro replay is now PASS at `76041bf3`.
+- All 244 behavioral baseline rows remain OPEN/PARTIAL; only S4 is formally closed under the existing proof contract.
+- MHJ-0..5 deterministic suite PASS 39/39; native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance remains PARTIAL.
+- HSI-0..4 owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP acceptance remains PARTIAL.
+- PKG-0..5 exhaustive package-path reconciliation and full Windows/macOS Agent install/update/rollback remains PARTIAL; stable/official publication remains NOT_RUN and unauthorized.
+- F-014/F-012 terminal exact-candidate review, H-1/H-2/H-5 owner-app acceptance, final full non-Docker run-all, terminal retirement/restore/package-hash closure and final same-HEAD gate remain open.
+- External Full User E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. P0 is policy-skipped; `pull_request_target` remains BLOCKED_PLATFORM_POLICY.
+
+See `run-logs/structural-hardening-product-wide-phase-88-20261206.md`.
