@@ -117,6 +117,9 @@ def read_only_completion_inventory(role, root=""):
             result["inventory"][CATALOG.C_INTERNET_RULE] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM policy_rules WHERE plane = 'internet' ORDER BY name"
             )]
+            result["inventory"]["configuration-revisions"] = [str(row["revision"]) for row in conn.execute(
+                "SELECT revision FROM config_revisions ORDER BY revision DESC"
+            )]
             result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
@@ -4463,6 +4466,11 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
                          if item == "policy" else "Delete only this %s Rule" % title)
             for item in matches
         ])
+    if line.rstrip() == "system diff" and line[-1:].isspace():
+        rows = ["%s  %s" % (
+            item, "Compare this revision with another revision" if item.isdigit()
+            else "Diff a ConfigurationBundle from PATH or stdin") for item in matches]
+        return "\n".join(rows + ["Use two revision IDs for a revision-to-revision diff."])
     descs, style = _tab_desc_map(line, role, names=names, clients=clients)
     if style == "clients":
         from frp_client_registry import sanitize_display
@@ -4678,6 +4686,14 @@ def _catalog_candidates(
         rules = list((inventory or {}).get(rule_pool) or [])
         candidates = rules + ["policy"]
         return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if probe == ["system", "diff"]:
+        revisions = list((inventory or {}).get("configuration-revisions") or [])
+        candidates = ["configuration"] + revisions
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if len(probe) == 3 and probe[:2] == ["system", "diff"]:
+        revisions = list((inventory or {}).get("configuration-revisions") or [])
+        if probe[2] in revisions:
+            return [item for item in revisions if item != probe[2] and item.casefold().startswith(prefix.casefold())]
     index = len(probe) - len(cmd["path"])
     # Hidden / arity-1 flags take precedence over positional arg completion so
     # Tab never advertises preset/property overlays after `--preset `.

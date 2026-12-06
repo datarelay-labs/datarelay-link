@@ -19,6 +19,7 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
             catalog.C_AI_RULE: ["existing-rule", "zeta-rule"],
             catalog.C_REMOTE_RULE: ["remote-existing"],
             catalog.C_INTERNET_RULE: ["internet-existing"],
+            "configuration-revisions": ["14", "13", "12"],
         }
 
     def _complete(self, line, *, trailing=True):
@@ -83,6 +84,14 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                          "ai-access": "AI Access"}[resource]
                 self.assertIn("Delete only this %s Rule" % title, text)
                 self.assertIn("DANGER: reset ALL", text)
+
+    def test_server_revision_diff_completion_exposes_both_revision_operands(self):
+        candidates = self._complete("system diff ")
+        self.assertIn("configuration", candidates)
+        self.assertIn("14", candidates)
+        text = format_tab_candidates("system diff ", candidates, "server")
+        self.assertIn("Use two revision IDs", text)
+        self.assertEqual(self._complete("system diff 14 "), ["13", "12"])
 
     def test_tab_display_teaches_arbitrary_new_name_without_executing_it(self):
         candidates = self._complete("set ai-access ")
