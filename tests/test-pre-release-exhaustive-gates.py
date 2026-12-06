@@ -461,17 +461,20 @@ class PreReleaseExhaustiveGateTests(unittest.TestCase):
             rows = (
                 "O-013\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-013\n"
                 "O-014\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-014\n"
+                "A-006\tUC-08\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tai-mcp-006\n"
             )
             traces = (
                 "drlink set remote-service test\thelp\tUC-10\tO-013\tagent/operator\tPASS\tdirect-013\t"
                 "NOT_APPLICABLE_WITH_REASON\t\tDirect CLI resource workflow; no AI/MCP behavior\n"
                 "drlink system export configuration\thelp\tUC-10\tO-014\tserver/operator\tPASS\tdirect-014\t"
                 "NOT_APPLICABLE_WITH_REASON\t\tDirect ConfigurationBundle workflow; no AI/MCP behavior\n"
+                "drlink system ai identity list\thelp\tUC-08\tA-006\tserver/operator\tPASS\tdirect-006\t"
+                "PASS\tai-mcp-006\t\n"
             )
             write_full_ledgers(report_root, rows, traces)
             data = full_evidence("PASS1")
             data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
-            data["scenario_counts"] = {"total": 3, "pass": 3, "fail": 0, "blocked": 0}
+            data["scenario_counts"] = {"total": 4, "pass": 4, "fail": 0, "blocked": 0}
             self.assertEqual(MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E"), [])
 
     def test_full_e2e_rejects_ai_mirror_requirement_for_direct_bundle_case(self):
