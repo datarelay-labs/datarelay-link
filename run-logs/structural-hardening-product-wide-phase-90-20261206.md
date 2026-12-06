@@ -22,6 +22,10 @@ Phase source base: `946156e07bca0fb3553bf868f70ada5ca2097774`.
 
 At prior artifact HEAD `946156e07bca0fb3553bf868f70ada5ca2097774`, Engineering System run `47674355939` and macOS client run `47674355656` succeeded; P0 run `47674355679` was skipped by repository policy. Lint `47674355633`, Windows `47674355693`, and R2 TEST push run `47674345673` were still in progress at the last query. These are prior-HEAD receipts and do not qualify this phase. The new source/artifact candidate requires exact-HEAD CI and a fresh live TEST namespace run.
 
+Implementation commit `d5cf56c9fb09af473521b2572a04b9691ca39e5c` was pushed to PR #339. Its exact-head lint `47675371348`, Windows `47675371337`, macOS `47675371340`, and R2 TEST run `47675362635` were queued/in progress at the last query. Engineering System `47675371644` succeeded and P0 `47675371365` was skipped by repository policy. `scripts/build-release-artifacts.sh` passed against exact source `d5cf56c9`, rebuilding generated client/server bootstrap bundles and integrity metadata; the derived artifact refresh is being committed separately. No exact-head result is inferred from prior runs.
+
+`bash tests/test-change-closure-artifacts.sh` was invoked before the separate artifact refresh commit and returned `FAIL DERIVED_BUNDLE_STALE` at source-only HEAD `d5cf56c9`; this is the expected intermediate state because generated bundle files are not part of the source commit. Re-run after the derived artifact commit; no closure PASS is claimed here.
+
 ### Remaining work
 
 - PKG-0g/PKG-0l: live R2 TEST native Apple Silicon receipt if the runner is Apple Silicon; otherwise record exact architecture and NOT_RUN. Confirm runtime object digest against the pinned source SHA.
