@@ -35,6 +35,10 @@ On exact artifact HEAD `4296824ab7fe6f2d491969666cc6e6a7b47e1195`, run `47676001
 
 At the same exact HEAD, Engineering System `47676013811`, Windows `47676013048`, and macOS `47676013025` succeeded; P0 `47676013084` was skipped by policy. Lint/Fast PR `47676013086` remained in the Fast deterministic PR gate at the last query.
 
+### Exact artifact HEAD `16f62c31` refresh
+
+The ledger addendum records the second full R2 TEST run `47677477125` on exact artifact HEAD `16f62c31d1bcd5923c2f100071f0c3de05103f3b`, including its manifest digest, all three receipt artifact IDs and digests, and native `macos-26-arm64` managed-runtime PASS. Exact-head lint `47677488591`, Windows `47677488603`, macOS `47677488598`, and Engineering System `47677489159` all completed SUCCESS. P0 `47677488586` was skipped by policy. Artifact closure passed bundle parity, checksum parity, provenance, ordering and integrity with expected source stamp `4296824a` versus artifact HEAD `16f62c31`.
+
 ### Remaining work
 
 - PKG-0g/PKG-0l: live R2 TEST native Apple Silicon receipt if the runner is Apple Silicon; otherwise record exact architecture and NOT_RUN. Confirm runtime object digest against the pinned source SHA.
