@@ -1391,3 +1391,22 @@ See `run-logs/structural-hardening-product-wide-phase-87-20261206.md`.
 - External Full User E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. P0 is policy-skipped; `pull_request_target` remains BLOCKED_PLATFORM_POLICY.
 
 See `run-logs/structural-hardening-product-wide-phase-88-20261206.md`.
+
+## Phase 89 — artifact-head CI and live TEST R2 (2026-12-06)
+
+| Requirement | Domain | Disposition | Evidence | Source SHA | Residual |
+|---|---|---|---|---|---|
+| Exact artifact-head CI | PR checks | PASS with policy exclusions | lint/Fast PR `47672298515`, Windows `47672298517`, macOS `47672298522`, Engineering System `47672298694`: SUCCESS. P0 `47672298511`: SKIPPED by policy. | `587446ca059c2836457e4f4153180fffec02def4` | The next ledger/artifact update changes HEAD and needs its own exact-head checks. |
+| Live R2 TEST namespace | Package upload/download and consumers | PASS for TEST scope | Run `47672289135` SUCCESS: upload, official-domain download and manifest/size/SHA verification, isolated Linux Server install, secret scans, stable-path absence, Windows/macOS package consumers. Receipt artifacts Linux `15997432086` (`sha256:660706ab7caddfba55ce2a8104659fe40cdb0523a73d2c7c1fe23faad2f94cb1`), macOS `15997382098` (`sha256:05abf08b9ebdca3ecc45fe2bbb357bac5df9c4006dd5d48b7a75daeb8a619623`), Windows `15996699676` (`sha256:7d81d1760a46d27dc699e0a3a83275ec4532a639e3e18f237fe86d9f7f96de09`). | `587446ca059c2836457e4f4153180fffec02def4` | No stable/latest write or promotion. Full Windows/macOS Agent install/update/rollback remains open under PKG-0..5. |
+
+### Phase 89 residual IDs
+
+- A1–A15 focused checks remain; independent terminal disposition and N-002/N-003/N-006 remain open.
+- All 244 behavioral baseline rows remain OPEN/PARTIAL; only S4 is formally closed under the existing proof contract.
+- MHJ-0..5 deterministic tests PASS 39/39; native/remote Agent, external MCP-client, disconnect/restart and PTY/ConPTY acceptance remains PARTIAL.
+- HSI-0..4 owner-authenticated app origin/cookie/redirect/refresh and forwarded-client-IP acceptance remains PARTIAL.
+- PKG-0..5 exhaustive package-path reconciliation and full Windows/macOS Agent install/update/rollback remains PARTIAL; stable/official publication is NOT_RUN and unauthorized.
+- F-014/F-012 terminal exact-candidate review, H-1/H-2/H-5 owner-app acceptance, final full non-Docker run-all, terminal retirement/restore/package-hash closure and final same-HEAD gate remain open.
+- External Full User E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. P0 is policy-skipped; `pull_request_target` remains BLOCKED_PLATFORM_POLICY.
+
+See `run-logs/structural-hardening-product-wide-phase-89-20261206.md`.
