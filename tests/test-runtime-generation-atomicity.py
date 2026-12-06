@@ -71,6 +71,40 @@ class GenerationAtomicity(unittest.TestCase):
             finally:
                 plane.close()
 
+    def test_runtime_snapshot_rejects_unavailable_runtime_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                lstat = Path.lstat
+
+                def fail_runtime_stat(path, *args, **kwargs):
+                    if path == plane.runtime:
+                        raise PermissionError("fixture directory metadata denial")
+                    return lstat(path, *args, **kwargs)
+
+                with patch.object(Path, "exists", return_value=False), \
+                        patch.object(Path, "lstat", fail_runtime_stat):
+                    with self.assertRaisesRegex(ControlPlaneError, "runtime activation directory"):
+                        plane._runtime_activation_snapshot()
+            finally:
+                plane.close()
+
+    def test_runtime_snapshot_rejects_symlink_runtime_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                outside = Path(root) / "outside-runtime"
+                outside.mkdir()
+                (outside / "outside-artifact").write_text("outside", encoding="utf-8")
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                plane.runtime.rmdir()
+                plane.runtime.symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(ControlPlaneError, "runtime activation directory"):
+                    plane._runtime_activation_snapshot()
+            finally:
+                plane.close()
+
     def test_runtime_rollback_rejects_symlink_artifact(self):
         with tempfile.TemporaryDirectory() as root:
             plane = ControlPlane(root)
@@ -81,6 +115,23 @@ class GenerationAtomicity(unittest.TestCase):
                 (plane.runtime / "linked-runtime-artifact").symlink_to(outside)
                 with self.assertRaisesRegex(ControlPlaneError, "runtime rollback"):
                     plane._restore_runtime_activation_snapshot({})
+            finally:
+                plane.close()
+
+    def test_runtime_rollback_rejects_symlink_runtime_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            plane = ControlPlane(root)
+            try:
+                outside = Path(root) / "outside-runtime"
+                outside.mkdir()
+                marker = outside / "outside-artifact"
+                marker.write_text("outside", encoding="utf-8")
+                plane.runtime.mkdir(parents=True, exist_ok=True)
+                plane.runtime.rmdir()
+                plane.runtime.symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(ControlPlaneError, "runtime rollback directory"):
+                    plane._restore_runtime_activation_snapshot({})
+                self.assertEqual(marker.read_text(encoding="utf-8"), "outside")
             finally:
                 plane.close()
 

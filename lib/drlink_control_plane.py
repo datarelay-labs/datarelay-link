@@ -1017,33 +1017,60 @@ class ControlPlane:
     def _runtime_activation_snapshot(self) -> dict[str, bytes]:
         """Capture runtime artifacts without the slower authoritative DB backup."""
         runtime_snap: dict[str, bytes] = {}
-        if self.runtime.exists():
-            for path in self.runtime.iterdir():
-                try:
-                    info = path.lstat()
-                    if stat.S_ISLNK(info.st_mode):
-                        raise ControlPlaneError(
-                            "Cannot capture runtime activation snapshot containing a symlink; no changes were applied."
-                        )
-                    if stat.S_ISDIR(info.st_mode):
-                        continue
-                    if not stat.S_ISREG(info.st_mode):
-                        raise ControlPlaneError(
-                            "Cannot capture runtime activation snapshot containing a non-regular artifact; no changes were applied."
-                        )
-                    runtime_snap[path.name] = path.read_bytes()
-                except ControlPlaneError:
-                    raise
-                except OSError as exc:
+        try:
+            runtime_info = self.runtime.lstat()
+        except FileNotFoundError:
+            return runtime_snap
+        except OSError as exc:
+            raise ControlPlaneError(
+                "Cannot inspect runtime activation directory; no changes were applied."
+            ) from exc
+        if stat.S_ISLNK(runtime_info.st_mode) or not stat.S_ISDIR(runtime_info.st_mode):
+            raise ControlPlaneError(
+                "Cannot use a symlink or non-directory runtime activation directory; no changes were applied."
+            )
+        try:
+            runtime_entries = list(self.runtime.iterdir())
+        except OSError as exc:
+            raise ControlPlaneError(
+                "Cannot list runtime activation directory; no changes were applied."
+            ) from exc
+        for path in runtime_entries:
+            try:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
                     raise ControlPlaneError(
-                        "Cannot inspect or read complete runtime activation snapshot; no changes were applied."
-                    ) from exc
+                        "Cannot capture runtime activation snapshot containing a symlink; no changes were applied."
+                    )
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ControlPlaneError(
+                        "Cannot capture runtime activation snapshot containing a non-regular artifact; no changes were applied."
+                    )
+                runtime_snap[path.name] = path.read_bytes()
+            except ControlPlaneError:
+                raise
+            except OSError as exc:
+                raise ControlPlaneError(
+                    "Cannot inspect or read complete runtime activation snapshot; no changes were applied."
+                ) from exc
         return runtime_snap
 
     def _restore_runtime_activation_snapshot(self, runtime_snap: dict[str, bytes]) -> None:
         if str(os.environ.get("DRLINK_FAULT_ROLLBACK") or "").strip().lower() in ("1", "yes", "y", "true"):
             raise ControlPlaneError("simulated runtime rollback failure")
-        self.runtime.mkdir(parents=True, exist_ok=True)
+        try:
+            self.runtime.mkdir(parents=True, exist_ok=True)
+            runtime_info = self.runtime.lstat()
+        except OSError as exc:
+            raise ControlPlaneError(
+                "Cannot inspect runtime rollback directory."
+            ) from exc
+        if stat.S_ISLNK(runtime_info.st_mode) or not stat.S_ISDIR(runtime_info.st_mode):
+            raise ControlPlaneError(
+                "Cannot restore through a symlink or non-directory runtime rollback directory."
+            )
         wanted = set(runtime_snap)
         for path in list(self.runtime.iterdir()):
             try:

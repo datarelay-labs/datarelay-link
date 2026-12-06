@@ -954,3 +954,18 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 - A1–A15 independent full review/provenance remains OPEN/PARTIAL; A13 has RED/GREEN on `28c511fa`; N-002 broad exception disposition remains OPEN despite these focused dispositions; N-003/N-006 and all 244 behavioral proof rows remain OPEN/PARTIAL.
 - MHJ-0..5 residual native/client/transport acceptance; HSI-0..4 product-origin/cookie/WebSocket acceptance; PKG-0..5 exhaustive install/update/rollback and migration acceptance; P-1/P-4; H-1/H-2/H-5; terminal full non-Docker suite, retro replay and final exact-HEAD gate remain open.
 - ChatGPT/Claude authenticated E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No merge, stable publication, release, production action or permission change occurred.
+
+## Phase 50 — verify runtime activation root before snapshot or restore (2026-12-06)
+
+- Continued the same N-002 runtime-state review. `Path.exists()` could report an inaccessible runtime root as absent; `_runtime_activation_snapshot` would then return an empty successful snapshot. The restore helper's `mkdir(exist_ok=True)` could accept a symlink-to-directory and then enumerate/delete through it.
+- RED at working candidate based on `c3dcae9b6591a2c8d0510fe9b45685b21c85afdb`: tests for denied runtime-root metadata, a symlink runtime root during snapshot, and a symlink runtime root during restore all failed because the old implementation raised no error; the isolated restore fixture confirmed its outside marker would be reachable.
+- Root fix: snapshot calls `lstat()` on the root, treats only ENOENT as an absent/empty runtime directory, and fails before mutation for inspection/list errors, symlink or non-directory roots. Restore rechecks the root after mkdir and fails closed for unavailable, symlink or non-directory roots before listing entries.
+- GREEN: `python3 tests/test-runtime-generation-atomicity.py` PASS 16/16; `python3 tests/test-v24-restore-client-inventory.py` PASS 17/17; `git diff --check` PASS. Artifact closure and exact-head CI for this follow-up are pending.
+- Phase 49 code/artifact commit `c3dcae9b6591a2c8d0510fe9b45685b21c85afdb` is pushed. At capture its exact-head Engineering System run `47587093113` SUCCESS; lint `47587092893`, Windows `47587092880`, macOS `47587092978` and TEST R2 `47587085615` are IN_PROGRESS. These receipts do not qualify Phase 50.
+
+### Exact residual IDs after Phase 50
+
+- Track the Phase 50 report, regenerate and verify artifact/checksum closure, commit/push, and collect exact-head lint, Windows PS 5.1/7, macOS rollback/IDNA, Engineering System and TEST-only R2 receipts.
+- A1–A15 independent full review/provenance remains OPEN/PARTIAL; A13 has RED/GREEN on `28c511fa`; N-002 full exception disposition remains OPEN despite focused samples; N-003/N-006 and all 244 baseline behavioral proof rows remain OPEN/PARTIAL.
+- MHJ-0..5 residual native/client/transport acceptance; HSI-0..4 product-origin/cookie/WebSocket acceptance; PKG-0..5 exhaustive install/update/rollback and migration acceptance; P-1/P-4; H-1/H-2/H-5; terminal full non-Docker suite, retro replay and final exact-HEAD gate remain open.
+- ChatGPT/Claude authenticated E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No merge, stable publication, release, production action or permission change occurred.
