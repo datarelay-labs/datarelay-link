@@ -58,8 +58,8 @@ start_allocator() {
 ALLOC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 ALLOC_ROOT="$WORKDIR/allocator"
 LIVE_TREE="$WORKDIR/live-server"
-mkdir -p "$ALLOC_ROOT/enrollments" "$ALLOC_ROOT/bootstrap" \
-  "$LIVE_TREE/etc/drlink" "$LIVE_TREE/var/lib/drlink" "$LIVE_TREE/etc/frp"
+mkdir -p "$LIVE_TREE/etc/drlink" "$LIVE_TREE/var/lib/drlink/enrollments" \
+  "$LIVE_TREE/var/lib/drlink/bootstrap" "$LIVE_TREE/etc/frp"
 python3 "$ROOT/lib/frp_pki.py" ensure --pki-dir "$ALLOC_ROOT/pki" --public-host 127.0.0.1 >/dev/null
 CA_FP="$(python3 "$ROOT/lib/frp_pki.py" fingerprint --cert "$ALLOC_ROOT/pki/ca.crt")"
 python3 - "$ALLOC_ROOT" "$ALLOC_PORT" "$LIVE_TREE" <<'PY'
