@@ -41,7 +41,6 @@ files=[
  'lib/frp_enrollment_lifecycle.py',
  'lib/frp_audit.py',
  'lib/frp_project_files.py',
- 'lib/frp-role-ownership.sh',
  'lib/frp_control_locks.py',
  'lib/frp_server_config.py',
  'lib/frp_zero_touch.py',

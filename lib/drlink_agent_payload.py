@@ -31,7 +31,6 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "frp-common.sh",
     "frp-macos.sh",
     "frp-doctor-common.sh",
-    "frp-role-ownership.sh",
     "frp_mgmt_auth.py",
     "frp_health_check.py",
     "frp_doctor.py",

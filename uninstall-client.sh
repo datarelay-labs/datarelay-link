@@ -102,6 +102,35 @@ frp_u_path() {
   fi
 }
 
+frp_u_require_expected_role() {
+  local expected="$1" root doctor role
+  root="${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}"
+  doctor="$(frp_u_path /usr/local/lib/drlink/frp_doctor.py)"
+  if [[ ! -f "$doctor" && -n "${_frp_u_here:-}" ]]; then
+    [[ -f "${_frp_u_here}/lib/frp_doctor.py" ]] && doctor="${_frp_u_here}/lib/frp_doctor.py"
+    [[ -f "$doctor" ]] || doctor="${_frp_u_here}/../lib/frp_doctor.py"
+  fi
+  if [[ ! -f "$doctor" ]]; then
+    echo "ERROR: role diagnostics unavailable; refusing uninstall." >&2
+    return 1
+  fi
+  role="$(PYTHONDONTWRITEBYTECODE=1 python3 - "$doctor" "$root" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from frp_doctor import Paths, detect_role
+print(detect_role(Paths(sys.argv[2])).get('role') or 'unknown')
+PY
+  )" || role=unknown
+  case "$expected:$role" in
+    client:client|client:partial_client|client:uninstalled) return 0 ;;
+    *)
+      echo "ERROR: Agent uninstall requires a single Agent role; detected ${role}. Refusing mutation." >&2
+      return 1
+      ;;
+  esac
+}
+
 frp_u_unsafe_path() {
   local path="${1:-}"
   if [[ -z "$path" || "$path" == "/" || "$path" == "." || "$path" == ".." || "$path" == "//" ]]; then
@@ -145,29 +174,6 @@ frp_u_rm_file() {
     return 1
   fi
   rm -f "$path"
-}
-
-# Remove empty directories under a product-owned root, deepest first.
-# Never follow symlinks. Portable to macOS Bash 3.2 (no -empty / mapfile).
-frp_u_prune_empty_dirs() {
-  local root="${1:-}" dir
-  if frp_u_unsafe_path "$root"; then
-    echo "ERROR: refusing unsafe recursive deletion" >&2
-    echo "FAILURE_CLASS=PATH_DELETION_REFUSED" >&2
-    return 1
-  fi
-  if [[ -L "$root" ]]; then
-    echo "ERROR: refusing to recursively delete through a symlink" >&2
-    echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
-    return 1
-  fi
-  [[ -d "$root" ]] || return 0
-  find "$root" -depth -type d -print 2>/dev/null | while IFS= read -r dir; do
-    [ -n "$dir" ] || continue
-    [ -L "$dir" ] && continue
-    rmdir "$dir" 2>/dev/null || true
-  done
-  return 0
 }
 
 frp_u_pid_executable() {
@@ -412,6 +418,8 @@ frp_u_retire_legacy_client_unit() {
   frp_u_retire_unit_fail_closed "$unit" "$unit_file" "product-owned legacy frpc.service" "LEGACY_UNIT"
 }
 
+frp_u_require_expected_role client || exit 1
+
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then
   if frp_u_is_darwin; then
     if ! frp_macos_launchd_set_enabled disable; then
@@ -450,36 +458,10 @@ frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-client)"
 frp_u_rm_file "$(frp_u_path /usr/local/sbin/frp-client)"
 
 libdir="$(frp_u_path /usr/local/lib/drlink)"
-SERVER_PRESENT=0
-if [[ -f "$(frp_u_path /etc/drlink/config.json)" ]]; then
-  SERVER_PRESENT=1
-fi
-
-# Shared management entrypoints are owned symmetrically with shared libraries:
-# preserve them when the server role remains on this host.
-if [[ "$SERVER_PRESENT" != "1" ]]; then
-  frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
-  frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
-  frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
-  frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-support-bundle)"
-fi
-
-# Load canonical ownership (CLIENT_ONLY / SHARED).
-_frp_own_cands=( "${libdir}/frp-role-ownership.sh" )
-if [[ -n "${_frp_u_here:-}" ]]; then
-  _frp_own_cands+=(
-    "${_frp_u_here}/lib/frp-role-ownership.sh"
-    "${_frp_u_here}/../lib/frp-role-ownership.sh"
-  )
-fi
-for _frp_own in "${_frp_own_cands[@]}"; do
-  if [[ -f "$_frp_own" ]]; then
-    # shellcheck disable=SC1090
-    . "$_frp_own"
-    break
-  fi
-done
-unset _frp_own _frp_own_cands
+frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
+frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
+frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
+frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-support-bundle)"
 
 if [[ -d "$libdir" && ! -L "$libdir" ]]; then
   # CLIENT_ONLY: always remove on client uninstall.
@@ -488,15 +470,11 @@ if [[ -d "$libdir" && ! -L "$libdir" ]]; then
     drlink_agent_lifecycle.py uninstall-client.sh; do
     frp_u_rm_file "${libdir}/${f}"
   done
-  # SHARED with server: remove only when server role is absent.
-  # Keep in sync with FRP_ROLE_CLIENT_PRESERVE_IF_SERVER (+ frpctl binary name).
-  if [[ "$SERVER_PRESENT" != "1" ]]; then
-    for f in frp-common.sh frp_mgmt_auth.py frp_health_check.py \
-      frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py \
-      frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py frp-role-ownership.sh frpctl; do
-      frp_u_rm_file "${libdir}/${f}"
-    done
-  fi
+  for f in frp-common.sh frp_mgmt_auth.py frp_health_check.py \
+    frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py \
+    frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py frpctl; do
+    frp_u_rm_file "${libdir}/${f}"
+  done
 elif [[ -L "$libdir" ]]; then
   echo "ERROR: refusing to delete symlink library directory" >&2
   echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
@@ -546,18 +524,12 @@ frp_u_rm_file "$(frp_u_path /var/lib/drlink/agent-lifecycle.json)"
 frp_u_rm_file "$(frp_u_path /var/lib/drlink/update-actions.log)"
 frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink/client-upgrades)"
 
-# Dual-role guard: if [[ ! -f /etc/drlink/config.json ]]
-if [[ ! -f "$(frp_u_path /etc/drlink/config.json)" ]]; then
-  frp_u_rm_file "$(frp_u_path /etc/drlink/version)"
-  frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
-  frp_u_safe_rm_rf "$(frp_u_path /etc/frp)"
-  frp_u_safe_rm_rf "$(frp_u_path /etc/drlink)"
-  frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink)"
-  frp_u_safe_rm_rf "$(frp_u_path /var/log/drlink)"
-else
-  # Dual-role: do not prune /var/lib or /etc trees still owned by the server.
-  frp_u_prune_empty_dirs "$(frp_u_path /usr/local/lib/drlink)" || true
-fi
+frp_u_rm_file "$(frp_u_path /etc/drlink/version)"
+frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
+frp_u_safe_rm_rf "$(frp_u_path /etc/frp)"
+frp_u_safe_rm_rf "$(frp_u_path /etc/drlink)"
+frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink)"
+frp_u_safe_rm_rf "$(frp_u_path /var/log/drlink)"
 
 if frp_u_use_systemd; then
   if ! frp_u_legacy_systemctl daemon-reload >/dev/null 2>&1; then

@@ -7,7 +7,7 @@
     "roles": "any",
     "category": "Status",
     "summary": "Show host status",
-    "detail": "Role-aware host status. On a dual-role host both the Agent Host and Server sections are printed.",
+    "detail": "Show status for the detected single host role. Conflicting role state is refused.",
     "examples": [
       "show status"
     ],

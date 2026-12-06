@@ -80,7 +80,6 @@ seed_server() {
   printf '{}\n' >"$tree/var/lib/drlink/registry.json"
   : >"$tree/usr/local/bin/frpctl"
   : >"$tree/usr/local/bin/drlink"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/frp-role-ownership.sh"
   cp "$ROOT/lib/frp_project_files.py" "$tree/usr/local/lib/drlink/frp_project_files.py"
   mkdir -p "$tree/usr/local/lib/drlink/data/egress-recipes"
   : >"$tree/etc/systemd/system/drlink-server.service"
@@ -98,7 +97,6 @@ seed_client() {
   printf '{}\n' >"$tree/etc/frp/client-state.json"
   : >"$tree/usr/local/bin/frp-client"
   : >"$tree/usr/local/bin/drlink"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/frp-role-ownership.sh"
   : >"$tree/etc/systemd/system/drlink-client.service"
 }
 

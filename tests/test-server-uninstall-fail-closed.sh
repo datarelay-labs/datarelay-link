@@ -287,7 +287,7 @@ fi
 [[ ! -e "$TREE/usr/local/lib/drlink" ]] || fail "purge left library tree"
 pass "PURGE_SUCCESS"
 
-# 11. dual-role server uninstall preserves client
+# 11. conflicting Server/Agent identity refuses uninstall before mutation
 TREE="$WORKDIR/dual"
 seed "$TREE"
 printf '{"schema_version":1,"machine_id":"aabb"}\n' >"$TREE/etc/frp/client-state.json"
@@ -299,23 +299,20 @@ UNIT="$WORKDIR/units-dual"
 mkdir -p "$UNIT"
 export FRP_UNINSTALL_TEST_ROOT="$TREE"
 export FRP_MOCK_UNIT_DIR="$UNIT"
-if ! "$ROOT/uninstall-server.sh" >"$WORKDIR/dual.out" 2>"$WORKDIR/dual.err"; then
-  fail "dual-role uninstall: $(cat "$WORKDIR/dual.err")"
+before="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+if "$ROOT/uninstall-server.sh" >"$WORKDIR/dual.out" 2>"$WORKDIR/dual.err"; then
+  fail "conflicting Server/Agent uninstall was accepted"
 fi
-[[ -f "$TREE/etc/frp/client-state.json" ]] || fail "dual-role removed client state"
-[[ -x "$TREE/usr/local/bin/drlink" ]] || fail "dual-role removed client frpctl"
-[[ -f "$TREE/usr/local/lib/drlink/frp-common.sh" ]] || fail "dual-role removed shared lib"
-[[ ! -f "$TREE/etc/frp/server_token" ]] || fail "dual-role left server token"
-[[ ! -f "$TREE/etc/drlink/config.json" ]] || fail "dual-role left server config"
-[[ ! -f "$TREE/var/lib/drlink/registry.json" ]] || fail "dual-role left registry"
-pass "DUAL_ROLE_SERVER_UNINSTALL"
-
-# 12. second uninstall remains safe
-if ! "$ROOT/uninstall-server.sh" >"$WORKDIR/dual2.out" 2>"$WORKDIR/dual2.err"; then
-  fail "second dual-role uninstall: $(cat "$WORKDIR/dual2.err")"
+grep -q 'detected conflict. Refusing mutation' "$WORKDIR/dual.err" || fail "conflict refusal reason"
+after="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+[[ "$before" == "$after" ]] || fail "conflict refusal changed files"
+if FRP_CLIENT_TEST_ROOT="$TREE" "$ROOT/uninstall-client.sh" >"$WORKDIR/dual-client.out" 2>"$WORKDIR/dual-client.err"; then
+  fail "conflicting Agent uninstall was accepted"
 fi
-[[ -f "$TREE/etc/frp/client-state.json" ]] || fail "second uninstall removed client"
-pass "SECOND_UNINSTALL_SAFE"
+grep -q 'detected conflict. Refusing mutation' "$WORKDIR/dual-client.err" || fail "client conflict refusal reason"
+after_client="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+[[ "$before" == "$after_client" ]] || fail "Agent conflict refusal changed files"
+pass "CONFLICTING_ROLE_UNINSTALL_NO_MUTATION"
 
 # 13. util-linux flock CLI must not be required (Amazon Linux containers)
 TREE="$WORKDIR/noflock"
@@ -482,16 +479,14 @@ printf '#!/bin/true\n' >"$TREE/usr/local/bin/drlink"
 chmod +x "$TREE/usr/local/bin/drlink"
 printf 'catalog\n' >"$TREE/usr/local/lib/drlink/frp_cli_catalog.py"
 printf 'repl\n' >"$TREE/usr/local/lib/drlink/frp_ctl_repl.py"
-rm -f "$TREE/usr/local/lib/drlink/frp-role-ownership.sh" \
-  "$TREE/usr/local/lib/drlink/frp_project_files.py"
+cp "$ROOT/lib/frp_doctor.py" "$TREE/usr/local/lib/drlink/frp_doctor.py"
+rm -f "$TREE/usr/local/lib/drlink/frp_project_files.py"
 WRAPPER="$WORKDIR/uninstall-server-fallback.sh"
 python3 - "$ROOT/uninstall-server.sh" "$WRAPPER" <<'PY'
 from pathlib import Path
 import sys
 src = Path(sys.argv[1]).read_text(encoding="utf-8")
-# Neutralize script-adjacent ownership + project-files helpers so fallback inventory is used.
-src = src.replace('"${_HERE}/lib/frp-role-ownership.sh"', '"${_HERE}/lib/missing-frp-role-ownership.sh"')
-src = src.replace('"${_HERE}/../lib/frp-role-ownership.sh"', '"${_HERE}/../lib/missing-frp-role-ownership.sh"')
+# Neutralize the script-adjacent project-files helper so fallback inventory is used.
 src = src.replace('frp_u_project_files_py', 'frp_u_project_files_py_missing')
 Path(sys.argv[2]).write_text(src)
 PY
@@ -501,13 +496,14 @@ mkdir -p "$UNIT"
 export FRP_UNINSTALL_TEST_ROOT="$TREE"
 export FRP_MOCK_UNIT_DIR="$UNIT"
 export FRP_UNINSTALL_HOOK_SYSTEMCTL="$MOCK"
-if ! bash "$WRAPPER" >"$WORKDIR/fallback-catalog.out" 2>"$WORKDIR/fallback-catalog.err"; then
-  fail "fallback dual-role uninstall: $(cat "$WORKDIR/fallback-catalog.err")"
+if bash "$WRAPPER" >"$WORKDIR/fallback-catalog.out" 2>"$WORKDIR/fallback-catalog.err"; then
+  fail "fallback accepted conflicting Server/Agent uninstall"
 fi
+grep -q 'detected conflict. Refusing mutation' "$WORKDIR/fallback-catalog.err" || fail "fallback conflict refusal reason"
 [[ -f "$TREE/usr/local/lib/drlink/frp_cli_catalog.py" ]] || fail "fallback removed frp_cli_catalog.py"
 [[ -f "$TREE/usr/local/lib/drlink/frp_ctl_repl.py" ]] || fail "fallback removed frp_ctl_repl.py"
 [[ -x "$TREE/usr/local/bin/drlink" ]] || fail "fallback removed drlink"
-pass "DUAL_ROLE_FALLBACK_PRESERVES_CLI_CATALOG"
+pass "CONFLICTING_ROLE_FALLBACK_REFUSED"
 
 # Client-only uninstall must remove shared catalog (no orphan) when server absent.
 TREE="$WORKDIR/client-catalog-orphan"

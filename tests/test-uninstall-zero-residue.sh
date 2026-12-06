@@ -105,7 +105,6 @@ seed_server() {
     "$tree/usr/local/sbin/frpctl" "$tree/usr/local/bin/frpctl"
   cp "$ROOT/lib/frp_project_files.py" "$tree/usr/local/lib/drlink/"
   cp "$ROOT/lib/server-project-files.manifest" "$tree/usr/local/lib/drlink/"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/"
   for unit in drlink-server drlink-allocator drlink-access drlink-egress \
     drlink-tcp-egress drlink-frontend; do
     printf '[Unit]\nDescription=%s\n' "$unit" >"$tree/etc/systemd/system/${unit}.service"
@@ -148,8 +147,7 @@ seed_client() {
     "$tree/usr/bin/drlink" "$tree/usr/local/bin/frpctl"
   echo 'common' >"$tree/usr/local/lib/drlink/frp-client-common.sh"
   echo 'lifecycle' >"$tree/usr/local/lib/drlink/drlink_agent_lifecycle.py"
-  echo 'shared' >"$tree/usr/local/lib/drlink/frp_doctor.py"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/"
+  cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   cat >"$tree/etc/systemd/system/drlink-client.service" <<'EOF'
 [Unit]
 Description=Data Relay Link Client
@@ -240,58 +238,27 @@ assert_client_zero_residue "$TREE" "second client"
 [[ "$(frp_client_install_class)" == "none" ]] || fail "second uninstall class=$(frp_client_install_class)"
 
 # ---------------------------------------------------------------------------
-# Dual-role: server-only removal
+# Conflicting role state refuses either role uninstall before mutation.
 # ---------------------------------------------------------------------------
-TREE="$WORKDIR/dual-server"
+TREE="$WORKDIR/conflict"
 seed_server "$TREE"
 seed_client "$TREE"
-# seed_client overwrites shared binaries; restore client+server overlap
-printf '#!/bin/true\n' >"$TREE/usr/local/bin/drlink"
-chmod +x "$TREE/usr/local/bin/drlink"
-echo 'shared' >"$TREE/usr/local/lib/drlink/frp_doctor.py"
-echo 'client-only' >"$TREE/usr/local/lib/drlink/frp-client-common.sh"
 export FRP_UNINSTALL_TEST_ROOT="$TREE"
-if ! "$ROOT/uninstall-server.sh" >"$WORKDIR/ds.out" 2>"$WORKDIR/ds.err"; then
-  fail "dual-role server uninstall: $(cat "$WORKDIR/ds.err")"
+export FRP_CLIENT_TEST_ROOT="$TREE"
+before="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+if "$ROOT/uninstall-server.sh" >"$WORKDIR/conflict-server.out" 2>"$WORKDIR/conflict-server.err"; then
+  fail "conflicting Server/Agent state accepted by server uninstall"
 fi
-[[ -f "$TREE/etc/frp/client-state.json" ]] || fail "dual server-uninstall removed client state"
-[[ -f "$TREE/etc/frp/client-identity.key" ]] || fail "dual server-uninstall removed identity"
-[[ -x "$TREE/usr/local/bin/frpc" ]] || fail "dual server-uninstall removed frpc"
-[[ -x "$TREE/usr/local/bin/drlink" ]] || fail "dual server-uninstall removed drlink"
-[[ -f "$TREE/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "dual server-uninstall removed client lib"
-[[ -f "$TREE/usr/local/lib/drlink/frp_doctor.py" ]] || fail "dual server-uninstall removed shared lib"
-[[ ! -f "$TREE/etc/frp/server_token" ]] || fail "dual server-uninstall left token"
-[[ ! -f "$TREE/etc/drlink/config.json" ]] || fail "dual server-uninstall left config"
-[[ ! -f "$TREE/var/lib/drlink/registry.json" ]] || fail "dual server-uninstall left registry"
-[[ ! -e "$TREE/usr/local/lib/drlink/data/egress-recipes" ]] || fail "dual server-uninstall left empty recipes"
-[[ ! -x "$TREE/usr/local/bin/frps" ]] || fail "dual server-uninstall left frps"
-pass "DUAL_ROLE_SERVER_UNINSTALL"
-
-# ---------------------------------------------------------------------------
-# Dual-role: client-only removal
-# ---------------------------------------------------------------------------
-TREE="$WORKDIR/dual-client"
-seed_server "$TREE"
-seed_client "$TREE"
-printf '#!/bin/true\n' >"$TREE/usr/local/bin/drlink"
-chmod +x "$TREE/usr/local/bin/drlink"
-echo 'shared' >"$TREE/usr/local/lib/drlink/frp_doctor.py"
-echo 'client-only' >"$TREE/usr/local/lib/drlink/frp-client-common.sh"
-export FRP_UNINSTALL_TEST_ROOT="$TREE"
-if ! "$ROOT/uninstall-client.sh" >"$WORKDIR/dc.out" 2>"$WORKDIR/dc.err"; then
-  fail "dual-role client uninstall: $(cat "$WORKDIR/dc.err")"
+grep -q 'detected conflict. Refusing mutation' "$WORKDIR/conflict-server.err" || fail "server conflict reason"
+after="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+[[ "$before" == "$after" ]] || fail "server conflict refusal changed files"
+if "$ROOT/uninstall-client.sh" >"$WORKDIR/conflict-client.out" 2>"$WORKDIR/conflict-client.err"; then
+  fail "conflicting Server/Agent state accepted by Agent uninstall"
 fi
-[[ -f "$TREE/etc/frp/server_token" ]] || fail "dual client-uninstall removed server token"
-[[ -f "$TREE/etc/drlink/config.json" ]] || fail "dual client-uninstall removed server config"
-[[ -f "$TREE/var/lib/drlink/registry.json" ]] || fail "dual client-uninstall removed registry"
-[[ -x "$TREE/usr/local/bin/drlink" ]] || fail "dual client-uninstall removed shared drlink"
-[[ -f "$TREE/usr/local/lib/drlink/frp_doctor.py" ]] || fail "dual client-uninstall removed shared lib"
-[[ ! -f "$TREE/etc/frp/client-state.json" ]] || fail "dual client-uninstall left client state"
-[[ ! -f "$TREE/etc/frp/enroll-pending.json" ]] || fail "dual client-uninstall left enroll-pending"
-[[ ! -f "$TREE/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "dual client-uninstall left client-only lib"
-[[ ! -x "$TREE/usr/local/bin/frpc" ]] || fail "dual client-uninstall left frpc"
-pass "DUAL_ROLE_CLIENT_UNINSTALL"
-pass "DUAL_ROLE_SHARED_OWNERSHIP"
+grep -q 'detected conflict. Refusing mutation' "$WORKDIR/conflict-client.err" || fail "Agent conflict reason"
+after_client="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+[[ "$before" == "$after_client" ]] || fail "Agent conflict refusal changed files"
+pass "CONFLICTING_ROLE_UNINSTALL_NO_MUTATION"
 
 # ---------------------------------------------------------------------------
 # macOS dedicated client zero-residue

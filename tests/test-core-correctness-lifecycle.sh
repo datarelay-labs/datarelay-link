@@ -212,13 +212,12 @@ mkdir -p "$TREE/usr/local/lib/drlink" "$TREE/usr/local/bin" \
   "$TREE/etc/frp" "$TREE/etc/drlink"
 for f in frp-common.sh frp_mgmt_auth.py frp-client-common.sh \
   frp-doctor-common.sh frp_doctor.py frp_ctl_grammar.py frp_cli_catalog.py frp_ctl_repl.py \
-  frp-role-ownership.sh frp_project_files.py server-project-files.manifest; do
+  frp_project_files.py server-project-files.manifest; do
   cp "$ROOT/lib/$f" "$TREE/usr/local/lib/drlink/" 2>/dev/null \
     || echo "x" >"$TREE/usr/local/lib/drlink/$f"
 done
 cp "$ROOT/lib/frp_project_files.py" "$TREE/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$TREE/usr/local/lib/drlink/"
-cp "$ROOT/lib/frp-role-ownership.sh" "$TREE/usr/local/lib/drlink/"
 echo '{"machine_id":"m1"}' >"$TREE/etc/frp/client-state.json"
 echo '#!/bin/sh' >"$TREE/usr/local/bin/frp-client"
 chmod +x "$TREE/usr/local/bin/frp-client"

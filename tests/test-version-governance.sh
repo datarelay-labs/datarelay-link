@@ -307,7 +307,7 @@ pass "PRODUCT_ENGINE_VERSION_SEPARATION"
 
 # --- system version parity across roles -------------------------------------
 # WORKDIR and cleanup trap are initialized at process entry.
-for role in client server both; do
+for role in client server; do
   tree="$WORKDIR/$role"
   mkdir -p "$tree/etc/drlink" "$tree/usr/local/lib/drlink"
   cp "$ROOT/lib/frp_version_identity.py" "$tree/usr/local/lib/drlink/"
@@ -329,12 +329,6 @@ EOF
       echo token >"$tree/etc/frp/server_token"
       echo '{"schema_version":2,"clients":{},"reserved":[]}' >"$tree/var/lib/drlink/registry.json"
       ;;
-    both)
-      mkdir -p "$tree/etc/frp" "$tree/var/lib/drlink"
-      echo '{}' >"$tree/etc/frp/client-state.json"
-      echo token >"$tree/etc/frp/server_token"
-      echo '{"schema_version":2,"clients":{},"reserved":[]}' >"$tree/var/lib/drlink/registry.json"
-      ;;
   esac
   out="$WORKDIR/version-$role.out"
   FRP_CTL_TEST_ROOT="$tree" FRP_DEPLOY_TEST_ROOT="$tree" \
@@ -348,6 +342,19 @@ EOF
   grep -q "Relay Engine (FRP): ${FRP_VERSION}" "$out" || fail "engine $role"
   grep -q "Project version" "$out" && fail "legacy project version label still present"
 done
+tree="$WORKDIR/conflict"
+mkdir -p "$tree/etc/drlink" "$tree/etc/frp" "$tree/var/lib/drlink" "$tree/usr/local/lib/drlink"
+cp "$ROOT/lib/frp_version_identity.py" "$tree/usr/local/lib/drlink/"
+echo '{}' >"$tree/etc/frp/client-state.json"
+echo token >"$tree/etc/frp/server_token"
+echo '{"schema_version":2,"clients":{},"reserved":[]}' >"$tree/var/lib/drlink/registry.json"
+if FRP_CTL_TEST_ROOT="$tree" FRP_DEPLOY_TEST_ROOT="$tree" \
+  "$ROOT/tools/drlink" system version >"$WORKDIR/version-conflict.out" \
+  2>"$WORKDIR/version-conflict.err"; then
+  fail "combined role system version was accepted"
+fi
+grep -q 'conflicting Server and Agent role markers' "$WORKDIR/version-conflict.err" \
+  || fail "combined role system version refusal reason"
 pass "SYSTEM_VERSION_PARITY"
 
 # --- Exact-SHA pretags installer refs; no future-tag URL --------------------

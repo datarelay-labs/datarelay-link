@@ -1041,45 +1041,12 @@ frp_migrate_legacy_systemd_units() {
   local pair old new
   for pair in \
     "frps:drlink-server" \
-    "frpc:drlink-client" \
     "frp-port-allocator:drlink-allocator" \
     "frp-access-plugin:drlink-access" \
     "frp-egress-gateway:drlink-egress" \
     "frp-frontend:drlink-frontend"; do
     old="${pair%%:*}"
     new="${pair##*:}"
-    # Dual-role upgrade: server packages do not ship drlink-client.service, so an
-    # existing frpc.service would otherwise remain as a legacy unit forever.
-    if [[ "$old" == "frpc" && -f "${unitdir}/frpc.service" && ! -f "${unitdir}/drlink-client.service" ]]; then
-      if frp_legacy_client_unit_is_product_owned "${unitdir}/frpc.service"; then
-        local client_state
-        if [[ -n "$root" ]]; then
-          client_state="${root}/etc/frp/client-state.json"
-        else
-          client_state=/etc/frp/client-state.json
-        fi
-        if [[ -f "$client_state" ]]; then
-          local unit_src=""
-          for cand in \
-            "${FRP_SERVER_SOURCE:-}/client/drlink-client.service" \
-            "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/client/drlink-client.service" \
-            "/tmp/drlink-src/client/drlink-client.service"; do
-            if [[ -n "$cand" && -f "$cand" ]]; then
-              unit_src="$cand"
-              break
-            fi
-          done
-          if [[ -n "$unit_src" ]]; then
-            cp -a "$unit_src" "${unitdir}/drlink-client.service"
-          else
-            # Fallback: rewrite Description/name on the existing unit file.
-            sed 's/^Description=.*/Description=Data Relay Link Agent/' \
-              "${unitdir}/frpc.service" >"${unitdir}/drlink-client.service"
-          fi
-          chmod 0644 "${unitdir}/drlink-client.service" 2>/dev/null || true
-        fi
-      fi
-    fi
     if [[ -f "${unitdir}/${new}.service" && -f "${unitdir}/${old}.service" ]]; then
       if [[ "$old" == "frpc" ]] && ! frp_legacy_client_unit_is_product_owned "${unitdir}/frpc.service"; then
         echo "WARNING: leaving non-product frpc.service in place at ${unitdir}/frpc.service" >&2
