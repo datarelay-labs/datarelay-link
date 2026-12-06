@@ -17,12 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "docs/FULL_USER_E2E_SCENARIOS.md"
 OUTPUT = ROOT / "docs/CLI_ONLY_E2E_SCENARIOS.md"
 EXCLUDED = {
-    "U-007", "U-011", "O-013", "O-014", "A-006", "C-006", "P-011",
+    "U-007", "U-011", "A-006", "C-006", "P-011",
     "X-001", "X-002", "X-003", "X-004", "X-005", "X-007",
     "X-008", "X-009", "X-010",
 }
 MIXED = {
-    "U-009", "U-013", "A-004", "A-007", "A-009", "A-011",
+    "U-003", "U-009", "U-013", "A-004", "A-007", "A-009", "A-011",
     "A-012", "A-016", "S-017", "S-024", "C-015", "P-023", "P-024",
 }
 ID_PATTERN = re.compile(r"^## ((?:U|O|A|S|C|P)-\d{3})\s+[—:-]\s+(.+)$", re.M)
@@ -31,7 +31,7 @@ BLOCKED_TERMS = re.compile(
     r"ChatGPT|Plugin|MCP|OAuth|AI one-shot|AI workflow|AI-generated)\b", re.I
 )
 
-INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenarios)
+INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenarios)
 
 > **Status:** Independent, executable CLI-only user test contract. **Not** Full User E2E / MCP / AI qualification.
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
@@ -45,8 +45,8 @@ INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenar
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
-- **CLI-only:** 100 retained original IDs, including mixed IDs with only the specifically excluded AI/MCP substeps removed.
-- **Excluded AI/MCP-only:** U-007, U-011, O-013, O-014, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
+- **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
+- **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
 - **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
@@ -67,7 +67,7 @@ INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenar
 
 ## 3. Per-run state, ownership, lifecycle and evidence
 
-- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (100 CLI-only + 16 exclusions) using:
+- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (102 CLI-only + 14 exclusions) using:
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
@@ -109,7 +109,7 @@ OUTRO = """# 15. CLI-only provenance and report
 Retain the 116-row original-ID inventory and machine-readable ledger from
 tools/cli_only_e2e_inventory.py. A qualified PASS requires actual matching
 installed Source HEAD, direct user action/traffic evidence and verified cleanup.
-Report all 100 CLI-only outcomes and 16 EXCLUDED_AI_MCP outcomes with true
+Report all 102 CLI-only outcomes and 14 EXCLUDED_AI_MCP outcomes with true
 substep, platform, performance and safety dispositions. This does not confer
 Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 
@@ -119,9 +119,13 @@ real prerequisites versus artificial test-start restrictions.
 
 
 def patch_section(sid: str, text: str) -> str:
-    """Only the explicit 13 mixed-parent exclusions; raises on any surviving AI/MCP steps."""
+    """Remove only the explicitly excluded AI/MCP substeps from mixed scenarios."""
     if sid == "O-001":
         text = text.replace("system certificate status, ", "")
+    if sid == "U-003":
+        text = text.replace("For each of Remote Access, Internet Access and AI Access", "For Remote Access and Internet Access")
+        text = text.replace("Remote Access, Internet Access and AI Access", "Remote Access and Internet Access")
+        text = text.replace("Remote Access, Internet Access, and AI Access", "Remote Access and Internet Access")
     elif sid == "U-013":
         text = re.sub(r"(?m)^- AI Identity authentication vs AI Access authorization ambiguity;\n", "", text)
         text = text.replace("AI_TERM=", "PUBLIC_TERM=")
@@ -244,8 +248,8 @@ def render() -> str:
             continue
         kept.append(sid)
         blocks.append(patch_section(sid, block))
-    if len(kept) != 100 or len(set(kept)) != 100:
-        raise AssertionError(f"expected 100 CLI-only scenarios, got {len(kept)}")
+    if len(kept) != 102 or len(set(kept)) != 102:
+        raise AssertionError(f"expected 102 CLI-only scenarios, got {len(kept)}")
     if not MIXED.issubset(kept):
         raise AssertionError("mixed scenario omitted")
     all_content = INTRO + original_shared_execution_contract(source) + "\n".join(blocks) + "\n" + platform_and_command_matrix(source) + OUTRO
@@ -254,7 +258,7 @@ def render() -> str:
         "> **Generation:** ", f"> **Canonical Full User E2E SHA256:** `{signature}`\n> **Generation:** ", 1
     )
     detected = ID_PATTERN.findall(all_content)
-    if len(detected) != 100:
+    if len(detected) != 102:
         raise AssertionError("rendered count mismatch")
     return all_content.rstrip() + "\n"
 
@@ -271,7 +275,7 @@ def main() -> None:
         actual = OUTPUT.read_text(encoding="utf-8")
         if actual != expected:
             raise SystemExit("CLI_ONLY_E2E_SCENARIOS.md is stale or manually divergent; run --write and inspect diff")
-        print("CLI_ONLY_CONTRACT_PARITY=PASS; ORIGINAL_IDS=116; CLI_IDS=100; EXCLUDED_AI_MCP=16")
+        print("CLI_ONLY_CONTRACT_PARITY=PASS; ORIGINAL_IDS=116; CLI_IDS=102; EXCLUDED_AI_MCP=14")
     else:
         p.error("select --write or --check")
 

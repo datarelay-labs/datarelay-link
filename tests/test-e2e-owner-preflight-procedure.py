@@ -108,7 +108,6 @@ class E2EProcedureGuard(unittest.TestCase):
             "two same-HEAD PASS", "Selected runtime executes directly",
             "F001", "F004", "F005", "F006", "F007", "D001",
             "No new full E2E",
-            "first AI answer", "AI_FIRST_ANSWERS.tsv",
             "PROCESS_REGISTRY.tsv", "CLEANROOM_LEDGER.tsv",
             "status",  # diagnostics and status reports remain explicit
             "MCP", "OAuth", "B014",
@@ -120,6 +119,7 @@ class E2EProcedureGuard(unittest.TestCase):
         text = self.procedure
         absent = [p for p in required if p not in text]
         self.assertEqual(absent, [], absent)
+        self.assertNotIn("AI_FIRST_ANSWERS.tsv", text)
 
     def test_e2e_start_is_not_blocked_by_project_paperwork(self):
         self.assertNotIn("Gate R1: all actionable", self.procedure)
@@ -199,7 +199,7 @@ class E2EProcedureGuard(unittest.TestCase):
         self.assertIn("RELEASE=HOLD", decision)
 
     def test_both_documents_require_prospective_isolation_and_lifetime_evidence(self):
-        for token in ("natural-language mission", "prospective", "server", "baseline"):
+        for token in ("authentic user input", "prospective", "server", "baseline"):
             self.assertIn(token.lower(), self.procedure.lower())
         self.assertIn("outside `/tmp`", self.procedure.replace("outside /tmp", "outside `/tmp`"))
         self.assertIn("artifacts", self.canonical.lower())
@@ -592,7 +592,7 @@ class Canonical116E2EInventoryTests(unittest.TestCase):
             ))
 
     def test_persistent_run_inventory_is_once_only_and_not_a_user_pass(self):
-        with tempfile.TemporaryDirectory(dir=Path.home()) as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             root = Path(directory) / "owned-run"
             root.mkdir(mode=0o700)
             out = self.generator.write_inventory(

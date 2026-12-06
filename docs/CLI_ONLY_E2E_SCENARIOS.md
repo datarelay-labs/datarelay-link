@@ -1,10 +1,10 @@
-# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenarios)
+# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenarios)
 
 > **Status:** Independent, executable CLI-only user test contract. **Not** Full User E2E / MCP / AI qualification.
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `c0bd1522bc8035e13c12945ea81eb59d0fd63eb10389e827c50736df9d561907`
+> **Canonical Full User E2E SHA256:** `525e4bf6b2547609d671ed9ad5bd5f38cb1c7e740483532ffa4d2e3caa165a4a`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -13,8 +13,8 @@
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
-- **CLI-only:** 100 retained original IDs, including mixed IDs with only the specifically excluded AI/MCP substeps removed.
-- **Excluded AI/MCP-only:** U-007, U-011, O-013, O-014, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
+- **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
+- **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
 - **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
@@ -35,7 +35,7 @@
 
 ## 3. Per-run state, ownership, lifecycle and evidence
 
-- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (100 CLI-only + 16 exclusions) using:
+- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (102 CLI-only + 14 exclusions) using:
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
@@ -305,7 +305,7 @@ Remote Access enforcement disable must preserve Mode/Rules and temporarily yield
 
 ### Optional Rule expiry check (UX-06)
 
-For each of Remote Access, Internet Access and AI Access, as a user: create one Rule with `expires 1h`
+For Remote Access and Internet Access, as a user: create one Rule with `expires 1h`
 and one permanent Rule for a different destination; confirm `show` lists the absolute time and remaining time
 and the Wizard review states that expiry stops new connections only; move past the expiry and confirm a new
 request through the expired Rule is denied while the permanent Rule is unaffected; confirm the Rule is shown
@@ -862,6 +862,58 @@ set remote-service bad-context
 ~~~
 
 Expected: clear instruction to run on the owning Agent Host and no mutation.
+
+
+## O-013 — Direct one-resource CLI workflow — MANDATORY
+
+Starting from a stated operator goal, discover and execute the supported public CLI workflow directly. This scenario evaluates Data Relay Link's public CLI directly.
+
+Required flow:
+
+~~~text
+operator goal
+→ discover the public command using product help/menu/Tab or the guided CLI
+→ create or update one namespaced Resource
+→ inspect and test the resulting configuration
+→ verify the real service traffic
+~~~
+
+Then submit a deliberately incomplete new Resource and a malformed command. Verify both fail with actionable public errors and leave authoritative state, unrelated Resources, services, and reserved ports unchanged. Correct the input and retry successfully.
+
+Verify:
+
+- new Resource creation uses only public names and fields; no hidden database ID is required;
+- an incomplete new Resource is rejected atomically;
+- an existing Resource partial edit changes only supplied fields;
+- malformed input does not alter unrelated product state;
+- help, Tab, and errors do not execute a mutation by themselves.
+
+
+## O-014 — Direct multi-resource ConfigurationBundle workflow — MANDATORY
+
+Use the documented public CLI and ConfigurationBundle format to prepare and apply a multi-resource change. This scenario evaluates direct operator preparation and application of configuration.
+
+Required flow:
+
+~~~text
+prepare a namespaced Bundle using public resource fields
+→ test configuration -
+→ :end
+→ system diff configuration -
+→ system apply configuration -
+→ show/test verification
+→ real traffic verification
+~~~
+
+Also execute:
+
+- same Bundle reapply -> NO CHANGE;
+- Test Bundle A, then Apply different Bundle B -> B is independently revalidated;
+- export current configuration and use it as the source for a direct operator edit, then test/diff/apply;
+- invalid final Resource -> no earlier Resource remains;
+- cross-context Bundle request -> keep Agent and Server operations separate; never imply a distributed atomic transaction.
+
+All DRLink mutations remain CLI-only. Other retained product capabilities are covered by their own applicable scenarios.
 
 
 ## O-015 — Wizard draft/cancel/invalid-input atomicity — MANDATORY
@@ -2391,7 +2443,7 @@ Use only the commands actually applicable to the target OS/application.
 Retain the 116-row original-ID inventory and machine-readable ledger from
 tools/cli_only_e2e_inventory.py. A qualified PASS requires actual matching
 installed Source HEAD, direct user action/traffic evidence and verified cleanup.
-Report all 100 CLI-only outcomes and 16 EXCLUDED_AI_MCP outcomes with true
+Report all 102 CLI-only outcomes and 14 EXCLUDED_AI_MCP outcomes with true
 substep, platform, performance and safety dispositions. This does not confer
 Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 

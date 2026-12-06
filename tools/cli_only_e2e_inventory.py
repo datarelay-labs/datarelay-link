@@ -28,12 +28,13 @@ EXPECTED_GROUPS = {"U": 13, "O": 15, "A": 20, "S": 20, "C": 15, "P": 24, "X": 9}
 # Explicit scope exclusions ONLY. All other parts stay mandatory as in the
 # original canonical contract; no "not applicable" for an inaccessible host.
 EXCLUDED = frozenset({
-    "U-007", "U-011", "O-013", "O-014", "A-006", "C-006", "P-011",
+    "U-007", "U-011", "A-006", "C-006", "P-011",
     "X-001", "X-002", "X-003", "X-004", "X-005",
     "X-007", "X-008", "X-009", "X-010",
 })
 # Scenario remains in scope: omit ONLY its AI-support/MCP/Plugin substeps.
 MIXED = {
+    "U-003": "Remote/Internet Access direct expiry coverage stays; exclude AI Access policy",
     "U-009": "Public CLI hostname/bootstrap/DNS stays; exclude MCP-specific public endpoint",
     "U-013": "Direct CLI terminology/discovery stays; exclude AI-generated recommendations",
     "A-004": "Remote Access CLI policy stays; exclude AI-specific workflows",

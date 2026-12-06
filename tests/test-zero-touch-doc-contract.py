@@ -80,7 +80,7 @@ class ZeroTouchDocContract(unittest.TestCase):
                 self.assertIn(token.lower(), short.lower())
         for token in ('U-009', 'O-002', 'A-018', 'short'):
             self.assertTrue(token in user, 'missing Full User scenario: ' + token)
-        # Older 116-ID E2E and its generated 100-ID profile intentionally
+        # Older 116-ID E2E and its generated direct-only profile intentionally
         # retain scenario IDs and checksum parity; this focused policy lives
         # in the new normative regression contract until next full gate revision.
         self.assertNotIn('long-bootstrap', short)
@@ -130,8 +130,7 @@ class ZeroTouchDocContract(unittest.TestCase):
         digest = hashlib.sha256(source.encode('utf-8')).hexdigest()
         self.assertIn('> **Canonical Full User E2E SHA256:** `' + digest + '`', generated)
         self.assertIn('## U-009', generated)
-        # Generated CLI-only contract is intentionally unchanged: the immutable
-        # 116-ID source/100-ID projection remains checksum-equivalent.
+        # Generated CLI-only contract is source-derived and checksum-bound.
         run = subprocess.run(
             [sys.executable, str(ROOT / 'tools/generate_cli_only_e2e_contract.py'),
              '--check'],

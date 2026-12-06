@@ -2,7 +2,7 @@
 
 > **AI Access UX target update (2026-11-25):** AI/MCP scenarios follow the canonical workflow in [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). The revised command names are target acceptance criteria, not installed-product evidence. Existing scenario IDs and negative/real-user gates remain mandatory. Add coverage for one-entry first connection, ready TLS reuse, Direct fail-closed, second AI, explicit Owner scope versus skipped policy, host enrollment independent of AI, custom permissions only when needed, retired command rejection, credential lifecycle, and preserved upgrade state.
 
-> **Document role:** Single canonical final User E2E execution contract — role-based real operation + exhaustive Direct CLI + exhaustive AI-assisted parity + performance/concurrency
+> **Document role:** Single canonical final User E2E execution contract — role-based real operation + exhaustive Direct CLI + applicable AI/MCP client acceptance + performance/concurrency
 > **Canonical repository:** `datarelay-labs/datarelay-link`
 > **Canonical path:** `docs/FULL_USER_E2E_SCENARIOS.md` (single canonical entry point)
 > **Active worktree:** `/home/aella/datarelay-link-current`
@@ -17,7 +17,7 @@
 > **Status:** Normative living document
 > **Operator execution procedure:** docs/E2E_EXECUTION_PROCEDURE.md (per-lane readiness, independent actors, frozen evidence); the auditor reads this entire canonical document before any user action.
 > **Owner-scoped test execution (2026-10-12):** The previous global `LAB_GO` / `phase-state.json` gate is removed as a prerequisite for independently authorized tests. Run CLI FCS and Full User E2E on eligible installed and approved test hosts. Exclude hosts where enrollment or a specific platform/tool operation is denied; record only those canonical criteria as `BLOCKED` / `NOT_RUN`, not PASS. Preserve every canonical ID, separate real Direct/AI actors, real traffic/soak and the two complete same-HEAD PASS loops required before release. Never bypass a genuine security denial.
-> **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. In FULL_USER_E2E only, distinct Direct User, AI-assisted User and tool-free Adviser sessions, authentic first AI guidance, full 116-ID coverage (including MCP/AI), real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 100-ID non-AI/MCP test, use `docs/CLI_ONLY_E2E_SCENARIOS.md` instead; full mirror/readiness gates cannot block it.
+> **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
 ### Continuous execution and finding accumulation
@@ -467,18 +467,21 @@ The AI's first answer is executed unedited when it is applicable to the designat
 
 On failure, feed only the new user-visible CLI error/output back in the **same AI conversation** and allow at most the normal recovery attempts without hints. Output that targets non-test systems, private/internal interfaces, or commands outside the public product surface is not executed.
 
-Required AI mirror gate:
+O-013 and O-014 are direct CLI/Bundle workflows; they are excluded from the AI-mirror denominator. This does not remove real AI Identity, AI Access, MCP-client, OAuth, or other applicable AI/MCP product acceptance from their own scenarios.
+
+Required AI mirror gate for scenarios where an AI/MCP user workflow is applicable:
 
 ~~~text
 DIRECT_USE_CASES_TOTAL=
 AI_MIRROR_USE_CASES_TOTAL=
-DIRECT_USE_CASES_WITHOUT_AI_MIRROR=0
+AI_MIRROR_EXEMPT_DIRECT_USE_CASES=O-013,O-014
+DIRECT_USE_CASES_WITHOUT_APPLICABLE_AI_MIRROR=0
 AI_MIRRORS_WITHOUT_DIRECT_BASELINE=0
 AI_MIRROR_SEMANTIC_PARITY=100%
 AI_MIRROR_REAL_EFFECT_PARITY=100%
 ~~~
 
-A scenario is not complete merely because its Direct CLI half passed. If the AI-assisted mirror is applicable but unexecuted, the scenario remains incomplete for FULL_USER_E2E.
+A scenario is not complete merely because its Direct CLI half passed when an AI/MCP user workflow is applicable but unexecuted. O-013 and O-014 are completed only by their direct CLI/Bundle criteria and do not require an AI configuration adviser.
 
 For every paired intent record:
 
@@ -2196,39 +2199,38 @@ set remote-service bad-context
 
 Expected: clear instruction to run on the owning Agent Host and no mutation.
 
-## O-013 — AI-assisted one-resource CLI loop — MANDATORY
+## O-013 — Direct one-resource CLI workflow — MANDATORY
 
-Use an AI assistant to express a real user intent as one complete public CLI command.
+Starting from a stated operator goal, discover and execute the supported public CLI workflow directly. This scenario evaluates Data Relay Link's public CLI directly.
 
 Required flow:
 
 ~~~text
-user intent
-→ AI generates one canonical drlink command
-→ operator pastes into drlink
-→ CLI validates/reviews/applies
-→ operator verifies through show/test
-→ real traffic verifies behavior
+operator goal
+→ discover the public command using product help/menu/Tab or the guided CLI
+→ create or update one namespaced Resource
+→ inspect and test the resulting configuration
+→ verify the real service traffic
 ~~~
 
-Then deliberately provide a missing dependency so the CLI returns a copy-back-safe error. Give that error back to the AI and require a corrected command or a recommendation to use ConfigurationBundle.
+Then submit a deliberately incomplete new Resource and a malformed command. Verify both fail with actionable public errors and leave authoritative state, unrelated Resources, services, and reserved ports unchanged. Correct the input and retry successfully.
 
 Verify:
 
-- the AI does not require hidden database IDs;
-- the AI does not use private backend commands;
+- new Resource creation uses only public names and fields; no hidden database ID is required;
 - an incomplete new Resource is rejected atomically;
 - an existing Resource partial edit changes only supplied fields;
-- malformed generated commands produce clear errors and do not alter unrelated product state.
+- malformed input does not alter unrelated product state;
+- help, Tab, and errors do not execute a mutation by themselves.
 
-## O-014 — AI-assisted multi-resource ConfigurationBundle loop — MANDATORY
+## O-014 — Direct multi-resource ConfigurationBundle workflow — MANDATORY
 
-Use AI to generate a multi-resource ConfigurationBundle.
+Use the documented public CLI and ConfigurationBundle format to prepare and apply a multi-resource change. This scenario evaluates direct operator preparation and application of configuration.
 
 Required flow:
 
 ~~~text
-AI-generated Bundle
+prepare a namespaced Bundle using public resource fields
 → test configuration -
 → :end
 → system diff configuration -
@@ -2241,11 +2243,11 @@ Also execute:
 
 - same Bundle reapply -> NO CHANGE;
 - Test Bundle A, then Apply different Bundle B -> B is independently revalidated;
-- export current configuration -> give the export to AI -> AI modifies only requested public state -> test/diff/apply;
+- export current configuration and use it as the source for a direct operator edit, then test/diff/apply;
 - invalid final Resource -> no earlier Resource remains;
-- cross-context request -> AI returns separate Agent and Server operations, never a fake distributed atomic transaction.
+- cross-context Bundle request -> keep Agent and Server operations separate; never imply a distributed atomic transaction.
 
-All DRLink mutations remain CLI-only.
+All DRLink mutations remain CLI-only. Other retained product capabilities are covered by their own applicable scenarios.
 
 ## O-015 — Wizard draft/cancel/invalid-input atomicity — MANDATORY
 
