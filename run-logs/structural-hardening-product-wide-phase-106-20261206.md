@@ -1,6 +1,6 @@
 # Structural hardening product-wide — Phase 106
 
-Source commits: `286e03db` (`fix: preserve direct-only bundle acceptance in verifier`), `aaf76973` (`feat: validate full e2e command traceability`).
+Source commits: `286e03db` (`fix: preserve direct-only bundle acceptance in verifier`), `aaf76973` (`feat: validate full e2e command traceability`), and `ef36941c` (explicit A-006 AI/MCP regression fixture).
 The ledger and phase report are recorded separately from product-artifact digests; source commits above bind the implementation and focused receipts.
 
 ## ACR-3 verifier convergence
