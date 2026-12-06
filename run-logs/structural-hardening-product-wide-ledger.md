@@ -1161,3 +1161,49 @@ See `run-logs/structural-hardening-product-wide-phase-75-20261206.md`. Phase 75 
 | PKG-4 Agent update origin | FRP Agent package update | FIXED (focused route regression) | An enrolled WSS Agent obtains the FRP archive only from its paired Server's HTTPS artifact endpoint, remapped to the enrolled public FRP port, using its CA and SHA256SUMS digest. | RED: temporarily disabled the paired-Server branch; `bash tests/test-frp-update.sh` failed at the Agent paired-Server update assertion with `qualified FRP package is unavailable; refusing upstream download`. Restored implementation. GREEN: complete updater regression PASS, including Server local package, fail-closed absence, Agent paired Server metadata/archive URLs, HTTPS-only protocol, CA argument, checksum verification and install, plus all legacy rollback/preservation cases. `bash -n` PASS. | Existing implementation at `222edb9428a8de54950b86d0c19eca916204c679`; regression verified on exact pre-test source `80d18f673e457bee12093ae45d03d8fd4f394f39`. | Focused route behavior closed; physical TLS/server deployment acceptance and PKG-0..5 terminal acceptance remain PARTIAL/OPEN. Test fixture mocks curl transport; it does not claim a live network/TLS acceptance. |
 
 See `run-logs/structural-hardening-product-wide-phase-76-20261206.md`. Global residuals continue.
+
+## Phase 77 — Claude package/MHJ commits independent review (2026-12-06)
+
+| Assigned review | Domain | Disposition | Reviewed invariants and evidence | Residual |
+|---|---|---|---|---|
+| `7c4ca228` / `35fce266` | TEST R2 consumer and generated package artifacts | REVIEWED — no actionable finding | Namespace regex binds `test/pr-339/<full lowercase SHA>/<positive run ID>` and validates SHA equality before fetch; manifest and payload redirects are refused; incomplete package parts are removed; private temporary output is atomically renamed only after verification. Redirect regression asserts the redirect target is never requested. Exact-current Fast PR and TEST R2 evidence below. | Full release/final-candidate acceptance remains open; stable publication is prohibited. |
+| `1fc8c94c` / `fee075e3` | AI result spool startup and Managed Host Job timeout admission | REVIEWED — no actionable finding | Invalid spool retention is rejected before Bridge workers/listener and suppresses startup result recovery without changing stored result state; malformed Server caps, Agent caps and forged public `exec` job fields DENY before quota/queue mutation; timeout computes the minimum valid Server/Agent/optional Rule cap; the synchronous exec limit is not altered. Tests cover refusal, audit/no reservation and recovery preservation. | Native Windows/macOS/remote Agent, PTY/ConPTY and external-client acceptance remain open or explicitly unsupported; do not treat Linux-only tests as platform PASS. |
+
+Exact-current candidate `ac2fb276bc20b5a6701d353826713ebe0619594e`: Engineering System `47605914541`, Fast deterministic PR gate in lint `47605914353`, macOS `47605914355`, Windows PowerShell 5.1/7 `47605914397`, and TEST R2 `47605909191` all SUCCESS. R2 receipt artifact `15968729610`, archive digest `5bc19ca4001f3cc4e6419390d720d0f340c393edcafad80637dce17ba090813d`; namespace `test/pr-339/ac2fb276bc20b5a6701d353826713ebe0619594e/47605909191`. P0 derived synchronization was SKIPPED by policy; full local non-Docker suite was SKIPPED by workflow policy. Neither is recorded as PASS. Exact-tree artifact closure passed on `ac2fb276`.
+
+HSI Chromium availability check: attempted `chromium --version`; exact result `/bin/bash: line 1: chromium: command not found` (exit 127); `whereis` found no Chromium/Chrome executable. The owner-directed concurrent-login/refresh browser case is therefore NOT_RUN, not PASS; continue other work.
+
+See `run-logs/structural-hardening-product-wide-phase-77-20261206.md`. Remaining acceptance is not closed.
+
+## Phase 78 — A1–A15 focused exact-source re-audit (2026-12-06)
+
+At source HEAD `ac2fb276bc20b5a6701d353826713ebe0619594e`, focused checks were rerun or mechanically rebound as follows:
+
+| Finding(s) | Current exact-source evidence | Disposition / residual |
+|---|---|---|
+| A1 | Corrected PATH `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; isolated `PublicMcpEndpointTests.test_malformed_basic_oauth_credentials_get_controlled_error` PASS 1/1 (2.257s); installed `/usr/sbin/nginx`, loopback fixture only. | Focused current-source PASS; terminal independent review remains under N-003. |
+| A2/A6 | `tests/test-batch-transaction-ownership.py` PASS 11/11. | Focused PASS. |
+| A3 | Transition registry PASS 2/2; v2 structural rules contract PASS 16/16; `tools/structure_lint.py --check` PASS S1–S7=0. | Focused PASS; formal rule closure remains only S4. |
+| A4 | Compared all ledger IDs to `.engineering/structure-baseline.json` from frozen source `5e5622925d0a77e88b4e404f345cd22b2cf4755c`: 244/244 exact IDs, 244 unique, zero missing/extra. For every row, implementation SHA resolves, is an ancestor of current HEAD, and touches the source path named by that finding: zero mismatches. | Mechanical current-head binding audit PASS; does not prove every behavior. |
+| A5 | `tools/retro_detect.py --verify-manifest` PASS (35 entries); `tests/test-retro-detect-report.py` PASS 7/7. | Full final-candidate replay remains open. |
+| A7–A9 | AI claim revalidation PASS 28/28; AI job safety PASS 41/41; AI authorization equivalence PASS 3/3. | Focused PASS. |
+| A10 | Server epoch protocol PASS 11/11; Remote Service distributed atomicity PASS 48/48. | Focused PASS. |
+| A11 | Restore Client inventory PASS 17/17. | Focused PASS. |
+| A12/A14 | Managed Host retirement PASS 12/12. | Focused PASS. |
+| A13 | `tests/test-show-enrollments.sh` named checks all PASS; enrollment retention policy PASS (all named F29 checks). | Focused PASS. |
+| A15 | Schema transaction boundaries PASS 5/5; AI schema-once PASS 8/8; JSON1 independence PASS 5/5. | Focused PASS. |
+
+Exact-head CI for the same source: Engineering System `47605914541`, Fast deterministic PR gate `47605914353`, macOS `47605914355`, Windows 5.1/7 `47605914397` and TEST R2 `47605909191` SUCCESS. P0 synchronization SKIPPED by policy; full local non-Docker suite SKIPPED by workflow policy. Exact artifact closure PASS. These results do not close N-003, N-006, full retro replay or the 244 behavioral proof/ formal-closure contract.
+
+HSI/H-4 at the same source: corrected-PATH `tests/test-hsi-service-hostnames.py` PASS 24/24; installed-nginx isolated TLS import/purge SNI regression PASS 1/1, without touching host nginx service/config. `docs/CONTROL_PLANE_ARCHITECTURE.md` documents exact Control/MCP SAN/CN matching, wildcard rejection, shared Control/service idle-timeout behavior and defaults; `docs/PACKAGE_DISTRIBUTION.md` documents 120–200 MB per-push TEST namespace accumulation and absent cleanup. Browser/app-specific behavior and a 3600-second soak remain open.
+
+See `run-logs/structural-hardening-product-wide-phase-78-20261206.md`.
+
+## Phase 79 — Direct/TCP Agent update origin and package/H-4 documentation (2026-12-06)
+
+| Requirement | Domain | Disposition | RED/GREEN evidence | Source/evidence | Residual |
+|---|---|---|---|---|---|
+| PKG-4 Direct/TCP Agent origin | FRP Agent update | FIXED (focused route regression) | GREEN: updater regression now covers both WSS remapping to the enrolled public FRP port and Direct/TCP retention of the explicit allocator HTTPS port, including HTTPS-only curl options, CA use, SHA256SUMS verification, and install. The Direct/TCP test uses a deterministic curl fixture, not live transport. | Existing implementation `222edb9428a8de54950b86d0c19eca916204c679`; test suite PASS before evidence/artifact commit; full release-doc test PASS. | PKG-0..5 terminal acceptance and live full install/upgrade/rollback remain PARTIAL/OPEN. |
+| R2-4 and H-4 documentation | TEST package accumulation and shared-443 TLS certificate boundary | FIXED (documentation clarified with updater regression) | `docs/PACKAGE_DISTRIBUTION.md` documents updater origin selection, default fail-closed behavior, and explicit fallback; existing 120–200 MB per-push TEST namespace accumulation/no cleanup retained. `docs/CONTROL_PLANE_ARCHITECTURE.md` explicitly states shared-443 service TLS passthrough does not terminate or validate backend service certificates. `bash tests/test-release-docs.sh` PASS; shell syntax and diff checks PASS. | Documentation plus regression test in this phase. | No stable promotion, object cleanup, lifecycle or bucket changes. |
+
+See `run-logs/structural-hardening-product-wide-phase-79-20261206.md`. Exact artifact closure and CI/R2 for the forthcoming evidence commit are pending.

@@ -24,6 +24,8 @@ After package downloads, the workflow makes a read-only request to `stable/chann
 
 The Linux job also consumes the downloaded Server online bootstrap with `--help` under a private test root. Dependent Windows and macOS jobs download their OS-specific bootstrap/runtime packages from the same run namespace and verify them against the pinned manifest. Windows runs the downloaded installer help under both Windows PowerShell 5.1 and PowerShell 7; macOS runs the downloaded client bootstrap help with a temporary test root. These smoke actions do not install or change host state. Separate full install, upgrade, rollback and native Agent acceptance remains a tracked requirement.
 
+The FRP engine updater also consumes qualified packages: a Server uses its installed release artifact; an enrolled WSS Agent resolves the paired Server artifact at the configured public FRP port, while Direct/TCP keeps the explicit allocator HTTPS origin. Both paths verify SHA256SUMS and fail closed when the qualified package is unavailable. Direct GitHub fallback requires the operator to set `FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1` for that invocation. This route-level regression coverage is not a substitute for the separate live install/upgrade/rollback acceptance above.
+
 ## R2 test configuration
 
 The existing owner-managed bucket is `datarelay-link`; the public download origin is `https://download.datarelay.run`. The workflow reads these repository Actions Variables:

@@ -380,6 +380,46 @@ grep -q '^https://paired.example.test:6002/artifacts/SHA256SUMS$' "$PAIRED_LOG" 
 grep -q '^https://paired.example.test:6002/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server FRP artifact"
 pass "AGENT_FRP_UPDATE_USES_PAIRED_SERVER_QUALIFIED_PACKAGE"
 
+# Direct/TCP enrollment retains the explicit allocator HTTPS port; unlike WSS,
+# it must not rewrite the origin to the public FRP port.
+PAIRED_TCP="$WORKDIR/paired-server-client-tcp"
+setup_tree "$PAIRED_TCP" "0.70.0"
+mkdir -p "$PAIRED_TCP/usr/local/bin" "$PAIRED_TCP/etc/frp"
+write_dummy_frpc "$PAIRED_TCP/usr/local/bin/frpc" "0.70.0"
+printf 'server-ca-fixture\n' >"$PAIRED_TCP/etc/drlink/allocator-ca.crt"
+cat >"$PAIRED_TCP/etc/frp/client-state.json" <<'EOF'
+{"allocator_url":"https://paired.example.test:6099/enroll","frp_transport":"tcp","frp_server_port":6002}
+EOF
+cat >"$PAIRED_TCP/etc/frp/frpc.toml" <<'EOF'
+serverAddr = "paired.example.test"
+serverPort = 6002
+auth.method = "token"
+auth.token = "paired-client-token-fixture"
+EOF
+PAIRED_TCP_LOG="$WORKDIR/paired-tcp-curl.log"
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$PAIRED_TCP" \
+  FRP_CLIENT_TEST_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
+  FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
+  FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  PATH="$WORKDIR/paired-curl-bin:$PATH" \
+  "$UPDATE" --role client >"$WORKDIR/paired-tcp-update.out" 2>&1; then
+  :
+else
+  cat "$WORKDIR/paired-tcp-update.out" >&2
+  fail "Direct/TCP Agent update failed using its explicit allocator HTTPS origin"
+fi
+[[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.71.0"* ]] || fail "Direct/TCP paired Server package was not installed"
+grep -q '^https://paired.example.test:6099/artifacts/SHA256SUMS$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not retain allocator HTTPS port"
+grep -q '^https://paired.example.test:6099/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not fetch paired Server FRP artifact"
+pass "DIRECT_TCP_AGENT_UPDATE_RETAINS_ALLOCATOR_HTTPS_ORIGIN"
+
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
 setup_tree "$A" "0.71.0"
