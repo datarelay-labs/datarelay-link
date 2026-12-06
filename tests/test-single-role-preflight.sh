@@ -57,6 +57,31 @@ for role in server client; do
 done
 [[ -f "$conflict/etc/drlink/config.json" && -f "$conflict/etc/frp/client-state.json" ]]
 
+# Simulate an Agent installation completing after the Server's first read but
+# before it owns the shared role lock. The under-lock recheck must refuse before
+# Server preparation/migration writes anything else.
+race="$WORK/server-agent-race"
+mkdir -p "$race/etc/drlink"
+printf '{}\n' >"$race/etc/drlink/config.json"
+if FRP_SERVER_TEST_ROOT="$race" FRP_SERVER_SOURCED=1 bash -c '
+  . "$1/install-server.sh"
+  frp_acquire_server_lock() {
+    mkdir -p "$(frp_server_fs /etc/frp)"
+    printf "{}\n" >"$(frp_server_fs /etc/frp/client-state.json)"
+  }
+  frp_server_main
+' bash "$ROOT" >"$WORK/race.out" 2>"$WORK/race.err"; then
+  echo "FAIL Server accepted role change during lock acquisition" >&2
+  exit 1
+fi
+grep -Eq 'identities conflict|installation state conflicts' "$WORK/race.err" || {
+  cat "$WORK/race.out" "$WORK/race.err" >&2
+  echo "FAIL Server race was not rejected by under-lock role check" >&2
+  exit 1
+}
+[[ ! -e "$race/etc/frp/frps.toml" && ! -e "$race/var/lib/drlink/server-update-pending.json" ]]
+echo "SERVER_ROLE_RECHECK_AFTER_LOCK=PASS"
+
 corrupt="$WORK/corrupt"
 mkdir -p "$corrupt/etc/drlink"
 printf '{malformed\n' >"$corrupt/etc/drlink/config.json"
@@ -82,6 +107,7 @@ client_main = client.split("frp_client_main() {", 1)[1].split("\n}\n", 1)[0]
 client_upgrade = client.split("frp_client_upgrade_from_this_tree() {", 1)[1].split("\n}\n", 1)[0]
 server_upgrade = upgrade.split("frp_server_apply_project_upgrade() {", 1)[1]
 assert server_main.index("frp_require_single_host_role server") < server_main.index("frp_migrate_legacy_product_paths")
+assert server_main.index("frp_acquire_server_lock") < server_main.rindex("frp_require_single_host_role server") < server_main.index("frp_migrate_legacy_product_paths")
 assert client_main.index("frp_require_single_host_role client") < client_main.index("MACHINE_ID=")
 assert client_upgrade.index("frp_require_single_host_role client") < client_upgrade.index("frp_client_apply_upgrade")
 assert server_upgrade.index("frp_require_single_host_role server") < server_upgrade.index("frp_hostname_preflight.py")

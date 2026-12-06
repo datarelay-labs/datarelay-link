@@ -2564,14 +2564,13 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
-  # Enforce the host's single product role before legacy-path migration,
-  # locking, preparation or any installer state change.
+  # Enforce the host's single product role before locking or any installer
+  # state change. Recheck under the shared role lock to close the race with an
+  # Agent installer that may complete between this read and lock acquisition.
   if ! frp_require_single_host_role server; then
     frp_emit_failure_class INSTALL_PRECHECK_FAILED
     return 1
   fi
-  # Identity migration for upgrades from pre-rename legacy product installs.
-  frp_migrate_legacy_product_paths || return 1
 
   # Server install/reinstall owns the server transaction marker only.
   FRP_TXN_ROLE=server
@@ -2580,6 +2579,13 @@ frp_server_main() {
     return 1
   fi
   trap 'frp_server_lock_return_trap' RETURN
+
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
+  # Identity migration for upgrades from pre-rename legacy product installs.
+  frp_migrate_legacy_product_paths || return 1
 
   frp_server_prepare_host
 
