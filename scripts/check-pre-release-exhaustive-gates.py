@@ -126,6 +126,11 @@ CLI_REQUIRED_FEATURE_KEYS = (
     "UNINSTALL_REINSTALL",
 )
 
+# These canonical cases are direct CLI/ConfigurationBundle workflows. Their
+# owner-approved acceptance criteria explicitly exclude an AI adviser/mirror;
+# retained AI Identity/Access/MCP scenarios remain independently applicable.
+FULL_E2E_DIRECT_ONLY_SCENARIOS = frozenset({"O-013", "O-014"})
+
 CLI_REQUIRED_DOC_SURFACES = (
     "README.md",
     "README.ko.md",
@@ -719,6 +724,8 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
                     errors.append(f"{label}: {sid} NOT_APPLICABLE requires an explicit product/platform reason")
             continue
         applicable_count += 1
+        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and flags["AI_REQUIRED"] != "NO":
+            errors.append(f"{label}: {sid} is direct-only and requires AI_REQUIRED=NO")
         if not _pass(row.get("DIRECT_RESULT")):
             errors.append(f"{label}: {sid} DIRECT_RESULT must be PASS")
         if str(row.get("AI_REQUIRED") or "").strip().upper() == "YES" and not _pass(row.get("AI_RESULT")):

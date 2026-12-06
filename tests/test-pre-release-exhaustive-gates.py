@@ -194,12 +194,15 @@ def write_cli_catalog(root: Path, count: int = 19):
     )
 
 
-def write_full_ledgers(root: Path):
+def write_full_ledgers(root: Path, scenario_rows: str | None = None):
     ledger = root / "ledger"
     ledger.mkdir(parents=True, exist_ok=True)
+    rows = scenario_rows or (
+        "U-001\tUC-01\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tevidence-u1\n"
+    )
     (ledger / "scenario-results.tsv").write_text(
         "SCENARIO_ID\tUSE_CASE_ID\tAPPLICABLE\tMANDATORY\tDIRECT_RESULT\tAI_REQUIRED\tAI_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n"
-        "U-001\tUC-01\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tevidence-u1\n",
+        + rows,
         encoding="utf-8",
     )
     (ledger / "findings.tsv").write_text(
@@ -443,6 +446,35 @@ class PreReleaseExhaustiveGateTests(unittest.TestCase):
         data["max_simultaneous_active_lanes"] = 0
         errors = MOD.validate_cli_feature(data, HEAD)
         self.assertTrue(any("max_simultaneous_active_lanes" in item for item in errors))
+
+    def test_full_e2e_direct_bundle_cases_do_not_require_ai_mirror(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            report_root = repo / "e2e-reports" / "full-user-e2e-pass1"
+            rows = (
+                "O-013\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-013\n"
+                "O-014\tUC-10\tYES\tYES\tPASS\tNO\tNOT_APPLICABLE\tPASS\t\tdirect-014\n"
+                "A-006\tUC-08\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tai-mcp-006\n"
+            )
+            write_full_ledgers(report_root, rows)
+            data = full_evidence("PASS1")
+            data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
+            data["scenario_counts"] = {"total": 3, "pass": 3, "fail": 0, "blocked": 0}
+            self.assertEqual(MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E"), [])
+
+    def test_full_e2e_rejects_ai_mirror_requirement_for_direct_bundle_case(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            report_root = repo / "e2e-reports" / "full-user-e2e-pass1"
+            write_full_ledgers(
+                report_root,
+                "O-013\tUC-10\tYES\tYES\tPASS\tYES\tPASS\tPASS\t\tai-013\n",
+            )
+            data = full_evidence("PASS1")
+            data["evidence_root"] = "e2e-reports/full-user-e2e-pass1"
+            self.assertTrue(
+                any("O-013 is direct-only" in item for item in MOD._validate_full_ledgers(data, repo, "FULL_USER_E2E"))
+            )
 
     def test_cli_feature_required_doc_surface_missing_blocks(self):
         with tempfile.TemporaryDirectory() as td:
