@@ -17,6 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 import importlib.util
 import sys
+from contextlib import redirect_stderr
+from io import StringIO
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(ROOT / "lib"))
 spec = importlib.util.spec_from_file_location(
@@ -24,6 +28,11 @@ spec = importlib.util.spec_from_file_location(
 )
 EG = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(EG)
+server_spec = importlib.util.spec_from_file_location(
+    "frp_egress_gateway", ROOT / "server" / "frp-egress-gateway.py"
+)
+EG_SERVER = importlib.util.module_from_spec(server_spec)
+server_spec.loader.exec_module(EG_SERVER)
 
 os.environ.setdefault("FRP_DEPLOY_TEST_ROOT", "")
 
@@ -111,6 +120,33 @@ class EgressPolicyTests(unittest.TestCase):
             # add source/destination first, then call set_profile_enabled.
             pass
         return pid, rec
+
+    def test_effective_snapshot_chmod_failure_is_reported_without_secrets(self):
+        EG_SERVER.ROOT = str(self.root)
+        engine = SimpleNamespace(
+            snapshot=lambda: SimpleNamespace(healthy=True), generation=7
+        )
+        gateway = SimpleNamespace(
+            cache=SimpleNamespace(engine=engine, path=self.state_path),
+            max_concurrent=4,
+            per_source_limit=2,
+            dns_pending_limit=3,
+            dns_worker_limit=2,
+            dns=SimpleNamespace(workers_busy=0, pending_count=0),
+        )
+        stderr = StringIO()
+        with mock.patch.object(
+            EG_SERVER.os, "chmod", side_effect=PermissionError
+        ), redirect_stderr(stderr):
+            EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
+
+        snapshot = self.root / "run/drlink/egress/effective.json"
+        self.assertTrue(snapshot.is_file())
+        self.assertIn(
+            "effective snapshot permission update failed error=PermissionError",
+            stderr.getvalue(),
+        )
+        self.assertNotIn("secret", stderr.getvalue().lower())
 
     def _complete_and_enable(self, pid, source="203.0.113.10/32", host="security.ubuntu.com", port=443):
         EG.mutate_egress_state(lambda s: EG.add_source(s, pid, source), cfg=self.cfg)

@@ -1759,8 +1759,14 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
         path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         try:
             os.chmod(path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            # This status snapshot contains no credentials, so a chmod failure
+            # must not stop traffic. Keep the least-privilege failure visible
+            # instead of silently claiming the intended mode was applied.
+            sys.stderr.write(
+                "[drlink-egress] effective snapshot permission update failed error=%s\n"
+                % type(exc).__name__
+            )
     except Exception as exc:
         sys.stderr.write(
             "[drlink-egress] effective snapshot write failed path=%s error=%s\n"
