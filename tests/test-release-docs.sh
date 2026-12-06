@@ -34,6 +34,18 @@ pass "README_VERSION"
 [[ -f docs/RELEASE_VALIDATION.md ]] || fail "docs/RELEASE_VALIDATION.md missing"
 pass "RELEASE_DOCS_PRESENT"
 
+# Release evidence follows the owner-approved direct CLI/Bundle contract.
+# Retained AI Identity/Access/MCP behavior stays covered in its applicable
+# scenarios without reviving a generic configuration-adviser mirror gate.
+grep -qF 'Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror.' docs/RELEASE_VALIDATION.md \
+  || fail "release validation requires a retired ordinary-workflow AI adviser/mirror"
+grep -qF 'Retained AI Identity/Access, OAuth, and Native MCP behavior is qualified in its applicable user scenarios with separate evidence' docs/RELEASE_VALIDATION.md \
+  || fail "release validation omits retained AI/MCP acceptance scope"
+if grep -nE 'AI_COPY_PASTE_REAL_E2E|CONFIGURATION_AI_COPY_PASTE_REAL_E2E|AI-assisted parity' docs/RELEASE_VALIDATION.md docs/RELEASE_CHECKLIST.md; then
+  fail "release docs retain the retired blanket AI configuration mirror gate"
+fi
+pass "RETAINED_AI_MCP_RELEASE_SCOPE"
+
 # Keep the package guide bound to the actual TEST workflow effects: Linux
 # installs the downloaded Server package under an isolated root, while the
 # Windows/macOS client bootstrap checks are help-only and are not install proof.

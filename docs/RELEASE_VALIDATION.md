@@ -13,7 +13,7 @@ The canonical role-based real-user execution matrix is:
 
 - docs/FULL_USER_E2E_SCENARIOS.md
 
-An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체 E2E`, `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, or equivalent wording means immediate execution of the `FULL_USER_E2E` profile in `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`. Resolve the active-worktree canonical path first and avoid broad repository search. The profile is `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL`: all mandatory User, Operator, Administrator, functional failure/recovery, real-traffic, AI-assisted parity, platform/topology, concurrency, and performance scenarios. ChatGPT is the executor and final auditor for that profile.
+An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체 E2E`, `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, or equivalent wording means immediate execution of the `FULL_USER_E2E` profile in `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`. Resolve the active-worktree canonical path first and avoid broad repository search. The profile is `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL`: all mandatory User, Operator, Administrator, functional failure/recovery, real-traffic, platform/topology, concurrency, and performance scenarios, plus retained AI Identity/Access, OAuth, and Native MCP scenarios where applicable. Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror. ChatGPT is the executor and final auditor for that profile.
 
 Appendix A of the same file retains the v2.4 operator manual runbook. It does not replace FULL_USER_E2E and it is not a second canonical document.
 
@@ -625,7 +625,7 @@ REPL vs shell hints
 backend command isolation
 ```
 
-## 22.1 ConfigurationBundle / AI-assisted configuration validation
+## 22.1 Direct CLI / ConfigurationBundle validation
 
 Qualification must exercise the actual public CLI and the same installed control-plane engine used by ordinary operators.
 
@@ -647,13 +647,12 @@ CONFIGURATION_SECURITY_IMPACT_CONFIRMATION=PASS
 CONFIGURATION_REDACTED_EXPORT=PASS
 CONFIGURATION_SECRET_EXCLUSION=PASS
 DIRECT_CLI_AND_BUNDLE_SEMANTIC_PARITY=PASS
-AI_COPY_PASTE_REAL_E2E=PASS
 CLIENT_ACTION_REQUIRED_BOUNDARY=PASS
 ```
 
 Semantic parity must compare equivalent changes made through direct CLI and ConfigurationBundle and prove they produce the same authoritative state/effective policy, impact decision, revision/audit semantics, and runtime behavior.
 
-AI copy/paste Real E2E starts from a generated stdin block, applies it through the installed public `drlink` CLI, and verifies real traffic. Direct SQLite, JSON mutation, private helper commands, or hidden compatibility grammar cannot count as PASS.
+ConfigurationBundle acceptance is a direct operator workflow through the installed public `drlink` CLI. Retained AI Identity/Access, OAuth, and Native MCP behavior is qualified in its applicable user scenarios with separate evidence; it does not add an external configuration adviser or AI mirror requirement to ordinary CLI/Bundle work. Direct SQLite, JSON mutation, private helper commands, or hidden compatibility grammar cannot count as PASS.
 
 Zero-Touch qualification:
 
@@ -842,7 +841,6 @@ MCP_INCLUDED_IN_V2_4_0=YES
 CHATGPT_OWNER_UI_USER_AUTH_STATUS=PASS|BLOCKED
 CONFIGURATION_BUNDLE=
 CONFIGURATION_DIRECT_CLI_PARITY=
-CONFIGURATION_AI_COPY_PASTE_REAL_E2E=
 ZERO_TOUCH_BOUNDED_BATCH=
 CLI_PRODUCT_SURFACE_RECONCILIATION=PASS|FAIL
 CLI_PRODUCT_SURFACE_EVIDENCE=
