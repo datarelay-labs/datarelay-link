@@ -60,6 +60,16 @@ class StructureLintRules(unittest.TestCase):
         self.assertEqual(scan("def f():\n try:\n  g()\n except ValueError:\n  pass\n"), [])
         self.assertEqual(scan("def f():\n try:\n  g()\n except Exception:\n  log()\n"), [])
 
+    def test_s6_broad_handler_must_not_report_success_after_failure(self):
+        src = ("def f():\n try:\n  g()\n except Exception:\n"
+               "  log.warning('operation failed')\n  return True\n")
+        self.assertEqual(scan(src), ["S6"])
+
+    def test_s6_fail_closed_true_after_debug_is_not_success(self):
+        src = ("def allowed():\n try:\n  return check()\n except Exception:\n"
+               "  log.debug('check unavailable')\n  return True\n")
+        self.assertEqual(scan(src), [])
+
     def test_keys_are_stable_ordinals(self):
         s = sl.Scanner("x.py")
         s.visit(ast.parse("def f(c):\n c.commit()\n c.commit()\n"))

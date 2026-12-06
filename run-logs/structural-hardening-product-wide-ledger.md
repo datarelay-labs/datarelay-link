@@ -1294,3 +1294,17 @@ The subsequent artifact refresh at source `a286127c2fbf5111bb0d36951e30d5d743c5c
 - PKG-0..5 complete platform install/upgrade/rollback; TEST R2 passed for `f097a780` only. Stable/official publication remains unauthorized.
 - F-014, final F-012, P-1/P-4 cross-platform, complete retro replay, retirement 12/12, restore 17/17 and remaining per-row behavioral proofs.
 - This checkpoint is not the final gate. Do not create the final-gate file until all contract obligations pass on one exact candidate.
+
+## Phase 84 — A3/S6 analyzer extension (2026-12-06)
+
+The structural analyzer now detects a broad exception handler that emits a warning/error and then returns literal `True`. RED was reproduced by the focused regression on the old scanner (no S6 finding); GREEN includes the intended S6 finding, a separate fail-closed `return True` clean case, the complete structure-lint unit suite (15/15), rules-v2 suite (16/16), and strict S1–S7 scan (zero). Existing rules-v2 cases also verify non-first `status` assignment and SQL `COMMIT` detection.
+
+Analyzer version advanced to 6 and followed the explicit adoption path. Four candidates were exposed; all four were inspected and proved deliberate fail-closed predicates, so the scanner was narrowed and tests added before removing those false-positive registry rows. No product allowlist, waiver, or closure state changed. S6 stays open under its behavioral proof contract. See `run-logs/structural-hardening-product-wide-phase-84-20261206.md` for the exact handler disposition and residual IDs. Source under test before evidence commit: `21bf09e059dcc82de1540029db23788a0a36c84d`.
+
+### Phase 84 residual IDs
+
+- A3/S6 targeted gap: FIXED and regression-tested; all remaining A3/N-003/N-006 proof and formal closure obligations remain OPEN.
+- A1–A2 and A4–A15 retain their focused receipts but require final exact-head independent re-audit/disposition.
+- All 244 baseline rows remain tracked and open for individual behavioral proof except the existing S4 formal closure. This change closes none of the 244 rows.
+- MHJ-0..5, HSI-0..4, PKG-0..5, F-014/F-012, P-1/P-4, retro replay, retirement/restore/package checks and final exact-head CI retain Phase 83 residual status.
+- External owner-app E2E, Apple Silicon and Docker distro matrix remain NOT_RUN; `pull_request_target` remains BLOCKED_PLATFORM_POLICY; stable publication remains unauthorized/NOT_RUN.

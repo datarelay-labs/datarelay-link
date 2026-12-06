@@ -57,7 +57,7 @@ RULES = {
     "S6": "broad except that swallows the failure",
     "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
-ANALYZER_VERSION = 5
+ANALYZER_VERSION = 6
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
@@ -262,8 +262,11 @@ class Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node):
-        if _is_broad_exception_handler(node) and _swallows_only_noop_control_flow(node.body):
-            self.add("S6", node, "except: pass/continue", "failure swallowed; caller cannot tell success from failure")
+        if (_is_broad_exception_handler(node)
+                and (_swallows_only_noop_control_flow(node.body)
+                     or _warns_then_returns_affirmative_success(node.body))):
+            self.add("S6", node, "broad exception swallowed or reports success",
+                     "failure swallowed; caller cannot tell success from failure")
         self.generic_visit(node)
 
 
@@ -311,6 +314,50 @@ def _swallows_only_noop_control_flow(body: list[ast.stmt]) -> bool:
         return True
 
     return suite(body)
+
+
+def _warns_then_returns_affirmative_success(body: list[ast.stmt]) -> bool:
+    """Detect a broad handler that warns of failure, then reports success.
+
+    Walk control-flow suites, but do not treat a nested function's return as the
+    outcome of the exception handler itself. A bare `return True` is not enough:
+    security predicates intentionally return True when uncertainty must fail
+    closed, so require an explicit warning/error log in the same handler.
+    """
+    warned = False
+
+    def has_failure_warning(node: ast.AST) -> bool:
+        return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("warning", "error", "exception")
+                   for n in ast.walk(node))
+
+    def suite(stmts: list[ast.stmt]) -> bool:
+        nonlocal warned
+        for stmt in stmts:
+            if has_failure_warning(stmt):
+                warned = True
+            if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
+                if warned:
+                    return True
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            children = []
+            if isinstance(stmt, ast.If):
+                children.extend((stmt.body, stmt.orelse))
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                children.extend((stmt.body, stmt.orelse))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                children.append(stmt.body)
+            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                children.extend((stmt.body, stmt.orelse, stmt.finalbody))
+                children.extend(handler.body for handler in stmt.handlers)
+            elif isinstance(stmt, getattr(ast, "Match", ())):
+                children.extend(case.body for case in stmt.cases)
+            if any(suite(child) for child in children):
+                return True
+        return False
+
+    return suite(body) and warned
 
 
 def _python_files():
