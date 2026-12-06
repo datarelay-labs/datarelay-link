@@ -170,8 +170,8 @@ scenarios:
     invariants:
       - "completed product-surface reconciliation evidence is bound to the exact release HEAD"
       - "all release-blocking reconciliation counters are zero"
-      - "the reconciliation is runtime non-destructive and validates Direct + AI-assisted operator-workflow coherence"
-      - "every applicable feature and FCS has 100% Direct-user and AI-assisted persona coverage"
+      - "the reconciliation is runtime non-destructive and validates Direct CLI workflows plus retained AI/MCP behavior"
+      - "every applicable feature and FCS has 100% Direct-user coverage; retained AI/MCP evidence is required only for Permission Objects, AI Identity/Access, MCP TLS/OAuth and FCS-003/007/008"
       - "scripted/harness execution is supplemental evidence and never substitutes for a user-role lane"
       - "independent reconciliation lanes use maximum-safe parallel execution with no avoidable serial wait"
       - "release-gate evidence requires exact Server and Agent runtime source identity, actual-user TTY persona coverage, and no tooling blockers"

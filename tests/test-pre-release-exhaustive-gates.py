@@ -59,9 +59,9 @@ def cli_evidence():
         "scripted_user_scenario_execution": False,
         "automated_harness_role": "SUPPLEMENTAL_ONLY",
         "direct_user_feature_coverage": 100,
-        "ai_assisted_feature_coverage": 100,
+        "retained_ai_mcp_feature_coverage": 100,
         "direct_user_fcs_coverage": 100,
-        "ai_assisted_fcs_coverage": 100,
+        "retained_ai_mcp_fcs_coverage": 100,
         "parallel_execution": "MAXIMUM_SAFE",
         "parallel_lanes_started": 4,
         "max_simultaneous_active_lanes": 4,
@@ -74,9 +74,10 @@ def write_cli_ledgers(root: Path):
     ledger = root / "ledger"
     ledger.mkdir(parents=True, exist_ok=True)
     with (ledger / "fcs-results.tsv").open("w", encoding="utf-8") as fh:
-        fh.write("FCS_ID\tAPPLICABLE\tDIRECT_RESULT\tAI_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n")
+        fh.write("FCS_ID\tAPPLICABLE\tDIRECT_RESULT\tRETAINED_AI_MCP_RESULT\tFINAL_RESULT\tBLOCK_REASON\tEVIDENCE\n")
         for idx in range(1, 16):
-            fh.write(f"FCS-{idx:03d}\tYES\tPASS\tPASS\tPASS\t\tevidence-{idx}\n")
+            ai_result = "PASS" if idx in {3, 7, 8} else "NOT_APPLICABLE_WITH_REASON: ordinary CLI workflow"
+            fh.write(f"FCS-{idx:03d}\tYES\tPASS\t{ai_result}\tPASS\t\tevidence-{idx}\n")
     (ledger / "findings.tsv").write_text(
         "FINDING_ID\tSEVERITY\tUSER_BLOCKING\tSTATUS\tCLASSIFICATION\tSURFACE\tEVIDENCE\n",
         encoding="utf-8",
@@ -84,8 +85,8 @@ def write_cli_ledgers(root: Path):
     feature_header = (
         "FEATURE_ID\tFEATURE_KEY\tFEATURE\tPRODUCT_AUTHORITY\tSUPPORTED\tEXPECTED_ROLE\t"
         "EXPECTED_LIFECYCLE\tCANONICAL_CLI\tMENU_PATH\tINSTALLER_OR_GENERATED_PATH\t"
-        "EXPECTED_SCENARIO\tDIRECT_USER_GOAL\tDIRECT_USER_RESULT\tAI_ASSISTED_USER_GOAL\t"
-        "AI_ASSISTED_GUIDANCE\tAI_ASSISTED_RESULT\n"
+        "EXPECTED_SCENARIO\tDIRECT_USER_GOAL\tDIRECT_USER_RESULT\tRETAINED_AI_MCP_USER_GOAL\t"
+        "RETAINED_AI_MCP_DESCRIPTION\tRETAINED_AI_MCP_RESULT\n"
     )
     cli_header = (
         "CLI_PATH\tROLE\tDISCOVERED_BY\tDOCUMENTED\tPRODUCT_FEATURE\tRUNTIME_ONLY\t"
@@ -93,9 +94,9 @@ def write_cli_ledgers(root: Path):
         "SCENARIO_ID\tEVIDENCE\n"
     )
     feature_cli_header = (
-        "FEATURE_ID\tFEATURE\tCANONICAL_CLI\tEXPECTED_SCENARIO\tDIRECT_RESULT\tAI_RESULT\n"
+        "FEATURE_ID\tFEATURE\tCANONICAL_CLI\tEXPECTED_SCENARIO\tDIRECT_RESULT\tRETAINED_AI_MCP_RESULT\n"
     )
-    ai_feature_header = "FEATURE_ID\tFEATURE\tAI_ASSISTED_RESULT\n"
+    ai_feature_header = "FEATURE_ID\tFEATURE\tRETAINED_AI_MCP_RESULT\tEVIDENCE\n"
     feature_lines = []
     cli_lines = []
     feature_cli_lines = []
@@ -106,18 +107,20 @@ def write_cli_ledgers(root: Path):
         feature = f"Feature {idx:03d}"
         cli = f"show test-feature-{idx:03d}"
         fcs = f"FCS-{((idx - 1) % 15) + 1:03d}"
+        ai_result = "PASS" if feature_key in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"} else "NOT_APPLICABLE_WITH_REASON: ordinary CLI workflow"
+        ai_goal = f"ai-goal-{idx}" if feature_key in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"} else ""
+        ai_guidance = "canonical guidance" if feature_key in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"} else ""
         feature_lines.append(
             f"{fid}\t{feature_key}\t{feature}\tPRODUCT_MASTER\tYES\tSERVER\tDISCOVER->SHOW\t{cli}\t"
-            f"System\t\t{fcs}\tgoal-{idx}\tPASS\tai-goal-{idx}\tcanonical guidance\tPASS\n"
+            f"System\t\t{fcs}\tgoal-{idx}\tPASS\t{ai_goal}\t{ai_guidance}\t{ai_result}\n"
         )
         cli_lines.append(
             f"{cli}\tserver\thelp\tYES\t{fid}\tNO\t\tNO\tYES\tREAD_ONLY_EXECUTED\t"
             f"{fcs}\tevidence-{idx}\n"
         )
-        feature_cli_lines.append(
-            f"{fid}\t{feature}\t{cli}\t{fcs}\tPASS\tPASS\n"
-        )
-        ai_feature_lines.append(f"{fid}\t{feature}\tPASS\n")
+        feature_cli_lines.append(f"{fid}\t{feature}\t{cli}\t{fcs}\tPASS\t{ai_result}\n")
+        ai_evidence = f"ai-evidence-{idx}" if feature_key in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"} else ""
+        ai_feature_lines.append(f"{fid}\t{feature}\t{ai_result}\t{ai_evidence}\n")
     (ledger / "feature-ledger.tsv").write_text(
         feature_header + "".join(feature_lines), encoding="utf-8"
     )
@@ -131,9 +134,12 @@ def write_cli_ledgers(root: Path):
         ai_feature_header + "".join(ai_feature_lines), encoding="utf-8"
     )
     with (ledger / "ai-fcs-parity.tsv").open("w", encoding="utf-8") as fh:
-        fh.write("FCS_ID\tAI_LANE\tRESULT\tEVIDENCE\n")
+        fh.write("FCS_ID\tAI_MCP_LANE\tRESULT\tEVIDENCE\n")
         for idx in range(1, 16):
-            fh.write(f"FCS-{idx:03d}\tYES\tPASS\tai-evidence-{idx}\n")
+            if idx in {3, 7, 8}:
+                fh.write(f"FCS-{idx:03d}\tYES\tPASS\tai-evidence-{idx}\n")
+            else:
+                fh.write(f"FCS-{idx:03d}\tNO\tNOT_APPLICABLE_WITH_REASON: ordinary CLI workflow\t\n")
     (ledger / "hidden-alias-enumeration.tsv").write_text(
         "METRIC\tCOUNT\tEVIDENCE\n"
         "PUBLIC_COMMAND_ENTRY_COUNT\t19\tcatalog\n"
@@ -240,6 +246,88 @@ def full_evidence(pass_name: str):
 
 
 class PreReleaseExhaustiveGateTests(unittest.TestCase):
+    def test_cli_feature_gate_allows_only_reasoned_non_ai_cli_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            run = repo / "run"
+            write_cli_ledgers(run)
+            ledger = run / "ledger"
+            feature_lines = (ledger / "feature-ledger.tsv").read_text().splitlines()
+            feature_header = feature_lines[0].split("\t")
+            feature_index = feature_header.index("FEATURE_KEY")
+            ai_result_index = feature_header.index("RETAINED_AI_MCP_RESULT")
+            for idx, line in enumerate(feature_lines[1:], 1):
+                cols = line.split("\t")
+                if cols[feature_index] not in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"}:
+                    cols[ai_result_index] = "NOT_APPLICABLE_WITH_REASON: ordinary CLI workflow"
+                    feature_lines[idx] = "\t".join(cols)
+            (ledger / "feature-ledger.tsv").write_text("\n".join(feature_lines) + "\n")
+
+            feature_cli = ledger / "feature-cli-scenario.tsv"
+            # Feature IDs map in order to the stable feature-key inventory.
+            feature_keys = {
+                row.split("\t")[0]: row.split("\t")[1]
+                for row in feature_lines[1:]
+            }
+            lines = feature_cli.read_text().splitlines()
+            header = lines[0].split("\t")
+            for idx, line in enumerate(lines[1:], 1):
+                cols = line.split("\t")
+                if feature_keys[cols[0]] not in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"}:
+                    cols[header.index("RETAINED_AI_MCP_RESULT")] = "NOT_APPLICABLE_WITH_REASON: ordinary CLI workflow"
+                    lines[idx] = "\t".join(cols)
+            feature_cli.write_text("\n".join(lines) + "\n")
+
+            ai_parity = ledger / "ai-feature-parity.tsv"
+            lines = ai_parity.read_text().splitlines()
+            header = lines[0].split("\t")
+            for idx, line in enumerate(lines[1:], 1):
+                cols = line.split("\t")
+                if feature_keys[cols[0]] in {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"}:
+                    cols[header.index("RETAINED_AI_MCP_RESULT")] = "PASS"
+                    lines[idx] = "\t".join(cols)
+            ai_parity.write_text("\n".join(lines) + "\n")
+            # FCS-007/008 retain actual AI/MCP evidence; ordinary workflows are direct-only.
+            fcs = ledger / "fcs-results.tsv"
+            lines = fcs.read_text().splitlines()
+            for idx, line in enumerate(lines[1:], 1):
+                cols = line.split("\t")
+                if cols[0] not in {"FCS-003", "FCS-007", "FCS-008"}:
+                    cols[3] = "NOT_APPLICABLE_WITH_REASON: no AI/MCP surface in this workflow"
+                    lines[idx] = "\t".join(cols)
+            fcs.write_text("\n".join(lines) + "\n")
+            parity = ledger / "ai-fcs-parity.tsv"
+            lines = parity.read_text().splitlines()
+            for idx, line in enumerate(lines[1:], 1):
+                cols = line.split("\t")
+                if cols[0] in {"FCS-003", "FCS-007", "FCS-008"}:
+                    continue
+                cols[1], cols[2], cols[3] = "NO", "NOT_APPLICABLE_WITH_REASON: ordinary CLI workflow", ""
+                lines[idx] = "\t".join(cols)
+            parity.write_text("\n".join(lines) + "\n")
+            data = cli_evidence()
+            data["evidence_root"] = str(run)
+            errors = MOD._validate_cli_ledgers(data, repo, "CLI_TEST")
+            self.assertEqual(errors, [])
+
+            # The reason-coded N/A is not a waiver for retained AI/MCP lanes.
+            feature_path = ledger / "feature-ledger.tsv"
+            rows = feature_path.read_text().splitlines()
+            cols = rows[10].split("\t")  # FEAT-010 / AI_IDENTITY_ACCESS
+            cols[feature_header.index("RETAINED_AI_MCP_RESULT")] = "NOT_APPLICABLE_WITH_REASON: omitted"
+            cols[feature_header.index("RETAINED_AI_MCP_USER_GOAL")] = ""
+            cols[feature_header.index("RETAINED_AI_MCP_DESCRIPTION")] = ""
+            rows[10] = "\t".join(cols)
+            feature_path.write_text("\n".join(rows) + "\n")
+            fcs_rows = fcs.read_text().splitlines()
+            cols = fcs_rows[7].split("\t")  # FCS-007
+            cols[3] = "NOT_APPLICABLE_WITH_REASON: omitted"
+            fcs_rows[7] = "\t".join(cols)
+            fcs.write_text("\n".join(fcs_rows) + "\n")
+            errors = MOD._validate_cli_ledgers(data, repo, "CLI_TEST")
+            self.assertTrue(any("retained AI/MCP feature FEAT-010" in item for item in errors), errors)
+            self.assertTrue(any("retained AI/MCP FCS-007" in item for item in errors), errors)
+
     def _git(self, repo, *args):
         return subprocess.check_output(
             ["git", "-C", str(repo), *args], text=True, stderr=subprocess.PIPE
@@ -431,13 +519,13 @@ class PreReleaseExhaustiveGateTests(unittest.TestCase):
         data = cli_evidence()
         data["user_role_execution"] = "FAIL"
         data["scripted_user_scenario_execution"] = True
-        data["ai_assisted_feature_coverage"] = 99
-        data["counters"]["features_without_ai_support_count"] = 1
+        data["retained_ai_mcp_feature_coverage"] = 99
+        data["counters"]["features_without_retained_ai_mcp_evidence_count"] = 1
         errors = MOD.validate_cli_feature(data, HEAD)
         self.assertTrue(any("user_role_execution" in item for item in errors))
         self.assertTrue(any("scripted_user_scenario_execution" in item for item in errors))
-        self.assertTrue(any("ai_assisted_feature_coverage" in item for item in errors))
-        self.assertTrue(any("features_without_ai_support_count" in item for item in errors))
+        self.assertTrue(any("retained_ai_mcp_feature_coverage" in item for item in errors))
+        self.assertTrue(any("features_without_retained_ai_mcp_evidence_count" in item for item in errors))
 
     def test_cli_feature_contract_binding_and_single_run_required(self):
         data = cli_evidence()
@@ -774,9 +862,9 @@ class EvidenceInputIntegrityTests(unittest.TestCase):
         cases = {
             "feature_inventory_total": (19.5, "19", float("inf")),
             "direct_user_feature_coverage": (100.5, "100", float("inf")),
-            "ai_assisted_feature_coverage": (100.5, "100", float("inf")),
+            "retained_ai_mcp_feature_coverage": (100.5, "100", float("inf")),
             "direct_user_fcs_coverage": (100.5, "100", float("inf")),
-            "ai_assisted_fcs_coverage": (100.5, "100", float("inf")),
+            "retained_ai_mcp_fcs_coverage": (100.5, "100", float("inf")),
             "parallel_lanes_started": (True, 4.5, "4", float("inf")),
             "max_simultaneous_active_lanes": (True, 4.5, "4", float("inf")),
         }
