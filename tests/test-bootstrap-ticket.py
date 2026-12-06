@@ -1390,6 +1390,52 @@ def test_secret_directory_symlink_is_rejected_without_changing_target():
             fail('secret directory symlink was accepted')
 
 
+def test_ticket_persistence_reports_incomplete_compensation():
+    env = Env()
+    original_atomic_write = MOD.atomic_write_json
+    original_unlink = Path.unlink
+    writes = 0
+
+    def fail_after_ticket_write(path, data, mode=0o600, *, compact=False):
+        nonlocal writes
+        writes += 1
+        result = original_atomic_write(path, data, mode=mode, compact=compact)
+        if writes == 2:
+            raise OSError('injected failure after ticket record write')
+        return result
+
+    def fail_enrollment_unlink(path, *args, **kwargs):
+        if path.parent == env.enrollments and path.suffix == '.json':
+            raise PermissionError('injected enrollment rollback failure')
+        return original_unlink(path, *args, **kwargs)
+
+    MOD.atomic_write_json = fail_after_ticket_write
+    Path.unlink = fail_enrollment_unlink
+    try:
+        try:
+            env.allocator.issue_bootstrap_ticket(env.ssh_services(), 600)
+        except Exception as exc:
+            if 'ROLLBACK_INCOMPLETE' not in str(exc) or 'PermissionError' not in str(exc):
+                fail('incomplete ticket rollback was hidden', str(exc))
+                return
+            leftovers = list(env.enrollments.glob('*.json'))
+            if len(leftovers) != 1:
+                fail('unexpected enrollment residue after injected rollback failure', str(leftovers))
+                return
+            pass_('TICKET_PERSISTENCE_REPORTS_INCOMPLETE_COMPENSATION')
+        else:
+            fail('ticket persistence failure was not reported')
+    finally:
+        MOD.atomic_write_json = original_atomic_write
+        Path.unlink = original_unlink
+        for path in env.enrollments.glob('*.json'):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        env.cleanup()
+
+
 def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
     env = Env()
     original_fchmod = os.fchmod
@@ -1465,6 +1511,7 @@ def main():
     test_unreadable_configured_wrap_token_fails_closed()
     test_secret_directory_mode_failure_blocks_use()
     test_secret_directory_symlink_is_rejected_without_changing_target()
+    test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
     test_batch_ticket_issue_blocks_insecure_handle_index_directory()
     test_wrap_without_optional_cryptography()

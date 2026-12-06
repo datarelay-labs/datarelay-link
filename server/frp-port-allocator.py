@@ -626,11 +626,23 @@ def hmac_hex(secret, message):
     return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
-def unlink_quiet(path):
-    try:
-        Path(path).unlink()
-    except OSError:
-        pass
+def rollback_paths_or_raise(paths, cause):
+    failures = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(type(exc).__name__)
+    if failures:
+        kinds = ','.join(sorted(set(failures)))
+        raise RuntimeError(
+            'BOOTSTRAP_TICKET_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+            (type(cause).__name__, kinds)
+        ) from None
 
 
 def hash_bootstrap_secret(secret):
@@ -1327,11 +1339,8 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
                 {'ticket_id': public_ticket['id'], 'handle_hash': handle_hash},
                 mode=0o600,
             )
-    except Exception:
-        if index_path is not None:
-            unlink_quiet(index_path)
-        unlink_quiet(ticket_path)
-        unlink_quiet(enroll_path)
+    except Exception as exc:
+        rollback_paths_or_raise((index_path, ticket_path, enroll_path), exc)
         raise
     return enroll_path, ticket_path
 
@@ -1378,12 +1387,12 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             return raw_ticket, enroll_record, ticket_record
         except BootstrapPathExists as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             last = exc
             continue
-        except Exception:
+        except Exception as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             raise
     raise RuntimeError('failed to allocate a unique bootstrap ticket') from last
 
@@ -1525,14 +1534,11 @@ def issue_bootstrap_ticket_batch(
                 locator_path = entry_locator_index_path(bootstrap_dir, ticket_record.get('_entry_locator'))
                 created_paths.append((enroll_path, ticket_path, index_path, locator_path))
                 issued.append((raw_ticket, enroll_record, ticket_record))
-        except Exception:
+        except Exception as exc:
+            rollback_paths = []
             for enroll_path, ticket_path, index_path, locator_path in created_paths:
-                if locator_path is not None:
-                    unlink_quiet(locator_path)
-                if index_path is not None:
-                    unlink_quiet(index_path)
-                unlink_quiet(ticket_path)
-                unlink_quiet(enroll_path)
+                rollback_paths.extend((locator_path, index_path, ticket_path, enroll_path))
+            rollback_paths_or_raise(rollback_paths, exc)
             raise
     return batch_id, issued
 
