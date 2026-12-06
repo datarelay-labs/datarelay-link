@@ -638,13 +638,43 @@ frp_client_upgrade_from_this_tree() {
   local source="${FRP_CLIENT_UPDATE_SOURCE:-${_FRP_INSTALL_CLIENT_DIR}}"
   local check_only=0
   local kind="bundle"
+  local lock_fd lock rc
   if [[ "${FRP_CLIENT_UPDATE_CHECK:-}" == "1" ]]; then
     check_only=1
   fi
   if [[ -n "${FRP_CLIENT_UPDATE_SOURCE:-}" ]]; then
     kind="source"
   fi
-  _FRP_CLIENT_UPDATE_KIND="$kind" frp_client_apply_upgrade "$source" "$check_only"
+  if ! frp_is_darwin && [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]]; then
+    if ! command -v flock >/dev/null 2>&1; then
+      echo "ERROR: flock is required to serialize host role changes." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+    fi
+    lock="$(frp_host_role_lock_path)"
+    if [[ -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+      echo "ERROR: unsafe host role installation lock path." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+    fi
+    exec {lock_fd}>>"$lock"
+    if ! flock -n "$lock_fd"; then
+      echo "ERROR: another Server or Agent installation/update is already running." >&2
+      exec {lock_fd}>&-
+      frp_emit_failure_class CLIENT_LOCK_BUSY
+      return 1
+    fi
+  fi
+  if _FRP_CLIENT_UPDATE_KIND="$kind" frp_client_apply_upgrade "$source" "$check_only"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ -n "${lock_fd:-}" ]]; then
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&- 2>/dev/null || true
+  fi
+  return "$rc"
 }
 
 frp_client_main() {
@@ -1148,7 +1178,7 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
     fi
     # /run is root-owned. The flock parent retains the lock while its child
     # runs, but -o prevents the installer/daemon from inheriting the lock fd.
-    install_lock=/run/drlink-agent-install.lock
+    install_lock="$(frp_host_role_lock_path)"
     if [[ -L "$install_lock" || ( -e "$install_lock" && ! -f "$install_lock" ) ]]; then
       echo "ERROR: unsafe Agent installation lock path." >&2
       exit 1

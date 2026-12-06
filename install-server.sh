@@ -1769,7 +1769,7 @@ frp_server_restore_frps_backup() {
 }
 
 frp_server_lock_path() {
-  frp_server_fs /var/lib/drlink/server-lifecycle.lock
+  frp_host_role_lock_path
 }
 
 frp_acquire_server_lock() {

@@ -78,6 +78,10 @@ assert server_main.index("frp_require_single_host_role server") < server_main.in
 assert client_main.index("frp_require_single_host_role client") < client_main.index("MACHINE_ID=")
 assert client_upgrade.index("frp_require_single_host_role client") < client_upgrade.index("frp_client_apply_upgrade")
 assert server_upgrade.index("frp_require_single_host_role server") < server_upgrade.index("frp_hostname_preflight.py")
+server_lock = server.split("frp_server_lock_path() {", 1)[1].split("\n}", 1)[0]
+assert "frp_host_role_lock_path" in server_lock
+assert "frp_host_role_lock_path" in client
+assert "flock -n \"$lock_fd\"" in client_upgrade
 PY
 
 echo "SINGLE_ROLE_PREFLIGHT=PASS"

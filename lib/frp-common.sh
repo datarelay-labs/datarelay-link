@@ -2943,6 +2943,10 @@ PY
   fi
 }
 
+frp_host_role_lock_path() {
+  printf '%s' "${DRLINK_HOST_ROLE_LOCK_FILE:-/run/drlink-host-role-install.lock}"
+}
+
 frp_require_single_host_role() {
   local expected="${1:-}"
   case "$expected" in
