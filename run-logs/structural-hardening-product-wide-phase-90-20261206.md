@@ -29,6 +29,12 @@ Artifact refresh `422c65266118d37e68d0bd7c104f59ac1acab700` is pushed. Its artif
 
 `bash tests/test-change-closure-artifacts.sh` was invoked before the separate artifact refresh commit and returned `FAIL DERIVED_BUNDLE_STALE` at source-only HEAD `d5cf56c9`; this is the expected intermediate state because generated bundle files are not part of the source commit. Re-run after the derived artifact commit; no closure PASS is claimed here.
 
+### Exact R2 TEST result
+
+On exact artifact HEAD `4296824ab7fe6f2d491969666cc6e6a7b47e1195`, run `47676001734` completed SUCCESS in `test/pr-339/4296824ab7fe6f2d491969666cc6e6a7b47e1195/47676001734`, manifest SHA-256 `6f7d1123c7e4ff4b0164aef63caa40ced82c21b2d5d0bb81362bfac9a32f0468`. Linux created 23 immutable objects; public size/SHA verification, isolated Server install, stable sentinel 404, secret scan and receipt upload passed. Receipt artifact IDs: Linux `15998744685`, Windows `15999221115`, macOS `15998579354`. Windows and macOS cross-platform consumers passed, including Windows PowerShell 7/5.1 and Linux pwsh. macOS ran on `macos-26-arm64` and the actual R2 managed runtime download, pinned SHA check, extraction, execution, and repeat install/reuse all passed: `MANAGED_PYTHON=3.11.18`, `MACOS_MANAGED_RUNTIME_NATIVE=PASS`. Stable namespace was not written.
+
+At the same exact HEAD, Engineering System `47676013811`, Windows `47676013048`, and macOS `47676013025` succeeded; P0 `47676013084` was skipped by policy. Lint/Fast PR `47676013086` remained in the Fast deterministic PR gate at the last query.
+
 ### Remaining work
 
 - PKG-0g/PKG-0l: live R2 TEST native Apple Silicon receipt if the runner is Apple Silicon; otherwise record exact architecture and NOT_RUN. Confirm runtime object digest against the pinned source SHA.
