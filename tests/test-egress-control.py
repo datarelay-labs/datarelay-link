@@ -1866,6 +1866,29 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         self.assertIn(b"A" * 1024, upstream)
         self.assertGreaterEqual(len(upstream), size)
 
+    def test_large_request_body_spool_is_private_and_unlinked_while_open(self):
+        payload = b"sensitive-request-body" * (self.GW.BODY_MEMORY_THRESHOLD // 16)
+        class BodySocket:
+            def __init__(self, data):
+                self.data = data
+            def settimeout(self, _timeout):
+                pass
+            def recv(self, size):
+                chunk, self.data = self.data[:size], self.data[size:]
+                return chunk
+
+        spool = self.GW._spool_exact_body(BodySocket(payload), b"", len(payload))
+        try:
+            body_file = getattr(spool, "_file", None)
+            self.assertIsNotNone(body_file, "disk-backed request spool must retain a private file handle")
+            metadata = os.fstat(body_file.fileno())
+            self.assertEqual(metadata.st_nlink, 0, "request body must have no named filesystem entry")
+            self.assertEqual(metadata.st_mode & 0o777, 0o600)
+            body_file.seek(0)
+            self.assertEqual(body_file.read(), payload)
+        finally:
+            spool.close()
+
     def test_session_terminal_outcome_logged(self):
         hello = build_client_hello("allowed.test")
         s = socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5)

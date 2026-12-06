@@ -542,27 +542,24 @@ def _connection_hop_headers(headers: dict[str, str]) -> set[str]:
 
 
 class _BodySpool:
-    """Exact Content-Length body held in memory or a private tempfile.
+    """Exact Content-Length body held in memory or an anonymous private tempfile.
 
     Full body is received before DNS/connect (incomplete → no upstream I/O),
     but RSS stays bounded for large uploads via disk spooling.
     """
 
-    __slots__ = ("_mem", "_path", "size")
+    __slots__ = ("_mem", "_file", "size")
 
     def __init__(self):
         self._mem: Optional[bytes] = None
-        self._path: Optional[str] = None
+        self._file = None
         self.size = 0
 
     def close(self) -> None:
         self._mem = None
-        if self._path:
-            try:
-                os.unlink(self._path)
-            except OSError:
-                pass
-            self._path = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
     def send_to(self, upstream: socket.socket) -> None:
         if self.size == 0:
@@ -573,13 +570,13 @@ class _BodySpool:
                 upstream.sendall(self._mem[offset : offset + STREAM_BUF])
                 offset += STREAM_BUF
             return
-        assert self._path is not None
-        with open(self._path, "rb") as fh:
-            while True:
-                chunk = fh.read(STREAM_BUF)
-                if not chunk:
-                    break
-                upstream.sendall(chunk)
+        assert self._file is not None
+        self._file.seek(0)
+        while True:
+            chunk = self._file.read(STREAM_BUF)
+            if not chunk:
+                break
+            upstream.sendall(chunk)
 
 
 def _spool_exact_body(
@@ -612,22 +609,18 @@ def _spool_exact_body(
                 got += len(chunk)
             spool._mem = b"".join(chunks)
             return spool
-        fd, path = tempfile.mkstemp(prefix="drlink-egress-body-")
-        spool._path = path
-        with os.fdopen(fd, "wb") as fh:
-            if body_prefix:
-                fh.write(body_prefix)
-            got = len(body_prefix)
-            while got < content_length:
-                chunk = sock.recv(min(STREAM_BUF, content_length - got))
-                if not chunk:
-                    raise EG.EgressError("incomplete request body")
-                fh.write(chunk)
-                got += len(chunk)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        spool._file = tempfile.TemporaryFile(mode="w+b")
+        if body_prefix:
+            spool._file.write(body_prefix)
+        got = len(body_prefix)
+        while got < content_length:
+            chunk = sock.recv(min(STREAM_BUF, content_length - got))
+            if not chunk:
+                raise EG.EgressError("incomplete request body")
+            spool._file.write(chunk)
+            got += len(chunk)
+        spool._file.flush()
+        spool._file.seek(0)
         return spool
     except socket.timeout as exc:
         # A slow or incomplete allowed POST is a request-framing error, not an
@@ -646,9 +639,9 @@ def _read_exact_body(sock: socket.socket, body_prefix: bytes, content_length: in
     try:
         if spool._mem is not None:
             return spool._mem
-        assert spool._path is not None
-        with open(spool._path, "rb") as fh:
-            return fh.read()
+        assert spool._file is not None
+        spool._file.seek(0)
+        return spool._file.read()
     finally:
         spool.close()
 
