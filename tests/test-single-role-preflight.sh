@@ -65,11 +65,13 @@ if FRP_ROLE_TEST_ROOT="$corrupt" frp_require_single_host_role server >/dev/null 
   exit 1
 fi
 
-python3 - "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" <<'PY'
+python3 - "$ROOT" "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" "$server" "$agent" "$conflict" "$corrupt" <<'PY'
+from pathlib import Path
 import sys
-server = open(sys.argv[1], encoding="utf-8").read()
-client = open(sys.argv[2], encoding="utf-8").read()
-upgrade = open(sys.argv[3], encoding="utf-8").read()
+root = Path(sys.argv[1])
+server = open(sys.argv[2], encoding="utf-8").read()
+client = open(sys.argv[3], encoding="utf-8").read()
+upgrade = open(sys.argv[4], encoding="utf-8").read()
 server_main = server.split("frp_server_main() {", 1)[1].split("\n}\n", 1)[0]
 client_main = client.split("frp_client_main() {", 1)[1].split("\n}\n", 1)[0]
 client_upgrade = client.split("frp_client_upgrade_from_this_tree() {", 1)[1].split("\n}\n", 1)[0]
@@ -82,6 +84,12 @@ server_lock = server.split("frp_server_lock_path() {", 1)[1].split("\n}", 1)[0]
 assert "frp_host_role_lock_path" in server_lock
 assert "frp_host_role_lock_path" in client
 assert "flock -n \"$lock_fd\"" in client_upgrade
+sys.path.insert(0, str(root / "lib"))
+from frp_doctor import Paths, detect_role
+expected = ("partial_server", "partial_client", "dual", "unknown")
+for fixture, want in zip(sys.argv[5:9], expected):
+    got = detect_role(Paths(fixture))["role"]
+    assert got == want, (fixture, got, want)
 PY
 
 echo "SINGLE_ROLE_PREFLIGHT=PASS"

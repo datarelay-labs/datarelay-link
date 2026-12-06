@@ -592,6 +592,19 @@ def kv_file(paths, abs_path, key):
     return ''
 
 
+def _invalid_role_json_marker(paths, abs_path):
+    marker = paths.p(abs_path)
+    if not marker.exists() and not marker.is_symlink():
+        return False
+    if marker.is_symlink() or not marker.is_file():
+        return True
+    try:
+        value = json.loads(marker.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return True
+    return not isinstance(value, dict)
+
+
 def detect_role(paths):
     server_files = [
         '/etc/drlink/config.json',
@@ -660,6 +673,17 @@ def detect_role(paths):
         'missing_client_unit': has_client_state and not has_frpc_unit,
         'missing_server_unit': has_server_config and not has_frps_unit,
     }
+
+    if (_invalid_role_json_marker(paths, '/etc/drlink/config.json') or
+            _invalid_role_json_marker(paths, '/etc/frp/client-state.json')):
+        result.update({
+            'role': 'unknown',
+            'label': 'Unknown installation state',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'Server or Agent identity state is corrupt or unreadable',
+        })
+        return result
 
     if strong_server and strong_agent:
         result.update({
