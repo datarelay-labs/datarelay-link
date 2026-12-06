@@ -92,7 +92,25 @@ frpctl_path() {
   fi
 }
 
+frpctl_role_markers_valid() {
+  local path
+  for path in "$(frpctl_path /etc/drlink/config.json)" "$(frpctl_path /etc/frp/client-state.json)"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      [[ -f "$path" && ! -L "$path" ]] || return 1
+      python3 - "$path" <<'PY' >/dev/null 2>&1 || return 1
+import json, sys
+from pathlib import Path
+value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(value, dict):
+    raise SystemExit(1)
+PY
+    fi
+  done
+  return 0
+}
+
 frpctl_is_client() {
+  frpctl_role_markers_valid || return 1
   if [[ -f "$(frpctl_path /etc/frp/client-state.json)" ]]; then
     return 0
   fi
@@ -103,6 +121,7 @@ frpctl_is_client() {
 }
 
 frpctl_is_server() {
+  frpctl_role_markers_valid || return 1
   if [[ -f "$(frpctl_path /etc/drlink/config.json)" ]]; then
     return 0
   fi

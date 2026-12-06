@@ -67,6 +67,8 @@ fi
 
 python3 - "$ROOT" "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" "$server" "$agent" "$conflict" "$corrupt" <<'PY'
 from pathlib import Path
+import os
+import subprocess
 import sys
 root = Path(sys.argv[1])
 server = open(sys.argv[2], encoding="utf-8").read()
@@ -89,6 +91,14 @@ from frp_doctor import Paths, detect_role
 expected = ("partial_server", "partial_client", "dual", "unknown")
 for fixture, want in zip(sys.argv[5:9], expected):
     got = detect_role(Paths(fixture))["role"]
+    assert got == want, (fixture, got, want)
+expected_cli = ("server", "client", "both", "unknown")
+for fixture, want in zip(sys.argv[5:9], expected_cli):
+    env = dict(os.environ, FRP_CTL_SOURCED="1", FRP_CTL_TEST_ROOT=fixture)
+    got = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; frpctl_role_token', "bash", str(root / "tools/frpctl")],
+        env=env, text=True,
+    ).strip()
     assert got == want, (fixture, got, want)
 PY
 
