@@ -1141,12 +1141,19 @@ def bootstrap_dir_from_cfg(cfg):
 def ensure_secret_dir(path, mode=0o700):
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
+    required_flags = ('O_DIRECTORY', 'O_NOFOLLOW')
+    if any(not hasattr(os, flag) for flag in required_flags):
+        raise OSError('safe secret directory open flags are unavailable')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(str(p), flags)
     try:
-        os.chmod(str(p), mode)
-    except OSError:
-        # Bootstrap tickets and enrollment records contain credential material;
-        # never continue when the directory's private mode cannot be enforced.
-        raise
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(str(p))
+        os.fchmod(fd, mode)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            raise PermissionError('private directory mode was not applied')
+    finally:
+        os.close(fd)
     return p
 
 

@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -1352,16 +1353,14 @@ def test_unreadable_configured_wrap_token_fails_closed():
 
 def test_secret_directory_mode_failure_blocks_use():
     with tempfile.TemporaryDirectory() as tmp:
-        original_chmod = os.chmod
+        original_fchmod = os.fchmod
         for name in ('bootstrap', 'enrollments'):
             target = Path(tmp) / name
 
-            def fail_target_chmod(path, mode):
-                if Path(path) == target:
-                    raise PermissionError('injected private-directory chmod failure')
-                return original_chmod(path, mode)
+            def fail_target_fchmod(fd, mode):
+                raise PermissionError('injected private-directory chmod failure')
 
-            os.chmod = fail_target_chmod
+            os.fchmod = fail_target_fchmod
             try:
                 try:
                     MOD.ensure_secret_dir(target, 0o700)
@@ -1370,19 +1369,40 @@ def test_secret_directory_mode_failure_blocks_use():
                 else:
                     fail('secret directory accepted without private mode', name)
             finally:
-                os.chmod = original_chmod
+                os.fchmod = original_fchmod
+
+
+def test_secret_directory_symlink_is_rejected_without_changing_target():
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / 'outside'
+        target.mkdir()
+        os.chmod(target, 0o755)
+        alias = Path(tmp) / 'bootstrap'
+        alias.symlink_to(target, target_is_directory=True)
+        try:
+            MOD.ensure_secret_dir(alias, 0o700)
+        except OSError:
+            if stat.S_IMODE(target.stat().st_mode) != 0o755:
+                fail('secret directory symlink changed target permissions')
+                return
+            pass_('SECRET_DIRECTORY_SYMLINK_REJECTED_WITHOUT_TARGET_CHANGE')
+        else:
+            fail('secret directory symlink was accepted')
 
 
 def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
     env = Env()
-    original_chmod = os.chmod
+    original_fchmod = os.fchmod
+    chmod_calls = 0
 
-    def fail_enrollment_chmod(path, mode):
-        if Path(path) == env.enrollments:
+    def fail_enrollment_fchmod(fd, mode):
+        nonlocal chmod_calls
+        chmod_calls += 1
+        if chmod_calls == 2:
             raise PermissionError('injected batch enrollment chmod failure')
-        return original_chmod(path, mode)
+        return original_fchmod(fd, mode)
 
-    os.chmod = fail_enrollment_chmod
+    os.fchmod = fail_enrollment_fchmod
     try:
         try:
             MOD.issue_bootstrap_ticket_batch(
@@ -1401,21 +1421,23 @@ def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
         else:
             fail('batch issuance accepted insecure enrollment directory')
     finally:
-        os.chmod = original_chmod
+        os.fchmod = original_fchmod
         env.cleanup()
 
 
 def test_batch_ticket_issue_blocks_insecure_handle_index_directory():
     env = Env()
-    target = env.allocator.bootstrap_dir / 'handles'
-    original_chmod = os.chmod
+    original_fchmod = os.fchmod
+    chmod_calls = 0
 
-    def fail_handle_index_chmod(path, mode):
-        if Path(path) == target:
+    def fail_handle_index_fchmod(fd, mode):
+        nonlocal chmod_calls
+        chmod_calls += 1
+        if chmod_calls == 3:
             raise PermissionError('injected handle-index chmod failure')
-        return original_chmod(path, mode)
+        return original_fchmod(fd, mode)
 
-    os.chmod = fail_handle_index_chmod
+    os.fchmod = fail_handle_index_fchmod
     try:
         try:
             MOD.issue_bootstrap_ticket_batch(
@@ -1434,7 +1456,7 @@ def test_batch_ticket_issue_blocks_insecure_handle_index_directory():
         else:
             fail('batch issuance accepted insecure handle-index directory')
     finally:
-        os.chmod = original_chmod
+        os.fchmod = original_fchmod
         env.cleanup()
 
 
@@ -1442,6 +1464,7 @@ def main():
     test_issue_hashed_and_entropy()
     test_unreadable_configured_wrap_token_fails_closed()
     test_secret_directory_mode_failure_blocks_use()
+    test_secret_directory_symlink_is_rejected_without_changing_target()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
     test_batch_ticket_issue_blocks_insecure_handle_index_directory()
     test_wrap_without_optional_cryptography()
