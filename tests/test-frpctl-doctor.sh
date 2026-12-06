@@ -532,11 +532,10 @@ write_server_healthy "$BOTH"
 write_client_healthy "$BOTH"
 rc=0
 run_json "$BOTH" "$WORKDIR/both.json" || rc=$?
-[[ "$rc" -eq 0 ]] || { cat "$WORKDIR/both.json"; fail "dual exit $rc"; }
-[[ "$(json_get "$WORKDIR/both.json" role)" == "dual" ]] || fail "dual role $(json_get "$WORKDIR/both.json" role)"
-[[ "$(check_status "$WORKDIR/both.json" server_token)" == "PASS" ]] || fail "dual server token"
-[[ "$(check_status "$WORKDIR/both.json" client_state)" == "PASS" ]] || fail "dual client state"
-pass "DUAL_ROLE"
+[[ "$rc" -eq 1 ]] || { cat "$WORKDIR/both.json"; fail "conflicting role exit $rc"; }
+[[ "$(json_get "$WORKDIR/both.json" role)" == "conflict" ]] || fail "conflict role $(json_get "$WORKDIR/both.json" role)"
+[[ "$(json_get "$WORKDIR/both.json" overall)" == "FAIL" ]] || fail "conflict overall"
+pass "CONFLICTING_ROLE"
 
 # Authoritative Agent state must beat stale server binaries and units.
 STALE="$WORKDIR/stale-agent"

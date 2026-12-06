@@ -88,7 +88,7 @@ assert "frp_host_role_lock_path" in client
 assert "flock -n \"$lock_fd\"" in client_upgrade
 sys.path.insert(0, str(root / "lib"))
 from frp_doctor import Paths, detect_role
-expected = ("partial_server", "partial_client", "dual", "unknown")
+expected = ("partial_server", "partial_client", "conflict", "unknown")
 for fixture, want in zip(sys.argv[5:9], expected):
     got = detect_role(Paths(fixture))["role"]
     assert got == want, (fixture, got, want)

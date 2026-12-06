@@ -687,14 +687,12 @@ def detect_role(paths):
 
     if strong_server and strong_agent:
         result.update({
-            'role': 'dual',
-            'label': 'DRLink Server + Agent Host',
-            'confidence': 'complete',
-            'status': PASS,
-            'reason': 'Server and Agent Host markers are both present',
+            'role': 'conflict',
+            'label': 'Conflicting Server and Agent roles',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'Server and Agent identity markers are both present; single-role installation is required',
         })
-        if result['missing_client_unit'] or result['missing_server_unit']:
-            result['confidence'] = 'partial'
         return result
 
     if strong_server:
@@ -4264,9 +4262,15 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
     check_backups_and_locks(report, paths, report.role)
 
     checks = []
-    if report.role in ('server', 'dual', 'partial_server'):
+    server_identity_present = paths.exists('/etc/drlink/config.json') or paths.exists('/etc/frp/server_token')
+    client_identity_present = paths.exists('/etc/frp/client-state.json') or (
+        paths.exists('/etc/frp/frpc.toml') and paths.exists('/etc/frp/client-identity.key')
+    )
+    if report.role in ('server', 'dual', 'conflict', 'partial_server') or (
+            report.role == 'unknown' and server_identity_present):
         checks.append(('Server', lambda: check_server(report, paths, facts, skip_network)))
-    if report.role in ('client', 'dual', 'partial_client'):
+    if report.role in ('client', 'dual', 'conflict', 'partial_client') or (
+            report.role == 'unknown' and client_identity_present):
         checks.append(('Agent', lambda: check_client(report, paths, facts, skip_network)))
     checks.append(('MCP', lambda: check_mcp_tls(report, paths)))
     for label, check in checks:
