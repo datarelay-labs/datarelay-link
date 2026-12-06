@@ -73,6 +73,13 @@ assert catalog.find(["set", "remote-service"]) is not None or catalog.find(["sho
 assert catalog.find(["set", "service-object"]) is not None
 assert catalog.find(["show", "managed-hosts"]) is not None
 
+# Public export help describes direct operator editing, not an AI configuration
+# adviser product surface.
+export_command = catalog.find(["system", "export", "configuration"])
+assert export_command is not None
+assert "direct operator editing" in export_command["detail"].lower()
+assert "ai-assisted editing" not in export_command["detail"].lower()
+
 assert catalog.strict_error(["system", "diagnostics", "--json", "true"]) == "flag --json does not take a value"
 
 # Grammar rejects obsolete commands instead of rewriting them.
