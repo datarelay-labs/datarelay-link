@@ -15,6 +15,13 @@ else
   echo "ERROR: missing lib/frp-common.sh" >&2
   exit 1
 fi
+if [[ -f "${_SCRIPT_DIR}/../lib/frp-client-common.sh" ]]; then
+  # shellcheck source=../lib/frp-client-common.sh
+  . "${_SCRIPT_DIR}/../lib/frp-client-common.sh"
+elif [[ -f /usr/local/lib/drlink/frp-client-common.sh ]]; then
+  # shellcheck disable=SC1091
+  . /usr/local/lib/drlink/frp-client-common.sh
+fi
 
 usage() {
   cat <<'EOF'
@@ -30,7 +37,10 @@ automatically.
   -h, --help           show this help
 
 Upstream latest FRP releases are not installed. This command only installs the
-tested/pinned FRP version from this Data Relay Link release.
+tested/pinned FRP version from this Data Relay Link release. Server upgrades
+use the installed qualified package; Agent upgrades use the paired Server's
+qualified artifact endpoint. Legacy direct upstream download requires the
+explicit FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1 operator setting.
 EOF
 }
 
@@ -450,6 +460,7 @@ precheck() {
 
 prepare_new_binary() {
   local archive extracted expected url member dest fixture fixture_client
+  local local_archive local_info origin ca sums_url sums_file sums_path
   EXTRACTED_FRPS="${TMPDIR}/frps.new"
   EXTRACTED_FRPC="${TMPDIR}/frpc.new"
   if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
@@ -494,13 +505,70 @@ prepare_new_binary() {
   fi
 
   archive="${TMPDIR}/frp.tar.gz"
-  url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
   expected="$(frp_checksum_for "$TARGET_VERSION" "$FRP_ARCH")"
-  curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
-    echo "ERROR: failed to download FRP archive" >&2
+  local_archive="$(frp_path "/usr/local/share/drlink/artifacts/frp/${TARGET_VERSION}/frp_${TARGET_VERSION}_$(frp_os)_${FRP_ARCH}.tar.gz")"
+  if [[ "$UPDATE_ROLE" != "client" && -f "$local_archive" ]]; then
+    cp "$local_archive" "$archive" || {
+      echo "ERROR: failed to stage qualified Server-local FRP archive" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+  elif [[ "$UPDATE_ROLE" == "client" ]] && declare -F frp_client_server_local_update_origin >/dev/null 2>&1 \
+      && local_info="$(frp_client_server_local_update_origin 2>/dev/null)"; then
+    IFS=$'\t' read -r origin ca <<<"$local_info"
+    url="$(frp_server_local_frp_url "$origin" "$(frp_os)" "$FRP_ARCH")" || {
+      echo "ERROR: paired Server qualified FRP URL is unavailable" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+    sums_url="$(frp_server_local_sha256sums_url "$origin")" || {
+      echo "ERROR: paired Server integrity metadata URL is unavailable" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+    sums_file="${TMPDIR}/SHA256SUMS"
+    curl --fail --silent --show-error --proto '=https' --proto-redir '=https' \
+      --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$sums_file" "$sums_url" || {
+      echo "ERROR: paired Server integrity metadata is unavailable" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+    sums_path="frp/${TARGET_VERSION}/frp_${TARGET_VERSION}_$(frp_os)_${FRP_ARCH}.tar.gz"
+    expected="$(python3 - "$sums_file" "$sums_path" <<'PY'
+import re, sys
+from pathlib import Path
+matches=[]
+for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
+    fields=line.split()
+    if len(fields)==2 and fields[1].lstrip('*')==sys.argv[2]:
+        matches.append(fields[0].lower())
+if len(matches)!=1 or not re.fullmatch(r'[0-9a-f]{64}',matches[0]):
+    raise SystemExit(1)
+print(matches[0])
+PY
+)" || {
+      echo "ERROR: paired Server FRP checksum is missing or invalid" >&2
+      UPDATE_FAIL_CLASS=INTEGRITY_FAILED
+      return 1
+    }
+    curl --fail --silent --show-error --proto '=https' --proto-redir '=https' \
+      --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
+      echo "ERROR: failed to download qualified FRP archive from paired Server" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+  elif [[ "${FRP_UPDATE_ALLOW_GITHUB_FALLBACK:-}" == "1" ]]; then
+    url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
+    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
+      echo "ERROR: failed to download FRP archive" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+  else
+    echo "ERROR: qualified FRP package is unavailable; refusing upstream download" >&2
     UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
     return 1
-  }
+  fi
   frp_verify_sha256 "$expected" "$archive" || {
     UPDATE_FAIL_CLASS=INTEGRITY_FAILED
     return 1

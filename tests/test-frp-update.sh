@@ -251,6 +251,64 @@ run_update() {
     "$UPDATE" "$@"
 }
 
+# --- PKG-0e / PKG-4: Server FRP upgrades consume the qualified local package ---
+LOCAL_PKG="$WORKDIR/local-frp-package"
+setup_tree "$LOCAL_PKG" "0.70.0"
+mkdir -p "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0" \
+  "$WORKDIR/local-frp-archive" "$WORKDIR/no-github-bin"
+write_dummy_frps "$WORKDIR/local-frp-archive/frps" "0.71.0"
+write_dummy_frpc "$WORKDIR/local-frp-archive/frpc" "0.71.0"
+tar -czf "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  -C "$WORKDIR/local-frp-archive" frps frpc
+LOCAL_FRP_SHA="$(file_sha "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz")"
+cat >"$WORKDIR/no-github-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'called\n' >>"$FRP_UPDATE_TEST_CURL_LOG"
+exit 96
+EOF
+chmod 0755 "$WORKDIR/no-github-bin/curl"
+LOCAL_PKG_OUT="$WORKDIR/local-frp-package.out"
+if ! env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$LOCAL_PKG" \
+  FRP_CLIENT_TEST_ROOT="$LOCAL_PKG" \
+  FRP_UPDATE_ROOT="$LOCAL_PKG" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_SHA256_AMD64="$LOCAL_FRP_SHA" \
+  FRP_UPDATE_TEST_CURL_LOG="$WORKDIR/local-frp-curl.log" \
+  PATH="$WORKDIR/no-github-bin:$PATH" \
+  "$UPDATE" >"$LOCAL_PKG_OUT"; then
+  cat "$LOCAL_PKG_OUT" >&2
+  fail "Server FRP update did not use the qualified local package"
+fi
+[[ ! -e "$WORKDIR/local-frp-curl.log" ]] || fail "Server FRP update contacted an upstream download"
+[[ "$("$LOCAL_PKG/usr/local/bin/frps" --version)" == *"0.71.0"* ]] || fail "Server FRP package was not installed"
+pass "SERVER_FRP_UPDATE_USES_QUALIFIED_LOCAL_PACKAGE"
+
+# Without the qualified artifact, Server updates fail closed and never contact
+# the public upstream unless an operator explicitly enables that fallback.
+NO_PKG="$WORKDIR/no-qualified-package"
+setup_tree "$NO_PKG" "0.70.0"
+NO_PKG_OUT="$WORKDIR/no-qualified-package.out"
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$NO_PKG" \
+  FRP_CLIENT_TEST_ROOT="$NO_PKG" \
+  FRP_UPDATE_ROOT="$NO_PKG" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_TEST_CURL_LOG="$WORKDIR/no-qualified-curl.log" \
+  PATH="$WORKDIR/no-github-bin:$PATH" \
+  "$UPDATE" >"$NO_PKG_OUT" 2>&1; then
+  cat "$NO_PKG_OUT" >&2
+  fail "Server FRP update succeeded without a qualified artifact"
+fi
+grep -q 'refusing upstream download' "$NO_PKG_OUT" || fail "missing fail-closed diagnostic"
+[[ ! -e "$WORKDIR/no-qualified-curl.log" ]] || fail "unqualified Server update contacted upstream"
+[[ "$("$NO_PKG/usr/local/bin/frps" --version)" == *"0.70.0"* ]] || fail "fail-closed update changed installed FRP"
+pass "SERVER_FRP_UPDATE_FAILS_CLOSED_WITHOUT_QUALIFIED_PACKAGE"
+
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
 setup_tree "$A" "0.71.0"

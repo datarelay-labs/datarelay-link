@@ -250,6 +250,13 @@ digest). That digest is not a substitute for SHA256SUMS verification.
 ## Rollback
 
 - Server FRP binary: `drlink system update engine` (implementation: `frp-update`) restores the previous binary on health failure.
+- FRP update packages must come from the qualified release distribution: Server
+  updates use the installed package under
+  `/usr/local/share/drlink/artifacts/frp/<version>/`; Agent updates use the
+  paired Server's HTTPS artifact endpoint and its published SHA256SUMS. If no
+  qualified package is available, the updater fails closed. The legacy direct
+  GitHub download path is available only when an operator explicitly sets
+  `FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1` for that invocation.
 - Server project tools: use `drlink system update product` rollback / restore from backup (implementation: `frp-project-update`).
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
