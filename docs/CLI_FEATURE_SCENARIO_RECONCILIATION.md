@@ -137,7 +137,7 @@ For each **in-profile** Feature and FCS (full AI/mirror steps apply only to FCS_
 2. run the Direct lane from the public `drlink` entry point and user-visible discovery surfaces;
 3. run an AI-assisted mirror from the same natural-language goal;
 4. give the AI only information a real operator could see: public CLI/menu/help/wizard/error/status output and the operator's goal;
-5. do not give the acting persona or AI the CLI/AI Master, scenario oracle, source code, test code, parser/catalog internals, hidden commands, or expected syntax before the lane is dispositioned;
+5. do not give the acting persona or AI the CLI Master, scenario oracle, source code, test code, parser/catalog internals, hidden commands, or expected syntax before the lane is dispositioned;
 6. for mutation-bearing steps, ask the AI/operator to discover and explain the supported public action, expected confirmation/risk/recovery path, but do **not** execute the mutation on assigned runtime state;
 7. compare whether Direct and AI-assisted lanes reach the same canonical feature/workflow model and actionable next steps.
 
@@ -283,7 +283,7 @@ Use the authority order in `DOCUMENTATION_INDEX.md`.
 Primary inputs:
 
 1. `PRODUCT_MASTER.md` — supported product model and lifecycle.
-2. `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` — canonical CLI/AI behavior.
+2. `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` — canonical CLI/AI behavior.
 3. `CLI_REFERENCE.md` — canonical direct grammar.
 4. `Data Relay Link CLI Information Architecture.md` — current menu/UX.
 5. active operator docs, installer/help text, generated guidance, diagnostics/update/recovery text.
@@ -920,7 +920,7 @@ AI_ACCESS_MCP.md
 TROUBLESHOOTING.md
 DEPLOYMENT_MODES.md
 CLI_REFERENCE.md
-CLI/AI Master
+CLI Master
 installer completion output
 Agent recovery text
 doctor/diagnostics remediation
@@ -1013,7 +1013,7 @@ Required canonical `PATH` keys:
   docs/TROUBLESHOOTING.md
   docs/DEPLOYMENT_MODES.md
   docs/CLI_REFERENCE.md
-  docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
+  docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
   generated:installer-completion
   generated:agent-recovery
   generated:doctor-diagnostics-remediation

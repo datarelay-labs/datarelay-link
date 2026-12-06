@@ -136,7 +136,7 @@ CLI_REQUIRED_DOC_SURFACES = (
     "docs/TROUBLESHOOTING.md",
     "docs/DEPLOYMENT_MODES.md",
     "docs/CLI_REFERENCE.md",
-    "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md",
+    "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md",
     "generated:installer-completion",
     "generated:agent-recovery",
     "generated:doctor-diagnostics-remediation",

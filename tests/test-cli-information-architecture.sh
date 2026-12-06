@@ -252,7 +252,7 @@ pass SUBMENU_VERSION_BANNER_NOT_REPEATED
 grep -q 'CLI Information Architecture' docs/PRODUCT_MASTER.md \
   || fail "PRODUCT_MASTER missing IA section"
 grep -q 'Internet Access' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Internet Access"
-grep -q 'DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md' docs/PRODUCT_MASTER.md \
+grep -q 'DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md' docs/PRODUCT_MASTER.md \
   || fail "PRODUCT_MASTER missing CLI/AI Master SSOT"
 grep -q 'Managed Hosts' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Managed Hosts"
 grep -q 'help commands' docs/CLI_REFERENCE.md || fail "CLI_REFERENCE missing help commands"

@@ -47,7 +47,7 @@ grep -qF 'test -x "$test_root/usr/local/bin/frps"' .github/workflows/package-r2-
   || fail "R2 workflow does not verify the installed Server binary"
 pass "R2_WORKFLOW_DOCS_MATCH_ISOLATED_SERVER_INSTALL"
 
-for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md; do
+for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md; do
   for cmd in \
     'set server public-hostname <FQDN>' \
     'set server bootstrap-hostname <FQDN>' \
@@ -57,7 +57,7 @@ for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.m
   done
 done
 if grep -nE '^[[:space:]]*set (installer-url|windows-installer-url)[[:space:]]' \
-  docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md; then
+  docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md; then
   fail "canonical docs advertise duplicate standalone installer URL setters"
 fi
 pass "SERVER_SETTINGS_CANONICAL_DOCS"

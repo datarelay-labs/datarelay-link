@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-MASTER = ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"
+MASTER = ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md"
 CLI = ROOT / "tools/frpctl"
 
 

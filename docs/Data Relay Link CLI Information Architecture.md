@@ -3,11 +3,11 @@
 > **Document role:** Derived CLI UX / navigation specification
 > **Status:** v2.4 active
 > **Primary CLI:** `drlink`
-> **Authoritative CLI/AI SSOT:** `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Authoritative CLI SSOT:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Authority
 
-This document is derived from the v2.4 CLI/AI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.
+This document is derived from the v2.4 CLI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.
 
 **Snapshot warning:** older external/project/chat copies with the same or similar title are not authoritative. Pre-v2.4 copies using the retired Clients/Services root model or retired direct-command families must not be used for current behavior.
 
@@ -251,7 +251,7 @@ Wizard rules:
 - Cancel produces `No changes were applied.`;
 - no inline draft may survive parent-Wizard cancellation.
 
-Human Wizard, AI one-shot CLI, and ConfigurationBundle converge on the same Change Plan semantics.
+Guided CLI workflows and ConfigurationBundle converge on the same Change Plan semantics.
 
 ## 9. Access Policy UX
 
@@ -355,7 +355,7 @@ Automation / Custom AI uses OAuth Client Credentials verification.
 
 A display name alone is never trusted identity. AI Access authorization is separate from authentication.
 
-## 13. AI one-shot UX
+## 13. Complete command UX
 
 One resource is one complete command.
 
@@ -417,7 +417,7 @@ BUNDLE_ATOMICITY=CURRENT_CLI_CONTEXT
 Regression tests must protect:
 
 - role-aware Server/Agent roots;
-- canonical nouns and help/menu discovery: `mcp-server` / `MCP Server Settings`, `ai-identity`, and `ai-access` must agree with the CLI/AI Master. No obsolete setup terms in current docs or discovery, no duplicate guided TLS/identity paths, and retired commands must point to the canonical workflow. Preserve authentication and authorization behavior.
+- canonical nouns and help/menu discovery: `mcp-server` / `MCP Server Settings`, `ai-identity`, and `ai-access` must agree with the CLI Master. No obsolete setup terms in current docs or discovery, no duplicate guided TLS/identity paths, and retired commands must point to the canonical workflow. Preserve authentication and authorization behavior.
 - Guided Create/Edit and Cancel atomicity;
 - plane-specific policy semantics: Remote BLACKLIST/WHITELIST; Internet/AI WHITELIST-only;
 - policy disable/enable/reset;

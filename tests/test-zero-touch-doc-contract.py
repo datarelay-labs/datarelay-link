@@ -13,7 +13,7 @@ ID = 'ZT-P0-CONTRACT-20261026'
 REQUIRED = (
     'docs/ZERO_TOUCH_REGRESSION_CONTROL.md',
     'docs/PRODUCT_MASTER.md',
-    'docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md',
+    'docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md',
     'docs/CLI_REFERENCE.md',
     'docs/CLI_EXHAUSTIVE_AUDIT.md',
 )
@@ -28,7 +28,7 @@ class ZeroTouchDocContract(unittest.TestCase):
             with self.subTest(document=path):
                 self.assertIn(ID, self.read(path))
         short = self.read('docs/ZERO_TOUCH_REGRESSION_CONTROL.md')
-        master = self.read('docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md')
+        master = self.read('docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md')
         self.assertNotIn('Short URL mode is **opt-in** through `bootstrap_hostname`', short)
         self.assertNotIn('Without it, Linux/macOS and Windows Zero-Touch commands use the pinned-CA', master)
         self.assertIn('eight-character', short.lower())

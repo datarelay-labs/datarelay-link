@@ -8,7 +8,7 @@
 Separate intended contract from observed implementation. For intended product behavior, use the domain authority below; for what is installed or implemented, use exact candidate source, runtime and evidence. A mismatch is a tracked defect or explicitly marked pending design, not permission to revive an old behavior.
 
 1. `PRODUCT_MASTER.md` — product charter and product-level decisions.
-2. `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` — canonical CLI and AI-assisted configuration behavior.
+2. `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` — canonical public CLI behavior.
 3. `VERSION_POLICY.md` — version, release-channel, provenance, tag, and release-line rules.
 4. Area-specific canonical documents listed below.
 5. Generated views and examples must derive from those contracts and exact-candidate code.
@@ -22,7 +22,7 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 | Area | Canonical document |
 |---|---|
 | Product model / scope | `PRODUCT_MASTER.md` |
-| CLI + AI configuration | `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` |
+| CLI | `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` |
 | Direct CLI grammar | `CLI_REFERENCE.md` |
 | Guided CLI / UX | `Data Relay Link CLI Information Architecture.md` |
 | ConfigurationBundle | `CONFIGURATION_BUNDLE.md` |
@@ -82,7 +82,7 @@ Together, a clean `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` and `FULL_USER_E2E=
 ## Internal implementation, migration and evidence documents
 
 - `FRP_UPGRADE.md` — Relay Engine/upstream compatibility and migration detail. FRP/internal helper names in this file are not public Data Relay Link CLI vocabulary.
-- `WINDOWS_CLIENT_DESIGN.md` — platform design notes; public command behavior remains governed by the CLI/AI Master.
+- `WINDOWS_CLIENT_DESIGN.md` — platform design notes; public command behavior remains governed by the CLI Master.
 - `DATA_RELAY_ROADMAP.md` — outstanding and deferred design work, including privilege separation.
 
 ## Current v2.4.0 public model

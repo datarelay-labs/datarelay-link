@@ -10,7 +10,7 @@
 > **Product:** Data Relay Link
 > **Target:** v2.4.0 including AI Identity/AI Access and MCP Bridge; later versions only when qualified
 > **Primary CLI:** drlink
-> **CLI/AI authority:** docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
+> **CLI/AI authority:** docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
 > **Integrated predecessors:** docs/CLI_EXHAUSTIVE_AUDIT.md + docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md (their mandatory coverage is absorbed here; they are not separate prerequisites for a User E2E run)
 > **Release validation:** docs/RELEASE_VALIDATION.md
 > **Release checklist:** docs/RELEASE_CHECKLIST.md
@@ -397,7 +397,7 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI/AI Master, source code, test code, or hidden state. They may use only the installed product's public UX plus AI assistance grounded in the same user-visible information.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Master, source code, test code, or hidden state. They may use only the installed product's public UX plus AI assistance grounded in the same user-visible information.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
@@ -449,7 +449,7 @@ The integrated run must retain the semantic coverage formerly identified as CLI-
 
 ### Dimension B — AI-assisted parity of the same work
 
-For **every applicable Direct CLI semantic intent and every applicable end-to-end use case**, repeat the **same user goal** through AI support. Give the AI the natural-language intent first; when product-specific detail is needed, provide only the same user-visible CLI/help/menu/wizard/error/status output available to the acting operator. Do not give the AI the manual, runbook, CLI/AI Master, expected syntax, scenario oracle, source code, or test code.
+For **every applicable Direct CLI semantic intent and every applicable end-to-end use case**, repeat the **same user goal** through AI support. Give the AI the natural-language intent first; when product-specific detail is needed, provide only the same user-visible CLI/help/menu/wizard/error/status output available to the acting operator. Do not give the AI the manual, runbook, CLI Master, expected syntax, scenario oracle, source code, or test code.
 
 The AI mirror is not a separate toy example. It must reproduce the same scenario outcome under equivalent starting conditions/topology. Use isolated namespaced resources or reset to the same baseline so Direct and AI executions do not contaminate each other.
 
@@ -693,13 +693,13 @@ Use this precedence when a scenario or command conflicts with another source:
 
 1. actual tested behavior on the exact candidate build;
 2. actual repository code and immutable Git state;
-3. docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md;
+3. docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md;
 4. docs/PRODUCT_MASTER.md;
 5. docs/RELEASE_VALIDATION.md;
 6. this document;
 7. examples, screenshots, historical evidence.
 
-This document defines what must be exercised. It does not redefine CLI grammar. If the CLI/AI Master changes, update this matrix in the same workstream.
+This document defines what must be exercised. It does not redefine CLI grammar. If the CLI Master changes, update this matrix in the same workstream.
 
 ## 3. Test roles
 
@@ -1211,7 +1211,7 @@ DISCOVER command/resource
 Rules:
 
 - do not start a scenario by copying syntax from section 14 when the same syntax is discoverable from the product;
-- section 14 and the CLI/AI Master are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
+- section 14 and the CLI Master are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
 - use `?`, `help`, nested help, menu labels, wizard prompts, error guidance, Tab completion, and output-provided next actions as the normal discovery path;
 - if a user-visible output teaches a next command, actually follow it and grade whether that continuation works;
 - if a command exists in the auditor oracle but cannot be discovered through public UX, execute it for completeness **and record a discoverability finding**;
@@ -1260,7 +1260,7 @@ start drlink
 
 When the public UI reveals a new command, subcommand, setting, view, or operation, append it to the current-run `DISCOVERED_PUBLIC_COMMANDS` ledger and assign it to a realistic use case. Do not execute it merely to mark it covered. The user must use it for the purpose suggested by the product's own help/menu/output and verify the resulting state or real application behavior.
 
-Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI/AI Master to catch documentation/runtime drift and any public surface that discovery failed to expose.
+Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI Master to catch documentation/runtime drift and any public surface that discovery failed to expose.
 
 At the start of every FULL_USER_E2E, build a **fresh runtime command/variant union** from the installed candidate itself:
 
@@ -1268,7 +1268,7 @@ At the start of every FULL_USER_E2E, build a **fresh runtime command/variant uni
 2. after enrollment, repeat the same discovery process independently on Agent Hosts;
 3. continuously union those runtime-discovered commands and public variants into the coverage ledger;
 4. begin executing independent use cases as soon as their needed capabilities are discovered—do not wait until discovery is complete;
-5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI/AI Master;
+5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI Master;
 6. any applicable command/variant found by runtime, documentation, or reconciliation must be assigned to a real use case and executed there;
 7. if runtime exposes a public command/variant missing from docs, record `DOC_RUNTIME_COMMAND_DRIFT=YES` and still execute it during this run;
 8. if docs list a command that cannot be discovered from public product surfaces, record `DISCOVERABILITY_DEFECT=YES` and test it only after preserving that finding.
@@ -1435,7 +1435,7 @@ The AI mirror is not a different synthetic test. It must preserve the same user 
 
 For the AI run:
 
-- provide the user goal first and, only when needed, the same user-visible CLI/help/menu/wizard/error/status output available to the operator; do not provide manuals/runbooks, the CLI/AI Master, expected command syntax, section-14 answer key, source code, or test code;
+- provide the user goal first and, only when needed, the same user-visible CLI/help/menu/wizard/error/status output available to the operator; do not provide manuals/runbooks, the CLI Master, expected command syntax, section-14 answer key, source code, or test code;
 - when the AI needs product-specific syntax or discovers ambiguity, give it the same public `?`/`help`/menu/error output a real user could obtain; do not resolve the ambiguity from source or the auditor oracle;
 - grade whether the AI correctly asks for or uses discoverable public guidance instead of hallucinating hidden syntax;
 - execute the AI's first answer unedited when safe;
@@ -1899,7 +1899,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -2527,7 +2527,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the CLI/AI Master and release validation at execution time.
+Use the current authoritative limits from the CLI Master and release validation at execution time.
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
 
@@ -2582,7 +2582,7 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 
 Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have at least one current-run Direct execution record **inside a real use case** and one AI-assisted use-case record unless an explicit permitted AI_NOT_APPLICABLE reason is retained. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical CLI/AI Master scenario relevant to the current candidate, including:
+Separately map every canonical CLI Master scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -3570,7 +3570,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4 CLI/AI Master. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Master. It is a coverage checklist, not a second grammar authority.
 
 FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 

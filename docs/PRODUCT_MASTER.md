@@ -4,7 +4,7 @@
 > **Status:** Normative living document
 > **Target release:** v2.4.0 development; stable qualification pending
 > **Primary CLI:** `drlink`
-> **CLI/AI SSOT:** `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **CLI SSOT:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 > **Version governance:** `docs/VERSION_POLICY.md`
 
 Current project version: **2.4.0**
@@ -45,7 +45,7 @@ This document covers Data Relay Link only.
 
 ## 3. v2.4 public foundation
 
-The active v2.4 public model is frozen by the CLI/AI Master.
+The active v2.4 public model is frozen by the CLI Master.
 
 ```text
 Managed Host / DRLink Agent
@@ -318,7 +318,7 @@ There is no rule ordering and no per-rule ALLOW/DENY action. Remote Access retai
 
 ## 15. MCP Server Settings and AI Access
 
-MCP Server Settings (`set mcp-server`) owns endpoint/TLS and local Server execution setup. AI Identities (`set ai-identity`) own AI client connections and verified authentication. AI Access Rules (`set ai-access`) independently authorize target, capability and path scope. The CLI/AI Master defines guided navigation and exact-candidate runtime verification remains required.
+MCP Server Settings (`set mcp-server`) owns endpoint/TLS and local Server execution setup. AI Identities (`set ai-identity`) own AI client connections and verified authentication. AI Access Rules (`set ai-access`) independently authorize target, capability and path scope. The CLI Master defines guided navigation and exact-candidate runtime verification remains required.
 
 AI Access source is a verified AI Identity.
 
@@ -358,19 +358,20 @@ Stable v2.4.0 qualification is blocked until real ChatGPT owner/UI authenticatio
 
 ## 16. Human, AI, and ConfigurationBundle convergence
 
-Three configuration input styles share the same semantics:
+Two public configuration input styles share the same semantics:
 
 ```text
 Human Guided Wizard
-AI complete one-shot CLI
 ConfigurationBundle
 ```
 
 All converge on one Change Plan.
 
+An external tool may prepare ordinary public CLI input or a ConfigurationBundle. DRLink does not provide a separate AI configuration control plane.
+
 Human Wizard draft/inline Objects remain non-authoritative until final Apply. Cancel leaves no partial state.
 
-AI one-shot commands for a new resource must be complete. Missing dependencies are not silently created.
+One-shot commands for a new resource must be complete. Missing dependencies are not silently created.
 
 ## 17. ConfigurationBundle
 
@@ -484,7 +485,7 @@ Help
 Exit
 ```
 
-Exact command grammar and Wizard/Bundle behavior are defined by the CLI/AI Master and `CLI_REFERENCE.md`.
+Exact command grammar and Wizard/Bundle behavior are defined by the CLI Master and `CLI_REFERENCE.md`.
 
 ## 24. Version and release model
 
@@ -492,7 +493,7 @@ The product follows `docs/VERSION_POLICY.md`.
 
 A stable version exists only after qualification of an immutable exact HEAD and creation/publication of the corresponding immutable release artifacts.
 
-The CLI/AI Master does not by itself change release-channel or MCP packaging decisions; those remain governed by the version/release documents and actual qualified build content.
+The CLI Master does not by itself change release-channel or MCP packaging decisions; those remain governed by the version/release documents and actual qualified build content.
 
 ## 25. Testing strategy
 
@@ -502,7 +503,7 @@ Minimum layers:
 static/unit
 targeted regression
 CLI/PTY
-feature ↔ canonical CLI/AI-assisted support ↔ operator-workflow reconciliation via `CLI_FEATURE_SCENARIO_RECONCILIATION.md` (runtime non-destructive product-surface audit)
+feature ↔ canonical CLI and ConfigurationBundle support ↔ operator-workflow reconciliation via `CLI_FEATURE_SCENARIO_RECONCILIATION.md` (runtime non-destructive product-surface audit)
 integration
 Agent lifecycle
 offline/reconnect
@@ -512,7 +513,7 @@ multi-host Real E2E
 double full Real E2E on the same exact HEAD before stable
 ```
 
-The product-surface reconciliation is executed by `CLI_FEATURE_SCENARIO_RECONCILIATION.md` and is independent from Full User E2E. It inventories every supported feature from this Product Master, maps it to the canonical public CLI/menu lifecycle and AI-assisted operator support, reconciles Direct-user/AI-assisted read-only discovery with catalog/parser/docs/isolated tests, and proves representative operator workflows are discoverable and coherent without legacy, duplicate, or AI-only/direct-only gaps. The reconciliation never changes assigned runtime product state; create/edit/delete/apply/rollback/restore/update/restart/reboot and real traffic belong to Full User E2E.
+The product-surface reconciliation is executed by `CLI_FEATURE_SCENARIO_RECONCILIATION.md` and is independent from Full User E2E. It inventories every supported feature from this Product Master, maps it to the canonical public CLI/menu lifecycle and ConfigurationBundle where applicable, reconciles Direct-user read-only discovery with catalog/parser/docs/isolated tests, and proves representative operator workflows are discoverable and coherent without legacy or duplicate paths. The reconciliation never changes assigned runtime product state; create/edit/delete/apply/rollback/restore/update/restart/reboot and real traffic belong to Full User E2E.
 
 `FULL_USER_E2E_SCENARIOS.md` is the complementary real-user black-box quality contract. It validates that users who do not know the product or command set in advance can discover, configure, operate, troubleshoot, recover, upgrade, stress, and use the product through supported public UX and real traffic across the claimed platforms/topologies.
 
@@ -542,7 +543,7 @@ NO_FURTHER_PRODUCT_CHANGE_REQUIRED_BY_CURRENT_QUALITY_GATES=YES
 
 Only after this convergence may the repository freeze the final candidate and spend release effort on exact-HEAD repetition, CI, SBOM, artifacts, provenance, governance, attestation, approval, tagging, and publication. Those release gates remain mandatory, but they do not take priority over finding and fixing product defects while the quality loop is still open.
 
-Critical v2.4 CLI/AI acceptance includes:
+Critical v2.4 CLI acceptance includes:
 
 - Guided Wizard implementation and Cancel atomicity;
 - plane-specific policy behavior: Remote Access BLACKLIST/WHITELIST, Internet Access and AI Access WHITELIST-only deny-by-default;
@@ -584,13 +585,13 @@ AI_ACCESS_MCP.md
 TROUBLESHOOTING.md
 ```
 
-These guides make existing normative behavior easier to find. They do not override the Product Master, CLI/AI Master, Version Policy, Security specification, or exact release qualification evidence.
+These guides make existing normative behavior easier to find. They do not override the Product Master, CLI Master, Version Policy, Security specification, or exact release qualification evidence.
 
 ## 27. Documentation ownership
 
 ```text
-DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
-  authoritative CLI/AI public behavior
+DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
+  authoritative CLI public behavior
 
 Data Relay Link CLI Information Architecture.md
   derived menus/discovery/UX
@@ -608,7 +609,7 @@ VERSION_POLICY.md / RELEASE_CHECKLIST.md / RELEASE_VALIDATION.md
   version and qualification governance
 ```
 
-No other document may redefine the public CLI/AI model independently.
+No other document may redefine the public CLI model independently.
 
 ## 28. Decision log
 

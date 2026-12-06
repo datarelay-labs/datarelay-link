@@ -1,7 +1,7 @@
 # Data Relay Link — MCP Server Settings and AI Access
 
 > **Status:** owner direction 2026-11-28: centralized Managed Host authorization; native Server multi-account execution. Installed-runtime qualification pending.
-> **Authority:** Public CLI semantics come from the CLI/AI Master; security and transport boundaries come from `SECURITY.md`.
+> **Authority:** Public CLI semantics come from the CLI Master; security and transport boundaries come from `SECURITY.md`.
 
 ## 1. Model
 

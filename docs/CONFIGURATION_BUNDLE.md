@@ -1,8 +1,8 @@
-# Data Relay Link v2.4.0 — ConfigurationBundle and AI-Assisted Configuration
+# Data Relay Link v2.4.0 — ConfigurationBundle
 
 > **Document role:** Canonical operator/developer reference for ConfigurationBundle ingestion
 > **Status:** v2.4 active
-> **Authority:** `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` define public behavior. This document must not redefine those semantics.
+> **Authority:** `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` define public behavior. This document must not redefine those semantics.
 > **Implementation:** `lib/drlink_v24_bundle.py`
 
 ## 1. Purpose
@@ -20,7 +20,7 @@ multiple dependent resources
 → test / diff / apply
 ```
 
-ConfigurationBundle is not a second configuration database or policy engine. It converges on the same Data Relay Link control-plane semantics as Human Guided Wizards and complete AI one-shot CLI.
+ConfigurationBundle is not a second configuration database or policy engine. It converges on the same Data Relay Link control-plane semantics as the guided CLI.
 
 ## 2. Canonical document shape
 
@@ -533,7 +533,7 @@ Finish with a line containing only:
 
 `:end` is the CLI terminator and is not part of YAML.
 
-AI output intended for direct paste should contain raw YAML only.
+Input intended for direct paste should contain raw YAML only.
 
 Markdown fences or explanatory prose inside the pasted input must fail safely rather than causing partial application.
 
@@ -594,11 +594,11 @@ persistent credential           verifier/hash only
 
 ConfigurationBundle must not be used as a channel for raw enrollment secrets.
 
-## 21. AI-assisted configuration contract
+## 21. Public interface boundary
 
-AI is a configuration assistant, not a separate control plane.
+ConfigurationBundle is a public input format, not a separate control plane.
 
-For one resource, prefer a complete canonical one-shot command.
+For one resource, use a complete canonical one-shot command.
 
 Example:
 
@@ -608,7 +608,7 @@ set internet-access github-https mode whitelist source ubuntu-prod destination g
 
 For several dependent resources, use a ConfigurationBundle.
 
-AI must use public names and canonical resource nouns. It must not generate direct SQLite edits, internal helper commands, runtime JSON mutations, hidden IDs, or secret-bearing configuration.
+Use public names and canonical resource nouns. Do not use direct SQLite edits, internal helper commands, runtime JSON mutations, hidden IDs, or secret-bearing configuration.
 
 ## 22. Acceptance contract
 
@@ -654,4 +654,4 @@ direct runtime JSON editing
 
 ## 24. Authority rule
 
-When this document conflicts with the current CLI/AI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+When this document conflicts with the current CLI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.

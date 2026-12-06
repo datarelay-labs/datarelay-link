@@ -3,7 +3,7 @@
 > **Document role:** Protocol and security behavior for the Internet Access plane
 > **Status:** v2.4.0 target architecture; implementation qualification pending
 > **Policy model:** deny-by-default WHITELIST Internet Access policy using the shared v2.4 control plane
-> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Purpose
 
@@ -303,7 +303,7 @@ Unsafe broad forms such as generic public-suffix-wide authorization are rejected
 
 ## 17. Fixed TCP outbound listener — unqualified architecture target
 
-The controlling public product contract (PRODUCT_MASTER.md sections 13 and 28, CLI/AI Master section 9) defines Fixed TCP as a Service Object subtype and allocates its external endpoint when a Remote Service uses that subtype. The public Internet Access surface is the TCP/HTTP/HTTPS CONNECT policy and proxy path. A separately provisioned outbound listener for proxy-unaware applications is an architecture target, not a currently qualified or advertised independent public resource. Internal runtime/legacy CRUD is not a supported provisioning surface. This does not remove or weaken any existing runtime security checks.
+The controlling public product contract (PRODUCT_MASTER.md sections 13 and 28, CLI Master section 9) defines Fixed TCP as a Service Object subtype and allocates its external endpoint when a Remote Service uses that subtype. The public Internet Access surface is the TCP/HTTP/HTTPS CONNECT policy and proxy path. A separately provisioned outbound listener for proxy-unaware applications is an architecture target, not a currently qualified or advertised independent public resource. Internal runtime/legacy CRUD is not a supported provisioning surface. This does not remove or weaken any existing runtime security checks.
 
 If a candidate advertises such an outbound listener or exposes a supported public provisioning journey, U-012 must exercise its actual allowed and denied traffic; absence or failure of a claimed path is a finding. Otherwise record its applicability based on the current public catalog and the governing contract, and exercise the other U-012 paths. Do not use obsolete commands, fabricate listener configuration, or substitute inbound Remote Access traffic.
 

@@ -1,7 +1,7 @@
 # Data Relay Link — Troubleshooting
 
 > **Status:** v2.4 operator guide
-> **Authority:** This guide does not redefine product behavior. Use the Product Master and CLI/AI Master for normative semantics.
+> **Authority:** This guide does not redefine product behavior. Use the Product Master and CLI Master for normative semantics.
 
 ## 1. Start with identity and role
 

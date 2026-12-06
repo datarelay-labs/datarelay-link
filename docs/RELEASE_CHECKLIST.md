@@ -464,7 +464,7 @@ Any change resets the pass counter.
 - [ ] `DOCUMENTATION_INDEX.md` correctly classifies canonical, operator, qualification, historical, and internal documents.
 - [ ] Product Master matches qualified behavior.
 - [ ] Control Plane Architecture matches implementation and contains no current-behavior first-match/per-rule-ALLOW-DENY drift.
-- [ ] CLI/AI Master, CLI IA, and CLI Reference match tested grammar and semantics.
+- [ ] CLI Master, CLI IA, and CLI Reference match tested grammar and semantics.
 - [ ] `CONFIGURATION_BUNDLE.md` matches the qualified canonical parser/schema and Server/Agent context boundaries.
 - [ ] Installation and upgrade guides use immutable-source/release references appropriate to the release channel.
 - [ ] Remote Access guide matches Remote Service ownership, endpoint lifecycle, and BLACKLIST/WHITELIST behavior.

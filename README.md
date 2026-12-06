@@ -214,7 +214,7 @@ Remote Access policy permits the flow
 (or no policy is configured)
 ```
 
-Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI/AI Master for the exact matrix.
+Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI Master for the exact matrix.
 
 ## Internet Access and AI Access
 
@@ -257,11 +257,13 @@ Managed Host / private target
 
 AI Access source is a verified **AI Identity**. The [AI connection and access guide](docs/AI_ACCESS_MCP.md) separates Managed Host enrollment, MCP Server Settings (`set mcp-server`), AI Identity authentication (`set ai-identity`), and firewall-style authorization (`set ai-access`). Built-in permission profiles avoid custom Object creation for ordinary rules. Authentication alone grants no access; local Server execution requires separate explicit OS-account approval. Installed release qualification is separate.
 
-## ConfigurationBundle / AI-assisted configuration
+## Configuration management
 
 Use direct CLI for one independent resource.
 
-Use ConfigurationBundle for multiple dependent resources. Human Wizard, AI one-shot CLI, and ConfigurationBundle share one Change Plan / mutation engine.
+Use ConfigurationBundle for multiple dependent resources. The guided CLI and ConfigurationBundle share one Change Plan / mutation engine.
+
+An external tool may prepare ordinary public CLI input or a ConfigurationBundle. DRLink has no separate AI configuration control plane.
 
 Atomicity is scoped to the current CLI context:
 
@@ -324,7 +326,7 @@ Start here:
 
 - [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) — authoritative documentation map and status
 - [`docs/PRODUCT_MASTER.md`](docs/PRODUCT_MASTER.md) — product-level decisions
-- [`docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md) — CLI/AI SSOT
+- [`docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md) — canonical CLI specification
 - [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) — target direct grammar
 - [`docs/Data Relay Link CLI Information Architecture.md`](docs/Data%20Relay%20Link%20CLI%20Information%20Architecture.md) — CLI UX
 - [`docs/CONFIGURATION_BUNDLE.md`](docs/CONFIGURATION_BUNDLE.md) — declarative / AI copy-paste contract

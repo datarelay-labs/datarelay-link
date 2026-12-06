@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MASTER = ROOT / "docs" / "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"
+MASTER = ROOT / "docs" / "DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md"
 IA = ROOT / "docs" / "Data Relay Link CLI Information Architecture.md"
 PRODUCT = ROOT / "docs" / "PRODUCT_MASTER.md"
 
@@ -34,7 +34,7 @@ class DocConsistencyV24(unittest.TestCase):
 
     def test_ia_defers_to_master(self):
         text = IA.read_text(encoding="utf-8")
-        self.assertIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", text)
+        self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", text)
         self.assertIn("the Master wins", text)
         for item in REQUIRED_SERVER_MENU:
             self.assertIn(item, text)
@@ -46,7 +46,7 @@ class DocConsistencyV24(unittest.TestCase):
 
     def test_product_master_cli_aligned(self):
         text = PRODUCT.read_text(encoding="utf-8")
-        self.assertIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", text)
+        self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", text)
         for item in REQUIRED_SERVER_MENU:
             self.assertIn(item, text)
         self.assertIn("Fixed TCP is a Service Object subtype", text)

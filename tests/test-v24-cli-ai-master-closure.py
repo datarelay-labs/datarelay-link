@@ -783,7 +783,7 @@ class DocumentedAiPathExamples(unittest.TestCase):
         import frp_ctl_grammar as grammar
         count = 0
         for name in ("CLI_REFERENCE.md", "AI_ACCESS_MCP.md",
-                     "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"):
+                     "DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md"):
             for number, command in enumerate((ROOT / "docs" / name).read_text().splitlines(), 1):
                 if not command.startswith("set ai-access ") or " paths " not in command:
                     continue

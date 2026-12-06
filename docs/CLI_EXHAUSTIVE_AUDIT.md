@@ -4,7 +4,7 @@
 > **Executor:** owner-selected runtime; default CHATGPT_CHAT
 > **Scope:** Human-operated CLI usability, syntax, discoverability, workflow closure, safety, recovery, and cross-surface consistency
 > **Target:** v2.4.0 including MCP Bridge/AI Access as product features (direct-only audits use their selected narrower test scope)
-> **Product authority:** `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`, `CLI_REFERENCE.md`, `Data Relay Link CLI Information Architecture.md`
+> **Product authority:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`, `CLI_REFERENCE.md`, `Data Relay Link CLI Information Architecture.md`
 > **Companions:** `CLI_FEATURE_SCENARIO_RECONCILIATION.md`, `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`
 
 
@@ -108,7 +108,7 @@ A command that returns RC=0 but prints a user-visible ERROR is a UX/API-contract
 
 The scenario matrix is not sufficient by itself to claim an exhaustive audit. Before execution, build a **command coverage ledger** from the union of:
 
-1. every public command/resource/subcommand documented by `CLI_REFERENCE.md` and the CLI/AI Master;
+1. every public command/resource/subcommand documented by `CLI_REFERENCE.md` and the CLI Master;
 2. every command/resource/subcommand exposed by the installed candidate through `help`, `?`, role-specific completion/discovery, and command-specific help.
 
 For every inventory entry, record exactly one disposition:
@@ -160,7 +160,7 @@ Before operator-workflow reconciliation, build a second ledger from the **produc
 
 Use the union of:
 1. Product Master features and supported lifecycle operations;
-2. CLI/AI Master public behavior;
+2. CLI Master public behavior;
 3. current Server and Agent menu/workflow surfaces;
 4. runtime discovery from the already-assigned available Server/Agent surfaces.
 
@@ -326,7 +326,7 @@ On Agent:
 - test duplicate destination/service protection;
 - delete the Remote Service;
 - inspect `show services`, `set/unset service`, and `system services ...` only if runtime discovery exposes them;
-- reconcile any such local-service surface against the Product Master and CLI/AI Master rather than assuming it is supported merely because it parses;
+- reconcile any such local-service surface against the Product Master and CLI Master rather than assuming it is supported merely because it parses;
 - for an unreleased greenfield surface, classify obsolete/duplicate local-service workflows as release-blocking runtime-only CLI unless an explicit product decision justifies them.
 
 ### CLI-006 — Remote Access

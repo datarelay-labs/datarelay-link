@@ -2,7 +2,7 @@
 
 > **Status:** v2.4 candidate CLI reference; installed-runtime qualification is separate
 > **Primary CLI:** `drlink`
-> **Authoritative behavior:** `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Authoritative behavior:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 This document is a compact public command reference. The Master defines exact semantics when an example here is abbreviated.
 

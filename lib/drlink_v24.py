@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Data Relay Link v2.4 canonical CLI / Objects / Policy / Bundle helpers.
 
-Authority: docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
+Authority: docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
 Public nouns and semantics in this module override legacy aliases.
 """
 from __future__ import annotations

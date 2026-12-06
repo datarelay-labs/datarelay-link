@@ -433,14 +433,14 @@ frpctl_nav_prompt_id 'Name: '
         self.assertEqual(list(self.plane.conn.iterdump()), before)
 
     def test_master_ai_disabled_scenario_preserves_fail_closed_authorization(self):
-        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text()
+        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text()
         scenario = text.split('# 89.', 1)[1].split('# 90.', 1)[0]
         self.assertIn('Effective Policy : DENY ALL', scenario)
         self.assertNotIn('ALLOW ALL', scenario)
         self.assertIn('still required', scenario)
 
     def test_master_invariants_and_first_use_distinguish_policy_planes(self):
-        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text()
+        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text()
         section = text.split('# 104.', 1)[1].split('# 105.', 1)[0]
         for name in ('No Policy', 'Policy Enforcement DISABLED', 'Policy Reset'):
             block = next(b for b in section.split('```text')[1:] if b.lstrip().startswith(name)).split('```', 1)[0]
@@ -1593,7 +1593,7 @@ frpctl_nav_workflow manage_host
                 self.assertIn("Risk: %s" % risk, str(help_result.get("message") or ""))
 
     def test_canonical_docs_cover_current_server_lifecycle_commands(self):
-        master = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text(encoding="utf-8")
+        master = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text(encoding="utf-8")
         reference = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
         ai = (ROOT / "docs/AI_ACCESS_MCP.md").read_text(encoding="utf-8")
         required_server = (

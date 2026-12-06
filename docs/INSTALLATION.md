@@ -1,7 +1,7 @@
 # Data Relay Link — Installation
 
 > **Status:** v2.4 development operator guide
-> **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI/AI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
+> **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
 
 ## 1. Installation model
 

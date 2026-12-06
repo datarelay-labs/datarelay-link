@@ -1,9 +1,9 @@
 # Data Relay Link v2.4.0 — Internal Control Plane Architecture
 
 > **Document role:** Current internal implementation/schema reference
-> **Status:** Current architecture; public contract is defined by the Product Master and CLI/AI Master
+> **Status:** Current architecture; public contract is defined by the Product Master and CLI Master
 > **Product:** Data Relay Link
-> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
 ## 1. Purpose and authority
@@ -13,7 +13,7 @@ This document describes current internal control-plane structure and implementat
 Current public terminology and policy behavior are defined by:
 
 1. `PRODUCT_MASTER.md`.
-2. `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`.
+2. `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`.
 3. `Data Relay Link CLI Information Architecture.md`.
 
 Actual runtime behavior on an exact Git HEAD remains implementation evidence. Differences from the intended public contract are defects or explicitly pending designs, not alternate supported models.
@@ -41,7 +41,7 @@ plane-specific Access Policy (Remote BLACKLIST/WHITELIST; Internet/AI WHITELIST-
 
 Internal storage names above are not public nouns. Historical public designs are available in Git history, not in the current architecture.
 
-Current operator-visible behavior follows the Product Master and CLI/AI Master.
+Current operator-visible behavior follows the Product Master and CLI Master.
 
 ## 2. Current architecture invariants
 
@@ -300,7 +300,7 @@ Network, Service and Permission Groups are flat typed collections. References ar
 
 ## 11. Context validation
 
-Use the selectors and mode-specific restrictions defined in section 7.1 and the CLI/AI Master. Help, completion, and guided selection expose only context-valid choices.
+Use the selectors and mode-specific restrictions defined in section 7.1 and the CLI Master. Help, completion, and guided selection expose only context-valid choices.
 
 ## 12. Managed Host
 
