@@ -1317,8 +1317,42 @@ def test_wrap_without_optional_cryptography():
         env.cleanup()
 
 
+def test_unreadable_configured_wrap_token_fails_closed():
+    """A configured but unreadable token must not silently switch key material."""
+    with tempfile.TemporaryDirectory(prefix='drlink-wrap-token-unreadable-') as tmp:
+        root = Path(tmp)
+        token = root / 'server_token'
+        token.write_text('configured-secret\n', encoding='utf-8')
+        bootstrap = root / 'bootstrap'
+        bootstrap.mkdir()
+        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
+        read_text = Path.read_text
+
+        def deny_configured_token(path, *args, **kwargs):
+            if path == token:
+                raise PermissionError('fixture token read denial')
+            return read_text(path, *args, **kwargs)
+
+        Path.read_text = deny_configured_token
+        try:
+            try:
+                MOD.bootstrap_wrap_secret({'token_file': str(token)}, bootstrap, create=True)
+            except PermissionError:
+                pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED')
+            else:
+                fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED', 'secret fallback was silently selected')
+                return
+        finally:
+            Path.read_text = read_text
+        if key_path.exists():
+            fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY', str(key_path))
+            return
+        pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY')
+
+
 def main():
     test_issue_hashed_and_entropy()
+    test_unreadable_configured_wrap_token_fails_closed()
     test_wrap_without_optional_cryptography()
     test_obsolete_unwrapped_ticket_is_rejected()
     test_compact_collision_does_not_overwrite()

@@ -842,7 +842,7 @@ def bootstrap_wrap_matches_record(raw_ticket, record):
 def _read_text_secret(path):
     try:
         return Path(path).read_text(encoding='utf-8').strip()
-    except OSError:
+    except FileNotFoundError:
         return ''
 
 

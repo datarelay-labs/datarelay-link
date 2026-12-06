@@ -969,3 +969,18 @@ Candidate `766c58de007d89d7eff82b85655abac9127299c1` is the exact pushed head us
 - A1–A15 independent full review/provenance remains OPEN/PARTIAL; A13 has RED/GREEN on `28c511fa`; N-002 full exception disposition remains OPEN despite focused samples; N-003/N-006 and all 244 baseline behavioral proof rows remain OPEN/PARTIAL.
 - MHJ-0..5 residual native/client/transport acceptance; HSI-0..4 product-origin/cookie/WebSocket acceptance; PKG-0..5 exhaustive install/update/rollback and migration acceptance; P-1/P-4; H-1/H-2/H-5; terminal full non-Docker suite, retro replay and final exact-HEAD gate remain open.
 - ChatGPT/Claude authenticated E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No merge, stable publication, release, production action or permission change occurred.
+
+## Phase 51 — fail closed when configured enrollment wrap token is unreadable (2026-12-06)
+
+- N-002 sample review of `server/frp-port-allocator.py::_read_text_secret` found that all `OSError` was converted to an empty string. If the configured server token was temporarily unreadable, `bootstrap_wrap_secret(..., create=True)` treated it as absent and silently selected/created a separate wrap-key file. A newly issued credential could then be wrapped with different key material than later recovery would select.
+- RED on working candidate based on `560e19ff168f240e68def620546f74d4a0941319`: new bootstrap-ticket regression failed because `bootstrap_wrap_secret` returned a fallback secret instead of propagating the configured token's `PermissionError`; the old code created the fallback key.
+- Root fix: `_read_text_secret` treats only `FileNotFoundError` as absent; all other read errors propagate and prevent key-material substitution. Added the regression to the existing `tests/test-bootstrap-ticket.py` main suite. No credentials were printed and no production secret/config was accessed.
+- GREEN: focused `test_unreadable_configured_wrap_token_fails_closed` PASS, including no fallback-key creation; `python3 tests/test-bootstrap-ticket.py` PASS; `python3 -m py_compile server/frp-port-allocator.py` PASS. Artifact closure and exact-head CI for this follow-up are pending.
+- Phase 50 source/artifact commit `560e19ff168f240e68def620546f74d4a0941319` is pushed. Its Engineering System run `47587538321` SUCCESS; lint `47587537966`, Windows `47587537984`, macOS `47587538006`, and TEST R2 `47587530532` are IN_PROGRESS. These receipts do not qualify Phase 51.
+
+### Exact residual IDs after Phase 51
+
+- Track this phase report and regenerate/verify artifact/checksum closure; commit/push and collect exact-head lint, Windows, macOS, Engineering System and TEST-only R2 receipts.
+- A1–A15 independent full review/provenance remains OPEN/PARTIAL; A13 has RED/GREEN on `28c511fa`; N-002 full exception disposition remains OPEN despite these sampled fixes; N-003/N-006 and all 244 behavioral proof rows remain OPEN/PARTIAL.
+- MHJ-0..5 residual native/client/transport acceptance; HSI-0..4 product-origin/cookie/WebSocket acceptance; PKG-0..5 exhaustive install/update/rollback and migration acceptance; P-1/P-4; H-1/H-2/H-5; terminal full non-Docker suite, retro replay and final exact-HEAD gate remain open.
+- ChatGPT/Claude authenticated E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains `BLOCKED_PLATFORM_POLICY`. No merge, stable publication, release, production action or permission change occurred.
