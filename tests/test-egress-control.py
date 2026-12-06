@@ -148,6 +148,15 @@ class EgressPolicyTests(unittest.TestCase):
         )
         self.assertNotIn("secret", stderr.getvalue().lower())
 
+    def test_simple_error_response_ignores_disconnected_client_socket(self):
+        class DisconnectedSocket:
+            def sendall(self, _payload):
+                raise BrokenPipeError("client disconnected")
+
+        EG_SERVER._send_simple_sock(
+            DisconnectedSocket(), 403, "Forbidden", b"authorization unavailable\n"
+        )
+
     def _complete_and_enable(self, pid, source="203.0.113.10/32", host="security.ubuntu.com", port=443):
         EG.mutate_egress_state(lambda s: EG.add_source(s, pid, source), cfg=self.cfg)
         EG.mutate_egress_state(
