@@ -39,6 +39,7 @@ from pathlib import Path
 METADATA_PATHS = frozenset(
     {"SHA256SUMS", "SOURCE_STAMP", "release-manifest.json", "dist/sbom.spdx.json"}
 )
+EVIDENCE_PREFIXES = ("run-logs/",)
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,7 +104,7 @@ def _parse_sha256sums(path: Path) -> list[tuple[str, str]]:
         digest, rel = parts[0], parts[1].strip()
         if rel.startswith("*"):
             rel = rel[1:]
-        if rel in METADATA_PATHS:
+        if rel in METADATA_PATHS or rel.startswith(EVIDENCE_PREFIXES):
             continue
         rows.append((digest, rel))
     return rows
@@ -476,7 +477,7 @@ def build_sbom(root: Path, source_commit: str | None = None) -> dict:
         if not isinstance(meta, dict):
             continue
         rel = meta.get("path") or ("dist/%s" % name)
-        if rel in METADATA_PATHS:
+        if rel in METADATA_PATHS or rel.startswith(EVIDENCE_PREFIXES):
             continue
         digest = meta.get("sha256")
         if not isinstance(digest, str) or len(digest) != 64:

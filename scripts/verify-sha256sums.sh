@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Verify SHA256SUMS matches tracked files (excluding derived release metadata).
+# Verify SHA256SUMS matches tracked product/source files (excluding derived
+# release metadata and run-logs/ evidence).
 # Keep RELEASE_METADATA_RE in sync with scripts/update-sha256sums.sh and the
 # METADATA_PATHS set in scripts/generate-sbom.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json)$'
+RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
 if [[ ! -f SHA256SUMS ]]; then
   echo "ERROR: SHA256SUMS missing" >&2
   exit 1
@@ -12,6 +13,10 @@ fi
 if grep -qE '(^| )(SHA256SUMS|release-manifest\.json|dist/sbom\.spdx\.json)$' SHA256SUMS; then
   echo "ERROR: SHA256SUMS must not checksum derived release metadata" >&2
   echo "       (SHA256SUMS, release-manifest.json, dist/sbom.spdx.json)" >&2
+  exit 1
+fi
+if grep -qE '(^| )run-logs/' SHA256SUMS; then
+  echo "ERROR: SHA256SUMS must not checksum run-logs evidence" >&2
   exit 1
 fi
 tmp="$(mktemp)"

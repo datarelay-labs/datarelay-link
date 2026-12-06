@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Write SHA256SUMS for every tracked file except derived release metadata.
+# Write SHA256SUMS for tracked product/source files, excluding derived release
+# metadata and run-logs/ evidence. Evidence is bound separately to a candidate
+# SHA and an evidence-manifest digest; it must not mutate the product artifact
+# set merely because a receipt was recorded.
 # The release manifest carries artifact hashes independently, and the SBOM is
 # generated *from* SHA256SUMS, so neither may be checksummed here — that is
 # what would make the integrity relation self-referential.
@@ -7,7 +10,7 @@
 # METADATA_PATHS set in scripts/generate-sbom.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json)$'
+RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 git ls-files -z | grep -zvE "$RELEASE_METADATA_RE" | sort -z | xargs -0 sha256sum | LC_ALL=C sort -k2 >"$tmp"
@@ -35,7 +38,7 @@ for _name, meta in artifacts.items():
     if not path:
         continue
     # Never self-reference derived release metadata.
-    if path in ('SHA256SUMS', 'release-manifest.json', 'dist/sbom.spdx.json'):
+    if path in ('SHA256SUMS', 'release-manifest.json', 'dist/sbom.spdx.json') or path.startswith('run-logs/'):
         continue
     if path not in sums:
         raise SystemExit('ERROR: artifact path missing from SHA256SUMS: %s' % path)
