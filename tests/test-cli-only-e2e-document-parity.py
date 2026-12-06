@@ -42,6 +42,7 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("direct operator editing, atomicity", source)
         self.assertIn("exercise the supported direct CLI and ConfigurationBundle workflows", source)
         self.assertNotIn("Export->AI->Reapply", source)
+        self.assertNotIn("Export -> AI -> Reapply", source)
         self.assertNotIn("AI ConfigurationBundle", source)
         # Retain the distinct AI/MCP product acceptance and applicable mirrors.
         self.assertIn("real AI Identity, AI Access, MCP-client, OAuth", source)

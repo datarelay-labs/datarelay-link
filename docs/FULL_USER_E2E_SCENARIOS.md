@@ -1314,7 +1314,7 @@ Lane D  Relay Host and Fixed TCP lifecycle
 Lane E  Remote Access policy lifecycle + real allow/deny traffic
 Lane F  Internet Access application use cases
 Lane G  MCP Server Settings / Permission / AI Access / MCP
-Lane H  ConfigurationBundle / Export -> AI -> Reapply
+Lane H  Direct ConfigurationBundle prepare / validate / diff / apply / reapply
 Lane I  backup/revision/audit/recovery on isolated state
 Lane J  Agent lifecycle/update/reconnect on spare hosts
 Lane K  adversarial/invalid/corner cases
