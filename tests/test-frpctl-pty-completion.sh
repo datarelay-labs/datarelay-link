@@ -229,6 +229,24 @@ for prefix in ("show managed-host-group ", "set managed-host aabbccdd0011 group 
         raise SystemExit("Managed Host Group Tab failed: " + observed)
 print("PTY_MANAGED_HOST_GROUP_COMPLETION=PASS")
 
+# Server inventory-backed selectors must complete from the current payload,
+# including each access plane, Remote Service selectors, and revision history.
+for line, expected in (
+    ("unset remote-access rem", "remote-existing"),
+    ("unset internet-access int", "internet-existing"),
+    ("unset ai-access exi", "existing-rule"),
+    ("system diff 1", "14"),
+):
+    os.write(master, b"\x15")
+    read_some(0.1)
+    start = len(buf)
+    os.write(master, (line + "\t").encode())
+    read_some(0.6)
+    observed = buf[start:].decode("utf-8", "replace")
+    if expected not in observed or "STUB_FRPCTL" in observed:
+        raise SystemExit("inventory completion failed for %s: %s" % (line, observed))
+print("PTY_SERVER_INVENTORY_SELECTOR_COMPLETION=PASS")
+
 # AI Access Rule discovery shares its root with global enforcement toggles.
 # Tab must explain the free-form new Rule selector and identify global effects.
 os.write(master, b"\x15")
