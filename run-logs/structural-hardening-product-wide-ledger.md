@@ -2480,3 +2480,9 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve ownership and diagnostics when Agent job process reaping cannot be confirmed during shutdown | MHJ process cleanup / S6 exception handling | IMPLEMENTED; focused regression PASS | RED at `450a1869`: injected `Popen.wait()` timeout produced no log and `shutdown_children()` discarded the local handle. GREEN: shutdown logs the failure, retains the `Popen` handle, and a subsequent shutdown retries wait and reaps it. Reap tests PASS 2/2; analyzer fixtures PASS 18/18; strict ratchet PASS S6=331 after pruning one row. | `fa68ce360f8ae2a6937b84b6dad8e3dbbe1408b2` | 330 newly visible S6 sites remain open; `_signal_group` remains explicitly justified. A1–A15 exact-candidate review, 244 original behavior rows, MHJ/HSI/PKG and broader roadmap gates remain open/partial. |
+
+### Phase 199 — surface unreadable or malformed Agent exit records
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Do not collapse permission or parse failures in a persisted Agent exit record into an absent record / terminal UNKNOWN outcome | MHJ process recovery | IMPLEMENTED; focused regression PASS | RED: injected exit-file `PermissionError` was swallowed and returned `None`. GREEN: confirmed missing record remains `None`; read and parse failures now return `recovery_required`. Tests PASS 3/3 (permission failure, malformed record, restart UNKNOWN behavior); analyzer fixtures PASS 18/18; strict ratchet PASS S6=330 (no structural count change); `git diff --check` PASS. | `3ae272bfa99706544228f307061305ecce6e78c0d` | 330 S6 findings remain open; 244 original behavior rows and remaining A1–A15/MHJ/HSI/PKG/ACR/SRE/CLI/Remote Service gates remain open/partial. |
