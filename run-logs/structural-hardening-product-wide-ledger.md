@@ -2556,3 +2556,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not treat an unavailable management-sync classifier as proof that completion failure is transient | Agent completion retries / S6 | IMPLEMENTED; focused suite PASS | RED: S6 baseline flagged implicit no-op ImportError branch; injected missing-module regression verifies this case is non-retryable. GREEN: AI completion delivery suite PASS 10/10; strict ratchet PASS S1-S5/S7=0, S6=304 after pruning; `git diff --check` PASS. | `772cc6f6284ca60123033e0a8f83ac59a5f6869d` | 304 exact S6 IDs listed in phase 223; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 224 — retain tested Agent file-absence checks
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve atomic Agent file creation/replacement and deny a destination-appearance race | AI Agent file writes / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (2 IDs; not deleted) | Focused regressions PASS 2/2: creation/replacement leaves no temp residue; appearing destination is preserved and write denied. Strict ratchet PASS S1-S5/S7=0, S6=304. Baseline causes state the narrow branch and test. | `5c9b7743b9969a6a70e960079b03419738605f60` | 304 exact S6 IDs listed in phase 224; these two are dispositioned, other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
