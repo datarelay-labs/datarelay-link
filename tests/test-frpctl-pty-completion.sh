@@ -20,6 +20,10 @@ mkdir -p "$WORKDIR/bin"
 cat >"$WORKDIR/bin/frpctl" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "--print-grammar-payload" ]]; then
+    if [[ -e "${FRPCTL_STUB_INVENTORY_FAILURE:-}" ]]; then
+        printf 'fixture inventory unavailable\n' >&2
+        exit 42
+    fi
     cat "$FRPCTL_STUB_PAYLOAD"
     exit 0
 fi
@@ -42,6 +46,7 @@ env = os.environ.copy()
 env["PATH"] = str(Path(work) / "bin") + os.pathsep + env.get("PATH", "")
 env["FRPCTL_BIN"] = str(Path(work) / "bin" / "frpctl")
 env["FRPCTL_STUB_PAYLOAD"] = str(Path(work) / "grammar-payload.json")
+env["FRPCTL_STUB_INVENTORY_FAILURE"] = str(Path(work) / "inventory-unavailable")
 env["TERM"] = "xterm"
 env["PYTHONUNBUFFERED"] = "1"
 payload = {
@@ -345,6 +350,34 @@ observed = buf[start:].decode("utf-8", "replace")
 if "set ai-access refreshed-rule" not in observed or observed.count("STUB_FRPCTL") != 1:
     raise SystemExit("same-session completion inventory stayed stale: " + observed)
 print("PTY_MUTATION_REFRESHES_COMPLETION_INVENTORY=PASS")
+
+# A successful mutation with a failed follow-up inventory read must tell the
+# operator that Tab may still use the prior snapshot.
+future_payload = dict(refreshed_payload)
+future_payload["inventory"] = dict(refreshed_payload["inventory"])
+future_payload["inventory"]["ai-access-rules"] = ["future-rule"]
+Path(env["FRPCTL_STUB_PAYLOAD"]).write_text(
+    json.dumps(future_payload), encoding="utf-8"
+)
+failure_marker = str(Path(work) / "inventory-unavailable")
+Path(failure_marker).touch()
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access refresh-failure-trigger\n")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "STUB_FRPCTL set ai-access refresh-failure-trigger" not in observed:
+    raise SystemExit("refresh failure fixture mutation did not succeed: " + observed)
+if "completion inventory may be stale" not in observed:
+    raise SystemExit("successful mutation hid inventory refresh failure: " + observed)
+start = len(buf)
+os.write(master, b"set ai-access future\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "future-rule" in observed or "STUB_FRPCTL" in observed:
+    raise SystemExit("failed refresh unexpectedly replaced inventory: " + observed)
+print("PTY_INVENTORY_REFRESH_FAILURE_WARNING=PASS")
 
 # An unmatched free-form name still needs guidance: readline has no candidate
 # list to display, so the REPL formatter must explain that the name is valid.

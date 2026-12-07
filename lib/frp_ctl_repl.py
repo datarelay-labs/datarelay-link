@@ -317,15 +317,15 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     except (OSError, subprocess.TimeoutExpired):
         # Completion is best-effort. Never trap the operator in a stale or
         # unresponsive snapshot after the mutation itself has completed.
-        return
+        return False
     if proc.returncode != 0 or not (proc.stdout or "").strip():
-        return
+        return False
     try:
         payload = json.loads(proc.stdout)
     except Exception:
-        return
+        return False
     if not isinstance(payload, dict):
-        return
+        return False
     editor.payload = payload
     editor.role = payload.get("role") or editor.role
     editor.names = payload.get("names") or []
@@ -337,6 +337,7 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     editor.access_lists = payload.get("access_lists") or []
     editor.service_profiles = payload.get("service_profiles") or []
     editor.inventory = payload.get("inventory") or {}
+    return True
 
 
 def _run_backend(argv, env):
@@ -452,7 +453,11 @@ def run_repl(frpctl_bin, payload):
         if proc.returncode == 75:
             return 0
         if proc.returncode == 0 and _should_refresh_inventory(tokens):
-            _refresh_editor_inventory(editor, frpctl_bin)
+            if not _refresh_editor_inventory(editor, frpctl_bin):
+                sys.stderr.write(
+                    "WARNING: completion inventory may be stale because it could "
+                    "not be refreshed. Run: system diagnostics\n"
+                )
         if proc.returncode not in (0, 130) and tokens[0] not in ("?", "help"):
             print()
             print("Command failed with exit code %s." % proc.returncode)
