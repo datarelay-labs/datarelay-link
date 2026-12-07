@@ -72,6 +72,7 @@ bash tests/test-server-install-config.sh
 ./tests/test-cli-catalog-parity.sh
 python3 tests/test-public-cli-grammar-parity.py
 python3 tests/test-ai-access-rule-discovery.py
+bash tests/test-frpctl-pty-completion.sh
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-managed-host-liveness.py

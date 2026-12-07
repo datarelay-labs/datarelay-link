@@ -22,6 +22,13 @@ run_all_text="$(cat "$RUN_ALL")"
 run_fast_text="$(cat "$RUN_FAST")"
 win_run_all_text="$(cat "$WIN_RUN_ALL")"
 
+# Public CLI discovery is a PR gate: exercise the real PTY path on the same
+# Fast PR candidate as grammar checks, not only in the longer run-all suite.
+if ! grep -qF 'test-frpctl-pty-completion.sh' <<<"$run_fast_text"; then
+  echo "FAIL: CLI discovery PTY regression is not registered in run-fast-pr.sh" >&2
+  exit 1
+fi
+
 covered_by_glob() {
   local f="$1"
   # run-all uses: for macos_test in ./tests/test-macos-*.sh; do

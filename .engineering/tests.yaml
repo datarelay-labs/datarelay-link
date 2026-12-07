@@ -99,9 +99,10 @@ scenarios:
     agent_default: true
     platforms:
       - "linux"
-    command: "bash tests/test-cli-catalog-parity.sh && python3 tests/test-public-cli-grammar-parity.py && python3 tests/test-cli-feature-scenario-remediation.py && python3 tests/test-v24-cli-workflow-semantic-parity.py"
+    command: "bash tests/test-cli-catalog-parity.sh && python3 tests/test-public-cli-grammar-parity.py && python3 tests/test-ai-access-rule-discovery.py && bash tests/test-frpctl-pty-completion.sh && python3 tests/test-cli-feature-scenario-remediation.py && python3 tests/test-v24-cli-workflow-semantic-parity.py"
     invariants:
       - "catalog, grammar, help, completion, menu and canonical workflow semantics remain in parity"
+      - "AI Access rule discovery and real PTY completion regressions run in the public-surface affected scenario and Fast PR candidate gate"
       - "deterministic output is supporting evidence and never substitutes for ChatGPT direct Surface Delta Reconciliation when public UX materially changes"
     release_gate: true
 
