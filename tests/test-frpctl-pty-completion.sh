@@ -155,6 +155,26 @@ print("PTY_TAB_SHOW_COMPLETE=PASS")
 print("PTY_TAB_SHOW_STATUS_COMPLETE=PASS")
 print("PTY_NO_PARTIAL_EXECUTE=PASS")
 
+# Path arguments have no shell filename fallback: Tab preserves the quoted
+# buffer, and Enter forwards a path containing spaces as one operand.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+path_line = b'test configuration "Bundle Drafts/current bundle.json"'
+os.write(master, path_line + b"\t")
+read_some(0.5)
+observed = buf[start:].decode("utf-8", "replace")
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("Tab on a quoted path dispatched a command")
+if 'Bundle Drafts/current bundle.json' not in observed:
+    raise SystemExit("Tab changed or lost the quoted path buffer: " + observed)
+os.write(master, b"\r")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "STUB_FRPCTL test configuration Bundle\\ Drafts/current\\ bundle.json" not in observed:
+    raise SystemExit("quoted path was not dispatched as one argument: " + observed)
+print("PTY_QUOTED_PATH_TAB_PRESERVES_SINGLE_OPERAND=PASS")
+
 # Ambiguous "s" + Tab should not execute a partial command (best-effort;
 # libedit display quirks must not hang the suite).
 os.write(master, b"s\t")
