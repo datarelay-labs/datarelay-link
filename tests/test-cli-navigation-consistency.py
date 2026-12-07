@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_cli_catalog as catalog  # noqa: E402
 import drlink_v24_wizard as wiz  # noqa: E402
+from frp_ctl_grammar import completion_candidates  # noqa: E402
 
 CTL = ROOT / "tools" / "frpctl"
 
@@ -178,6 +179,25 @@ class PublicCommandInventory(unittest.TestCase):
                         allowed and not row.get("hidden"),
                         "role-visible help mismatch for %s: %s" % (role, usage),
                     )
+
+    def test_every_public_command_path_token_is_reachable_by_tab_for_its_role(self):
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            path = row["path"]
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                for index, token in enumerate(path):
+                    prefix = " ".join(path[:index]) + (" " if index else "")
+                    candidates = completion_candidates(
+                        prefix, role, [], {}, [], trailing=True
+                    )
+                    checked += 1
+                    with self.subTest(role=role, path=path, stage=index):
+                        self.assertIn(token, candidates, prefix)
+        self.assertEqual(checked, 293)
 
 
 class WizardSemantics(unittest.TestCase):
