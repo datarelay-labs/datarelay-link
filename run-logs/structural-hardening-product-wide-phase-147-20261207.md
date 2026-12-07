@@ -8,7 +8,7 @@
 - **GREEN:** `python3 -m py_compile tools/frp-restore tests/test-restore-preflight.py`, `bash -n tests/test-single-role-preflight.sh`, `git diff --check`, `python3 tests/test-restore-preflight.py`, and `bash tests/test-single-role-preflight.sh` PASS. Receipts include `RESTORE_PORTABLE_SHARED_ROLE_LOCK=PASS`, `SERVER_RESTORE_PORTABLE_LOCK=PASS`, `SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS`, `SERVER_PORTABLE_LOCK_OWNERSHIP=PASS`, and `SINGLE_ROLE_PREFLIGHT=PASS`.
 - No production lock, restore, service, or configuration was touched; all paths were temporary fixtures and `PATH` changes were subprocess-local.
 - Source/test commit: `28f436c3922434aae2e122e290a183217e4281fc`.
-- Evidence-only commit and exact-head GitHub CI lookup: pending.
+- Evidence-only head `3735d9fe7d0596a9ddb235f022298a9b2c5fce8b` was verified as PR #339 head. Combined status and push workflow lookup for both source `28f436c3922434aae2e122e290a183217e4281fc` and evidence head returned empty (`statuses=[]`, `workflow_runs=[]`). No CI PASS is claimed.
 
 ## Exact residual IDs
 
