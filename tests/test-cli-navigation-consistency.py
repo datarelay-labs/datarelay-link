@@ -31,8 +31,10 @@ import frp_cli_catalog as catalog  # noqa: E402
 import drlink_v24_wizard as wiz  # noqa: E402
 from frp_ctl_grammar import (  # noqa: E402
     ParseError,
+    _catalog_next_path_tokens,
     _role_argument_completion,
     completion_candidates,
+    context_help,
     match,
     tokenize,
 )
@@ -203,6 +205,36 @@ class PublicCommandInventory(unittest.TestCase):
                     checked += 1
                     with self.subTest(role=role, path=path, stage=index):
                         self.assertIn(token, candidates, prefix)
+        self.assertEqual(checked, 293)
+
+    def test_question_help_exposes_every_public_path_and_role_argument_choice(self):
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                path = row["path"]
+                for index in range(1, len(path) + 1):
+                    prefix = path[:index]
+                    rendered = context_help(prefix, role, [], {})
+                    if index < len(path):
+                        expected = _catalog_next_path_tokens(prefix, role)
+                    else:
+                        expected = []
+                        if row.get("args"):
+                            choices = _role_argument_completion(row, row["args"][0], role)
+                            if isinstance(choices, (list, tuple)):
+                                expected.extend(str(choice) for choice in choices)
+                    with self.subTest(role=role, path=path, stage=index):
+                        self.assertTrue(
+                            rendered.strip(),
+                            "empty ? help at %s" % " ".join(prefix),
+                        )
+                        for choice in expected:
+                            self.assertIn(choice, rendered, (role, prefix, choice))
+                    checked += 1
         self.assertEqual(checked, 293)
 
     def test_public_positional_selector_candidates_match_role_and_acceptance(self):
