@@ -5,7 +5,8 @@
 - Expanded CASE L to launch the actual Server `frp_acquire_server_lock` helper in a separate process with only `command -v flock` hidden, then run `frp-update --check` with its directory fallback forced against the same disposable lock path.
 - **GREEN:** `bash tests/test-frp-update.sh` PASS, including `CASE L FRP update joins shared host-role lock` and final `UPDATE_REGRESSION_TESTS=PASS`; existing package, Server/Agent update, rollback, role-conflict and state-preservation cases passed. `bash -n tests/test-frp-update.sh` and `git diff --check` PASS.
 - This adds process-level integration evidence between the Server installer helper and actual updater; it does not claim native OS installation/service activation acceptance.
-- Source/test commit and exact-head GitHub CI lookup: pending.
+- Source/test commit: `acfa21474ec7bf47d083351f073efaebf9439a59`.
+- PR #339 head verified at the source SHA. Exact-head combined status returned `statuses=[]`; push workflow lookup returned `workflow_runs=[]`. No CI PASS is claimed.
 
 ## Exact residual IDs
 
