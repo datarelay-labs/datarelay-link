@@ -210,6 +210,11 @@ PY
 }
 
 frp_u_release_control_locks() {
+  if [[ -n "${FRP_UNINSTALL_ROLE_LOCK_FD:-}" ]]; then
+    flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true
+    exec {FRP_UNINSTALL_ROLE_LOCK_FD}>&- 2>/dev/null || true
+    unset FRP_UNINSTALL_ROLE_LOCK_FD
+  fi
   if [[ -n "${FRP_UNINSTALL_LOCK_HOLD:-}" ]]; then
     rm -f "$FRP_UNINSTALL_LOCK_HOLD"
   fi
@@ -224,11 +229,32 @@ frp_u_release_control_locks() {
 }
 
 frp_u_acquire_control_locks() {
-  local timeout life_lock ctrl_lock reg_lock status deadline
+  local timeout life_lock ctrl_lock reg_lock status deadline role_lock
   timeout="${FRP_UNINSTALL_LOCK_TIMEOUT:-30}"
   life_lock="$(frp_u_path /var/lib/drlink/server-lifecycle.lock)"
   ctrl_lock="$(frp_u_path /var/lib/drlink/control-state.lock)"
   reg_lock="$(frp_u_path /var/lib/drlink/registry.lock)"
+  if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+    role_lock="${DRLINK_HOST_ROLE_LOCK_FILE:-/run/drlink-host-role-install.lock}"
+    mkdir -p "$(dirname "$role_lock")"
+    if [[ -L "$role_lock" || ( -e "$role_lock" && ! -f "$role_lock" ) ]]; then
+      echo "ERROR: unsafe shared host-role lock path." >&2
+      echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+      exit 1
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+      echo "ERROR: flock is required to serialize server uninstall with host lifecycle operations." >&2
+      echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+      exit 1
+    fi
+    exec {FRP_UNINSTALL_ROLE_LOCK_FD}>>"$role_lock"
+    if ! flock -n "$FRP_UNINSTALL_ROLE_LOCK_FD"; then
+      echo "ERROR: another Server or Agent lifecycle operation is already running." >&2
+      echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+      exit 1
+    fi
+    chmod 600 "$role_lock" 2>/dev/null || true
+  fi
   mkdir -p "$(dirname "$life_lock")" "$(dirname "$ctrl_lock")" "$(dirname "$reg_lock")"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "ERROR: python3 is required to serialize server uninstall." >&2

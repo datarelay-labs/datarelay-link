@@ -420,6 +420,33 @@ frp_u_retire_legacy_client_unit() {
 
 frp_u_require_expected_role client || exit 1
 
+# A Linux Agent uninstall removes state shared by install/update/restore. Join
+# the same cross-role lock before stopping services or deleting any fixture.
+# macOS Agent lifecycle has its own launchd path and does not use the Linux
+# /run lock protocol.
+if ! frp_u_is_darwin && [[ -z "${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+  role_lock="${DRLINK_HOST_ROLE_LOCK_FILE:-/run/drlink-host-role-install.lock}"
+  mkdir -p "$(dirname "$role_lock")"
+  if [[ -L "$role_lock" || ( -e "$role_lock" && ! -f "$role_lock" ) ]]; then
+    echo "ERROR: unsafe shared host-role lock path." >&2
+    echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+    exit 1
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: flock is required to serialize Agent uninstall with host lifecycle operations." >&2
+    echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+    exit 1
+  fi
+  exec {FRP_UNINSTALL_ROLE_LOCK_FD}>>"$role_lock"
+  if ! flock -n "$FRP_UNINSTALL_ROLE_LOCK_FD"; then
+    echo "ERROR: another Server or Agent lifecycle operation is already running." >&2
+    echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+    exit 1
+  fi
+  chmod 600 "$role_lock" 2>/dev/null || true
+  trap 'flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true; exec {FRP_UNINSTALL_ROLE_LOCK_FD}>&-' EXIT
+fi
+
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then
   if frp_u_is_darwin; then
     if ! frp_macos_launchd_set_enabled disable; then

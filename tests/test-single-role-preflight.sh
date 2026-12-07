@@ -215,6 +215,52 @@ grep -Eiq 'allocator.*url|required.*url' "$WORK/concurrent-agent-retry.err" || {
 }
 echo "INTERRUPTED_SERVER_LOCK_RECOVERY_NO_MUTATION=PASS"
 
+# Both uninstallers must join the install/update/restore host-role lock before
+# service or filesystem mutation. Explicit test roots and lock paths keep this
+# contention proof fully disposable.
+uninstall_lock="$WORK/uninstall-host-role.lock"
+uninstall_ready="$WORK/uninstall-host-role.ready"
+flock -n "$uninstall_lock" bash -c 'touch "$1"; sleep 5' bash "$uninstall_ready" &
+uninstall_lock_holder=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$uninstall_ready" ]] && break
+  sleep 0.02
+done
+[[ -f "$uninstall_ready" ]] || {
+  echo "FAIL shared uninstall lock was not acquired" >&2
+  exit 1
+}
+for role in server client; do
+  uninstall_root="$WORK/uninstall-$role"
+  if [[ "$role" == server ]]; then
+    mkdir -p "$uninstall_root/etc/drlink" "$uninstall_root/var/lib/drlink"
+    printf '{}\n' >"$uninstall_root/etc/drlink/config.json"
+    printf '{}\n' >"$uninstall_root/var/lib/drlink/registry.json"
+  else
+    mkdir -p "$uninstall_root/etc/frp"
+    printf '{}\n' >"$uninstall_root/etc/frp/client-state.json"
+  fi
+  before_uninstall="$(find "$uninstall_root" -mindepth 1 -print | sort)"
+  if FRP_UNINSTALL_TEST_ROOT="$uninstall_root" \
+    DRLINK_HOST_ROLE_LOCK_FILE="$uninstall_lock" \
+    FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
+    "$ROOT/uninstall-$role.sh" >"$WORK/uninstall-$role.out" 2>"$WORK/uninstall-$role.err"; then
+    echo "FAIL $role uninstaller ignored the held shared host-role lock" >&2
+    exit 1
+  fi
+  grep -Eiq 'another Server or Agent lifecycle operation' "$WORK/uninstall-$role.err" || {
+    cat "$WORK/uninstall-$role.out" "$WORK/uninstall-$role.err" >&2
+    echo "FAIL $role uninstaller did not report shared lock contention" >&2
+    exit 1
+  }
+  [[ "$(find "$uninstall_root" -mindepth 1 -print | sort)" == "$before_uninstall" ]] || {
+    echo "FAIL $role uninstaller mutated its fixture while shared lock was held" >&2
+    exit 1
+  }
+done
+wait "$uninstall_lock_holder"
+echo "SERVER_AGENT_UNINSTALL_SHARED_LOCK_NO_MUTATION=PASS"
+
 # Exercise the actual Server lock helper against the Agent installer's
 # nonblocking flock protocol in separate processes, using a disposable lock path.
 shared_lock="$WORK/server-agent-shared.lock"
