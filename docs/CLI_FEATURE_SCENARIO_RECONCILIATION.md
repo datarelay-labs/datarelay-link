@@ -485,6 +485,8 @@ RETAINED_AI_MCP_DESCRIPTION=
 RETAINED_AI_MCP_RESULT=
 ~~~
 
+`BOTH` means the capability is available on separate Server-only and Agent-only hosts; it never means one combined-role host.
+
 Expected **operator workflow contract** normally covers:
 
 ~~~text

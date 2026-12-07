@@ -35,7 +35,8 @@ for required_fast_test in \
   test-v24-ux03-remote-service-show-diagnosis.py \
   test-v24-restore-client-inventory.py \
   test-v24-managed-host-retirement.py \
-  test-batch-transaction-ownership.py; do
+  test-batch-transaction-ownership.py \
+  test-release-recovery-dual-role-audit-docs-closure.py; do
   if ! grep -qF "$required_fast_test" <<<"$run_fast_text"; then
     echo "FAIL: required candidate-gate regression is not registered in run-fast-pr.sh: $required_fast_test" >&2
     exit 1

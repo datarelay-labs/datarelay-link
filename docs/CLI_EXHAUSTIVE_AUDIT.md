@@ -122,6 +122,8 @@ SCENARIO_ID=<CLI-xxx or dedicated command check>
 EVIDENCE=<path/reference>
 ~~~
 
+`BOTH` means the capability is available on separate Server-only and Agent-only hosts; it never means one combined-role host.
+
 Rules:
 
 - Every documented or runtime-discovered public command must receive a disposition. No blank entries are allowed.

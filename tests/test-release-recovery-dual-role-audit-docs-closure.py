@@ -108,6 +108,20 @@ def _extract_command_examples(text: str) -> list[str]:
 
 
 class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
+    def test_audit_role_both_means_separate_single_role_hosts(self):
+        exhaustive = (ROOT / "docs" / "CLI_EXHAUSTIVE_AUDIT.md").read_text(
+            encoding="utf-8"
+        )
+        reconciliation = (
+            ROOT / "docs" / "CLI_FEATURE_SCENARIO_RECONCILIATION.md"
+        ).read_text(encoding="utf-8")
+        expected = (
+            "`BOTH` means the capability is available on separate Server-only and "
+            "Agent-only hosts; it never means one combined-role host."
+        )
+        self.assertIn(expected, exhaustive)
+        self.assertIn(expected, reconciliation)
+
     def test_server_upgrade_has_no_dual_role_client_migration_claim(self):
         src = (LIB / "frp-server-upgrade.sh").read_text(encoding="utf-8")
         self.assertNotIn("dual-role legacy frpc", src)

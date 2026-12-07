@@ -209,6 +209,7 @@ python3 tests/test-v24-final-closure.py
 python3 tests/test-v24-bundle-duplicate-mapping-keys.py
 python3 tests/test-v24-doc-consistency.py
 python3 tests/test-e2e-owner-preflight-procedure.py
+python3 tests/test-release-recovery-dual-role-audit-docs-closure.py
 python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-user-lifecycle-ux.py
 python3 tests/test-v24-cli-workflow-semantic-parity.py
