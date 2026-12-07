@@ -137,6 +137,68 @@ done
 wait "$entry_lock_holder"
 echo "SERVER_AGENT_ENTRY_SHARED_LOCK_NO_MUTATION=PASS"
 
+# The Darwin Agent path uses an atomic directory lock because macOS does not
+# ship the Linux flock utility. Existing or malformed locks fail closed, and
+# release removes only a lock owned by this process.
+portable_lock="$WORK/darwin-host-role.lock"
+frp_acquire_host_role_directory_lock "$portable_lock"
+python3 - "$portable_lock.dir" "$portable_lock.dir/pid" <<'PY'
+import os, stat, sys
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o700
+assert stat.S_IMODE(os.stat(sys.argv[2]).st_mode) == 0o600
+PY
+if frp_acquire_host_role_directory_lock "$portable_lock" >/dev/null 2>&1; then
+  echo "FAIL portable host-role lock allowed a concurrent owner" >&2
+  exit 1
+fi
+printf '%s\n' 999999 >"$portable_lock.dir/pid"
+frp_release_host_role_directory_lock "$portable_lock"
+[[ -d "$portable_lock.dir" ]] || {
+  echo "FAIL portable host-role lock removed a non-owned lock" >&2
+  exit 1
+}
+rm -rf "$portable_lock.dir"
+frp_acquire_host_role_directory_lock "$portable_lock"
+frp_release_host_role_directory_lock "$portable_lock"
+[[ ! -e "$portable_lock.dir" ]]
+darwin_lock_path="$(DRLINK_HOST_ROLE_LOCK_FILE= bash -c '. "$1/lib/frp-common.sh"; frp_is_darwin(){ return 0; }; frp_host_role_lock_path' bash "$ROOT")"
+[[ "$darwin_lock_path" == /var/run/drlink-host-role-install.lock ]]
+darwin_fixture="$WORK/darwin-installer"
+mkdir -p "$darwin_fixture/root"
+darwin_entry_lock="$darwin_fixture/role.lock"
+if FRP_TEST_UNAME_S=Darwin FRP_CLIENT_TEST_ROOT="$darwin_fixture/root" \
+  FRP_TEST_MACHINE_ID=darwin-fixture-id DRLINK_HOST_ROLE_LOCK_FILE="$darwin_entry_lock" \
+  bash "$ROOT/install-client.sh" >"$darwin_fixture/out" 2>"$darwin_fixture/err"; then
+  echo "FAIL Darwin Agent fixture unexpectedly passed without allocator configuration" >&2
+  exit 1
+fi
+[[ ! -e "$darwin_entry_lock.dir" ]] || {
+  echo "FAIL Darwin Agent entry did not release its portable role lock" >&2
+  exit 1
+}
+grep -q 'FRP allocator URL is not configured' "$darwin_fixture/err" || {
+  cat "$darwin_fixture/out" "$darwin_fixture/err" >&2
+  echo "FAIL Darwin Agent fixture did not reach the expected input precondition" >&2
+  exit 1
+}
+darwin_upgrade_lock="$darwin_fixture/upgrade-role.lock"
+if FRP_TEST_UNAME_S=Darwin DRLINK_HOST_ROLE_LOCK_FILE="$darwin_upgrade_lock" \
+  FRP_ROLE_TEST_ROOT="$darwin_fixture/root" bash -c '
+    . "$1/install-client.sh"
+    frp_client_apply_upgrade() { return 42; }
+    frp_client_upgrade_from_this_tree
+  ' bash "$ROOT"; then
+  echo "FAIL Darwin Agent upgrade fixture lost its controlled return code" >&2
+  exit 1
+else
+  upgrade_rc=$?
+fi
+[[ "$upgrade_rc" == 42 && ! -e "$darwin_upgrade_lock.dir" ]] || {
+  echo "FAIL Darwin Agent upgrade did not release its portable role lock (rc=$upgrade_rc)" >&2
+  exit 1
+}
+echo "DARWIN_AGENT_PORTABLE_SHARED_ROLE_LOCK=PASS"
+
 # Race the real Agent installer entry point against a Server that has already
 # passed its initial role check and owns the same shared host-role lock. The
 # Server hook pauses at the first post-lock preparation boundary so the Agent

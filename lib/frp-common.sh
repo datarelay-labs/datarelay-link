@@ -2881,7 +2881,47 @@ PY
 }
 
 frp_host_role_lock_path() {
-  printf '%s' "${DRLINK_HOST_ROLE_LOCK_FILE:-/run/drlink-host-role-install.lock}"
+  if [[ -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+    printf '%s' "$DRLINK_HOST_ROLE_LOCK_FILE"
+  elif frp_is_darwin; then
+    printf '%s' '/var/run/drlink-host-role-install.lock'
+  else
+    printf '%s' '/run/drlink-host-role-install.lock'
+  fi
+}
+
+frp_acquire_host_role_directory_lock() {
+  local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
+  if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then
+    echo "ERROR: unsafe host role installation lock path." >&2
+    return 1
+  fi
+  if [[ -d "$lock_dir" ]]; then
+    local pid
+    pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+    return 1
+  fi
+  if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
+    echo "ERROR: another Server or Agent installation/update is already running." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$$" >"$lock_dir/pid"; then
+    rmdir "$lock_dir" 2>/dev/null || true
+    return 1
+  fi
+  chmod 600 "$lock_dir/pid" 2>/dev/null || true
+  return 0
+}
+
+frp_release_host_role_directory_lock() {
+  local lock_dir="${1:-$(frp_host_role_lock_path)}.dir" owner
+  [[ -d "$lock_dir" && ! -L "$lock_dir" ]] || return 0
+  owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+  if [[ "$owner" == "$$" ]]; then
+    rm -f "$lock_dir/pid"
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
 }
 
 frp_require_single_host_role() {
