@@ -2577,3 +2577,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not persist malformed Agent-reported endpoint addresses | Managed Host address snapshots / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Focused regression PASS 1/1 proves invalid address yields no stored row; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause records skip semantics and exact test. | `c41bfaea0b67453d4ca4c34a6a5e533cdcbfa636` | 304 exact S6 IDs listed in phase 226; this ID and prior explicit dispositions remain retained; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 227 — retain fail-closed CIMD resolver filtering
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Ensure malformed DNS answer members cannot bypass CIMD address safety checks | OAuth CIMD SSRF / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Focused mixed-result regression PASS 1/1; valid candidates still undergo blocked-range checks and all-invalid answers fail closed; strict ratchet PASS S1-S5/S7=0, S6=304. | `bad0b3045434bb0b06b9919b3c6393271a4020cb` | 304 exact S6 IDs listed in phase 227; this ID and prior explicit dispositions are retained; other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
