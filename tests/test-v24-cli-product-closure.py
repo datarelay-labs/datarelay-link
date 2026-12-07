@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closure tests for v2.4 CLI/AI Master remaining gaps (wizards, AI OAuth, agent offline, rollback)."""
+"""Closure tests for retained v2.4 CLI product behavior (wizards, AI OAuth, offline Agent, rollback)."""
 from __future__ import annotations
 
 import io

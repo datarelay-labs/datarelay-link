@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Identity OAuth verification for the v2.4 CLI/AI Master.
+"""AI Identity OAuth verification for the v2.4 CLI Reference.
 
 Uses the control plane's existing OAuth Authorization Code and Client Credentials
 primitives. Display-name creation alone never yields VERIFIED.

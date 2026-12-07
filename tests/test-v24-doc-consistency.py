@@ -29,6 +29,21 @@ FORBIDDEN_AS_NORMATIVE_ROOT = (
 
 
 class DocConsistencyV24(unittest.TestCase):
+    def test_runtime_and_test_callers_use_generic_cli_reference_name(self):
+        paths = (
+            ROOT / "lib/drlink_v24_wizard.py",
+            ROOT / "lib/drlink_v24_ai_identity.py",
+            ROOT / "tests/test-session-expiry-admission-only.py",
+            ROOT / "tests/test-v24-cli-product-closure.py",
+        )
+        for path in paths:
+            self.assertTrue(path.is_file(), str(path))
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("CLI/AI Master", text, str(path))
+        for path in paths[:3]:
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("CLI Reference", text, str(path))
+
     def test_master_exists(self):
         self.assertTrue(MASTER.is_file())
 

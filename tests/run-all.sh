@@ -406,7 +406,7 @@ python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-v24-mgmt-api-auth.py
 python3 tests/test-v24-cli-product-scenarios.py
-python3 tests/test-v24-cli-ai-master-closure.py
+python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-false-pass-hardening.py
 python3 tests/test-v24-final-closure.py
 python3 tests/test-v24-doc-consistency.py

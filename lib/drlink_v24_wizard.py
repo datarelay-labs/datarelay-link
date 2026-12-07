@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive Guided Wizards for the v2.4 CLI/AI Master.
+"""Interactive Guided Wizards for the v2.4 CLI Reference.
 
 Draft state stays in memory until Apply. Cancel leaves authoritative state unchanged.
 Inline Object drafts are part of the same Change Plan as the parent Wizard.

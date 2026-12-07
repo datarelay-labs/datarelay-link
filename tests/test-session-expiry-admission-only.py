@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """IA-24 (AUD-10): Rule expiry is admission-only; explicit revocation still cuts.
 
-Product contract (CLI/AI Master, drlink_rule_expiry): expiry stops NEW
+Product contract (CLI Reference, drlink_rule_expiry): expiry stops NEW
 connections and never terminates one that was already admitted. Re-authorizing
 a live session must therefore ignore a lapsed expiry, while an explicit policy
 change (Rule disabled, destination changed) must still revoke the session.
