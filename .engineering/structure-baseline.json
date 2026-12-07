@@ -80,14 +80,14 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_internet_destination:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Malformed persisted host selector values are ignored and cannot match/authorize an IP; valid exact-host behavior remains covered by Internet Runtime Parity. test_corrupt_stored_ip_and_network_values_never_authorize proves the invalid-host case.",
    "detail": "exception swallowed or reports success",
    "line": 3902,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_internet_destination:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Malformed persisted CIDR selector values are ignored and cannot match/authorize an IP; valid CIDR behavior remains covered by Internet Runtime Parity. test_corrupt_stored_ip_and_network_values_never_authorize proves the invalid-network case.",
    "detail": "exception swallowed or reports success",
    "line": 3910,
    "rule": "S6",

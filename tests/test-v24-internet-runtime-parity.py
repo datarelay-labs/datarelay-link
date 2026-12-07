@@ -219,6 +219,20 @@ class InternetRuntimeParityTests(unittest.TestCase):
             )
             self.assertEqual(decision["decision"], RP.DECISION_DENY, msg=bad)
 
+    def test_corrupt_stored_ip_and_network_values_never_authorize(self):
+        # A malformed persisted selector is ignored fail closed. It must not
+        # turn an unparseable value into a match or broader destination grant.
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-an-ip"]):
+            self.assertFalse(self.plane._object_matches_internet_destination(
+                {"type": "host", "id": "corrupt-host"}, PUBLIC_A,
+                is_ip_literal=True, candidate_ip=PUBLIC_A,
+            ))
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-a-network"]):
+            self.assertFalse(self.plane._object_matches_internet_destination(
+                {"type": "network", "id": "corrupt-network"}, PUBLIC_A,
+                is_ip_literal=True, candidate_ip=PUBLIC_A,
+            ))
+
     def test_04_cidr_via_hostname_allow(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
         decision = RP.authorize_internet(
