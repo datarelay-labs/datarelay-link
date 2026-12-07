@@ -74,6 +74,35 @@ frp_u_path() {
   fi
 }
 
+frp_u_require_expected_role() {
+  local expected="$1" root doctor role
+  root="${FRP_UNINSTALL_TEST_ROOT:-}"
+  doctor="$(frp_u_path /usr/local/lib/drlink/frp_doctor.py)"
+  if [[ ! -f "$doctor" && -n "${_HERE:-}" ]]; then
+    [[ -f "${_HERE}/lib/frp_doctor.py" ]] && doctor="${_HERE}/lib/frp_doctor.py"
+    [[ -f "$doctor" ]] || doctor="${_HERE}/../lib/frp_doctor.py"
+  fi
+  if [[ ! -f "$doctor" ]]; then
+    echo "ERROR: role diagnostics unavailable; refusing uninstall." >&2
+    return 1
+  fi
+  role="$(PYTHONDONTWRITEBYTECODE=1 python3 - "$doctor" "$root" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from frp_doctor import Paths, detect_role
+print(detect_role(Paths(sys.argv[2])).get('role') or 'unknown')
+PY
+  )" || role=unknown
+  case "$expected:$role" in
+    server:server|server:partial_server|server:uninstalled) return 0 ;;
+    *)
+      echo "ERROR: Server uninstall requires a single Server role; detected ${role}. Refusing mutation." >&2
+      return 1
+      ;;
+  esac
+}
+
 frp_u_unsafe_path() {
   local path="${1:-}"
   if [[ -z "$path" || "$path" == "/" || "$path" == "." || "$path" == ".." || "$path" == "//" ]]; then
@@ -119,29 +148,6 @@ frp_u_rm_file() {
   rm -f "$path"
 }
 
-# Remove empty directories under a product-owned root, deepest first.
-# Never follow symlinks. rmdir is used so non-empty dirs are left intact.
-frp_u_prune_empty_dirs() {
-  local root="${1:-}" dir
-  if frp_u_unsafe_path "$root"; then
-    echo "ERROR: refusing unsafe recursive deletion" >&2
-    echo "FAILURE_CLASS=PATH_DELETION_REFUSED" >&2
-    return 1
-  fi
-  if [[ -L "$root" ]]; then
-    echo "ERROR: refusing to recursively delete through a symlink" >&2
-    echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
-    return 1
-  fi
-  [[ -d "$root" ]] || return 0
-  while IFS= read -r dir; do
-    [[ -n "$dir" ]] || continue
-    [[ -L "$dir" ]] && continue
-    rmdir "$dir" 2>/dev/null || true
-  done < <(find "$root" -depth -type d -print 2>/dev/null || true)
-  return 0
-}
-
 frp_u_has_server_control_state() {
   [[ -d "$(frp_u_path /var/lib/drlink)" ]] \
     || [[ -e "$(frp_u_path /etc/drlink/config.json)" ]] \
@@ -152,10 +158,8 @@ frp_u_has_server_control_state() {
 frp_u_remove_legacy_sbin_wrappers() {
   local tool
   frp_u_rm_file "$(frp_u_path /usr/local/sbin/frpctl)"
-  if [[ "${1:-}" != "1" ]]; then
-    frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
-    frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
-  fi
+  frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
+  frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
   for tool in frp-create-client frp-enrollments frp-enrollment-revoke frp-enrollment-purge frp-enroll-bulk \
     frp-clients frp-client-info frp-client-set frp-release-client \
     frp-release-service frp-access frp-egress frp-profile frp-revoke-client frp-set-client-installer-url \
@@ -163,10 +167,6 @@ frp_u_remove_legacy_sbin_wrappers() {
     frp-groups frp-group-set; do
     frp_u_rm_file "$(frp_u_path /usr/local/sbin/${tool})"
   done
-}
-
-frp_u_client_present() {
-  [[ -f "$(frp_u_path /etc/frp/client-state.json)" || -x "$(frp_u_path /usr/local/bin/frp-client)" ]]
 }
 
 frp_u_project_files_py() {
@@ -187,30 +187,7 @@ frp_u_project_files_py() {
   return 1
 }
 
-# Canonical SERVER_ONLY / CLIENT_ONLY / SHARED ownership for dual-role uninstall.
-_frp_own_cands=( "$(frp_u_path /usr/local/lib/drlink/frp-role-ownership.sh)" )
-if [[ -n "${_HERE:-}" ]]; then
-  _frp_own_cands+=(
-    "${_HERE}/lib/frp-role-ownership.sh"
-    "${_HERE}/../lib/frp-role-ownership.sh"
-  )
-fi
-for _frp_own in "${_frp_own_cands[@]}"; do
-  if [[ -f "$_frp_own" ]]; then
-    # shellcheck disable=SC1090
-    . "$_frp_own"
-    break
-  fi
-done
-unset _frp_own _frp_own_cands
-if ! declare -F frp_role_is_shared_lib >/dev/null 2>&1; then
-  # Keep in sync with FRP_ROLE_SERVER_PRESERVE_IF_CLIENT in frp-role-ownership.sh.
-  FRP_ROLE_SHARED_LIB_BASENAMES=' frp-common.sh frp_mgmt_auth.py frp_health_check.py frp-client-common.sh frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py frpctl drlink '
-  frp_role_is_shared_lib() {
-    local base="$1"
-    [[ "$FRP_ROLE_SHARED_LIB_BASENAMES" == *" ${base} "* ]]
-  }
-fi
+frp_u_require_expected_role server || exit 1
 
 
 frp_u_legacy_marker_is_server() {
@@ -522,20 +499,11 @@ fi
 # external nginx configuration.
 
 # Shared libs must remain when a client role is still installed.
-CLIENT_PRESENT=0
-if frp_u_client_present; then
-  CLIENT_PRESENT=1
-fi
-
 # Remove managed project files from the canonical server manifest.
 if py="$(frp_u_project_files_py)"; then
   mapfile -t _managed_rels < <(python3 "$py" managed-rels --single443 2>/dev/null || python3 "$py" managed-rels)
   for rel in "${_managed_rels[@]}"; do
     [[ -n "$rel" ]] || continue
-    base="$(basename "$rel")"
-    if [[ "$CLIENT_PRESENT" == "1" ]] && frp_role_is_shared_lib "$base"; then
-      continue
-    fi
     frp_u_rm_file "$(frp_u_path "/${rel}")"
   done
   # Legacy unit name is not in the managed manifest; retire only when product-owned.
@@ -564,40 +532,29 @@ else
     frp_u_rm_file "$(frp_u_path /usr/local/lib/drlink/${tool})"
   done
   frp_u_rm_file "$(frp_u_path /usr/local/sbin/frpctl)"
-  # Shared everyday CLI: keep for dual-role client installs.
-  if [[ "$CLIENT_PRESENT" != "1" ]]; then
-    frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
-    frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
-    frp_u_rm_file "$(frp_u_path /usr/local/lib/drlink/frpctl)"
-  fi
+  frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
+  frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
+  frp_u_rm_file "$(frp_u_path /usr/local/lib/drlink/frpctl)"
   libdir="$(frp_u_path /usr/local/lib/drlink)"
   if [[ -d "$libdir" && ! -L "$libdir" ]]; then
     for f in frp-port-allocator.py frp-access-plugin.py frp-egress-gateway.py drlink-tcp-egress.py frp_access_control.py frp_egress_control.py frp_egress_runtime.py frp_pki.py frp_frontend.py frp_client_registry.py \
       frp_enrollment_lifecycle.py frp_audit.py frp_zero_touch.py drlink_qualified_artifacts.py \
       frp_install_txn.py frp_health_check.py frp_service_profiles.py \
       frp-server-upgrade.sh frp_project_files.py frp_control_locks.py frp_server_config.py \
-      frp-role-ownership.sh \
       server-project-files.manifest release-manifest.json SHA256SUMS; do
       frp_u_rm_file "${libdir}/${f}"
     done
-    # SHARED libs: only remove when client role is absent.
-    # Keep in sync with FRP_ROLE_SERVER_PRESERVE_IF_CLIENT (minus bin wrappers).
-    if [[ "$CLIENT_PRESENT" != "1" ]]; then
-      for f in frp-common.sh frp_mgmt_auth.py frp_health_check.py frp-client-common.sh \
-        frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py \
-        frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py; do
-        frp_u_rm_file "${libdir}/${f}"
-      done
-    fi
+    for f in frp-common.sh frp_mgmt_auth.py frp_health_check.py frp-client-common.sh \
+      frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py \
+      frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py; do
+      frp_u_rm_file "${libdir}/${f}"
+    done
   fi
 fi
-# Dual-role: keep /usr/local/bin/drlink (and internal frpctl) when client remains.
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frps)"
-if [[ "$CLIENT_PRESENT" != "1" ]]; then
-  frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
-fi
+frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
 frp_u_rm_file "$(frp_u_path /etc/drlink/frontend.conf)"
-frp_u_remove_legacy_sbin_wrappers "$CLIENT_PRESENT"
+frp_u_remove_legacy_sbin_wrappers
 frp_u_safe_rm_rf "$(frp_u_path /usr/local/share/drlink/artifacts)"
 
 libdir="$(frp_u_path /usr/local/lib/drlink)"
@@ -684,32 +641,15 @@ try_rm_file "${var_lib}/server-lifecycle.lock"
 try_rm_file "${var_lib}/nginx-ownership"
 try_rm_file "${var_lib}/install-actions.log"
 
-if [[ "$CLIENT_PRESENT" == "1" ]]; then
-  # Dual-role: never wipe the whole var/lib or /etc/frp trees.
-  try_rm_file "$(frp_u_path /etc/frp/server_token)"
-  try_rm_file "$(frp_u_path /etc/frp/frps.toml)"
-else
-  try_rm_rf "$(frp_u_path /etc/frp)"
-fi
+try_rm_rf "$(frp_u_path /etc/frp)"
 try_rm_rf "$(frp_u_path /etc/drlink/pki)"
 try_rm_file "$(frp_u_path /etc/drlink/config.json)"
+try_rm_file "$(frp_u_path /etc/drlink/version)"
 try_rm_rf "$(frp_u_path /var/log/drlink)"
-if [[ "$CLIENT_PRESENT" != "1" && ! -f "$(frp_u_path /etc/drlink/allocator-ca.crt)" ]]; then
-  try_rm_file "$(frp_u_path /etc/drlink/version)"
-  try_rm_rf "$(frp_u_path /etc/drlink)"
-fi
-if [[ "$CLIENT_PRESENT" == "1" ]]; then
-  # Dual-role: keep client-owned directories even if they are currently empty.
-  # Only prune leftover empty server library subtrees (e.g. data/egress-recipes).
-  frp_u_prune_empty_dirs "$libdir" || true
-  rmdir "$var_lib" 2>/dev/null || true
-  rmdir "$(frp_u_path /etc/drlink)" 2>/dev/null || true
-else
-  try_rm_rf "$var_lib"
-  try_rm_rf "$libdir"
-  try_rm_rf "$(frp_u_path /etc/drlink)"
-  try_rm_rf "$(frp_u_path /var/log/drlink)"
-fi
+try_rm_rf "$var_lib"
+try_rm_rf "$libdir"
+try_rm_rf "$(frp_u_path /etc/drlink)"
+try_rm_rf "$(frp_u_path /var/log/drlink)"
 
 if [[ "$PURGE_FAILED" == "1" ]]; then
   echo "ERROR: server uninstall did not complete." >&2
@@ -719,8 +659,4 @@ if [[ "$PURGE_FAILED" == "1" ]]; then
   exit 1
 fi
 
-if [[ "$CLIENT_PRESENT" == "1" ]]; then
-  echo 'Data Relay Link server removed from this host. Client role was left in place.'
-else
-  echo 'Data Relay Link server removed from this host.'
-fi
+echo 'Data Relay Link server removed from this host.'
