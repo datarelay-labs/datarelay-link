@@ -378,6 +378,18 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         ):
             self.assertIn(phrase, text)
 
+    def test_server_access_menus_distinguish_rule_edits_from_global_enforcement(self):
+        cases = (
+            ("server.remote", "Disable global Remote Access enforcement; this means ALLOW ALL", "Create or edit one Remote Access Rule"),
+            ("server.internet", "Disable global Internet Access enforcement; this means DENY ALL", "Create or edit one Internet Access Rule"),
+            ("server.ai", "global AI Access enforcement", "Create or edit one AI Access Rule"),
+        )
+        for key, global_scope, rule_scope in cases:
+            with self.subTest(menu=key):
+                text = catalog.render_navigation_menu(key)
+                self.assertIn(global_scope, text)
+                self.assertIn(rule_scope, text)
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
