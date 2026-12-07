@@ -757,6 +757,46 @@ import os, stat, sys
 mode = stat.S_IMODE(os.stat(sys.argv[1]).st_mode)
 assert mode == 0o600, oct(mode)
 PY
+# Exercise the shared installer lock's portable mkdir fallback even on Linux,
+# where flock is available, using the updater's ordinary test-harness hook.
+ROLE_DIR_LOCK="${ROLE_LOCK}.dir"
+mkdir "$ROLE_DIR_LOCK"
+printf '%s\n' "$$" >"$ROLE_DIR_LOCK/pid"
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$L" \
+  FRP_CLIENT_TEST_ROOT="$L" \
+  FRP_UPDATE_ROOT="$L" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
+  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
+  "$UPDATE" --check >"$WORKDIR/case-l-directory-lock.out" 2>&1; then
+  fail "FRP update bypassed the portable shared host-role directory lock"
+fi
+grep -Eq 'another Server or Agent .* already running' "$WORKDIR/case-l-directory-lock.out" || {
+  cat "$WORKDIR/case-l-directory-lock.out" >&2
+  fail "FRP update did not report portable shared lock contention"
+}
+rm -rf "$ROLE_DIR_LOCK"
+mkdir "$ROLE_DIR_LOCK"
+printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
+env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$L" \
+  FRP_CLIENT_TEST_ROOT="$L" \
+  FRP_UPDATE_ROOT="$L" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
+  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
+  "$UPDATE" --check >"$WORKDIR/case-l-stale-lock.out" 2>&1 || {
+  cat "$WORKDIR/case-l-stale-lock.out" >&2
+  fail "FRP update did not reclaim stale portable role lock"
+}
+grep -q 'Update      : available' "$WORKDIR/case-l-stale-lock.out" ||
+  fail "FRP update did not continue after stale lock reclamation"
+[[ ! -e "$ROLE_DIR_LOCK" ]] || fail "FRP update left portable host-role lock behind"
 pass "CASE L FRP update joins shared host-role lock"
 
 echo

@@ -109,6 +109,13 @@ cleanup() {
     exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>&- 2>/dev/null || true
     unset FRP_UPDATE_HOST_ROLE_LOCK_FD
   fi
+  if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_DIR:-}" ]]; then
+    _frp_lock_owner="$(cat "$FRP_UPDATE_HOST_ROLE_LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ "$_frp_lock_owner" == "$$" ]]; then
+      rm -rf "$FRP_UPDATE_HOST_ROLE_LOCK_DIR"
+    fi
+    unset FRP_UPDATE_HOST_ROLE_LOCK_DIR
+  fi
   if [[ -n "$TMPDIR" && -d "$TMPDIR" ]]; then
     rm -rf "$TMPDIR"
   fi
@@ -625,8 +632,14 @@ TXN_OPERATION=frp-update
 # Acquire the same cross-role lock as installers and restore before role
 # detection. This closes the window where a concurrent install could change
 # the host identity after update precheck but before upgrade mutation.
-if command -v flock >/dev/null 2>&1 && \
-   [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+_frp_update_force_directory_lock=0
+if frp_test_harness_enabled && \
+   [[ "${FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK:-}" == "1" ]]; then
+  _frp_update_force_directory_lock=1
+fi
+if [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || \
+      -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" || \
+      "$_frp_update_force_directory_lock" == "1" ]]; then
   _frp_update_host_role_lock="$(frp_host_role_lock_path)"
   mkdir -p "$(dirname "$_frp_update_host_role_lock")"
   if [[ -L "$_frp_update_host_role_lock" || \
@@ -634,12 +647,31 @@ if command -v flock >/dev/null 2>&1 && \
     echo "ERROR: unsafe host role installation lock path." >&2
     exit 1
   fi
-  exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>>"$_frp_update_host_role_lock"
-  if ! flock -n "$FRP_UPDATE_HOST_ROLE_LOCK_FD"; then
-    echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
-    exit 1
+  if command -v flock >/dev/null 2>&1 && \
+     [[ "$_frp_update_force_directory_lock" != "1" ]]; then
+    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>>"$_frp_update_host_role_lock"
+    if ! flock -n "$FRP_UPDATE_HOST_ROLE_LOCK_FD"; then
+      echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
+      exit 1
+    fi
+    chmod 600 "$_frp_update_host_role_lock" 2>/dev/null || true
+  else
+    _frp_update_host_role_lock_dir="${_frp_update_host_role_lock}.dir"
+    if [[ -d "$_frp_update_host_role_lock_dir" ]]; then
+      _frp_update_lock_pid="$(cat "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true)"
+      if [[ "$_frp_update_lock_pid" =~ ^[0-9]+$ ]] && \
+         ! kill -0 "$_frp_update_lock_pid" 2>/dev/null; then
+        rm -rf "$_frp_update_host_role_lock_dir"
+      fi
+    fi
+    if ! mkdir -m 700 "$_frp_update_host_role_lock_dir" 2>/dev/null; then
+      echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
+      exit 1
+    fi
+    printf '%s\n' "$$" >"$_frp_update_host_role_lock_dir/pid"
+    chmod 600 "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true
+    FRP_UPDATE_HOST_ROLE_LOCK_DIR="$_frp_update_host_role_lock_dir"
   fi
-  chmod 600 "$_frp_update_host_role_lock" 2>/dev/null || true
 fi
 precheck || exit 1
 # Role-correct transaction markers: client frpc update must not use server txn.
