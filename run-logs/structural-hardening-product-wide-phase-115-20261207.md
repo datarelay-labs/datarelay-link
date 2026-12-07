@@ -33,3 +33,18 @@ No CLI-DISC ID is closed by this checkpoint. Exact installed Server and Agent li
 - External ChatGPT/Claude UI E2E and native Apple Silicon remain NOT_RUN. Docker, Web UI, UAG, SRE-2 and Dual-role Legacy Recovery are excluded. Governance `pull_request_target` remains `BLOCKED_PLATFORM_POLICY` without workflow workaround.
 
 Next owner-ordered action: complete CLI-DISC-001..008 with actual permitted role surfaces or record narrowly reason-coded unavailable effects, then freeze one candidate and run the required full test/audit cycle; collect defects, batch-fix, and rerun full verification until clean. Do not use this Fast PR checkpoint as the final gate.
+
+## CLI role discovery hardening follow-up
+
+After the `tools/frpctl help commands` attempt recorded above, the deterministic `DoctorPresentationTests.test_unreadable_role_marker_fails_closed_without_exception` RED test reproduced an uncaught `PermissionError` from `detect_role`. The common role-probe path now records unreadable role markers and returns `role=unknown` with FAIL status, preventing unsupported role-specific assumptions. Source commit `9d5be89335cb77ee630aa44850bb645f2ec549b4`; the test is in that commit.
+
+The affected role suite initially exposed two stale assertions expecting the retired `dual` role. The repository's current single-role contract and `tests/test-single-role-preflight.sh` require `conflict` for simultaneous strong Server/Agent identity. Test-only alignment commit `1b241fc4e5864a7309b5d007994518893e52787c` updates those assertions without relaxing the single-role check.
+
+GREEN receipts at `1b241fc4e5864a7309b5d007994518893e52787c`:
+
+- `python3 tests/test-v24-manual-e2e-findings.py DoctorPresentationTests` — PASS 7/7.
+- `bash tests/test-single-role-preflight.sh` — PASS.
+- `python3 -m py_compile lib/frp_doctor.py tests/test-v24-manual-e2e-findings.py` — PASS.
+- `git diff --check` — PASS.
+
+The original sandbox-denied CLI read was not repeated with broader permissions. Exact-head GitHub CI for the new source and assertion commits is pending bounded lookup; these changes have focused regression evidence only, not Fast PR or final-candidate evidence.
