@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +69,26 @@ class LongJobTests(unittest.TestCase):
             self.sup.shutdown_children()
         finally:
             self._tmp.cleanup()
+
+    def test_pid_identity_read_failure_is_not_reported_as_missing_process(self):
+        from drlink_agent_jobs import _pid_start_token
+
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")), \
+                mock.patch("drlink_agent_jobs.os.path.exists", return_value=True):
+            with self.assertRaises(PermissionError):
+                _pid_start_token(12345)
+
+    def test_recovery_preserves_active_record_when_process_identity_is_unavailable(self):
+        import drlink_agent_jobs
+
+        self.sup.start("j-identity", "sleep 30", owner="p1", host_id="h1", execution_timeout=60)
+        path = self.root / "j-identity" / "meta.json"
+        before = json.loads(path.read_text())
+        with mock.patch.object(drlink_agent_jobs, "_pid_start_token", side_effect=PermissionError("denied")):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.recover()
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertEqual(json.loads(path.read_text()), before)
 
     def test_start_is_async_and_output_pages_are_cursor_bounded(self):
         t0 = time.monotonic()

@@ -106,15 +106,22 @@ def _pid_start_token(pid: int) -> Optional[str]:
         if rest[0] == "Z":
             return None
         return rest[19]
-    except (OSError, IndexError):
-        pass
+    except FileNotFoundError:
+        # On procfs systems a missing pid entry is a confirmed exit. Other
+        # read failures are uncertainty and must not be converted to absence.
+        if os.path.exists("/proc/self"):
+            return None
+    except OSError:
+        raise
+    except (IndexError, ValueError) as exc:
+        raise ValueError("process identity record is malformed") from exc
     if os.path.exists("/proc/self"):
-        return None
+        raise OSError("process identity is unavailable from procfs")
     try:
         out = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True,
                              text=True, timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError("process identity could not be checked") from exc
     if not out or out.startswith("Z"):
         return None
     return out.split(None, 1)[1] if " " in out else out
@@ -349,7 +356,10 @@ class JobSupervisor:
         proc = self._procs.get(key)
         if proc is not None:
             return proc.poll() is None
-        token = _pid_start_token(meta["pid"])
+        try:
+            token = _pid_start_token(meta["pid"])
+        except (OSError, ValueError) as exc:
+            raise JobError("recovery_required", "Agent process identity could not be confirmed") from exc
         return token is not None and token == meta.get("pid_start_ticks")
 
     def _read_exit(self, key: str) -> Optional[int]:
@@ -509,7 +519,13 @@ class JobSupervisor:
                 if meta.get("state") not in ACTIVE_STATES:
                     continue
                 key = meta["job_key"]
-                token = _pid_start_token(meta["pid"])
+                try:
+                    token = _pid_start_token(meta["pid"])
+                except (OSError, ValueError) as exc:
+                    raise JobError(
+                        "recovery_required",
+                        "Agent process identity could not be confirmed; recovery state is unchanged",
+                    ) from exc
                 if token is not None and token == meta.get("pid_start_ticks"):
                     meta["stdin_open"] = False
                     self._save(meta)
