@@ -144,6 +144,58 @@ class LongJobTests(unittest.TestCase):
         size = (self.root / "j-big" / "stdout").stat().st_size
         self.assertLessEqual(size, 4096 + 65536)
 
+    def test_output_size_check_failure_does_not_disable_output_limit(self):
+        from unittest import mock
+
+        self.sup._stop_evt.set()
+        self.sup._monitor.join(timeout=1)
+        key = "j-output-stat-denied"
+        self.sup.start(key, "yes B", owner="p1", host_id="h1", execution_timeout=30)
+        output = self.root / key / "stdout"
+        deadline = time.monotonic() + 3
+        while output.stat().st_size <= self.sup.output_limit and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(output.stat().st_size, self.sup.output_limit)
+        original_stat = Path.stat
+
+        def denied_stat(path, *args, **kwargs):
+            if path == output:
+                raise PermissionError("fixture denied")
+            return original_stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", denied_stat):
+            with self.assertRaises(JobError) as ctx:
+                self.sup._refresh(key)
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertEqual(self.sup._load(key)["state"], "RUNNING")
+
+    def test_output_truncate_failure_does_not_report_bounded_output(self):
+        import builtins
+        from unittest import mock
+
+        self.sup._stop_evt.set()
+        self.sup._monitor.join(timeout=1)
+        key = "j-output-truncate-denied"
+        self.sup.start(key, "yes C", owner="p1", host_id="h1", execution_timeout=30)
+        output = self.root / key / "stdout"
+        deadline = time.monotonic() + 3
+        while output.stat().st_size <= self.sup.output_limit and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(output.stat().st_size, self.sup.output_limit)
+        original_open = builtins.open
+
+        def denied_truncate(path, mode="r", *args, **kwargs):
+            if Path(path) == output and mode == "r+b":
+                raise PermissionError("fixture denied")
+            return original_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=denied_truncate):
+            with self.assertRaises(JobError) as ctx:
+                self.sup._refresh(key)
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertEqual(self.sup._load(key)["state"], "RUNNING")
+        self.assertGreater(output.stat().st_size, self.sup.output_limit)
+
     def test_quota_rejects_excess_concurrency(self):
         for i in range(3):
             self.sup.start("q%d" % i, "sleep 3", owner="p1", host_id="h1", execution_timeout=20)

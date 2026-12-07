@@ -336,8 +336,11 @@ class JobSupervisor:
                 if path.stat().st_size > self.output_limit:
                     with open(path, "r+b") as fh:
                         fh.truncate(self.output_limit)
-            except OSError:
-                pass
+            except OSError as exc:
+                raise JobError(
+                    "recovery_required",
+                    "Agent job output could not be bounded",
+                ) from exc
 
     def _wrapper_alive(self, key: str, meta: dict) -> bool:
         proc = self._procs.get(key)
@@ -364,8 +367,18 @@ class JobSupervisor:
             for name in ("stdout", "stderr"):
                 try:
                     over = (self._dir(key) / name).stat().st_size > self.output_limit
-                except OSError:
-                    over = False
+                except OSError as exc:
+                    try:
+                        self._terminate_tree(pgid)
+                    except OSError as stop_exc:
+                        raise JobError(
+                            "recovery_required",
+                            "Agent output limit cannot be verified and process stop failed",
+                        ) from stop_exc
+                    raise JobError(
+                        "recovery_required",
+                        "Agent output limit cannot be verified",
+                    ) from exc
                 if over:
                     sig = self._terminate_tree(pgid)
                     self._truncate_outputs(key)
