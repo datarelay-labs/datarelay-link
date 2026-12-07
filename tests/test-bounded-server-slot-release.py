@@ -150,6 +150,15 @@ class BoundedServerSlotRelease(unittest.TestCase):
         self.assertTrue(request.closed)
         self.assertEqual(server.served, [])
 
+    def test_close_quietly_reports_socket_close_failure(self):
+        class CloseFailureSocket:
+            def close(self):
+                raise OSError("injected close failure")
+
+        with self.assertLogs("frp_bounded_server", level="WARNING") as logs:
+            BOUNDED.close_quietly(CloseFailureSocket())
+        self.assertTrue(any("socket close failed" in line for line in logs.output))
+
     def test_capacity_restored_after_failed_thread_start(self):
         server = _Server()
         failing = _FailingThreads()

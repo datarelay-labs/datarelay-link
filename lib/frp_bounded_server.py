@@ -174,5 +174,5 @@ def close_quietly(sock: Optional[socket.socket]) -> None:
         return
     try:
         sock.close()
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOG.warning("bounded server socket close failed (%s)", type(exc).__name__)
