@@ -153,6 +153,7 @@ def main() -> int:
         for name, marker in (
             ("Agent", role_agent),
             ("conflicting", role_conflicting),
+            ("inconsistent", None),
             ("corrupt", None),
         ):
             candidate = marker or (staging / ("role-" + name))
@@ -161,6 +162,10 @@ def main() -> int:
                 (candidate / "etc/frp").mkdir(parents=True)
                 (candidate / "etc/drlink/config.json").write_text("{}\n", encoding="utf-8")
                 (candidate / "etc/frp/client-state.json").write_text("{}\n", encoding="utf-8")
+            elif name == "inconsistent":
+                (candidate / "usr/local/bin").mkdir(parents=True)
+                (candidate / "usr/local/bin/frps").touch()
+                (candidate / "usr/local/bin/frpc").touch()
             elif name == "corrupt":
                 (candidate / "etc/frp").mkdir(parents=True)
                 (candidate / "etc/frp/client-state.json").write_text("{bad\n", encoding="utf-8")
