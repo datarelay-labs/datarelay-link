@@ -2563,3 +2563,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve atomic Agent file creation/replacement and deny a destination-appearance race | AI Agent file writes / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (2 IDs; not deleted) | Focused regressions PASS 2/2: creation/replacement leaves no temp residue; appearing destination is preserved and write denied. Strict ratchet PASS S1-S5/S7=0, S6=304. Baseline causes state the narrow branch and test. | `5c9b7743b9969a6a70e960079b03419738605f60` | 304 exact S6 IDs listed in phase 224; these two are dispositioned, other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 225 — retain fail-closed invalid network object matching
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Ensure malformed persisted CIDR data cannot match or authorize an IP destination | Internet Access IP matching / intentional S6 disposition | RETAINED by evidence-backed fail-closed disposition (1 ID; not deleted) | Focused malformed-network regression PASS 1/1; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause records invalid stored network behavior and exact test. | `3e33cfe8c1e0d3c45aca17088fc39573865ab7e2` | 304 exact S6 IDs listed in phase 225; this ID and earlier expressly retained IDs are dispositioned; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
