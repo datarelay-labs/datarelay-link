@@ -2542,3 +2542,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Document narrow FileNotFoundError branches without hiding distinct filesystem failures | MCP server-local atomic writes / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (3 IDs; not deleted) | Local executor suite PASS 10/10 covers creation, replacement and safety denial; strict ratchet PASS S1-S5/S7=0, S6=305. Baseline causes state the exact condition, propagation behavior and test names. | `40319fd327333203978aa4d17a07dfb84ab90028` | 305 exact S6 IDs listed in phase 221; the 3 retained IDs have explicit rationales; all remaining S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 222 — preserve fail-closed malformed Internet selector behavior
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Ensure corrupt persisted host/CIDR selector values cannot authorize an IP destination | Internet Access policy matching / intentional S6 disposition | RETAINED by evidence-backed fail-closed disposition (2 IDs; not deleted) | Focused test PASS 1/1 directly injects malformed stored host and network values and asserts no match; strict ratchet PASS S1-S5/S7=0, S6=305. Baseline entries now state separate narrow rationale and test evidence. | `c67db0ce04cd191a377b26f8181b4b38ee2dba4a` | 305 exact S6 IDs are listed in phase 222; these two are dispositioned, the other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
