@@ -162,6 +162,27 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         self.assertIn("an existing name opens its edit Wizard", text)
         self.assertIn("Literal IP/FQDN values must first be registered", text)
 
+    def test_invalid_public_hostname_is_rejected_before_review_and_apply(self):
+        out: list = []
+        set_wizard_io(ScriptedIO(
+            ["this-host", "1", "y", "2", "", "1", "bad/name", "faß.de", "y", "1"],
+            out=out,
+        ))
+        try:
+            rc = run_remote_service_wizard(self.plane, "hostname-validation")
+        finally:
+            set_wizard_io(None)
+        text = "".join(out)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("DNS name", text)
+        self.assertIn("Public Hostname: fass.de", text)
+        self.assertNotIn("Public Hostname: bad/name", text)
+        row = self.plane.conn.execute(
+            "SELECT public_hostname FROM agent_remote_services WHERE name = ?",
+            ("hostname-validation",),
+        ).fetchone()
+        self.assertEqual(row["public_hostname"], "fass.de")
+
     def test_question_help_explains_name_based_create_and_edit(self):
         text = context_help(["set", "remote-service"], "client")
         self.assertIn("A new name creates a Remote Service", text)

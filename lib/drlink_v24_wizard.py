@@ -1894,6 +1894,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             else {}
         ),
     )
+    hostname_prompted = bool(existing)
     try:
         while True:
             session.inline.clear()
@@ -1937,17 +1938,39 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                             "SELECT name FROM agent_object_catalog WHERE kind = 'service-object'")),
                     plane=plane,
                 )
-            hostname = _ask_text(
-                io,
-                "Public hostname (optional; enter none to clear)",
-                default=(
-                    session.draft.get("public_hostname")
-                    if "public_hostname" in session.draft
-                    else session.before.get("Public Hostname", "-")
-                ),
-                help_text="FQDN only. Configure its DNS and TLS certificate to reach this Server endpoint.",
-            )
-            hostname = "" if hostname.strip().lower() in ("-", "none", "off", "clear") else hostname.strip()
+
+            stored_hostname = (existing["public_hostname"] if existing else None)
+
+            def validate_public_hostname(value):
+                token = str(value or "").strip()
+                if token.lower() in ("", "-", "none", "off", "clear"):
+                    return None
+                from frp_hostname import normalize_public_hostname_change
+                try:
+                    normalize_public_hostname_change(stored_hostname, token)
+                except (TypeError, ValueError) as exc:
+                    return str(exc)
+                return None
+
+            if hostname_prompted:
+                hostname = _ask_text(
+                    io,
+                    "Public hostname (optional; enter none to clear)",
+                    default=(
+                        session.draft.get("public_hostname")
+                        if "public_hostname" in session.draft
+                        else session.before.get("Public Hostname", "-")
+                    ),
+                    validate=validate_public_hostname,
+                    help_text="FQDN only. Configure its DNS and TLS certificate to reach this Server endpoint.",
+                ).strip()
+                if hostname.lower() in ("-", "none", "off", "clear"):
+                    hostname = ""
+                elif hostname:
+                    from frp_hostname import normalize_public_hostname_change
+                    hostname = normalize_public_hostname_change(stored_hostname, hostname) or ""
+            else:
+                hostname = str(session.draft.get("public_hostname") or "")
             enabled = _ask_yes_no(
                 io,
                 "Enabled",
@@ -1976,6 +1999,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 sys.stdout.write(_cancel_message())
                 return 0
             if action == "edit":
+                hostname_prompted = True
                 continue
             reachable = v24.detect_server_reachable(plane)
             result = _apply_inline_then(
