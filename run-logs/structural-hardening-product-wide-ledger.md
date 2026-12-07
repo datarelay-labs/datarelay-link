@@ -2584,3 +2584,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Ensure malformed DNS answer members cannot bypass CIMD address safety checks | OAuth CIMD SSRF / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Focused mixed-result regression PASS 1/1; valid candidates still undergo blocked-range checks and all-invalid answers fail closed; strict ratchet PASS S1-S5/S7=0, S6=304. | `bad0b3045434bb0b06b9919b3c6393271a4020cb` | 304 exact S6 IDs listed in phase 227; this ID and prior explicit dispositions are retained; other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 228 — retain the stock SQLite connection fallback
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve schema safety checks when sqlite3.Connection cannot carry a cache mark | AI job schema cache / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Stock connection regression PASS 1/1; three schema probes across three calls; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause cites exact behavior and test. | `82fb9f3da4abc5dc6aec6962acc078ade3aca24e` | 304 exact S6 IDs listed in phase 228; this ID and prior explicit dispositions are retained; all remaining S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
