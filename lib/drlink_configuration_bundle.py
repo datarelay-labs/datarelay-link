@@ -453,27 +453,28 @@ def _normalize_policy_rule_item(item: dict, family: str) -> dict:
     return out
 
 
-def _network_values_broaden(old_vals: list[str], new_vals: list[str]) -> bool:
-    """True when proposed network/host values enlarge effective coverage."""
+def _parse_network_value(value: str):
     import ipaddress
 
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def _network_values_broaden(old_vals: list[str], new_vals: list[str]) -> bool:
+    """True when proposed network/host values enlarge effective coverage."""
     old_set = set(old_vals)
     new_set = set(new_vals)
     added = new_set - old_set
     if not added:
         return False
-    old_nets = []
-    for v in old_vals:
-        try:
-            old_nets.append(ipaddress.ip_network(v, strict=False))
-        except ValueError:
-            continue
+    old_nets = [net for v in old_vals if (net := _parse_network_value(v)) is not None]
     if not old_nets:
         return True
     for v in added:
-        try:
-            net = ipaddress.ip_network(v, strict=False)
-        except ValueError:
+        net = _parse_network_value(v)
+        if net is None:
             return True
         # Broadens when new coverage is not contained in some prior network,
         # or when it properly contains a prior network (supernet expansion).
