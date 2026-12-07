@@ -66,7 +66,7 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._cimd_resolve_validated_ips:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Malformed resolver address entries are ignored while all valid candidates are still checked for blocked ranges; an all-invalid result fails closed. test_malformed_resolver_address_is_skipped_but_valid_candidate_is_kept covers mixed results.",
    "detail": "exception swallowed or reports success",
    "line": 4948,
    "rule": "S6",
