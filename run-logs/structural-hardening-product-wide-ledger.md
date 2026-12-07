@@ -1718,3 +1718,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Explain in the Agent Remote Services submenu that Create starts a new Agent-owned service and Manage applies to an existing service | CLI-DISC menu discovery / CLI-DISC-001 and CLI-DISC-003 | IMPLEMENTED; focused menu and REPL regressions PASS | RED: the new submenu test failed because Create and Manage rows had empty descriptions. GREEN: navigation descriptions distinguish the new-service Wizard from review/change of an existing service. `python3 tests/test-cli-navigation-consistency.py FrpctlMenuBehaviour.test_remote_services_menu_explains_create_and_manage_choices FrpctlMenuBehaviour.test_client_menu_uses_same_semantics` PASS 2/2; `git diff --check` PASS. | `987c340bcce1d203b23e522bb627ef0d2029fd52` | Exact-head checks were pending or skipped; none reported PASS. CLI-DISC-001..008 full inventory, Server/Agent live journeys and same-candidate acceptance remain open. |
+
+### Phase 121 — Remote Service inventory menu guidance
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| State that the Agent Remote Services List action shows configured services and activation status | CLI-DISC menu discovery / CLI-DISC-001 and CLI-DISC-003 | IMPLEMENTED; focused menu test PASS | RED: direct submenu render showed the List row had no description. GREEN: the navigation row states the inventory/status purpose and the focused submenu test asserts it. `python3 tests/test-cli-navigation-consistency.py FrpctlMenuBehaviour.test_remote_services_menu_explains_create_and_manage_choices` PASS 1/1; `git diff --check` PASS. | `7f660c8ba2fbce2d579d0a94606fe90f1633d673` | GitHub returned no checks for this exact pushed head at capture; no CI PASS. Full CLI-DISC-001..008 acceptance remains open. |
