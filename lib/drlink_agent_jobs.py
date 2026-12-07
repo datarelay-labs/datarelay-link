@@ -295,12 +295,21 @@ class JobSupervisor:
         if pgid:
             _signal_group(pgid, signal.SIGKILL)
         self._close_stdin(key)
-        proc = self._procs.pop(key, None)
+        proc = self._procs.get(key)
         if proc is not None:
             try:
                 proc.wait(timeout=2)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+            except subprocess.TimeoutExpired as exc:
+                raise JobError(
+                    "recovery_required",
+                    "Agent process exit could not be confirmed",
+                ) from exc
+            except OSError as exc:
+                raise JobError(
+                    "recovery_required",
+                    "Agent process state could not be confirmed",
+                ) from exc
+            self._procs.pop(key, None)
         meta.update(state=state, exit_status=exit_status, signal=sig, reason=reason,
                     finished_at=_now(), stdin_open=False)
         self._save(meta)

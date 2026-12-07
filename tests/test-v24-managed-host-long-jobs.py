@@ -192,6 +192,21 @@ class LongJobTests(unittest.TestCase):
                 self.sup.stop("j-signal-denied", "p1", grace_seconds=0)
         self.assertEqual(self.sup._load("j-signal-denied")["state"], "RUNNING")
 
+    def test_finalize_does_not_claim_terminal_state_when_process_reap_is_unconfirmed(self):
+        import subprocess
+        from unittest import mock
+
+        self.sup.start("j-reap-uncertain", "sleep 30", owner="p1", host_id="h1",
+                       execution_timeout=60)
+        proc = self.sup._procs["j-reap-uncertain"]
+        meta = self.sup._load("j-reap-uncertain")
+        with mock.patch.object(proc, "wait", side_effect=subprocess.TimeoutExpired("job", 2)):
+            with self.assertRaises(JobError) as ctx:
+                self.sup._finalize(meta, "STOPPED", reason="stop_requested")
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertEqual(self.sup._load("j-reap-uncertain")["state"], "RUNNING")
+        self.assertIn("j-reap-uncertain", self.sup._procs)
+
     def test_invalid_timeout_is_rejected(self):
         for bad in (0, -1, 61, "x", None):
             with self.assertRaises(JobError) as ctx:

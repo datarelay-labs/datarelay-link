@@ -16,24 +16,17 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_agent_jobs.py:JobSupervisor._finalize:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 302,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_agent_jobs.py:JobSupervisor._truncate_outputs:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 330,
+   "line": 339,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_agent_jobs.py:JobSupervisor.shutdown_children:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 547,
+   "line": 556,
    "rule": "S6",
    "step": "3"
   },
