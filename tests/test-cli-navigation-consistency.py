@@ -339,6 +339,29 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertIn("Create a new Agent-owned service", text)
         self.assertIn("Review or change an existing service", text)
 
+    def test_agent_and_system_menus_explain_lifecycle_and_diagnostic_actions(self):
+        agent = catalog.render_navigation_menu("client.agent")
+        system = catalog.render_navigation_menu("client.system")
+        for phrase in (
+            "Show Agent state and version",
+            "Pause the Agent runtime",
+            "Restore automatic startup and start the Agent",
+            "Restart the Agent runtime",
+            "Enable or disable Agent startup after the next boot",
+            "Pull the current Server Remote Service catalog",
+        ):
+            self.assertIn(phrase, agent)
+        for phrase in (
+            "Show overall product and connection state",
+            "Show the configured Server endpoint and connection details",
+            "Diagnose local configuration and service health",
+            "Collect diagnostic information for support",
+            "Show installed product and Relay Engine versions",
+            "Update Data Relay Link or Relay Engine",
+            "Remove Data Relay Link from this host",
+        ):
+            self.assertIn(phrase, system)
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
