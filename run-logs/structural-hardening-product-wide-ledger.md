@@ -2535,3 +2535,17 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve the backup failure while exposing failure to remove its activation checkpoint | ControlPlane checkpoint cleanup / S6 | IMPLEMENTED; focused regression PASS | RED: injected temp backup unlink `PermissionError` produced no log. GREEN: cleanup warning includes exception class and primary backup exception is re-raised; restore atomic-cutover suite PASS 14/14; strict ratchet PASS S1-S5/S7=0, S6=305 after pruning; `git diff --check` PASS. | `fba182c2024b954bbc13268f883c933afd0e016e` | 305 exact S6 IDs listed in phase 220; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
+
+
+### Phase 221 — retain three tested missing-file control-flow exceptions
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Document narrow FileNotFoundError branches without hiding distinct filesystem failures | MCP server-local atomic writes / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (3 IDs; not deleted) | Local executor suite PASS 10/10 covers creation, replacement and safety denial; strict ratchet PASS S1-S5/S7=0, S6=305. Baseline causes now state the exact missing-file condition, propagation behavior and test names. | evidence-only commit pending | 305 exact S6 IDs listed in phase 221; the 3 retained IDs have explicit rationales; all remaining S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 221 — retain three tested missing-file control-flow exceptions
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Document narrow FileNotFoundError branches without hiding distinct filesystem failures | MCP server-local atomic writes / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (3 IDs; not deleted) | Local executor suite PASS 10/10 covers creation, replacement and safety denial; strict ratchet PASS S1-S5/S7=0, S6=305. Baseline causes state the exact condition, propagation behavior and test names. | `40319fd327333203978aa4d17a07dfb84ab90028` | 305 exact S6 IDs listed in phase 221; the 3 retained IDs have explicit rationales; all remaining S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
