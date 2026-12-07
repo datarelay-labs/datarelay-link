@@ -1,0 +1,561 @@
+{
+  "candidate_sha": "00d1e2385079a9476e11a6d52d16cc6fe4ea868c",
+  "evidence": [
+    {
+      "path": "run-logs/structural-hardening-20261203.md",
+      "sha256": "b54924ff2082d90130a429ab3a99f518285c32be7c39d1bf41c4823ae55495f5",
+      "size": 23353
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-f012-powershell-vectors-20261205.log",
+      "sha256": "10c2702e4c7b1421ab118499f6c16e011dc0c0fa7037e96e9bdae5a991d53a62",
+      "size": 2220
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-hsi-soak-9059.json",
+      "sha256": "607a5956a570d631b52a4a36769a3f880d66dc0c4e3f050751c5d7cce02d6faf",
+      "size": 920
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-hsi-soak-invalid-attempt-9059.json",
+      "sha256": "dc8b7cb37af39576bbd9e9e3e7ed9a5e5d1da771d5afe3835dde4562aac0a5dc",
+      "size": 280
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-ledger.md",
+      "sha256": "6568ec46b87cc621cb99271acbc578817e8c0d8d611ee967acd7f01a80ec0b79",
+      "size": 465763
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-1.md",
+      "sha256": "03865169ee07064f6af180a59b3d3b3ae609bb1f348b909042702a4506150926",
+      "size": 2872
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-10-20261205.md",
+      "sha256": "8fd0ff9d8e3315a67cc1e4d916a2b25bb5f66e74f4f87fb6b4f7c66c7a25e9fb",
+      "size": 4181
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-100-20261206.md",
+      "sha256": "35faeddc54ad4168c52733427f28f8f6ef2440b23e5d04f915882442261ef02f",
+      "size": 3503
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-101-20261206.md",
+      "sha256": "be4ef4624552ad2368e812326a8d1b768a03c527aeba9bcc23df64f86e56aa00",
+      "size": 4187
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-102-20261206.md",
+      "sha256": "a720786d2f5ac31c3faaa005a164acde271e3a059a2856a85a65debe5f1e71b6",
+      "size": 2595
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-103-20261206.md",
+      "sha256": "3c37cb9a7a02f290f02cba6ea94df0a074c64831533270e56ccb3d6e065a27dc",
+      "size": 3235
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-104-20261206.md",
+      "sha256": "d38c162fa655e906a6433f174cff4b4c66897763666f901a92b7fd6556d55bf9",
+      "size": 3033
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-105-20261206.md",
+      "sha256": "a13f66bf3bbabc956ef6360f452f9a99773816802524f871a40bcffed0c24ace",
+      "size": 2895
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-106-20261206.md",
+      "sha256": "132e2ed11160a58630e522b565bdbfa163b40f828c152cc33713674dcedeadd9",
+      "size": 3246
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-107-20261206.md",
+      "sha256": "3767016fd0adc7a7453e12955456690ebf4939dc9cb844ee3185e09bd10746b2",
+      "size": 2731
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-108-20261206.md",
+      "sha256": "0614bd8a3408b286fda7e17c40568d07271355f624e50d08e6848fc922be2f6c",
+      "size": 3020
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-109-20261206.md",
+      "sha256": "e4679412b34c86bcf161649165a71d5bb0b3a89a5a6b06508080d6252344f1a0",
+      "size": 2200
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-11-20261205.md",
+      "sha256": "27ca868a79b0135785da77c547e5957657bca583233995451e3dd774d70f9c45",
+      "size": 3908
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-110-20261206.md",
+      "sha256": "7bad4be972b4f8813267a0288214769a3e820e9cce0e9d03f1d1cdb9433c143b",
+      "size": 2675
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-111-20261206.md",
+      "sha256": "63ca7c585fc7c734edb3b32a9cd332f7f62aa1b54833280bca5a829819aff269",
+      "size": 2635
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-112-20261206.md",
+      "sha256": "4071366a75fc85462414b2a87d6b7513362d3c78ab687a7beeff91d4a8423788",
+      "size": 2520
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-113-20261206.md",
+      "sha256": "f53792f2bc3fa13f24cc47e93c421ced34363162a90a8c427d7354e673ea5d6f",
+      "size": 3380
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-114-20261206.md",
+      "sha256": "1581e1bfc6b03ad22c13877699de53c74e9a226a7871baca859dadf2cad6e26e",
+      "size": 3685
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-115-20261207.md",
+      "sha256": "3971aae64db8828c857c553447280867858a7d164b36f3a2b603b71cfcbb24f2",
+      "size": 7174
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-116-20261207.md",
+      "sha256": "0ba1ad66e385af00533f864a91a988128d9fb724afabeaa1f89eb9504a48b90e",
+      "size": 4252
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-12-20261205.md",
+      "sha256": "65a9cf13edcf41da63927d3bd617cd66f80dca8ec66f53fc2a8798005e9642ee",
+      "size": 3587
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-13-20261205.md",
+      "sha256": "edbe883b3003c71bd06127657ec9a63d7d705525f850d089a1ffedd3597c8754",
+      "size": 2612
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-14-20261205.md",
+      "sha256": "8c938c53cd01ba2cd20e0b1c80757edaa5833ca76b16c1c7f29bfbd9ac0fdb79",
+      "size": 3966
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-15-20261205.md",
+      "sha256": "3e1081ca9c59183e6bdf716eaf533feccabdbb33a5ea4555a39a57baba471304",
+      "size": 9174
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-16-20261205.md",
+      "sha256": "4903246cd98cc79eded6a90ab1ac178c8562458f24fde4b6b547e17b4455892b",
+      "size": 4667
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-17-20261205.md",
+      "sha256": "b1fad11012e982464cd2e8552dfe38371dfb8a4e50599b60d0ffe0c27a279f06",
+      "size": 8981
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-18-20261205.md",
+      "sha256": "709089128346b2dda0aa66cb8e38c2bd19cc524551eb138cdda0ed45298a46db",
+      "size": 17244
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-19-20261205.md",
+      "sha256": "b943e4d3fd7d337bd6fb69c70030eb43caa8604b6a66034ccb9b9a9b8869fe4d",
+      "size": 23062
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-2.md",
+      "sha256": "117154c76560a13bac8cae4f9e787021fe4dc1dc214415cdce39023c5fa63786",
+      "size": 3011
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-20-20261205.md",
+      "sha256": "daa7947d4af49f31a05c15c0b68240a1c81ed9a3ab0bae0d606ca18411089f5a",
+      "size": 5529
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-21-20261205.md",
+      "sha256": "401131e068302eb41e79c872c2f6357312d6ee808d1912e7ea500f3560286d44",
+      "size": 6639
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-22-20261205.md",
+      "sha256": "34e0d669097467b999840b189b36c559903948caccb9a287a4540e113987f42d",
+      "size": 5431
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-23-20261205.md",
+      "sha256": "f80b2841cae021315e7fcc1e0dd0ddab8c1f9a7be3db422ad46dcae11676da4b",
+      "size": 4101
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-24-20261205.md",
+      "sha256": "fe0b320425d9a1a52ac26d528bca00496ecd937d537339256b1fe0a6b4862506",
+      "size": 5568
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-25-20261205.md",
+      "sha256": "d26bc0b35e289012830e3ce973f46aa47655dafe10ed203a8be4dd29bff47344",
+      "size": 3183
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-26-20261205.md",
+      "sha256": "52337015afd699b63726a04e219884da958978a1d2a942eb20cd5df62eea459e",
+      "size": 3264
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-27-20261205.md",
+      "sha256": "9bd7f426866a3fe2d01d5d31345fec1742a9c50051a3309e437b72af904a451b",
+      "size": 3056
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-28-20261205.md",
+      "sha256": "a725bf6b5dd8444526c824112c43c13bfd2b203103b680e3d30c7eef59efc801",
+      "size": 6763
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-29-20261205.md",
+      "sha256": "ec68d1e2f0f132c8323c9bf88882179e4ba97121877202056fd72adae9362e5f",
+      "size": 2667
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-3.md",
+      "sha256": "dd2077dac4bc8c5059e6e61cedbe0a3066322f51ff0a1c2894dd7403af831239",
+      "size": 5732
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-30-20261205.md",
+      "sha256": "fd953216d3827871dfc8a0b45f8c3ff339e2bb16cea346386ee503420d3507f2",
+      "size": 5957
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-31-20261205.md",
+      "sha256": "a409bd6a4092a6cd4401dd3bf2709ab23171ec024d2f944326b833b261c32ccc",
+      "size": 2245
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-32-20261205.md",
+      "sha256": "616c5b360fa6040d88311c24de11523db931dcfd26835ac726d18b0c9cc3fd4c",
+      "size": 1793
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-33-20261205.md",
+      "sha256": "640abfaad8a242e966d74fc418863faf6f9c45fb2eb091e298fca66b1a022fef",
+      "size": 2770
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-34-20261205.md",
+      "sha256": "951e4536fc987e142748fd3781eb00a0bbda1372c50633d7cb97dcda037a2440",
+      "size": 3918
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-35-20261205.md",
+      "sha256": "5a5255a21e541652286d7b9ab2b1ee3b1b2c8722d8135cf829570439c66aa1a0",
+      "size": 2770
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-4.md",
+      "sha256": "ecda748e62b84f83c913e07290b185f6c14f1fa36b69611d04bcbbd58bad561d",
+      "size": 4579
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-46-20261205.md",
+      "sha256": "02be570ab8372df4a5705c079e512b2b8db470f3b2879871f8afd2d63c3da46d",
+      "size": 2694
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-47-20261205.md",
+      "sha256": "df3329e16a83c13ca3167f9a36a9bb3c02ef437a32f02be4ce03653d471b2c7f",
+      "size": 3448
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-48-20261206.md",
+      "sha256": "4da95981dbaf9e00594a2f4ec6344185f3dc0446d41dbd345774b2754ea96439",
+      "size": 3015
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-49-20261206.md",
+      "sha256": "a2ad41eaa80d6fc76e6a5fb50b77564b205cb621add835ac34ae8f87f5bed9b1",
+      "size": 2575
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-5.md",
+      "sha256": "adaac9d2ccd8a53ffe619e5bd24235ae05682acacbd9bc6a994206e2cb6a1dba",
+      "size": 7520
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-50-20261206.md",
+      "sha256": "a686fb83ddc33954ddbb2b3be1ea00ab74130634b040da0bc03c6093664bcc11",
+      "size": 2703
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-51-20261206.md",
+      "sha256": "ff9aad43756113fe19ff157a16eb4e0ced59d241f8c027b458265346be88fd50",
+      "size": 2675
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-52-20261206.md",
+      "sha256": "5c9e99b0f2934206d42be2cdf83987bbaae06b5ff81eb46ef4e1123e64e61cb6",
+      "size": 2701
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-53-20261206.md",
+      "sha256": "ca25ade3309a478af00d65bbda30714efad1dd00f9bcceed7cab1075b15a6c62",
+      "size": 2835
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-54-20261206.md",
+      "sha256": "e1c2f314df3fe5e1c47d8cb86bdc0ce4b58bc95524640a75b809147c7ec38b38",
+      "size": 3487
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-55-20261206.md",
+      "sha256": "7a7e7a19dbfc20afe5b88d159ab345af1100044dd47f39c318b0c371cf2f9ae1",
+      "size": 4799
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-56-20261206.md",
+      "sha256": "4bab678ce3bb7e4be9c3d652402b6756131460fa51b6e38c478b0d17a92910da",
+      "size": 5761
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-57-20261206.md",
+      "sha256": "bc07ef46e894b71fb11485f46548868a966508958e2aa5f927073b97ffdf2453",
+      "size": 3055
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-58-20261206.md",
+      "sha256": "b65f17a622855da17ab4cf6083e1aed57b477b168ecc84639b895f544c2fd2fd",
+      "size": 2942
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-59-20261206.md",
+      "sha256": "7c268b54872d16395ec112aa0c9470d57c1a1a62a345b27826996bb156e0b4be",
+      "size": 2867
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-6-continuation-20261205.md",
+      "sha256": "610d89bb7da5f4dc4672114a50bdf173b5162711a5c5cc6577acca8493b3980d",
+      "size": 4327
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-60-20261206.md",
+      "sha256": "b1a303b150969766f13ef794b32745993291f2146b1088dc7489355db7ac0c91",
+      "size": 4239
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-61-20261206.md",
+      "sha256": "a409e1c6b1082ebb0f8a6a662c5b31227ad96f95b5f2413d5f265f3187bdec53",
+      "size": 3350
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-62-20261206.md",
+      "sha256": "feb6f8f588fca49c76376fc037ac8f213b95f88ca967457e2364b0f01af5d1be",
+      "size": 2686
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-63-20261206.md",
+      "sha256": "068b0eb1348affaf8937e48235fe09f4328ed1acb1bc7fa868bf9888fc756a8b",
+      "size": 3107
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-64-20261206.md",
+      "sha256": "f3beafbcdd7da0b42a3d4d0d5cc55465c2d88cd6fe4b0802ddf8d67868e93d41",
+      "size": 3851
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-65-20261206.md",
+      "sha256": "0c84c6fc3fd8cd8d112ff3f486761a7340da0f4dbb9e2607b6062d047ff5fa66",
+      "size": 2920
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-66-20261206.md",
+      "sha256": "16f7c544a5eef5a78ea21a396a727a6c7e4148b503a02c4a57dc5e31f334babc",
+      "size": 2287
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-67-20261206.md",
+      "sha256": "6fbcb82c1ea15889d37c8eaf88d44de1633019bd016bf8edb1b82e0e679a9911",
+      "size": 2770
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-68-20261206.md",
+      "sha256": "61333ede3e1f52486bf648753426639e8528790cf057db896d15f8daffb728a7",
+      "size": 2471
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-69-20261206.md",
+      "sha256": "5295ff74532c1d7aa7ea965524e09b30d6a8287b47934e3b870b2d43e9917827",
+      "size": 1968
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-7-20261205.md",
+      "sha256": "d44a992cc6d5bf3a06ff6d7e9100563d167b12dc9a63a25ad0383ed18dd9836c",
+      "size": 4881
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-70-20261206.md",
+      "sha256": "3eb344bf81f5b4d8d6ac38747b3fe81ec35c2eaa96fe6ff3eb1dc4d755c69a6b",
+      "size": 2744
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-71-20261206.md",
+      "sha256": "47087ccccc8803469b564d714c343e7c583b90c06e3422f969433d40fa443655",
+      "size": 2115
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-72-20261206.md",
+      "sha256": "84ec7a2ce8616427134e168643f2fe01fdbb1175806c27054ce74785a9224fa5",
+      "size": 1902
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-73-20261206.md",
+      "sha256": "baee36344379cde604ee2789b1b2f0a565f14ca3eb00c3ba2f37e2cfe0cf0274",
+      "size": 3160
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-74-20261206.md",
+      "sha256": "db682894a29b8db3efd201e7c425f9838626ea33a9c6170e55ef2cc0f6c63edc",
+      "size": 3829
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-75-20261206.md",
+      "sha256": "7722e09b2db4cd15340de22c3c068bcdff789b9fec60386f776df49a1005e820",
+      "size": 3792
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-76-20261206.md",
+      "sha256": "077329094ceb81b6504cbc4a1d2750f91212eda3487fc9c3a995cee86093afc1",
+      "size": 2958
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-77-20261206.md",
+      "sha256": "8af994773990c1851118bb05274a8f9a53eaf72cafc89dee03dc5d109c955a35",
+      "size": 4137
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-78-20261206.md",
+      "sha256": "3a975345dae4172e3fbc7ed4ba1b8f34cc5cffdfebc65bab6ef9fb7544cce5e8",
+      "size": 4006
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-79-20261206.md",
+      "sha256": "248737392ba1e67388163fb5c53e4085f903ded77df3fa8b7276c1fe9ceebf59",
+      "size": 3522
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-8-20261205.md",
+      "sha256": "b36441d74e7e59664a6cc11b0b76be5f58bf05fafbeff3fce36ca758c860ffa5",
+      "size": 3193
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-80-20261206.md",
+      "sha256": "a468520a83e2e527d812906dde5ae4a9128d98497b1456c9cf2e2617218223bc",
+      "size": 7501
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-81-20261206.md",
+      "sha256": "d03401743f00e20769bda1ed5270a8fd8ae28445da525cfadcd32e02bac7ca3b",
+      "size": 4950
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-82-20261206.md",
+      "sha256": "cd84f61039b1e22189773e0aafa725df066e60edefdc260e609af340bc2c07c0",
+      "size": 5329
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-83-20261206.md",
+      "sha256": "bf5c61ba2ee8e0aa62b55fa87bdc8ca3c18fb6c13f2e980e42e0391c39c8b884",
+      "size": 3190
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-84-20261206.md",
+      "sha256": "ce3b29d03281e42e1db3e060b981dc953c5c8ec96bb21a6dbebec9be33cdeb70",
+      "size": 7518
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-85-20261206.md",
+      "sha256": "cd72236631a85345ea80d4ea339ae7ea13de75bcab1eb68481cd35aeaa91d477",
+      "size": 7915
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-86-20261206.md",
+      "sha256": "3813756b7b2a043f05a589fe6d4e59c4e78b258921071cf85ab418212b8ee7de",
+      "size": 4482
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-87-20261206.md",
+      "sha256": "7e0b7456f0745ca39a43419db517fa2289d6f7a1f64ddacab664a607bd829c85",
+      "size": 6111
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-88-20261206.md",
+      "sha256": "6ee886f8c3f03af2c7db0565dc2e1a6a8b92941a34152f262a761011447f76c3",
+      "size": 2987
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-89-20261206.md",
+      "sha256": "2595d970d1218dc1f8ac9d51af4d26bbf73bed476f54de8d745b232eecd9641a",
+      "size": 2937
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-9-20261205.md",
+      "sha256": "72f4fb405cf4cbe1497fc39b60294879be6ce1ee7d857d75be999ad0afa27b42",
+      "size": 4152
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-90-20261206.md",
+      "sha256": "5f0a77c23d4c00a4e6d0153adcb0f15bed7329173c65f078f103b308580f594b",
+      "size": 6649
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-91-20261206.md",
+      "sha256": "3c75a3dcb6ac74077953c9dde1dcaef1f07eb83a7e8ac25b4048186c903d1247",
+      "size": 1450
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-92-20261206.md",
+      "sha256": "c26713cd5c68715e2f861b7461ad896c19da71bf51c20f4b1fb6c6e73f5bf917",
+      "size": 2610
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-93-20261206.md",
+      "sha256": "ac4729af896f09696bc82a886a4ff717474dd36015fb1650d6eec27ac5b2bd74",
+      "size": 1949
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-94-20261206.md",
+      "sha256": "9ab5d5711b45aa5e07785d5dca8fd9b40038fc8416a733189116e7495ea6fa83",
+      "size": 2063
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-95-20261206.md",
+      "sha256": "a52d57b8f2378a3953ac670ebc714c82cbe2c9fb6d435299808f52b91a196404",
+      "size": 1928
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-96-20261206.md",
+      "sha256": "6b33ac2bd236d84ff76e1f4d2337d78859be5ef2f3f7e30e5d9b02dbb9afcc78",
+      "size": 1759
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-97-20261206.md",
+      "sha256": "dc827a44bb2705231803d0f915eed19e4227861f1a2d087855a04afbe5c2a2e7",
+      "size": 1705
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-98-20261206.md",
+      "sha256": "db9754df9647638f87b0b02ee535a67d8906da077e88bf2d39a589ac33784b81",
+      "size": 2380
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-99-20261206.md",
+      "sha256": "89c1d719cff851ff53456508048361bd929c3cd46ee76fe211b56f96f7c078ec",
+      "size": 3554
+    }
+  ],
+  "schema": 1
+}
