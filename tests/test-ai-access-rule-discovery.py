@@ -70,6 +70,19 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "ok")
 
+    def test_reserved_global_tokens_cannot_be_reinterpreted_as_rule_names(self):
+        for resource in ("remote-access", "internet-access", "ai-access"):
+            with self.subTest(resource=resource):
+                for toggle in ("enabled", "disabled"):
+                    global_result = match(["set", resource, toggle], "server")
+                    self.assertEqual(global_result["status"], "ok", global_result)
+                    reserved_as_rule = match(
+                        ["set", resource, toggle, "source", "identity",
+                         "destination", "service", "permission", "read-only", "enabled"],
+                        "server",
+                    )
+                    self.assertEqual(reserved_as_rule["status"], "error", reserved_as_rule)
+
     def test_agent_tab_finds_role_valid_child_below_server_only_parent(self):
         candidates = completion_candidates(
             "system diff ", "client", [], {}, [], trailing=True
