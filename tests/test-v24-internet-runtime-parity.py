@@ -233,6 +233,12 @@ class InternetRuntimeParityTests(unittest.TestCase):
                 is_ip_literal=True, candidate_ip=PUBLIC_A,
             ))
 
+    def test_corrupt_stored_network_value_never_matches_ip(self):
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-a-network"]):
+            self.assertFalse(self.plane._object_matches_ip(
+                {"type": "network", "id": "corrupt-network"}, PUBLIC_A, role="internet"
+            ))
+
     def test_04_cidr_via_hostname_allow(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
         decision = RP.authorize_internet(

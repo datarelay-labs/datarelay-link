@@ -87,7 +87,7 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_ip:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Malformed persisted network selector values are ignored and cannot match/authorize an IP; valid CIDR behavior remains covered by Internet Runtime Parity. test_corrupt_stored_network_value_never_matches_ip proves invalid-network input fails closed.",
    "detail": "exception swallowed or reports success",
    "line": 3847,
    "rule": "S6",
