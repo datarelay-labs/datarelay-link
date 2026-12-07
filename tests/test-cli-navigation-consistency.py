@@ -164,6 +164,22 @@ class NavigationSemantics(unittest.TestCase):
         self.assertNotIn("Back/Cancel", sub)
 
 
+class PublicCommandInventory(unittest.TestCase):
+    def test_help_commands_matches_role_and_hidden_catalog_inventory(self):
+        for role in ("server", "client"):
+            text = catalog.commands_help(role)
+            for row in catalog.COMMANDS:
+                usage = catalog.usage_line(row)
+                with self.subTest(role=role, path=row["path"]):
+                    allowed = catalog.role_allows(row["roles"], role)
+                    advertised = usage in text
+                    self.assertEqual(
+                        advertised,
+                        allowed and not row.get("hidden"),
+                        "role-visible help mismatch for %s: %s" % (role, usage),
+                    )
+
+
 class WizardSemantics(unittest.TestCase):
     def _io(self, answers):
         out = []
