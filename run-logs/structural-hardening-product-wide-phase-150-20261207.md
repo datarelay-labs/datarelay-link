@@ -7,7 +7,8 @@
 - **Structural fix:** Migrated the remaining generic requirements into `docs/E2E_EXECUTION_PROCEDURE.md` and the canonical Full User E2E contract; updated `AGENTS.md` and all documentation guards. Deleted the Codex-specific validator and protocol. Canonical 116-ID scenario outcomes and `scripts/check-pre-release-exhaustive-gates.py` continue to require distinct actual AI/MCP evidence where applicable and allow O-013/O-014 direct-only treatment.
 - **GREEN:** `python3 tests/test-e2e-owner-preflight-procedure.py` PASS 20/20; focused `tests/test-pre-release-exhaustive-gates.py` direct Bundle/no-mirror, rejecting mirror requirement on direct-only, and required AI/MCP evidence cases PASS 3/3; `git diff --check` PASS. Active source/docs contain no caller references; negative assertions in the regression confirm the retired files stay absent.
 - Product checksum and release artifact refresh is deferred to the integrated freeze per Issue #45 execution method. Historical receipts remain untouched.
-- Source/test commit and exact-head GitHub CI lookup: pending.
+- Source/test commit: `8d482beec135c613657892a041b92d95918fc3a8`.
+- PR #339 head verified at the source SHA. Exact-head combined status returned `statuses=[]`; push workflow lookup returned `workflow_runs=[]`. No CI PASS is claimed.
 
 ## Exact residual IDs
 
