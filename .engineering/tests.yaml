@@ -196,7 +196,7 @@ scenarios:
     invariants:
       - "FULL_USER_E2E PASS1 and PASS2 both passed on the exact release HEAD"
       - "all participating installed Server/Agent runtimes match the pinned product source HEAD"
-      - "no mandatory scenario, public command, or required AI-assisted mirror is unexercised"
+      - "no mandatory scenario, public command, or required retained AI/MCP evidence is unexercised"
       - "persona-led public UX is primary evidence; wrapper/harness output is supplemental only"
       - "TTY-dependent persona coverage is complete and tooling blockers are zero"
       - "scenario/finding summaries are derived from retained ledgers and match the release JSON and final GitHub report"

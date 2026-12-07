@@ -246,6 +246,13 @@ class E2EProcedureGuard(unittest.TestCase):
 
 
 class RetainedAiMcpEvidenceContractTests(unittest.TestCase):
+    def test_engineering_test_profile_uses_retained_ai_mcp_contract(self):
+        tests_profile = (ROOT / ".engineering" / "tests.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("required retained AI/MCP evidence", tests_profile)
+        self.assertNotIn("required AI-assisted mirror", tests_profile)
+
     def test_generic_procedure_and_canonical_contract_scope_real_retained_ai_mcp(self):
         procedure = PROCEDURE.read_text(encoding="utf-8")
         canonical = CANONICAL.read_text(encoding="utf-8")
