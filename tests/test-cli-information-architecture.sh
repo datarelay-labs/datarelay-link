@@ -62,6 +62,14 @@ assert g._role_parts("dual") == (False, False)
 PY
 pass REJECT_UNSUPPORTED_COMBINED_ROLE
 
+# Public reference must match the enforced single-role installation contract.
+if grep -q 'A dual-role host exposes' "$ROOT/docs/CLI_REFERENCE.md"; then
+  fail "CLI_REFERENCE_MUST_NOT_DOCUMENT_UNSUPPORTED_DUAL_ROLE"
+fi
+grep -q 'A host supports one installed role: Server or Agent' "$ROOT/docs/CLI_REFERENCE.md" ||
+  fail "CLI_REFERENCE_MUST_EXPLAIN_SINGLE_ROLE_BOUNDARY"
+pass CLI_REFERENCE_SINGLE_ROLE_CONTRACT
+
 # --- ROOT ? / help domain-oriented ---
 QMARK="$(python3 - <<'PY'
 import frp_ctl_grammar as g
