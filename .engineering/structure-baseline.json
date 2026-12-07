@@ -94,7 +94,7 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._replace_addresses:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Malformed Agent-reported addresses are ignored and never persisted; this preserves other valid members of the same snapshot. test_invalid_reported_endpoint_address_is_not_persisted proves the invalid value is absent from endpoint_addresses.",
    "detail": "exception swallowed or reports success",
    "line": 2617,
    "rule": "S6",

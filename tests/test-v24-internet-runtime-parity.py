@@ -239,6 +239,16 @@ class InternetRuntimeParityTests(unittest.TestCase):
                 {"type": "network", "id": "corrupt-network"}, PUBLIC_A, role="internet"
             ))
 
+    def test_invalid_reported_endpoint_address_is_not_persisted(self):
+        object_id = "corrupt-endpoint-address-fixture"
+        self.plane._replace_addresses(
+            object_id, [{"address": "not-an-ip", "active": True}], "2026-12-07T00:00:00Z"
+        )
+        rows = self.plane.conn.execute(
+            "SELECT address FROM endpoint_addresses WHERE endpoint_object_id = ?", (object_id,)
+        ).fetchall()
+        self.assertEqual(rows, [])
+
     def test_04_cidr_via_hostname_allow(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
         decision = RP.authorize_internet(
