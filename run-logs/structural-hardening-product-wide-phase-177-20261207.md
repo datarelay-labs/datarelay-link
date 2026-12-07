@@ -18,7 +18,7 @@
 - `bash tests/test-cli-information-architecture.sh`: PASS.
 - `git diff --check`: PASS.
 
-No full regression, exhaustive audit, artifact refresh, E2E, live host, or deployment action was performed in DEV. Exact-SHA GitHub CI is pending after push.
+No full regression, exhaustive audit, artifact refresh, E2E, live host, or deployment action was performed in DEV. At exact `e4e92f268c143db32d9d88dbba1be1db747c307f`, combined status and workflow-run queries for both `pull_request` and `push` returned empty; CI is NOT_REPORTED, not PASS. PR coordination comment `7478447547`.
 
 ## Exact residuals
 
