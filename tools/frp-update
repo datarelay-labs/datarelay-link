@@ -104,6 +104,11 @@ HAS_CLIENT=0
 PREVIOUS_FRPC_VERSION="unknown"
 
 cleanup() {
+  if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_FD:-}" ]]; then
+    flock -u "$FRP_UPDATE_HOST_ROLE_LOCK_FD" 2>/dev/null || true
+    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>&- 2>/dev/null || true
+    unset FRP_UPDATE_HOST_ROLE_LOCK_FD
+  fi
   if [[ -n "$TMPDIR" && -d "$TMPDIR" ]]; then
     rm -rf "$TMPDIR"
   fi
@@ -617,6 +622,25 @@ restart_frp_unit() {
 UPDATE_ROLE=server
 UPDATE_FAIL_CLASS=""
 TXN_OPERATION=frp-update
+# Acquire the same cross-role lock as installers and restore before role
+# detection. This closes the window where a concurrent install could change
+# the host identity after update precheck but before upgrade mutation.
+if command -v flock >/dev/null 2>&1 && \
+   [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+  _frp_update_host_role_lock="$(frp_host_role_lock_path)"
+  mkdir -p "$(dirname "$_frp_update_host_role_lock")"
+  if [[ -L "$_frp_update_host_role_lock" || \
+        ( -e "$_frp_update_host_role_lock" && ! -f "$_frp_update_host_role_lock" ) ]]; then
+    echo "ERROR: unsafe host role installation lock path." >&2
+    exit 1
+  fi
+  exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>>"$_frp_update_host_role_lock"
+  if ! flock -n "$FRP_UPDATE_HOST_ROLE_LOCK_FD"; then
+    echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
+    exit 1
+  fi
+  chmod 600 "$_frp_update_host_role_lock" 2>/dev/null || true
+fi
 precheck || exit 1
 # Role-correct transaction markers: client frpc update must not use server txn.
 if [[ "$UPDATE_ROLE" == "client" ]]; then
