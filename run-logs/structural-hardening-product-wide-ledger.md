@@ -2549,3 +2549,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Ensure corrupt persisted host/CIDR selector values cannot authorize an IP destination | Internet Access policy matching / intentional S6 disposition | RETAINED by evidence-backed fail-closed disposition (2 IDs; not deleted) | Focused test PASS 1/1 directly injects malformed stored host and network values and asserts no match; strict ratchet PASS S1-S5/S7=0, S6=305. Baseline entries now state separate narrow rationale and test evidence. | `c67db0ce04cd191a377b26f8181b4b38ee2dba4a` | 305 exact S6 IDs are listed in phase 222; these two are dispositioned, the other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 223 — make missing completion classifier dependency non-retryable
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Do not treat an unavailable management-sync classifier as proof that completion failure is transient | Agent completion retries / S6 | IMPLEMENTED; focused suite PASS | RED: S6 baseline flagged implicit no-op ImportError branch; injected missing-module regression verifies this case is non-retryable. GREEN: AI completion delivery suite PASS 10/10; strict ratchet PASS S1-S5/S7=0, S6=304 after pruning; `git diff --check` PASS. | `772cc6f6284ca60123033e0a8f83ac59a5f6869d` | 304 exact S6 IDs listed in phase 223; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
