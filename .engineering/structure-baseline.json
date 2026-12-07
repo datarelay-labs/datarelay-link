@@ -901,14 +901,7 @@
   "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 94,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/frp_bounded_server.py:BoundedThreadingMixIn.process_request:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 137,
+   "line": 134,
    "rule": "S6",
    "step": "3"
   },

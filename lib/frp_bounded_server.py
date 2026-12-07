@@ -89,10 +89,7 @@ class BoundedThreadingMixIn:
                     cb(request, client_address)
             except Exception as exc:
                 _LOG.warning("bounded server reject callback failed (%s)", type(exc).__name__)
-            try:
-                request.close()
-            except OSError:
-                pass
+            close_quietly(request)
             return
 
         def run():

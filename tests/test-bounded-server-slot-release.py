@@ -159,6 +159,30 @@ class BoundedServerSlotRelease(unittest.TestCase):
             BOUNDED.close_quietly(CloseFailureSocket())
         self.assertTrue(any("socket close failed" in line for line in logs.output))
 
+    def test_overload_rejection_reports_socket_close_failure_without_worker(self):
+        class FullServer(_Server):
+            max_concurrent = 0
+
+        class CloseFailureSocket:
+            closed = False
+
+            def settimeout(self, _timeout):
+                return None
+
+            def close(self):
+                self.closed = True
+                raise OSError("injected overloaded socket close failure")
+
+        server = FullServer()
+        request = CloseFailureSocket()
+        with mock.patch.object(BOUNDED.threading, "Thread") as thread:
+            with self.assertLogs("frp_bounded_server", level="WARNING") as logs:
+                server.process_request(request, ("127.0.0.1", 1234))
+        thread.assert_not_called()
+        self.assertTrue(request.closed)
+        self.assertEqual(server.served, [])
+        self.assertTrue(any("socket close failed" in line for line in logs.output))
+
     def test_capacity_restored_after_failed_thread_start(self):
         server = _Server()
         failing = _FailingThreads()
