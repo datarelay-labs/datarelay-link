@@ -2500,3 +2500,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve best-effort ControlPlane shutdown while surfacing SQLite connection close failures | ControlPlane cleanup / S6 | IMPLEMENTED; focused regression PASS | RED: injected `OperationalError` was silently discarded. GREEN: warning records exception class; restore/atomic-cutover tests PASS 13/13; strict ratchet PASS S1-S5/S7=0, S6=310 after pruning the fixed row; `git diff --check` PASS. | `703d4386c83c9c24274caac015579ecf23016c31` | 310 exact S6 IDs are listed in phase 215; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC and final-candidate gates remain open/partial. |
+
+
+### Phase 216 — reconcile analyzer test contract and Fast PR coverage
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Keep S6/v7 tests consistent with swallowed narrow failures and run focused residue/SQLite safety suites in Fast PR | Structural analyzer regression coverage / candidate gate | IMPLEMENTED; focused regressions PASS; broad gate reaches deferred artifact closure | RED: prior exact-head GitHub lint failed on stale `except ValueError: pass` expectation and Fast PR orphan audit named two suites. GREEN: analyzer PASS 16/16; residue PASS 2/2; pragma PASS 3/3; orphan inventory PASS (444+68). Captured full Fast PR ends at `DERIVED_BUNDLE_STALE`; NOT PASS, artifact refresh deferred to owner-directed frozen-candidate stage. | `a2806278b2f4e79ee2027ce2fdd64a9ca9f43b8a` | 310 S6 IDs listed in phase 216; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
