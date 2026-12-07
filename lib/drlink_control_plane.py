@@ -8091,7 +8091,10 @@ class ControlPlane:
                         if sep and key in allowed:
                             values[key.decode("ascii")] = value.decode("utf-8")
                     return values
-        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
+            LOG.warning(
+                "unable to inspect running Native MCP environment (%s)", type(exc).__name__
+            )
             pass
         return None
 
