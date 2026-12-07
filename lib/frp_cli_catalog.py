@@ -2301,8 +2301,8 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "client.services": (
-        ("client_svc_list", "List Remote Services", "", "command", "show remote-services"),
-        ("client_svc_add", "Create Remote Service", "", "workflow", "create_remote_service"),
+        ("client_svc_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
+        ("client_svc_add", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
         ("back", "Back", "", "back", None),
     ),
     "client.system": (
@@ -2322,8 +2322,8 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "client.system.updates": (
-        ("client_sys_update_product", "Update Data Relay Link", "", "command", "system update product"),
-        ("client_sys_update_engine", "Update Relay Engine", "", "command", "system update engine"),
+        ("client_sys_update_product", "Update Data Relay Link", "Download and install a verified Data Relay Link update.", "command", "system update product"),
+        ("client_sys_update_engine", "Update Relay Engine", "Download and install a verified Relay Engine update.", "command", "system update engine"),
         ("back", "Back", "", "back", None),
     ),
     "server": (
@@ -2398,10 +2398,10 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.clients": (
-        ("server_zt", "Connect a new host", "", "workflow", "create_zero_touch"),
-        ("server_clients_list", "List Managed Hosts", "", "command", "show managed-hosts"),
-        ("server_clients_manage", "View or manage a host", "", "command", "show managed-hosts"),
-        ("server_enrollments", "Enrollments", "", "submenu", "server.clients.enrollments"),
+        ("server_zt", "Connect a new host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
+        ("server_clients_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
+        ("server_clients_manage", "View or manage a host", "Inspect a host, its services and addresses, or start retirement.", "command", "show managed-hosts"),
+        ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.groups": (
@@ -2422,9 +2422,9 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.objects": (
-        ("server_obj_list", "Network Objects", "", "command", "show network-objects"),
-        ("server_obj_create", "Create Network Object", "", "command", "set network-object"),
-        ("server_og_list", "Network Groups", "", "command", "show network-groups"),
+        ("server_obj_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
+        ("server_obj_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_og_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
         ("back", "Back", "", "back", None),
     ),
     "server.remote": (
@@ -2449,8 +2449,8 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.ai.permissions": (
-        ("server_ai_perm", "Permission Objects", "", "command", "show permission-objects"),
-        ("server_ai_perm_groups", "Permission Groups", "", "command", "show permission-groups"),
+        ("server_ai_perm", "Permission Objects", "List named permission sets available to AI Access Rules.", "command", "show permission-objects"),
+        ("server_ai_perm_groups", "Permission Groups", "List groups of Permission Objects.", "command", "show permission-groups"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.enrollments": (
@@ -2462,7 +2462,7 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.services": (
-        ("server_svc_list", "List Managed Services", "", "command", "show managed-services"),
+        ("server_svc_list", "List Managed Services", "List Server port mappings with host, service, target and status.", "command", "show managed-services"),
         ("back", "Back", "", "back", None),
     ),
     "server.internet": (
@@ -2474,8 +2474,8 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.internet.tcp": (
-        ("server_egt_list", "Fixed TCP Service Objects", "", "command", "show service-objects"),
-        ("server_egt_create", "Create Fixed TCP Service Object", "", "command", "set service-object"),
+        ("server_egt_list", "Fixed TCP Service Objects", "List Service Objects that reserve a fixed TCP port.", "command", "show service-objects"),
+        ("server_egt_create", "Create Fixed TCP Service Object", "Define a named TCP port that Remote Services can publish.", "command", "set service-object"),
         ("back", "Back", "", "back", None),
     ),
     "server.system": (
@@ -2493,10 +2493,10 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "server.system.configuration": (
-        ("server_cfg_test", "Test Configuration", "", "command", "test configuration"),
-        ("server_cfg_diff", "Diff Configuration", "", "command", "system diff configuration"),
-        ("server_cfg_apply", "Apply Configuration", "", "command", "system apply configuration"),
-        ("server_cfg_export", "Export Configuration", "", "command", "system export configuration"),
+        ("server_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
+        ("server_cfg_diff", "Diff Configuration", "Compare a bundle with the current Server configuration.", "command", "system diff configuration"),
+        ("server_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
+        ("server_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.revisions": (
