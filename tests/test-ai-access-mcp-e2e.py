@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 import urllib.error
 import urllib.request
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_ai_agent import MAX_STDOUT_BYTES, AgentLoop, execute_local  # noqa: E402
+import drlink_ai_agent as ai_agent  # noqa: E402
 from drlink_control_cli import dispatch  # noqa: E402
 from drlink_control_plane import ControlPlane, ControlPlaneError, path_allowed  # noqa: E402
 from drlink_mcp_bridge import MCP_PROTOCOL_VERSION, MCPBridge, make_handler  # noqa: E402
@@ -63,6 +65,44 @@ def stop_endpoint_workers(stops, threads, *, join_timeout=15.0):
 
 
 class AgentWorkerShutdownTests(unittest.TestCase):
+    def test_agent_file_write_absence_checks_preserve_atomic_create_and_replace(self):
+        with tempfile.TemporaryDirectory(prefix="ai-file-write-") as root:
+            target = Path(root) / "note.txt"
+            patterns = [str(Path(root) / "*")]
+            ai_agent.write_file(str(target), b"first", patterns)
+            self.assertEqual(target.read_bytes(), b"first")
+            ai_agent.write_file(str(target), b"replacement", patterns)
+            self.assertEqual(target.read_bytes(), b"replacement")
+            self.assertFalse(list(Path(root).glob(".drlink-ai-*.tmp")))
+
+    def test_agent_file_write_fails_closed_if_target_appears_before_creation(self):
+        with tempfile.TemporaryDirectory(prefix="ai-file-race-") as root:
+            target = Path(root) / "note.txt"
+            patterns = [str(Path(root) / "*")]
+            real_stat = os.stat
+            target_stat_calls = 0
+
+            def appear_between_checks(path, *args, **kwargs):
+                nonlocal target_stat_calls
+                if path == target.name and kwargs.get("dir_fd") is not None:
+                    target_stat_calls += 1
+                    if target_stat_calls == 1:
+                        raise FileNotFoundError(path)
+                    if target_stat_calls == 2:
+                        fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                     0o600, dir_fd=kwargs["dir_fd"])
+                        try:
+                            os.write(fd, b"racer")
+                        finally:
+                            os.close(fd)
+                return real_stat(path, *args, **kwargs)
+
+            with mock.patch.object(ai_agent.os, "stat", side_effect=appear_between_checks):
+                with self.assertRaisesRegex(ControlPlaneError, "file appeared before creation"):
+                    ai_agent.write_file(str(target), b"agent", patterns)
+            self.assertEqual(target.read_bytes(), b"racer")
+            self.assertFalse(list(Path(root).glob(".drlink-ai-*.tmp")))
+
     def test_stop_waits_for_an_inflight_claim_request(self):
         """The stop event cannot cancel a urllib request already in flight."""
         stop = threading.Event()

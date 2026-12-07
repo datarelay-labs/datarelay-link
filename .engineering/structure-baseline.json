@@ -24,14 +24,14 @@
    "step": "3"
   },
   "S6:lib/drlink_ai_agent.py:write_file:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "FileNotFoundError in the second target stat confirms the target is still absent; if it appears, write_file denies the race and preserves the racer file. Covered by test_agent_file_write_fails_closed_if_target_appears_before_creation.",
    "detail": "exception swallowed or reports success",
    "line": 169,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_ai_agent.py:write_file:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "FileNotFoundError after os.replace means atomic publication already consumed the temp name; other unlink errors propagate. Covered by test_agent_file_write_absence_checks_preserve_atomic_create_and_replace, which checks final content and no temp residue.",
    "detail": "exception swallowed or reports success",
    "line": 177,
    "rule": "S6",
