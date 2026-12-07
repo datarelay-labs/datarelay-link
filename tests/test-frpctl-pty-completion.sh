@@ -26,6 +26,9 @@ fi
 printf 'STUB_FRPCTL'
 printf ' %q' "$@"
 printf '\n'
+if [[ "${1:-}" == set && "${2:-}" == ai-access && "${3:-}" == failed-rule ]]; then
+    exit 23
+fi
 exit 0
 EOF
 chmod 0755 "$WORKDIR/bin/frpctl"
@@ -311,6 +314,23 @@ refreshed_payload["inventory"]["ai-access-rules"] = list(payload["inventory"]["a
 Path(env["FRPCTL_STUB_PAYLOAD"]).write_text(
     json.dumps(refreshed_payload), encoding="utf-8"
 )
+# A failed mutation must leave the current completion snapshot intact even if
+# the backend's next inventory read would contain a newly added Rule.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access failed-rule source identity destination service permission read-only enabled\n")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "STUB_FRPCTL set ai-access failed-rule" not in observed or "exit code 23" not in observed:
+    raise SystemExit("failed mutation fixture did not return its failure status: " + observed)
+start = len(buf)
+os.write(master, b"set ai-access refreshed\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "refreshed-rule" in observed or "STUB_FRPCTL" in observed:
+    raise SystemExit("failed mutation refreshed the completion inventory: " + observed)
+
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
