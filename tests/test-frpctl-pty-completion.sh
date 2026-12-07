@@ -447,6 +447,63 @@ try:
 except ChildProcessError:
     pass
 
+# A genuinely empty first-run AI Access catalog must still teach that names
+# are free-form and that the two visible reserved words are global toggles.
+empty_payload = dict(payload)
+empty_payload["inventory"] = dict(payload["inventory"])
+empty_payload["inventory"]["ai-access-rules"] = []
+env["FRP_CTL_GRAMMAR_PAYLOAD"] = json.dumps(empty_payload)
+pid, master = pty.fork()
+if pid == 0:
+    os.chdir(root)
+    os.execve(
+        sys.executable,
+        [sys.executable, "-u", str(Path(root) / "lib" / "frp_ctl_repl.py")],
+        env,
+    )
+buf = b""
+deadline = time.time() + 8.0
+while time.time() < deadline:
+    read_some(0.25)
+    if b"drlink>" in buf or b"frpctl>" in buf:
+        break
+else:
+    raise SystemExit("Empty-catalog Server PTY prompt not seen: " + buf.decode("utf-8", "replace"))
+start = len(buf)
+os.write(master, b"set ai-access \t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in (
+    "<RULE>",
+    "Type a new Rule name to create",
+    "enabled",
+    "disabled",
+    "global enforcement",
+):
+    if expected.lower() not in observed.lower():
+        raise SystemExit("Empty AI Access catalog Tab missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("Empty AI Access catalog Tab dispatched a mutation")
+print("PTY_EMPTY_AI_ACCESS_RULE_DISCOVERY=PASS")
+try:
+    os.write(master, b"\x04")
+except OSError:
+    pass
+time.sleep(0.1)
+try:
+    os.kill(pid, signal.SIGTERM)
+except OSError:
+    pass
+time.sleep(0.1)
+try:
+    os.kill(pid, signal.SIGKILL)
+except OSError:
+    pass
+try:
+    os.waitpid(pid, os.WNOHANG)
+except ChildProcessError:
+    pass
+
 # Start a real Agent-role REPL: selecting an existing name edits it, while a
 # free-form name creates a Remote Service. Tab must explain both paths.
 payload.update(role="client", names=[], clients=[], services={},
