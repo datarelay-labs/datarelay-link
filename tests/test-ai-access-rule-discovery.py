@@ -121,6 +121,18 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                 self.assertIn("enabled and disabled", text)
                 self.assertIn("Rule names", text)
 
+    def test_unset_context_help_explains_rule_delete_vs_bulk_reset_impact(self):
+        for resource, impact in (
+            ("remote-access", "effective access becomes ALLOW"),
+            ("internet-access", "effective access becomes DENY ALL"),
+            ("ai-access", "effective access becomes DENY ALL"),
+        ):
+            with self.subTest(resource=resource):
+                text = context_help(["unset", resource], "server")
+                self.assertIn("Remove one", text)
+                self.assertIn(impact, text)
+                self.assertIn("confirmation", text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

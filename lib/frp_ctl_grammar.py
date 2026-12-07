@@ -1318,6 +1318,11 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
             rendered += "\n\nAdditional forms:\n" + "\n".join(
                 "  %s" % tok for tok in nxt
             )
+        if (len(probe) == 2 and probe[0] == "unset"
+                and probe[1] in ("remote-access", "internet-access", "ai-access")):
+            bulk = CATALOG.find(list(probe) + ["policy"])
+            if bulk is not None and CATALOG.role_allows(bulk["roles"], role):
+                rendered += "\n\nBulk reset impact and confirmation:\n" + CATALOG.command_help(bulk).rstrip()
         return rendered + "\n"
 
     # Managed Host retirement is the bare unset operation; after a Host is
