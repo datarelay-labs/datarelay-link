@@ -59,7 +59,7 @@
    "step": "3"
   },
   "S6:lib/drlink_control_db.py:ensure_ai_jobs_safety_schema_once:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Stock sqlite3.Connection cannot accept the cache attribute; AttributeError intentionally leaves the mark unset so schema safety checks repeat. test_a_connection_that_cannot_carry_a_mark_keeps_checking verifies three checks across three calls.",
    "detail": "exception swallowed or reports success",
    "line": 1033,
    "rule": "S6",
