@@ -1270,7 +1270,14 @@ frpctl_nav_workflow manage_host
     def test_remote_service_edit_keeps_disabled_default_until_review(self):
         import drlink_v24_wizard as wizard
         self.plane.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,updated_at) VALUES ('http','this-host','http',0,'2026-10-05T00:00:00Z')")
-        with patch.object(wizard, "_io"), patch.object(wizard, "_ask_text", return_value="this-host"), \
+        def answer_prompt(_io, prompt, **_kwargs):
+            if prompt.startswith("Destination"):
+                return "this-host"
+            if prompt.startswith("Public hostname"):
+                return "none"
+            raise AssertionError("unexpected wizard text prompt: %s" % prompt)
+
+        with patch.object(wizard, "_io"), patch.object(wizard, "_ask_text", side_effect=answer_prompt), \
                 patch.object(wizard, "_ask_choice", return_value="http"), \
                 patch.object(wizard, "_ask_yes_no", return_value=False) as enabled, \
                 patch.object(wizard, "_review_menu", return_value="cancel"), \
