@@ -8,7 +8,7 @@
 - **GREEN:** final `bash tests/test-frp-update.sh` PASS, including CASE L shared-lock exclusion, CASE K conflicting-role no-mutation, normal update/rollback cases, and final `UPDATE_REGRESSION_TESTS=PASS`. `bash tests/test-orphan-suite-coverage.sh` PASS (441 top-level + 68 Windows candidates). `bash -n tools/frp-update tests/test-frp-update.sh tests/run-fast-pr.sh` PASS; `git diff --check` PASS.
 - Registered the updater regression in Fast PR. Full Fast PR and exact-head GitHub CI were not run/waited during DEV per owner method.
 - No host, service, install, update, or live configuration was changed; fixtures and locks were disposable under the test temp directory.
-- Source/test commit: pending commit.
+- Source/test commit: `2b8adfb9` (`fix: serialize FRP updates with host role changes`).
 
 ## Exact residual IDs
 
