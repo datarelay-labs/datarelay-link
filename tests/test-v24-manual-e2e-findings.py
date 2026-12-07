@@ -172,6 +172,37 @@ class ShowAgentTests(unittest.TestCase):
 
 
 class DoctorPresentationTests(unittest.TestCase):
+    def test_unreadable_role_marker_fails_closed_without_exception(self):
+        tmp = tempfile.mkdtemp(prefix="drlink-doc-unreadable-role-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = Path(tmp)
+        (root / "etc/frp").mkdir(parents=True)
+        (root / "etc/frp/client-state.json").write_text(
+            '{"schema_version":1,"machine_id":"aabbccddeeff0011","services":{}}\n',
+            encoding="utf-8",
+        )
+        paths = doctor.Paths(str(root))
+        original_exists = doctor.Paths.exists
+        original_is_file = doctor.Paths.is_file
+
+        def deny_server_marker(instance, abs_path):
+            if abs_path == "/etc/drlink/config.json":
+                raise PermissionError(13, "Permission denied", abs_path)
+            return original_exists(instance, abs_path)
+
+        def deny_server_marker_file(instance, abs_path):
+            if abs_path == "/etc/drlink/config.json":
+                raise PermissionError(13, "Permission denied", abs_path)
+            return original_is_file(instance, abs_path)
+
+        with mock.patch.object(doctor.Paths, "exists", deny_server_marker), \
+                mock.patch.object(doctor.Paths, "is_file", deny_server_marker_file):
+            info = doctor.detect_role(paths)
+
+        self.assertEqual(info["role"], "unknown")
+        self.assertEqual(info["status"], doctor.FAIL)
+        self.assertIn("could not be read", info["reason"])
+
     def test_agent_host_terminology_in_detect_role(self):
         tmp = tempfile.mkdtemp(prefix="drlink-doc-")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)

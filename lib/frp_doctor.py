@@ -628,15 +628,24 @@ def detect_role(paths):
         '/etc/systemd/system/drlink-client.service',
         '/etc/drlink/allocator-ca.crt',
     ]
-    server_hits = [p for p in server_files if paths.exists(p)]
-    client_hits = [p for p in client_files if paths.exists(p)]
-    has_server_config = paths.is_file('/etc/drlink/config.json')
-    has_server_token = paths.is_file('/etc/frp/server_token')
-    has_registry = paths.is_file('/var/lib/drlink/registry.json')
-    has_control_db = paths.is_file('/var/lib/drlink/drlink.db')
-    has_client_state = paths.is_file('/etc/frp/client-state.json')
-    has_frpc_toml = paths.is_file('/etc/frp/frpc.toml')
-    has_client_identity = paths.is_file('/etc/frp/client-identity.key')
+    unreadable_markers = set()
+
+    def role_probe(method, abs_path):
+        try:
+            return getattr(paths, method)(abs_path)
+        except OSError:
+            unreadable_markers.add(abs_path)
+            return False
+
+    server_hits = [p for p in server_files if role_probe('exists', p)]
+    client_hits = [p for p in client_files if role_probe('exists', p)]
+    has_server_config = role_probe('is_file', '/etc/drlink/config.json')
+    has_server_token = role_probe('is_file', '/etc/frp/server_token')
+    has_registry = role_probe('is_file', '/var/lib/drlink/registry.json')
+    has_control_db = role_probe('is_file', '/var/lib/drlink/drlink.db')
+    has_client_state = role_probe('is_file', '/etc/frp/client-state.json')
+    has_frpc_toml = role_probe('is_file', '/etc/frp/frpc.toml')
+    has_client_identity = role_probe('is_file', '/etc/frp/client-identity.key')
     # Strong product evidence, not a file-count. Stale frps/unit files are
     # not a Server. Leftover frpc binaries are not an Agent.
     strong_server = has_server_config or (
@@ -657,8 +666,8 @@ def detect_role(paths):
         server_hits = [p for p in server_hits if p not in stale_server_markers]
     elif strong_server and not strong_agent:
         client_hits = [p for p in client_hits if p not in stale_client_markers]
-    has_frpc_unit = paths.is_file('/etc/systemd/system/drlink-client.service')
-    has_frps_unit = paths.is_file('/etc/systemd/system/drlink-server.service')
+    has_frpc_unit = role_probe('is_file', '/etc/systemd/system/drlink-client.service')
+    has_frps_unit = role_probe('is_file', '/etc/systemd/system/drlink-server.service')
     server_n = len(server_hits)
     client_n = len(client_hits)
 
@@ -673,6 +682,17 @@ def detect_role(paths):
         'missing_client_unit': has_client_state and not has_frpc_unit,
         'missing_server_unit': has_server_config and not has_frps_unit,
     }
+
+    if unreadable_markers:
+        result.update({
+            'role': 'unknown',
+            'label': 'Unknown installation state',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'installation role markers could not be read: %s' %
+                ', '.join(sorted(unreadable_markers)),
+        })
+        return result
 
     if (_invalid_role_json_marker(paths, '/etc/drlink/config.json') or
             _invalid_role_json_marker(paths, '/etc/frp/client-state.json')):
