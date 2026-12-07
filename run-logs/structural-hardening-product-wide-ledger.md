@@ -1832,3 +1832,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Ensure `?` context help exposes every declared tail field and enum value when reached through role-valid selector arguments | CLI discoverability / CLI-DISC-002, CLI-DISC-003, CLI-DISC-007 | IMPLEMENTED; focused matrix and registration guard PASS | Added a 35-stage role-aware matrix for all declared tail fields and enum choices. Focused case PASS; orphan coverage PASS (441 top-level + 68 Windows candidates); `.engineering/tests.yaml` parse and `git diff --check` PASS. | `bc355d52` | Static catalog evidence only. Dynamic/live inventory, full cross-surface parity, installed roles, real journeys, macOS/libedit and exact-candidate acceptance remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
+
+### Phase 140 — Role-aware question help for positional arguments
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Check `?` help at every public positional argument stage for each allowed role, including static choices, dynamic Host fixture choices, and syntax guidance | CLI discoverability / CLI-DISC-002, CLI-DISC-003 | IMPLEMENTED; focused matrix and registration guard PASS | Added 78-stage matrix over visible catalog commands and role-valid argument prefixes. Focused case PASS; orphan coverage PASS (441 top-level + 68 Windows candidates); `.engineering/tests.yaml` parse and `git diff --check` PASS. | `418b0971` | Catalog/fixture evidence only; live inventory, complete cross-surface parity, installed roles, actual journeys, macOS/libedit and final-candidate acceptance remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
