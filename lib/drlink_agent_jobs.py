@@ -562,6 +562,7 @@ class JobSupervisor:
             for meta in persisted:
                 if meta.get("state") in ACTIVE_STATES:
                     _signal_group(meta["pgid"], signal.SIGKILL)
+            remaining = {}
             for key, proc in list(self._procs.items()):
                 # The persisted record may be unreadable; the locally created
                 # process group is still authoritative for this supervisor.
@@ -572,9 +573,14 @@ class JobSupervisor:
                     _LOG.error("job shutdown could not confirm stdin closure")
                 try:
                     proc.wait(timeout=2)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            self._procs.clear()
+                except subprocess.TimeoutExpired:
+                    _LOG.error("job shutdown could not reap process group %s before timeout", proc.pid)
+                    remaining[key] = proc
+                except OSError as exc:
+                    _LOG.error("job shutdown could not confirm reaping process group %s: %s",
+                               proc.pid, type(exc).__name__)
+                    remaining[key] = proc
+            self._procs = remaining
 
     def dispatch(self, op: str, args: dict) -> dict:
         """Execute one negotiated job operation; ownership/host come from the server, not the model."""

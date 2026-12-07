@@ -259,6 +259,21 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(self.sup._load("j-reap-uncertain")["state"], "RUNNING")
         self.assertIn("j-reap-uncertain", self.sup._procs)
 
+    def test_shutdown_retains_process_handle_until_reap_is_confirmed(self):
+        import subprocess
+        from unittest import mock
+
+        self.sup.start("j-shutdown-reap", "sleep 30", owner="p1", host_id="h1",
+                       execution_timeout=60)
+        proc = self.sup._procs["j-shutdown-reap"]
+        with mock.patch.object(proc, "wait", side_effect=subprocess.TimeoutExpired("job", 2)):
+            with self.assertLogs("drlink.agent.jobs", level="ERROR") as captured:
+                self.sup.shutdown_children()
+        self.assertIn("could not reap", "\n".join(captured.output))
+        self.assertIs(self.sup._procs.get("j-shutdown-reap"), proc)
+        self.sup.shutdown_children()
+        self.assertNotIn("j-shutdown-reap", self.sup._procs)
+
     def test_invalid_timeout_is_rejected(self):
         for bad in (0, -1, 61, "x", None):
             with self.assertRaises(JobError) as ctx:
