@@ -139,7 +139,7 @@ race_root="$WORK/concurrent-server-agent"
 race_lock="$WORK/concurrent-server-agent.lock"
 race_entered="$WORK/concurrent-server-agent.entered"
 mkdir -p "$race_root"
-before_race="$(find "$race_root" -type f -print | sort)"
+before_race="$(find "$race_root" -mindepth 1 -print | sort)"
 FRP_SERVER_TEST_ROOT="$race_root" FRP_SERVER_SOURCED=1 \
   DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
   RACE_ENTERED="$race_entered" bash -c '
@@ -175,8 +175,8 @@ grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-ag
   echo "FAIL concurrent Agent installer did not report shared-lock contention" >&2
   exit 1
 }
-[[ "$(find "$race_root" -type f -print | sort)" == "$before_race" ]] || {
-  find "$race_root" -type f -print >&2
+[[ "$(find "$race_root" -mindepth 1 -print | sort)" == "$before_race" ]] || {
+  find "$race_root" -mindepth 1 -print >&2
   echo "FAIL concurrent Agent installer mutated the role fixture" >&2
   exit 1
 }
