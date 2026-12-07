@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -129,6 +130,25 @@ class BoundedServerSlotRelease(unittest.TestCase):
                 return True
             time.sleep(0.02)
         return False
+
+    def test_request_is_closed_when_idle_timeout_cannot_be_enforced(self):
+        server = _Server()
+
+        class TimeoutFailureSocket:
+            closed = False
+
+            def settimeout(self, _timeout):
+                raise OSError("injected timeout setup failure")
+
+            def close(self):
+                self.closed = True
+
+        request = TimeoutFailureSocket()
+        with mock.patch.object(BOUNDED.threading, "Thread") as thread:
+            server.process_request(request, ("127.0.0.1", 1234))
+        thread.assert_not_called()
+        self.assertTrue(request.closed)
+        self.assertEqual(server.served, [])
 
     def test_capacity_restored_after_failed_thread_start(self):
         server = _Server()

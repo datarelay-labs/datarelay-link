@@ -72,8 +72,15 @@ class BoundedThreadingMixIn:
         # tighten this further (e.g. short TLS handshake deadline).
         try:
             request.settimeout(float(self.request_timeout))
-        except (OSError, AttributeError):
-            pass
+        except (OSError, AttributeError) as exc:
+            _LOG.warning("bounded server idle timeout setup failed (%s); request will be closed",
+                         type(exc).__name__)
+            try:
+                request.close()
+            except OSError as close_exc:
+                _LOG.warning("bounded server close after timeout setup failure also failed (%s)",
+                             type(close_exc).__name__)
+            return
         acquired = self._slot_sem.acquire(blocking=False)
         if not acquired:
             try:
