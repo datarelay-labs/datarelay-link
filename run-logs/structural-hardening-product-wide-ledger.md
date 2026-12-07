@@ -1838,3 +1838,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Check `?` help at every public positional argument stage for each allowed role, including static choices, dynamic Host fixture choices, and syntax guidance | CLI discoverability / CLI-DISC-002, CLI-DISC-003 | IMPLEMENTED; focused matrix and registration guard PASS | Added 78-stage matrix over visible catalog commands and role-valid argument prefixes. Focused case PASS; orphan coverage PASS (441 top-level + 68 Windows candidates); `.engineering/tests.yaml` parse and `git diff --check` PASS. | `418b0971` | Catalog/fixture evidence only; live inventory, complete cross-surface parity, installed roles, actual journeys, macOS/libedit and final-candidate acceptance remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
+
+### Phase 141 — SRE-1 restore/install shared role lock
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Ensure Server restore refuses to overlap the shared Server/Agent install and lifecycle lock | SRE-1 host role safety | PROVEN; focused cross-process regression PASS | Added a test holding the actual Server installer helper's disposable lock while invoking `tools/frp-restore` lock acquisition in a separate process. `bash tests/test-single-role-preflight.sh` PASS, including restore/Agent lock busy markers, role recheck, opposite-role no-mutation and final PASS; `git diff --check` PASS. | `5a871b77` | Confirms shared-lock exclusion only. Native host acceptance, Windows parity, full lifecycle entry coverage/race and SRE-1 integration remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
