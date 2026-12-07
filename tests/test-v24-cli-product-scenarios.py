@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused public-CLI scenarios for DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL."""
+"""Focused public-CLI scenarios for retained v2.4 product behavior."""
 from __future__ import annotations
 
 import os
