@@ -42,6 +42,20 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         text = format_tab_candidates("set ai-access ", candidates, "server")
         self.assertIn("Type a new Rule name to create", text)
 
+    def test_unmatched_new_rule_prefix_still_explains_free_form_creation(self):
+        for resource, title in (("remote-access", "Remote Access Rule"),
+                                ("internet-access", "Internet Access Rule"),
+                                ("ai-access", "AI Access Rule")):
+            with self.subTest(resource=resource):
+                line = "set %s custom-prefix" % resource
+                candidates = self._complete(line, trailing=False)
+                self.assertEqual(candidates, [])
+                text = format_tab_candidates(line, candidates, "server")
+                self.assertIn("No existing %s matches this prefix." % title, text)
+                self.assertIn("Type a new Rule name to create it", text)
+                self.assertIn("an existing name edits that Rule", text)
+                self.assertIn("enabled and disabled", text)
+
     def test_arbitrary_new_rule_name_remains_valid_public_grammar(self):
         result = match(
             ["set", "ai-access", "first-custom-rule", "source", "identity",

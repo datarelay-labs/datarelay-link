@@ -4423,14 +4423,22 @@ def _tab_desc_map(line, role, names=None, clients=None):
 def format_tab_candidates(line, matches, role, names=None, clients=None):
     """Format ambiguous Tab matches for operator display. Never prints secrets."""
     matches = [m.rstrip() for m in (matches or []) if m is not None and str(m).strip()]
-    if not matches:
-        return ""
     access_rule_titles = {
         "remote-access": "Remote Access Rule",
         "internet-access": "Internet Access Rule",
         "ai-access": "AI Access Rule",
     }
     parts = line.rstrip().split()
+    if (not matches and len(parts) >= 3 and parts[0] == "set"
+            and parts[1] in access_rule_titles):
+        title = access_rule_titles[parts[1]]
+        return "\n".join([
+            "No existing %s matches this prefix." % title,
+            "Type a new Rule name to create it; an existing name edits that Rule.",
+            "The reserved names enabled and disabled control global enforcement.",
+        ])
+    if not matches:
+        return ""
     if (len(parts) == 2 and parts[0] == "set" and parts[1] in access_rule_titles
             and line[-1:].isspace()):
         resource = parts[1]
