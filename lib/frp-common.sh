@@ -245,12 +245,62 @@ frp_github_raw_url() {
     "$(frp_release_git_ref)" "$rel"
 }
 
+frp_package_base_url() {
+  # Optional owner-authorized R2 TEST namespace. This cannot select a mutable
+  # object or silently replace the stable/GitHub source configuration.
+  local base="${FRP_PACKAGE_BASE_URL:-}"
+  [[ -n "$base" ]] || return 1
+  python3 - "$base" <<'PY' || return 1
+import re
+import os
+import sys
+from urllib.parse import urlsplit
+
+try:
+    parsed = urlsplit(sys.argv[1])
+    port = parsed.port
+except ValueError:
+    raise SystemExit(1)
+parts = [part for part in parsed.path.split("/") if part]
+if (
+    parsed.scheme != "https"
+    or parsed.hostname != "download.datarelay.run"
+    or parsed.username is not None
+    or parsed.password is not None
+    or port is not None
+    or parsed.query
+    or parsed.fragment
+    or len(parts) != 4
+    or parts[:2] != ["test", "pr-339"]
+    or not re.fullmatch(r"[0-9a-f]{40}", parts[2])
+    or not re.fullmatch(r"[1-9][0-9]*", parts[3])
+):
+    raise SystemExit(1)
+if re.fullmatch(r"[0-9a-fA-F]{40}", os.environ.get("FRP_EXPECTED_SOURCE_REF", "")) \
+        and parts[2] != os.environ["FRP_EXPECTED_SOURCE_REF"].lower():
+    raise SystemExit(1)
+PY
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  [[ -n "$base" ]] || return 1
+  printf '%s' "$base"
+}
+
+frp_package_artifact_url() {
+  local rel="${1#/}" base=""
+  if [[ -n "${FRP_PACKAGE_BASE_URL:-}" ]]; then
+    base="$(frp_package_base_url)" || return 1
+    printf '%s/%s' "$base" "$rel"
+    return 0
+  fi
+  frp_github_raw_url "$rel"
+}
+
 frp_default_client_installer_url() {
-  frp_github_raw_url dist/bootstrap-client.sh
+  frp_package_artifact_url dist/bootstrap-client.sh
 }
 
 frp_default_windows_client_installer_url() {
-  frp_github_raw_url dist/bootstrap-client.ps1
+  frp_package_artifact_url dist/bootstrap-client.ps1
 }
 
 frp_qualified_artifacts_py() {
@@ -298,11 +348,11 @@ frp_is_public_frp_download_url() {
 }
 
 frp_default_client_update_url() {
-  frp_github_raw_url dist/bootstrap-client.sh
+  frp_package_artifact_url dist/bootstrap-client.sh
 }
 
 frp_default_client_update_metadata_url() {
-  frp_github_raw_url SHA256SUMS
+  frp_package_artifact_url SHA256SUMS
 }
 
 frp_default_server_project_update_url() {

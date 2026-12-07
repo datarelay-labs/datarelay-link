@@ -36,6 +36,36 @@ esac
 pass "STABLE_INSTALLER_IMMUTABLE_TAG"
 pass "STABLE_UPDATE_IMMUTABLE_TAG"
 
+# An explicit R2/test namespace is opt-in and applies consistently to Linux,
+# Windows, and update metadata. The GitHub defaults above remain unchanged.
+R2_TEST_BASE="https://download.datarelay.run/test/pr-339/0123456789abcdef0123456789abcdef01234567/12345"
+export FRP_PACKAGE_BASE_URL="$R2_TEST_BASE/"
+[[ "$(frp_default_client_installer_url)" == "$R2_TEST_BASE/dist/bootstrap-client.sh" ]] \
+  || fail "R2 Linux installer URL"
+[[ "$(frp_default_windows_client_installer_url)" == "$R2_TEST_BASE/dist/bootstrap-client.ps1" ]] \
+  || fail "R2 Windows installer URL"
+[[ "$(frp_default_client_update_url)" == "$R2_TEST_BASE/dist/bootstrap-client.sh" ]] \
+  || fail "R2 client update URL"
+[[ "$(frp_default_client_update_metadata_url)" == "$R2_TEST_BASE/SHA256SUMS" ]] \
+  || fail "R2 integrity metadata URL"
+if FRP_PACKAGE_BASE_URL="http://download.datarelay.run/test" frp_default_client_update_url >/dev/null 2>&1; then
+  fail "HTTP package base must fail closed"
+fi
+if FRP_PACKAGE_BASE_URL="https://download.datarelay.run/test?channel=stable" frp_default_client_update_url >/dev/null 2>&1; then
+  fail "query-bearing package base must fail closed"
+fi
+if FRP_PACKAGE_BASE_URL="https://example.invalid/test/pr-339/0123456789abcdef0123456789abcdef01234567/12345" \
+  frp_default_client_update_url >/dev/null 2>&1; then
+  fail "non-authorized package host must fail closed"
+fi
+if FRP_PACKAGE_BASE_URL="$R2_TEST_BASE" \
+  FRP_EXPECTED_SOURCE_REF="fedcba9876543210fedcba9876543210fedcba98" \
+  frp_default_client_update_url >/dev/null 2>&1; then
+  fail "R2 namespace source mismatch must fail closed"
+fi
+unset FRP_PACKAGE_BASE_URL
+pass "EXPLICIT_PINNED_PACKAGE_BASE_URL"
+
 # Dev/main channel is opt-in only.
 export FRP_RELEASE_CHANNEL=dev
 dev_url="$(frp_default_client_installer_url)"
