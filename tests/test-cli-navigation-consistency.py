@@ -327,9 +327,16 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertIn("Exit", out)
 
     def test_client_menu_uses_same_semantics(self):
-        rc, out = _run_repl(self.client, ["menu", "2", "0", "?", "6", "exit"], self.home)
+        rc, out = _run_repl(self.client, ["menu", "1", "0", "?", "6", "exit"], self.home)
         self.assertIn("Menu help", out)
+        self.assertIn("Create a new Agent-owned service", out)
+        self.assertIn("Review or change an existing service", out)
         self.assertEqual(len(re.findall(r"^1\) Remote Services$", out, re.M)), 3, out)  # initial, after 0 (back), after ? (stay)
+
+    def test_remote_services_menu_explains_create_and_manage_choices(self):
+        text = catalog.render_navigation_menu("client.remote_services")
+        self.assertIn("Create a new Agent-owned service", text)
+        self.assertIn("Review or change an existing service", text)
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)

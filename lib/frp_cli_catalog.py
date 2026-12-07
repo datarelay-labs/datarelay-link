@@ -2274,8 +2274,8 @@ NAVIGATION_TREE = {
     ),
     "client.remote_services": (
         ("client_rs_list", "List Remote Services", "", "command", "show remote-services"),
-        ("client_rs_create", "Create Remote Service", "", "workflow", "create_remote_service"),
-        ("client_rs_manage", "Manage Remote Service", "", "workflow", "manage_remote_service"),
+        ("client_rs_create", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
+        ("client_rs_manage", "Manage Remote Service", "Review or change an existing service, destination or activation.", "workflow", "manage_remote_service"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent": (
