@@ -283,6 +283,56 @@ class PublicCommandInventory(unittest.TestCase):
                         checked += 1
         self.assertEqual(checked, 35)
 
+    def test_question_help_exposes_every_positional_argument_stage(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                tokens = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    rendered = context_help(tokens, role, [sample["clients"]], clients)
+                    with self.subTest(role=role, path=row["path"], arg=arg["name"]):
+                        self.assertTrue(rendered.strip())
+                        if isinstance(choices, (list, tuple)):
+                            for choice in choices:
+                                self.assertIn(str(choice), rendered)
+                        elif choices == catalog.C_CLIENT:
+                            self.assertIn(sample["clients"], rendered)
+                        else:
+                            self.assertTrue(
+                                "Usage:" in rendered or "Additional form:" in rendered,
+                                rendered,
+                            )
+                    checked += 1
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT:
+                        value = sample["clients"]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = "sample-client-service"
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    tokens.append(value)
+        self.assertEqual(checked, 78)
+
     def test_public_positional_selector_candidates_match_role_and_acceptance(self):
         sample = {
             "ai-access-rules": "sample-ai-rule",
