@@ -116,6 +116,32 @@ set -e
   wait "$lock_holder" 2>/dev/null || true
   exit 1
 }
+set +e
+DRLINK_HOST_ROLE_LOCK_FILE="$shared_lock" python3 - "$ROOT/tools/frp-restore" \
+  >"$WORK/restore-lock.out" 2>&1 <<'PY'
+import runpy
+import sys
+
+module = runpy.run_path(sys.argv[1], run_name="frp_restore_lock_test")
+try:
+    module["acquire_host_role_lock"]("")
+except module["RestoreError"] as exc:
+    print(str(exc))
+    raise SystemExit(75)
+raise SystemExit(0)
+PY
+restore_lock_rc=$?
+set -e
+[[ "$restore_lock_rc" -eq 75 ]] && grep -qF \
+  'another Server or Agent install/update/restore is already running' \
+  "$WORK/restore-lock.out" || {
+  cat "$WORK/restore-lock.out" >&2
+  echo "FAIL restore bypassed the shared Server/Agent lifecycle lock (rc=$restore_lock_rc)" >&2
+  kill "$lock_holder" 2>/dev/null || true
+  wait "$lock_holder" 2>/dev/null || true
+  exit 1
+}
+echo "SERVER_RESTORE_SHARED_ROLE_LOCK=PASS"
 wait "$lock_holder"
 flock -n -E 75 "$shared_lock" bash -c 'exit 0'
 echo "SERVER_AGENT_SHARED_LOCK=PASS"
