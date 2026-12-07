@@ -82,6 +82,54 @@ grep -Eq 'identities conflict|installation state conflicts' "$WORK/race.err" || 
 [[ ! -e "$race/etc/frp/frps.toml" && ! -e "$race/var/lib/drlink/server-update-pending.json" ]]
 echo "SERVER_ROLE_RECHECK_AFTER_LOCK=PASS"
 
+# Exercise both real installer entry paths against a held temporary shared
+# role lock. Explicit test lock paths enable the native flock boundary while
+# all installer filesystem effects remain confined to disposable roots.
+entry_lock="$WORK/entry-role.lock"
+entry_ready="$WORK/entry-role-lock.ready"
+flock -n "$entry_lock" bash -c 'touch "$1"; sleep 5' bash "$entry_ready" &
+entry_lock_holder=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$entry_ready" ]] && break
+  sleep 0.02
+done
+[[ -f "$entry_ready" ]] || {
+  echo "FAIL temporary shared role lock was not acquired" >&2
+  exit 1
+}
+for role in server client; do
+  entry_root="$WORK/entry-$role"
+  mkdir -p "$entry_root"
+  before="$(find "$entry_root" -type f -print | sort)"
+  if [[ "$role" == server ]]; then
+    if FRP_SERVER_TEST_ROOT="$entry_root" FRP_SERVER_SOURCED=1 \
+      DRLINK_HOST_ROLE_LOCK_FILE="$entry_lock" bash -c \
+      '. "$1/install-server.sh"; frp_server_main' bash "$ROOT" \
+      >"$WORK/entry-$role.out" 2>"$WORK/entry-$role.err"; then
+      echo "FAIL Server installer ignored the held shared role lock" >&2
+      exit 1
+    fi
+  else
+    if FRP_CLIENT_TEST_ROOT="$entry_root" FRP_CLIENT_SOURCED=1 \
+      DRLINK_HOST_ROLE_LOCK_FILE="$entry_lock" bash "$ROOT/install-client.sh" \
+      >"$WORK/entry-$role.out" 2>"$WORK/entry-$role.err"; then
+      echo "FAIL Agent installer ignored the held shared role lock" >&2
+      exit 1
+    fi
+  fi
+  grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/entry-$role.err" || {
+    cat "$WORK/entry-$role.out" "$WORK/entry-$role.err" >&2
+    echo "FAIL $role installer did not report shared lock contention" >&2
+    exit 1
+  }
+  [[ "$(find "$entry_root" -type f -print | sort)" == "$before" ]] || {
+    echo "FAIL $role installer mutated its fixture while lock was held" >&2
+    exit 1
+  }
+done
+wait "$entry_lock_holder"
+echo "SERVER_AGENT_ENTRY_SHARED_LOCK_NO_MUTATION=PASS"
+
 # Exercise the actual Server lock helper against the Agent installer's
 # nonblocking flock protocol in separate processes, using a disposable lock path.
 shared_lock="$WORK/server-agent-shared.lock"

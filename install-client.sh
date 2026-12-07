@@ -1172,7 +1172,7 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
     frp_client_upgrade_from_this_tree
     exit $?
   fi
-  if ! frp_is_darwin && [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 && "${_DRLINK_INSTALL_LOCK_HELD:-}" != 1 ]]; then
+  if ! frp_is_darwin && [[ ( -z "${FRP_CLIENT_TEST_ROOT:-}" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ) && ( "$EUID" -eq 0 || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ) && "${_DRLINK_INSTALL_LOCK_HELD:-}" != 1 ]]; then
     if ! command -v flock >/dev/null 2>&1; then
       echo "ERROR: flock is required to serialize Agent installation." >&2
       exit 1

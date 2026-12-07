@@ -1775,7 +1775,9 @@ frp_server_lock_path() {
 frp_acquire_server_lock() {
   local lock pid
   # Fixture installs run sequentially in one shell; skip host flock there.
-  if frp_server_test_mode; then
+  # A test that supplies an explicit temporary shared-role lock exercises the
+  # same cross-process exclusion as a native install without touching /run.
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
@@ -1812,7 +1814,7 @@ frp_acquire_server_lock() {
 
 frp_release_server_lock() {
   local lock
-  if frp_server_test_mode; then
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
