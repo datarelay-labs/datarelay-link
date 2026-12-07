@@ -261,7 +261,9 @@ grep -q 'CLI Information Architecture' docs/PRODUCT_MASTER.md \
   || fail "PRODUCT_MASTER missing IA section"
 grep -q 'Internet Access' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Internet Access"
 grep -q 'DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md' docs/PRODUCT_MASTER.md \
-  || fail "PRODUCT_MASTER missing CLI/AI Master SSOT"
+  || fail "PRODUCT_MASTER missing CLI Master SSOT"
+! grep -q 'CLI/AI Master SSOT' docs/PRODUCT_MASTER.md \
+  || fail "PRODUCT_MASTER still labels the generic CLI Master as AI-specific"
 grep -q 'Managed Hosts' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Managed Hosts"
 grep -q 'help commands' docs/CLI_REFERENCE.md || fail "CLI_REFERENCE missing help commands"
 ! grep -qE '^access list$' docs/CLI_REFERENCE.md || fail "CLI_REFERENCE still teaches access list"
