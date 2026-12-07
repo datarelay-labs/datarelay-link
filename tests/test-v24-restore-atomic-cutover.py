@@ -80,6 +80,23 @@ class RestoreAtomicCutover(unittest.TestCase):
         finally:
             real_unlink(backup_path)
 
+    def test_restore_tolerates_absent_wal_and_shm_sidecars(self):
+        archive = self.outdir / "restore-no-sidecars.tar"
+        self.plane.backup(str(archive))
+        revision = self.plane.current_revision()
+        db_file = Path(self.plane.db_file)
+        absent_sidecars = {str(db_file) + "-wal", str(db_file) + "-shm"}
+        real_unlink = Path.unlink
+
+        def missing_sidecar(path, *args, **kwargs):
+            if str(path) in absent_sidecars:
+                raise FileNotFoundError(str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=missing_sidecar):
+            self.plane._restore_db_only(str(archive))
+        self.assertEqual(self.plane.current_revision(), revision)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-restore-atom-")
         _server_root(self.tmp)

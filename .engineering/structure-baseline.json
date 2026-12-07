@@ -101,7 +101,7 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._restore_db_only:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
+   "cause": "Missing SQLite -wal/-shm sidecars are normal when no sidecar was created; only FileNotFoundError is ignored and other unlink errors propagate. test_restore_tolerates_absent_wal_and_shm_sidecars verifies restored DB state with both sidecars absent.",
    "detail": "exception swallowed or reports success",
    "line": 1161,
    "rule": "S6",
