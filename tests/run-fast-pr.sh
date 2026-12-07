@@ -68,6 +68,7 @@ echo "=== public CLI / contract regressions ==="
 bash tests/test-orphan-suite-coverage.sh
 bash tests/test-single-role-preflight.sh
 python3 tests/test-restore-preflight.py
+python3 tests/test-v24-restore-client-inventory.py
 bash tests/test-frp-update.sh
 bash tests/test-cli-information-architecture.sh
 python3 tests/test-worktree-audit.py

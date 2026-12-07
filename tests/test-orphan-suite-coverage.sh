@@ -32,9 +32,10 @@ for required_fast_test in \
   test-v24-ux02-remote-service-wizard.py \
   test-v24-managed-remote-service-wizard.py \
   test-v24-ux03-service-diagnosis.py \
-  test-v24-ux03-remote-service-show-diagnosis.py; do
+  test-v24-ux03-remote-service-show-diagnosis.py \
+  test-v24-restore-client-inventory.py; do
   if ! grep -qF "$required_fast_test" <<<"$run_fast_text"; then
-    echo "FAIL: required public UX regression is not registered in run-fast-pr.sh: $required_fast_test" >&2
+    echo "FAIL: required candidate-gate regression is not registered in run-fast-pr.sh: $required_fast_test" >&2
     exit 1
   fi
 done
