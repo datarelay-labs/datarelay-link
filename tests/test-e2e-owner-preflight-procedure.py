@@ -34,6 +34,18 @@ class E2EProcedureGuard(unittest.TestCase):
             self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", doc)
             self.assertNotIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", doc)
 
+    def test_retired_ai_adviser_audit_has_no_active_contract_callers(self):
+        retired = "AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md"
+        self.assertFalse((ROOT / "docs" / retired).exists())
+        cli_audit = (ROOT / "docs" / "CLI_EXHAUSTIVE_AUDIT.md").read_text(encoding="utf-8")
+        index = (ROOT / "docs" / "DOCUMENTATION_INDEX.md").read_text(encoding="utf-8")
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for doc in (cli_audit, index, agents):
+            self.assertNotIn(retired, doc)
+        self.assertIn("FCS_FULL", index)
+        self.assertIn("FULL_USER_E2E_SCENARIOS.md", index)
+        self.assertIn("FULL_USER_E2E_SCENARIOS.md", agents)
+
     def test_owner_assigned_dual_server_e2e_boundaries(self):
         for doc in (self.canonical, self.procedure):
             self.assertIn("MCP_SERVER", doc)

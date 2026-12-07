@@ -86,6 +86,6 @@ The selected runtime performs implementation, deterministic testing, and termina
 - **CLI-only E2E / CLI 단독 E2E:** immediately execute the separate `docs/CLI_ONLY_E2E_SCENARIOS.md` with its original-ID result ledger. Exclude ONLY AI support and MCP; do not require full-lab GO, AI E2E, finished whole CI, or all hosts online before independent eligible public CLI actions. Genuine denied effects stay denied for that operation; continue other host/functional/performance lanes.
 `CLI 기능 시나리오 연계성` → `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`.
 `CLI 전수 감사` → `docs/CLI_EXHAUSTIVE_AUDIT.md`.
-`AI 지원 명령 전수 감사` → `docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`.
+Retained AI/MCP behavior is audited only where applicable by `docs/FULL_USER_E2E_SCENARIOS.md` and `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`; there is no separate external AI configuration-adviser command audit.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.

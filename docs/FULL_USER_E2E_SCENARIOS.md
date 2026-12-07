@@ -11,7 +11,7 @@
 > **Target:** v2.4.0 including AI Identity/AI Access and MCP Bridge; later versions only when qualified
 > **Primary CLI:** drlink
 > **CLI authority:** docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
-> **Integrated predecessors:** docs/CLI_EXHAUSTIVE_AUDIT.md + docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md (their mandatory coverage is absorbed here; they are not separate prerequisites for a User E2E run)
+> **Related audit:** `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md` covers non-destructive feature/CLI consistency. This contract owns real user journeys, including applicable retained AI/MCP behavior.
 > **Release validation:** docs/RELEASE_VALIDATION.md
 > **Release checklist:** docs/RELEASE_CHECKLIST.md
 > **Status:** Normative living document

@@ -5,7 +5,7 @@
 > **Scope:** Human-operated CLI usability, syntax, discoverability, workflow closure, safety, recovery, and cross-surface consistency
 > **Target:** v2.4.0 including MCP Bridge/AI Access as product features (direct-only audits use their selected narrower test scope)
 > **Product authority:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`, `CLI_REFERENCE.md`, `Data Relay Link CLI Information Architecture.md`
-> **Companions:** `CLI_FEATURE_SCENARIO_RECONCILIATION.md`, `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`
+> **Companion:** `CLI_FEATURE_SCENARIO_RECONCILIATION.md`; retained AI/MCP behavior is covered where applicable by `FCS_FULL` and `FULL_USER_E2E_SCENARIOS.md`.
 
 
 ### Continuous execution and finding accumulation
@@ -26,13 +26,7 @@ When the user asks, without narrowing scope:
 
 execute this document immediately.
 
-When the user asks:
-
-- `CLI 및 AI지원 명령을 전수 감사해줘`
-- `CLI와 AI 지원 명령 전수 감사`
-- or equivalent wording that requests both human CLI and AI-assisted command auditing
-
-execute **this document and `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`** against the same candidate and environment.
+When the user asks for an AI-supported command audit, do not create a separate external configuration-adviser lane. Reconcile retained AI Identity, AI Access, OAuth, and Native MCP behavior through `CLI_FEATURE_SCENARIO_RECONCILIATION.md` (`FCS_FULL`) and the applicable scenarios in `FULL_USER_E2E_SCENARIOS.md`.
 
 Do not answer with a plan-only response and do not ask for confirmation when designated test systems are available.
 
