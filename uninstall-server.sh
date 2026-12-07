@@ -524,7 +524,6 @@ fi
 # the distro unit, leave nginx.service disabled. Do not restore unknown
 # external nginx configuration.
 
-# Shared libs must remain when a client role is still installed.
 # Remove managed project files from the canonical server manifest.
 if py="$(frp_u_project_files_py)"; then
   mapfile -t _managed_rels < <(python3 "$py" managed-rels --single443 2>/dev/null || python3 "$py" managed-rels)

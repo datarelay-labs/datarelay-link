@@ -156,6 +156,10 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
         self.assertNotIn("dual-role legacy frpc", src)
         self.assertNotIn("Client-unit migration remains a post-success compatibility cleanup", src)
 
+    def test_server_uninstaller_has_no_combined_role_preservation_claim(self):
+        src = (ROOT / "uninstall-server.sh").read_text(encoding="utf-8")
+        self.assertNotIn("when a client role is still installed", src)
+
     def test_show_enrollment_singular_catalog_and_runtime(self):
         cmd = CATALOG.find(("show", "enrollment"))
         self.assertIsNotNone(cmd)
