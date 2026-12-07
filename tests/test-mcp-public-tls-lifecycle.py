@@ -548,6 +548,9 @@ class McpTlsLifecycleTests(unittest.TestCase):
         self.assertFalse((mcp_tls.challenges_dir(self.tmp) / "fixture-token").exists())
 
     def test_hostname_validation(self):
+        self.assertTrue(mcp_tls._is_ip_address("127.0.0.1"))
+        self.assertTrue(mcp_tls._is_ip_address("2001:db8::1"))
+        self.assertFalse(mcp_tls._is_ip_address("mcp.example.com"))
         self.assertEqual(mcp_tls.canonicalize_hostname("MCP.Example.COM."), "mcp.example.com")
         with self.assertRaises(mcp_tls.McpTlsError):
             mcp_tls.canonicalize_hostname("127.0.0.1")

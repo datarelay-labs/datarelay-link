@@ -397,14 +397,7 @@
   "S6:lib/drlink_mcp_tls.py:_clear_http01_challenges:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1101,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mcp_tls.py:canonicalize_hostname:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 337,
+   "line": 1106,
    "rule": "S6",
    "step": "3"
   },
@@ -425,14 +418,14 @@
   "S6:lib/drlink_mcp_tls.py:import_user_certificate:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1801,
+   "line": 1806,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_tls.py:verify_active_frontend_certificate:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1445,
+   "line": 1450,
    "rule": "S6",
    "step": "3"
   },

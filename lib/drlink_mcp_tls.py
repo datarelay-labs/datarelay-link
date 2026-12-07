@@ -331,11 +331,8 @@ def canonicalize_hostname(value: str) -> str:
         raise McpTlsError("localhost is not valid for MCP public TLS", failure_class="HOSTNAME_INVALID")
     if "*" in text:
         raise McpTlsError("wildcard hostnames are not supported for MCP TLS", failure_class="HOSTNAME_INVALID")
-    try:
-        ipaddress.ip_address(text)
+    if _is_ip_address(text):
         raise McpTlsError("raw IP addresses are not valid ACME certificate hostnames", failure_class="HOSTNAME_INVALID")
-    except ValueError:
-        pass
     if any(ch in text for ch in " /:?#@[]"):
         raise McpTlsError("MCP TLS hostname contains invalid characters", failure_class="HOSTNAME_INVALID")
     if not _HOSTNAME_RE.fullmatch(text):
@@ -346,6 +343,14 @@ def canonicalize_hostname(value: str) -> str:
     # Reject obviously private-only single-label and .local / .internal style names for AUTO_ACME
     # (PRIVATE_CA may still use them when explicitly selected).
     return text
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def is_private_only_hostname(hostname: str) -> bool:
