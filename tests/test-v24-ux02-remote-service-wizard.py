@@ -183,6 +183,25 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["public_hostname"], "fass.de")
 
+    def test_unmodified_legacy_hostname_survives_remote_service_edit(self):
+        v24.set_remote_service_agent(
+            self.plane, "legacy-hostname", destination="this-host", service="ssh",
+            enabled=True, root=self.plane.root, server_reachable=False,
+        )
+        self.plane.conn.execute(
+            "UPDATE agent_remote_services SET public_hostname = 'localhost' WHERE name = ?",
+            ("legacy-hostname",),
+        )
+        self.plane.conn.commit()
+        rc, text = _run(self.plane, ["", "5", "", "y", "1"], name="legacy-hostname")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Public Hostname: localhost", text)
+        row = self.plane.conn.execute(
+            "SELECT public_hostname FROM agent_remote_services WHERE name = ?",
+            ("legacy-hostname",),
+        ).fetchone()
+        self.assertEqual(row["public_hostname"], "localhost")
+
     def test_question_help_explains_name_based_create_and_edit(self):
         text = context_help(["set", "remote-service"], "client")
         self.assertIn("A new name creates a Remote Service", text)
