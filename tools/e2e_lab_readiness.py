@@ -22,9 +22,10 @@ from e2e_candidate_identity import bound_installed_head
 
 ALLOWED_ALIASES = frozenset({
     "frp-e2e-server", "frp-e2e-client", "frp-e2e-aws",
-    "frp-e2e-rocky8", "frp-e2e-rocky9-rescue", "frp-e2e-windows",
+    "frp-e2e-rocky8", "frp-e2e-rocky9", "frp-e2e-rocky9-rescue",
+    "frp-e2e-linux114", "frp-e2e-windows",
 })
-EXCLUDED_ALIASES = frozenset({"frp-e2e-linux114", "frp-e2e-macos"})
+EXCLUDED_ALIASES = frozenset({"frp-e2e-macos"})
 SOURCE_RE = re.compile(r"^[0-9a-f]{40}$")
 MCP_SERVER_ALIAS = "mcp-link"
 # Historical private inventories remain readable; new runs use mcp-link.

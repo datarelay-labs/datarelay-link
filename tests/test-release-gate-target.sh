@@ -99,6 +99,15 @@ grep -q 'FRP_E2E_SERVER_ALIAS' /tmp/release-target.err || fail "alias mismatch e
 
 export FRP_E2E_SERVER_ALIAS=frp-release-example
 frp_require_release_target || fail "matching alias/hostname/IP rejected"
+frp_release_target_owner_approved_tuple 221.139.249.113 xyz.isoc.ooo frp-e2e-server || \
+  fail "owner-approved functional Server tuple rejected"
+frp_release_target_owner_approved_tuple 192.168.123.18 192.168.123.18 frp-e2e-rocky8 || \
+  fail "owner-approved Rocky 8 tuple rejected"
+frp_release_target_owner_approved_tuple 192.168.123.19 192.168.123.19 frp-e2e-rocky9 || \
+  fail "owner-approved Rocky 9 tuple rejected"
+if frp_release_target_owner_approved_tuple 221.139.249.113 arbitrary.example frp-e2e-server; then
+  fail "partial owner-approved tuple accepted"
+fi
 
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
 import sys

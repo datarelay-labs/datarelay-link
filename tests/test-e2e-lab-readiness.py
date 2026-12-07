@@ -32,9 +32,14 @@ def unix_response(installed="NO", source=None, paths=(), active=False):
 class LabReadinessSupportingTests(unittest.TestCase):
     def test_valid_assigned_host_set_and_invalid_alias_fails_closed(self):
         self.assertFalse(lab.verify_manifest({"hosts": [host()]}))
-        for alias in ("frp-e2e-linux114", "frp-e2e-macos",
+        for alias in ("frp-e2e-macos",
                       "frp-e2e-server; touch /tmp/unsafe", "unknown-host"):
             self.assertTrue(lab.verify_manifest({"hosts": [host(alias)]}))
+
+    def test_owner_approved_native_hosts_are_admitted(self):
+        for alias in ("frp-e2e-rocky8", "frp-e2e-rocky9", "frp-e2e-linux114"):
+            manifest = {"hosts": [host(), host(alias)]}
+            self.assertFalse(lab.verify_manifest(manifest), alias)
 
     def test_preinstall_requires_absent_product_and_state(self):
         ready = lab.classify_host(host(), unix_response(), HASH_A)

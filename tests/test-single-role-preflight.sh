@@ -28,6 +28,44 @@ expect_role "$empty" uninstalled
 FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role server
 FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role client
 
+# On supported minimal images a compatible Python may not exist until the
+# installer adds dependencies. A truly empty host is still safe to classify as
+# uninstalled; any marker (including a dangling symlink) remains unknown.
+no_python_bin="$WORK/no-python-bin"
+mkdir -p "$no_python_bin"
+ln -s "$(command -v dirname)" "$no_python_bin/dirname"
+ln -s "$(command -v rm)" "$no_python_bin/rm"
+saved_path="$PATH"
+no_python_state="$WORK/no-python-state"
+mkdir -p "$no_python_state/etc/drlink"
+printf '{}\n' >"$no_python_state/etc/drlink/config.json"
+no_python_symlink="$WORK/no-python-symlink"
+mkdir -p "$no_python_symlink/usr/local/bin"
+ln -s missing-frps "$no_python_symlink/usr/local/bin/frps"
+PATH="$no_python_bin"
+export PATH
+FRP_ROLE_TEST_ROOT="$empty" frp_detect_host_role
+[[ "$FRP_HOST_ROLE" == uninstalled ]] || {
+  echo "FAIL empty host without Python should be uninstalled, got $FRP_HOST_ROLE" >&2
+  exit 1
+}
+FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role server
+FRP_ROLE_TEST_ROOT="$empty" frp_require_single_host_role client
+for root in "$no_python_state" "$no_python_symlink"; do
+  FRP_ROLE_TEST_ROOT="$root" frp_detect_host_role
+  [[ "$FRP_HOST_ROLE" == unknown ]] || {
+    echo "FAIL host markers without Python should remain unknown, got $FRP_HOST_ROLE ($root)" >&2
+    exit 1
+  }
+  if FRP_ROLE_TEST_ROOT="$root" frp_require_single_host_role server >/dev/null 2>&1; then
+    echo "FAIL server installer accepted unknown marker state without Python ($root)" >&2
+    exit 1
+  fi
+done
+PATH="$saved_path"
+export PATH
+echo "PYTHONLESS_EMPTY_HOST_ROLE_PREFLIGHT=PASS"
+
 server="$WORK/server"
 mkdir -p "$server/etc/drlink" "$server/usr/local/bin"
 printf '{}\n' >"$server/etc/drlink/config.json"

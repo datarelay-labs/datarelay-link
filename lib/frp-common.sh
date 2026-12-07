@@ -2903,6 +2903,31 @@ frp_role_fs() {
   fi
 }
 
+frp_host_role_state_markers_present() {
+  local marker path
+  # Mirror the doctor's role markers and treat any product-owned root as
+  # state. When no compatible Python exists, only a marker-free host can be
+  # classified as uninstalled; ambiguous state remains fail-closed.
+  for marker in \
+    /etc/drlink /etc/frp /var/lib/drlink /usr/local/lib/drlink \
+    /etc/systemd/system/drlink-server.service \
+    /etc/systemd/system/drlink-allocator.service \
+    /etc/systemd/system/drlink-client.service \
+    /etc/frp/server_token /var/lib/drlink/registry.json \
+    /var/lib/drlink/drlink.db /etc/frp/frps.toml \
+    /usr/local/bin/frps /usr/local/lib/drlink/frp-create-client \
+    /usr/local/sbin/frp-create-client /usr/local/lib/drlink/frp-port-allocator.py \
+    /etc/drlink/pki/ca.crt /etc/frp/client-state.json \
+    /etc/frp/frpc.toml /etc/frp/client-identity.key \
+    /usr/local/bin/frpc /usr/local/bin/frp-client /etc/drlink/allocator-ca.crt; do
+    path="$(frp_role_fs "$marker")"
+    if [[ -e "$path" || -L "$path" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 frp_detect_host_role() {
   local here doctor root detected
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2912,7 +2937,12 @@ frp_detect_host_role() {
   FRP_HOST_ROLE=unknown
   [[ -f "$doctor" ]] || return 0
   if declare -F frp_select_compatible_python >/dev/null 2>&1; then
-    frp_select_compatible_python || return 0
+    if ! frp_select_compatible_python; then
+      if ! frp_host_role_state_markers_present; then
+        FRP_HOST_ROLE=uninstalled
+      fi
+      return 0
+    fi
   fi
   detected="$(python3 - "$doctor" "$root" <<'PY' 2>/dev/null || true
 import sys

@@ -102,6 +102,26 @@ frp_u_path() {
   fi
 }
 
+frp_u_has_product_paths() {
+  local marker path
+  for marker in \
+    /etc/drlink /etc/frp /var/lib/drlink /usr/local/lib/drlink \
+    /etc/systemd/system/drlink-server.service \
+    /etc/systemd/system/drlink-allocator.service \
+    /etc/systemd/system/drlink-client.service \
+    /usr/local/bin/drlink /usr/local/bin/frpctl /usr/local/bin/frps \
+    /usr/local/bin/frpc /usr/local/bin/frp-client \
+    /usr/local/sbin/frp-client \
+    '/Library/LaunchDaemons/com.datarelay.drlink.frpc.plist' \
+    '/Library/LaunchDaemons/com.datarelay.drlink.lifecycle.plist'; do
+    path="$(frp_u_path "$marker")"
+    if [[ -e "$path" || -L "$path" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 frp_u_require_expected_role() {
   local expected="$1" root doctor role
   root="${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}"
@@ -111,6 +131,10 @@ frp_u_require_expected_role() {
     [[ -f "$doctor" ]] || doctor="${_frp_u_here}/../lib/frp_doctor.py"
   fi
   if [[ ! -f "$doctor" ]]; then
+    if ! frp_u_has_product_paths; then
+      FRP_UNINSTALL_NOOP=1
+      return 0
+    fi
     echo "ERROR: role diagnostics unavailable; refusing uninstall." >&2
     return 1
   fi
@@ -419,6 +443,10 @@ frp_u_retire_legacy_client_unit() {
 }
 
 frp_u_require_expected_role client || exit 1
+if [[ "${FRP_UNINSTALL_NOOP:-}" == "1" ]]; then
+  echo "Nothing to uninstall; no product state found."
+  exit 0
+fi
 
 # A Linux Agent uninstall removes state shared by install/update/restore. Join
 # the same cross-role lock before stopping services or deleting any fixture.
