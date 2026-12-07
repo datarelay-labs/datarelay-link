@@ -160,6 +160,13 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
         src = (ROOT / "uninstall-server.sh").read_text(encoding="utf-8")
         self.assertNotIn("when a client role is still installed", src)
 
+    def test_role_transaction_markers_remain_separate_and_legacy_recovery_explicit(self):
+        src = (LIB / "frp-common.sh").read_text(encoding="utf-8")
+        self.assertNotIn("prevent dual-role collision", src)
+        self.assertIn('server) base="server-update-pending.json" ;;', src)
+        self.assertIn('client) base="client-update-pending.json" ;;', src)
+        self.assertIn("Legacy shared update-pending.json is adopted explicitly; never guessed.", src)
+
     def test_show_enrollment_singular_catalog_and_runtime(self):
         cmd = CATALOG.find(("show", "enrollment"))
         self.assertIsNotNone(cmd)

@@ -2647,7 +2647,7 @@ PY
 }
 
 frp_txn_marker_path() {
-  # Role-specific transaction markers prevent dual-role collision.
+  # Per-role markers keep each recovery path explicit; legacy state is never guessed.
   # Optional arg / FRP_TXN_ROLE: server | client
   # Legacy shared update-pending.json is adopted explicitly; never guessed.
   local role="${1:-${FRP_TXN_ROLE:-}}"
