@@ -7,7 +7,8 @@
 - **Structural fix:** restore now selects the file lock only when the `flock` executable is discoverable, matching shell clients. Otherwise it atomically creates the same private `${lock}.dir`, writes its PID with exclusive/no-follow creation, fails closed on an existing directory, and removes only its own PID directory. Added cross-process coverage against the actual Server fallback and added the restore preflight suite to Fast PR.
 - **GREEN:** `python3 -m py_compile tools/frp-restore tests/test-restore-preflight.py`, `bash -n tests/test-single-role-preflight.sh`, `git diff --check`, `python3 tests/test-restore-preflight.py`, and `bash tests/test-single-role-preflight.sh` PASS. Receipts include `RESTORE_PORTABLE_SHARED_ROLE_LOCK=PASS`, `SERVER_RESTORE_PORTABLE_LOCK=PASS`, `SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS`, `SERVER_PORTABLE_LOCK_OWNERSHIP=PASS`, and `SINGLE_ROLE_PREFLIGHT=PASS`.
 - No production lock, restore, service, or configuration was touched; all paths were temporary fixtures and `PATH` changes were subprocess-local.
-- Source/test commit, evidence manifest, and exact-head GitHub CI lookup: pending.
+- Source/test commit: `28f436c3922434aae2e122e290a183217e4281fc`.
+- Evidence-only commit and exact-head GitHub CI lookup: pending.
 
 ## Exact residual IDs
 
