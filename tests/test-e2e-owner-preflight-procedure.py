@@ -28,6 +28,12 @@ class E2EProcedureGuard(unittest.TestCase):
         self.assertIn("separate actual Direct and applicable AI/MCP user evidence", self.procedure)
         self.assertNotIn("CODEX_DUAL_ROLE_TEST_PROTOCOL", self.canonical + self.procedure)
 
+    def test_full_user_and_cli_only_contracts_use_generic_cli_authority(self):
+        cli_only = (ROOT / "docs" / "CLI_ONLY_E2E_SCENARIOS.md").read_text(encoding="utf-8")
+        for doc in (self.canonical, cli_only):
+            self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", doc)
+            self.assertNotIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", doc)
+
     def test_owner_assigned_dual_server_e2e_boundaries(self):
         for doc in (self.canonical, self.procedure):
             self.assertIn("MCP_SERVER", doc)
