@@ -3,7 +3,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/lib/frp-common.sh"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  if [[ -n "${server_race_pid:-}" ]]; then
+    kill -KILL "$server_race_pid" 2>/dev/null || true
+    wait "$server_race_pid" 2>/dev/null || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 expect_role() {
   local root="$1" expected="$2"
@@ -146,8 +153,7 @@ FRP_SERVER_TEST_ROOT="$race_root" FRP_SERVER_SOURCED=1 \
     . "$1/install-server.sh"
     frp_migrate_legacy_product_paths() {
       : >"$RACE_ENTERED"
-      sleep 1
-      return 1
+      exec sleep 30
     }
     frp_server_main
   ' bash "$ROOT" >"$WORK/concurrent-server.out" 2>"$WORK/concurrent-server.err" &
@@ -169,7 +175,6 @@ if FRP_CLIENT_TEST_ROOT="$race_root" DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
   wait "$server_race_pid" 2>/dev/null || true
   exit 1
 fi
-wait "$server_race_pid" || true # the preparation hook intentionally aborts
 grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-agent.err" || {
   cat "$WORK/concurrent-agent.out" "$WORK/concurrent-agent.err" >&2
   echo "FAIL concurrent Agent installer did not report shared-lock contention" >&2
@@ -181,6 +186,34 @@ grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-ag
   exit 1
 }
 echo "CONCURRENT_SERVER_AGENT_INSTALL_NO_MUTATION=PASS"
+
+# An abrupt exit must release the kernel-owned flock even though the Server's
+# RETURN trap cannot run. The next real Agent entry should acquire the same
+# lock, then stop at its ordinary missing-allocator precondition without
+# creating fixture state.
+kill -KILL "$server_race_pid" 2>/dev/null || true
+wait "$server_race_pid" 2>/dev/null || true
+if FRP_CLIENT_TEST_ROOT="$race_root" DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
+  bash "$ROOT/install-client.sh" >"$WORK/concurrent-agent-retry.out" 2>"$WORK/concurrent-agent-retry.err"; then
+  echo "FAIL Agent retry passed without its required allocator URL" >&2
+  exit 1
+fi
+if grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-agent-retry.err"; then
+  cat "$WORK/concurrent-agent-retry.out" "$WORK/concurrent-agent-retry.err" >&2
+  echo "FAIL interrupted Server left the shared role lock unavailable" >&2
+  exit 1
+fi
+grep -Eiq 'allocator.*url|required.*url' "$WORK/concurrent-agent-retry.err" || {
+  cat "$WORK/concurrent-agent-retry.out" "$WORK/concurrent-agent-retry.err" >&2
+  echo "FAIL Agent retry did not reach its expected allocator precondition" >&2
+  exit 1
+}
+[[ "$(find "$race_root" -mindepth 1 -print | sort)" == "$before_race" ]] || {
+  find "$race_root" -mindepth 1 -print >&2
+  echo "FAIL Agent retry mutated the role fixture after interrupted Server" >&2
+  exit 1
+}
+echo "INTERRUPTED_SERVER_LOCK_RECOVERY_NO_MUTATION=PASS"
 
 # Exercise the actual Server lock helper against the Agent installer's
 # nonblocking flock protocol in separate processes, using a disposable lock path.
