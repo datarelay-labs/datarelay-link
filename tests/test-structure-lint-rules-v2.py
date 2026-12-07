@@ -80,6 +80,18 @@ class StructureLintDetects(unittest.TestCase):
         src = 'def f():\n    try:\n        x()\n    except Exception:\n        pass\n'
         self.assertEqual(findings(src).get("S6"), 1)
 
+    def test_s6_detects_narrow_exception_swallowed_by_noop(self):
+        src = ('def f():\n    try:\n        x()\n'
+               '    except (OSError, ValueError):\n        continue\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+
+    def test_s6_detects_warning_then_affirmative_success(self):
+        src = ('def f():\n    try:\n        x()\n'
+               '    except Exception as exc:\n'
+               '        log.warning("operation failed: %s", exc)\n'
+               '        return True\n')
+        self.assertEqual(findings(src).get("S6"), 1)
+
     def test_s6_sees_noop_branches_inside_control_flow(self):
         src = ('def f():\n    for item in items:\n        try:\n            x()\n'
                '        except Exception:\n            if retryable():\n                continue\n')

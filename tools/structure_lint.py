@@ -14,7 +14,8 @@ Rules
       so a lost race or a skipped row is silent.
   S4  Manual `_batch_mode` assignment (use the re-entrant batch context).
   S5  Raw `commit()` / `rollback()` call outside the connection owner.
-  S6  Broad `except` whose body only passes/continues (swallowed failure).
+  S6  Exception handler whose body only passes/continues, including narrow handlers;
+      broad handlers that warn and then report affirmative success are also findings.
   S7  UPDATE/DELETE whose cursor is bound to a name that is never read (rowcount unchecked).
 
 A rule is only widened by raising ANALYZER_VERSION; `--adopt` then records the newly visible
@@ -57,7 +58,7 @@ RULES = {
     "S6": "broad except that swallows the failure",
     "S7": "UPDATE/DELETE result bound but never read (rowcount unchecked)",
 }
-ANALYZER_VERSION = 6
+ANALYZER_VERSION = 7
 # Where a rule is allowed by design: "file:qualname" prefixes. Keep empty until the
 # replacement (transition(), plane.batch(), connection owner) exists.
 ALLOWED: dict[str, tuple[str, ...]] = {r: () for r in RULES}
@@ -262,10 +263,10 @@ class Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node):
-        if (_is_broad_exception_handler(node)
-                and (_swallows_only_noop_control_flow(node.body)
-                     or _warns_then_returns_affirmative_success(node.body))):
-            self.add("S6", node, "broad exception swallowed or reports success",
+        if (_swallows_only_noop_control_flow(node.body)
+                or (_is_broad_exception_handler(node)
+                    and _warns_then_returns_affirmative_success(node.body))):
+            self.add("S6", node, "exception swallowed or reports success",
                      "failure swallowed; caller cannot tell success from failure")
         self.generic_visit(node)
 
