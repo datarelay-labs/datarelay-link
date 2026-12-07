@@ -130,6 +130,58 @@ done
 wait "$entry_lock_holder"
 echo "SERVER_AGENT_ENTRY_SHARED_LOCK_NO_MUTATION=PASS"
 
+# Race the real Agent installer entry point against a Server that has already
+# passed its initial role check and owns the same shared host-role lock. The
+# Server hook pauses at the first post-lock preparation boundary so the Agent
+# reaches the actual nonblocking lock acquisition while both roots are still
+# uninstalled. The hook is test-only and its marker lives outside the fixture.
+race_root="$WORK/concurrent-server-agent"
+race_lock="$WORK/concurrent-server-agent.lock"
+race_entered="$WORK/concurrent-server-agent.entered"
+mkdir -p "$race_root"
+before_race="$(find "$race_root" -type f -print | sort)"
+FRP_SERVER_TEST_ROOT="$race_root" FRP_SERVER_SOURCED=1 \
+  DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
+  RACE_ENTERED="$race_entered" bash -c '
+    . "$1/install-server.sh"
+    frp_migrate_legacy_product_paths() {
+      : >"$RACE_ENTERED"
+      sleep 1
+      return 1
+    }
+    frp_server_main
+  ' bash "$ROOT" >"$WORK/concurrent-server.out" 2>"$WORK/concurrent-server.err" &
+server_race_pid=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$race_entered" ]] && break
+  sleep 0.02
+done
+[[ -f "$race_entered" ]] || {
+  cat "$WORK/concurrent-server.out" "$WORK/concurrent-server.err" >&2
+  echo "FAIL Server did not reach the post-lock race barrier" >&2
+  kill "$server_race_pid" 2>/dev/null || true
+  wait "$server_race_pid" 2>/dev/null || true
+  exit 1
+}
+if FRP_CLIENT_TEST_ROOT="$race_root" DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
+  bash "$ROOT/install-client.sh" >"$WORK/concurrent-agent.out" 2>"$WORK/concurrent-agent.err"; then
+  echo "FAIL concurrent Agent installer passed the Server-owned role lock" >&2
+  wait "$server_race_pid" 2>/dev/null || true
+  exit 1
+fi
+wait "$server_race_pid" || true # the preparation hook intentionally aborts
+grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-agent.err" || {
+  cat "$WORK/concurrent-agent.out" "$WORK/concurrent-agent.err" >&2
+  echo "FAIL concurrent Agent installer did not report shared-lock contention" >&2
+  exit 1
+}
+[[ "$(find "$race_root" -type f -print | sort)" == "$before_race" ]] || {
+  find "$race_root" -type f -print >&2
+  echo "FAIL concurrent Agent installer mutated the role fixture" >&2
+  exit 1
+}
+echo "CONCURRENT_SERVER_AGENT_INSTALL_NO_MUTATION=PASS"
+
 # Exercise the actual Server lock helper against the Agent installer's
 # nonblocking flock protocol in separate processes, using a disposable lock path.
 shared_lock="$WORK/server-agent-shared.lock"
