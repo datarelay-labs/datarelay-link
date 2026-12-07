@@ -2924,6 +2924,38 @@ frp_release_host_role_directory_lock() {
   fi
 }
 
+frp_run_with_host_role_directory_lock() {
+  local lock="${1:-$(frp_host_role_lock_path)}" child="" rc
+  shift || true
+  [[ $# -gt 0 ]] || return 2
+  frp_acquire_host_role_directory_lock "$lock" || return 75
+  _frp_host_role_directory_lock_cleanup() {
+    local cleanup_rc=$?
+    trap - EXIT
+    if [[ -n "$child" ]]; then
+      kill -TERM "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+    fi
+    frp_release_host_role_directory_lock "$lock"
+    return "$cleanup_rc"
+  }
+  trap '_frp_host_role_directory_lock_cleanup' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  "$@" &
+  child=$!
+  if wait "$child"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  child=""
+  trap - EXIT TERM INT HUP
+  frp_release_host_role_directory_lock "$lock"
+  return "$rc"
+}
+
 frp_require_single_host_role() {
   local expected="${1:-}"
   case "$expected" in

@@ -197,6 +197,33 @@ fi
   echo "FAIL Darwin Agent upgrade did not release its portable role lock (rc=$upgrade_rc)" >&2
   exit 1
 }
+signal_lock="$darwin_fixture/signal-role.lock"
+FRP_TEST_UNAME_S=Darwin bash -c '
+  . "$1/lib/frp-common.sh"
+  frp_run_with_host_role_directory_lock "$2" bash -c '\''echo "$$" >"$1/child.pid"; exec sleep 300'\'' bash "$3"
+' bash "$ROOT" "$signal_lock" "$darwin_fixture" >"$darwin_fixture/signal.out" 2>&1 &
+signal_owner=$!
+for attempt in $(seq 1 100); do
+  [[ -s "$darwin_fixture/child.pid" ]] && break
+  sleep 0.02
+done
+[[ -s "$darwin_fixture/child.pid" && -d "$signal_lock.dir" ]] || {
+  cat "$darwin_fixture/signal.out" >&2
+  echo "FAIL Darwin lock interruption fixture did not reach its held-child state" >&2
+  exit 1
+}
+signal_child="$(cat "$darwin_fixture/child.pid")"
+kill -TERM "$signal_owner"
+wait "$signal_owner" 2>/dev/null || true
+if kill -0 "$signal_child" 2>/dev/null; then
+  echo "FAIL Darwin lock wrapper left its child alive after termination" >&2
+  kill -KILL "$signal_child" 2>/dev/null || true
+  exit 1
+fi
+[[ ! -e "$signal_lock.dir" ]] || {
+  echo "FAIL Darwin lock wrapper did not release after child termination" >&2
+  exit 1
+}
 echo "DARWIN_AGENT_PORTABLE_SHARED_ROLE_LOCK=PASS"
 
 # Race the real Agent installer entry point against a Server that has already

@@ -1189,11 +1189,8 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
       mkdir -p "$(dirname "$install_lock")"
       if bash -c '
         . "$1/lib/frp-common.sh"
-        lock="$2"
-        frp_acquire_host_role_directory_lock "$lock" || exit 75
-        trap '\''frp_release_host_role_directory_lock "$lock"'\'' EXIT
         export _DRLINK_INSTALL_LOCK_HELD=1
-        "$3" "$4"
+        frp_run_with_host_role_directory_lock "$2" "$3" "$4"
       ' _drlink_agent_lock "$_FRP_INSTALL_CLIENT_DIR" "$install_lock" "$BASH" \
         "${_FRP_INSTALL_CLIENT_DIR}/install-client.sh"; then
         rc=0
