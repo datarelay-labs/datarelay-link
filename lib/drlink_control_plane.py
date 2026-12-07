@@ -576,9 +576,9 @@ class ControlPlane:
             return
         try:
             conn.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             # Connection shutdown is best-effort; the operation's own error remains primary.
-            pass
+            LOG.warning("control plane connection close failed (%s)", type(exc).__name__)
 
     def _open_worker_conn(self):
         if getattr(self, "_read_only", False):

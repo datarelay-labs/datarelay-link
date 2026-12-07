@@ -49,6 +49,15 @@ def _extract_db_and_meta(archive: Path) -> tuple[bytes, dict]:
 
 
 class RestoreAtomicCutover(unittest.TestCase):
+    def test_quiet_connection_close_logs_sqlite_failure(self):
+        class BrokenConnection:
+            def close(self):
+                raise sqlite3.OperationalError("injected close failure")
+
+        with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+            ControlPlane._close_quietly(BrokenConnection())
+        self.assertTrue(any("connection close failed" in line for line in logs.output))
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-restore-atom-")
         _server_root(self.tmp)

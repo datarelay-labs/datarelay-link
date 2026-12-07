@@ -79,13 +79,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_control_plane.py:ControlPlane._close_quietly:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 579,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_internet_destination:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
