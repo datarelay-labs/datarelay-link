@@ -2528,3 +2528,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not claim HTTP-01 permission setup succeeded when TLS-tree or ancestor traversal chmod fails | MCP TLS HTTP-01 publication / S6 | IMPLEMENTED; focused and full lifecycle tests PASS | RED: injected `PermissionError` at both required chmod points was swallowed. GREEN: failures raise `ACME_WEBROOT_PERMISSIONS`; focused HTTP-01 tests PASS 3/3; full MCP TLS lifecycle suite exit 0 with owner-specified sbin PATH and approved local loopback; strict ratchet PASS S1-S5/S7=0, S6=306 after pruning two fixed rows; `git diff --check` PASS. | `80b69293e68a1ae3b82f2ab2d6ccd9232c55cbf6` | 306 exact S6 IDs are listed in phase 219; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
+
+
+### Phase 220 — surface activation checkpoint cleanup errors
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve the backup failure while exposing failure to remove its activation checkpoint | ControlPlane checkpoint cleanup / S6 | IMPLEMENTED; focused regression PASS | RED: injected temp backup unlink `PermissionError` produced no log. GREEN: cleanup warning includes exception class and primary backup exception is re-raised; restore atomic-cutover suite PASS 14/14; strict ratchet PASS S1-S5/S7=0, S6=305 after pruning; `git diff --check` PASS. | `fba182c2024b954bbc13268f883c933afd0e016e` | 305 exact S6 IDs listed in phase 220; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
