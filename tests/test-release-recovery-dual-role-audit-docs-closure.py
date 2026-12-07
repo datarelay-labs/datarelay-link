@@ -272,6 +272,13 @@ frpctl_audit_tail
             self.assertEqual(cmd.get("roles"), "client")
             self.assertIn("agent", cmd.get("summary", "").lower())
 
+    def test_unsupported_combined_roles_do_not_resolve_generic_commands(self):
+        for role in ("both", "dual"):
+            with self.subTest(role=role):
+                self.assertEqual(CATALOG.commands_for_role(role), [])
+                self.assertEqual(CATALOG.roots_for_role(role), [])
+                self.assertEqual(GRAMMAR.match(["system", "update", "product"], role)["status"], "role")
+
     def test_conflicting_role_is_rejected_before_dispatch(self):
         src = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
         guard = src.index('case "$(frpctl_role_token)" in', src.index("frpctl_dispatch()"))

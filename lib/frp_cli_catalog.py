@@ -669,7 +669,11 @@ def role_parts(role):
 def role_allows(roles, role):
     client, server = role_parts(role)
     if roles == "any":
-        return True
+        # "any" means either installed product role, not an unrecognized or
+        # combined role token. Keep the conflict token for the explicit
+        # read-only diagnostics path; tools/frpctl rejects every other action
+        # before dispatch when both role markers are present.
+        return client or server or (role or "").strip().lower() == "conflict"
     if roles == "server":
         return server
     if roles == "client":
