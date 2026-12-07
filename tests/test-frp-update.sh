@@ -852,6 +852,42 @@ grep -qF 'shared host-role directory lock exists' "$WORKDIR/case-l-server-lock.o
 wait "$SERVER_LOCK_HOLDER"
 pass "CASE L FRP update joins shared host-role lock"
 
+# --- CASE M: Agent updater never switches to the Server lifecycle lock based
+# solely on stale opposite-role FRP binary/config artifacts.
+M="$WORKDIR/case-m"
+cp -a "$L_AGENT" "$M"
+write_dummy_frps "$M/usr/local/bin/frps" "0.70.0"
+printf 'bindPort = 7000\n' >"$M/etc/frp/frps.toml"
+FRP_ROLE_TEST_ROOT="$M" frp_detect_host_role
+[[ "$FRP_HOST_ROLE" == client || "$FRP_HOST_ROLE" == partial_client ]] ||
+  fail "CASE M stale Server artifacts changed the detected Agent role: $FRP_HOST_ROLE"
+CLIENT_LOCK="$M/etc/frp/client-manage.lock"
+CLIENT_LOCK_READY="$WORKDIR/case-m-agent-lock.ready"
+(
+  exec 9>>"$CLIENT_LOCK"
+  flock -n 9
+  : >"$CLIENT_LOCK_READY"
+  sleep 2
+) &
+client_lock_holder=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$CLIENT_LOCK_READY" ]] && break
+  sleep 0.02
+done
+[[ -f "$CLIENT_LOCK_READY" ]] || fail "Agent lifecycle lock holder did not start"
+if run_update "$M" --check >"$WORKDIR/case-m.out" 2>&1; then
+  wait "$client_lock_holder"
+  fail "CASE M Agent updater bypassed the Agent lock due to stale Server artifacts"
+fi
+grep -q 'another Data Relay Link Agent management operation is already running' \
+  "$WORKDIR/case-m.out" || {
+  cat "$WORKDIR/case-m.out" >&2
+  wait "$client_lock_holder"
+  fail "CASE M Agent updater did not use its role-specific lifecycle lock"
+}
+wait "$client_lock_holder"
+pass "CASE M Agent update stays on Agent lifecycle lock"
+
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"
 echo "TOKEN_PRESERVED=PASS"

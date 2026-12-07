@@ -683,7 +683,7 @@ fi
 export FRP_TXN_ROLE
 
 # Serialize against other lifecycle mutations for the same role.
-if [[ "$UPDATE_ROLE" == "client" && "$HAS_SERVER" != "1" ]]; then
+if [[ "$UPDATE_ROLE" == "client" ]]; then
   if [[ -f /usr/local/lib/drlink/frp-client-common.sh ]]; then
     # shellcheck disable=SC1091
     . /usr/local/lib/drlink/frp-client-common.sh
