@@ -418,6 +418,17 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                         continue
                     self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
 
+    def test_navigation_commands_and_workflows_resolve_to_implementations(self):
+        dispatcher = (ROOT / "tools" / "frpctl").read_text()
+        for key, rows in catalog.NAVIGATION_TREE.items():
+            role = "client" if key.startswith("client") else "server"
+            for _action, label, _description, kind, target in rows:
+                with self.subTest(menu=key, label=label):
+                    if kind == "command":
+                        self.assertIsNotNone(catalog.find(target.split(), role), target)
+                    elif kind == "workflow":
+                        self.assertRegex(dispatcher, r"(?m)^\s*%s\)" % re.escape(target))
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
