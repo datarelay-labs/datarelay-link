@@ -45,18 +45,25 @@ class ConnectionWriter:
                 self.conn.execute("COMMIT")
             else:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
-        except BaseException:
+        except BaseException as operation_error:
+            rollback_error = None
             if savepoint is not None and self.conn.in_transaction:
                 try:
                     self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
                     self.conn.execute("RELEASE SAVEPOINT " + savepoint)
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    rollback_error = exc
             elif owns and self.conn.in_transaction:
                 try:
                     self.conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    rollback_error = exc
+            if rollback_error is not None:
+                failure = sqlite3.OperationalError(
+                    "writer transaction rollback could not be confirmed"
+                )
+                failure.add_note("rollback error type: %s" % type(rollback_error).__name__)
+                raise failure from operation_error
             raise
 
 

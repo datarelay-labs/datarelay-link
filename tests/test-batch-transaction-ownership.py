@@ -118,6 +118,22 @@ class BatchTransactionOwnership(unittest.TestCase):
         self.assertIsNone(conn.execute("SELECT value FROM system_meta WHERE key='inner-sentinel'").fetchone())
         conn.execute("COMMIT")
 
+    def test_connection_writer_surfaces_unconfirmed_savepoint_rollback(self):
+        import sqlite3
+        from drlink_control_db import ConnectionWriter
+
+        class RollbackFailureConnection:
+            in_transaction = True
+
+            def execute(self, statement):
+                if statement.startswith("ROLLBACK TO SAVEPOINT"):
+                    raise sqlite3.OperationalError("injected savepoint rollback failure")
+
+        with self.assertRaisesRegex(sqlite3.OperationalError, "rollback could not be confirmed") as ctx:
+            with ConnectionWriter(RollbackFailureConnection()).batch():
+                raise Boom("original writer operation failed")
+        self.assertIsInstance(ctx.exception.__context__, Boom)
+
     def test_operation_write_and_audit_roll_back_together_inside_outer_transaction(self):
         self.plane.conn.execute("BEGIN IMMEDIATE")
         original_audit = self.plane._audit
