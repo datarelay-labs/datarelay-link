@@ -1,5 +1,5 @@
 {
-  "candidate_sha": "98a4f1d989fef3229c18ec6de25726d9bd47f35b",
+  "candidate_sha": "987c340bcce1d203b23e522bb627ef0d2029fd52",
   "evidence": [
     {
       "path": "run-logs/structural-hardening-20261203.md",
@@ -23,8 +23,8 @@
     },
     {
       "path": "run-logs/structural-hardening-product-wide-ledger.md",
-      "sha256": "05755f23c22fc426dc5d7eb82e8b044540ad251e11cba11d76888e735ee73f84",
-      "size": 469645
+      "sha256": "5f007e2ebf6bb64241573dfcd00e36aa74d23e0b5e7a6b5ef68d3df73b50b77c",
+      "size": 470695
     },
     {
       "path": "run-logs/structural-hardening-product-wide-phase-1.md",
@@ -145,6 +145,11 @@
       "path": "run-logs/structural-hardening-product-wide-phase-12-20261205.md",
       "sha256": "65a9cf13edcf41da63927d3bd617cd66f80dca8ec66f53fc2a8798005e9642ee",
       "size": 3587
+    },
+    {
+      "path": "run-logs/structural-hardening-product-wide-phase-120-20261207.md",
+      "sha256": "fe651cffb37814d1aaff7ce6ad6302984f1731d7040be4b783bef05cf51f6fe2",
+      "size": 2610
     },
     {
       "path": "run-logs/structural-hardening-product-wide-phase-13-20261205.md",
