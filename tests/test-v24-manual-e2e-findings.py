@@ -250,9 +250,9 @@ class DoctorPresentationTests(unittest.TestCase):
 
         (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
         (root / "etc/frp/frps.toml").write_text("bindPort = 7000\n", encoding="utf-8")
-        dual = doctor.detect_role(doctor.Paths(str(root)))
-        self.assertEqual(dual["role"], "dual")
-        self.assertEqual(dual["label"], "DRLink Server + Agent Host")
+        conflict = doctor.detect_role(doctor.Paths(str(root)))
+        self.assertEqual(conflict["role"], "conflict")
+        self.assertEqual(conflict["label"], "Conflicting Server and Agent roles")
 
         import frp_support_bundle as support
 
@@ -285,9 +285,9 @@ class DoctorPresentationTests(unittest.TestCase):
         (root / "var/lib/drlink/drlink.db").write_text("", encoding="utf-8")
         (root / "usr/local/bin/frpc").write_text("#!/bin/sh\n", encoding="utf-8")
         (root / "etc/systemd/system/drlink-client.service").write_text("[Unit]\n", encoding="utf-8")
-        dual = doctor.detect_role(doctor.Paths(str(root)))
-        self.assertEqual(dual["role"], "dual")
-        self.assertEqual(dual["label"], "DRLink Server + Agent Host")
+        conflict = doctor.detect_role(doctor.Paths(str(root)))
+        self.assertEqual(conflict["role"], "conflict")
+        self.assertEqual(conflict["label"], "Conflicting Server and Agent roles")
 
         (root / "etc/frp/frpc.toml").unlink()
         (root / "etc/frp/client-identity.key").unlink()
