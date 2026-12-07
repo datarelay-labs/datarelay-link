@@ -240,8 +240,14 @@ def apply(paths, expected, sandbox):
             try:
                 if os.readlink(proc) in (engine, engine + " (deleted)"):
                     raise Protected()
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
+            except (FileNotFoundError, ProcessLookupError):
+                # The process exited during enumeration; there is no longer
+                # an executable whose ownership could block cleanup.
                 continue
+            except PermissionError as exc:
+                # An unreadable process may still be using the Agent engine;
+                # cleanup must stop when ownership cannot be inspected.
+                raise Protected() from exc
     if plan(paths) != expected:
         raise Protected()
     for name in current["files"]:
