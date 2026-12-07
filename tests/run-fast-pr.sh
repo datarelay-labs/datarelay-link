@@ -81,7 +81,8 @@ python3 tests/test-cli-navigation-consistency.py \
   PublicCommandInventory.test_help_commands_matches_role_and_hidden_catalog_inventory \
   PublicCommandInventory.test_every_public_command_path_token_is_reachable_by_tab_for_its_role \
   PublicCommandInventory.test_public_positional_selector_candidates_match_role_and_acceptance \
-  PublicCommandInventory.test_tail_fields_and_enumerated_values_are_reachable_by_tab
+  PublicCommandInventory.test_tail_fields_and_enumerated_values_are_reachable_by_tab \
+  PublicCommandInventory.test_quoted_paths_with_spaces_remain_one_argument_and_bad_quotes_fail_closed
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-ux02-remote-service-wizard.py

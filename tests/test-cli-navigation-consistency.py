@@ -30,9 +30,11 @@ sys.path.insert(0, str(ROOT / "lib"))
 import frp_cli_catalog as catalog  # noqa: E402
 import drlink_v24_wizard as wiz  # noqa: E402
 from frp_ctl_grammar import (  # noqa: E402
+    ParseError,
     _role_argument_completion,
     completion_candidates,
     match,
+    tokenize,
 )
 
 CTL = ROOT / "tools" / "frpctl"
@@ -321,6 +323,20 @@ class PublicCommandInventory(unittest.TestCase):
                                 for value in values:
                                     self.assertIn(value, enum, (line, field))
         self.assertEqual(checked, 35)
+
+    def test_quoted_paths_with_spaces_remain_one_argument_and_bad_quotes_fail_closed(self):
+        cases = (
+            ('test configuration "Bundle Drafts/current bundle.json"', "server"),
+            ('system apply configuration "Bundle Drafts/current bundle.json"', "client"),
+            ('system backup "Backup Files/nightly copy.tar.gz"', "server"),
+        )
+        for line, role in cases:
+            with self.subTest(line=line):
+                tokens = tokenize(line)
+                self.assertEqual(tokens[-1], line.split('"', 1)[1].rsplit('"', 1)[0])
+                self.assertNotEqual(match(tokens, role).get("status"), "error")
+        with self.assertRaises(ParseError):
+            tokenize('test configuration "Bundle Drafts/current bundle.json')
 
 
 class WizardSemantics(unittest.TestCase):
