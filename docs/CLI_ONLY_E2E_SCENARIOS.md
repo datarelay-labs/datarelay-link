@@ -4,11 +4,11 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `106d4e40324af3364b6f7b695fdfc5d3c7a9c35fd4b247ca5693bf1f47d69a41`
+> **Canonical Full User E2E SHA256:** `f5b72a07127188d71801c27899c7ffebe87fbaac9de494bee073906ed5c225a5`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02). Use authorized native hosts for user E2E; isolated processes/temporary ports provide supporting evidence only.
+> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02); Docker/container hosts are not permitted E2E infrastructure (native-only scope clarified 2026-12-06). Do not create/use containers to replace missing native E2E hosts or to qualify topology, performance or soak behavior. Use authorized native hosts; test-only container distro CI/security fixtures remain supporting evidence only.
 
 ## 1. Scope and complete original-ID traceability
 

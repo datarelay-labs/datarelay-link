@@ -66,6 +66,7 @@ The selected runtime performs implementation, deterministic testing, and termina
 
 ## Public product and user tests
 
+- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts. Test-only container distro matrices and security fixtures remain test infrastructure and cannot qualify native product behavior.
 - Actual installed `drlink help commands` and the tested HEAD define public CLI truth, then the current CLI Master/reference documents. Do not use an old FRP or other-repository copy as a command oracle.
 - `docs/FULL_USER_E2E_SCENARIOS.md` is the authoritative **116-ID** live user contract. An E2E request starts the independent runnable criteria immediately without a prerequisite FCS, global lab readiness or preliminary code audit.
 - For E2E, do not run separate connection/reachability, SSH host-key, port, ping, or readiness preflight probes. Use the configured SSH settings and start actual scenario actions directly; record errors only from those actions and continue independent work. Preserve normal security enforcement and actual product security test criteria.

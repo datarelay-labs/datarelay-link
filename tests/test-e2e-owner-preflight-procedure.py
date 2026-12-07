@@ -65,6 +65,20 @@ class E2EProcedureGuard(unittest.TestCase):
         self.assertNotIn("probe all configured test hosts", self.canonical)
         self.assertNotIn("probing the configured hosts", self.canonical)
 
+    def test_native_only_product_deployment_scope(self):
+        cli = (ROOT / "docs/CLI_ONLY_E2E_SCENARIOS.md").read_text(encoding="utf-8")
+        method = (ROOT / "docs/E2E_TEST_METHOD_POLICY.md").read_text(encoding="utf-8")
+        release = (ROOT / "docs/RELEASE_VALIDATION.md").read_text(encoding="utf-8")
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for doc in (self.canonical, self.procedure, cli, method, release, agents):
+            self.assertIn("Docker", doc)
+            self.assertIn("native", doc.lower())
+            self.assertIn("test-only", doc.lower())
+        for readme in ("README.md", "README.ko.md"):
+            content = (ROOT / readme).read_text(encoding="utf-8")
+            self.assertIn("out of scope", content.lower())
+            self.assertNotIn("roadmap work for a later release line", content)
+
     def test_disposable_test_host_authorization_and_pretest_cleanup(self):
         # Owner approval covers assigned test hosts, not unrelated machines.
         self.assertIn("Owner-authorized destructive TEST HOST scope", self.canonical)

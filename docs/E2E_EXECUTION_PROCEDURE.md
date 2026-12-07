@@ -2,6 +2,8 @@
 
 **Status:** Profile-aware auditor/engineering procedure. Use `docs/FULL_USER_E2E_SCENARIOS.md` for full 116-ID qualification and `docs/CLI_ONLY_E2E_SCENARIOS.md` for the explicitly selected 102-ID direct CLI functional test. This procedure cannot reduce the 116 scenario entries, their applicable direct and AI/MCP coverage, strict real traffic, 3,600-second soak, or two same-HEAD PASS gates.
 
+**Owner native-only deployment scope (2026-12-06):** Use existing authorized native Server/Agent hosts for User E2E. Do not create or use Docker/container hosts to replace missing native hosts or to qualify topology, performance or soak behavior. Container distro CI and security fixtures are test-only evidence; never promote them to native E2E PASS.
+
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.
 
 ### Test-method documentation proposal — review boundary (2026-11-01)

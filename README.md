@@ -110,7 +110,7 @@ flowchart LR
 
 No external database service is required. The Server remains Linux-based. macOS and Windows are supported Agent Host platforms according to the validated platform matrix.
 
-Docker Server deployment is not part of the v2.4 target; it is roadmap work for a later release line.
+**Product deployment is native only:** Server on Linux/systemd and Agent on supported native platforms. Docker/Compose/container deployment is outside the product scope, not a later-release roadmap item. Test-only container distro matrices and security fixtures do not represent a supported deployment or replace native-host qualification.
 
 ## Key capabilities
 
@@ -347,7 +347,7 @@ v2.4.0 does not require:
 
 ```text
 Web UI
-Docker Server deployment
+Docker/Compose/container product deployment (out of scope)
 external database server
 central SaaS control plane
 HA database cluster

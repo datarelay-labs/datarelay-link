@@ -36,8 +36,8 @@ All mandatory platform-native and previously discovered major regression checks,
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-11-02): LXC/LXD is excluded from Data Relay Link E2E.**
-Do not create, start, require, or retain LXC/LXD containers, images or lab snapshots as test prerequisites.
+**Owner execution-environment decision (2026-11-02; native-only scope clarified 2026-12-06): LXC/LXD is excluded from Data Relay Link E2E, and Docker/container hosts are not permitted E2E infrastructure.**
+Do not create, start, require, or retain LXC/LXD or Docker containers, images or lab snapshots as test prerequisites. Do not create or use Docker/container hosts to compensate for missing native E2E hosts, topology, performance or soak qualification. Product deployment is native Linux/systemd Server and supported native Agent platforms; test-only container distro CI and security fixtures remain supporting evidence only.
 Use authorized native Server/Agent hosts for real public-surface E2E. Bounded isolated
 processes and temporary loopback ports may support component/fault-injection evidence,
 but cannot substitute for installed-host Full User E2E or the two exact-HEAD release
