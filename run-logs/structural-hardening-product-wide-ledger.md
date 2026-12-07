@@ -2591,3 +2591,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve schema safety checks when sqlite3.Connection cannot carry a cache mark | AI job schema cache / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Stock connection regression PASS 1/1; three schema probes across three calls; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause cites exact behavior and test. | `82fb9f3da4abc5dc6aec6962acc078ade3aca24e` | 304 exact S6 IDs listed in phase 228; this ID and prior explicit dispositions are retained; all remaining S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 229 — retain optional SQLite sidecar cleanup behavior
+
+| Requirement | Domain | Disposition | Evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Restore safely when SQLite WAL/SHM sidecars do not exist | ControlPlane database restore / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Targeted restore regression PASS 1/1 verifies restored revision with both sidecars absent; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause names exact missing-file condition and test. | `bd1348fb8f7586fd3c6f6c6469c335ceeeb6094f` | 304 exact S6 IDs listed in phase 229; this ID and prior explicit dispositions are retained; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
