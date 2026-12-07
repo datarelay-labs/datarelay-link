@@ -1929,7 +1929,8 @@ _IMPACT_BY_PATH = {
         "renewal fails."
     ),
     ("set", "remote-service"): (
-        "Creates or edits a Remote Service; editing or disabling can "
+        "A new name creates a Remote Service; an existing name edits it. "
+        "Editing or disabling can "
         "interrupt connections that use it."
     ),
     ("set", "remote-access", "disabled"): (

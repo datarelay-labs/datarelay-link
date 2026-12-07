@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
 import frp_cli_catalog as cli_catalog  # noqa: E402
+from frp_ctl_grammar import context_help  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, run_remote_service_wizard, set_wizard_io  # noqa: E402
 
@@ -160,6 +161,11 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         self.assertIn("A new Remote Service name creates one", text)
         self.assertIn("an existing name opens its edit Wizard", text)
         self.assertIn("Literal IP/FQDN values must first be registered", text)
+
+    def test_question_help_explains_name_based_create_and_edit(self):
+        text = context_help(["set", "remote-service"], "client")
+        self.assertIn("A new name creates a Remote Service", text)
+        self.assertIn("an existing name edits it", text)
 
 
 if __name__ == "__main__":
