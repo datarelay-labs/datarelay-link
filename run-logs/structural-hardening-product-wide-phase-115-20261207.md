@@ -13,6 +13,13 @@ Candidate tested: `d2bf88f9fe6c238072f1fe87358fadb6baccce65` on `feat/structural
 
 The artifact refresh at `d2bf88f9` restored derived-bundle parity, SHA256SUMS parity, manifest provenance, ordering and `DRLINK_DERIVED_ARTIFACT_INTEGRITY=PASS`. Development provenance warns that bundle source was built at source `7ee234d7` before the artifact commit; this is the repository's expected development identity and no strict release provenance is claimed.
 
+## Follow-up regression execution at `9c233d7c7db9235e360196407071fd29b1c61e2c`
+
+The missing post-classifier CLI navigation regression was run at this exact HEAD; no product source changed since the `d2bf88f9` Fast PR candidate:
+
+- `python3 tests/test-cli-navigation-consistency.py` — PASS 48/48 in 108.198s. This closes the previously unexecuted focused navigation suite for its exact tested HEAD; it does not close CLI-DISC user-surface acceptance.
+- Exact-head GitHub Actions lookup at time of record: Engineering System `47727294172` SUCCESS; lint `47727293735`, Windows `47727293706`, and macOS `47727293752` IN_PROGRESS; P0 derived synchronization `47727293808` SKIPPED by policy. No status is inferred for in-progress workflows.
+
 ## CLI-DISC focused implementation reconciliation
 
 The focused work from `a07c8382`, `d58f9177`, `08eb76f8`, `799af002`, `82a3a8f1`, `f6e098c5`, and `7ee234d7` is now cross-referenced in the tracked ledger. It covers access Rule creation/edit discovery alongside global enforcement, per-Rule deletion versus bulk reset, Server revision-pair diff discovery from read-only inventory, Agent ConfigurationBundle diff compatibility, and operator PTY/help scope.
