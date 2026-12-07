@@ -1820,3 +1820,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Check `?` help at every visible public command-path prefix for each allowed role, including role-correct next tokens and static argument choices | CLI discoverability / CLI-DISC-002, CLI-DISC-003, CLI-DISC-007 | IMPLEMENTED; focused matrix and registration guard PASS | Added a 293-stage Server/Agent matrix covering all visible path prefixes. RED: orphan-suite coverage rejected the missing Fast PR registration. GREEN: focused matrix PASS; orphan-suite PASS (441 top-level + 68 Windows candidates); `.engineering/tests.yaml` parse and `git diff --check` PASS. | `3552e771` | Static catalog evidence only; dynamic inventory, full help/Tab/parser/docs parity, installed roles, real user journeys, macOS/libedit and frozen-candidate acceptance remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
+
+### Phase 138 — Same-session completion inventory refresh
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Verify a successful mutation refreshes the same interactive session's completion inventory | CLI discoverability / CLI-DISC-003, CLI-DISC-006 | PROVEN for isolated AI Access selector fixture | Real PTY with isolated stub updates its returned payload after `set ai-access trigger`; same-session Tab completes the new `refreshed-rule` without another dispatch. `bash tests/test-frpctl-pty-completion.sh` PASS on GNU Readline, including dynamic-refresh marker and final suite PASS; `git diff --check` PASS. | `fd38ca69` | Only one resource and successful stubbed mutation are covered. Other resource categories, failed mutation, installed Server/Agent and macOS/libedit remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
