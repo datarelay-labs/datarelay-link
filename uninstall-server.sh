@@ -20,8 +20,8 @@ product directories are deleted. Backup/restore is the way to keep data.
   --purge   Compatibility alias; same as default complete uninstall
   --yes     Compatibility alias; accepted and ignored
 
-If a client role is also installed, only server-owned artifacts are
-removed. Shared files required by the remaining client role are kept.
+Server and Agent roles cannot coexist on one host. If role detection finds
+conflicting or ambiguous state, this command refuses before changing files.
 EOF
       exit 0
       ;;

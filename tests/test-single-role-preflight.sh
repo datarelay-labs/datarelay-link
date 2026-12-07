@@ -595,10 +595,18 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
         assert result.returncode == 0, (role, result.returncode, result.stderr)
 
     def snapshot(fixture):
-        return {
-            str(path.relative_to(fixture)): path.read_bytes()
-            for path in fixture.rglob("*") if path.is_file()
-        }
+        result = {}
+        for path in fixture.rglob("*"):
+            relative = str(path.relative_to(fixture))
+            if path.is_symlink():
+                result[relative] = ("symlink", os.readlink(path), path.lstat().st_mode)
+            elif path.is_dir():
+                result[relative] = ("directory", path.stat().st_mode)
+            elif path.is_file():
+                result[relative] = ("file", path.read_bytes(), path.stat().st_mode)
+            else:
+                result[relative] = ("other", path.lstat().st_mode)
+        return result
 
     # Run each real installer entry function against the opposite installed
     # role. Both installation orders must reject before changing any fixture.
@@ -620,6 +628,36 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
         assert "refusing" in result.stderr.lower(), (role, result.stderr)
         assert snapshot(fixture) == before, (role, "opposite-role install changed fixture")
     print("OPPOSITE_ROLE_INSTALL_NO_MUTATION=PASS")
+
+    # Both uninstallers must reject opposite-role and conflicting state before
+    # changing any file. This is the public fail-closed contract for the
+    # unsupported combined-role topology.
+    for role, fixture, script in (
+        ("server", client_root, "uninstall-server.sh"),
+        ("client", server_root, "uninstall-client.sh"),
+        ("server", Path(sys.argv[7]), "uninstall-server.sh"),
+        ("client", Path(sys.argv[7]), "uninstall-client.sh"),
+    ):
+        before = snapshot(fixture)
+        env = dict(os.environ, FRP_UNINSTALL_TEST_ROOT=str(fixture))
+        result = subprocess.run(
+            ["bash", str(root / script)], env=env, capture_output=True, text=True,
+        )
+        assert result.returncode != 0, (
+            script, "accepted conflicting role", fixture, result.stdout, result.stderr,
+        )
+        assert "refusing mutation" in result.stderr.lower() or "refusing" in result.stderr.lower(), (
+            script, result.stderr,
+        )
+        assert snapshot(fixture) == before, (script, "changed conflicting role fixture")
+    print("OPPOSITE_ROLE_UNINSTALL_NO_MUTATION=PASS")
+
+    server_help = subprocess.check_output(
+        ["bash", str(root / "uninstall-server.sh"), "--help"], text=True,
+    ).lower()
+    assert "if a client role is also installed" not in server_help, server_help
+    assert "refus" in server_help and "conflict" in server_help, server_help
+    print("SINGLE_ROLE_UNINSTALL_HELP_CONTRACT=PASS")
 
     for role in ("server", "client"):
         units = sorted((root / role).glob("drlink-*.service"))
