@@ -755,8 +755,8 @@ def detect_role(paths):
 
     if server_n >= 1 and client_n >= 1:
         result.update({
-            'role': 'ambiguous',
-            'label': 'Ambiguous',
+            'role': 'unknown',
+            'label': 'Unknown or inconsistent Server and Agent markers',
             'confidence': 'none',
             'status': FAIL,
             'reason': 'Server and Agent Host markers are inconsistent',
@@ -4270,7 +4270,7 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
         {
             'partial_client': 'complete the Agent install or run sudo drlink system update product; do not re-enroll over a damaged identity',
             'partial_server': 're-run the server installer to complete missing components',
-            'ambiguous': 'inspect leftover Server and Agent files before taking further action',
+            'conflict': 'inspect inconsistent Server and Agent files before taking further action',
             'uninstalled': 'install the Server or Agent bootstrap first',
         }.get(report.role, ''),
         'host',

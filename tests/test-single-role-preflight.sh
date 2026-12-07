@@ -129,7 +129,19 @@ if FRP_ROLE_TEST_ROOT="$corrupt" frp_require_single_host_role server >/dev/null 
   exit 1
 fi
 
-python3 - "$ROOT" "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" "$server" "$agent" "$conflict" "$corrupt" <<'PY'
+ambiguous="$WORK/ambiguous"
+mkdir -p "$ambiguous/usr/local/bin"
+: >"$ambiguous/usr/local/bin/frps"
+: >"$ambiguous/usr/local/bin/frpc"
+expect_role "$ambiguous" unknown
+for role in server client; do
+  if FRP_ROLE_TEST_ROOT="$ambiguous" frp_require_single_host_role "$role" >/dev/null 2>&1; then
+    echo "FAIL $role installer accepted inconsistent role markers" >&2
+    exit 1
+  fi
+done
+
+python3 - "$ROOT" "$ROOT/install-server.sh" "$ROOT/install-client.sh" "$ROOT/lib/frp-server-upgrade.sh" "$server" "$agent" "$conflict" "$corrupt" "$ambiguous" <<'PY'
 from pathlib import Path
 import os
 import shutil
@@ -162,7 +174,7 @@ assert "exactly one concurrent process owns the lock" in windows_lock_test
 sys.path.insert(0, str(root / "lib"))
 from frp_doctor import Paths, detect_role
 # The service-start guard refuses conflicting or corrupt role state.
-for fixture in (sys.argv[7], sys.argv[8]):
+for fixture in (sys.argv[7], sys.argv[8], sys.argv[9]):
     for expected_role in ("server", "client"):
         result = subprocess.run(
             [sys.executable, str(root / "lib/frp_doctor.py"), "--root", fixture,
@@ -173,7 +185,7 @@ for fixture in (sys.argv[7], sys.argv[8]):
         )
 from frp_support_bundle import BundleBuilder
 from frp_cli_catalog import role_parts
-expected = ("partial_server", "partial_client", "conflict", "unknown")
+expected = ("partial_server", "partial_client", "conflict", "unknown", "unknown")
 with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
     base = Path(temp)
     server_root = base / "server"
@@ -241,11 +253,14 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
 assert role_parts("partial_server") == (False, True)
 assert role_parts("partial_client") == (True, False)
 assert role_parts("conflict") == (False, False)
-for fixture, want in zip(sys.argv[5:9], expected):
+for fixture, want in zip(sys.argv[5:10], expected):
     got = detect_role(Paths(fixture))["role"]
     assert got == want, (fixture, got, want)
-expected_cli = ("partial_server", "partial_client", "conflict", "unknown")
-for fixture, want in zip(sys.argv[5:9], expected_cli):
+ambiguous_info = detect_role(Paths(sys.argv[9]))
+assert ambiguous_info["status"] == "FAIL", ambiguous_info
+assert "inconsistent" in ambiguous_info["label"].lower(), ambiguous_info
+expected_cli = ("partial_server", "partial_client", "conflict", "unknown", "unknown")
+for fixture, want in zip(sys.argv[5:10], expected_cli):
     env = dict(os.environ, FRP_CTL_SOURCED="1", FRP_CTL_TEST_ROOT=fixture)
     got = subprocess.check_output(
         ["bash", "-c", 'source "$1"; frpctl_role_token', "bash", str(root / "tools/frpctl")],
