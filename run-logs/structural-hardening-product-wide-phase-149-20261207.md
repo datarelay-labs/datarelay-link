@@ -7,7 +7,8 @@
 - **Structural fix:** Updated `AGENTS.md`, English/Korean README, canonical Full User E2E, E2E procedure/method, release validation, and the CLI-only contract generator/source. Regenerated `docs/CLI_ONLY_E2E_SCENARIOS.md`. Container-only distro matrices/security fixtures remain explicitly test-only evidence, and their evidence labels were preserved. Added an owner-scope regression and registered it in Fast PR. No tracked host inventory exists in this checkout; no external/private inventory or test host was changed.
 - **GREEN:** `python3 tools/generate_cli_only_e2e_contract.py --check` PASS (`ORIGINAL_IDS=116; CLI_IDS=102; EXCLUDED_AI_MCP=14`); `python3 tests/test-e2e-owner-preflight-procedure.py` PASS 20/20; `python3 tests/test-cli-only-e2e-document-parity.py` PASS 10/10; `python3 tests/test-v24-doc-consistency.py` PASS 10/10; `bash tests/test-release-docs.sh` PASS; `bash -n tests/run-fast-pr.sh` and `git diff --check` PASS.
 - No E2E host or lab resource was created, used, modified or cleaned. No package checksum, distribution artifact, release manifest or SBOM was regenerated.
-- Source/doc/test commit and exact-head GitHub CI lookup: pending.
+- Source/doc/test commit: `a719c8865b1e70b51a300705b615cd64cb19daba`.
+- PR #339 head verified at the source SHA. Exact-head combined status returned `statuses=[]`; push workflow lookup returned `workflow_runs=[]`. No CI PASS is claimed.
 
 ## Exact residual IDs
 
