@@ -90,6 +90,20 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "recovery_required")
         self.assertEqual(json.loads(path.read_text()), before)
 
+    def test_exit_record_read_failure_is_not_collapsed_into_missing_exit(self):
+        self.sup.start("j-exit-read", "sleep 30", owner="p1", host_id="h1", execution_timeout=60)
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(JobError) as ctx:
+                self.sup._read_exit("j-exit-read")
+        self.assertEqual(ctx.exception.code, "recovery_required")
+
+    def test_malformed_exit_record_is_not_collapsed_into_missing_exit(self):
+        self.sup.start("j-exit-parse", "sleep 30", owner="p1", host_id="h1", execution_timeout=60)
+        (self.root / "j-exit-parse" / "exit").write_text("partial")
+        with self.assertRaises(JobError) as ctx:
+            self.sup._read_exit("j-exit-parse")
+        self.assertEqual(ctx.exception.code, "recovery_required")
+
     def test_start_is_async_and_output_pages_are_cursor_bounded(self):
         t0 = time.monotonic()
         rec = self.sup.start("j-async", "sleep 1; printf '%s' $(python3 -c \"print('x'*3000)\")",

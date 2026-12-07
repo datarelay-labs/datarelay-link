@@ -365,8 +365,13 @@ class JobSupervisor:
     def _read_exit(self, key: str) -> Optional[int]:
         try:
             return int((self._dir(key) / "exit").read_text().strip())
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError) as exc:
+            raise JobError(
+                "recovery_required",
+                "Agent job exit record could not be read or parsed",
+            ) from exc
 
     def _refresh(self, key: str) -> dict:
         with self._lock:
