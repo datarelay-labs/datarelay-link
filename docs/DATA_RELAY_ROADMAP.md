@@ -651,9 +651,12 @@ Reason:
 Narrowing systemd User=/CapabilityBoundingSet= for drlink-access,
 drlink-client (frpc), drlink-server (frps), and the allocator requires
 platform-specific installer compatibility validation (Amazon Linux 2 and
-older systemd) plus dual-role file ownership audits. Shipping that during
-v2.4.0 qualification risks installer/runtime instability for the 1–50 client
-target without changing the product contract.
+older systemd). Shipping that during v2.4.0 qualification risks
+installer/runtime instability for the 1–50 client target without changing the
+product contract.
+
+The former dual-role file-ownership audit is out of current scope because
+supported installations use one role per host.
 
 Post-v2.4 follow-up:
 

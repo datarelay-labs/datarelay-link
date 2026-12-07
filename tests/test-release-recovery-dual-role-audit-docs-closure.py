@@ -122,6 +122,18 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
         self.assertIn(expected, exhaustive)
         self.assertIn(expected, reconciliation)
 
+    def test_roadmap_does_not_retain_dual_role_ownership_as_a_requirement(self):
+        roadmap = (ROOT / "docs" / "DATA_RELAY_ROADMAP.md").read_text(
+            encoding="utf-8"
+        )
+        normalized = " ".join(roadmap.split())
+        self.assertNotIn("plus dual-role file ownership audits", roadmap)
+        self.assertIn(
+            "The former dual-role file-ownership audit is out of current scope "
+            "because supported installations use one role per host.",
+            normalized,
+        )
+
     def test_server_upgrade_has_no_dual_role_client_migration_claim(self):
         src = (LIB / "frp-server-upgrade.sh").read_text(encoding="utf-8")
         self.assertNotIn("dual-role legacy frpc", src)
