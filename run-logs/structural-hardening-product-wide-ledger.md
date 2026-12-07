@@ -2507,3 +2507,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Keep S6/v7 tests consistent with swallowed narrow failures and run focused residue/SQLite safety suites in Fast PR | Structural analyzer regression coverage / candidate gate | IMPLEMENTED; focused regressions PASS; broad gate reaches deferred artifact closure | RED: prior exact-head GitHub lint failed on stale `except ValueError: pass` expectation and Fast PR orphan audit named two suites. GREEN: analyzer PASS 16/16; residue PASS 2/2; pragma PASS 3/3; orphan inventory PASS (444+68). Captured full Fast PR ends at `DERIVED_BUNDLE_STALE`; NOT PASS, artifact refresh deferred to owner-directed frozen-candidate stage. | `a2806278b2f4e79ee2027ce2fdd64a9ca9f43b8a` | 310 S6 IDs listed in phase 216; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 217 — make hostname IP classification explicit
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve MCP TLS hostname semantics while making expected IP parse failures explicit | MCP TLS hostname validation / S6 | IMPLEMENTED; focused regressions PASS | RED: classifier regression failed before helper existed; existing ratchet row covered the no-op `ValueError` catch. GREEN: helper has explicit True/False result; IPv4/IPv6/DNS regression PASS 1/1; HSI hostname suite PASS 24/24; strict ratchet PASS S1-S5/S7=0, S6=309 after pruning; `git diff --check` PASS. | `0ef29eda1eef6c4888a75766c62e0d7072efd27d` | 309 exact S6 IDs are listed in phase 217; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
