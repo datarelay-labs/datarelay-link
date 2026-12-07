@@ -1901,8 +1901,8 @@ frp_server_apply_project_upgrade() {
   fi
 
   # Prior-stable v2.3 supervisors keep allocator/access ports open until
-  # cutover. Retire server units only; do not touch a dual-role legacy frpc
-  # here. Client-unit migration remains a post-success compatibility cleanup.
+  # cutover. Retire legacy Server units only after the replacement units are
+  # healthy; Agent lifecycle is managed by the separate Agent installer.
   if frp_server_upgrade_has_legacy_server_units; then
     if ! frp_server_upgrade_retire_legacy_server_units; then
       frp_server_upgrade_rollback "$snapshot"

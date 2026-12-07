@@ -108,6 +108,11 @@ def _extract_command_examples(text: str) -> list[str]:
 
 
 class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
+    def test_server_upgrade_has_no_dual_role_client_migration_claim(self):
+        src = (LIB / "frp-server-upgrade.sh").read_text(encoding="utf-8")
+        self.assertNotIn("dual-role legacy frpc", src)
+        self.assertNotIn("Client-unit migration remains a post-success compatibility cleanup", src)
+
     def test_show_enrollment_singular_catalog_and_runtime(self):
         cmd = CATALOG.find(("show", "enrollment"))
         self.assertIsNotNone(cmd)
