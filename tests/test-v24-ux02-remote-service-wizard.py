@@ -166,6 +166,7 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         text = context_help(["set", "remote-service"], "client")
         self.assertIn("A new name creates a Remote Service", text)
         self.assertIn("an existing name edits it", text)
+        self.assertNotIn("name-only form opens a reviewed edit wizard", text)
 
 
 if __name__ == "__main__":
