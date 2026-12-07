@@ -20,6 +20,8 @@ python3 tools/structure_lint.py --check
 python3 tests/test-structure-lint.py
 python3 tests/test-structure-lint-rules-v2.py
 python3 tests/test-worktree-audit-process-visibility.py
+python3 tests/test-agent-residue-safety.py
+python3 tests/test-control-db-pragmas.py
 python3 tests/test-retro-detect-report.py
 python3 tools/retro_detect.py --verify-manifest
 if git rev-parse --verify -q origin/main >/dev/null 2>&1; then

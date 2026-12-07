@@ -56,8 +56,11 @@ class StructureLintRules(unittest.TestCase):
     def test_s6_swallowed_broad_except(self):
         self.assertEqual(scan("def f():\n try:\n  g()\n except Exception:\n  pass\n"), ["S6"])
 
-    def test_s6_specific_or_handled_except_is_clean(self):
-        self.assertEqual(scan("def f():\n try:\n  g()\n except ValueError:\n  pass\n"), [])
+    def test_s6_narrow_swallowed_exception_is_a_finding(self):
+        self.assertEqual(scan("def f():\n try:\n  g()\n except ValueError:\n  pass\n"), ["S6"])
+
+    def test_s6_handled_exception_is_clean(self):
+        self.assertEqual(scan("def f():\n try:\n  g()\n except ValueError:\n  raise\n"), [])
         self.assertEqual(scan("def f():\n try:\n  g()\n except Exception:\n  log()\n"), [])
 
     def test_s6_broad_handler_must_not_report_success_after_failure(self):
