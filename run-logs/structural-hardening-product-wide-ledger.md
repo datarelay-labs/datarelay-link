@@ -2486,3 +2486,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not collapse permission or parse failures in a persisted Agent exit record into an absent record / terminal UNKNOWN outcome | MHJ process recovery | IMPLEMENTED; focused regression PASS | RED: injected exit-file `PermissionError` was swallowed and returned `None`. GREEN: confirmed missing record remains `None`; read and parse failures now return `recovery_required`. Tests PASS 3/3 (permission failure, malformed record, restart UNKNOWN behavior); analyzer fixtures PASS 18/18; strict ratchet PASS S6=330 (no structural count change); `git diff --check` PASS. | `3ae272bfa99706544228f307061305ecce6e78c0d` | 330 S6 findings remain open; 244 original behavior rows and remaining A1–A15/MHJ/HSI/PKG/ACR/SRE/CLI/Remote Service gates remain open/partial. |
+
+
+### Phase 214 — fail closed on unreadable structural scanner inputs
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Do not let unreadable executable Python files disappear from structural scanning | Structural analyzer integrity / S6 | IMPLEMENTED; focused regression PASS | RED: injected `PermissionError` was silently skipped. GREEN: scanner reports a fatal inspection error; regression PASS 19/19; strict ratchet PASS S1-S5/S7=0, S6=311 after pruning the fixed analyzer row; `git diff --check` PASS. | `6b9c6bc3739b48f0781ee924fa9c8533a0d1de2e` | 311 exact S6 IDs are listed in phase 214; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC and final-candidate gates remain open/partial. |
