@@ -135,6 +135,37 @@ def main() -> int:
         assert mod.acquire_host_role_lock(str(staging)) is None
         print("RESTORE_SHARED_ROLE_LOCK=PASS")
 
+        # Shell Server/Agent helpers select the mkdir protocol when the flock
+        # executable is absent. Restore must use that same path and release
+        # only the directory it owns.
+        fallback_lock_path = staging / "portable-host-role.lock"
+        no_flock_bin = staging / "no-flock-bin"
+        no_flock_bin.mkdir()
+        previous_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(no_flock_bin)
+        os.environ["DRLINK_HOST_ROLE_LOCK_FILE"] = str(fallback_lock_path)
+        fallback_lock = mod.acquire_host_role_lock("")
+        assert fallback_lock == ("directory", str(fallback_lock_path) + ".dir")
+        try:
+            try:
+                mod.acquire_host_role_lock("")
+            except mod.RestoreError as exc:
+                assert "shared host-role directory lock exists" in str(exc)
+            else:
+                raise AssertionError("restore did not contend on portable role lock")
+        finally:
+            mod.release_host_role_lock(fallback_lock)
+            if previous_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = previous_path
+            if previous_lock_path is None:
+                os.environ.pop("DRLINK_HOST_ROLE_LOCK_FILE", None)
+            else:
+                os.environ["DRLINK_HOST_ROLE_LOCK_FILE"] = previous_lock_path
+        assert not Path(str(fallback_lock_path) + ".dir").exists()
+        print("RESTORE_PORTABLE_SHARED_ROLE_LOCK=PASS")
+
         # Server restore may initialize an empty host or repair one Server.
         # It must never reinterpret an Agent, dual-role, or corrupt host as a
         # Server destination before the restore transaction starts.

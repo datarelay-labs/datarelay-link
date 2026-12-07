@@ -67,6 +67,7 @@ echo "=== public CLI / contract regressions ==="
 # Catch orphaned full-suite tests and installer config drift before main merge.
 bash tests/test-orphan-suite-coverage.sh
 bash tests/test-single-role-preflight.sh
+python3 tests/test-restore-preflight.py
 bash tests/test-frp-update.sh
 bash tests/test-cli-information-architecture.sh
 python3 tests/test-worktree-audit.py

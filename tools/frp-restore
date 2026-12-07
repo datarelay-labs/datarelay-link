@@ -1042,16 +1042,47 @@ def require_single_server_role(root: Path) -> str:
     )
 
 
-def acquire_host_role_lock(test_root: str = "") -> int | None:
+def acquire_host_role_lock(test_root: str = "") -> tuple[str, int | str] | None:
     """Join the installer/update host-role lock for a live Server restore."""
     if test_root:
         return None
+    path = Path(os.environ.get(
+        "DRLINK_HOST_ROLE_LOCK_FILE", "/run/drlink-host-role-install.lock"
+    ))
+    if shutil.which("flock") is None:
+        directory = Path(str(path) + ".dir")
+        if directory.is_symlink():
+            raise RestoreError("unsafe host role installation directory lock path")
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError as exc:
+            try:
+                owner = (directory / "pid").read_text(encoding="utf-8").strip()
+            except OSError:
+                owner = ""
+            raise RestoreError(
+                "shared host-role directory lock exists (owner PID %s); inspect and "
+                "clear it only after confirming no lifecycle operation is active"
+                % (owner or "unknown")
+            ) from exc
+        except OSError as exc:
+            raise RestoreError("could not acquire host role installation lock") from exc
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            pid_fd = os.open(str(directory / "pid"), flags, 0o600)
+            with os.fdopen(pid_fd, "w", encoding="ascii") as handle:
+                handle.write("%s\n" % os.getpid())
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception as exc:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+            raise RestoreError("could not initialize host role directory lock") from exc
+        return ("directory", str(directory))
     try:
         import fcntl
-
-        path = Path(os.environ.get(
-            "DRLINK_HOST_ROLE_LOCK_FILE", "/run/drlink-host-role-install.lock"
-        ))
         if path.is_symlink():
             raise RestoreError("unsafe host role installation lock path")
         fd = os.open(
@@ -1069,21 +1100,34 @@ def acquire_host_role_lock(test_root: str = "") -> int | None:
             raise RestoreError(
                 "another Server or Agent install/update/restore is already running"
             ) from exc
-        return fd
+        return ("file", fd)
     except RestoreError:
         raise
     except Exception as exc:
         raise RestoreError("could not acquire host role installation lock") from exc
 
 
-def release_host_role_lock(fd: int | None) -> None:
-    if fd is None:
+def release_host_role_lock(lock: tuple[str, int | str] | None) -> None:
+    if lock is None:
+        return
+    kind, value = lock
+    if kind == "directory":
+        directory = Path(str(value))
+        try:
+            owner = (directory / "pid").read_text(encoding="ascii").strip()
+            if owner == str(os.getpid()):
+                (directory / "pid").unlink()
+                directory.rmdir()
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
         return
     try:
         import fcntl
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(int(value), fcntl.LOCK_UN)
     finally:
-        os.close(fd)
+        os.close(int(value))
 
 
 def verify_restored_control_state(

@@ -176,6 +176,31 @@ grep -qF 'shared host-role directory lock exists' "$WORK/fallback-stale.out" || 
 }
 echo "SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS"
 
+mkdir -p "$WORK/no-flock-bin"
+python3_path="$(command -v python3)"
+if PATH="$WORK/no-flock-bin" DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" \
+  "$python3_path" - "$ROOT/tools/frp-restore" >"$WORK/restore-fallback-lock.out" 2>&1 <<'PY'
+import runpy
+import sys
+module = runpy.run_path(sys.argv[1], run_name="frp_restore_fallback_lock_test")
+try:
+    module["acquire_host_role_lock"]("")
+except module["RestoreError"] as exc:
+    print(str(exc))
+    raise SystemExit(75)
+raise SystemExit(0)
+PY
+then
+  echo "FAIL restore bypassed the Server portable shared lock" >&2
+  exit 1
+fi
+grep -qF 'shared host-role directory lock exists' "$WORK/restore-fallback-lock.out" || {
+  cat "$WORK/restore-fallback-lock.out" >&2
+  echo "FAIL restore did not join the Server portable lock protocol" >&2
+  exit 1
+}
+echo "SERVER_RESTORE_PORTABLE_LOCK=PASS"
+
 DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
   unset FRP_SERVER_TEST_ROOT
   FRP_SERVER_SOURCED=1
