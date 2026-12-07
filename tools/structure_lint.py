@@ -370,8 +370,8 @@ def _python_files():
             if p.suffix != ".py":
                 try:
                     first = p.read_text(encoding="utf-8").split("\n", 1)[0]
-                except (UnicodeDecodeError, OSError):
-                    continue
+                except (UnicodeDecodeError, OSError) as exc:
+                    raise SystemExit(f"structure-lint: cannot inspect {p.relative_to(ROOT)}: {exc}") from exc
                 if not (first.startswith("#!") and "python" in first):
                     continue
             seen.append(p)

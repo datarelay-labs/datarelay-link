@@ -2185,13 +2185,6 @@
    "line": 501,
    "rule": "S6",
    "step": "3"
-  },
-  "S6:tools/structure_lint.py:_python_files:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 373,
-   "rule": "S6",
-   "step": "3"
   }
  },
  "phase": "ratchet"

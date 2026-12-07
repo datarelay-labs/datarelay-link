@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("structure_lint", ROOT / "tools" / "structure_lint.py")
@@ -115,6 +117,24 @@ class StructureLintDetects(unittest.TestCase):
 
 
 class ClosureNeedsBehaviouralEvidence(unittest.TestCase):
+    def test_python_discovery_fails_closed_when_script_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            target = tools / "entrypoint"
+            target.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            original = Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if path == target:
+                    raise PermissionError("fixture denied")
+                return original(path, *args, **kwargs)
+
+            with mock.patch.object(lint, "ROOT", root), mock.patch.object(Path, "read_text", read_text):
+                with self.assertRaisesRegex(SystemExit, r"cannot inspect tools/entrypoint: fixture denied"):
+                    lint._python_files()
+
     def test_closed_rule_without_evidence_fails(self):
         problems = lint._closure_problems({"closed_rules": ["S4"], "closure_evidence": {}}, {})
         self.assertTrue(problems and "S4" in problems[0], problems)
