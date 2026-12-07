@@ -708,19 +708,20 @@ CREATE INDEX idx_audit_revision ON audit_events(revision);
 """
 
 
+def _apply_trusted_schema_off(conn: sqlite3.Connection) -> None:
+    """Disable trusted schema where the linked SQLite version supports it."""
+    if sqlite3.sqlite_version_info < (3, 31, 0):
+        return
+    conn.execute("PRAGMA trusted_schema = OFF")
+
+
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = FULL")
     conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    try:
-        conn.execute("PRAGMA trusted_schema = OFF")
-    except sqlite3.Error:
-        pass
-    try:
-        conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
-    except sqlite3.Error:
-        pass
+    _apply_trusted_schema_off(conn)
+    conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
 
 
 def current_schema_version(conn: sqlite3.Connection) -> int:
@@ -791,10 +792,7 @@ def connect_read_only(
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
-    try:
-        conn.execute("PRAGMA trusted_schema = OFF")
-    except sqlite3.Error:
-        pass
+    _apply_trusted_schema_off(conn)
     try:
         found = current_schema_version(conn)
     except sqlite3.DatabaseError as exc:
@@ -1228,10 +1226,7 @@ def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> s
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA synchronous = FULL")
     conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    try:
-        conn.execute("PRAGMA trusted_schema = OFF")
-    except sqlite3.Error:
-        pass
+    _apply_trusted_schema_off(conn)
     return conn
 
 
