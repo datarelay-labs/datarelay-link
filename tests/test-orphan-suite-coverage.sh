@@ -27,11 +27,21 @@ win_run_all_text="$(cat "$WIN_RUN_ALL")"
 # protect the existing Remote Service wizard and show/status diagnostics.
 for required_fast_test in \
   test-frpctl-pty-completion.sh \
+  test-cli-navigation-consistency.py \
   test-v24-ux02-remote-service-wizard.py \
   test-v24-ux03-service-diagnosis.py \
   test-v24-ux03-remote-service-show-diagnosis.py; do
   if ! grep -qF "$required_fast_test" <<<"$run_fast_text"; then
     echo "FAIL: required public UX regression is not registered in run-fast-pr.sh: $required_fast_test" >&2
+    exit 1
+  fi
+done
+
+for required_fast_case in \
+  test_every_navigation_action_has_a_purpose_description \
+  test_navigation_commands_and_workflows_resolve_to_implementations; do
+  if ! grep -qF "$required_fast_case" <<<"$run_fast_text"; then
+    echo "FAIL: CLI navigation contract case is not registered in run-fast-pr.sh: $required_fast_case" >&2
     exit 1
   fi
 done

@@ -73,6 +73,11 @@ bash tests/test-server-install-config.sh
 python3 tests/test-public-cli-grammar-parity.py
 python3 tests/test-ai-access-rule-discovery.py
 bash tests/test-frpctl-pty-completion.sh
+# The complete menu copy/route contract is cheap in focused mode; the full
+# 56-case navigation and Wizard suite remains in run-all.sh.
+python3 tests/test-cli-navigation-consistency.py \
+  FrpctlMenuBehaviour.test_every_navigation_action_has_a_purpose_description \
+  FrpctlMenuBehaviour.test_navigation_commands_and_workflows_resolve_to_implementations
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-ux02-remote-service-wizard.py
