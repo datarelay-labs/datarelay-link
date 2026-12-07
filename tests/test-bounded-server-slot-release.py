@@ -233,6 +233,19 @@ class BoundedServerSlotRelease(unittest.TestCase):
         with self.assertRaises(OSError):
             request.send(b"x")
 
+    def test_slot_release_failure_after_thread_start_failure_is_reported(self):
+        server = _Server()
+        failing = _FailingThreads()
+        original = BOUNDED.threading
+        BOUNDED.threading = failing
+        try:
+            with mock.patch.object(server._slot_sem, "release", side_effect=ValueError("injected release failure")):
+                with self.assertLogs("frp_bounded_server", level="WARNING") as logs:
+                    _process(server, self._request(), ("127.0.0.1", 1235))
+        finally:
+            BOUNDED.threading = original
+        self.assertTrue(any("slot release failed" in line for line in logs.output))
+
     def test_slots_are_reusable_after_normal_completion(self):
         server = _Server()
         for i in range(MAX_CONCURRENT):

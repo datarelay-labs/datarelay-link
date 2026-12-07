@@ -131,8 +131,9 @@ class BoundedThreadingMixIn:
             # the slot back here or capacity shrinks permanently.
             try:
                 self._slot_sem.release()
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOG.warning("bounded server request slot release failed (%s)",
+                             type(exc).__name__)
             close_quietly(request)
             return
 
