@@ -29,6 +29,10 @@ FORBIDDEN_AS_NORMATIVE_ROOT = (
 
 
 class DocConsistencyV24(unittest.TestCase):
+    def test_retired_ai_specific_cli_master_path_is_absent(self):
+        retired = ROOT / "docs" / "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"
+        self.assertFalse(retired.exists(), str(retired))
+
     def test_runtime_and_test_callers_use_generic_cli_reference_name(self):
         paths = (
             ROOT / "lib/drlink_v24_wizard.py",
