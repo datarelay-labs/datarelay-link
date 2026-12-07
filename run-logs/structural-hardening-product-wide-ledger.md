@@ -2605,3 +2605,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not report ACME issuance success when HTTP-01 challenge cleanup failed; preserve an active ACME error | MCP TLS HTTP-01 challenge lifecycle / S6 | IMPLEMENTED; focused regression PASS | RED: injected challenge unlink PermissionError was swallowed. GREEN: successful cleanup failure raises `ACME_WEBROOT_CLEANUP`; cleanup during an existing ACME error logs without masking it; focused test PASS 1/1; strict ratchet PASS S1-S5/S7=0, S6=303 after pruning; `git diff --check` PASS. | `95b46b65cb820de020f77eee58d9fa514ea23b25` | 303 exact S6 IDs listed in phase 230; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 231 — make network broadening parse failures explicit
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Keep malformed selector comparisons conservative and visible | Configuration bundle Internet/host network broadening / S6 | IMPLEMENTED; focused suite PASS | RED: S6 row flagged swallowed invalid network parse. GREEN: explicit parser returns value or `None`; malformed prior/new values conservatively require confirmation and valid contained CIDR remains non-broadening. Bundle broadening suite PASS 12/12; strict ratchet PASS S1-S5/S7=0, S6=302; `git diff --check` PASS. | `8d2afe40b981240a4e6baa83cac514341a104e30` | 302 exact S6 IDs listed in phase 231; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
