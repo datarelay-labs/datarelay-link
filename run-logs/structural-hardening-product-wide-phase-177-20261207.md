@@ -5,6 +5,7 @@
 - Worktree: `/home/aella/datarelay-link-worktrees/structural-hardening-product-wide-20261204`
 - Branch: `feat/structural-hardening-product-wide-20261204`
 - Baseline source: `d132c0bff7caf08bee5ce398a8ea39e14337036f`
+- Source/test commit: `aa7be7a7`
 - Changed: `lib/frp_cli_catalog.py`; `tests/test-release-recovery-dual-role-audit-docs-closure.py`
 - Ledger: `run-logs/structural-hardening-product-wide-ledger.md`
 
@@ -17,7 +18,7 @@
 - `bash tests/test-cli-information-architecture.sh`: PASS.
 - `git diff --check`: PASS.
 
-No full regression, exhaustive audit, artifact refresh, E2E, live host, or deployment action was performed in DEV. Exact-SHA GitHub CI is pending after commit/push.
+No full regression, exhaustive audit, artifact refresh, E2E, live host, or deployment action was performed in DEV. Exact-SHA GitHub CI is pending after push.
 
 ## Exact residuals
 
