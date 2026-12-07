@@ -76,15 +76,21 @@ def _allowed_roots() -> list[Path]:
     return roots
 
 
+def _relative_to_root(target: Path, root: Path) -> Path | None:
+    try:
+        return target.relative_to(root)
+    except ValueError:
+        return None
+
+
 def _locate(path: str) -> tuple[Path, tuple[str, ...]]:
     text = str(path or "")
     target = Path(text)
     if not target.is_absolute() or "\x00" in text or ".." in target.parts:
         raise ExecutorDenied("Absolute, non-traversing path required")
     for root in _allowed_roots():
-        try:
-            relative = target.relative_to(root)
-        except ValueError:
+        relative = _relative_to_root(target, root)
+        if relative is None:
             continue
         parts = tuple(relative.parts)
         if not parts:

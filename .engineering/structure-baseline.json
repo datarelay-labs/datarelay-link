@@ -366,31 +366,24 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_mcp_server_executor.py:_locate:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 87,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_mcp_server_executor.py:_write:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 168,
+   "line": 174,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_server_executor.py:_write:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 199,
+   "line": 205,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_server_executor.py:_write:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 208,
+   "line": 214,
    "rule": "S6",
    "step": "3"
   },
