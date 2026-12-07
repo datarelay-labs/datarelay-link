@@ -701,11 +701,28 @@ pass "CASE K conflicting role update rejected without mutation"
 # --- CASE L: FRP update joins the shared Server/Agent host-role lock ---
 L="$WORKDIR/case-l"
 setup_tree "$L" "0.70.0"
+L_AGENT="$WORKDIR/case-l-agent"
+mkdir -p "$L_AGENT/usr/local/bin" "$L_AGENT/etc/frp"
+write_dummy_frpc "$L_AGENT/usr/local/bin/frpc" "0.70.0"
+cat >"$L_AGENT/etc/frp/frpc.toml" <<'EOF'
+serverAddr = "203.0.113.10"
+serverPort = 443
+auth.method = "token"
+auth.token = "fixture-only"
+EOF
+printf '{"machine_id":"agent-lock-fixture","hostname":"agent-lock-fixture","services":{}}\n' \
+  >"$L_AGENT/etc/frp/client-state.json"
+FRP_ROLE_TEST_ROOT="$L" frp_detect_host_role
+[[ "$FRP_HOST_ROLE" == server ]] || fail "CASE L Server fixture role is invalid"
+FRP_ROLE_TEST_ROOT="$L_AGENT" frp_detect_host_role
+[[ "$FRP_HOST_ROLE" == client || "$FRP_HOST_ROLE" == partial_client ]] ||
+  fail "CASE L Agent fixture role is invalid"
 ROLE_LOCK="$WORKDIR/shared-host-role.lock"
 ROLE_LOCK_READY="$WORKDIR/shared-host-role.ready"
 (
   exec 9>>"$ROLE_LOCK"
   flock -n 9
+  chmod 600 "$ROLE_LOCK"
   : >"$ROLE_LOCK_READY"
   sleep 2
 ) &
@@ -715,24 +732,31 @@ for attempt in $(seq 1 100); do
   sleep 0.02
 done
 [[ -f "$ROLE_LOCK_READY" ]] || fail "shared host-role lock holder did not start"
-L_OUT="$WORKDIR/case-l.out"
-if env \
-  FRP_UPDATE_TEST_HARNESS=1 \
-  FRP_UPDATE_TEST_MARKER="$MARKER" \
-  FRP_DEPLOY_TEST_ROOT="$L" \
-  FRP_CLIENT_TEST_ROOT="$L" \
-  FRP_UPDATE_ROOT="$L" \
-  FRP_UPDATE_HOOK_SKIP_SYSTEMD=0 \
-  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
-  "$UPDATE" --check >"$L_OUT" 2>&1; then
-  wait "$role_lock_holder"
-  fail "FRP update bypassed a concurrent shared host-role operation"
-fi
+for update_tree in "$L" "$L_AGENT"; do
+  L_OUT="$WORKDIR/case-l-$(basename "$update_tree").out"
+  if env \
+    FRP_UPDATE_TEST_HARNESS=1 \
+    FRP_UPDATE_TEST_MARKER="$MARKER" \
+    FRP_DEPLOY_TEST_ROOT="$update_tree" \
+    FRP_CLIENT_TEST_ROOT="$update_tree" \
+    FRP_UPDATE_ROOT="$update_tree" \
+    FRP_UPDATE_HOOK_SKIP_SYSTEMD=0 \
+    DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
+    "$UPDATE" --check >"$L_OUT" 2>&1; then
+    wait "$role_lock_holder"
+    fail "FRP update bypassed a concurrent shared host-role operation for $update_tree"
+  fi
+  grep -Eq 'another Server or Agent .* already running' "$L_OUT" || {
+    cat "$L_OUT" >&2
+    fail "FRP update did not report the shared host-role lock conflict for $update_tree"
+  }
+done
 wait "$role_lock_holder"
-grep -Eq 'another Server or Agent .* already running' "$L_OUT" || {
-  cat "$L_OUT" >&2
-  fail "FRP update did not report the shared host-role lock conflict"
-}
+python3 - "$ROLE_LOCK" <<'PY'
+import os, stat, sys
+mode = stat.S_IMODE(os.stat(sys.argv[1]).st_mode)
+assert mode == 0o600, oct(mode)
+PY
 pass "CASE L FRP update joins shared host-role lock"
 
 echo
