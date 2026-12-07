@@ -19,6 +19,10 @@ mkdir -p "$WORKDIR/bin"
 # Stub dispatcher: record argv and exit; never talk to a live daemon.
 cat >"$WORKDIR/bin/frpctl" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "--print-grammar-payload" ]]; then
+    cat "$FRPCTL_STUB_PAYLOAD"
+    exit 0
+fi
 printf 'STUB_FRPCTL'
 printf ' %q' "$@"
 printf '\n'
@@ -34,6 +38,7 @@ root, work = sys.argv[1], sys.argv[2]
 env = os.environ.copy()
 env["PATH"] = str(Path(work) / "bin") + os.pathsep + env.get("PATH", "")
 env["FRPCTL_BIN"] = str(Path(work) / "bin" / "frpctl")
+env["FRPCTL_STUB_PAYLOAD"] = str(Path(work) / "grammar-payload.json")
 env["TERM"] = "xterm"
 env["PYTHONUNBUFFERED"] = "1"
 payload = {
@@ -51,6 +56,7 @@ payload = {
     },
 }
 env["FRP_CTL_GRAMMAR_PAYLOAD"] = json.dumps(payload)
+Path(env["FRPCTL_STUB_PAYLOAD"]).write_text(json.dumps(payload), encoding="utf-8")
 
 # pty.fork() attaches a controlling terminal on both Darwin/libedit and
 # Linux/GNU Readline. An inherited openpty fd after setsid() is not a
@@ -257,6 +263,28 @@ for expected in ("shared-alpha", "shared-alpine"):
 if "STUB_FRPCTL" in observed:
     raise SystemExit("ambiguous AI Access Rule Tab dispatched a mutation")
 print("PTY_AMBIGUOUS_AI_ACCESS_RULE_PREFIX=PASS")
+
+# A successful mutation refreshes the completion inventory inside this REPL.
+refreshed_payload = dict(payload)
+refreshed_payload["inventory"] = dict(payload["inventory"])
+refreshed_payload["inventory"]["ai-access-rules"] = list(payload["inventory"]["ai-access-rules"]) + ["refreshed-rule"]
+Path(env["FRPCTL_STUB_PAYLOAD"]).write_text(
+    json.dumps(refreshed_payload), encoding="utf-8"
+)
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access trigger\n")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "STUB_FRPCTL" not in observed:
+    raise SystemExit("inventory refresh trigger did not dispatch: " + observed)
+os.write(master, b"set ai-access refreshed\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+if "set ai-access refreshed-rule" not in observed or observed.count("STUB_FRPCTL") != 1:
+    raise SystemExit("same-session completion inventory stayed stale: " + observed)
+print("PTY_MUTATION_REFRESHES_COMPLETION_INVENTORY=PASS")
 
 # An unmatched free-form name still needs guidance: readline has no candidate
 # list to display, so the REPL formatter must explain that the name is valid.
