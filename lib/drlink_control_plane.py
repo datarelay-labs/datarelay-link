@@ -8486,18 +8486,33 @@ class ControlPlane:
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as fh:
             fh.write(payload)
             tmp = fh.name
+
+        def cleanup_candidate() -> None:
+            failures = []
+            for candidate in (tmp, tmp + "-wal", tmp + "-shm"):
+                try:
+                    Path(candidate).unlink(missing_ok=True)
+                except OSError as exc:
+                    failures.append(exc)
+            if failures:
+                raise OSError("one or more temporary backup validation files could not be removed") from failures[0]
+
         try:
             info = self._validate_backup_candidate(tmp, meta)
-        finally:
+        except BaseException as validation_error:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            for suffix in ("-wal", "-shm"):
-                try:
-                    Path(tmp + suffix).unlink()
-                except FileNotFoundError:
-                    pass
+                cleanup_candidate()
+            except OSError as cleanup_error:
+                validation_error.add_note(
+                    "temporary validation database cleanup also failed: %s" % cleanup_error
+                )
+            raise
+        try:
+            cleanup_candidate()
+        except OSError as exc:
+            raise ControlPlaneError(
+                "Backup validation could not remove its temporary database copy"
+            ) from exc
         info["path"] = src
         return info
 

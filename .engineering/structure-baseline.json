@@ -170,20 +170,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_control_plane.py:ControlPlane.backup_validate:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 8494,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_control_plane.py:ControlPlane.backup_validate:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 8499,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",

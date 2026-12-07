@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 import sys
@@ -135,6 +136,31 @@ class RestoreAtomicCutover(unittest.TestCase):
         self.assertTrue(st["db_healthy"])
         for generation in st["generations"].values():
             self.assertEqual(int(generation["db_revision"]), expected_revision)
+
+    def test_backup_validation_does_not_report_success_when_temp_db_cleanup_fails(self):
+        import drlink_control_plane as cp_module
+
+        archive = self.outdir / "cleanup-check.tar"
+        self.plane.backup(str(archive))
+        real_unlink = os.unlink
+        blocked = []
+
+        def fail_validation_db_unlink(path, *args, **kwargs):
+            if str(path).endswith(".db"):
+                blocked.append(str(path))
+                raise PermissionError("injected temporary database cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(cp_module.os, "unlink", side_effect=fail_validation_db_unlink):
+                with self.assertRaises(ControlPlaneError):
+                    self.plane.backup_validate(str(archive))
+        finally:
+            for path in blocked:
+                try:
+                    real_unlink(path)
+                except FileNotFoundError:
+                    pass
 
     def test_newer_backup_and_repeated_restore_keep_tokens_fresh(self):
         self.plane.upsert_client(MID, label="snapshot", hostname="snapshot")
