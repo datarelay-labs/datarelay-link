@@ -275,6 +275,17 @@ class LongJobTests(unittest.TestCase):
         with self.assertRaises(JobError) as ctx:
             self.sup.input("j-in", "p1", data=b"late", eof=False)
         self.assertEqual(ctx.exception.code, "closed")
+
+    def test_stdin_eof_close_failure_is_not_acknowledged(self):
+        from unittest import mock
+
+        self.sup.start("j-eof-fail", "cat", owner="p1", host_id="h1", execution_timeout=20)
+        proc = self.sup._procs["j-eof-fail"]
+        with mock.patch.object(proc.stdin, "close", side_effect=OSError("fixture denied")):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.input("j-eof-fail", "p1", data=b"", eof=True)
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertTrue(self.sup._load("j-eof-fail")["stdin_open"])
         self.sup.start("j-in2", "cat", owner="p1", host_id="h1", execution_timeout=20)
         with self.assertRaises(JobError) as ctx:
             self.sup.input("j-in2", "p1", data=b"x" * (64 * 1024 + 1), eof=False)

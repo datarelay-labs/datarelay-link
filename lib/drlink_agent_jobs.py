@@ -282,12 +282,15 @@ class JobSupervisor:
 
     def _close_stdin(self, key: str) -> None:
         proc = self._procs.get(key)
-        self._stdin_open[key] = False
         if proc is not None and proc.stdin is not None:
             try:
                 proc.stdin.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                raise JobError(
+                    "recovery_required",
+                    "Agent job stdin closure could not be confirmed",
+                ) from exc
+        self._stdin_open[key] = False
 
     def _finalize(self, meta: dict, state: str, *, exit_status=None, sig=None, reason=None) -> dict:
         key = meta["job_key"]
@@ -563,7 +566,10 @@ class JobSupervisor:
                 # The persisted record may be unreadable; the locally created
                 # process group is still authoritative for this supervisor.
                 _signal_group(proc.pid, signal.SIGKILL)
-                self._close_stdin(key)
+                try:
+                    self._close_stdin(key)
+                except JobError:
+                    _LOG.error("job shutdown could not confirm stdin closure")
                 try:
                     proc.wait(timeout=2)
                 except (subprocess.TimeoutExpired, OSError):
