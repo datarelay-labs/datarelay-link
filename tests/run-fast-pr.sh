@@ -76,6 +76,7 @@ bash tests/test-server-install-config.sh
 python3 tests/test-public-cli-grammar-parity.py
 python3 tests/test-ai-access-rule-discovery.py
 bash tests/test-frpctl-pty-completion.sh
+python3 tests/test-hsi-browser-isolation.py
 # The complete menu copy/route contract is cheap in focused mode; the full
 # 56-case navigation and Wizard suite remains in run-all.sh.
 python3 tests/test-cli-navigation-consistency.py \

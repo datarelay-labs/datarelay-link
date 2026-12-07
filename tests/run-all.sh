@@ -243,6 +243,7 @@ bash ./tests/test-installed-client-update.sh
 ./tests/test-frpctl-suggest-portable.sh
 ./tests/test-frpctl-completion.sh
 ./tests/test-frpctl-pty-completion.sh
+python3 tests/test-hsi-browser-isolation.py
 python3 tests/test-ai-access-rule-discovery.py
 ./tests/test-frpctl-pty-prompt-backspace.sh
 ./tests/test-frpctl-pty-create-confirm.sh
