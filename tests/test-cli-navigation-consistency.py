@@ -263,6 +263,65 @@ class PublicCommandInventory(unittest.TestCase):
                     prefix_tokens.append(expected)
         self.assertGreater(checked, 25)
 
+    def test_tail_fields_and_enumerated_values_are_reachable_by_tab(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        inventory = {
+            catalog.C_AI_RULE: [sample["ai-access-rules"]],
+            catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
+            catalog.C_OBJECT: [sample["objects"]],
+            catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+        }
+        names = [sample["clients"]]
+        services = {sample["clients"]: ["sample-client-service"]}
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden") or not row.get("tail_fields"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                prefix = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = services[names[0]][0]
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    prefix.append(value)
+                else:
+                    line = " ".join(prefix)
+                    fields = completion_candidates(
+                        line + " ", role, names, services, [sample["local-services"]],
+                        trailing=True, groups=[sample["groups"]], inventory=inventory,
+                    )
+                    for field, values in row["tail_fields"].items():
+                        with self.subTest(role=role, path=row["path"], field=field):
+                            self.assertIn(field, fields, line)
+                            checked += 1
+                            if isinstance(values, list):
+                                enum = completion_candidates(
+                                    line + " " + field + " ", role, names, services,
+                                    [sample["local-services"]], trailing=True,
+                                    groups=[sample["groups"]], inventory=inventory,
+                                )
+                                for value in values:
+                                    self.assertIn(value, enum, (line, field))
+        self.assertEqual(checked, 35)
+
 
 class WizardSemantics(unittest.TestCase):
     def _io(self, answers):

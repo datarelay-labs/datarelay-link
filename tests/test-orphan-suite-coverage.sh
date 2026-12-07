@@ -42,7 +42,8 @@ for required_fast_case in \
   test_navigation_commands_and_workflows_resolve_to_implementations \
   test_help_commands_matches_role_and_hidden_catalog_inventory \
   test_every_public_command_path_token_is_reachable_by_tab_for_its_role \
-  test_public_positional_selector_candidates_match_role_and_acceptance; do
+  test_public_positional_selector_candidates_match_role_and_acceptance \
+  test_tail_fields_and_enumerated_values_are_reachable_by_tab; do
   if ! grep -qF "$required_fast_case" <<<"$run_fast_text"; then
     echo "FAIL: CLI navigation contract case is not registered in run-fast-pr.sh: $required_fast_case" >&2
     exit 1
