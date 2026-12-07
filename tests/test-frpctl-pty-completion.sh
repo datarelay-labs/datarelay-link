@@ -44,7 +44,7 @@ payload = {
     "local_services": [],
     "groups": ["Office", "Example"],
     "inventory": {
-        "ai-access-rules": ["existing-rule"],
+        "ai-access-rules": ["existing-rule", "shared-alpha", "shared-alpine"],
         "remote-access-rules": ["remote-existing"],
         "internet-access-rules": ["internet-existing"],
         "configuration-revisions": ["14", "13", "12"],
@@ -243,6 +243,20 @@ for expected in (
 if "STUB_FRPCTL" in observed:
     raise SystemExit("AI Access Tab dispatched a mutation")
 print("PTY_AI_ACCESS_RULE_DISCOVERY=PASS")
+
+# An ambiguous existing-rule prefix must expose both choices without dispatch.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access share\t\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in ("shared-alpha", "shared-alpine"):
+    if expected not in observed:
+        raise SystemExit("ambiguous AI Access Rule Tab omitted %s: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("ambiguous AI Access Rule Tab dispatched a mutation")
+print("PTY_AMBIGUOUS_AI_ACCESS_RULE_PREFIX=PASS")
 
 # An unmatched free-form name still needs guidance: readline has no candidate
 # list to display, so the REPL formatter must explain that the name is valid.

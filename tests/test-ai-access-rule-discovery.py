@@ -36,6 +36,13 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
     def test_rule_prefix_completes_existing_rule_case_insensitively(self):
         self.assertEqual(self._complete("set ai-access ex", trailing=False), ["existing-rule"])
 
+    def test_ambiguous_rule_prefix_preserves_every_matching_selector(self):
+        self.inventory[catalog.C_AI_RULE] = ["shared-alpha", "shared-alpine"]
+        self.assertEqual(
+            self._complete("set ai-access share", trailing=False),
+            ["shared-alpha", "shared-alpine"],
+        )
+
     def test_empty_rule_inventory_still_teaches_how_to_type_a_new_name(self):
         candidates = completion_candidates("set ai-access ", "server", [], {}, [], trailing=True)
         self.assertEqual(candidates, ["enabled", "disabled"])
