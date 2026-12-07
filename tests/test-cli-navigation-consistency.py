@@ -29,7 +29,11 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_cli_catalog as catalog  # noqa: E402
 import drlink_v24_wizard as wiz  # noqa: E402
-from frp_ctl_grammar import completion_candidates  # noqa: E402
+from frp_ctl_grammar import (  # noqa: E402
+    _role_argument_completion,
+    completion_candidates,
+    match,
+)
 
 CTL = ROOT / "tools" / "frpctl"
 
@@ -198,6 +202,66 @@ class PublicCommandInventory(unittest.TestCase):
                     with self.subTest(role=role, path=path, stage=index):
                         self.assertIn(token, candidates, prefix)
         self.assertEqual(checked, 293)
+
+    def test_public_positional_selector_candidates_match_role_and_acceptance(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        inventory = {
+            catalog.C_AI_RULE: [sample["ai-access-rules"]],
+            catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
+            catalog.C_OBJECT: [sample["objects"]],
+            catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+        }
+        services = {sample["clients"]: ["sample-client-service"]}
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                prefix_tokens = list(row["path"])
+                for index, arg in enumerate(row.get("args", ())):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        # Path candidates are filesystem-dependent and have their
+                        # own completion behavior; do not manufacture file state here.
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        expected = choices[0]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        expected = services[sample["clients"]][0]
+                    elif choices in sample:
+                        expected = sample[choices]
+                    else:
+                        expected = "fresh-selector"
+                    line = " ".join(prefix_tokens) + " "
+                    candidates = completion_candidates(
+                        line,
+                        role,
+                        [sample["clients"]],
+                        services,
+                        [sample["local-services"]],
+                        trailing=True,
+                        groups=[sample["groups"]],
+                        inventory=inventory,
+                    )
+                    tokens = prefix_tokens + [expected]
+                    with self.subTest(role=role, path=row["path"], arg=index):
+                        if choices is not None:
+                            self.assertIn(expected, candidates, line)
+                        parsed = match(tokens, role)
+                        self.assertNotEqual(parsed.get("status"), "error", parsed)
+                    checked += 1
+                    prefix_tokens.append(expected)
+        self.assertGreater(checked, 25)
 
 
 class WizardSemantics(unittest.TestCase):

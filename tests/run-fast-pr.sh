@@ -79,7 +79,8 @@ python3 tests/test-cli-navigation-consistency.py \
   FrpctlMenuBehaviour.test_every_navigation_action_has_a_purpose_description \
   FrpctlMenuBehaviour.test_navigation_commands_and_workflows_resolve_to_implementations \
   PublicCommandInventory.test_help_commands_matches_role_and_hidden_catalog_inventory \
-  PublicCommandInventory.test_every_public_command_path_token_is_reachable_by_tab_for_its_role
+  PublicCommandInventory.test_every_public_command_path_token_is_reachable_by_tab_for_its_role \
+  PublicCommandInventory.test_public_positional_selector_candidates_match_role_and_acceptance
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-ux02-remote-service-wizard.py
