@@ -2598,3 +2598,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | Evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Restore safely when SQLite WAL/SHM sidecars do not exist | ControlPlane database restore / intentional S6 disposition | RETAINED by evidence-backed narrow disposition (1 ID; not deleted) | Targeted restore regression PASS 1/1 verifies restored revision with both sidecars absent; strict ratchet PASS S1-S5/S7=0, S6=304. Baseline cause names exact missing-file condition and test. | `bd1348fb8f7586fd3c6f6c6469c335ceeeb6094f` | 304 exact S6 IDs listed in phase 229; this ID and prior explicit dispositions are retained; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
+
+
+### Phase 230 — surface HTTP-01 challenge cleanup failures
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Do not report ACME issuance success when HTTP-01 challenge cleanup failed; preserve an active ACME error | MCP TLS HTTP-01 challenge lifecycle / S6 | IMPLEMENTED; focused regression PASS | RED: injected challenge unlink PermissionError was swallowed. GREEN: successful cleanup failure raises `ACME_WEBROOT_CLEANUP`; cleanup during an existing ACME error logs without masking it; focused test PASS 1/1; strict ratchet PASS S1-S5/S7=0, S6=303 after pruning; `git diff --check` PASS. | `95b46b65cb820de020f77eee58d9fa514ea23b25` | 303 exact S6 IDs listed in phase 230; all other S6 callsites and A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh and final-candidate gates remain open/partial. |
