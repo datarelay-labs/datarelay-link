@@ -2294,10 +2294,10 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "client.configuration": (
-        ("client_cfg_test", "Test Configuration", "", "command", "test configuration"),
-        ("client_cfg_diff", "Diff Configuration", "", "command", "system diff configuration"),
-        ("client_cfg_apply", "Apply Configuration", "", "command", "system apply configuration"),
-        ("client_cfg_export", "Export Configuration", "", "command", "system export configuration"),
+        ("client_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
+        ("client_cfg_diff", "Diff Configuration", "Compare a bundle with the current Agent configuration.", "command", "system diff configuration"),
+        ("client_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
+        ("client_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
     "client.services": (

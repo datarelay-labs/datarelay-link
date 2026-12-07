@@ -368,6 +368,16 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertIn("Start the Agent automatically after the next boot", text)
         self.assertIn("Prevent automatic startup after the next boot; the current runtime keeps running", text)
 
+    def test_configuration_menu_explains_bundle_review_apply_and_export(self):
+        text = catalog.render_navigation_menu("client.configuration")
+        for phrase in (
+            "Validate a ConfigurationBundle without applying it",
+            "Compare a bundle with the current Agent configuration",
+            "Review and apply a validated ConfigurationBundle",
+            "Export the current configuration as a ConfigurationBundle",
+        ):
+            self.assertIn(phrase, text)
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
