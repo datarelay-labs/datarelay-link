@@ -23,13 +23,6 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_ai_agent.py:AgentLoop._transient_completion_failure:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 458,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_ai_agent.py:write_file:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
@@ -80,14 +73,14 @@
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_internet_destination:0": {
-   "cause": "Malformed persisted host selector values are ignored and cannot match/authorize an IP; valid exact-host behavior remains covered by Internet Runtime Parity. test_corrupt_stored_ip_and_network_values_never_authorize proves the invalid-host case.",
+   "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 3902,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane._object_matches_internet_destination:1": {
-   "cause": "Malformed persisted CIDR selector values are ignored and cannot match/authorize an IP; valid CIDR behavior remains covered by Internet Runtime Parity. test_corrupt_stored_ip_and_network_values_never_authorize proves the invalid-network case.",
+   "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 3910,
    "rule": "S6",
@@ -360,21 +353,21 @@
    "step": "3"
   },
   "S6:lib/drlink_mcp_server_executor.py:_write:0": {
-   "cause": "Expected FileNotFoundError from opening an absent destination selects atomic new-file creation; other filesystem errors propagate. Covered by test_read_write_delete_regular_file and test_existing_file_mode_preserved_and_unsafe_replacements_denied.",
+   "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 174,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_server_executor.py:_write:1": {
-   "cause": "Expected FileNotFoundError from the pre-replace stat confirms the destination remains absent; other stat errors propagate, and appearance fails closed. Covered by test_read_write_delete_regular_file.",
+   "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 205,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_server_executor.py:_write:2": {
-   "cause": "Expected FileNotFoundError occurs after successful atomic replacement consumed the temp name; other unlink errors propagate. Covered by new-file and replacement cases in test-mcp-server-local-executor.py.",
+   "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 214,
    "rule": "S6",

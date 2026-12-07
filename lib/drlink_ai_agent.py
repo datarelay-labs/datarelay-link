@@ -456,7 +456,7 @@ class AgentLoop:
                 return (isinstance(cause, (OSError, urllib.error.URLError))
                         and not isinstance(cause, urllib.error.HTTPError))
         except ImportError:
-            pass
+            return False
         return False
 
     def _complete_with_retry(self, job_id, result, *, claim_token=None,
