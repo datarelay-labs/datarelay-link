@@ -2521,3 +2521,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve MCP server-local allowed-root checks while making non-containment explicit | MCP server-local executor / S6 | IMPLEMENTED; focused suite PASS | RED: explicit root relation regression failed before helper existed; prior S6 row represented `Path.relative_to` non-match with `except ValueError: pass`. GREEN: local executor suite PASS 10/10; strict ratchet PASS S1-S5/S7=0, S6=308 after pruning; `git diff --check` PASS. | `276c0107d1e003cd7710132310f88454e31a2a39` | 308 exact S6 IDs are listed in phase 218; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
+
+
+### Phase 219 — fail closed on HTTP-01 permission setup failures
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Do not claim HTTP-01 permission setup succeeded when TLS-tree or ancestor traversal chmod fails | MCP TLS HTTP-01 publication / S6 | IMPLEMENTED; focused and full lifecycle tests PASS | RED: injected `PermissionError` at both required chmod points was swallowed. GREEN: failures raise `ACME_WEBROOT_PERMISSIONS`; focused HTTP-01 tests PASS 3/3; full MCP TLS lifecycle suite exit 0 with owner-specified sbin PATH and approved local loopback; strict ratchet PASS S1-S5/S7=0, S6=306 after pruning two fixed rows; `git diff --check` PASS. | `80b69293e68a1ae3b82f2ab2d6ccd9232c55cbf6` | 306 exact S6 IDs are listed in phase 219; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
