@@ -391,7 +391,15 @@ set -euo pipefail
 export FRP_CTL_SOURCED=1
 . "%s/tools/frpctl"
 frpctl_role_token() { echo conflict; }
-frpctl_dispatch_canonical() { echo MUTATION_REACHED >&2; return 0; }
+frpctl_dispatch_canonical() {
+  if [[ "$1" == system && "${2:-}" == diagnostics ]]; then
+    echo READ_ONLY_DIAGNOSTICS_REACHED
+    return 0
+  fi
+  echo MUTATION_REACHED >&2
+  return 0
+}
+frpctl_dispatch system diagnostics --json
 set +e
 frpctl_dispatch system update product
 rc=$?
@@ -402,7 +410,8 @@ test "$rc" -eq 1
                               capture_output=True, check=False)
         combined = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, 0, combined)
-        self.assertIn("conflicting Server and Agent role markers", combined)
+        self.assertIn("READ_ONLY_DIAGNOSTICS_REACHED", combined)
+        self.assertIn("only read-only system diagnostics is available", combined)
         self.assertNotIn("MUTATION_REACHED", combined)
 
     def test_rollback_guidance_is_human_executable(self):

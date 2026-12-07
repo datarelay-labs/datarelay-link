@@ -169,7 +169,7 @@ frpctl_nav_prompt_id 'Name: '
         self.assertIn("literal destination hostname", internet_help)
 
     def test_server_root_help_discovers_remote_service_owner_guidance(self):
-        for role in ("server", "client", "both"):
+        for role in ("server", "client"):
             root_help = catalog.root_command_overview(role, detailed=True)
             self.assertEqual(root_help.count("help remote-services"), 1)
         server_help = grammar.help_text(["remote-services"], "server")
@@ -192,7 +192,7 @@ frpctl_nav_prompt_id 'Name: '
             "audit": ("system audit", "DRLink Server"),
             "info": ("system info", "Agent Host"),
         }
-        for role in ("client", "server", "both"):
+        for role in ("client", "server"):
             for resource, (command, owner) in replacements.items():
                 for tokens in (["show", resource], ["show", resource, "?"],
                                ["help", "show", resource]):

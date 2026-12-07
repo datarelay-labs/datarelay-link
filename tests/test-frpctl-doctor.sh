@@ -525,16 +525,16 @@ run_json "$BAD" "$WORKDIR/bad.json" || rc=$?
 pass "FAIL_CORRUPT_CLIENT_STATE"
 
 # ---------------------------------------------------------------------------
-# Dual role
+# Conflicting installed-role identities
 # ---------------------------------------------------------------------------
-BOTH="$WORKDIR/both"
-write_server_healthy "$BOTH"
-write_client_healthy "$BOTH"
+CONFLICT="$WORKDIR/conflict"
+write_server_healthy "$CONFLICT"
+write_client_healthy "$CONFLICT"
 rc=0
-run_json "$BOTH" "$WORKDIR/both.json" || rc=$?
-[[ "$rc" -eq 1 ]] || { cat "$WORKDIR/both.json"; fail "conflicting role exit $rc"; }
-[[ "$(json_get "$WORKDIR/both.json" role)" == "conflict" ]] || fail "conflict role $(json_get "$WORKDIR/both.json" role)"
-[[ "$(json_get "$WORKDIR/both.json" overall)" == "FAIL" ]] || fail "conflict overall"
+run_json "$CONFLICT" "$WORKDIR/conflict.json" || rc=$?
+[[ "$rc" -eq 1 ]] || { cat "$WORKDIR/conflict.json"; fail "conflicting role exit $rc"; }
+[[ "$(json_get "$WORKDIR/conflict.json" role)" == "conflict" ]] || fail "conflict role $(json_get "$WORKDIR/conflict.json" role)"
+[[ "$(json_get "$WORKDIR/conflict.json" overall)" == "FAIL" ]] || fail "conflict overall"
 pass "CONFLICTING_ROLE"
 
 # Authoritative Agent state must beat stale server binaries and units.

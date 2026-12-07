@@ -5347,8 +5347,10 @@ frpctl_dispatch() {
   if [[ -n "$cmd" ]]; then
     case "$(frpctl_role_token)" in
       conflict)
-        echo "ERROR: conflicting Server and Agent role markers; resolve host role before using Data Relay Link." >&2
-        return 1
+        if [[ "$cmd" != "system" || "${2:-}" != "diagnostics" ]]; then
+          echo "ERROR: conflicting Server and Agent role markers; only read-only system diagnostics is available." >&2
+          return 1
+        fi
         ;;
     esac
     frpctl_dispatch_canonical "$@" || canonical_rc=$?

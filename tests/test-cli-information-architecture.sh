@@ -68,6 +68,8 @@ if grep -q 'A dual-role host exposes' "$ROOT/docs/CLI_REFERENCE.md"; then
 fi
 grep -q 'A host supports one installed role: Server or Agent' "$ROOT/docs/CLI_REFERENCE.md" ||
   fail "CLI_REFERENCE_MUST_EXPLAIN_SINGLE_ROLE_BOUNDARY"
+grep -q 'only read-only `system diagnostics` remains available to inspect a conflict' "$ROOT/docs/CLI_REFERENCE.md" ||
+  fail "CLI_REFERENCE_MUST_PRESERVE_READ_ONLY_CONFLICT_DIAGNOSTICS"
 pass CLI_REFERENCE_SINGLE_ROLE_CONTRACT
 
 # --- ROOT ? / help domain-oriented ---

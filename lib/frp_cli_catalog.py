@@ -2139,7 +2139,7 @@ WORKFLOWS = (
         ),
         "File or stdin ('-') input is supported. Apply validates, tests, "
         "diffs, confirms, then commits atomically.",
-        "both",
+        "any",
     ),
     (
         "Routine maintenance — Server",
@@ -2170,6 +2170,8 @@ WORKFLOWS = (
 
 def workflow_help(role):
     client, server = role_parts(role)
+    if not client and not server:
+        return ""
     lines = ["Common workflows", "================", ""]
     for title, steps, note, scope in WORKFLOWS:
         if scope == "server" and not server:
