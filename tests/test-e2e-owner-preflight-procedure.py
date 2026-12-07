@@ -33,6 +33,7 @@ class E2EProcedureGuard(unittest.TestCase):
         for doc in (self.canonical, cli_only):
             self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", doc)
             self.assertNotIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", doc)
+            self.assertNotIn("CLI/AI Master", doc)
 
     def test_retired_ai_adviser_audit_has_no_active_contract_callers(self):
         retired = "AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md"

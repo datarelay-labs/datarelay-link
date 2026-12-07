@@ -397,7 +397,7 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI/AI Master, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Reference, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
@@ -669,7 +669,7 @@ Use this precedence when a scenario or command conflicts with another source:
 6. this document;
 7. examples, screenshots, historical evidence.
 
-This document defines what must be exercised. It does not redefine CLI grammar. If the CLI/AI Master changes, update this matrix in the same workstream.
+This document defines what must be exercised. It does not redefine CLI grammar. If the CLI Reference changes, update this matrix in the same workstream.
 
 ## 3. Test roles
 
@@ -1181,7 +1181,7 @@ DISCOVER command/resource
 Rules:
 
 - do not start a scenario by copying syntax from section 14 when the same syntax is discoverable from the product;
-- section 14 and the CLI/AI Master are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
+- section 14 and the CLI Reference are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
 - use `?`, `help`, nested help, menu labels, wizard prompts, error guidance, Tab completion, and output-provided next actions as the normal discovery path;
 - if a user-visible output teaches a next command, actually follow it and grade whether that continuation works;
 - if a command exists in the auditor oracle but cannot be discovered through public UX, execute it for completeness **and record a discoverability finding**;
@@ -1230,7 +1230,7 @@ start drlink
 
 When the public UI reveals a new command, subcommand, setting, view, or operation, append it to the current-run `DISCOVERED_PUBLIC_COMMANDS` ledger and assign it to a realistic use case. Do not execute it merely to mark it covered. The user must use it for the purpose suggested by the product's own help/menu/output and verify the resulting state or real application behavior.
 
-Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI/AI Master to catch documentation/runtime drift and any public surface that discovery failed to expose.
+Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI Reference to catch documentation/runtime drift and any public surface that discovery failed to expose.
 
 At the start of every FULL_USER_E2E, build a **fresh runtime command/variant union** from the installed candidate itself:
 
@@ -1238,7 +1238,7 @@ At the start of every FULL_USER_E2E, build a **fresh runtime command/variant uni
 2. after enrollment, repeat the same discovery process independently on Agent Hosts;
 3. continuously union those runtime-discovered commands and public variants into the coverage ledger;
 4. begin executing independent use cases as soon as their needed capabilities are discovered—do not wait until discovery is complete;
-5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI/AI Master;
+5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI Reference;
 6. any applicable command/variant found by runtime, documentation, or reconciliation must be assigned to a real use case and executed there;
 7. if runtime exposes a public command/variant missing from docs, record `DOC_RUNTIME_COMMAND_DRIFT=YES` and still execute it during this run;
 8. if docs list a command that cannot be discovered from public product surfaces, record `DISCOVERABILITY_DEFECT=YES` and test it only after preserving that finding.
@@ -2447,7 +2447,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the CLI/AI Master and release validation at execution time.
+Use the current authoritative limits from the CLI Reference and release validation at execution time.
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
 
@@ -2502,7 +2502,7 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 
 Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have a current-run Direct execution record **inside a real use case**. Record retained AI/MCP evidence for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP; use `NOT_APPLICABLE_WITH_REASON` for a Direct CLI scenario that does not exercise those capabilities. Do not require an external AI configuration adviser or mirror for ordinary CLI/Bundle work. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical CLI/AI Master scenario relevant to the current candidate, including:
+Separately map every canonical CLI Reference scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -3489,7 +3489,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4 CLI/AI Master. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
 FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 
