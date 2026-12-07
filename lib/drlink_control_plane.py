@@ -7963,7 +7963,8 @@ class ControlPlane:
             try:
                 if path.is_file():
                     return json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, json.JSONDecodeError) as exc:
+                LOG.warning("unable to read Server config %s: %s", path, exc)
                 continue
         return {}
 
