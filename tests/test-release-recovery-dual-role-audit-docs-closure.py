@@ -134,6 +134,23 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
             normalized,
         )
 
+    def test_roadmap_keeps_direct_cli_bundle_and_retained_mcp_contracts_distinct(self):
+        roadmap = " ".join(
+            (ROOT / "docs" / "DATA_RELAY_ROADMAP.md")
+            .read_text(encoding="utf-8")
+            .split()
+        )
+        self.assertNotIn(
+            "AI-generated canonical CLI / copy-paste bundle workflow", roadmap
+        )
+        self.assertNotIn("AI copy/paste real CLI E2E", roadmap)
+        self.assertIn(
+            "Generic external tools may help users formulate valid CLI or Bundle "
+            "input; this is not a separate product adviser or export workflow. "
+            "Retained Native MCP behavior remains separately scoped.",
+            roadmap,
+        )
+
     def test_server_upgrade_has_no_dual_role_client_migration_claim(self):
         src = (LIB / "frp-server-upgrade.sh").read_text(encoding="utf-8")
         self.assertNotIn("dual-role legacy frpc", src)

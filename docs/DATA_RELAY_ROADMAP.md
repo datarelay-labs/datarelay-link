@@ -26,7 +26,7 @@ runtime generation
 backup / migration
 canonical CLI nouns
 ConfigurationBundle + shared Change Plan
-AI-generated canonical CLI / copy-paste bundle workflow
+canonical CLI and ConfigurationBundle workflows; retained Native MCP behavior is separately scoped
 bounded Zero-Touch issuance (max 10/request and active unused)
 short-only Zero-Touch launcher (ZT-P0-CONTRACT-20261026, owner revision 2026-11-24)
 ```
@@ -418,7 +418,9 @@ No stale test is allowed to redefine the approved architecture.
 
 **Status:** Required before v2.4.0 stable.
 
-Implement one shared Change Plan path for direct CLI, AI-generated commands, and declarative ConfigurationBundle input.
+Implement one shared Change Plan path for direct CLI and declarative ConfigurationBundle input.
+
+Generic external tools may help users formulate valid CLI or Bundle input; this is not a separate product adviser or export workflow. Retained Native MCP behavior remains separately scoped.
 
 Required closure:
 
@@ -431,7 +433,7 @@ revision conflict protection
 policy-impact confirmation
 redacted export
 secret exclusion
-AI copy/paste real CLI E2E
+Direct CLI and ConfigurationBundle real-user E2E; retained Native MCP user evidence where applicable
 CLIENT_ACTION_REQUIRED boundary
 Zero-Touch enrollment plans separate from ticket issuance
 max 10 tickets per issuance request
