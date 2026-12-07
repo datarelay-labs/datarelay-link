@@ -22,12 +22,19 @@ run_all_text="$(cat "$RUN_ALL")"
 run_fast_text="$(cat "$RUN_FAST")"
 win_run_all_text="$(cat "$WIN_RUN_ALL")"
 
-# Public CLI discovery is a PR gate: exercise the real PTY path on the same
-# Fast PR candidate as grammar checks, not only in the longer run-all suite.
-if ! grep -qF 'test-frpctl-pty-completion.sh' <<<"$run_fast_text"; then
-  echo "FAIL: CLI discovery PTY regression is not registered in run-fast-pr.sh" >&2
-  exit 1
-fi
+# These user-facing regressions must run on the Fast PR candidate, not only in
+# the longer run-all suite. The PTY case covers actual CLI discovery; UX-02/03
+# protect the existing Remote Service wizard and show/status diagnostics.
+for required_fast_test in \
+  test-frpctl-pty-completion.sh \
+  test-v24-ux02-remote-service-wizard.py \
+  test-v24-ux03-service-diagnosis.py \
+  test-v24-ux03-remote-service-show-diagnosis.py; do
+  if ! grep -qF "$required_fast_test" <<<"$run_fast_text"; then
+    echo "FAIL: required public UX regression is not registered in run-fast-pr.sh: $required_fast_test" >&2
+    exit 1
+  fi
+done
 
 covered_by_glob() {
   local f="$1"

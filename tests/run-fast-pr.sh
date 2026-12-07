@@ -75,6 +75,9 @@ python3 tests/test-ai-access-rule-discovery.py
 bash tests/test-frpctl-pty-completion.sh
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
+python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-ux03-service-diagnosis.py
+python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
 python3 tests/test-v24-managed-host-liveness.py
 python3 tests/test-cli-inventory-selection-journey.py
 python3 tests/test-enrolled-routed-target-parity.py
