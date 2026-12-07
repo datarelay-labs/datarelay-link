@@ -237,6 +237,52 @@ class PublicCommandInventory(unittest.TestCase):
                     checked += 1
         self.assertEqual(checked, 293)
 
+    def test_question_help_exposes_every_tail_field_and_enum_for_role(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        services = {sample["clients"]: ["sample-client-service"]}
+        clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden") or not row.get("tail_fields"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                tokens = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT:
+                        value = sample["clients"]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = services[sample["clients"]][0]
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    tokens.append(value)
+                else:
+                    rendered = context_help(tokens, role, [sample["clients"]], clients)
+                    for field, values in row["tail_fields"].items():
+                        with self.subTest(role=role, path=row["path"], field=field):
+                            self.assertIn(field, rendered)
+                            if isinstance(values, list):
+                                for value in values:
+                                    self.assertIn(str(value), rendered)
+                        checked += 1
+        self.assertEqual(checked, 35)
+
     def test_public_positional_selector_candidates_match_role_and_acceptance(self):
         sample = {
             "ai-access-rules": "sample-ai-rule",
