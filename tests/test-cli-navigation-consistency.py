@@ -362,6 +362,12 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         ):
             self.assertIn(phrase, system)
 
+    def test_autostart_menu_explains_next_boot_effect_without_stopping_runtime(self):
+        text = catalog.render_navigation_menu("client.agent.autostart")
+        self.assertIn("Show the current startup setting", text)
+        self.assertIn("Start the Agent automatically after the next boot", text)
+        self.assertIn("Prevent automatic startup after the next boot; the current runtime keeps running", text)
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)

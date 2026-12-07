@@ -2288,9 +2288,9 @@ NAVIGATION_TREE = {
         ("back", "Back", "", "back", None),
     ),
     "client.agent.autostart": (
-        ("autostart_status", "Show Autostart", "", "command", "system autostart"),
-        ("autostart_enable", "Enable Autostart", "", "command", "system autostart enable"),
-        ("autostart_disable", "Disable Autostart", "", "command", "system autostart disable"),
+        ("autostart_status", "Show Autostart", "Show the current startup setting.", "command", "system autostart"),
+        ("autostart_enable", "Enable Autostart", "Start the Agent automatically after the next boot.", "command", "system autostart enable"),
+        ("autostart_disable", "Disable Autostart", "Prevent automatic startup after the next boot; the current runtime keeps running.", "command", "system autostart disable"),
         ("back", "Back", "", "back", None),
     ),
     "client.configuration": (
