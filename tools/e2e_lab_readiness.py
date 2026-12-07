@@ -405,8 +405,8 @@ def evaluate(manifest: dict, hosts: list[dict], repo_head: str) -> dict:
         "No public trusted certificate/real ingress verification")
     add("OWNER_OAUTH_UI", approvals.get("actual_owner_oauth_ui_accepted") is True,
         "A real owner-side ChatGPT OAuth accept is required; no mock")
-    add("AI_PERSONA_ISOLATION", approvals.get("separate_ai_personas_ready") is True,
-        "Independent first-answer adviser with natural-language goal + public output only")
+    add("RETAINED_AI_MCP_LANES", approvals.get("retained_ai_mcp_lanes_ready") is True,
+        "Applicable retained AI/MCP acceptance follows the canonical scenario contract; ordinary CLI/Bundle work needs no external adviser or mirror")
     add("PROSPECTIVE_PROCESS_LEDGER", approvals.get("prospective_process_registry_ready") is True,
         "Process/TTY/operator identity recorded at creation, not reconstructed after")
     add("NATIVE_APPROVALS", approvals.get("native_platform_security_denials_resolved") is True,

@@ -254,7 +254,7 @@ class LabReadinessSupportingTests(unittest.TestCase):
                               "qualified_immutable_bundle": True,
                               "trusted_mcp_tls_verified": False,
                               "actual_owner_oauth_ui_accepted": True,
-                              "separate_ai_personas_ready": True,
+                              "retained_ai_mcp_lanes_ready": True,
                               "prospective_process_registry_ready": True,
                               "native_platform_security_denials_resolved": True}}
         function = {"ssh_alias": "frp-e2e-server", "required": True,
@@ -271,7 +271,7 @@ class LabReadinessSupportingTests(unittest.TestCase):
         names = ["dedicated_disposable_lab", "server_cleanup_B014_resolved",
                  "protected_backup_verified", "qualified_immutable_bundle",
                  "trusted_mcp_tls_verified", "actual_owner_oauth_ui_accepted",
-                 "separate_ai_personas_ready", "prospective_process_registry_ready",
+                 "retained_ai_mcp_lanes_ready", "prospective_process_registry_ready",
                  "native_platform_security_denials_resolved"]
         base = {"expected_provenance_head": HASH_A,
                 "approvals": {key: True for key in names}}
@@ -283,6 +283,16 @@ class LabReadinessSupportingTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "NOT_READY")
         self.assertIn("SERVER_CLEANUP_B014", outcome["not_ready_gate_ids"])
         self.assertEqual(lab.evaluate(base, [ready], HASH_B)["status"], "NOT_READY")
+
+    def test_retained_ai_mcp_gate_has_no_external_adviser_requirement(self):
+        source = (ROOT / "tools" / "e2e_lab_readiness.py").read_text(encoding="utf-8")
+        self.assertIn('"RETAINED_AI_MCP_LANES"', source)
+        self.assertIn("retained_ai_mcp_lanes_ready", source)
+        self.assertNotIn("AI_PERSONA_ISOLATION", source)
+        self.assertNotIn("first-answer adviser", source)
+        self.assertIn(
+            "ordinary CLI/Bundle work needs no external adviser or mirror", source
+        )
 
 
 if __name__ == "__main__":
