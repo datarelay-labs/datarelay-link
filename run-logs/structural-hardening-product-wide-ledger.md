@@ -2036,6 +2036,12 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 |---|---|---|---|---|---|
 | Remove the retired generic AI-assisted mirror from the Engineering Full User E2E invariant while preserving applicable retained AI/MCP requirements | ACR-3 Engineering test contract | IMPLEMENTED; focused RED/GREEN regression PASS | RED: new canonical procedure regression failed because `.engineering/tests.yaml` still required a “required AI-assisted mirror.” GREEN: invariant now requires all mandatory scenarios, public commands, and applicable retained AI/MCP evidence to be exercised. `python3 tests/test-e2e-owner-preflight-procedure.py RetainedAiMcpEvidenceContractTests` PASS 3/3; `bash tests/test-release-gate-target.sh` PASS; `git diff --check` PASS. | `e3aab9a3` | This contract alignment does not execute persona lanes or relax the two full same-HEAD passes in `.engineering/release.yaml` and the canonical E2E contract. Exact `612577bf` status empty; workflow queries empty for `pull_request` and `push`; no CI PASS claimed. PR comment `7478679335`. Actual ACR-3 user evidence and final candidate integration remain open. |
 
+### Phase 181 — guard Fast PR registration of CLI discovery regression
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Prevent removal of the CLI Rule/selector discovery suite from the Fast PR candidate gate | CLI-DISC-001..008 / test registration | IMPLEMENTED; guard RED/GREEN PASS | RED: temporarily removing `python3 tests/test-ai-access-rule-discovery.py` from `tests/run-fast-pr.sh` made the coverage guard fail with `required public UX regression is not registered in run-fast-pr.sh`. The runner was restored immediately. GREEN: `tests/test-orphan-suite-coverage.sh` now explicitly requires the discovery suite; with the runner restored, `bash tests/test-orphan-suite-coverage.sh` PASS (442 top-level + 68 Windows candidates); `git diff --check` PASS. | `8f01f6f11c618aad0ddb35a1b6e63e57c938f3dc` | This proves registration only, not discovery behavior or actual-user acceptance. Exact-head combined statuses empty; `pull_request` and `push` workflow queries empty; CI NOT_REPORTED, not PASS. CLI-DISC-001..008 installed-role/user reconciliation and remaining structural/final-candidate gates remain open. |
+
 ### Phase 180 — gate managed Remote Service Wizard regression in Fast PR
 
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
