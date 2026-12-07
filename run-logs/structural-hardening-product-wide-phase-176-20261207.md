@@ -1,5 +1,9 @@
 # Structural hardening phase 176 — serialize uninstall with host-role lifecycle
 
+## Source and coordination
+
+Source/test/evidence commit: `a50e5a32aa3e35c804e818a6b50dfdb0b114b2a2`, pushed to the existing PR #339 branch. The exact-SHA GitHub combined-status and pull-request workflow queries returned empty arrays at capture; no CI PASS is claimed. PR note: comment `7478040476`.
+
 ## Scope
 
 SRE-1 lifecycle serialization. Server and Linux Agent uninstall now acquire the same `/run/drlink-host-role-install.lock` used by install, update, and restore before service shutdown or filesystem deletion. An explicit `DRLINK_HOST_ROLE_LOCK_FILE` keeps the regression confined to a disposable lock. Existing test-root behavior remains isolated; macOS Agent continues using its separate launchd lifecycle path and is not represented as covered by the Linux shared-lock receipt.
