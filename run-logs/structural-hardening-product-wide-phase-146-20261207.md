@@ -8,7 +8,7 @@
 - **GREEN:** `bash tests/test-single-role-preflight.sh` PASS with `SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS`, `SERVER_PORTABLE_LOCK_OWNERSHIP=PASS`, `SERVER_RESTORE_SHARED_ROLE_LOCK=PASS`, `SERVER_AGENT_SHARED_LOCK=PASS`, `OPPOSITE_ROLE_INSTALL_NO_MUTATION=PASS`, and `SINGLE_ROLE_PREFLIGHT=PASS`. `bash -n install-server.sh tests/test-single-role-preflight.sh` PASS; `git diff --check` PASS.
 - Fallback behavior was exercised in a disposable subprocess by hiding only `command -v flock`; no system lock, installer, service, or host configuration was touched.
 - Source/test commit: `ec7b5329afea287e7b706dc229b363007480846a`.
-- Exact-head combined status and push workflow lookup: pending; no CI result is claimed until fetched for the exact pushed head.
+- Evidence-only head `65e6109766db54839b654249a0c2f148ee297b8b`; PR #339 head verified at the same SHA. Exact-head combined status returned `statuses=[]`; push workflow lookup returned `workflow_runs=[]`. No CI PASS is claimed.
 
 ## Exact residual IDs
 
