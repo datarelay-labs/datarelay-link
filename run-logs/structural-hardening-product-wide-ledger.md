@@ -2514,3 +2514,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Preserve MCP TLS hostname semantics while making expected IP parse failures explicit | MCP TLS hostname validation / S6 | IMPLEMENTED; focused regressions PASS | RED: classifier regression failed before helper existed; existing ratchet row covered the no-op `ValueError` catch. GREEN: helper has explicit True/False result; IPv4/IPv6/DNS regression PASS 1/1; HSI hostname suite PASS 24/24; strict ratchet PASS S1-S5/S7=0, S6=309 after pruning; `git diff --check` PASS. | `0ef29eda1eef6c4888a75766c62e0d7072efd27d` | 309 exact S6 IDs are listed in phase 217; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
+
+
+### Phase 218 — make MCP executor root matching explicit
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve MCP server-local allowed-root checks while making non-containment explicit | MCP server-local executor / S6 | IMPLEMENTED; focused suite PASS | RED: explicit root relation regression failed before helper existed; prior S6 row represented `Path.relative_to` non-match with `except ValueError: pass`. GREEN: local executor suite PASS 10/10; strict ratchet PASS S1-S5/S7=0, S6=308 after pruning; `git diff --check` PASS. | `276c0107d1e003cd7710132310f88454e31a2a39` | 308 exact S6 IDs are listed in phase 218; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC, artifact refresh, and final-candidate gates remain open/partial. |
