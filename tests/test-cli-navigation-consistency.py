@@ -335,6 +335,7 @@ class FrpctlMenuBehaviour(unittest.TestCase):
 
     def test_remote_services_menu_explains_create_and_manage_choices(self):
         text = catalog.render_navigation_menu("client.remote_services")
+        self.assertIn("View configured services and their activation status", text)
         self.assertIn("Create a new Agent-owned service", text)
         self.assertIn("Review or change an existing service", text)
 
