@@ -202,6 +202,11 @@ class DoctorPresentationTests(unittest.TestCase):
         self.assertEqual(info["role"], "unknown")
         self.assertEqual(info["status"], doctor.FAIL)
         self.assertIn("could not be read", info["reason"])
+        help_text = cli_catalog.commands_help(info["role"])
+        self.assertIn("show status", help_text)
+        self.assertNotIn("show managed-hosts", help_text)
+        self.assertNotIn("show remote-access", help_text)
+        self.assertNotIn("system revisions", help_text)
 
     def test_agent_host_terminology_in_detect_role(self):
         tmp = tempfile.mkdtemp(prefix="drlink-doc-")
