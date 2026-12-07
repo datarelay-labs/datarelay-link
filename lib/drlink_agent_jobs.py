@@ -133,7 +133,8 @@ def _group_alive(pgid: int) -> bool:
 def _signal_group(pgid: int, sig: int) -> None:
     try:
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
+        # The group already exited; this is an idempotent cleanup outcome.
         pass
 
 
@@ -262,13 +263,21 @@ class JobSupervisor:
         out = []
         try:
             names = os.listdir(str(self.root))
-        except OSError:
-            return out
+        except OSError as exc:
+            raise JobError(
+                "recovery_required",
+                "persisted Agent job state cannot be enumerated; refusing job admission",
+            ) from exc
         for name in names:
             try:
                 out.append(self._load(name))
-            except JobError:
-                continue
+            except JobError as exc:
+                # A corrupt/stale record may still represent a live child. Do
+                # not omit it from quota accounting or report a complete view.
+                raise JobError(
+                    "recovery_required",
+                    "persisted Agent job metadata is unreadable; refusing job admission",
+                ) from exc
         return out
 
     def _close_stdin(self, key: str) -> None:
@@ -518,10 +527,20 @@ class JobSupervisor:
         if self._monitor.is_alive():
             self._monitor.join(timeout=2)
         with self._lock:
-            for meta in self._all_meta():
+            try:
+                persisted = self._all_meta()
+            except JobError:
+                # Persisted state is untrusted, but locally owned process
+                # handles still let shutdown clean up children safely.
+                persisted = []
+                _LOG.error("job shutdown could not enumerate persisted metadata")
+            for meta in persisted:
                 if meta.get("state") in ACTIVE_STATES:
                     _signal_group(meta["pgid"], signal.SIGKILL)
             for key, proc in list(self._procs.items()):
+                # The persisted record may be unreadable; the locally created
+                # process group is still authoritative for this supervisor.
+                _signal_group(proc.pid, signal.SIGKILL)
                 self._close_stdin(key)
                 try:
                     proc.wait(timeout=2)

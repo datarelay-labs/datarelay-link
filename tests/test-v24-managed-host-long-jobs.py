@@ -151,6 +151,47 @@ class LongJobTests(unittest.TestCase):
             self.sup.start("q3", "sleep 3", owner="p1", host_id="h1", execution_timeout=20)
         self.assertEqual(ctx.exception.code, "quota")
 
+    def test_unreadable_job_metadata_fails_closed_before_quota_admission(self):
+        self.sup.max_concurrent = 1
+        self.sup.start("j-quota-corrupt", "sleep 30", owner="p1", host_id="h1",
+                       execution_timeout=10)
+        (self.root / "j-quota-corrupt" / "meta.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(JobError) as ctx:
+            self.sup.start("j-quota-bypass", "true", owner="p2", host_id="h2",
+                           execution_timeout=10)
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertFalse((self.root / "j-quota-bypass").exists())
+        proc = self.sup._procs["j-quota-corrupt"]
+        self.sup.shutdown_children()
+        self.assertIsNotNone(proc.poll())
+
+    def test_unreadable_job_directory_fails_closed_before_quota_admission(self):
+        from unittest import mock
+
+        self.sup.max_concurrent = 1
+        self.sup.start("j-quota-enumeration", "sleep 30", owner="p1", host_id="h1",
+                       execution_timeout=60)
+        with mock.patch("drlink_agent_jobs.os.listdir", side_effect=PermissionError("denied")):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.start("j-quota-unreadable", "true", owner="p2", host_id="h2",
+                               execution_timeout=10)
+        self.assertEqual(ctx.exception.code, "recovery_required")
+        self.assertFalse((self.root / "j-quota-unreadable").exists())
+
+    def test_signal_permission_error_does_not_report_job_stopped(self):
+        from unittest import mock
+        from drlink_agent_jobs import _signal_group
+
+        with mock.patch("drlink_agent_jobs.os.killpg", side_effect=ProcessLookupError()):
+            _signal_group(99999999, signal.SIGKILL)
+
+        self.sup.start("j-signal-denied", "sleep 30", owner="p1", host_id="h1",
+                       execution_timeout=60)
+        with mock.patch("drlink_agent_jobs.os.killpg", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                self.sup.stop("j-signal-denied", "p1", grace_seconds=0)
+        self.assertEqual(self.sup._load("j-signal-denied")["state"], "RUNNING")
+
     def test_invalid_timeout_is_rejected(self):
         for bad in (0, -1, 61, "x", None):
             with self.assertRaises(JobError) as ctx:
