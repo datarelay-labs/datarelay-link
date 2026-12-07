@@ -51,6 +51,7 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         )
         self.assertNotIn("Service Object name", text)
         self.assertIn("Destination : this-host", text)
+        self.assertIn("optional; select Edit to set", text)
         self.assertIn("Creating new Remote Service 'web-svc'", text)
 
     def test_service_choice_offers_inline_create(self):

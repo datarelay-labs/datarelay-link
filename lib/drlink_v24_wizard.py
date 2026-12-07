@@ -1984,6 +1984,9 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 "destination": dest, "service": service, "public_hostname": hostname,
                 "enabled": enabled,
             }
+            hostname_review = "Public Hostname: %s" % (hostname or "-")
+            if not hostname_prompted:
+                hostname_review += " (optional; select Edit to set)"
             action = _review_menu(
                 io,
                 session,
@@ -1991,7 +1994,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     "Name        : %s" % name,
                     "Destination : %s" % dest,
                     "Service     : %s" % service,
-                    "Public Hostname: %s" % (hostname or "-"),
+                    hostname_review,
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
                 ],
             )
