@@ -7,7 +7,8 @@
 - **GREEN:** `bash tests/test-cli-information-architecture.sh` PASS, including `CLI_REFERENCE_SINGLE_ROLE_CONTRACT` and the complete information architecture checks. `python3 -c 'import yaml; yaml.safe_load(open(".engineering/tests.yaml"))'` PASS. `bash tests/test-orphan-suite-coverage.sh` PASS (441 top-level + 68 Windows candidates). `git diff --check` PASS.
 - Registered the focused regression in Fast PR and the affected public-surface scenario. The full Fast PR gate was not run during DEV per the owner execution method.
 - No runtime behavior changed. No CI PASS, installed-host evidence, Surface Reconciliation, or user E2E is claimed.
-- Source commit: pending commit.
+- Source/test commit: `ad4cfd57` (`docs: align CLI reference with single host role`).
+- This phase report and ledger update are evidence-only; run-logs are excluded from product checksums and SBOM, and the evidence manifest binds them separately to the candidate.
 
 ## Exact residual IDs
 
