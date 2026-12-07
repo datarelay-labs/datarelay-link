@@ -1883,11 +1883,13 @@ class MCPBridge:
             try:
                 started = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
             except ValueError:
-                continue
-            if started.tzinfo is None:
+                # A malformed timestamp cannot prove that the job is expired.
+                # Re-authorize it now; skipping it could leave revoked work running.
+                started = None
+            if started is not None and started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
             window = int(arguments.get("execution_timeout") or DEFAULT_JOB_EXECUTION_SECONDS) + JOB_SWEEP_GRACE_SECONDS
-            if (now - started).total_seconds() > window:
+            if started is not None and (now - started).total_seconds() > window:
                 continue  # past its execution deadline and retention: the Agent reaped it
             endpoint = self.plane.conn.execute(
                 "SELECT name FROM objects WHERE id = ?", (row["endpoint_object_id"],)).fetchone()

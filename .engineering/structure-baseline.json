@@ -299,7 +299,7 @@
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._await_job_result:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2295,
+   "line": 2297,
    "rule": "S6",
    "step": "3"
   },
@@ -317,24 +317,17 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_mcp_bridge.py:MCPBridge.sweep_managed_jobs:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1885,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_mcp_bridge.py:_supervise:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3072,
+   "line": 3074,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_bridge.py:_supervise:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3088,
+   "line": 3090,
    "rule": "S6",
    "step": "3"
   },

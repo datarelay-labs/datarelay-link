@@ -604,6 +604,19 @@ class ManagedHostJobTests(_JobFixture):
             self.assertEqual(self._wait_state(job_id, ("STOPPED",)), "STOPPED")
         self.assertEqual(self.bridge.sweep_managed_jobs(), 0)  # no duplicate stop
 
+    def test_sweeper_rechecks_authorization_when_job_timestamp_is_malformed(self):
+        job_id = self.start("sleep 60")["job_id"]
+        changed = self.plane.conn.execute(
+            "UPDATE ai_jobs SET created_at = 'not-a-timestamp' "
+            "WHERE json_extract(payload_json, '$.arguments.job_key') = ?", (job_id,))
+        self.assertEqual(changed.rowcount, 1)
+        self.plane.commit_if_autonomous()
+        v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
+                               destination=HOST, permission="run", enabled=False, oneshot=True)
+
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 1)
+        self.assertEqual(self._wait_state(job_id, ("STOPPED",)), "STOPPED")
+
     def test_background_sweeper_stops_a_revoked_job_without_any_poll(self):
         job_id = self.start("sleep 60")["job_id"]
         thread = self.bridge.start_job_sweeper(0.2)
