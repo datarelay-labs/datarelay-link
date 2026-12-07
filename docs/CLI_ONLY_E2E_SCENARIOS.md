@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `6b8f4e1e25e88304f78ba952ed7bfb7bfef8378d7b7c8d060d448c56ec37dbb2`
+> **Canonical Full User E2E SHA256:** `46fbf10ab9fa914902e83327abd07ef727a50cf88d32cd4ceea9f070baccf13a`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -106,7 +106,7 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, private CLI Master, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Reference, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
@@ -1150,7 +1150,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the current v2.4.0 CLI Reference and release validation at execution time.
+Use the current authoritative limits from the CLI Reference and release validation at execution time.
 
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
@@ -1208,7 +1208,7 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 
 Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have a current-run Direct execution record **inside a real use case**. Record Direct CLI execution inside a real use case for each applicable command and behavior-changing variant. This direct-only profile does not require external AI configuration adviser or mirror evidence. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical current v2.4.0 CLI Reference scenario relevant to the current candidate, including:
+Separately map every canonical CLI Reference scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -2223,7 +2223,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4.0 direct CLI Reference. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
 CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 

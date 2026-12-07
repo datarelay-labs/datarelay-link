@@ -226,7 +226,7 @@ def original_shared_execution_contract(source: str) -> str:
         "They may use only the installed product's public UX plus AI assistance grounded in the same user-visible information.",
         "They may use only the installed product's public UX; this direct-only profile does not include an AI Adviser."
     )
-    rep = rep.replace("CLI/AI Master", "private CLI Master")
+    rep = rep.replace("CLI/AI Master", "CLI Reference")
     rep = rep.replace("AI_INPUT_DEFAULT=NATURAL_LANGUAGE_GOAL_PLUS_USER_VISIBLE_CLI_OUTPUT_ONLY\n", "")
     rep = rep.replace("wrong AI permission, ", "")
     rep = rep.replace("and/or AI assistance using only user-visible output", "using only user-visible output")
