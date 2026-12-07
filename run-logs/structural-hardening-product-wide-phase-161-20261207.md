@@ -3,13 +3,13 @@
 ## Remote Service Wizard optional-hostname validation
 
 - Worktree/branch: `/home/aella/datarelay-link-worktrees/structural-hardening-product-wide-20261204`, `feat/structural-hardening-product-wide-20261204`.
-- Source/test commit: `2352bed0e602fc6f705d4a3c744602bfb1d3e3e2`.
+- Source commit: `2352bed0e602fc6f705d4a3c744602bfb1d3e3e2`; focused compatibility regression commit: `427e163650441d4001479b54c2d0e2bfb54c2a93`.
 - The ordinary new-service path no longer asks for an optional public hostname. The existing Review → Edit path exposes that field, applies the shared hostname validation before Review, and displays/stores the canonical IDNA form. No command, menu or resource was added.
 
 ### RED / GREEN
 
 - RED on prior HEAD `73ef909bac82f6bce6ca5a2fed22db315df944d3`: `bad/name` reached Apply and raised `ControlPlaneError`; the four-answer common-path regression also failed because the Wizard demanded an extra hostname answer.
-- GREEN: `python3 tests/test-v24-ux02-remote-service-wizard.py` PASS 14/14, including malformed-input retry, shared IDNA normalization, and unchanged common-path prompt count.
+- GREEN: `python3 tests/test-v24-ux02-remote-service-wizard.py` PASS 15/15, including malformed-input retry, shared IDNA normalization, unchanged common-path prompt count, and preservation of an unchanged legacy `localhost` value on edit.
 - `python3 tests/test-v24-managed-remote-service-wizard.py` PASS 8/8.
 - `python3 tests/test-hsi-service-hostnames.py` PASS 24/24.
 - `git diff --check` PASS.
