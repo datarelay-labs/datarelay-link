@@ -203,7 +203,7 @@ class DoctorPresentationTests(unittest.TestCase):
         self.assertEqual(info["status"], doctor.FAIL)
         self.assertIn("could not be read", info["reason"])
         help_text = cli_catalog.commands_help(info["role"])
-        self.assertIn("show status", help_text)
+        self.assertIn("Run: system diagnostics", help_text)
         self.assertNotIn("show managed-hosts", help_text)
         self.assertNotIn("show remote-access", help_text)
         self.assertNotIn("system revisions", help_text)
@@ -590,9 +590,13 @@ class RemainingP2UxClosureTests(unittest.TestCase):
             (tmp / "etc/drlink").mkdir(parents=True)
             (tmp / "var/lib/drlink/runtime").mkdir(parents=True)
             (tmp / "etc/drlink/config.json").write_text(
-                '{"registry_file":"/var/lib/drlink/runtime/client-inventory.json"}\n',
+                '{"role":"server","registry_file":"/var/lib/drlink/runtime/client-inventory.json"}\n',
                 encoding="utf-8",
             )
+            (tmp / "etc/systemd/system").mkdir(parents=True)
+            (tmp / "etc/systemd/system/drlink-server.service").write_text("[Unit]\n", encoding="utf-8")
+            (tmp / "usr/local/bin").mkdir(parents=True)
+            (tmp / "usr/local/bin/frps").write_text("#!/bin/sh\n", encoding="utf-8")
             (tmp / "var/lib/drlink/runtime/client-inventory.json").write_text(
                 '{"clients":{},"groups":{}}\n', encoding="utf-8"
             )

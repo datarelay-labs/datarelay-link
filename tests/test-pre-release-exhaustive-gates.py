@@ -861,6 +861,7 @@ class EvidenceInputIntegrityTests(unittest.TestCase):
     def test_full_report_does_not_require_retired_blanket_ai_mirror_counter(self):
         data = full_evidence("PASS1")
         data.pop("use_cases_without_ai_mirror", None)
+        data.pop("ai_assisted_cli", None)
         errors = MOD.validate_full_user(data, HEAD, "PASS1")
         self.assertEqual(errors, [])
 

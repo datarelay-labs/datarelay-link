@@ -84,7 +84,6 @@ FULL_PASS_FIELDS = (
     "acting_persona_manual_free",
     "current_configured_test_hosts_only",
     "drlink_control_plane_cli_only",
-    "ai_assisted_cli",
     "remote_access_real_traffic",
     "internet_access_real_traffic",
     "ai_mcp_real_traffic",

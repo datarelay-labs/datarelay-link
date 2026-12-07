@@ -2140,6 +2140,11 @@ def _canonical_result(tokens, role, names=None):
 
     if not CATALOG.role_allows(cmd["roles"], role):
         path = tuple(cmd.get("path") or ())
+        # Diagnostics are read-only and are the recovery surface for hosts
+        # where role markers are absent or unreadable. Keep every other
+        # role-bound command fail-closed.
+        if path == ("system", "diagnostics") and role in ("uninstalled", "unknown"):
+            return None, None
         return None, {
             "status": "role",
             "need": cmd["roles"],
@@ -2216,12 +2221,15 @@ def match(tokens, role, names=None, clients=None):
         exact_cmd = CATALOG.find(raw_focus, include_aliases=True) if raw_focus else None
         if exact_cmd is not None and not CATALOG.role_allows(exact_cmd["roles"], role):
             path = tuple(exact_cmd.get("path") or ())
-            return {
-                "status": "role",
-                "need": exact_cmd["roles"],
-                "command": " ".join(path) if path else " ".join(raw_focus),
-                "message": _ownership_error_message(path, exact_cmd["roles"]),
-            }
+            if path == ("system", "diagnostics") and role in ("uninstalled", "unknown"):
+                exact_cmd = None
+            else:
+                return {
+                    "status": "role",
+                    "need": exact_cmd["roles"],
+                    "command": " ".join(path) if path else " ".join(raw_focus),
+                    "message": _ownership_error_message(path, exact_cmd["roles"]),
+                }
         if raw_focus and raw_focus[0] not in _PUBLIC_ROOTS:
             message = context_help(raw_focus, role, names=names, clients=clients)
             return {
@@ -2612,7 +2620,7 @@ def _match_system(tokens, role, names=None):
                 "message": _ownership_error_message(("system", "diagnostics", tokens[2]), "server"),
             }
         allowed_scopes = ("control-plane", "runtime", "mcp") if server else ("runtime",)
-        if len(tokens) > 2 and tokens[2] not in allowed_scopes:
+        if len(tokens) > 2 and tokens[2] not in allowed_scopes and not tokens[2].startswith("--"):
             examples = ["system diagnostics"] + [
                 "system diagnostics %s" % scope for scope in allowed_scopes
             ]

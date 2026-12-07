@@ -81,6 +81,7 @@ seed_server() {
   : >"$tree/usr/local/bin/frpctl"
   : >"$tree/usr/local/bin/drlink"
   cp "$ROOT/lib/frp_project_files.py" "$tree/usr/local/lib/drlink/frp_project_files.py"
+  cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   mkdir -p "$tree/usr/local/lib/drlink/data/egress-recipes"
   : >"$tree/etc/systemd/system/drlink-server.service"
 }
@@ -94,6 +95,7 @@ seed_client() {
     "$tree/usr/local/bin" \
     "$tree/usr/local/lib/drlink" \
     "$tree/etc/systemd/system"
+  cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   printf '{}\n' >"$tree/etc/frp/client-state.json"
   : >"$tree/usr/local/bin/frp-client"
   : >"$tree/usr/local/bin/drlink"
@@ -143,6 +145,22 @@ assert_no_bash_source_error "$WORKDIR/server-file.err"
 pass "SERVER_FILE_EXECUTION"
 
 # --- server: stdin execution ---
+TREE="$WORKDIR/server-stdin-no-doctor"
+UNIT="$WORKDIR/units-server-stdin-no-doctor"
+seed_server "$TREE"
+rm -f "$TREE/usr/local/lib/drlink/frp_doctor.py"
+mkdir -p "$UNIT"
+: >"$UNIT/drlink-server.loaded"
+export FRP_UNINSTALL_TEST_ROOT="$TREE"
+export FRP_MOCK_UNIT_DIR="$UNIT"
+cd "$WORKDIR"
+if cat "$ROOT/dist/uninstall-server.sh" | bash -s -- --purge --yes \
+  >"$WORKDIR/server-no-doctor.out" 2>"$WORKDIR/server-no-doctor.err"; then
+  fail "server stdin uninstall accepted missing role diagnostics"
+fi
+[[ -f "$TREE/etc/frp/server_token" ]] || fail "missing doctor case deleted server token"
+pass "SERVER_STDIN_MISSING_DOCTOR_FAILS_CLOSED"
+
 TREE="$WORKDIR/server-stdin"
 UNIT="$WORKDIR/units-server-stdin"
 seed_server "$TREE"

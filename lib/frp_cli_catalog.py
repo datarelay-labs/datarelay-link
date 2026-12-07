@@ -1801,6 +1801,9 @@ def commands_help(role):
             lines.append("  %s" % usage_line(cmd))
         lines.append("")
     lines.append("See also: help commands")
+    if (role or "").strip().lower() in ("unknown", "uninstalled"):
+        lines.extend(["", "Role-specific commands are unavailable until installation state is known.",
+                      "Run: system diagnostics"])
     return "\n".join(lines).rstrip() + "\n"
 
 

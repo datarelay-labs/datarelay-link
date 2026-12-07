@@ -332,7 +332,7 @@ python3 tests/test-frontend-proxy.py
 python3 tests/test-single443-mgmt-origin.py
 ./tests/test-distro-matrix.sh
 ./tests/test-frp-update.sh
-./tests/test-single-role-preflight.sh
+bash tests/test-single-role-preflight.sh
 ./tests/test-server-project-update.sh
 ./tests/test-project-file-manifest.sh
 ./tests/test-real-bundle-project-update.sh

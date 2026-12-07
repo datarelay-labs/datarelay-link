@@ -105,6 +105,7 @@ live_unit() {
     -e '/^Restart=/d' \
     -e '/^RestartSec=/d' \
     -e "s#^ExecStart=.*#ExecStart=/bin/sh ${PROOF}/check.sh#" \
+    -e "s#/usr/local/lib/drlink/frp_doctor.py#${ROOT}/lib/frp_doctor.py#g" \
     -e "s#^ExecStartPre=/bin/sh -c '#ExecStartPre=/bin/sh -c 'set -eu; #" \
     "$src" >"$rendered"
 
