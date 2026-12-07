@@ -17,7 +17,7 @@
 - `bash tests/test-release-gate-target.sh`: PASS.
 - `git diff --check`: PASS.
 
-No E2E, full regression, audit, or artifact refresh was run.
+At exact PR head `612577bfb717e4f7dffccc9e6087a5df7ef4c74e`, combined status and workflow-run queries for `pull_request` and `push` returned empty; CI is NOT_REPORTED, not PASS. PR comment `7478679335`. No E2E, full regression, audit, or artifact refresh was run.
 
 ## Exact residuals
 
