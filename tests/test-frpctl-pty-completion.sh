@@ -224,6 +224,25 @@ if "STUB_FRPCTL" in observed:
     raise SystemExit("AI Access Tab dispatched a mutation")
 print("PTY_AI_ACCESS_RULE_DISCOVERY=PASS")
 
+# An unmatched free-form name still needs guidance: readline has no candidate
+# list to display, so the REPL formatter must explain that the name is valid.
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set ai-access custom-prefix\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in (
+    "No existing AI Access Rule matches this prefix.",
+    "Type a new Rule name to create it",
+    "enabled and disabled",
+):
+    if expected not in observed:
+        raise SystemExit("unmatched AI Access Rule Tab missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("unmatched AI Access Tab dispatched a mutation")
+print("PTY_AI_ACCESS_UNMATCHED_RULE_PREFIX=PASS")
+
 # Rule deletion completion must distinguish one Rule from the bulk reset.
 os.write(master, b"\x15")
 read_some(0.1)

@@ -99,6 +99,15 @@ class LineEditor:
             # readline can display them via the display hook.
             if not cands:
                 self._matches = []
+                parts = line.rstrip().split()
+                if (len(parts) >= 3 and parts[0] == "set"
+                        and parts[1] in ("remote-access", "internet-access", "ai-access")):
+                    body = self.grammar.format_tab_candidates(
+                        line, [], self.role, names=self.names, clients=self.clients
+                    )
+                    if body:
+                        sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
+                        sys.stdout.flush()
             elif len(cands) == 1:
                 self._matches = [cands[0] + " "]
                 self._last_display_key = None
