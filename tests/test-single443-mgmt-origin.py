@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -67,6 +68,34 @@ def _server_local_update_origin(root: Path) -> str:
 
 
 class LegacyOriginTests(unittest.TestCase):
+    def test_restore_temp_cleanup_failure_is_logged_without_masking_primary_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "client-state.json"
+            path.write_text("old", encoding="utf-8")
+            real_unlink = os.unlink
+            staged = []
+
+            def fail_restore_unlink(candidate, *args, **kwargs):
+                if str(candidate).endswith(".restore"):
+                    staged.append(str(candidate))
+                    raise PermissionError("injected restore cleanup denial")
+                return real_unlink(candidate, *args, **kwargs)
+
+            try:
+                with mock.patch.object(mgmt.os, "replace", side_effect=OSError("primary restore failure")), \
+                        mock.patch.object(mgmt.os, "unlink", side_effect=fail_restore_unlink):
+                    with self.assertLogs("drlink_mgmt_sync", level="WARNING") as logs:
+                        with self.assertRaisesRegex(OSError, "primary restore failure"):
+                            mgmt._restore_bytes(path, b"replacement", 0o600)
+                self.assertTrue(staged)
+                self.assertTrue(any(staged[0] in line for line in logs.output))
+            finally:
+                for candidate in staged:
+                    try:
+                        real_unlink(candidate)
+                    except FileNotFoundError:
+                        pass
+
     def test_rewrite_rules(self):
         self.assertEqual(
             mgmt.rewrite_legacy_backend_url("https://203.0.113.10:6099/enroll", 443),

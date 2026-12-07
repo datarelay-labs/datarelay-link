@@ -329,8 +329,9 @@ def _restore_bytes(path: Path, raw: Optional[bytes], mode: int) -> None:
     except Exception:
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
+        except OSError as cleanup_error:
+            _LOG.warning("unable to remove management-origin restore temporary %s: %s",
+                         tmp, cleanup_error)
         raise
 
 

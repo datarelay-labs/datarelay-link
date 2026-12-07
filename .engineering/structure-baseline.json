@@ -460,7 +460,7 @@
   "S6:lib/drlink_mgmt_sync.py:_commit_json_files:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 373,
+   "line": 374,
    "rule": "S6",
    "step": "3"
   },
@@ -468,13 +468,6 @@
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
    "line": 317,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_mgmt_sync.py:_restore_bytes:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 332,
    "rule": "S6",
    "step": "3"
   },
@@ -488,21 +481,21 @@
   "S6:lib/drlink_mgmt_sync.py:server_delete_remote_service:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1971,
+   "line": 1972,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mgmt_sync.py:server_upsert_remote_service.write:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1637,
+   "line": 1638,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mgmt_sync.py:server_upsert_remote_service:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1849,
+   "line": 1850,
    "rule": "S6",
    "step": "3"
   },
