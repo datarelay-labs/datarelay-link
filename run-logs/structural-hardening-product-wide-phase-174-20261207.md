@@ -3,10 +3,10 @@
 ## SRE-1: concurrent Server/Agent installer serialization
 
 - Worktree/branch: assigned product-wide worktree, `feat/structural-hardening-product-wide-20261204`.
-- Added a concurrent disposable fixture to `tests/test-single-role-preflight.sh`. The Server passes its initial role check, owns the shared temporary lock, and pauses at the first post-lock preparation boundary. The real Agent installer attempts the same lock while the host root is still uninstalled.
+- Added a concurrent disposable fixture to `tests/test-single-role-preflight.sh`. The Server passes its initial role check, owns the shared temporary lock, and pauses at the first post-lock preparation boundary. The real Agent installer attempts the same lock while the host root is still uninstalled. The final assertion snapshots every path (not only files) so an empty-directory mutation also fails the regression.
 - GREEN: `bash tests/test-single-role-preflight.sh` PASS, including `CONCURRENT_SERVER_AGENT_INSTALL_NO_MUTATION=PASS` and `SINGLE_ROLE_PREFLIGHT=PASS`. Agent lock contention is explicit and the shared fixture root remains byte-for-byte unchanged.
 - Registered the suite in `tests/run-all.sh`; it was previously registered only in Fast PR. `./tests/test-orphan-suite-coverage.sh` PASS (442 top-level + 68 Windows candidates). `bash -n tests/test-single-role-preflight.sh` and `git diff --check` PASS.
-- Source/test commit: `01a7ec3c97dac5803fd608ed33c028596da62bd9`.
+- Source/test commits: `01a7ec3c97dac5803fd608ed33c028596da62bd9` and assertion hardening `b544e2fdda5579248d0358ef24428e5280bf74e4`.
 - All test state and lock paths are under a temporary directory. The Server's preparation function is replaced only in the fixture process to provide a bounded race barrier, then aborts before product installation effects.
 
 ## Exact residual IDs
