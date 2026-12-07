@@ -334,8 +334,12 @@ if 'PURGE_CONFIRMATION_REQUIRED' in text:
 PY
 grep -q "Data Relay Link server removed from this host" "$ROOT/uninstall-server.sh" \
   || fail "server complete-removal message"
-grep -qF 'if [[ ! -f /etc/drlink/config.json ]]' "$ROOT/uninstall-client.sh" \
-  || fail "client uninstall dual-role guard"
+grep -qF 'frp_u_require_expected_role client || exit 1' "$ROOT/uninstall-client.sh" \
+  || fail "client uninstall role guard"
+grep -qF 'client:client|client:partial_client|client:uninstalled)' "$ROOT/uninstall-client.sh" \
+  || fail "client uninstall accepted roles"
+grep -qF 'Agent uninstall requires a single Agent role; detected' "$ROOT/uninstall-client.sh" \
+  || fail "client uninstall conflict refusal"
 grep -q 'command -v systemctl' "$ROOT/uninstall-server.sh" || fail "server uninstall systemd guard"
 if grep -nE 'systemctl[[:space:]]+(enable|start|unmask)[[:space:]].*nginx' "$ROOT/uninstall-server.sh"; then
   fail "server uninstall starts distro nginx"
