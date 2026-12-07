@@ -1126,8 +1126,11 @@ class ControlPlane:
         except Exception:
             try:
                 os.unlink(backup_path)
-            except OSError:
-                pass
+            except OSError as cleanup_exc:
+                LOG.warning(
+                    "activation checkpoint temp cleanup failed (%s)",
+                    type(cleanup_exc).__name__,
+                )
             raise
         return {
             "backup": backup_path,

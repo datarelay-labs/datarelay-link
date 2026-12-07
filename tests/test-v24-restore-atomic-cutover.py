@@ -58,6 +58,28 @@ class RestoreAtomicCutover(unittest.TestCase):
             ControlPlane._close_quietly(BrokenConnection())
         self.assertTrue(any("connection close failed" in line for line in logs.output))
 
+    def test_checkpoint_cleanup_failure_is_logged_without_masking_backup_error(self):
+        import drlink_control_plane as cp_module
+
+        fd, backup_path = tempfile.mkstemp(prefix="checkpoint-cleanup-")
+        real_unlink = os.unlink
+
+        def fail_checkpoint_unlink(path, *args, **kwargs):
+            if str(path) == backup_path:
+                raise PermissionError("injected checkpoint cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(cp_module.tempfile, "mkstemp", return_value=(fd, backup_path)), \
+                    mock.patch.object(self.plane, "backup", side_effect=RuntimeError("backup failed")), \
+                    mock.patch.object(cp_module.os, "unlink", side_effect=fail_checkpoint_unlink):
+                with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                    with self.assertRaisesRegex(RuntimeError, "backup failed"):
+                        self.plane._pre_activation_checkpoint()
+            self.assertTrue(any("checkpoint temp cleanup failed" in line for line in logs.output))
+        finally:
+            real_unlink(backup_path)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-restore-atom-")
         _server_root(self.tmp)
