@@ -1826,3 +1826,9 @@ Public discovery now has only `client` and `server` roots; grammar and catalog r
 | Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Verify a successful mutation refreshes the same interactive session's completion inventory | CLI discoverability / CLI-DISC-003, CLI-DISC-006 | PROVEN for isolated AI Access selector fixture | Real PTY with isolated stub updates its returned payload after `set ai-access trigger`; same-session Tab completes the new `refreshed-rule` without another dispatch. `bash tests/test-frpctl-pty-completion.sh` PASS on GNU Readline, including dynamic-refresh marker and final suite PASS; `git diff --check` PASS. | `fd38ca69` | Only one resource and successful stubbed mutation are covered. Other resource categories, failed mutation, installed Server/Agent and macOS/libedit remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
+
+### Phase 139 — Role-aware question help for tail fields and enums
+
+| Requirement | Domain | Disposition | RED / GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Ensure `?` context help exposes every declared tail field and enum value when reached through role-valid selector arguments | CLI discoverability / CLI-DISC-002, CLI-DISC-003, CLI-DISC-007 | IMPLEMENTED; focused matrix and registration guard PASS | Added a 35-stage role-aware matrix for all declared tail fields and enum choices. Focused case PASS; orphan coverage PASS (441 top-level + 68 Windows candidates); `.engineering/tests.yaml` parse and `git diff --check` PASS. | `bc355d52` | Static catalog evidence only. Dynamic/live inventory, full cross-surface parity, installed roles, real journeys, macOS/libedit and exact-candidate acceptance remain open. Exact-head GitHub status/workflow lookup returned none; no CI PASS claimed. |
