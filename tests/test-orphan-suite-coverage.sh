@@ -29,6 +29,7 @@ for required_fast_test in \
   test-frpctl-pty-completion.sh \
   test-cli-navigation-consistency.py \
   test-v24-ux02-remote-service-wizard.py \
+  test-v24-managed-remote-service-wizard.py \
   test-v24-ux03-service-diagnosis.py \
   test-v24-ux03-remote-service-show-diagnosis.py; do
   if ! grep -qF "$required_fast_test" <<<"$run_fast_text"; then

@@ -93,6 +93,7 @@ python3 tests/test-cli-navigation-consistency.py \
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
 python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-managed-remote-service-wizard.py
 python3 tests/test-v24-ux03-service-diagnosis.py
 python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
 python3 tests/test-v24-managed-host-liveness.py
