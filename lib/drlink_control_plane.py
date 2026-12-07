@@ -1184,8 +1184,10 @@ class ControlPlane:
         if path:
             try:
                 os.unlink(str(path))
-            except OSError:
-                pass
+            except OSError as exc:
+                # Preserve the operation's primary result/error while making
+                # any leftover database checkpoint visible to the operator.
+                LOG.warning("unable to remove activation checkpoint backup %s: %s", path, exc)
 
     def _activation_should_run(self) -> bool:
         return str(os.environ.get("DRLINK_SKIP_ACTIVATION") or "").strip().lower() not in (

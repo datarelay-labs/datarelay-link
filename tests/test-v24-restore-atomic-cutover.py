@@ -162,6 +162,15 @@ class RestoreAtomicCutover(unittest.TestCase):
                 except FileNotFoundError:
                     pass
 
+    def test_activation_checkpoint_cleanup_failure_is_reported(self):
+        import drlink_control_plane as cp_module
+
+        checkpoint_path = str(self.outdir / "activation-checkpoint.tar")
+        with mock.patch.object(cp_module.os, "unlink", side_effect=PermissionError("denied")):
+            with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                self.plane._cleanup_activation_checkpoint({"backup": checkpoint_path})
+        self.assertTrue(any(checkpoint_path in line for line in logs.output))
+
     def test_newer_backup_and_repeated_restore_keep_tokens_fresh(self):
         self.plane.upsert_client(MID, label="snapshot", hostname="snapshot")
         archive = self.outdir / "newer.tar"
