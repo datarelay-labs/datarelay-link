@@ -146,6 +146,65 @@ wait "$lock_holder"
 flock -n -E 75 "$shared_lock" bash -c 'exit 0'
 echo "SERVER_AGENT_SHARED_LOCK=PASS"
 
+# The portable mkdir lock must fail closed on stale state (deletion can race
+# with a new owner) and release must remove only a directory owned by $$.
+fallback_lock="$WORK/server-agent-fallback.lock"
+mkdir "${fallback_lock}.dir"
+printf '99999999\n' >"${fallback_lock}.dir/pid"
+if DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
+  unset FRP_SERVER_TEST_ROOT
+  FRP_SERVER_SOURCED=1
+  . "$1/install-server.sh"
+  frp_server_test_mode() { return 1; }
+  command() {
+    if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then return 1; fi
+    builtin command "$@"
+  }
+  frp_acquire_server_lock
+' bash "$ROOT" >"$WORK/fallback-stale.out" 2>&1; then
+  echo "FAIL Server portable lock removed or bypassed stale shared lock" >&2
+  exit 1
+fi
+grep -qF 'shared host-role directory lock exists' "$WORK/fallback-stale.out" || {
+  cat "$WORK/fallback-stale.out" >&2
+  echo "FAIL Server portable lock did not report stale lock review" >&2
+  exit 1
+}
+[[ -d "${fallback_lock}.dir" && "$(cat "${fallback_lock}.dir/pid")" == 99999999 ]] || {
+  echo "FAIL Server portable lock modified the pre-existing lock" >&2
+  exit 1
+}
+echo "SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS"
+
+DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
+  unset FRP_SERVER_TEST_ROOT
+  FRP_SERVER_SOURCED=1
+  . "$1/install-server.sh"
+  frp_server_test_mode() { return 1; }
+  frp_release_server_lock
+' bash "$ROOT"
+[[ -d "${fallback_lock}.dir" && "$(cat "${fallback_lock}.dir/pid")" == 99999999 ]] || {
+  echo "FAIL Server lock release removed a directory it did not own" >&2
+  exit 1
+}
+rm -rf "${fallback_lock}.dir"
+DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
+  unset FRP_SERVER_TEST_ROOT
+  FRP_SERVER_SOURCED=1
+  . "$1/install-server.sh"
+  frp_server_test_mode() { return 1; }
+  command() {
+    if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then return 1; fi
+    builtin command "$@"
+  }
+  frp_acquire_server_lock && frp_release_server_lock
+' bash "$ROOT"
+[[ ! -e "${fallback_lock}.dir" ]] || {
+  echo "FAIL Server lock release left its owned portable directory behind" >&2
+  exit 1
+}
+echo "SERVER_PORTABLE_LOCK_OWNERSHIP=PASS"
+
 corrupt="$WORK/corrupt"
 mkdir -p "$corrupt/etc/drlink"
 printf '{malformed\n' >"$corrupt/etc/drlink/config.json"
