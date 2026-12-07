@@ -800,6 +800,56 @@ grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-stale-lock.out
 [[ -d "$ROLE_DIR_LOCK" && "$(cat "$ROLE_DIR_LOCK/pid")" == 99999999 ]] ||
   fail "FRP update modified the stale directory lock"
 rm -rf "$ROLE_DIR_LOCK"
+
+# Run the Server's actual no-flock helper in another process while the updater
+# attempts the same portable lock protocol.
+SERVER_LOCK_READY="$WORKDIR/case-l-server-lock.ready"
+(
+  unset FRP_SERVER_TEST_ROOT
+  export FRP_SERVER_SOURCED=1
+  export DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK"
+  . "$ROOT/install-server.sh"
+  frp_server_test_mode() { return 1; }
+  command() {
+    if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then return 1; fi
+    builtin command "$@"
+  }
+  frp_acquire_server_lock || exit 1
+  : >"$SERVER_LOCK_READY"
+  sleep 2
+  frp_release_server_lock
+) &
+SERVER_LOCK_HOLDER=$!
+for attempt in $(seq 1 100); do
+  [[ -f "$SERVER_LOCK_READY" ]] && break
+  sleep 0.05
+done
+[[ -f "$SERVER_LOCK_READY" ]] || {
+  kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  fail "Server portable shared-lock holder did not start"
+}
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$L" \
+  FRP_CLIENT_TEST_ROOT="$L" \
+  FRP_UPDATE_ROOT="$L" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
+  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
+  "$UPDATE" --check >"$WORKDIR/case-l-server-lock.out" 2>&1; then
+  kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  fail "FRP updater bypassed the Server process portable shared lock"
+fi
+grep -qF 'shared host-role directory lock exists' "$WORKDIR/case-l-server-lock.out" || {
+  cat "$WORKDIR/case-l-server-lock.out" >&2
+  kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
+  fail "FRP updater did not report Server portable lock contention"
+}
+wait "$SERVER_LOCK_HOLDER"
 pass "CASE L FRP update joins shared host-role lock"
 
 echo
