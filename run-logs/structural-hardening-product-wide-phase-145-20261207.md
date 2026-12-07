@@ -7,7 +7,7 @@
 - **Structural fix:** the updater uses the shared file lock when `flock` is available and the matching owner PID directory protocol otherwise. The fallback refuses live/ambiguous lock directories, reclaims only a numeric dead PID, uses private directory/PID modes, and removes its own lock at exit. A test-harness-only switch exercises this fallback on Linux without changing host tools.
 - **GREEN:** `bash tests/test-frp-update.sh` PASS including Server/Agent file-lock contention, portable directory-lock contention, stale PID reclamation, cleanup, existing role-conflict and rollback cases; final `UPDATE_REGRESSION_TESTS=PASS`. `bash -n tools/frp-update tests/test-frp-update.sh` PASS; `git diff --check` PASS.
 - No live host lock, installer, service, update, or configuration was touched; all lock paths were disposable test fixtures.
-- Source/test commit: pending commit.
+- Source/test commit: `b334f414` (`fix: retain role lock fallback for FRP updates`).
 
 ## Exact residual IDs
 
