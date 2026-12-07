@@ -17,7 +17,7 @@
 - `python3 -m py_compile tools/e2e_lab_readiness.py tests/test-e2e-lab-readiness.py`: PASS.
 - `git diff --check`: PASS.
 
-This tool remains a read-only diagnostic, not an E2E launch gate or source of user evidence. No host access, E2E, full regression, exhaustive audit, or artifact refresh was performed.
+This tool remains a read-only diagnostic, not an E2E launch gate or source of user evidence. At exact PR head `1b5c126cfd61190ab2865593f91d434e4b7dc2f7`, combined status and workflow-run queries for `pull_request` and `push` returned empty; CI is NOT_REPORTED, not PASS. PR comment `7478607810`. No host access, E2E, full regression, exhaustive audit, or artifact refresh was performed.
 
 ## Exact residuals
 
