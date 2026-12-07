@@ -52,6 +52,8 @@ payload = {
         "ai-access-rules": ["existing-rule", "shared-alpha", "shared-alpine"],
         "remote-access-rules": ["remote-existing"],
         "internet-access-rules": ["internet-existing"],
+        "objects": ["network-ssh", "network-web"],
+        "service-objects": ["ssh", "https"],
         "configuration-revisions": ["14", "13", "12"],
     },
 }
@@ -245,6 +247,26 @@ for line, expected in (
     observed = buf[start:].decode("utf-8", "replace")
     if expected not in observed or "STUB_FRPCTL" in observed:
         raise SystemExit("inventory completion failed for %s: %s" % (line, observed))
+
+# Tab completion of tail-field inventory can redraw only the suffix on a PTY.
+# Confirm the final operand at the dispatcher boundary after explicit Enter.
+for line, expected in (
+    ("set managed-host aabbccdd0011 remote-service https destination network-s", "destination network-ssh"),
+    ("set managed-host aabbccdd0011 remote-service https service ht", "service https"),
+):
+    os.write(master, b"\x15")
+    read_some(0.1)
+    start = len(buf)
+    os.write(master, (line + "\t").encode())
+    read_some(0.6)
+    observed = buf[start:].decode("utf-8", "replace")
+    if "STUB_FRPCTL" in observed:
+        raise SystemExit("tail-field Tab dispatched a mutation: " + observed)
+    os.write(master, b"\r")
+    read_some(0.8)
+    observed = buf[start:].decode("utf-8", "replace")
+    if "STUB_FRPCTL set managed-host aabbccdd0011 remote-service https " + expected not in observed:
+        raise SystemExit("tail-field completion dispatched the wrong value: " + observed)
 print("PTY_SERVER_INVENTORY_SELECTOR_COMPLETION=PASS")
 
 # AI Access Rule discovery shares its root with global enforcement toggles.
