@@ -2493,3 +2493,10 @@ Analyzer-version adoption (v7) added 336 narrow exception no-op findings after t
 | Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
 |---|---|---|---|---|---|
 | Do not let unreadable executable Python files disappear from structural scanning | Structural analyzer integrity / S6 | IMPLEMENTED; focused regression PASS | RED: injected `PermissionError` was silently skipped. GREEN: scanner reports a fatal inspection error; regression PASS 19/19; strict ratchet PASS S1-S5/S7=0, S6=311 after pruning the fixed analyzer row; `git diff --check` PASS. | `6b9c6bc3739b48f0781ee924fa9c8533a0d1de2e` | 311 exact S6 IDs are listed in phase 214; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC and final-candidate gates remain open/partial. |
+
+
+### Phase 215 — report ControlPlane connection close failures
+
+| Requirement | Domain | Disposition | RED → GREEN evidence | Commit | Residual |
+|---|---|---|---|---|---|
+| Preserve best-effort ControlPlane shutdown while surfacing SQLite connection close failures | ControlPlane cleanup / S6 | IMPLEMENTED; focused regression PASS | RED: injected `OperationalError` was silently discarded. GREEN: warning records exception class; restore/atomic-cutover tests PASS 13/13; strict ratchet PASS S1-S5/S7=0, S6=310 after pruning the fixed row; `git diff --check` PASS. | `703d4386c83c9c24274caac015579ecf23016c31` | 310 exact S6 IDs are listed in phase 215; A1–A15, 244 behavioral rows, MHJ/HSI/PKG, ACR/SRE, CLI/Remote Service, CLI-DISC and final-candidate gates remain open/partial. |
