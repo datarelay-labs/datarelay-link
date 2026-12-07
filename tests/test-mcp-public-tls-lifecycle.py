@@ -1027,6 +1027,27 @@ spec:
                 mcp_tls.ensure_http01_publish_permissions(self.tmp)
         self.assertEqual(denied.exception.failure_class, "ACME_WEBROOT_PERMISSIONS")
 
+    def test_http01_challenge_cleanup_failure_is_reported_without_masking_primary(self):
+        challenge = mcp_tls._write_http01_challenge(self.tmp, "cleanup-fixture", "response")
+        real_unlink = Path.unlink
+
+        def fail_challenge(path, *args, **kwargs):
+            if path == challenge:
+                raise PermissionError("injected challenge cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=fail_challenge):
+                with self.assertRaises(mcp_tls.McpTlsError) as denied:
+                    mcp_tls._clear_http01_challenges(self.tmp)
+                self.assertEqual(denied.exception.failure_class, "ACME_WEBROOT_CLEANUP")
+                with self.assertLogs("drlink_mcp_tls", level="WARNING") as logs:
+                    mcp_tls._clear_http01_challenges(self.tmp, primary_error=RuntimeError("ACME failed"))
+            self.assertTrue(any("cleanup incomplete" in line for line in logs.output))
+            self.assertTrue(challenge.exists())
+        finally:
+            real_unlink(challenge)
+
     def test_http01_acl_uses_actual_frontend_worker_not_distro_nginx_user(self):
         # Real incident: distro nginx.conf uses 'www-data', but the DRLink
         # frontend configured without a user directive ran as 'nobody'.

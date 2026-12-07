@@ -27,6 +27,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -1101,16 +1102,37 @@ def _write_http01_challenge(root, token: str, validation: str) -> Path:
     return dest
 
 
-def _clear_http01_challenges(root) -> None:
+def _unlink_http01_challenge(path: Path) -> Optional[OSError]:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return exc
+    return None
+
+
+def _clear_http01_challenges(root, *, primary_error: Optional[BaseException] = None) -> None:
     path = challenges_dir(root)
     if not path.is_dir():
         return
+    failures = []
     for child in path.iterdir():
         if child.is_file():
-            try:
-                child.unlink()
-            except OSError:
-                pass
+            failure = _unlink_http01_challenge(child)
+            if failure is not None:
+                failures.append(failure)
+    if failures:
+        if primary_error is not None:
+            _LOG.warning(
+                "MCP TLS HTTP-01 challenge cleanup incomplete (%d file(s), primary=%s)",
+                len(failures), type(primary_error).__name__,
+            )
+            return
+        raise McpTlsError(
+            "Unable to remove one or more HTTP-01 challenge files",
+            failure_class="ACME_WEBROOT_CLEANUP",
+        ) from failures[0]
 
 
 def issue_acme_certificate(
@@ -1218,7 +1240,7 @@ def issue_acme_certificate(
                 failure = "ACME_RATE_LIMIT"
             raise McpTlsError("ACME challenge or finalize failed", failure_class=failure) from exc
     finally:
-        _clear_http01_challenges(root)
+        _clear_http01_challenges(root, primary_error=sys.exc_info()[1])
 
     fullchain = order.fullchain_pem
     if not fullchain:
