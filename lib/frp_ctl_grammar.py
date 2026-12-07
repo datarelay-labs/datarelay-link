@@ -4429,8 +4429,8 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
         "ai-access": "AI Access Rule",
     }
     parts = line.rstrip().split()
-    if (not matches and len(parts) >= 3 and parts[0] == "set"
-            and parts[1] in access_rule_titles):
+    if (not matches and len(parts) == 3 and parts[0] == "set"
+            and parts[1] in access_rule_titles and not line[-1:].isspace()):
         title = access_rule_titles[parts[1]]
         return "\n".join([
             "No existing %s matches this prefix." % title,

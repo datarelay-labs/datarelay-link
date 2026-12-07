@@ -56,6 +56,12 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                 self.assertIn("an existing name edits that Rule", text)
                 self.assertIn("enabled and disabled", text)
 
+    def test_unknown_rule_tail_does_not_masquerade_as_selector_prefix(self):
+        for line in ("set ai-access existing-rule unknown-field",
+                     "set ai-access custom-prefix "):
+            with self.subTest(line=line):
+                self.assertEqual(format_tab_candidates(line, [], "server"), "")
+
     def test_arbitrary_new_rule_name_remains_valid_public_grammar(self):
         result = match(
             ["set", "ai-access", "first-custom-rule", "source", "identity",
