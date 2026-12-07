@@ -126,6 +126,20 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertEqual(self.plane.current_revision(), rev + 1)
 
+    def test_invalid_managed_public_hostname_is_rejected_before_review(self):
+        with mock.patch.object(v24, "managed_request_capabilities", return_value=["hostname_v1"]):
+            rc, text = _run(
+                self.plane,
+                ["this-host", "1", "y", "bad/name", "faß.de", "1"],
+                name="managed-hostname-validation",
+            )
+        self.assertEqual(rc, 0, text)
+        self.assertIn("DNS name", text)
+        self.assertIn("Hostname     : fass.de", text)
+        self.assertNotIn("Hostname     : bad/name", text)
+        pending = self._pending()
+        self.assertEqual(pending[0][1]["public_hostname"], "fass.de")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2073,11 +2073,31 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                     else bool((existing or {}).get("enabled", True))
                 ),
             )
+            stored_hostname = (existing or {}).get("public_hostname")
+
+            def validate_managed_public_hostname(value):
+                token = str(value or "").strip()
+                if token.casefold() in ("", "none", "off", "clear", "-"):
+                    return None
+                from frp_hostname import normalize_public_hostname_change
+                try:
+                    normalize_public_hostname_change(stored_hostname, token)
+                except (TypeError, ValueError) as exc:
+                    return str(exc)
+                return None
+
             hostname = _ask_text(
                 io, "Public Hostname (FQDN or none to clear)",
                 default=session.draft.get("public_hostname") or
-                (existing or {}).get("public_hostname") or "none")
-            hostname = "" if hostname.casefold() == "none" else hostname
+                (existing or {}).get("public_hostname") or "none",
+                validate=validate_managed_public_hostname,
+                help_text="FQDN only. Configure its DNS and TLS certificate before applying.")
+            hostname = hostname.strip()
+            if hostname.casefold() in ("none", "off", "clear", "-"):
+                hostname = ""
+            elif hostname:
+                from frp_hostname import normalize_public_hostname_change
+                hostname = normalize_public_hostname_change(stored_hostname, hostname) or ""
             session.draft = {"destination": destination, "service": service, "enabled": enabled,
                              "public_hostname": hostname}
             action = _review_menu(io, session, [
