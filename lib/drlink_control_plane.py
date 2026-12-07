@@ -6548,8 +6548,8 @@ class ControlPlane:
         except BaseException:
             try:
                 tmp.unlink()
-            except OSError:
-                pass
+            except OSError as cleanup_error:
+                LOG.warning("unable to remove partial AI result spool %s: %s", tmp, cleanup_error)
             raise
         return tmp
 

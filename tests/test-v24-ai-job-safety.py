@@ -420,6 +420,38 @@ class AiJobSafetyTests(unittest.TestCase):
                 self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
+    def test_partial_result_spool_cleanup_failure_is_reported_without_masking_write_error(self):
+        import drlink_control_plane as cp
+
+        job_id = "job_cleanup_failure"
+        real_write = os.write
+        real_unlink = Path.unlink
+        staged = []
+
+        def fail_write(fd, _value):
+            raise OSError("injected primary spool write failure")
+
+        def fail_unlink(path, *args, **kwargs):
+            if path.name.startswith(job_id + "."):
+                staged.append(path)
+                raise PermissionError("injected stage cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(cp.os, "write", side_effect=fail_write), \
+                    mock.patch.object(Path, "unlink", fail_unlink):
+                with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                    with self.assertRaisesRegex(OSError, "primary spool write failure"):
+                        self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
+            self.assertTrue(staged)
+            self.assertTrue(any(str(staged[0]) in line for line in logs.output))
+        finally:
+            for path in staged:
+                try:
+                    real_unlink(path)
+                except FileNotFoundError:
+                    pass
+
     def test_read_only_spool_filesystem_fails_before_leaving_stage(self):
         import errno
         import drlink_control_plane as cp
