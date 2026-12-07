@@ -774,14 +774,14 @@ if env \
   "$UPDATE" --check >"$WORKDIR/case-l-directory-lock.out" 2>&1; then
   fail "FRP update bypassed the portable shared host-role directory lock"
 fi
-grep -Eq 'another Server or Agent .* already running' "$WORKDIR/case-l-directory-lock.out" || {
+grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-directory-lock.out" || {
   cat "$WORKDIR/case-l-directory-lock.out" >&2
   fail "FRP update did not report portable shared lock contention"
 }
 rm -rf "$ROLE_DIR_LOCK"
 mkdir "$ROLE_DIR_LOCK"
 printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
-env \
+if env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
   FRP_DEPLOY_TEST_ROOT="$L" \
@@ -790,13 +790,16 @@ env \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
   FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
   DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
-  "$UPDATE" --check >"$WORKDIR/case-l-stale-lock.out" 2>&1 || {
+  "$UPDATE" --check >"$WORKDIR/case-l-stale-lock.out" 2>&1; then
+  fail "FRP update removed a stale portable role lock without operator review"
+fi
+grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-stale-lock.out" || {
   cat "$WORKDIR/case-l-stale-lock.out" >&2
-  fail "FRP update did not reclaim stale portable role lock"
+  fail "FRP update did not explain fail-closed stale lock handling"
 }
-grep -q 'Update      : available' "$WORKDIR/case-l-stale-lock.out" ||
-  fail "FRP update did not continue after stale lock reclamation"
-[[ ! -e "$ROLE_DIR_LOCK" ]] || fail "FRP update left portable host-role lock behind"
+[[ -d "$ROLE_DIR_LOCK" && "$(cat "$ROLE_DIR_LOCK/pid")" == 99999999 ]] ||
+  fail "FRP update modified the stale directory lock"
+rm -rf "$ROLE_DIR_LOCK"
 pass "CASE L FRP update joins shared host-role lock"
 
 echo
