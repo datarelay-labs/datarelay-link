@@ -39,6 +39,7 @@ class DocConsistencyV24(unittest.TestCase):
             ROOT / "lib/drlink_v24_ai_identity.py",
             ROOT / "tests/test-session-expiry-admission-only.py",
             ROOT / "tests/test-v24-cli-product-closure.py",
+            ROOT / "tools/generate_cli_only_e2e_contract.py",
         )
         for path in paths:
             self.assertTrue(path.is_file(), str(path))

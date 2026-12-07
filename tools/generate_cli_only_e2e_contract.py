@@ -182,7 +182,6 @@ def patch_section(sid: str, text: str) -> str:
         text = re.sub(r"(?m)^MAX_STRESS_AI_MCP_CONCURRENCY=\n", "", text)
     elif sid == "P-024":
         text = text.replace("AI_ASSISTED_CONTROL_OPERATION_ON_ISOLATED_STATE", "DIRECT_CLI_CONTROL_OPERATION_ON_ISOLATED_STATE")
-    text = text.replace("CLI/AI Master", "current v2.4.0 CLI Reference")
     if sid in MIXED:
         remaining = [(i + 1, line.strip()[:145]) for i,line in enumerate(text.splitlines())
                      if BLOCKED_TERMS.search(line)]
@@ -206,7 +205,6 @@ def platform_and_command_matrix(source: str) -> str:
     lines = [line for line in source[a:b].splitlines()
              if not AI_ONLY_CLI_COMMAND.match(line.strip())]
     result = "\n".join(lines).replace("FULL_USER_E2E", "CLI_ONLY_E2E")
-    result = result.replace("public v2.4 CLI/AI Master", "public v2.4.0 direct CLI Reference")
     result = result.replace("test every platform currently claimed by the candidate at its actual qualification level.", "record every claimed platform at its actual qualification level. Test all currently assigned, suitable native hosts; missing claimed platforms remain explicit platform-qualification gaps, not a reason to stop other available-host scenarios. A configured required host that fails an actual scenario action remains BLOCKED, not N/A. Do not invent additional host-count tiers.")
     if re.search(r"(?mi)^(?:show|set|unset|test) (?:ai-|mcp-server\b|permission-)", result):
         raise AssertionError("AI/MCP command leaked into direct CLI inventory")
@@ -226,7 +224,6 @@ def original_shared_execution_contract(source: str) -> str:
         "They may use only the installed product's public UX plus AI assistance grounded in the same user-visible information.",
         "They may use only the installed product's public UX; this direct-only profile does not include an AI Adviser."
     )
-    rep = rep.replace("CLI/AI Master", "CLI Reference")
     rep = rep.replace("AI_INPUT_DEFAULT=NATURAL_LANGUAGE_GOAL_PLUS_USER_VISIBLE_CLI_OUTPUT_ONLY\n", "")
     rep = rep.replace("wrong AI permission, ", "")
     rep = rep.replace("and/or AI assistance using only user-visible output", "using only user-visible output")
