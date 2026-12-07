@@ -28,6 +28,7 @@ win_run_all_text="$(cat "$WIN_RUN_ALL")"
 for required_fast_test in \
   test-frpctl-pty-completion.sh \
   test-cli-navigation-consistency.py \
+  test-ai-access-rule-discovery.py \
   test-v24-ux02-remote-service-wizard.py \
   test-v24-managed-remote-service-wizard.py \
   test-v24-ux03-service-diagnosis.py \
