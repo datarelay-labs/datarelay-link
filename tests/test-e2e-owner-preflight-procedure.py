@@ -22,14 +22,11 @@ class E2EProcedureGuard(unittest.TestCase):
         cls.canonical = CANONICAL.read_text(encoding="utf-8")
         cls.procedure = PROCEDURE.read_text(encoding="utf-8")
 
-    def test_retained_ai_mcp_protocol_uses_real_product_evidence_without_adviser_actor(self):
-        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("actual AI Identity, AI Access, OAuth, or Native MCP", self.canonical)
-        self.assertIn("Ordinary CLI/Bundle scenarios have Direct evidence without an adviser or mirror", protocol)
-        self.assertNotIn("AI_ADVISER", protocol)
-        self.assertNotIn("validate_codex_dual_role_pairs.py", protocol)
+    def test_retained_ai_mcp_evidence_uses_generic_user_contract(self):
+        self.assertIn("scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP", self.canonical)
+        self.assertIn("ordinary CLI/Bundle scenarios do not require an external adviser", self.procedure)
+        self.assertIn("separate actual Direct and applicable AI/MCP user evidence", self.procedure)
+        self.assertNotIn("CODEX_DUAL_ROLE_TEST_PROTOCOL", self.canonical + self.procedure)
 
     def test_owner_assigned_dual_server_e2e_boundaries(self):
         for doc in (self.canonical, self.procedure):
@@ -98,12 +95,10 @@ class E2EProcedureGuard(unittest.TestCase):
         self.assertIn("Owner's destructive test-host authorization", self.procedure)
         self.assertIn("verify a clean start", self.procedure)
         self.assertIn("never retry such an effect under an alternate executor", self.procedure)
-        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text()
-        self.assertIn("disposable hosts", protocol)
-        self.assertIn("B014", protocol)
-        self.assertIn("denied", protocol)
-        # All three portable documents must not leak the live private host map.
-        for doc in (self.canonical, self.procedure, protocol):
+        self.assertIn("B014", self.procedure)
+        self.assertIn("denied", self.procedure)
+        # Neither portable contract leaks the live private host map.
+        for doc in (self.canonical, self.procedure):
             self.assertNotIn("221.139.249.113", doc)
             self.assertNotIn("remote.xdr.ooo", doc)
 
@@ -137,7 +132,7 @@ class E2EProcedureGuard(unittest.TestCase):
             "WARMUP=60s", "STEADY_STATE_EACH_CASE=300s", "SOAK=3600s",
             "NOT_READY", "PASS1=0/PASS2=0",
             "FRP",
-            "No Cursor", "not a persona",
+            "No Cursor", "cannot act as users",
         )
         text = self.procedure
         absent = [p for p in required if p not in text]
@@ -160,19 +155,18 @@ class E2EProcedureGuard(unittest.TestCase):
 
     def test_obsolete_fcs_actor_launcher_is_not_required(self):
         self.assertFalse((ROOT / "tools/codex_fcs_actor_dispatch.py").exists())
-        for path in ("docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md",
-                     "docs/E2E_EXECUTION_PROCEDURE.md"):
+        for path in ("docs/E2E_EXECUTION_PROCEDURE.md",):
             self.assertNotIn("codex_fcs_actor_dispatch.py",
                              (ROOT / path).read_text(encoding="utf-8"))
 
     def test_protocol_uses_standard_review_not_old_global_veto(self):
-        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text()
-        self.assertIn("existing working native session", protocol)
-        self.assertIn("normal platform review", protocol)
-        self.assertNotIn("codex exec --approve-for-me", protocol)
+        procedure = self.procedure
+        self.assertIn("existing working native session", procedure)
+        self.assertIn("Ordinary platform review", procedure)
+        self.assertNotIn("codex exec --approve-for-me", procedure)
         self.assertNotIn("codex exec --approve-for-me", self.procedure)
-        self.assertNotIn("replace placeholders only after owner approval", protocol)
-        self.assertNotIn("Fail-closed sanity check already performed", protocol)
+        self.assertNotIn("replace placeholders only after owner approval", procedure)
+        self.assertNotIn("Fail-closed sanity check already performed", procedure)
 
     def test_owner_selected_runtime_owns_test_fix_retest_without_historical_launch_gates(self):
         fcs = (ROOT / "docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md").read_text()
@@ -207,9 +201,8 @@ class E2EProcedureGuard(unittest.TestCase):
         self.assertIn("never leave a finished scenario as NOT_RUN", self.procedure)
         self.assertIn("intermediate scenario-results.tsv", self.canonical)
         self.assertIn("do not claim PASS without verified evidence", self.canonical)
-        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text()
-        self.assertIn("write its scenario-results.tsv disposition promptly", protocol)
-        self.assertIn("never use a checkpoint as final release PASS", protocol)
+        self.assertIn("update the existing scenario-results.tsv row immediately", self.procedure)
+        self.assertIn("a checkpoint is not a release qualification", self.procedure)
 
     def test_open_runtime_continuity_findings_are_not_prematurely_closed(self):
         decision = (ROOT / "docs" / "F001_F007_RUNTIME_CONTINUITY_REMEDIATION.md"
@@ -232,24 +225,23 @@ class E2EProcedureGuard(unittest.TestCase):
 
 
 class RetainedAiMcpEvidenceContractTests(unittest.TestCase):
-    def test_protocol_and_canonical_contract_scope_real_retained_ai_mcp(self):
-        protocol = (ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").read_text(
-            encoding="utf-8"
-        )
+    def test_generic_procedure_and_canonical_contract_scope_real_retained_ai_mcp(self):
+        procedure = PROCEDURE.read_text(encoding="utf-8")
         canonical = CANONICAL.read_text(encoding="utf-8")
         verifier = (ROOT / "scripts" / "check-pre-release-exhaustive-gates.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn("retained AI Identity, AI Access, OAuth, Native MCP", protocol)
-        self.assertIn("Ordinary CLI/Bundle scenarios have Direct evidence without an adviser or mirror", protocol)
-        self.assertNotIn("AI_ADVISER", protocol)
-        self.assertNotIn("AI_FIRST_ANSWER", protocol)
+        self.assertIn("actual AI Identity, AI Access, OAuth, or Native MCP behavior", procedure)
+        self.assertIn("ordinary CLI/Bundle scenarios do not require an external adviser", procedure)
+        self.assertNotIn("AI_ADVISER", procedure)
+        self.assertNotIn("AI_FIRST_ANSWER", procedure)
         self.assertIn("RETAINED_AI_MCP_REQUIRED", canonical)
         self.assertIn("RETAINED_AI_MCP_RESULT", canonical)
         self.assertIn('FULL_E2E_DIRECT_ONLY_SCENARIOS = frozenset({"O-013", "O-014"})', verifier)
         self.assertIn("requires RETAINED_AI_MCP_REQUIRED=NO", verifier)
         self.assertIn("omits required AI/MCP evidence", verifier)
-        self.assertTrue((ROOT / "tools" / "validate_codex_dual_role_pairs.py").is_file())
+        self.assertFalse((ROOT / "tools" / "validate_codex_dual_role_pairs.py").exists())
+        self.assertFalse((ROOT / "docs" / "CODEX_DUAL_ROLE_TEST_PROTOCOL.md").exists())
 
     def test_required_ai_mcp_rows_and_direct_only_rows_have_regressions(self):
         tests = (ROOT / "tests" / "test-pre-release-exhaustive-gates.py").read_text(
