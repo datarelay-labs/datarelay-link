@@ -390,6 +390,14 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                 self.assertIn(global_scope, text)
                 self.assertIn(rule_scope, text)
 
+    def test_server_inventory_and_system_menus_describe_every_action(self):
+        for key in ("server.hosts", "server.network_objects", "server.service_objects", "server.system"):
+            with self.subTest(menu=key):
+                for _action, label, description, kind, _target in catalog.navigation_entries(key):
+                    if kind in ("back", "help", "exit"):
+                        continue
+                    self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
