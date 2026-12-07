@@ -291,6 +291,79 @@ try:
     os.waitpid(pid, os.WNOHANG)
 except ChildProcessError:
     pass
+
+# Start a real Agent-role REPL: selecting an existing name edits it, while a
+# free-form name creates a Remote Service. Tab must explain both paths.
+payload.update(role="client", names=[], clients=[], services={},
+               local_services=["ssh", "https"], inventory={})
+env["FRP_CTL_GRAMMAR_PAYLOAD"] = json.dumps(payload)
+pid, master = pty.fork()
+if pid == 0:
+    os.chdir(root)
+    os.execve(
+        sys.executable,
+        [sys.executable, "-u", str(Path(root) / "lib" / "frp_ctl_repl.py")],
+        env,
+    )
+buf = b""
+deadline = time.time() + 8.0
+while time.time() < deadline:
+    read_some(0.25)
+    if b"drlink>" in buf or b"frpctl>" in buf:
+        break
+else:
+    raise SystemExit("Agent-role PTY prompt not seen: " + buf.decode("utf-8", "replace"))
+
+start = len(buf)
+os.write(master, b"set remote-service \t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in (
+    "Type a new Remote Service name to create it",
+    "select an existing name to edit",
+    "https",
+    "ssh",
+):
+    if expected not in observed:
+        raise SystemExit("Remote Service selector discovery missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("Remote Service selector Tab dispatched a command")
+print("PTY_REMOTE_SERVICE_CREATE_EDIT_DISCOVERY=PASS")
+
+os.write(master, b"\x15")
+read_some(0.1)
+start = len(buf)
+os.write(master, b"set remote-service new-service\t")
+read_some(0.8)
+observed = buf[start:].decode("utf-8", "replace")
+for expected in (
+    "No existing Remote Service matches this prefix",
+    "Type a new Remote Service name to create it",
+    "set remote-service new-service",
+):
+    if expected not in observed:
+        raise SystemExit("Unmatched Remote Service Tab missing %r: %s" % (expected, observed))
+if "STUB_FRPCTL" in observed:
+    raise SystemExit("Unmatched Remote Service Tab dispatched a command")
+print("PTY_REMOTE_SERVICE_NEW_NAME_DISCOVERY=PASS")
+try:
+    os.write(master, b"\x04")
+except OSError:
+    pass
+time.sleep(0.2)
+try:
+    os.kill(pid, signal.SIGTERM)
+except OSError:
+    pass
+time.sleep(0.1)
+try:
+    os.kill(pid, signal.SIGKILL)
+except OSError:
+    pass
+try:
+    os.waitpid(pid, os.WNOHANG)
+except ChildProcessError:
+    pass
 PY
 
 pass "MACOS_PTY_REPL_OR_LINUX_PTY"

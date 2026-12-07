@@ -100,8 +100,16 @@ class LineEditor:
             if not cands:
                 self._matches = []
                 parts = line.rstrip().split()
-                if (len(parts) >= 3 and parts[0] == "set"
-                        and parts[1] in ("remote-access", "internet-access", "ai-access")):
+                is_access_rule_prefix = (
+                    len(parts) >= 3 and parts[0] == "set"
+                    and parts[1] in ("remote-access", "internet-access", "ai-access")
+                )
+                is_remote_service_name = (
+                    self.role in ("client", "partial_client")
+                    and parts[:2] == ["set", "remote-service"]
+                    and (len(parts) == 2 and trailing or len(parts) >= 3 and not trailing)
+                )
+                if is_access_rule_prefix or is_remote_service_name:
                     body = self.grammar.format_tab_candidates(
                         line, [], self.role, names=self.names, clients=self.clients
                     )

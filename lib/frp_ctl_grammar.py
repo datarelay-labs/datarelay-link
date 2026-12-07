@@ -4429,6 +4429,22 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
         "ai-access": "AI Access Rule",
     }
     parts = line.rstrip().split()
+    if (role in ("client", "partial_client") and len(parts) == 3
+            and parts[:2] == ["set", "remote-service"]
+            and not line[-1:].isspace() and not matches):
+        return "\n".join([
+            "No existing Remote Service matches this prefix.",
+            "Type a new Remote Service name to create it; an existing name edits that service.",
+        ])
+    if (role in ("client", "partial_client") and len(parts) == 2
+            and parts == ["set", "remote-service"] and line[-1:].isspace()):
+        rows = [
+            "<NAME>  Type a new Remote Service name to create it; select an existing name to edit that service."
+        ]
+        rows.extend("%s  Edit this Remote Service" % item for item in matches)
+        if not matches:
+            rows.append("No existing Remote Service names are available; a new name is still accepted.")
+        return "\n".join(rows)
     if (not matches and len(parts) == 3 and parts[0] == "set"
             and parts[1] in access_rule_titles and not line[-1:].isspace()):
         title = access_rule_titles[parts[1]]
