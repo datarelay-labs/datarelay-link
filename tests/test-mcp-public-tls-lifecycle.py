@@ -999,6 +999,34 @@ spec:
         self.assertEqual(stat.S_IMODE(mcp_tls.account_dir(self.tmp).stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(mcp_tls.active_dir(self.tmp).stat().st_mode), 0o700)
 
+    def test_http01_publish_fails_if_tls_tree_traversal_cannot_be_set(self):
+        real_chmod = os.chmod
+        tls_tree = mcp_tls.tls_tree(self.tmp)
+
+        def fail_tls_tree(path, mode, *args, **kwargs):
+            if Path(path) == tls_tree:
+                raise PermissionError("injected TLS tree chmod failure")
+            return real_chmod(path, mode, *args, **kwargs)
+
+        with mock.patch.object(mcp_tls.os, "chmod", side_effect=fail_tls_tree):
+            with self.assertRaises(mcp_tls.McpTlsError) as denied:
+                mcp_tls.ensure_http01_publish_permissions(self.tmp)
+        self.assertEqual(denied.exception.failure_class, "ACME_WEBROOT_PERMISSIONS")
+
+    def test_http01_publish_fails_if_test_ancestor_traversal_cannot_be_set(self):
+        real_chmod = os.chmod
+        ancestor = Path(self.tmp) / "var" / "lib" / "drlink"
+
+        def fail_ancestor(path, mode, *args, **kwargs):
+            if Path(path) == ancestor:
+                raise PermissionError("injected ancestor chmod failure")
+            return real_chmod(path, mode, *args, **kwargs)
+
+        with mock.patch.object(mcp_tls.os, "chmod", side_effect=fail_ancestor):
+            with self.assertRaises(mcp_tls.McpTlsError) as denied:
+                mcp_tls.ensure_http01_publish_permissions(self.tmp)
+        self.assertEqual(denied.exception.failure_class, "ACME_WEBROOT_PERMISSIONS")
+
     def test_http01_acl_uses_actual_frontend_worker_not_distro_nginx_user(self):
         # Real incident: distro nginx.conf uses 'www-data', but the DRLink
         # frontend configured without a user directive ran as 'nobody'.

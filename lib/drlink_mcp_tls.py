@@ -259,8 +259,11 @@ def ensure_http01_publish_permissions(root: Optional[str | Path] = None) -> None
     # mcp TLS tree itself must be traversable (account/active remain 0700).
     try:
         os.chmod(tls_tree(root), 0o755)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise McpTlsError(
+            "Unable to make the MCP TLS tree traversable for HTTP-01 publication",
+            failure_class="ACME_WEBROOT_PERMISSIONS",
+        ) from exc
     # When operating on the live filesystem root, grant the frontend user
     # execute-only on ancestor state dirs without world-listing secrets.
     if str(base) not in ("/", ""):
@@ -269,8 +272,11 @@ def ensure_http01_publish_permissions(root: Optional[str | Path] = None) -> None
             if ancestor.is_dir():
                 try:
                     os.chmod(ancestor, 0o755)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    raise McpTlsError(
+                        "Unable to make an HTTP-01 ancestor directory traversable",
+                        failure_class="ACME_WEBROOT_PERMISSIONS",
+                    ) from exc
         return
     user = _frontend_http_user()
     if not user:
