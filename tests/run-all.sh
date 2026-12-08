@@ -335,6 +335,8 @@ python3 tests/test-single443-mgmt-origin.py
 bash tests/test-single-role-preflight.sh
 ./tests/test-server-project-update.sh
 ./tests/test-project-file-manifest.sh
+python3 tests/test-server-manifest-import-closure.py
+./tests/test-real-e2e-harness-static.sh
 ./tests/test-real-bundle-project-update.sh
 ./tests/test-frp-server-status.sh
 ./tests/test-release-docs.sh

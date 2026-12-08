@@ -73,6 +73,8 @@ files=[
  'lib/drlink_upgrade_reconcile.py',
  'lib/drlink_ai_agent.py',
  'lib/drlink_agent_jobs.py',
+ 'lib/drlink_agent_lifecycle.py',
+ 'lib/drlink_frpc_supervisor.py',
  'lib/drlink_mcp_runtime.py',
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so',

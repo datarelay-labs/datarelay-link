@@ -64,6 +64,9 @@ project usr/local/lib/drlink/drlink_configuration_bundle.py 0644 lib/drlink_conf
 project usr/local/lib/drlink/drlink_runtime_policy.py 0644 lib/drlink_runtime_policy.py python
 project usr/local/lib/drlink/drlink_upgrade_reconcile.py 0644 lib/drlink_upgrade_reconcile.py python
 project usr/local/lib/drlink/drlink_ai_agent.py 0644 lib/drlink_ai_agent.py python
+project usr/local/lib/drlink/drlink_agent_jobs.py 0644 lib/drlink_agent_jobs.py python
+project usr/local/lib/drlink/drlink_agent_lifecycle.py 0644 lib/drlink_agent_lifecycle.py python
+project usr/local/lib/drlink/drlink_frpc_supervisor.py 0644 lib/drlink_frpc_supervisor.py python
 project usr/local/lib/drlink/drlink_mcp_runtime.py 0644 lib/drlink_mcp_runtime.py python
 project usr/local/lib/drlink/drlink_mcp_bridge.py 0644 lib/drlink_mcp_bridge.py python
 project usr/local/lib/drlink/drlink_mcp_server_executor.py 0644 lib/drlink_mcp_server_executor.py python
