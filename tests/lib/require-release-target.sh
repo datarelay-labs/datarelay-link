@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Fail closed unless the release-gate target was chosen explicitly and the
 # alias, public hostname, and IP identify that same host.
-# Targets remain explicit and tuple-validated. These historical test hosts are
-# admitted only as complete owner-approved tuples; no address is a default.
-frp_release_target_owner_approved_tuple() {
-  case "$1|$2|$3" in
-    '221.139.249.113|xyz.isoc.ooo|frp-e2e-server'|\
-    '192.168.123.18|192.168.123.18|frp-e2e-rocky8'|\
-    '192.168.123.19|192.168.123.19|frp-e2e-rocky9') return 0 ;;
-    *) return 1 ;;
-  esac
+# The readiness module is the canonical assigned/excluded alias inventory.
+# Keep this shell guard closed-world without duplicating lab addresses here.
+frp_release_target_alias_is_allowed() {
+  local alias="$1"
+  local repo_root
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || return 1
+  python3 - "$repo_root" "$alias" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import e2e_lab_readiness as lab
+alias = sys.argv[2]
+raise SystemExit(0 if alias in lab.ALLOWED_ALIASES and alias not in lab.EXCLUDED_ALIASES else 1)
+PY
 }
 frp_release_target_name_ips() {
   local name="$1"
@@ -47,16 +51,9 @@ frp_require_release_target() {
     echo "ERROR: set FRP_E2E_SERVER_IP, FRP_E2E_PUBLIC_HOSTNAME, and FRP_E2E_SERVER_ALIAS explicitly" >&2
     return 1
   fi
-  if [[ "$ip" == 221.139.249.112 || "$host" == *221.139.249.112* ]]; then
-    echo "ERROR: $ip/$host is not an owner-approved release-gate target" >&2
+  if ! frp_release_target_alias_is_allowed "$alias"; then
+    echo "ERROR: FRP_E2E_SERVER_ALIAS $alias is not in the assigned E2E host inventory" >&2
     return 1
-  fi
-  if [[ "$ip" == 221.139.249.113 || "$alias" == frp-e2e-server ||
-        "$alias" == frp-e2e-rocky8 || "$alias" == frp-e2e-rocky9 ]]; then
-    if ! frp_release_target_owner_approved_tuple "$ip" "$host" "$alias"; then
-      echo "ERROR: target tuple is not owner-approved: $ip $host $alias" >&2
-      return 1
-    fi
   fi
   host_ips="$(frp_release_target_name_ips "$host" || true)"
   if ! frp_release_target_ips_are "$ip" "$host_ips"; then
