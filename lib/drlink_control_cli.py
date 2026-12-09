@@ -1452,7 +1452,10 @@ def _system(plane: ControlPlane, rest):
         path = rest[1] if len(rest) > 1 else ""
         return _server_dr_backup(path)
     if rest[0] == "restore":
-        if len(rest) != 2:
+        if len(rest) == 2 and rest[1] in ("help", "-h", "--help"):
+            sys.stdout.write("Usage: system restore <PATH>\n")
+            return 0
+        if len(rest) != 2 or rest[1].startswith("-"):
             raise SystemExit("Usage: system restore <PATH>")
         return _server_dr_restore(rest[1])
     if rest[0] == "revisions":

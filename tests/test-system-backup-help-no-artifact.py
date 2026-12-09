@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli  # noqa: E402
+import frp_cli_catalog as catalog  # noqa: E402
 
 
 class SystemBackupHelp(unittest.TestCase):
@@ -67,6 +68,31 @@ class SystemBackupHelp(unittest.TestCase):
         backup.assert_called_once_with("/var/tmp/x.tar.gz")
         rc, _t, backup, _v = self._run(["backup"])
         backup.assert_called_once_with("")
+
+    def test_restore_help_prints_usage_and_never_restores(self):
+        for token in ("help", "-h", "--help"):
+            with self.subTest(token=token):
+                out = io.StringIO()
+                with patch.object(cli, "_server_dr_restore") as restore, redirect_stdout(out):
+                    rc = cli._system(MagicMock(), ["restore", token])
+                restore.assert_not_called()
+                self.assertEqual(rc, 0)
+                self.assertIn("Usage: system restore", out.getvalue())
+
+
+class SupportBundleHelp(unittest.TestCase):
+    def test_help_tokens_are_never_used_as_the_bundle_output_path(self):
+        for token in ("help", "-h", "--help"):
+            with self.subTest(token=token):
+                argv = catalog.to_internal(["system", "support-bundle", token])
+                self.assertEqual(argv, ["support-bundle", "--help"])
+
+    def test_explicit_output_path_is_preserved(self):
+        self.assertEqual(
+            catalog.to_internal(["system", "support-bundle", "/tmp/b.tgz"]),
+            ["support-bundle", "--output", "/tmp/b.tgz"],
+        )
+        self.assertEqual(catalog.to_internal(["system", "support-bundle"]), ["support-bundle"])
 
 
 if __name__ == "__main__":

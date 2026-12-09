@@ -1252,6 +1252,9 @@ def to_internal(tokens):
         return ["doctor"] + rest
     if path == ("system", "support-bundle"):
         # Direct dispatcher action (not create support-bundle).
+        if rest and rest[0] in ("help", "-h", "--help"):
+            # Never write a (diagnostic) bundle named after the help token.
+            return ["support-bundle", "--help"]
         if rest:
             return ["support-bundle", "--output", rest[0]] + list(rest[1:])
         return ["support-bundle"]
