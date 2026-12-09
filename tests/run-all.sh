@@ -348,6 +348,7 @@ python3 tests/test-server-manifest-import-closure.py
 ./tests/test-version-governance.sh
 python3 tests/test-pre-release-exhaustive-gates.py
 python3 tests/test-cli-feature-scenario-remediation.py
+python3 tests/test-system-backup-help-no-artifact.py
 python3 tests/test-cli-reconciliation-role-parser-regression.py
 python3 tests/test-permission-dependency-recovery.py
 python3 tests/test-internet-access-recovery-guidance.py

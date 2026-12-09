@@ -1435,10 +1435,20 @@ def _system(plane: ControlPlane, rest):
             sys.stdout.write(plane.diagnostics_mcp())
         return 0
     if rest[0] == "backup":
+        usage = "Usage: system backup [PATH]\n       system backup validate <PATH>\n"
+        help_tokens = ("help", "-h", "--help")
+        if len(rest) == 2 and rest[1] in help_tokens:
+            sys.stdout.write(usage)
+            return 0
         if len(rest) >= 2 and rest[1] == "validate":
-            if len(rest) < 3:
-                raise SystemExit("Usage: system backup validate <PATH>")
+            if len(rest) == 3 and rest[2] in help_tokens:
+                sys.stdout.write(usage)
+                return 0
+            if len(rest) != 3 or rest[2].startswith("-"):
+                raise SystemExit(usage.rstrip("\n"))
             return _server_dr_validate(rest[2])
+        if len(rest) > 2 or (len(rest) == 2 and rest[1].startswith("-")):
+            raise SystemExit(usage.rstrip("\n"))
         path = rest[1] if len(rest) > 1 else ""
         return _server_dr_backup(path)
     if rest[0] == "restore":
