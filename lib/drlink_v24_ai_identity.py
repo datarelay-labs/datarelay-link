@@ -92,6 +92,9 @@ def stage_ai_identity_oauth(
     Used by guided wizards so Cancel can discard staged rows without advancing
     config_revisions. Not a substitute for final VERIFIED commit.
     """
+    # Same validation as ControlPlane.add_oauth_redirect_uri: the value is stored in a
+    # newline-joined list, so an unvalidated newline would register extra redirect URIs.
+    redirect_uri = plane._validate_oauth_redirect_uri(redirect_uri)
     now = __import__("drlink_control_db", fromlist=["utc_now_iso"]).utc_now_iso()
     with plane.batch():
         existing = plane.get_principal(name)
