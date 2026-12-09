@@ -125,6 +125,18 @@ def public_rate_source(peer: str, headers) -> str:
     return text or "unknown"
 
 
+def safe_redirect_location(location: str) -> str:
+    """Return ``location`` unchanged, or raise ValueError if it could split the HTTP response.
+
+    ``BaseHTTPRequestHandler.send_header`` does not validate values, so a stored redirect URI
+    from an earlier release that contains CR/LF/NUL must never reach a Location header.
+    """
+    text = str(location or "")
+    if any(ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in text):
+        raise ValueError("redirect location contains control characters")
+    return text
+
+
 def oauth_operator_approval_command(plane: ControlPlane, pending_id: str, *, unbound: bool) -> str:
     """Display-only operator command; this never grants or approves OAuth access.
 
@@ -2513,6 +2525,11 @@ def make_handler(bridge: MCPBridge):
                     if approved.get("state"):
                         query["state"] = approved["state"]
                     loc = "%s%s%s" % (loc, sep, urlencode(query))
+                    try:
+                        loc = safe_redirect_location(loc)
+                    except ValueError:
+                        self._send(400, {"error": "invalid_request", "error_description": "invalid redirect_uri"})
+                        return
                     self.send_response(302)
                     self.send_header("Location", loc)
                     self.send_header("Content-Length", "0")
@@ -2574,6 +2591,11 @@ def make_handler(bridge: MCPBridge):
                     self._send(400, {"error": "invalid_request", "error_description": "unexpected status"})
                     return
                 loc = "%s%s%s" % (loc, sep, urlencode(query))
+                try:
+                    loc = safe_redirect_location(loc)
+                except ValueError:
+                    self._send(400, {"error": "invalid_request", "error_description": "invalid redirect_uri"})
+                    return
                 self.send_response(302)
                 self.send_header("Location", loc)
                 self.send_header("Cache-Control", "no-store")

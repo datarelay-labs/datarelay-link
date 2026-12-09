@@ -4766,6 +4766,11 @@ class ControlPlane:
             raise ControlPlaneError("redirect_uri is required")
         if "*" in text:
             raise ControlPlaneError("wildcard redirect_uri is not allowed")
+        # A redirect URI is later written into a Location header and stored in a
+        # newline-joined list: CR/LF/NUL/whitespace/DEL/C1 controls would allow header
+        # splitting and smuggling extra registered entries. Reject them for every scheme.
+        if any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+            raise ControlPlaneError("redirect_uri control characters or whitespace are not allowed")
         # OAuth 2.0 §3.1.2: redirection endpoint URI MUST NOT include a fragment.
         if "#" in text:
             raise ControlPlaneError("redirect_uri fragment is not allowed")
