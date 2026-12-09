@@ -2206,6 +2206,28 @@ def _finalize_agent_bundle_runtime(plane: ControlPlane, plan: V24Plan, checkpoin
     )
 
 
+def _bundle_incomplete_rule_error(exc: ControlPlaneError, family: str) -> ControlPlaneError:
+    """Re-word the shared "Access rule is incomplete" error for bundle input.
+
+    set_access_rule() is shared with the CLI, whose wording names the wizard
+    choice ("mode whitelist"). A bundle author edits a YAML key, so name it.
+    """
+    text = str(exc)
+    if "Access rule is incomplete" not in text:
+        return exc
+    key = "internetAccess" if family == "internet" else "remoteAccess"
+    allowed = "whitelist" if family == "internet" else "blacklist or whitelist"
+    for cli_line in ("  mode whitelist", "  mode blacklist|whitelist"):
+        if ("\n%s\n" % cli_line) in text:
+            text = text.replace(
+                "\n%s\n" % cli_line,
+                "\n  %s.mode (add `mode: %s` under `%s:` in the bundle)\n"
+                % (key, allowed.replace(" or ", "` or `mode: "), key),
+            )
+            return ControlPlaneError(text)
+    return exc
+
+
 def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: Optional[bool] = None,
                local_validation: bool = False) -> None:
     kind = change["kind"]
@@ -2308,20 +2330,26 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     expires_restore=True,
                 )
             else:
-                v24.set_access_rule(
-                    plane,
-                    family,
-                    name,
-                    mode=change.get("mode") or item.get("mode"),
-                    source=item.get("source"),
-                    destination=item.get("destination"),
-                    service=item.get("service"),
-                    enabled=bool(enabled),
-                    oneshot=True,
-                    confirm=True,
-                    expires=item.get("expires"),
-                    expires_restore=True,
-                )
+                try:
+                    v24.set_access_rule(
+                        plane,
+                        family,
+                        name,
+                        mode=change.get("mode") or item.get("mode"),
+                        source=item.get("source"),
+                        destination=item.get("destination"),
+                        service=item.get("service"),
+                        enabled=bool(enabled),
+                        oneshot=True,
+                        confirm=True,
+                        expires=item.get("expires"),
+                        expires_restore=True,
+                    )
+                except ControlPlaneError as exc:
+                    reworded = _bundle_incomplete_rule_error(exc, family)
+                    if reworded is exc:
+                        raise
+                    raise reworded from exc
     elif kind == "remote-service":
         reachable = (v24.detect_server_reachable(plane, plane.root)
                      if server_reachable_override is None else server_reachable_override)

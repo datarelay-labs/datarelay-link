@@ -210,7 +210,7 @@ def main(argv=None):
         print('  %sshow enrollments' % prefix)
         print('  %sunset enrollment <ID>' % prefix)
         print()
-        print('Active enrollment:')
+        print('Active enrollment (pending or bound):')
         print('  unset revokes it.')
         print()
         print('Completed, expired or revoked enrollment:')

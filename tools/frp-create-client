@@ -884,7 +884,7 @@ def _enrollment_track_hints(tracking_id=''):
         '  %sshow enrollments' % prefix,
         '  %sunset enrollment %s' % (prefix, tid),
         '',
-        'Active enrollment:',
+        'Active enrollment (pending or bound):',
         '  unset revokes it.',
         '',
         'Completed, expired or revoked enrollment:',

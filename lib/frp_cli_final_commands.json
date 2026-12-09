@@ -111,7 +111,7 @@
     "roles": "server",
     "category": "Onboarding",
     "summary": "List issued enrollment credentials",
-    "detail": "List issued enrollment credentials.\nActive enrollment: unset enrollment <ID> revokes it.\nCompleted, expired or revoked enrollment: unset removes the retained record.",
+    "detail": "List issued enrollment credentials.\nActive enrollment (pending or bound): unset enrollment <ID> revokes it.\nCompleted, expired or revoked enrollment: unset removes the retained record.",
     "examples": [
       "show enrollments"
     ],
@@ -572,7 +572,7 @@
     "roles": "server",
     "category": "Onboarding",
     "summary": "Revoke an active enrollment or remove a retained enrollment record",
-    "detail": "Active enrollment: unset revokes it.\nCompleted, expired or revoked enrollment: unset removes the retained record.\nUse: unset enrollment <ID>",
+    "detail": "Active enrollment (pending or bound): unset revokes it.\nCompleted, expired or revoked enrollment: unset removes the retained record.\nUse: unset enrollment <ID>",
     "examples": [
       "unset enrollment 0011223344556677"
     ],
