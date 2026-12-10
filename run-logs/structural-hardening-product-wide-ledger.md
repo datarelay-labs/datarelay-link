@@ -2752,3 +2752,14 @@ CI results at `07d646c7` (source `f71ee727`): `lint.yml` workflow_dispatch run 4
 Intermittent PR-lint failures not reproduced and not fixed: `tests/test-hsi-browser-isolation.py` chromium `TimeoutExpired` at 30 s (run 48502056164, `0dcb8e1a`) and `tests/test-ai-access-mcp-e2e.py` "AgentLoop workers still alive after stop" with a 5 s join (run 48503009625, `0de431f7`). Both passed on the same tests at `8c9b022f` and `07d646c7`. They are timing-sensitive under loaded runners; treat as an open flake risk, not as PASS evidence.
 
 Still failing by platform design, not by code: `Engineering System` `pull_request_target` is `startup_failure` at every HEAD since 2026-12-07; the organisation Actions policy could not be read without `admin:org`. `gh run cancel` of superseded runs was refused by the tool permission layer and was not worked around.
+
+### N-005 addendum 3 — repeated CI timing failures, hardened (follow-up to the `07d646c7` dispatches)
+
+A second `lint.yml` dispatch at `07d646c7` (run 48507864525, started 08:46:47Z next to the successful run 48507708978) failed in the `lint` job step "Full local non-Docker suite" with the same `tests/test-hsi-browser-isolation.py` chromium `TimeoutExpired` after 30 s that had failed at `0dcb8e1a`. The same test passed in the other `07d646c7` dispatch and takes about 2.7 s locally (3 runs), so this is a runner hang, not a logic error; it is now a repeated failure and was wrongly treated as a one-off in the earlier addendum, which also listed 48507708978 as the only dispatch at `07d646c7`.
+
+| # | Test | Finding | Change | RED | GREEN |
+|---|---|---|---|---|---|
+| 9 | `test-hsi-browser-isolation.py` | headless Chromium (`--virtual-time-budget=8000`) exceeded its 30 s subprocess timeout on loaded runners (two CI occurrences, not reproducible locally) | timeout 30 s to 120 s; a real hang still fails | `test-ci-timing-bounds.py` fails (30 < 90) | 3/3 OK; the HSI test OK in 2.4 s. Root cause of the runner hang is not determined |
+| 10 | `test-ai-access-mcp-e2e.py`, `test-mcp-public-endpoint-e2e.py` | teardown passed `join_timeout=5.0` although `stop_endpoint_workers` documents a 10 s urllib request bound (default 15 s); one CI occurrence at `0de431f7` | override removed so the 15 s default applies | `test-ci-timing-bounds.py` fails (5.0 < 10) | both e2e suites rc=0 after the change |
+
+`tests/test-ci-timing-bounds.py` is registered in `tests/run-all.sh`. The full regression has not been re-run for this commit; only the focused tests above were.

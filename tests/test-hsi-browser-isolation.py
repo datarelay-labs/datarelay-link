@@ -201,7 +201,9 @@ class HsiBrowserIsolation(unittest.TestCase):
                     ],
                     text=True,
                     capture_output=True,
-                    timeout=30,
+                    # 8 s of virtual time finishes in ~3 s locally, but loaded CI runners
+                    # hung past 30 s twice (N-005); a hang still fails, just later.
+                    timeout=120,
                     check=False,
                 )
             finally:

@@ -629,7 +629,6 @@ class MCPBridgeE2ETests(unittest.TestCase):
         alive = stop_endpoint_workers(
             getattr(self, "_agent_stops", []),
             getattr(self, "_agent_threads", []),
-            join_timeout=5.0,
         )
         if alive:
             failures.append("AgentLoop workers still alive after stop: %s" % ", ".join(alive))
