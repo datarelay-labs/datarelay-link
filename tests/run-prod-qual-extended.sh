@@ -1236,15 +1236,29 @@ if ts.is_file():
             samples.append(json.loads(line))
         except Exception:
             pass
-peak = {"cpu_jiffies_delta": 0, "rss_kb": 0, "fds": 0, "threads": 0}
+peak = {"cpu_jiffies_delta": 0, "rss_kb": None, "fds": None, "threads": None}
+
+
+def _first_int(value):
+    """Leading integer of a /proc style value, or None when it was never read."""
+    try:
+        return int(str(value).split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def _peak_of(current, value):
+    # A resource that was never read stays None: "unmeasured" must not become a measured 0.
+    if value is None:
+        return current
+    return value if current is None else max(current, value)
+
+
 for s in samples:
     for _u, d in (s.get("units") or {}).items():
-        rss = int(str(d.get("VmRSS", "0")).split()[0] or 0)
-        fds = int(d.get("fds") or 0)
-        thr = int(str(d.get("Threads", "0")).split()[0] or 0)
-        peak["rss_kb"] = max(peak["rss_kb"], rss)
-        peak["fds"] = max(peak["fds"], fds)
-        peak["threads"] = max(peak["threads"], thr)
+        peak["rss_kb"] = _peak_of(peak["rss_kb"], _first_int(d.get("VmRSS")))
+        peak["fds"] = _peak_of(peak["fds"], _first_int(d.get("fds")))
+        peak["threads"] = _peak_of(peak["threads"], _first_int(d.get("Threads")))
 
 http_failure_rate = (http_failure / http_attempt) if http_attempt else None
 connect_failure_rate = (connect_failure / connect_attempt) if connect_attempt else None
@@ -1471,9 +1485,25 @@ else:
     print("PERF_BASELINE_FIXED_TCP_METRICS=SKIPPED (TCP egress not yet PASS)")
 
 p = (d.get("resources") or {}).get("server_peak") or {}
-print("SERVER_RSS_PEAK=%skB" % (p.get("rss_kb") if p.get("rss_kb") is not None else "0"))
-print("SERVER_FD_PEAK=%s" % (p.get("fds") if p.get("fds") is not None else "0"))
-print("SERVER_THREAD_PEAK=%s" % (p.get("threads") if p.get("threads") is not None else "0"))
+# A running Server always holds descriptors, memory and threads: a missing or non-positive peak
+# means the resource was never measured and is reported as UNMEASURED, never as a measured 0.
+_unmeasured = []
+for _key, _label in (("rss_kb", "rss"), ("fds", "fds"), ("threads", "threads")):
+    _v = p.get(_key)
+    if not isinstance(_v, int) or isinstance(_v, bool) or _v <= 0:
+        _unmeasured.append(_label)
+if _unmeasured:
+    print("PERF_BASELINE_SERVER_RESOURCES=FAIL reason=unmeasured %s" % ",".join(_unmeasured))
+    ok = False
+else:
+    print("PERF_BASELINE_SERVER_RESOURCES=PASS")
+def _peak_text(value, suffix=""):
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return "%s%s" % (value, suffix)
+    return "UNMEASURED"
+print("SERVER_RSS_PEAK=%s" % _peak_text(p.get("rss_kb"), "kB"))
+print("SERVER_FD_PEAK=%s" % _peak_text(p.get("fds")))
+print("SERVER_THREAD_PEAK=%s" % _peak_text(p.get("threads")))
 raise SystemExit(0 if ok else 3)
 PY
   local validate_rc=$?

@@ -263,6 +263,7 @@ python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-port-architecture.sh
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh
+python3 tests/test-perf-baseline-resource-measurement.py
 ./tests/test-harness-gate-truthfulness.sh
 python3 tests/test-access-control.py
 python3 tests/test-egress-control.py
