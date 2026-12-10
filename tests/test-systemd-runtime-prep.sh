@@ -87,6 +87,11 @@ sudo mkdir -p "$PROOF"
 sudo chown "$(id -u):$(id -g)" "$SERVICE_ROOT" "$PROOF"
 LIVE_STARTED=1
 
+# The single-role service-start guard (ExecStartPre=frp_doctor.py --require-role) is
+# deliberately removed from the rendered unit: this proof isolates the runtime-prep
+# directory modes in a synthetic root, and a synthetic root is not a complete installed
+# Server role, so the guard correctly refuses it ("detected uninstalled"/"unknown").
+# The guard itself is covered by tests/test-single-role-preflight.sh.
 live_unit() {
   local src="$1" base rendered
   base="$(basename "$src" .service)"
@@ -106,6 +111,7 @@ live_unit() {
     -e '/^RestartSec=/d' \
     -e "s#^ExecStart=.*#ExecStart=/bin/sh ${PROOF}/check.sh#" \
     -e "s#/usr/local/lib/drlink/frp_doctor.py#${ROOT}/lib/frp_doctor.py#g" \
+    -e '/^ExecStartPre=.*frp_doctor\.py --require-role/d' \
     -e "s#^ExecStartPre=/bin/sh -c '#ExecStartPre=/bin/sh -c 'set -eu; #" \
     "$src" >"$rendered"
 

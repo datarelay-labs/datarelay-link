@@ -3005,18 +3005,25 @@ frp_release_host_role_directory_lock() {
 }
 
 frp_run_with_host_role_directory_lock() {
-  local lock="${1:-$(frp_host_role_lock_path)}" child="" rc
+  # The lock path and child pid live in globals on purpose: when a TERM/INT/HUP
+  # trap calls `exit` inside this function, bash 5.1 and older unwind the
+  # function's local variables BEFORE the EXIT trap runs, so locals would be
+  # empty there and the child would be left running with its lock never
+  # released (observed on Ubuntu 22.04, Rocky/Alma 8-9 and Amazon Linux).
+  local rc
+  _FRP_ROLE_LOCK_PATH="${1:-$(frp_host_role_lock_path)}"
+  _FRP_ROLE_LOCK_CHILD=""
   shift || true
   [[ $# -gt 0 ]] || return 2
-  frp_acquire_host_role_directory_lock "$lock" || return 75
+  frp_acquire_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH" || return 75
   _frp_host_role_directory_lock_cleanup() {
     local cleanup_rc=$?
     trap - EXIT
-    if [[ -n "$child" ]]; then
-      kill -TERM "$child" 2>/dev/null || true
-      wait "$child" 2>/dev/null || true
+    if [[ -n "${_FRP_ROLE_LOCK_CHILD:-}" ]]; then
+      kill -TERM "$_FRP_ROLE_LOCK_CHILD" 2>/dev/null || true
+      wait "$_FRP_ROLE_LOCK_CHILD" 2>/dev/null || true
     fi
-    frp_release_host_role_directory_lock "$lock"
+    frp_release_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH"
     return "$cleanup_rc"
   }
   trap '_frp_host_role_directory_lock_cleanup' EXIT
@@ -3024,15 +3031,15 @@ frp_run_with_host_role_directory_lock() {
   trap 'exit 130' INT
   trap 'exit 129' HUP
   "$@" &
-  child=$!
-  if wait "$child"; then
+  _FRP_ROLE_LOCK_CHILD=$!
+  if wait "$_FRP_ROLE_LOCK_CHILD"; then
     rc=0
   else
     rc=$?
   fi
-  child=""
+  _FRP_ROLE_LOCK_CHILD=""
   trap - EXIT TERM INT HUP
-  frp_release_host_role_directory_lock "$lock"
+  frp_release_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH"
   return "$rc"
 }
 

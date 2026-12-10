@@ -241,16 +241,21 @@ print("PTY_MANAGED_HOST_GROUP_COMPLETION=PASS")
 
 # Server inventory-backed selectors must complete from the current payload,
 # including each access plane, Remote Service selectors, and revision history.
-for line, expected in (
-    ("unset remote-access rem", "remote-existing"),
-    ("unset internet-access int", "internet-existing"),
-    ("unset ai-access exi", "existing-rule"),
-    ("system diff 1", "14"),
+# "system diff 1" is ambiguous (revisions 14, 13, 12 share the prefix). GNU Readline
+# lists the candidates on the first Tab because the REPL enables show-all-if-ambiguous,
+# but libedit (macOS) has no such option: its first Tab on an ambiguous prefix only
+# rings the bell and the list appears on the second Tab. Press Tab twice for ambiguous
+# prefixes so both backends are held to the same observable result (candidate listed).
+for line, expected, tabs in (
+    ("unset remote-access rem", "remote-existing", 1),
+    ("unset internet-access int", "internet-existing", 1),
+    ("unset ai-access exi", "existing-rule", 1),
+    ("system diff 1", "14", 2),
 ):
     os.write(master, b"\x15")
     read_some(0.1)
     start = len(buf)
-    os.write(master, (line + "\t").encode())
+    os.write(master, line.encode() + b"\t" * tabs)
     read_some(0.6)
     observed = buf[start:].decode("utf-8", "replace")
     if expected not in observed or "STUB_FRPCTL" in observed:
