@@ -2763,3 +2763,33 @@ A second `lint.yml` dispatch at `07d646c7` (run 48507864525, started 08:46:47Z n
 | 10 | `test-ai-access-mcp-e2e.py`, `test-mcp-public-endpoint-e2e.py` | teardown passed `join_timeout=5.0` although `stop_endpoint_workers` documents a 10 s urllib request bound (default 15 s); one CI occurrence at `0de431f7` | override removed so the 15 s default applies | `test-ci-timing-bounds.py` fails (5.0 < 10) | both e2e suites rc=0 after the change |
 
 `tests/test-ci-timing-bounds.py` is registered in `tests/run-all.sh`. The full regression has not been re-run for this commit; only the focused tests above were.
+
+## RH-2 real-host validation, HSI-4 soak and mutation closure (2026-12-10/11; tested HEAD `0418f964`)
+
+Policy recorded (owner, 2026-12-10 22:08 KST): Amazon Linux 2 is compatibility-only (CI container matrix), not an officially supported target; `ACCESS_MAX_CONCURRENT` default stays 512; #230 history preserved and #342 is the ACTIVE Work Packet; no `admin:org` expansion (Engineering System CI startup_failure tracked separately in #341); only hosts registered in `~/.ssh/config` are used for real-host validation (no Docker/VM/temporary hosts); container results are never counted as real-host PASS.
+
+| Item | Result | Evidence |
+|---|---|---|
+| RH-1 uninstall residue | FIXED (`584e4b27`); `tests/test-uninstall-zero-residue.sh` RED→GREEN | real hosts, residue 0 |
+| Server lifecycle on `frp-e2e-ubuntu24` (0616534a) | PASS | real host |
+| Agent install→connect→reboot→reconnect→uninstall→retire cycle | PASS on ubuntu22, ubuntu26, debian12, debian13, rocky8, rocky9, al2023 (7 distros, real VMs); installer pulls qualified FRP from the DRLink Server, 0 GitHub references in transcripts | `real-host/cycle-*-0616534a.txt` |
+| CLI-DISC-008 real Server/Agent journey | PASS (ubuntu22 + resident Server) | real host |
+| OBS-018 offline detection | pause→disconnected 6.7 s; unit stop→stale 118.2 s (bound 120 s); silent loss→stale 101.6 s; restore→connected 18.1 s | real VMs |
+| OBS-017 new-connection capacity (default 512 kept) | N=64/300/512 all 200; N=960 → 592×200 + 368×503 (fail-closed); FD idle 5, peaks 71/277/468/523, final 5; NRestarts 0 | `frp-e2e-ubuntu24` |
+| OBS-019 Server FD usage | measured, never reported as 0 | same run |
+| HSI-4 3600 s soak | PASS: configured 3600 s, last_open 3598.429 s, closed 3600.091 s, 719 still-open checks, nginx 1.24.0 stream via product `render_nginx_conf`; helper package removed afterwards | `run-logs/structural-hardening-product-wide-hsi-soak-real-host-0616534a.json` |
+| PKG-4 | PARTIAL: static inventory only; network-level egress capture NOT_RUN | — |
+| macOS (`frp-e2e-macos`), aws (`frp-e2e-aws`) | BLOCKED, NOT_RUN: `Connection to 127.0.0.1 port 2222 timed out` / `ssh: connect to host 54.116.47.145 port 22: Connection timed out` (re-probed at the final HEAD) | user action needed |
+| Enrollment ticket #44 | consumed and expired; `drl-p59-*` containers removed after evidence preservation | — |
+
+Mutation stages 2–4 (behavioural, requirement-driven; survivors are never counted as PASS):
+
+- Stage 2: 27 functions / 69 tests; 13 KILLED, 14 SURVIVED. All 14 survivors were never executed by the selected tests (reach probe).
+- Stage 3: the 14 survivors re-run with 16 additional covering tests: 5 KILLED (`remove_client.write`, `frp-create-client::main`, `frp-enrollment-revoke::main`, `frp-server-set::main`, `LineEditor.bind`), 9 SURVIVED.
+- Stage 4: allocator HTTP handlers re-run with the 5 tests that drive an HTTP handler: `do_GET._handle` RAISE KILLED, `do_POST`/`do_DELETE` SURVIVED (existing tests do not drive the allocator handler).
+- Closure by new behaviour tests (each GREEN on the product and RED when the target function is neutralised in a clean clone): `_plan_ai_rule._apply` (`test-configuration-bundle.py::test_ai_rule_creation_applies_from_bundle_on_fresh_plane`), `rematerialize_published_targets_for_managed_host` / `_for_destination_name` (`test-projection-refresh-atomicity.py`, 2 tests), `_set.write` enrollment issue (`test-v24-cli-workflow-semantic-parity.py::EnrollmentCreationSemantics`), `drlink-tcp-egress::serve` (`test-tcp-egress-admission-ordering.py::ServeLifecycle`), allocator `do_GET/do_POST/do_DELETE._handle` (`test-allocator.py::case_http_routes_health_ca_and_unknown_paths`, RED for each of the three).
+- Not closed: `MCPBridge.refresh_local_agents._run` is a hermetic test seam (production Bridge must never impersonate Managed Hosts), so no product requirement drives it; recorded as NOT_A_PRODUCT_BEHAVIOUR, not PASS. The re-run of the mutation harness over the new tests was not repeated; the RED/GREEN evidence above is the manual neutralisation check.
+
+Final HEAD `0418f964` (source commit `47f9d1b3`; no runtime source changed since `0616534a`, only tests, the soak receipt and derived artifacts). Full `tests/run-all.sh` rc=0 (start 2026-12-10T16:32:18Z, end 18:38:13Z), HEAD unchanged and tree clean afterwards, `verify-sha256sums.sh` rc=0. CI at `0418f964`: lint dispatch 48594409232 success (distro matrix ubuntu 22.04/24.04, amazonlinux 2023, almalinux 9, rockylinux 8/9 and amazonlinux:2 compatibility-only all success), macos-client dispatch 48594417016 success, PR lint 48594153324 / windows-client / macos-client / Engineering System success. Real-host lifecycle was verified at `0616534a`; the only differences to the final HEAD are tests, the receipt and derived artifacts.
+
+Still open: HSI-0..3 owner application acceptance (owner decision), PKG-4 network-level proof, PKG-0g/0l and macOS/aws real-host validation (hosts unreachable), MHJ long-duration cases skipped under `DRLINK_FAST_PR`. Excluded by the owner: final Double Full Real E2E, merge, production deploy, release.
