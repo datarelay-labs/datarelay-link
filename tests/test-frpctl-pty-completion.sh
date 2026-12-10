@@ -97,6 +97,25 @@ def read_some(timeout=0.2):
             break
         buf += chunk
 
+
+def tab_discover(prefix, attempts=3):
+    """Type PREFIX and press Tab one keystroke at a time until a candidate list is printed.
+
+    GNU Readline lists ambiguous candidates on the first Tab (show-all-if-ambiguous);
+    libedit (macOS) rings the bell first and lists on a later Tab.  The listing
+    starts on a new line, so stop at the first Tab whose output contains one.
+    """
+    os.write(master, prefix)
+    read_some(0.3)
+    start_at = len(buf)
+    for _ in range(attempts):
+        os.write(master, b"\t")
+        read_some(0.8)
+        if b"\n" in buf[start_at:]:
+            break
+    return start_at
+
+
 deadline = time.time() + 8.0
 while time.time() < deadline:
     read_some(0.25)
@@ -282,16 +301,15 @@ for line, expected in (
         raise SystemExit("tail-field completion dispatched the wrong value: " + observed)
 print("PTY_SERVER_INVENTORY_SELECTOR_COMPLETION=PASS")
 
-# Discovery steps with an empty ambiguous prefix send Tab twice: libedit (macOS) only
-# rings the bell on the first Tab and lists candidates on the second, whereas GNU
-# Readline already listed them (show-all-if-ambiguous) and just lists again.
+# Discovery steps with an empty ambiguous prefix use tab_discover(): it presses Tab one
+# keystroke at a time (up to 3) until candidates are listed.  libedit (macOS) rings the
+# bell first and lists later; GNU Readline already lists on the first Tab.
 # AI Access Rule discovery shares its root with global enforcement toggles.
 # Tab must explain the free-form new Rule selector and identify global effects.
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"set ai-access \t\t")
-read_some(0.8)
+start = tab_discover(b"set ai-access ")
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
     "<RULE>",
@@ -413,8 +431,7 @@ print("PTY_UNMATCHED_ACCESS_RULE_PREFIX=PASS")
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"unset remote-access \t\t")
-read_some(0.8)
+start = tab_discover(b"unset remote-access ")
 observed = buf[start:].decode("utf-8", "replace")
 for expected in ("remote-existing", "Delete only this Remote Access Rule", "policy",
                  "DANGER: reset ALL Remote Access rules and policy"):
@@ -428,8 +445,7 @@ print("PTY_ACCESS_RULE_DELETE_SCOPE=PASS")
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"system diff \t\t")
-read_some(0.8)
+start = tab_discover(b"system diff ")
 observed = buf[start:].decode("utf-8", "replace")
 for expected in ("configuration", "14", "Use two revision IDs"):
     if expected not in observed:
@@ -478,8 +494,7 @@ while time.time() < deadline:
 else:
     raise SystemExit("Empty-catalog Server PTY prompt not seen: " + buf.decode("utf-8", "replace"))
 start = len(buf)
-os.write(master, b"set ai-access \t\t")
-read_some(0.8)
+start = tab_discover(b"set ai-access ")
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
     "<RULE>",
@@ -535,8 +550,7 @@ else:
     raise SystemExit("Agent-role PTY prompt not seen: " + buf.decode("utf-8", "replace"))
 
 start = len(buf)
-os.write(master, b"set remote-service \t\t")
-read_some(0.8)
+start = tab_discover(b"set remote-service ")
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
     "Type a new Remote Service name to create it",
