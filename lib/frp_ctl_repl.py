@@ -70,6 +70,10 @@ class LineEditor:
         self.inventory = payload.get("inventory") or {}
         self._matches = []
         self._last_display_key = None
+        # libedit (macOS) has no usable display-matches hook, so the completer prints the
+        # candidate help itself.  FRP_CTL_COMPLETION_LISTING=direct forces this on GNU Readline
+        # (used by the PTY test to exercise the path on Linux).
+        self._direct_listing = os.environ.get("FRP_CTL_COMPLETION_LISTING") == "direct"
         self.prompt = os.environ.get("FRP_CTL_PROMPT") or "drlink> "
 
     def _completion_kwargs(self):
@@ -130,28 +134,16 @@ class LineEditor:
                     self._last_display_key = None
                 else:
                     self._matches = list(cands)
+                    if self._direct_listing:
+                        self._print_candidates_directly(line, cands)
+                        self._matches = []
         try:
             return self._matches[state]
         except IndexError:
             return None
 
-    def display_matches(self, _substitution, matches, _longest):
-        """Print candidates above the prompt; leave the buffer intact."""
-        if readline is None:
-            return
-        cleaned = []
-        for item in matches or []:
-            text = str(item).rstrip()
-            if text:
-                cleaned.append(text)
-        if len(cleaned) <= 1:
-            return
-        line = readline.get_line_buffer() or ""
-        key = (line, tuple(cleaned))
-        if key == self._last_display_key:
-            # Same line / same candidates: do not spam the list again.
-            return
-        self._last_display_key = key
+    def _candidate_body(self, line, cleaned):
+        """Format candidate help in grammar order for LINE."""
         # Readline may alphabetize matches; restore grammar order for display.
         preferred = self.grammar.completion_candidates(
             line,
@@ -172,6 +164,33 @@ class LineEditor:
             names=self.names,
             clients=self.clients,
         )
+        return body
+
+    def _print_candidates_directly(self, line, cands):
+        """Print the candidate help and redraw the prompt (no display hook available)."""
+        body = self._candidate_body(line, cands)
+        if body:
+            sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
+            sys.stdout.flush()
+
+    def display_matches(self, _substitution, matches, _longest):
+        """Print candidates above the prompt; leave the buffer intact."""
+        if readline is None:
+            return
+        cleaned = []
+        for item in matches or []:
+            text = str(item).rstrip()
+            if text:
+                cleaned.append(text)
+        if len(cleaned) <= 1:
+            return
+        line = readline.get_line_buffer() or ""
+        key = (line, tuple(cleaned))
+        if key == self._last_display_key:
+            # Same line / same candidates: do not spam the list again.
+            return
+        self._last_display_key = key
+        body = self._candidate_body(line, cleaned)
         if not body:
             return
         sys.stdout.write("\n")
@@ -190,6 +209,8 @@ class LineEditor:
         if readline is None:
             return False
         backend = readline_backend()
+        if backend == "libedit":
+            self._direct_listing = True
         try:
             if backend == "libedit":
                 # libedit/editline uses bind syntax, not GNU "tab: complete".
@@ -229,7 +250,7 @@ class LineEditor:
             readline.set_completer(self.completer)
             readline.set_completer_delims(" \t")
             hook = getattr(readline, "set_completion_display_matches_hook", None)
-            if hook is not None:
+            if hook is not None and not self._direct_listing:
                 hook(self.display_matches)
         except Exception as exc:
             _LOG.debug("readline completion setup failed (%s); retrying minimal setup", type(exc).__name__)
@@ -237,7 +258,7 @@ class LineEditor:
                 readline.set_completer(self.completer)
                 readline.set_completer_delims(" \t")
                 hook = getattr(readline, "set_completion_display_matches_hook", None)
-                if hook is not None:
+                if hook is not None and not self._direct_listing:
                     hook(self.display_matches)
             except Exception as exc:
                 _LOG.debug("minimal readline completion setup failed (%s)", type(exc).__name__)
