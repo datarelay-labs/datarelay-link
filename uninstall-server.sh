@@ -702,6 +702,27 @@ try_rm_rf "$libdir"
 try_rm_rf "$(frp_u_path /etc/drlink)"
 try_rm_rf "$(frp_u_path /var/log/drlink)"
 
+# install-server.sh creates the AI executor workspace/account (drlink-mcp) and
+# the dedicated egress account (drlink-egress). A complete uninstall removes
+# them too. Never touch real accounts when running against a test root, and
+# only remove low-UID system accounts that this product created.
+try_rm_rf "$(frp_u_path /var/lib/drlink-mcp)"
+if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}" ]] && command -v userdel >/dev/null 2>&1; then
+  for acct in drlink-mcp drlink-egress; do
+    if getent passwd "$acct" >/dev/null 2>&1; then
+      acct_uid="$(id -u "$acct" 2>/dev/null || echo 65534)"
+      if [[ "$acct_uid" =~ ^[0-9]+$ ]] && (( acct_uid < 1000 )); then
+        userdel "$acct" >/dev/null 2>&1 || record_remaining "account:$acct"
+      else
+        record_remaining "account:$acct"
+      fi
+    fi
+    if getent group "$acct" >/dev/null 2>&1; then
+      groupdel "$acct" >/dev/null 2>&1 || record_remaining "group:$acct"
+    fi
+  done
+fi
+
 if [[ "$PURGE_FAILED" == "1" ]]; then
   echo "ERROR: server uninstall did not complete." >&2
   echo "FAILURE_CLASS=PURGE_PARTIAL" >&2

@@ -28,6 +28,7 @@ assert_server_zero_residue() {
     /etc/frp \
     /etc/drlink \
     /var/lib/drlink \
+    /var/lib/drlink-mcp \
     /var/log/drlink \
     /etc/systemd/system/drlink-server.service \
     /etc/systemd/system/drlink-allocator.service \
@@ -79,6 +80,7 @@ seed_server() {
     "$tree/var/lib/drlink/enrollments" \
     "$tree/var/lib/drlink/bootstrap" \
     "$tree/var/lib/drlink/backups" \
+    "$tree/var/lib/drlink-mcp" \
     "$tree/var/log/drlink/egress" \
     "$tree/usr/local/bin" \
     "$tree/usr/local/sbin" \
