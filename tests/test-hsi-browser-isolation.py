@@ -45,6 +45,84 @@ def _chromium() -> str | None:
     return shutil.which("chromium") or shutil.which("chromium-browser")
 
 
+def self_signed(tmp, cn="alpha.hsi.test"):
+    cert = Path(tmp, "loopback.pem")
+    key = Path(tmp, "loopback.key")
+    openssl = shutil.which("openssl")
+    subprocess.run(
+        [
+            openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=" + cn, "-addext", "subjectAltName=DNS:%s,DNS:%s" % (ALPHA, BETA),
+            "-keyout", str(key), "-out", str(cert),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+def tls_listener(server, cert, key, lazy_handshake=True):
+    """Wrap a ThreadingHTTPServer socket in TLS.
+
+    With the default eager handshake, ``accept()`` runs the TLS handshake in the
+    single serve_forever thread, so one idle connection (Chromium opens
+    speculative preconnects) stalls every other client. The lazy handshake
+    moves it into the per-request thread.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=not lazy_handshake
+    )
+
+
+class TlsListenerIdleConnection(unittest.TestCase):
+    def _probe(self, lazy):
+        import socket
+
+        class Quiet(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        with tempfile.TemporaryDirectory(prefix="drlink-hsi-tls-") as tmp:
+            cert, key = self_signed(tmp)
+            tls_listener(server, cert, key, lazy_handshake=lazy)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            idle = socket.create_connection(("127.0.0.1", server.server_port))
+            try:
+                client = ssl.create_default_context()
+                client.check_hostname = False
+                client.verify_mode = ssl.CERT_NONE
+                try:
+                    with socket.create_connection(("127.0.0.1", server.server_port), timeout=4) as raw:
+                        with client.wrap_socket(raw, server_hostname=ALPHA) as tls:
+                            tls.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+                            return b"200" in tls.recv(64)
+                except OSError:
+                    return False
+            finally:
+                idle.close()
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
+    def test_eager_handshake_is_stalled_by_an_idle_connection(self):
+        self.assertFalse(self._probe(lazy=False))
+
+    def test_lazy_handshake_serves_clients_despite_an_idle_connection(self):
+        self.assertTrue(self._probe(lazy=True))
+
+
 class HsiBrowserIsolation(unittest.TestCase):
     def test_two_https_hosts_keep_same_named_sessions_independent(self):
         chrome = _chromium()
@@ -177,9 +255,7 @@ class HsiBrowserIsolation(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(str(cert), str(key))
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            tls_listener(server, cert, key)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
