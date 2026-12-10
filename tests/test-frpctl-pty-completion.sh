@@ -282,12 +282,15 @@ for line, expected in (
         raise SystemExit("tail-field completion dispatched the wrong value: " + observed)
 print("PTY_SERVER_INVENTORY_SELECTOR_COMPLETION=PASS")
 
+# Discovery steps with an empty ambiguous prefix send Tab twice: libedit (macOS) only
+# rings the bell on the first Tab and lists candidates on the second, whereas GNU
+# Readline already listed them (show-all-if-ambiguous) and just lists again.
 # AI Access Rule discovery shares its root with global enforcement toggles.
 # Tab must explain the free-form new Rule selector and identify global effects.
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"set ai-access \t")
+os.write(master, b"set ai-access \t\t")
 read_some(0.8)
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
@@ -410,7 +413,7 @@ print("PTY_UNMATCHED_ACCESS_RULE_PREFIX=PASS")
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"unset remote-access \t")
+os.write(master, b"unset remote-access \t\t")
 read_some(0.8)
 observed = buf[start:].decode("utf-8", "replace")
 for expected in ("remote-existing", "Delete only this Remote Access Rule", "policy",
@@ -425,7 +428,7 @@ print("PTY_ACCESS_RULE_DELETE_SCOPE=PASS")
 os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
-os.write(master, b"system diff \t")
+os.write(master, b"system diff \t\t")
 read_some(0.8)
 observed = buf[start:].decode("utf-8", "replace")
 for expected in ("configuration", "14", "Use two revision IDs"):
@@ -475,7 +478,7 @@ while time.time() < deadline:
 else:
     raise SystemExit("Empty-catalog Server PTY prompt not seen: " + buf.decode("utf-8", "replace"))
 start = len(buf)
-os.write(master, b"set ai-access \t")
+os.write(master, b"set ai-access \t\t")
 read_some(0.8)
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
@@ -532,7 +535,7 @@ else:
     raise SystemExit("Agent-role PTY prompt not seen: " + buf.decode("utf-8", "replace"))
 
 start = len(buf)
-os.write(master, b"set remote-service \t")
+os.write(master, b"set remote-service \t\t")
 read_some(0.8)
 observed = buf[start:].decode("utf-8", "replace")
 for expected in (
