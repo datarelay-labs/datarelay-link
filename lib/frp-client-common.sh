@@ -7071,7 +7071,7 @@ frp_client_fetch_and_upgrade() {
     IFS=$'\t' read -r origin ca <<<"$local_info"
 
     echo "Downloading qualified update metadata from DRLink Server..."
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$manifest" "${origin}/artifacts/manifest.json" || {
       echo "ERROR: failed to download Server-local qualified artifact manifest" >&2
       frp_emit_failure_class INTEGRITY_FAILED
@@ -7101,13 +7101,13 @@ frp_client_fetch_and_upgrade() {
       return 1
     fi
 
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$metadata" "${origin}/artifacts/SHA256SUMS" || {
       echo "ERROR: failed to download Server-local update integrity metadata" >&2
       frp_emit_failure_class INTEGRITY_FAILED
       return 1
     }
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$archive" "${origin}/artifacts/agent/bootstrap-client.sh" || {
       echo "ERROR: failed to download Server-local Agent software update bundle" >&2
       frp_emit_failure_class DOWNLOAD_FAILED
@@ -7150,12 +7150,12 @@ frp_client_fetch_and_upgrade() {
     fi
 
     echo "Downloading Data Relay Link Agent update bundle..."
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$metadata" "$FRP_CLIENT_UPDATE_METADATA_URL" || {
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$metadata" "$FRP_CLIENT_UPDATE_METADATA_URL" || {
       echo "ERROR: failed to download Agent software update integrity metadata" >&2
       frp_emit_failure_class INTEGRITY_FAILED
       return 1
     }
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$FRP_CLIENT_UPDATE_URL" || {
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$FRP_CLIENT_UPDATE_URL" || {
       echo "ERROR: failed to download the Agent software update bundle" >&2
       frp_emit_failure_class DOWNLOAD_FAILED
       return 1
