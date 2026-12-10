@@ -1,5 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+# Sorted recursive listing without findutils (minimal images such as Rocky Linux 8 and Amazon
+# Linux 2023 do not ship find). "files" lists regular files only, "all" lists every entry.
+tree_listing() {
+  python3 -c '
+import os, sys
+root, mode = sys.argv[1], sys.argv[2]
+out = []
+for base, dirs, files in os.walk(root):
+    if mode == "all":
+        out.extend(os.path.join(base, name) for name in dirs)
+        out.extend(os.path.join(base, name) for name in files)
+    else:
+        out.extend(
+            os.path.join(base, name)
+            for name in files
+            if os.path.isfile(os.path.join(base, name)) and not os.path.islink(os.path.join(base, name))
+        )
+print("\n".join(sorted(out)))
+' "$1" "$2"
+}
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/lib/frp-common.sh"
 WORK="$(mktemp -d)"
@@ -145,7 +166,7 @@ done
 for role in server client; do
   entry_root="$WORK/entry-$role"
   mkdir -p "$entry_root"
-  before="$(find "$entry_root" -type f -print | sort)"
+  before="$(tree_listing "$entry_root" files)"
   if [[ "$role" == server ]]; then
     if FRP_SERVER_TEST_ROOT="$entry_root" FRP_SERVER_SOURCED=1 \
       DRLINK_HOST_ROLE_LOCK_FILE="$entry_lock" bash -c \
@@ -167,7 +188,7 @@ for role in server client; do
     echo "FAIL $role installer did not report shared lock contention" >&2
     exit 1
   }
-  [[ "$(find "$entry_root" -type f -print | sort)" == "$before" ]] || {
+  [[ "$(tree_listing "$entry_root" files)" == "$before" ]] || {
     echo "FAIL $role installer mutated its fixture while lock was held" >&2
     exit 1
   }
@@ -273,7 +294,7 @@ race_root="$WORK/concurrent-server-agent"
 race_lock="$WORK/concurrent-server-agent.lock"
 race_entered="$WORK/concurrent-server-agent.entered"
 mkdir -p "$race_root"
-before_race="$(find "$race_root" -mindepth 1 -print | sort)"
+before_race="$(tree_listing "$race_root" all)"
 FRP_SERVER_TEST_ROOT="$race_root" FRP_SERVER_SOURCED=1 \
   DRLINK_HOST_ROLE_LOCK_FILE="$race_lock" \
   RACE_ENTERED="$race_entered" bash -c '
@@ -307,8 +328,8 @@ grep -Eiq 'another .*install|lock.*(running|already)|flock' "$WORK/concurrent-ag
   echo "FAIL concurrent Agent installer did not report shared-lock contention" >&2
   exit 1
 }
-[[ "$(find "$race_root" -mindepth 1 -print | sort)" == "$before_race" ]] || {
-  find "$race_root" -mindepth 1 -print >&2
+[[ "$(tree_listing "$race_root" all)" == "$before_race" ]] || {
+  tree_listing "$race_root" all >&2
   echo "FAIL concurrent Agent installer mutated the role fixture" >&2
   exit 1
 }
@@ -335,8 +356,8 @@ grep -Eiq 'allocator.*url|required.*url' "$WORK/concurrent-agent-retry.err" || {
   echo "FAIL Agent retry did not reach its expected allocator precondition" >&2
   exit 1
 }
-[[ "$(find "$race_root" -mindepth 1 -print | sort)" == "$before_race" ]] || {
-  find "$race_root" -mindepth 1 -print >&2
+[[ "$(tree_listing "$race_root" all)" == "$before_race" ]] || {
+  tree_listing "$race_root" all >&2
   echo "FAIL Agent retry mutated the role fixture after interrupted Server" >&2
   exit 1
 }
@@ -367,7 +388,7 @@ for role in server client; do
     mkdir -p "$uninstall_root/etc/frp"
     printf '{}\n' >"$uninstall_root/etc/frp/client-state.json"
   fi
-  before_uninstall="$(find "$uninstall_root" -mindepth 1 -print | sort)"
+  before_uninstall="$(tree_listing "$uninstall_root" all)"
   if FRP_UNINSTALL_TEST_ROOT="$uninstall_root" \
     DRLINK_HOST_ROLE_LOCK_FILE="$uninstall_lock" \
     FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
@@ -380,7 +401,7 @@ for role in server client; do
     echo "FAIL $role uninstaller did not report shared lock contention" >&2
     exit 1
   }
-  [[ "$(find "$uninstall_root" -mindepth 1 -print | sort)" == "$before_uninstall" ]] || {
+  [[ "$(tree_listing "$uninstall_root" all)" == "$before_uninstall" ]] || {
     echo "FAIL $role uninstaller mutated its fixture while shared lock was held" >&2
     exit 1
   }

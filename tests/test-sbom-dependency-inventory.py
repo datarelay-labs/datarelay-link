@@ -92,7 +92,7 @@ class SbomDependencyInventory(unittest.TestCase):
         major = re.search(r'^FRP_PYTHON_MIN_MAJOR=(\d+)', text, re.M).group(1)
         minor = re.search(r'^FRP_PYTHON_MIN_MINOR=(\d+)', text, re.M).group(1)
         for cmd in ('curl', 'openssl', 'python3', 'tar', 'sha256sum', 'timeout',
-                    'hostname', 'install', 'ss'):
+                    'hostname', 'install', 'flock', 'ss'):
             with self.subTest(command=cmd):
                 self.assertIn(cmd, self.pkgs)
                 self.assertTrue(self.pkgs[cmd]['comment'].startswith('scope=runtime-os-provided'))

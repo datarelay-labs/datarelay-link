@@ -1891,7 +1891,7 @@ frp_prefer_newer_python() {
 
 frp_required_commands() {
   local role="${FRP_DEPENDENCY_ROLE:-client}"
-  printf '%s\n' curl openssl python3 tar sha256sum timeout hostname install
+  printf '%s\n' curl openssl python3 tar sha256sum timeout hostname install flock
   if [[ "$role" == server ]]; then
     printf '%s\n' ss
   fi
@@ -1930,6 +1930,7 @@ frp_package_for_command() {
     tar) printf 'tar' ;;
     sha256sum|timeout|install) printf 'coreutils' ;;
     hostname) printf 'hostname' ;;
+    flock) printf 'util-linux' ;;
     ss|ip)
       if [[ "$pm" == apt ]]; then
         printf 'iproute2'

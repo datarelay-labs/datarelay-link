@@ -80,6 +80,70 @@ def execute_schema_script(conn: sqlite3.Connection, script: str) -> None:
         if statement.strip():
             raise sqlite3.OperationalError("incomplete schema statement")
 
+# Partial indexes (CREATE INDEX ... WHERE) need SQLite 3.8.0. Amazon Linux 2 ships 3.7.17,
+# so on an older library the same uniqueness rule is enforced by BEFORE INSERT/UPDATE
+# triggers that raise the same sqlite3.IntegrityError a unique index would.
+PARTIAL_INDEX_MIN_SQLITE = (3, 8, 0)
+
+
+def partial_indexes_supported() -> bool:
+    return sqlite3.sqlite_version_info >= PARTIAL_INDEX_MIN_SQLITE
+
+
+def ensure_partial_unique_index(
+    conn: sqlite3.Connection,
+    name: str,
+    table: str,
+    columns,
+    where: str,
+    *,
+    native: Optional[bool] = None,
+) -> str:
+    """Create a partial UNIQUE index, or an equivalent trigger pair on SQLite < 3.8.
+
+    ``columns`` is a sequence of ``(column, collation_or_None)``. ``where`` is a predicate
+    over the row written as ``{r}column`` so it can be evaluated for the stored row
+    (``{r}`` -> ``t.``), for the row being written (``{r}`` -> ``NEW.``) and for the index
+    itself (``{r}`` -> empty). Returns ``"index"`` or ``"triggers"``.
+    """
+    if native is None:
+        native = partial_indexes_supported()
+    cols = list(columns)
+    if native:
+        listed = ", ".join(
+            col if not collate else "%s COLLATE %s" % (col, collate) for col, collate in cols
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s(%s) WHERE %s"
+            % (name, table, listed, where.format(r=""))
+        )
+        return "index"
+    same = " AND ".join(
+        "t.%s = NEW.%s%s" % (col, col, " COLLATE %s" % collate if collate else "")
+        for col, collate in cols
+    )
+    message = "UNIQUE constraint failed: %s.%s" % (table, ", ".join(col for col, _ in cols))
+    for event, extra in (("INSERT", ""), ("UPDATE", " AND t.rowid != OLD.rowid")):
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS %s_%s BEFORE %s ON %s WHEN %s BEGIN "
+            "SELECT RAISE(ABORT, '%s') WHERE EXISTS "
+            "(SELECT 1 FROM %s AS t WHERE %s AND %s%s); END"
+            % (
+                name,
+                event.lower(),
+                event,
+                table,
+                where.format(r="NEW."),
+                message,
+                table,
+                same,
+                where.format(r="t."),
+                extra,
+            )
+        )
+    return "triggers"
+
+
 SUPPORTED_PRAGMAS = (
     ("foreign_keys", "ON"),
     ("journal_mode", "WAL"),

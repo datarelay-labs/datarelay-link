@@ -255,8 +255,7 @@ CREATE TABLE IF NOT EXISTS managed_remote_service_requests (
   completed_at TEXT,
   FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
 );
-CREATE UNIQUE INDEX IF NOT EXISTS one_pending_managed_remote_service
-  ON managed_remote_service_requests(client_id, name) WHERE status = 'PENDING';
+-- one_pending_managed_remote_service is created by ensure_partial_unique_index().
 
 -- The Server epoch identifies one lifetime of the Server database. A restore rotates it, so a
 -- request id an Agent still holds from an earlier lifetime can be recognised and kept as history.
@@ -428,16 +427,25 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
-    from drlink_control_db import execute_schema_script
+    from drlink_control_db import ensure_partial_unique_index, execute_schema_script
 
     execute_schema_script(conn, V2_SCHEMA_SQL)
+    ensure_partial_unique_index(
+        conn,
+        "one_pending_managed_remote_service",
+        "managed_remote_service_requests",
+        (("client_id", None), ("name", None)),
+        "{r}status = 'PENDING'",
+    )
     published_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(published_services)")}
     if "public_hostname" not in published_cols:
         conn.execute("ALTER TABLE published_services ADD COLUMN public_hostname TEXT")
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS published_services_public_hostname_unique "
-        "ON published_services(public_hostname COLLATE NOCASE) "
-        "WHERE public_hostname IS NOT NULL AND released = 0"
+    ensure_partial_unique_index(
+        conn,
+        "published_services_public_hostname_unique",
+        "published_services",
+        (("public_hostname", "NOCASE"),),
+        "{r}public_hostname IS NOT NULL AND {r}released = 0",
     )
     import drlink_rule_expiry
 
