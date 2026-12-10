@@ -469,7 +469,8 @@ def _network_values_broaden(old_vals: list[str], new_vals: list[str]) -> bool:
     added = new_set - old_set
     if not added:
         return False
-    old_nets = [net for v in old_vals if (net := _parse_network_value(v)) is not None]
+    # No assignment expression here: Python 3.7 (Amazon Linux 2) must still parse this module.
+    old_nets = [net for net in (_parse_network_value(v) for v in old_vals) if net is not None]
     if not old_nets:
         return True
     for v in added:
