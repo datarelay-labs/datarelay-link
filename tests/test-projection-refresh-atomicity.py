@@ -99,5 +99,59 @@ class ProjectionRefreshAtomicity(unittest.TestCase):
         self.assertEqual([a["address"] for a in self.server.endpoint_addresses(obj["name"])], before)
 
 
+    def _stale_publication(self, name="central-https"):
+        """Publish, then simulate a stale routed target; return (row, expected target tuple)."""
+        self._publish_central_https()
+        row = self.server.conn.execute(
+            "SELECT s.id, s.target_host, s.target_port, s.target_mode, "
+            "m.destination_name, m.destination_client_id "
+            "FROM published_services s JOIN remote_service_meta m ON m.service_id = s.id "
+            "WHERE s.name = ?", (name,)
+        ).fetchone()
+        self.assertIsNotNone(row)
+        expected = (row["target_host"], int(row["target_port"]), row["target_mode"])
+        self.server.conn.execute(
+            "UPDATE published_services SET target_host = '203.0.113.9', target_port = 1 WHERE id = ?",
+            (row["id"],),
+        )
+        self.server.conn.commit()
+        return row, expected
+
+    def _current_target(self, service_id):
+        r = self.server.conn.execute(
+            "SELECT target_host, target_port, target_mode FROM published_services WHERE id = ?",
+            (service_id,),
+        ).fetchone()
+        return (r["target_host"], int(r["target_port"]), r["target_mode"])
+
+    def test_stale_publication_target_converges_for_managed_host(self):
+        """Success path: a stale routed target of a Managed Host bound service is re-materialised."""
+        import drlink_upgrade_reconcile as rec
+        row, expected = self._stale_publication()
+        self.assertTrue(row["destination_client_id"], "service must be bound to a Managed Host")
+        self.assertNotEqual(self._current_target(row["id"]), expected)
+        changed = rec.rematerialize_published_targets_for_managed_host(
+            self.server, row["destination_client_id"])
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._current_target(row["id"]), expected)
+        self.assertEqual(
+            rec.rematerialize_published_targets_for_managed_host(self.server, row["destination_client_id"]), 0)
+        self.assertEqual(rec.rematerialize_published_targets_for_managed_host(self.server, ""), 0)
+
+    def test_stale_publication_target_converges_for_destination_name(self):
+        """Success path: a stale routed target of a destination-name bound service is re-materialised."""
+        import drlink_upgrade_reconcile as rec
+        row, expected = self._stale_publication()
+        self.assertTrue(row["destination_name"])
+        self.assertNotEqual(self._current_target(row["id"]), expected)
+        changed = rec.rematerialize_published_targets_for_destination_name(
+            self.server, row["destination_name"])
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._current_target(row["id"]), expected)
+        self.assertEqual(
+            rec.rematerialize_published_targets_for_destination_name(self.server, row["destination_name"]), 0)
+        self.assertEqual(rec.rematerialize_published_targets_for_destination_name(self.server, "  "), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

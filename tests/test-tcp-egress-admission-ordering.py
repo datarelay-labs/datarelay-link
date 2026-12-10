@@ -303,5 +303,45 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
             self.assertTrue(state.try_acquire_source("127.0.0.1"), "source capacity leaked")
 
 
+class ServeLifecycle(unittest.TestCase):
+    """serve(): publish listeners + effective state at start, and release every relay on shutdown."""
+
+    def test_serve_syncs_listeners_and_releases_every_relay_on_shutdown(self):
+        from unittest import mock
+
+        class FakeServer:
+            def __init__(self):
+                self.calls = []
+
+            def shutdown(self):
+                self.calls.append("shutdown")
+
+            def server_close(self):
+                self.calls.append("server_close")
+
+        servers = {("tcp", 1): FakeServer(), ("tcp", 2): FakeServer()}
+        seen = {"sync": [], "effective": []}
+
+        def fake_sync(state):
+            seen["sync"].append(state)
+            state._servers.update(servers)
+
+        def fake_effective(state):
+            seen["effective"].append(state)
+
+        with mock.patch.object(TCP.RT, "PolicyCache", return_value=mock.MagicMock()), \
+                mock.patch.object(TCP, "sync_listeners", side_effect=fake_sync), \
+                mock.patch.object(TCP, "_write_effective", side_effect=fake_effective), \
+                mock.patch.object(TCP.time, "sleep", side_effect=KeyboardInterrupt):
+            TCP.serve(Path("/nonexistent/config.json"))
+        self.assertTrue(seen["sync"], "serve must synchronise listeners at startup")
+        self.assertTrue(seen["effective"], "serve must publish effective state at startup")
+        state = seen["sync"][0]
+        self.assertIs(seen["effective"][0], state)
+        self.assertTrue(state.shutting_down)
+        for key, server in servers.items():
+            self.assertEqual(server.calls, ["shutdown", "server_close"], key)
+
+
 if __name__ == "__main__":
     unittest.main()

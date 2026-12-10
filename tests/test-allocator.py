@@ -918,6 +918,66 @@ def case_legacy_authority_replaces_stale_disabled_projection():
     pass_('three authoritative legacy recoveries replace stale disabled projections without leaking reservations')
 
 
+def case_http_routes_health_ca_and_unknown_paths():
+    """The allocator HTTP handler: /healthz, /ca.crt and fail-closed unknown routes (GET/POST/DELETE)."""
+    import http.client
+
+    class StubAllocator:
+        def __init__(self, ca_path):
+            self.cfg = {'tls_ca_cert': ca_path}
+            self.registry_error = None
+
+        def reload_cfg_if_changed(self):
+            return None
+
+        def load_registry(self):
+            if self.registry_error is not None:
+                raise self.registry_error
+            return {}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ca = Path(tmp) / 'ca.crt'
+        ca.write_bytes(b'-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n')
+        stub = StubAllocator(str(ca))
+        server = ThreadingHTTPServer(('127.0.0.1', 0), MOD.make_handler(stub))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def call(method, path, body=None):
+            conn = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=10)
+            try:
+                headers = {'Content-Length': str(len(body))} if body is not None else {}
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        try:
+            status, raw = call('GET', '/healthz')
+            assert status == 200, status
+            payload = json.loads(raw)
+            assert payload['status'] == 'ok' and payload['min_client_version'] == '2.1.1', payload
+            stub.registry_error = MOD.RegistrySchemaError('registry schema is unsupported')
+            status, raw = call('GET', '/healthz')
+            assert status == 503, status
+            assert json.loads(raw)['status'] == 'unhealthy', raw
+            stub.registry_error = None
+            status, raw = call('GET', '/ca.crt')
+            assert status == 200 and raw == ca.read_bytes(), (status, raw)
+            ca.unlink()
+            status, raw = call('GET', '/ca.crt')
+            assert status == 500 and 'CA certificate' in json.loads(raw)['error'], (status, raw)
+            status, raw = call('DELETE', '/no-such-route')
+            assert status == 404 and json.loads(raw) == {'error': 'not found'}, (status, raw)
+            status, raw = call('POST', '/no-such-route', b'{}')
+            assert status == 404, (status, raw)
+        finally:
+            server.shutdown()
+            server.server_close()
+    pass_('http_routes_health_ca_and_unknown_paths')
+
+
 def main():
     case_a_single_ssh()
     case_b_no_ssh()
@@ -946,6 +1006,7 @@ def main():
     case_bootstrap_remote_service_adopts_existing_port()
     case_recovery_enrollment_preserves_promoted_endpoint()
     case_legacy_authority_replaces_stale_disabled_projection()
+    case_http_routes_health_ca_and_unknown_paths()
     print()
     print('ALLOCATOR_GENERIC_TESTS=PASS')
 

@@ -1,0 +1,20 @@
+{
+ "source_head": "0616534aed39f396d9b67d89fedefb60f705c074",
+ "host": "frp-server",
+ "kernel": "6.8.0-151-generic",
+ "nginx": "nginx version: nginx/1.24.0 (Ubuntu)",
+ "configured_timeout_seconds": 3600,
+ "sni": "svc-a.test",
+ "fixture": "isolated nginx stream on a real registered host (loopback ports)",
+ "tls_version": "TLSv1.3",
+ "connected_at_utc": "2026-12-10T14:31:03Z",
+ "receipt_status": "FINAL",
+ "last_open_seconds": 3598.429,
+ "closed_at_seconds": 3600.091,
+ "closed_boottime_seconds": 3600.091,
+ "closed_wall_seconds": 3600.091,
+ "still_open_checks": 719,
+ "closed_at_utc": "2026-12-10T15:31:03Z",
+ "result": "PASS",
+ "expectation": "open through configured-15s, closed within [configured-1, configured+15]s"
+}
