@@ -46,7 +46,8 @@ class GuidedPreflight(unittest.TestCase):
         # Choose Back after viewing the Managed Host options; do not issue a ticket.
         steps = ["set enrollment zero-touch", str(platform)]
         if usable:
-            steps.extend(["escare", "", "4" if platform == 2 else "3"])
+            # name, blank description, blank customer proxy (Direct), then Back
+            steps.extend(["escare", "", "", "4" if platform == 2 else "3"])
         steps.append("exit")
         env = dict(os.environ, FRP_CTL_TEST_ROOT=str(self.root),
                    FRP_CTL_TEST_INPUT="\n".join(steps) + "\n",
