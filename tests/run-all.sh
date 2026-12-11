@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Full local non-Docker regression suite (CI lint job equivalent, minus
-# bundle rebuild and Docker distro matrix).
+# Full local regression suite (CI lint job equivalent, minus bundle rebuild).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -318,7 +317,6 @@ bash tests/test-macos-proxy-wait-cursor.sh
 ./tests/test-pki-https.py
 python3 tests/test-frontend-proxy.py
 python3 tests/test-single443-mgmt-origin.py
-./tests/test-distro-matrix.sh
 ./tests/test-frp-update.sh
 ./tests/test-server-project-update.sh
 ./tests/test-project-file-manifest.sh
@@ -415,11 +413,11 @@ python3 tests/test-v24-empty-state-cli.py
 python3 tests/test-human-ux-framework-unit.py
 ./tests/test-agent-runtime-payload.sh
 # Every newly added deterministic functional regression is executed by the
-# full non-Docker suite; orphan coverage must remain a hard gate, not an
+# full suite; orphan coverage must remain a hard gate, not an
 # allowlist waiver for missing functional tests.
 python3 tests/test-agent-catalog-progress.py
 # Direct bugfix workflow prerequisites: each newly introduced LAB-P0 /
-# Codex-finding regression must run in the full non-Docker CI suite.
+# Codex-finding regression must run in the full CI suite.
 python3 tests/test-e2e-lab-readiness.py
 python3 tests/test-e2e-owner-preflight-procedure.py
 # CLI-only E2E source/ledger policy and durable load runner contract.
@@ -462,7 +460,6 @@ git diff --check HEAD
 
 echo
 echo "RUN_ALL=PASS"
-echo "Note: Docker matrix is ./tests/run-distro-matrix.sh"
 echo "Note: bundle parity is ./scripts/build-bundles.sh && git diff --exit-code dist/"
 echo "Note: SHA256SUMS is ./scripts/verify-sha256sums.sh"
 echo "Note: full artifact chain is ./scripts/build-release-artifacts.sh"

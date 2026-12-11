@@ -4,11 +4,11 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `eb77bcc3dc65516ff1dc30777f104ee2ca1a921f69d2d12f4f708453b7f13f57`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02). Use authorized native hosts for user E2E; isolated processes/temporary ports provide supporting evidence only.
+> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only.
 
 ## 1. Scope and complete original-ID traceability
 
@@ -2100,13 +2100,12 @@ For each platform record one of:
 ~~~text
 PASS_REAL
 PASS_SYSTEM_SERVICE
-PASS_CONTAINER_ONLY
 NOT_APPLICABLE
 BLOCKED_ENVIRONMENT
 FAIL
 ~~~
 
-Do not upgrade container/userspace evidence into Real E2E PASS.
+Only evidence from the authorized native host or VM qualifies for Real E2E PASS.
 
 Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
 
