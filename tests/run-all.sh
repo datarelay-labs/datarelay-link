@@ -117,6 +117,10 @@ python3 tests/test-enrollment-retention-policy.py
 python3 tests/test-mgmt-identity.py
 python3 tests/test-mgmt-identity-first-gen-atomicity.py
 ./tests/test-client-config.sh
+python3 tests/test-agent-proxy.py
+python3 tests/test-agent-proxy-transport.py
+python3 tests/test-agent-proxy-mgmt.py
+./tests/test-agent-proxy-frpc.sh
 ./tests/test-client-allocator-url.sh
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh

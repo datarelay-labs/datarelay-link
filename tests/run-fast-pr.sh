@@ -110,6 +110,10 @@ python3 tests/test-native-public-consent.py
 python3 tests/test-client-uninstall-arguments.py
 python3 tests/test-v24-agent-bundle-synchronization-lock.py
 python3 tests/test-frpc-proxy-isolation.py
+python3 tests/test-agent-proxy.py
+python3 tests/test-agent-proxy-transport.py
+python3 tests/test-agent-proxy-mgmt.py
+./tests/test-agent-proxy-frpc.sh
 bash tests/test-agent-candidate-payload.sh
 bash tests/test-status-surface-parity.sh
 bash tests/test-cli-protected-backend-guidance.sh
