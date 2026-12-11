@@ -58,6 +58,7 @@ files=[
  'lib/drlink_control_plane.py',
  'lib/drlink_control_cli.py',
  'lib/drlink_mgmt_sync.py',
+ 'lib/drlink_agent_proxy.py',
  'lib/drlink_v24.py',
  'lib/drlink_v24_bundle.py',
  'lib/drlink_v24_cli.py',

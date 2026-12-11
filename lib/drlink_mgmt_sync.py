@@ -39,6 +39,7 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+import drlink_agent_proxy as AGENT_PROXY
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
 
@@ -647,7 +648,17 @@ def _request_json(
     )
     ctx = _tls_context(url, root)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        # AP-1: this Agent's saved customer proxy (if any) carries the call;
+        # a failing proxy is an error, never a silent direct connection.
+        customer_proxy = AGENT_PROXY.load_proxy(root)
+    except AGENT_PROXY.ProxyConfigError as exc:
+        raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+    try:
+        if customer_proxy is None:
+            opened = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        else:
+            opened = AGENT_PROXY.build_opener(customer_proxy, ctx).open(req, timeout=timeout)
+        with opened as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""

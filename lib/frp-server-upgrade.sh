@@ -15,6 +15,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_control_db.py
   drlink_control_plane.py
   drlink_mgmt_sync.py
+  drlink_agent_proxy.py
   drlink_upgrade_reconcile.py
   drlink_qualified_artifacts.py
 )
@@ -38,6 +39,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_mcp_tls.py
   frp_server_config.py
   drlink_mgmt_sync.py
+  drlink_agent_proxy.py
   drlink_upgrade_reconcile.py
 )
 _FRP_UPGRADE_MUTATION_STARTED=0

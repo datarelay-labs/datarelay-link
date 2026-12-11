@@ -2348,6 +2348,20 @@ render_frpc_toml() {
 import importlib.util, json, sys
 from pathlib import Path
 dest, server, server_port, token, host_id, svc_path, transport, ca_file = sys.argv[1:9]
+sys.path.insert(0, str(Path(sys.argv[9]).resolve().parent))
+try:
+    import drlink_agent_proxy as AP
+except ImportError:
+    # Mixed-version lib dir: only safe while no customer proxy was ever saved.
+    AP = None
+    if (Path(dest).parent / 'agent-proxy.json').exists():
+        raise SystemExit('ERROR: customer proxy support files are missing')
+customer_proxy = None
+if AP is not None:
+    try:
+        customer_proxy = AP.load_proxy_beside(dest)
+    except AP.ProxyConfigError as exc:
+        raise SystemExit('ERROR: %s' % exc)
 spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[9])
 HC = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(HC)
@@ -2374,6 +2388,8 @@ if transport == 'wss':
         'transport.protocol = "wss"',
         f'transport.tls.trustedCaFile = "{ca_file}"',
     ])
+if AP is not None:
+    lines.extend(AP.frpc_transport_lines(customer_proxy))
 for item in services:
     if item.get('enabled', True) is False:
         continue
@@ -5945,6 +5961,7 @@ frp_client_upgrade_validate_staged() {
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_service_profiles.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_ctl_repl.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_mgmt_sync.py" || return 1
+  python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_agent_proxy.py" || return 1
   python3 -m py_compile "${staged}/usr/local/bin/frp-support-bundle" || return 1
   rm -rf "${staged}/usr/local/lib/drlink/__pycache__" \
     "${staged}/usr/local/lib/drlink/"*.pyc 2>/dev/null || true
