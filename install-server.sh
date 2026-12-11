@@ -2758,6 +2758,33 @@ PY
     return 1
   fi
 
+  # The control plane was just created (fresh install) or advanced. The Egress
+  # gateway runs as drlink-egress and reads drlink.db plus the Internet Access
+  # projection, but the files above are created root-only. Re-grant the same
+  # least-privilege read access the update path applies (named-user ACL or
+  # root:drlink-egress 0640); otherwise the gateway cannot open the DB and the
+  # effective Internet Access policy is reported unhealthy.
+  if [[ -f "$BASE_DIR/lib/frp_egress_control.py" ]]; then
+    if ! python3 - "$BASE_DIR/lib/frp_egress_control.py" "$var_lib/drlink.db" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = Path(sys.argv[2])
+mod.reapply_egress_runtime_permissions(
+    control_db_path=db if db.is_file() else None,
+    parents=True,
+)
+print("CONTROL_DB_PERMS_OK")
+PY
+    then
+      frp_server_fail_after_mutation FILE_COMMIT_FAILED "failed to grant drlink-egress read access to drlink.db"
+      return 1
+    fi
+  fi
+
   # Ensure Controlled Egress listen keys exist on upgrades without reintroducing
   # obsolete egress-control.json authority paths.
   if [[ -f "$(frp_server_fs /etc/drlink/config.json)" ]]; then
