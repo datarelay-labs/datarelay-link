@@ -114,6 +114,9 @@ python3 tests/test-agent-proxy.py
 python3 tests/test-agent-proxy-transport.py
 python3 tests/test-agent-proxy-mgmt.py
 ./tests/test-agent-proxy-frpc.sh
+python3 tests/test-agent-proxy-cli.py
+python3 tests/test-agent-proxy-grammar.py
+./tests/test-agent-proxy-cli.sh
 bash tests/test-agent-candidate-payload.sh
 bash tests/test-status-surface-parity.sh
 bash tests/test-cli-protected-backend-guidance.sh

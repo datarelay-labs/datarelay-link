@@ -426,6 +426,17 @@ apply. `system autostart disable` leaves the current runtime alone but prevents
 automatic startup after the next boot; `system autostart enable` reverses that
 setting. `system resume` restores automatic startup and starts the Agent.
 
+`set proxy <URL>` routes this Agent's Server connections through a customer
+HTTP CONNECT proxy, for example `set proxy http://10.10.10.100:8080`. It applies
+to this Agent only and changes no operating system proxy setting. Do not put
+credentials in the URL: when the proxy authenticates, the username and password
+are requested interactively and stored locally with owner-only permissions, and
+they are never printed. The route is verified before the setting is applied and
+the previous setting is restored if the Agent does not come back healthy;
+Agent identity and allocated public ports are preserved. `show proxy` prints the
+endpoint and whether it authenticates, and `unset proxy` returns to direct
+connections.
+
 ```text
 show status
 show agent
@@ -435,6 +446,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+
+show proxy
+set proxy <URL>
+unset proxy
 
 system info
 system pause

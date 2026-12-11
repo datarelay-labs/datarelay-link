@@ -4770,6 +4770,10 @@ frpctl_dispatch_canonical() {
       frpctl_require_client || return 1
       frpctl_invoke frp-client autostart "$(frpctl_json_get "$result" mode)"
       ;;
+    client_proxy)
+      frpctl_require_client || return 1
+      frpctl_invoke frp-client proxy "$(frpctl_json_get "$result" mode)" "$(frpctl_json_get "$result" url)"
+      ;;
     system_uninstall)
       frpctl_load_passthrough "$result"
       frpctl_system_uninstall

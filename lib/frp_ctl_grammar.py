@@ -2311,6 +2311,7 @@ def match(tokens, role, names=None, clients=None):
         "resume": lambda toks, role, names=None: {"status": "ok", "action": "client_resume"},
         "restart": lambda toks, role, names=None: {"status": "ok", "action": "client_restart"},
         "autostart": _match_autostart,
+        "proxy": _match_proxy,
         "uninstall": _match_system_uninstall,
         "access": _match_access_root,
         "egress": _match_egress_root,
@@ -2341,7 +2342,7 @@ def match(tokens, role, names=None, clients=None):
         if verb == "unset" and client:
             return fn(tokens, role, names)
         return {"status": "role", "need": "server", "command": verb}
-    if verb in ("apply", "discard", "sync", "pause", "resume", "restart", "autostart") and not client:
+    if verb in ("apply", "discard", "sync", "pause", "resume", "restart", "autostart", "proxy") and not client:
         return {"status": "role", "need": "client", "command": verb}
     if verb in ("enable", "disable"):
         if not client and not server:
@@ -2650,6 +2651,26 @@ def _match_system_uninstall(tokens, role, names=None):
         "action": "system_uninstall",
         "passthrough": extra,
     }
+
+
+def _match_proxy(tokens, role, names=None):
+    """Internal `proxy set|show|unset` verb behind public set/show/unset proxy."""
+    mode = tokens[1] if len(tokens) > 1 else "show"
+    if mode not in ("set", "show", "unset"):
+        return incomplete(
+            "Unknown proxy operation.",
+            ["set proxy <http://host:port>", "show proxy", "unset proxy"],
+        )
+    rest = list(tokens[2:])
+    if mode == "set":
+        if not rest:
+            return incomplete("Missing proxy URL.", ["set proxy <http://host:port>"])
+        if len(rest) > 1:
+            return incomplete("Unexpected arguments.", ["set proxy <http://host:port>"])
+        return {"status": "ok", "action": "client_proxy", "mode": "set", "url": rest[0]}
+    if rest:
+        return incomplete("Unexpected arguments.", ["show proxy" if mode == "show" else "unset proxy"])
+    return {"status": "ok", "action": "client_proxy", "mode": mode}
 
 
 def _match_autostart(tokens, role, names=None):

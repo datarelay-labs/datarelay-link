@@ -5521,6 +5521,100 @@ frp_client_wait_proxies() {
   wait_for_proxies "$@"
 }
 
+# Per-Agent customer proxy (AP-2): validate -> save -> regenerate frpc.toml ->
+# restart -> verify proxies; any failure restores the previous setting.
+frp_client_proxy_helper() {
+  local py
+  py="$(dirname "$(frp_health_check_py)")/drlink_agent_proxy.py"
+  if [[ ! -f "$py" ]]; then
+    echo "ERROR: Agent proxy support files are missing; update this Agent first." >&2
+    return 1
+  fi
+  printf '%s' "$py"
+}
+
+frp_client_proxy_activate() {
+  # $1 helper $2 config dir $3 state $4 token ; returns 0 only when the Agent
+  # is running with the new proxy setting and every proxy registered.
+  local py="$1" dir="$2" state="$3" token="$4" names=() name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && names+=("$name")
+  done < <(python3 "$py" names --dir "$dir" --state "$state")
+  frp_regenerate_toml_from_state "$token" || return 1
+  frp_client_restart_runtime_cmd >/dev/null || return 1
+  frp_client_wait_proxies "${names[@]}" || return 1
+}
+
+frp_client_proxy_cmd() {
+  local action="${1:-show}" py dir state token rc=0
+  shift || true
+  py="$(frp_client_proxy_helper)" || return 1
+  dir="$(dirname "$(frp_client_toml_path)")"
+  state="$(frp_client_state_path)"
+  case "$action" in
+    show|status|'')
+      python3 "$py" show --dir "$dir"
+      return $?
+      ;;
+    set)
+      if [[ $# -ne 1 ]]; then
+        echo "Usage: set proxy <http://host:port>" >&2
+        return 2
+      fi
+      ;;
+    unset)
+      if [[ $# -ne 0 ]]; then
+        echo "Usage: unset proxy" >&2
+        return 2
+      fi
+      ;;
+    *)
+      echo "Unknown proxy operation. Use: set proxy <URL> | show proxy | unset proxy" >&2
+      return 2
+      ;;
+  esac
+  frp_load_client_state "$state" || return 1
+  token="$(frp_read_existing_token)" || return 1
+  frp_acquire_client_lock || return 1
+  frp_client_proxy_change "$action" "$py" "$dir" "$state" "$token" "$@" || rc=$?
+  frp_release_client_lock
+  return "$rc"
+}
+
+frp_client_proxy_change() {
+  local action="$1" py="$2" dir="$3" state="$4" token="$5"
+  shift 5
+  if [[ "$action" == "set" ]]; then
+    python3 "$py" candidate --dir "$dir" "$1" || return 1
+    if ! python3 "$py" probe --dir "$dir" --state "$state"; then
+      python3 "$py" finish --dir "$dir" || true
+      echo "No changes were applied." >&2
+      return 1
+    fi
+    python3 "$py" activate --dir "$dir" || return 1
+  else
+    if [[ "$(python3 "$py" clear --dir "$dir")" != "changed" ]]; then
+      echo "Customer proxy is already not set (Direct). No changes were applied."
+      return 0
+    fi
+  fi
+  if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
+    python3 "$py" finish --dir "$dir" || true
+    echo "Customer proxy updated for this Agent only."
+    python3 "$py" show --dir "$dir"
+    return 0
+  fi
+  echo "ERROR: Agent did not become healthy with the new proxy setting; restoring the previous setting." >&2
+  python3 "$py" rollback --dir "$dir" || true
+  if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
+    echo "Previous proxy setting restored." >&2
+  else
+    echo "RECOVERY_REQUIRED: previous proxy setting restored on disk but the Agent did not restart cleanly." >&2
+  fi
+  python3 "$py" finish --dir "$dir" || true
+  return 1
+}
+
 frp_print_state_services() {
   local _hc_py client_active
   _hc_py="$(frp_health_check_py)" || return 1
