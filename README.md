@@ -361,3 +361,7 @@ automatic firewall / DNS management
 **Data Relay Link is source available, not open source.**
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
+
+## Planned restricted-network Agent deployment
+
+Owner-approved roadmap: reuse existing Controlled Egress for installation/update downloads under a short-lived enrollment/Agent grant, and add optional Agent-local customer proxy. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. Direct and single-443 use configured existing endpoints; no OS-wide settings. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Not yet implemented or qualified.

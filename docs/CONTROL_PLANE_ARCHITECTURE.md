@@ -469,6 +469,10 @@ Unsafe local/special targets remain denied by the Internet Access security bound
 
 The existing controlled-egress protections remain required: server-side DNS resolution, FQDN canonicalization, DNS rebinding resistance, validated exact-IP connection, SNI/CONNECT binding where applicable, no implicit open proxy behavior, IP-literal safety policy, and fail-closed parsing.
 
+### 22.1 Planned installer access to existing Egress datapath
+
+Separate the enrollment/update-scoped grant from normal agentless Internet Access authorization. Reuse existing enrollment and Agent identity authority, existing Egress policy checks and datapath; do not create a second proxy or public policy model. Grant must be usable before dependency installation without assuming Python or Agent service is already installed, and invalidated on completion, cancellation, expiry or revocation. Do not identify hosts by shared proxy/NAT IP. Determine the smallest transport adapter to the existing engine over the current management HTTPS endpoint in a focused proof; the adapter is not a file reverse relay. Preserve existing SQLite authority; do not add durable schema unless existing state cannot represent the required lifetime safely. Agent-only customer proxy configuration is local to the selected Agent and survives regeneration/restart/update; old Agent state defaults to direct. Preserve identity, Remote Service reservations and rollback, with no Server-wide or OS-wide proxy changes. See roadmap IE/AP (planned).
+
 ## 23. Current policy decision
 
 The policy planes share Object/Rule infrastructure but intentionally have different default-access semantics.

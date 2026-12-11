@@ -123,6 +123,12 @@ returns `frp_transport=wss` so the Agent writes `transport.protocol = "wss"`
 and pins `transport.tls.trustedCaFile` to the stored allocator CA. Operators
 do not type WebSocket paths or backend ports.
 
+## Planned Agent installation egress and customer proxy (owner 2026-12-11)
+
+Deployment mode is a Server property; customer proxy is independently optional per Agent. Direct normally uses native FRP TLS on 443 and management HTTPS on 6099 (or configured ports); single-443 uses HTTPS/WSS on 443. Bootstrap, installer/update, management and control must consistently use the configured authority and selected customer CONNECT proxy, if any. The customer proxy connects to DRLink, not to upstream repositories. Existing published Remote Service endpoints and operator-side access remain unchanged.
+
+For dependency download, reuse the existing Controlled Egress engine via a scoped enrollment/update grant; no new reverse relay, policy engine or public port. Prove the minimal HTTPS/WSS ingress adaptation or scoped local transport to that engine before coding beyond the proof. Plain proxy environment variables do not chain two proxies. Test both native FRP TCP and WSS through actual CONNECT proxies; a proxy may reject native TLS, nonstandard ports or long-lived tunnels. Single-443 may be needed for a strict 443-only customer; no automatic mode switch or direct fallback, and no TLS trust downgrade. Existing independently configured entry/control hostnames must be checked: single FQDN is a target only when all advertised endpoints use it. Planned, not qualified.
+
 ## Frontend choice
 
 Compared for this project: nginx, HAProxy, Caddy.

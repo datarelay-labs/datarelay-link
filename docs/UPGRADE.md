@@ -127,6 +127,10 @@ re-enroll to repair a software update: the first-time installer rejects an
 already enrolled Agent Host, and uninstall removes local identity/configuration.
 The Relay Engine remains a separate `system update engine` operation.
 
+### Planned Agent update egress and customer proxy
+
+Existing Agent `system update product` and `system update engine` retain their grammar, source pinning and verification. Use existing Agent identity for a short-lived installation/update Egress grant when dependencies require external downloads, and the Agent-local customer proxy for all DRLink management/artifact/control traffic. Existing Server-local artifact delivery remains authoritative; no new package verification/cache/mirror or direct upstream fallback. Persist proxy selection through upgrade/rollback and service regeneration, with no re-enrollment or endpoint changes; older Agent state defaults to direct. Grant and temporary package-manager settings are cleaned up on success/failure/expiry. Server self-update behavior unchanged. Pending IE/AP qualification.
+
 ## 4. Development and pre-release updates
 
 Before an immutable stable tag exists, candidate validation must use an exact immutable SHA or qualified candidate artifact.

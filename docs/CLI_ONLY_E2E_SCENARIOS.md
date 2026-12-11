@@ -2369,3 +2369,9 @@ Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 
 Refer to docs/CLI_ONLY_E2E_BLOCKER_AUDIT.md for a per-contract assessment of
 real prerequisites versus artificial test-start restrictions.
+
+## Planned IE/AP CLI acceptance extension (NOT RUN)
+
+After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
+
+Use actual generated enrollment command and Agent CLI `set proxy <URL>`, `show proxy`, `unset proxy` only after implemented. Keep existing scenario IDs and receipts unchanged; reconcile affected criteria/derived inventory at implementation.

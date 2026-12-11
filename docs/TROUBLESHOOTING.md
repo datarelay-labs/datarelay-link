@@ -281,3 +281,7 @@ application certificates
 ```
 
 Distinguish product failure from environment prerequisites before weakening product security.
+
+## Planned installation/Agent proxy diagnostics (IE/AP)
+
+Use existing `show status` and `system diagnostics` after implementation. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use planned Agent `show proxy`, `set proxy <URL>`, `unset proxy`; no re-enrollment for a proxy change. See roadmap and Deployment Modes. Not yet supported.

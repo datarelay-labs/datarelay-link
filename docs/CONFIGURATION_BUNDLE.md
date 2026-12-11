@@ -535,6 +535,10 @@ Omitted secret material leaves existing secrets unchanged when a configuration i
 
 A display placeholder such as `REDACTED` is never interpreted as a new secret.
 
+### Planned Agent-local transport settings boundary
+
+The IE/AP customer proxy is an Agent-local lifecycle/connection setting, not an Internet Access rule, remote service, or exported shared ConfigurationBundle resource. Do not serialize its credentials in export/diff/support bundle or AI inputs. Configuration apply/synchronize must preserve local proxy selection and existing identity/ports. Older state defaults to direct. No new bundle schema in minimum scope; see CLI Reference (planned).
+
 ## 20. Zero-Touch boundary
 
 Zero-Touch enrollment is a lifecycle workflow, not a canonical ConfigurationBundle section in v2.4.

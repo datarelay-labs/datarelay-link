@@ -532,3 +532,7 @@ BLOCKERS=
 ```
 
 `FINAL_STATUS=PASS` is invalid if any mandatory applicable gate lacks retained evidence.
+
+## Pending IE/AP release acceptance
+
+When the owner-approved IE/AP scope is admitted to a release candidate, require the exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Existing release gates remain mandatory; this planned scope has no PASS receipt.

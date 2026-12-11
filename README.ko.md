@@ -504,3 +504,7 @@ automatic firewall / DNS management
 **Data Relay Link는 source available이며 open source가 아닙니다.**
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
+
+## 제한망 Agent 설치 개선 계획 (미구현)
+
+기존 Controlled Egress를 재사용하여 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고, 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 신규 공개 포트는 추가하지 않습니다. Direct 및 Single-443 공통 적용 예정입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
