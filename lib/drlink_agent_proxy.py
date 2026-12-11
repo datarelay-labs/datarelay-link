@@ -130,8 +130,21 @@ def load_proxy_beside(config_path) -> Optional[ProxyConfig]:
 
 
 def _read_store(path: Path) -> Optional[ProxyConfig]:
-    if not path.is_file():
+    try:
+        present = os.path.lexists(path)
+        regular = present and path.is_file()
+    except OSError:
+        raise ProxyConfigError(
+            "Customer proxy setting is unreadable. Run unset proxy, then set proxy again."
+        ) from None
+    if not present:
         return None
+    if not regular:
+        # A directory or dangling link where the setting should be is damage,
+        # not "no proxy": treating it as Direct would bypass the proxy.
+        raise ProxyConfigError(
+            "Customer proxy setting is not a regular file. Remove it, then set proxy again."
+        )
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if raw.get("version") != STORE_VERSION:
@@ -164,7 +177,7 @@ def save_proxy(cfg: ProxyConfig, root: Optional[str] = None) -> Path:
 def clear_proxy(root: Optional[str] = None) -> bool:
     removed = False
     for p in _store_candidates(root):
-        if p.is_file():
+        if p.is_file() or p.is_symlink():
             p.unlink()
             removed = True
     return removed
