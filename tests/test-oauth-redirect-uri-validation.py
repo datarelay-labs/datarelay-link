@@ -250,5 +250,94 @@ class OAuthRedirectUriValidationTests(unittest.TestCase):
             bridge.close()
 
 
+class OAuthRedirectUriControlCharacterTests(unittest.TestCase):
+    """CR/LF/NUL/space/DEL in a redirect URI enable Location header splitting and
+    smuggling extra entries into the newline-joined registered-URI list."""
+
+    BAD = (
+        "https://a.example/cb\r\nSet-Cookie: x=1",
+        "https://a.example/cb\nhttp://evil.example/x",
+        "https://a.example/cb\tz",
+        "https://a.example/c b",
+        "https://a.example/cb\x00",
+        "https://a.example/cb\x7f",
+        "https://a.example/c\x85b",
+        "https://a.example/c\u0085b",
+        "http://127.0.0.1:8/cb\nfoo",
+        "http://localhost/cb\r\nX-Injected: 1",
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-oauth-redir-ctl-")
+        os.environ["DRLINK_TEST_ROOT"] = self.tmp
+        os.environ["DRLINK_CONFIRM"] = "yes"
+        self.plane = ControlPlane(self.tmp)
+
+    def tearDown(self):
+        self.plane.close()
+        os.environ.pop("DRLINK_TEST_ROOT", None)
+        os.environ.pop("DRLINK_CONFIRM", None)
+
+    def test_validate_rejects_control_characters_and_whitespace(self):
+        for uri in self.BAD:
+            with self.assertRaises(ControlPlaneError, msg=repr(uri)):
+                self.plane._validate_oauth_redirect_uri(uri)
+
+    def test_dcr_register_rejects_control_characters(self):
+        for uri in self.BAD:
+            with self.assertRaises(ControlPlaneError, msg=repr(uri)):
+                self.plane.register_oauth_client(
+                    {
+                        "redirect_uris": [uri],
+                        "token_endpoint_auth_method": "none",
+                        "client_name": "ctl",
+                    }
+                )
+        rows = self.plane.conn.execute("SELECT redirect_uris FROM ai_oauth_dcr_clients").fetchall()
+        self.assertEqual([r[0] for r in rows if "\r" in r[0] or "\x00" in r[0]], [])
+
+    def test_dcr_cannot_smuggle_second_registered_uri(self):
+        with self.assertRaises(ControlPlaneError):
+            self.plane.register_oauth_client(
+                {
+                    "redirect_uris": ["https://a.example/cb\nhttp://evil.example/x"],
+                    "token_endpoint_auth_method": "none",
+                    "client_name": "smuggle",
+                }
+            )
+
+    def test_add_oauth_redirect_rejects_control_characters(self):
+        self.plane.set_ai_principal("ctl-ai", enabled=True)
+        self.plane.configure_ai_auth("ctl-ai", "oauth")
+        for uri in self.BAD:
+            with self.assertRaises(ControlPlaneError, msg=repr(uri)):
+                self.plane.add_oauth_redirect("ctl-ai", uri)
+
+    def test_surrounding_whitespace_is_stripped_not_stored(self):
+        self.assertEqual(
+            self.plane._validate_oauth_redirect_uri("  https://a.example/cb \r\n"), "https://a.example/cb"
+        )
+
+    def test_valid_uris_are_unchanged(self):
+        for uri in (
+            "https://chatgpt.com/aip/g/callback",
+            "https://example.com/cb?x=1&y=2",
+            "http://127.0.0.1:8080/callback",
+            "http://[::1]:4242/callback",
+            "cursor://anysphere.cursor-retrieval/oauth/callback",
+        ):
+            self.assertEqual(self.plane._validate_oauth_redirect_uri(uri), uri)
+
+    def test_bridge_location_guard_refuses_header_injection(self):
+        from drlink_mcp_bridge import safe_redirect_location
+
+        self.assertEqual(
+            safe_redirect_location("https://a.example/cb?code=1"), "https://a.example/cb?code=1"
+        )
+        for bad in ("https://a.example/cb\r\nSet-Cookie: x=1", "https://a.example/cb\nX: y", "https://a\x00"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                safe_redirect_location(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

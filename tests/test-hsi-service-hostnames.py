@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""HSI-1/2: per-service FQDN identity is validated and lifecycle-safe."""
+from __future__ import annotations
+
+import os
+import contextlib
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from drlink_control_plane import ControlPlane, ControlPlaneError
+from drlink_v24_bundle import (
+    BundleError, _validate_remote_service_item, apply_v24_plan,
+    build_v24_rollback_bundle, export_configuration_v24, parse_v24_bundle,
+    prepare_v24_plan,
+)
+import drlink_v24_cli as cli
+import drlink_v24 as v24
+import frp_frontend
+import drlink_mcp_tls
+from unittest import mock
+
+OWNER_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+OWNER_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+class HsiServiceHostnames(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-hsi-hostname-")
+        Path(self.tmp, "etc/drlink").mkdir(parents=True, exist_ok=True)
+        Path(self.tmp, "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
+        os.environ["FRP_DEPLOY_TEST_ROOT"] = self.tmp
+        os.environ["DRLINK_CONFIRM"] = "yes"
+        os.environ["DRLINK_SKIP_ACTIVATION"] = "1"
+        self.plane = ControlPlane(self.tmp)
+        self.plane.upsert_client(OWNER_A, label="one", hostname="one")
+        self.plane.upsert_client(OWNER_B, label="two", hostname="two")
+
+    def tearDown(self):
+        self.plane.close()
+        for key in ("FRP_DEPLOY_TEST_ROOT", "DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION"):
+            os.environ.pop(key, None)
+
+    def _service(self, owner, name, **kwargs):
+        options = {"service_type": "https", "target_mode": "self", "target_port": 8443}
+        options.update(kwargs)
+        return self.plane.set_published_service(owner, name, **options)
+
+    def test_hostname_is_idna_normalized_and_keeps_port_mode(self):
+        self._service(OWNER_A, "portal", public_hostname="BÜCHER.Example.")
+        row = self.plane.conn.execute(
+            "SELECT public_hostname, public_port, row_version FROM published_services WHERE name='portal'"
+        ).fetchone()
+        self.assertEqual(row["public_hostname"], "xn--bcher-kva.example")
+        self.assertEqual(row["public_port"], 6000)
+        self.assertEqual(
+            frp_frontend.service_sni_routes_from_db(self.tmp),
+            {"xn--bcher-kva.example": 6000},
+        )
+        shown = self.plane.format_published_service(OWNER_A, "portal")
+        self.assertIn("Public Hostname  : xn--bcher-kva.example", shown)
+        self.assertIn("Public Port      : 6000", shown)
+
+    def test_hostname_is_globally_unique_and_collision_is_atomic(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        before = self.plane.conn.execute(
+            "SELECT id, row_version FROM published_services WHERE name='portal'"
+        ).fetchone()
+        with self.assertRaisesRegex(ControlPlaneError, "already assigned"):
+            self._service(OWNER_B, "portal", public_hostname="PORTAL.EXAMPLE.COM.")
+        after = self.plane.conn.execute(
+            "SELECT id, row_version FROM published_services WHERE name='portal'"
+        ).fetchall()
+        self.assertEqual(len(after), 1)
+        self.assertEqual((after[0]["id"], after[0]["row_version"]), (before["id"], before["row_version"]))
+
+    def test_control_and_reserved_hostnames_are_rejected_before_database_write(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "public_host": "BÜCHER.Example."}))
+        before = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
+        for index, value in enumerate(("XN--BCHER-KVA.EXAMPLE.", "localhost", "api.localhost",
+                                       "api.local", "api.test", "api.invalid", "api.onion")):
+            with self.subTest(value=value):
+                with self.assertRaises(ControlPlaneError):
+                    self._service(OWNER_A, "blocked-" + str(index), public_hostname=value)
+                after = self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0]
+                self.assertEqual(after, before)
+        drlink_mcp_tls.configure_intent(self.plane, hostname="mcp.example.com")
+        with self.assertRaisesRegex(ControlPlaneError, "server control endpoint"):
+            self._service(OWNER_A, "blocked-mcp", public_hostname="MCP.EXAMPLE.COM.")
+        self.assertEqual(
+            self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0], before
+        )
+
+    def test_internal_hostname_supported_and_existing_local_rows_remain_usable(self):
+        self._service(OWNER_A, "private", public_hostname="console.internal")
+        row = self.plane.conn.execute(
+            "SELECT id, row_version FROM published_services WHERE name='private'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self._service(OWNER_A, "legacy")
+        self.plane.conn.execute(
+            "UPDATE published_services SET public_hostname='legacy.local' WHERE name='legacy'"
+        )
+        before = self.plane.conn.execute(
+            "SELECT id, row_version, public_hostname FROM published_services WHERE name='legacy'"
+        ).fetchone()
+        self._service(OWNER_A, "legacy")
+        after = self.plane.conn.execute(
+            "SELECT id, row_version, public_hostname FROM published_services WHERE name='legacy'"
+        ).fetchone()
+        self.assertEqual(tuple(after), tuple(before))
+        self.assertEqual(self.plane.conn.execute(
+            "SELECT COUNT(*) FROM published_services WHERE public_hostname='legacy.local'"
+        ).fetchone()[0], 1)
+
+    def test_legacy_invalid_hostname_is_preserved_until_replaced(self):
+        for index, legacy in enumerate(("localhost", "localhost.", "foo")):
+            name = "legacy-invalid-" + str(index)
+            self._service(OWNER_A, name)
+            self.plane.conn.execute(
+                "UPDATE published_services SET public_hostname=? WHERE name=?",
+                (legacy, name),
+            )
+            before = self.plane.conn.execute(
+                "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                (name,),
+            ).fetchone()
+
+            with self.subTest(legacy=legacy, operation="unchanged"):
+                self._service(OWNER_A, name)
+                current = self.plane.conn.execute(
+                    "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                    (name,),
+                ).fetchone()
+                self.assertEqual(tuple(current), tuple(before))
+            with self.subTest(legacy=legacy, operation="same-value"):
+                self._service(OWNER_A, name, public_hostname=legacy)
+            with self.subTest(legacy=legacy, operation="non-host-field"):
+                self._service(OWNER_A, name, target_port=9443)
+                current = self.plane.conn.execute(
+                    "SELECT row_version, public_hostname, target_port FROM published_services WHERE name=?",
+                    (name,),
+                ).fetchone()
+                self.assertEqual(current[1], legacy)
+                self.assertEqual(current[2], 9443)
+            with self.subTest(legacy=legacy, operation="valid-replacement"):
+                replacement = "replacement-%s.example.com" % index
+                self._service(OWNER_A, name, public_hostname=replacement)
+                current = self.plane.conn.execute(
+                    "SELECT public_hostname FROM published_services WHERE name=?", (name,)
+                ).fetchone()
+                self.assertEqual(current[0], replacement)
+
+    def test_agent_bundle_can_replay_legacy_local_row_but_new_local_is_denied(self):
+        v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
+        for index, legacy in enumerate(("legacy.local", "localhost", "localhost.", "foo")):
+            name = "legacy-%d" % index
+            self.plane.conn.execute(
+                "INSERT INTO agent_remote_services(name,destination,service_object,enabled,public_hostname,updated_at) "
+                "VALUES(?, 'this-host','ssh',1,?,'2026-01-01T00:00:00Z')",
+                (name, legacy),
+            )
+            saved = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: %s
+      destination: this-host
+      service: ssh
+      enabled: true
+      publicHostname: %s
+""" % (name, legacy)
+            plan = prepare_v24_plan(self.plane, saved, role="agent")
+            self.assertTrue(plan.no_change)
+        new = saved.replace("name: legacy-3", "name: fresh").replace("publicHostname: foo", "publicHostname: localhost")
+        with self.assertRaisesRegex(BundleError, "fully qualified DNS name"):
+            prepare_v24_plan(self.plane, new, role="agent")
+
+    def test_upgrade_hostname_preflight_is_read_only_and_reports_legacy_rows(self):
+        db = Path(self.tmp, "legacy.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE published_services (public_hostname TEXT)")
+        conn.execute("INSERT INTO published_services VALUES ('api.local')")
+        conn.execute("INSERT INTO published_services VALUES ('localhost')")
+        conn.execute("INSERT INTO published_services VALUES ('service.example')")
+        conn.commit()
+        conn.close()
+        before = db.stat().st_mtime_ns
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/frp_hostname_preflight.py"), "--db", str(db)],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn("WARNING legacy_local_rows=2", result.stdout)
+        self.assertIn("rows preserved", result.stdout)
+        self.assertEqual(db.stat().st_mtime_ns, before)
+
+    def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        args = {
+            "public_host": "control.example.test",
+            "frontend_port": 443,
+            "allocator_listen_port": 6099,
+            "control_listen_port": 7000,
+            "ca_cert": "/etc/drlink/pki/ca.crt",
+            "server_cert": "/etc/drlink/pki/server.crt",
+            "server_key": "/etc/drlink/pki/server.key",
+        }
+        port_mode = frp_frontend.render_nginx_conf(**args)
+        self.assertIn("listen 443 ssl;", port_mode)
+        self.assertNotIn("ssl_preread on;", port_mode)
+        self.assertNotIn("proxy_protocol", port_mode)
+        shared = frp_frontend.render_nginx_conf(
+            **args,
+            service_sni_routes={"alpha.example.test": 6013, "beta.example.test": 6015},
+            stream_module_path=str(module),
+        )
+        self.assertIn("load_module %s;" % module, shared)
+        self.assertIn('listen 443;', shared)
+        self.assertIn('default "";', shared)
+        self.assertIn("alpha.example.test 127.0.0.1:6013;", shared)
+        self.assertIn("beta.example.test 127.0.0.1:6015;", shared)
+        self.assertIn("control.example.test 127.0.0.1:6443;", shared)
+        self.assertIn("listen 127.0.0.1:6443 ssl;", shared)
+        self.assertIn("ssl_preread on;", shared)
+        self.assertIn("if ($host != $ssl_server_name)", shared)
+        self.assertNotIn("proxy_protocol", shared)
+        self.assertIn("proxy_timeout 3600s;", shared)
+        configured = frp_frontend.render_nginx_conf(
+            **args,
+            service_sni_routes={"alpha.example.test": 6013},
+            stream_module_path=str(module),
+            service_idle_timeout_seconds=7200,
+        )
+        self.assertIn("proxy_timeout 7200s;", configured)
+
+    def test_shared443_idle_timeout_has_a_bounded_optional_config(self):
+        self.assertEqual(frp_frontend.remote_service_idle_timeout_seconds({}), 3600)
+        self.assertEqual(
+            frp_frontend.remote_service_idle_timeout_seconds(
+                {"remote_service_idle_timeout_seconds": 60}
+            ),
+            60,
+        )
+        self.assertEqual(
+            frp_frontend.remote_service_idle_timeout_seconds(
+                {"remote_service_idle_timeout_seconds": 86400}
+            ),
+            86400,
+        )
+        for value in (True, "3600", 0, 59, 86401):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be an integer"):
+                frp_frontend.remote_service_idle_timeout_seconds(
+                    {"remote_service_idle_timeout_seconds": value}
+                )
+
+    def test_shared443_idle_timeout_is_shared_by_control_and_service_stream_routes(self):
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        rendered = frp_frontend.render_nginx_conf(
+            public_host="control.example.test",
+            frontend_port=443,
+            allocator_listen_port=6099,
+            control_listen_port=7000,
+            ca_cert="/etc/drlink/pki/ca.crt",
+            server_cert="/etc/drlink/pki/server.crt",
+            server_key="/etc/drlink/pki/server.key",
+            service_sni_routes={"alpha.example.test": 6013},
+            stream_module_path=str(module),
+            service_idle_timeout_seconds=60,
+        )
+        stream = rendered.split("stream {", 1)[1]
+        self.assertIn("alpha.example.test 127.0.0.1:6013;", stream)
+        self.assertIn("control.example.test 127.0.0.1:6443;", stream)
+        # One proxy_timeout applies to every upstream in this shared TCP stream,
+        # including the Control TLS frontend and passthrough service routes.
+        self.assertEqual(stream.count("proxy_timeout 60s;"), 1)
+
+    def test_frontend_refresh_uses_configured_service_idle_timeout(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({
+            "role": "server", "public_host": "control.example.com",
+            "deployment_mode": "single443", "remote_service_sni_enabled": True,
+            "remote_service_idle_timeout_seconds": 7200,
+        }))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("prior frontend")
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        with mock.patch.object(frp_frontend, "find_stream_module_path", return_value=str(module)), \
+                mock.patch.object(drlink_mcp_tls.shutil, "which", return_value="/usr/sbin/nginx"), \
+                mock.patch.object(drlink_mcp_tls.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            drlink_mcp_tls.refresh_frontend_config(self.tmp)
+        generated = Path(self.tmp, "etc/drlink/frontend.conf").read_text()
+        self.assertIn("proxy_timeout 7200s;", generated)
+
+    def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
+        args = {
+            "public_host": "control.example.test",
+            "frontend_port": 443,
+            "allocator_listen_port": 6099,
+            "control_listen_port": 7000,
+            "ca_cert": "/etc/drlink/pki/ca.crt",
+            "server_cert": "/etc/drlink/pki/server.crt",
+            "server_key": "/etc/drlink/pki/server.key",
+        }
+        with self.assertRaisesRegex(ValueError, "stream module is unavailable"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"alpha.example.test": 6013},
+                stream_module_path=str(Path(self.tmp, "missing.so")),
+            )
+        module = Path(self.tmp, "ngx_stream_module.so")
+        module.write_bytes(b"test module path sentinel")
+        with self.assertRaisesRegex(ValueError, "conflicts with a control hostname"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"CONTROL.example.test": 6013},
+                stream_module_path=str(module),
+            )
+        with self.assertRaisesRegex(ValueError, "duplicated"):
+            frp_frontend.render_nginx_conf(
+                **args,
+                service_sni_routes={"alpha.example.test": 6013, "ALPHA.example.test": 6014},
+                stream_module_path=str(module),
+            )
+        with self.assertRaisesRegex(ValueError, "requires a DNS control hostname"):
+            frp_frontend.render_nginx_conf(
+                **{**args, "public_host": "192.0.2.10"},
+                service_sni_routes={"alpha.example.test": 6013},
+                stream_module_path=str(module),
+            )
+
+    def test_shared443_sni_is_disabled_without_explicit_server_opt_in(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443"}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        refresh.assert_not_called()
+
+    def test_shared443_sni_route_refresh_runs_after_committed_hostname_edit(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        refresh.assert_called_once_with(self.tmp)
+
+    def test_shared443_sni_routes_refresh_once_after_outer_batch_commit(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+            with self.plane.batch():
+                self._service(OWNER_A, "portal", public_hostname="portal-a.example.com")
+                self._service(OWNER_B, "portal", public_hostname="portal-b.example.com")
+                refresh.assert_not_called()
+            refresh.assert_called_once_with(self.tmp)
+            self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_invalid_hostnames_are_rejected_without_mutation(self):
+        for value in ("*.example.com", "example.com:443", "127.0.0.1", "a..example.com", "-bad.example.com"):
+            with self.subTest(value=value):
+                with self.assertRaises(ControlPlaneError):
+                    self._service(OWNER_A, "portal", public_hostname=value)
+                self.assertIsNone(self.plane.conn.execute(
+                    "SELECT 1 FROM published_services WHERE name='portal'"
+                ).fetchone())
+
+    def test_hostname_update_and_clear_are_audited_lifecycle_mutations(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        first = self.plane.conn.execute(
+            "SELECT id, row_version FROM published_services WHERE name='portal'"
+        ).fetchone()
+        self._service(OWNER_A, "portal", public_hostname="new.example.com")
+        changed = self.plane.conn.execute(
+            "SELECT id, row_version, public_hostname FROM published_services WHERE name='portal'"
+        ).fetchone()
+        self.assertEqual(changed["id"], first["id"])
+        self.assertEqual(changed["row_version"], first["row_version"] + 1)
+        self.assertEqual(changed["public_hostname"], "new.example.com")
+        self._service(OWNER_A, "portal", public_hostname="")
+        cleared = self.plane.conn.execute(
+            "SELECT public_hostname, public_port FROM published_services WHERE name='portal'"
+        ).fetchone()
+        self.assertIsNone(cleared["public_hostname"])
+        self.assertEqual(cleared["public_port"], 6000)
+
+    def test_agent_bundle_hostname_validation_is_state_aware(self):
+        document = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: PORTAL.Example.com.
+"""
+        parsed = parse_v24_bundle(document)
+        remote_service = _validate_remote_service_item(parsed["body"]["remoteServices"][0])
+        self.assertEqual(remote_service["publicHostname"], "PORTAL.Example.com.")
+        from frp_hostname import normalize_public_hostname_change
+        self.assertEqual(
+            normalize_public_hostname_change(None, remote_service["publicHostname"]),
+            "portal.example.com",
+        )
+        with self.assertRaisesRegex(ValueError, "public hostname"):
+            normalize_public_hostname_change(None, "*.example.com")
+
+    def test_agent_one_shot_command_forwards_hostname(self):
+        view = {
+            "name": "portal", "destination": "this-host", "service": "https",
+            "public_hostname": "portal.example.com", "status": "DEGRADED",
+            "endpoint": "Pending allocation", "reason": "", "connection": None,
+        }
+        with mock.patch.object(cli, "_require_agent"), \
+             mock.patch.object(v24, "detect_server_reachable", return_value=False), \
+             mock.patch.object(v24, "set_remote_service_agent", return_value={"view": view}) as setter:
+            code = cli.handle_set(self.plane, [
+                "remote-service", "portal", "destination", "this-host", "service", "https",
+                "hostname", "portal.example.com", "enabled",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(setter.call_args.kwargs["public_hostname"], "portal.example.com")
+        with mock.patch.object(cli, "_require_agent"), \
+             mock.patch.object(v24, "detect_server_reachable", return_value=False), \
+             mock.patch.object(v24, "set_remote_service_agent", return_value={"view": view}) as setter:
+            cli.handle_set(self.plane, [
+                "remote-service", "portal", "destination", "this-host", "service", "https",
+                "hostname", "none", "enabled",
+            ])
+        self.assertEqual(setter.call_args.kwargs["public_hostname"], "")
+
+    def test_managed_host_one_shot_command_queues_hostname_and_clear(self):
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:
+            self.assertEqual(cli.handle_set(self.plane, [
+                "managed-host", OWNER_A, "remote-service", "portal", "destination", "this-host",
+                "service", "https", "enabled", "hostname", "portal.example.com",
+            ]), 0)
+        self.assertEqual(queue.call_args.kwargs["public_hostname"], "portal.example.com")
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:
+            self.assertEqual(cli.handle_set(self.plane, [
+                "managed-host", OWNER_A, "remote-service", "portal", "hostname", "none",
+            ]), 0)
+        self.assertEqual(queue.call_args.kwargs["public_hostname"], "")
+
+    def test_agent_show_surfaces_hostname_in_list_and_detail(self):
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','portal.example.com',NULL,"
+            "'portal.example.com',1,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_agent"), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["remote-services"]), 0)
+        self.assertIn("portal.example.com", output.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_agent"), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["remote-service", "portal"]), 0)
+        self.assertIn("Hostname: portal.example.com", output.getvalue())
+
+    def test_server_managed_host_inventory_surfaces_public_hostname(self):
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
+        output = io.StringIO()
+        with mock.patch.object(cli, "_require_server"), \
+             mock.patch.object(cli, "_public_endpoint_host", return_value="public.example.com"), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_show(self.plane, ["managed-host", OWNER_A, "remote-services"]), 0)
+        self.assertIn("HOSTNAME", output.getvalue())
+        self.assertIn("portal.example.com", output.getvalue())
+
+    def test_bundle_diff_does_not_ignore_hostname_change(self):
+        self.plane.conn.execute(
+            "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+            ("service-object", "https", '{"name":"https","type":"tcp","port":443}', "now"),
+        )
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','old.example.com',6000,"
+            "'old.example.com',0,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        bundle = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: new.example.com
+"""
+        plan = prepare_v24_plan(self.plane, bundle, role="agent")
+        self.assertEqual([change["op"] for change in plan.changes], ["SET"])
+        self.assertFalse(plan.no_change)
+        omitted = bundle.replace("      publicHostname: new.example.com\n", "")
+        preserved = prepare_v24_plan(self.plane, omitted, role="agent")
+        self.assertEqual([change["op"] for change in preserved.changes], ["NO_CHANGE"])
+
+    def test_agent_rollback_restores_hostname_and_removes_later_service(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.unlink()
+        Path(self.tmp, "etc/frp").mkdir(parents=True, exist_ok=True)
+        Path(self.tmp, "etc/frp/client-state.json").write_text("{}\n")
+        v24.set_service_object(self.plane, "https", type="tcp", port=443)
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services"
+            "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "public_hostname,pending_allocation,delete_pending,pool_class,reason,updated_at) "
+            "VALUES('portal','this-host','https',1,'DEGRADED','old.example.com',NULL,"
+            "'localhost',1,0,'normal','','now')"
+        )
+        self.plane.commit_if_autonomous()
+        target = export_configuration_v24(self.plane)
+
+        changed = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: new.example.com
+    - name: later
+      destination: another-host
+      service: https
+      enabled: true
+      publicHostname: later.example.com
+"""
+        apply_v24_plan(self.plane, prepare_v24_plan(self.plane, changed, role="agent"), confirm=True)
+        rollback = build_v24_rollback_bundle(self.plane, target)
+        plan = prepare_v24_plan(
+            self.plane, rollback, role="agent", allow_legacy_hostname_restore=True
+        )
+        self.assertEqual(
+            {(change["op"], change["name"]) for change in plan.changes},
+            {("SET", "portal"), ("DELETE", "later")},
+        )
+        apply_v24_plan(self.plane, plan, confirm=True)
+        rows = self.plane.conn.execute(
+            "SELECT name, public_hostname FROM agent_remote_services "
+            "WHERE delete_pending = 0 ORDER BY name"
+        ).fetchall()
+        self.assertEqual([(row["name"], row["public_hostname"]) for row in rows],
+                         [("portal", "localhost")])
+
+
+if __name__ == "__main__":
+    unittest.main()

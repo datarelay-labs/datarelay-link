@@ -525,18 +525,17 @@ run_json "$BAD" "$WORKDIR/bad.json" || rc=$?
 pass "FAIL_CORRUPT_CLIENT_STATE"
 
 # ---------------------------------------------------------------------------
-# Dual role
+# Conflicting installed-role identities
 # ---------------------------------------------------------------------------
-BOTH="$WORKDIR/both"
-write_server_healthy "$BOTH"
-write_client_healthy "$BOTH"
+CONFLICT="$WORKDIR/conflict"
+write_server_healthy "$CONFLICT"
+write_client_healthy "$CONFLICT"
 rc=0
-run_json "$BOTH" "$WORKDIR/both.json" || rc=$?
-[[ "$rc" -eq 0 ]] || { cat "$WORKDIR/both.json"; fail "dual exit $rc"; }
-[[ "$(json_get "$WORKDIR/both.json" role)" == "dual" ]] || fail "dual role $(json_get "$WORKDIR/both.json" role)"
-[[ "$(check_status "$WORKDIR/both.json" server_token)" == "PASS" ]] || fail "dual server token"
-[[ "$(check_status "$WORKDIR/both.json" client_state)" == "PASS" ]] || fail "dual client state"
-pass "DUAL_ROLE"
+run_json "$CONFLICT" "$WORKDIR/conflict.json" || rc=$?
+[[ "$rc" -eq 1 ]] || { cat "$WORKDIR/conflict.json"; fail "conflicting role exit $rc"; }
+[[ "$(json_get "$WORKDIR/conflict.json" role)" == "conflict" ]] || fail "conflict role $(json_get "$WORKDIR/conflict.json" role)"
+[[ "$(json_get "$WORKDIR/conflict.json" overall)" == "FAIL" ]] || fail "conflict overall"
+pass "CONFLICTING_ROLE"
 
 # Authoritative Agent state must beat stale server binaries and units.
 STALE="$WORKDIR/stale-agent"
@@ -817,6 +816,19 @@ run_json "$LOCK" "$WORKDIR/lock.json" || true
 [[ "$(check_status "$WORKDIR/lock.json" stale_lock)" == "WARN" ]] || fail "stale lock WARN"
 [[ -d "$LOCK/etc/frp/client-manage.lock" ]] || fail "doctor removed lock"
 pass "STALE_LOCK"
+
+# The flock lock file is a persistent inode: unheld is no lock at all, held is INFO.
+LOCK2="$WORKDIR/flock-file-lock"
+cp -a "$CL" "$LOCK2"
+: >"$LOCK2/etc/frp/client-manage.lock"
+run_json "$LOCK2" "$WORKDIR/lock-file-free.json" || true
+[[ "$(check_status "$WORKDIR/lock-file-free.json" stale_lock)" == "PASS" ]] || fail "unheld persistent lock file must not be stale"
+exec {DOCTOR_LOCKFD}>>"$LOCK2/etc/frp/client-manage.lock"
+flock -n "$DOCTOR_LOCKFD"
+run_json "$LOCK2" "$WORKDIR/lock-file-held.json" || true
+exec {DOCTOR_LOCKFD}>&-
+[[ "$(check_status "$WORKDIR/lock-file-held.json" stale_lock)" == "INFO" ]] || fail "held persistent lock file must be reported as held"
+pass "PERSISTENT_LOCK_FILE"
 
 # Backup retention
 BAK="$WORKDIR/backups"

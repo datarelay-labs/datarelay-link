@@ -245,12 +245,62 @@ frp_github_raw_url() {
     "$(frp_release_git_ref)" "$rel"
 }
 
+frp_package_base_url() {
+  # Optional owner-authorized R2 TEST namespace. This cannot select a mutable
+  # object or silently replace the stable/GitHub source configuration.
+  local base="${FRP_PACKAGE_BASE_URL:-}"
+  [[ -n "$base" ]] || return 1
+  python3 - "$base" <<'PY' || return 1
+import re
+import os
+import sys
+from urllib.parse import urlsplit
+
+try:
+    parsed = urlsplit(sys.argv[1])
+    port = parsed.port
+except ValueError:
+    raise SystemExit(1)
+parts = [part for part in parsed.path.split("/") if part]
+if (
+    parsed.scheme != "https"
+    or parsed.hostname != "download.datarelay.run"
+    or parsed.username is not None
+    or parsed.password is not None
+    or port is not None
+    or parsed.query
+    or parsed.fragment
+    or len(parts) != 4
+    or parts[:2] != ["test", "pr-339"]
+    or not re.fullmatch(r"[0-9a-f]{40}", parts[2])
+    or not re.fullmatch(r"[1-9][0-9]*", parts[3])
+):
+    raise SystemExit(1)
+if re.fullmatch(r"[0-9a-fA-F]{40}", os.environ.get("FRP_EXPECTED_SOURCE_REF", "")) \
+        and parts[2] != os.environ["FRP_EXPECTED_SOURCE_REF"].lower():
+    raise SystemExit(1)
+PY
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  [[ -n "$base" ]] || return 1
+  printf '%s' "$base"
+}
+
+frp_package_artifact_url() {
+  local rel="${1#/}" base=""
+  if [[ -n "${FRP_PACKAGE_BASE_URL:-}" ]]; then
+    base="$(frp_package_base_url)" || return 1
+    printf '%s/%s' "$base" "$rel"
+    return 0
+  fi
+  frp_github_raw_url "$rel"
+}
+
 frp_default_client_installer_url() {
-  frp_github_raw_url dist/bootstrap-client.sh
+  frp_package_artifact_url dist/bootstrap-client.sh
 }
 
 frp_default_windows_client_installer_url() {
-  frp_github_raw_url dist/bootstrap-client.ps1
+  frp_package_artifact_url dist/bootstrap-client.ps1
 }
 
 frp_qualified_artifacts_py() {
@@ -298,11 +348,11 @@ frp_is_public_frp_download_url() {
 }
 
 frp_default_client_update_url() {
-  frp_github_raw_url dist/bootstrap-client.sh
+  frp_package_artifact_url dist/bootstrap-client.sh
 }
 
 frp_default_client_update_metadata_url() {
-  frp_github_raw_url SHA256SUMS
+  frp_package_artifact_url SHA256SUMS
 }
 
 frp_default_server_project_update_url() {
@@ -412,6 +462,25 @@ frp_git_head_source_ref() {
   return 1
 }
 
+frp_archive_stamp_source_ref() {
+  # Exact commit recorded by `git archive` (export-subst) in SOURCE_STAMP.
+  # A .git-less candidate cannot ask git, and its release-manifest names the
+  # qualified content parent, so this stamp is the only self-identifying signal.
+  # An unexpanded template (plain checkout) is not a SHA and is ignored.
+  local source="${1:-}" line="" ref=""
+  [[ -n "$source" && -f "${source}/SOURCE_STAMP" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      SOURCE_HEAD=*) ref="${line#SOURCE_HEAD=}"; break ;;
+    esac
+  done <"${source}/SOURCE_STAMP"
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  return 1
+}
+
 frp_infer_expected_source_ref_from_git_source() {
   # Local --source / worktree installs: prefer exact HEAD SHA over a premature
   # release-line tag so Zero-Touch URLs remain fetchable before the tag exists.
@@ -432,7 +501,10 @@ frp_infer_expected_source_ref_from_git_source() {
       return 0
     fi
   fi
-  if ref="$(frp_git_head_source_ref "$source")"; then
+  # Precedence: explicit env (above) > live git HEAD > archive stamp. The
+  # release-manifest is consulted later and only fills what is still unset.
+  if ref="$(frp_git_head_source_ref "$source")" \
+    || ref="$(frp_archive_stamp_source_ref "$source")"; then
     FRP_EXPECTED_SOURCE_REF="$ref"
     export FRP_EXPECTED_SOURCE_REF
     FRP_EXPECTED_SOURCE_HEAD="$ref"
@@ -1019,45 +1091,12 @@ frp_migrate_legacy_systemd_units() {
   local pair old new
   for pair in \
     "frps:drlink-server" \
-    "frpc:drlink-client" \
     "frp-port-allocator:drlink-allocator" \
     "frp-access-plugin:drlink-access" \
     "frp-egress-gateway:drlink-egress" \
     "frp-frontend:drlink-frontend"; do
     old="${pair%%:*}"
     new="${pair##*:}"
-    # Dual-role upgrade: server packages do not ship drlink-client.service, so an
-    # existing frpc.service would otherwise remain as a legacy unit forever.
-    if [[ "$old" == "frpc" && -f "${unitdir}/frpc.service" && ! -f "${unitdir}/drlink-client.service" ]]; then
-      if frp_legacy_client_unit_is_product_owned "${unitdir}/frpc.service"; then
-        local client_state
-        if [[ -n "$root" ]]; then
-          client_state="${root}/etc/frp/client-state.json"
-        else
-          client_state=/etc/frp/client-state.json
-        fi
-        if [[ -f "$client_state" ]]; then
-          local unit_src=""
-          for cand in \
-            "${FRP_SERVER_SOURCE:-}/client/drlink-client.service" \
-            "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/client/drlink-client.service" \
-            "/tmp/drlink-src/client/drlink-client.service"; do
-            if [[ -n "$cand" && -f "$cand" ]]; then
-              unit_src="$cand"
-              break
-            fi
-          done
-          if [[ -n "$unit_src" ]]; then
-            cp -a "$unit_src" "${unitdir}/drlink-client.service"
-          else
-            # Fallback: rewrite Description/name on the existing unit file.
-            sed 's/^Description=.*/Description=Data Relay Link Agent/' \
-              "${unitdir}/frpc.service" >"${unitdir}/drlink-client.service"
-          fi
-          chmod 0644 "${unitdir}/drlink-client.service" 2>/dev/null || true
-        fi
-      fi
-    fi
     if [[ -f "${unitdir}/${new}.service" && -f "${unitdir}/${old}.service" ]]; then
       if [[ "$old" == "frpc" ]] && ! frp_legacy_client_unit_is_product_owned "${unitdir}/frpc.service"; then
         echo "WARNING: leaving non-product frpc.service in place at ${unitdir}/frpc.service" >&2
@@ -1852,7 +1891,7 @@ frp_prefer_newer_python() {
 
 frp_required_commands() {
   local role="${FRP_DEPENDENCY_ROLE:-client}"
-  printf '%s\n' curl openssl python3 tar sha256sum timeout hostname install
+  printf '%s\n' curl openssl python3 tar sha256sum timeout hostname install flock
   if [[ "$role" == server ]]; then
     printf '%s\n' ss
   fi
@@ -1891,6 +1930,7 @@ frp_package_for_command() {
     tar) printf 'tar' ;;
     sha256sum|timeout|install) printf 'coreutils' ;;
     hostname) printf 'hostname' ;;
+    flock) printf 'util-linux' ;;
     ss|ip)
       if [[ "$pm" == apt ]]; then
         printf 'iproute2'
@@ -2658,7 +2698,7 @@ PY
 }
 
 frp_txn_marker_path() {
-  # Role-specific transaction markers prevent dual-role collision.
+  # Per-role markers keep each recovery path explicit; legacy state is never guessed.
   # Optional arg / FRP_TXN_ROLE: server | client
   # Legacy shared update-pending.json is adopted explicitly; never guessed.
   local role="${1:-${FRP_TXN_ROLE:-}}"
@@ -2864,38 +2904,168 @@ frp_role_fs() {
   fi
 }
 
+frp_host_role_state_markers_present() {
+  local marker path
+  # Mirror the doctor's role markers and treat any product-owned root as
+  # state. When no compatible Python exists, only a marker-free host can be
+  # classified as uninstalled; ambiguous state remains fail-closed.
+  for marker in \
+    /etc/drlink /etc/frp /var/lib/drlink /usr/local/lib/drlink \
+    /etc/systemd/system/drlink-server.service \
+    /etc/systemd/system/drlink-allocator.service \
+    /etc/systemd/system/drlink-client.service \
+    /etc/frp/server_token /var/lib/drlink/registry.json \
+    /var/lib/drlink/drlink.db /etc/frp/frps.toml \
+    /usr/local/bin/frps /usr/local/lib/drlink/frp-create-client \
+    /usr/local/sbin/frp-create-client /usr/local/lib/drlink/frp-port-allocator.py \
+    /etc/drlink/pki/ca.crt /etc/frp/client-state.json \
+    /etc/frp/frpc.toml /etc/frp/client-identity.key \
+    /usr/local/bin/frpc /usr/local/bin/frp-client /etc/drlink/allocator-ca.crt; do
+    path="$(frp_role_fs "$marker")"
+    if [[ -e "$path" || -L "$path" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 frp_detect_host_role() {
-  local server_signals=0 client_signals=0
-  local has_server_config=0 has_client_state=0
-  FRP_HOST_ROLE=absent
-  [[ -f "$(frp_role_fs /etc/drlink/config.json)" ]] && { has_server_config=1; server_signals=$((server_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/server_token)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$(frp_role_fs /var/lib/drlink/registry.json)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$(frp_role_fs /etc/frp/frps.toml)" ]] && server_signals=$((server_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/bin/frps)" ]] && server_signals=$((server_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/lib/drlink/frp-create-client)" || -x "$(frp_role_fs /usr/local/sbin/frp-create-client)" ]] && server_signals=$((server_signals + 1))
-  [[ -f "$(frp_role_fs /etc/frp/client-state.json)" ]] && { has_client_state=1; client_signals=$((client_signals + 1)); }
-  [[ -f "$(frp_role_fs /etc/frp/frpc.toml)" ]] && client_signals=$((client_signals + 1))
-  [[ -f "$(frp_role_fs /etc/frp/client-identity.key)" ]] && client_signals=$((client_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/bin/frpc)" ]] && client_signals=$((client_signals + 1))
-  [[ -x "$(frp_role_fs /usr/local/bin/frp-client)" ]] && client_signals=$((client_signals + 1))
-  if (( server_signals >= 2 && client_signals >= 2 )); then
-    FRP_HOST_ROLE=both
-  elif (( server_signals >= 2 )); then
-    FRP_HOST_ROLE=server
-  elif (( client_signals >= 2 )); then
-    FRP_HOST_ROLE=client
-  elif [[ "$has_server_config" == "1" ]]; then
-    FRP_HOST_ROLE=server
-  elif [[ "$has_client_state" == "1" ]]; then
-    FRP_HOST_ROLE=client
-  elif (( server_signals == 1 )); then
-    FRP_HOST_ROLE=partial-server
-  elif (( client_signals == 1 )); then
-    FRP_HOST_ROLE=partial-client
-  else
-    FRP_HOST_ROLE=absent
+  local here doctor root detected
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  doctor="${here}/frp_doctor.py"
+  [[ -f "$doctor" ]] || doctor=/usr/local/lib/drlink/frp_doctor.py
+  root="${FRP_ROLE_TEST_ROOT:-${FRP_SERVER_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}}}"
+  FRP_HOST_ROLE=unknown
+  [[ -f "$doctor" ]] || return 0
+  if declare -F frp_select_compatible_python >/dev/null 2>&1; then
+    if ! frp_select_compatible_python; then
+      if ! frp_host_role_state_markers_present; then
+        FRP_HOST_ROLE=uninstalled
+      fi
+      return 0
+    fi
   fi
+  detected="$(python3 - "$doctor" "$root" <<'PY' 2>/dev/null || true
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from frp_doctor import Paths, detect_role
+print(detect_role(Paths(sys.argv[2]))['role'])
+PY
+  )"
+  case "$detected" in
+    server|client|partial_server|partial_client|conflict|unknown|uninstalled)
+      FRP_HOST_ROLE="$detected"
+      ;;
+    *) FRP_HOST_ROLE=unknown ;;
+  esac
+}
+
+frp_host_role_lock_path() {
+  if [[ -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
+    printf '%s' "$DRLINK_HOST_ROLE_LOCK_FILE"
+  elif frp_is_darwin; then
+    printf '%s' '/var/run/drlink-host-role-install.lock'
+  else
+    printf '%s' '/run/drlink-host-role-install.lock'
+  fi
+}
+
+frp_acquire_host_role_directory_lock() {
+  local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
+  if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then
+    echo "ERROR: unsafe host role installation lock path." >&2
+    return 1
+  fi
+  if [[ -d "$lock_dir" ]]; then
+    local pid
+    pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+    return 1
+  fi
+  if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
+    echo "ERROR: another Server or Agent installation/update is already running." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$$" >"$lock_dir/pid"; then
+    rmdir "$lock_dir" 2>/dev/null || true
+    return 1
+  fi
+  chmod 600 "$lock_dir/pid" 2>/dev/null || true
+  return 0
+}
+
+frp_release_host_role_directory_lock() {
+  local lock_dir="${1:-$(frp_host_role_lock_path)}.dir" owner
+  [[ -d "$lock_dir" && ! -L "$lock_dir" ]] || return 0
+  owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+  if [[ "$owner" == "$$" ]]; then
+    rm -f "$lock_dir/pid"
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
+}
+
+frp_run_with_host_role_directory_lock() {
+  # The lock path and child pid live in globals on purpose: when a TERM/INT/HUP
+  # trap calls `exit` inside this function, bash 5.1 and older unwind the
+  # function's local variables BEFORE the EXIT trap runs, so locals would be
+  # empty there and the child would be left running with its lock never
+  # released (observed on Ubuntu 22.04, Rocky/Alma 8-9 and Amazon Linux).
+  local rc
+  _FRP_ROLE_LOCK_PATH="${1:-$(frp_host_role_lock_path)}"
+  _FRP_ROLE_LOCK_CHILD=""
+  shift || true
+  [[ $# -gt 0 ]] || return 2
+  frp_acquire_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH" || return 75
+  _frp_host_role_directory_lock_cleanup() {
+    local cleanup_rc=$?
+    trap - EXIT
+    if [[ -n "${_FRP_ROLE_LOCK_CHILD:-}" ]]; then
+      kill -TERM "$_FRP_ROLE_LOCK_CHILD" 2>/dev/null || true
+      wait "$_FRP_ROLE_LOCK_CHILD" 2>/dev/null || true
+    fi
+    frp_release_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH"
+    return "$cleanup_rc"
+  }
+  trap '_frp_host_role_directory_lock_cleanup' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  "$@" &
+  _FRP_ROLE_LOCK_CHILD=$!
+  if wait "$_FRP_ROLE_LOCK_CHILD"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  _FRP_ROLE_LOCK_CHILD=""
+  trap - EXIT TERM INT HUP
+  frp_release_host_role_directory_lock "$_FRP_ROLE_LOCK_PATH"
+  return "$rc"
+}
+
+frp_require_single_host_role() {
+  local expected="${1:-}"
+  case "$expected" in
+    server|client) ;;
+    *) echo "ERROR: installation role must be server or client" >&2; return 2 ;;
+  esac
+  frp_detect_host_role || return 1
+  case "$FRP_HOST_ROLE" in
+    uninstalled) return 0 ;;
+    server|partial_server)
+      [[ "$expected" == server ]] && return 0
+      ;;
+    client|partial_client)
+      [[ "$expected" == client ]] && return 0
+      ;;
+  esac
+  if [[ "$FRP_HOST_ROLE" == conflict ]]; then
+    echo "ERROR: Server and Agent installation state conflicts; refusing role changes before any mutation." >&2
+  else
+    echo "ERROR: existing ${FRP_HOST_ROLE} state conflicts with requested ${expected} role; refusing before any mutation." >&2
+  fi
+  return 1
 }
 
 # Load platform helpers after the common primitives they use are defined.

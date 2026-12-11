@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# E2E-001 regression: product-owned frpc.service must retire to a single
-# canonical drlink-client.service supervisor; unrelated admin units survive.
+# Product-owned legacy Agent units retire to the canonical supervisor;
+# unrelated administrator units survive.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -79,19 +79,7 @@ write_admin_unit "$PROD"
 frp_legacy_client_unit_is_product_owned "$PROD" && fail "admin unit incorrectly owned"
 pass "OWNERSHIP_FINGERPRINTS"
 
-# State A — old-only: frpc.service exists, drlink-client absent
-A="$WORK/state-a"
-mkdir -p "$A/etc/systemd/system" "$A/etc/frp" "$A/usr/local/bin"
-write_product_legacy_unit "$A/etc/systemd/system/frpc.service"
-printf '{}\n' >"$A/etc/frp/client-state.json"
-printf '#!/bin/bash\necho ok\n' >"$A/usr/local/bin/drlink"
-chmod 0755 "$A/usr/local/bin/drlink"
-FRP_SERVER_SOURCE="$ROOT" FRP_CLIENT_TEST_ROOT="$A" frp_migrate_legacy_systemd_units || fail "state A migrate"
-[[ -f "$A/etc/systemd/system/drlink-client.service" ]] || fail "state A canonical missing"
-[[ ! -f "$A/etc/systemd/system/frpc.service" ]] || fail "state A legacy remains"
-pass "STATE_A_OLD_ONLY"
-
-# State B — both units installed; retire leaves canonical
+# Both units installed; retire leaves canonical
 B="$WORK/state-b"
 mkdir -p "$B/etc/systemd/system"
 write_product_legacy_unit "$B/etc/systemd/system/frpc.service"
@@ -99,7 +87,7 @@ write_canonical_unit "$B/etc/systemd/system/drlink-client.service"
 FRP_CLIENT_TEST_ROOT="$B" frp_retire_legacy_client_unit || fail "state B retire"
 [[ -f "$B/etc/systemd/system/drlink-client.service" ]] || fail "state B canonical missing"
 [[ ! -f "$B/etc/systemd/system/frpc.service" ]] || fail "state B legacy remains"
-pass "STATE_B_BOTH_UNITS"
+pass "LEGACY_AGENT_UNIT_RETIRED"
 
 # State C — both enabled/active coexistence (file-level equivalent of E2E-001)
 C="$WORK/state-c"
@@ -112,7 +100,7 @@ FRP_CLIENT_TEST_ROOT="$C" frp_retire_legacy_client_unit || fail "state C retire"
 # Idempotent second pass
 FRP_CLIENT_TEST_ROOT="$C" frp_retire_legacy_client_unit || fail "state C retire2"
 [[ -f "$C/etc/systemd/system/drlink-client.service" ]] || fail "state C canonical after idempotent"
-pass "STATE_C_COEXISTENCE_REPAIR"
+pass "LEGACY_AGENT_RETIRE_IDEMPOTENT"
 
 # State D — canonical-only unaffected
 D="$WORK/state-d"

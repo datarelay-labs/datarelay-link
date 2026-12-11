@@ -12,6 +12,22 @@ git ls-files -z '*.sh' | xargs -0 -r -n 1 bash -n --
 echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 
+echo "=== structural ratchet and retro-detection manifest ==="
+# New structural violations, unremoved fixed entries, an uncovered closure and a manifest entry
+# without a runnable verifier all fail the PR. The slow behavioural proof (verifiers fail on the
+# defective commit) runs in lint.yml `retro-detection` on main/tags and on demand.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tests/test-worktree-audit-process-visibility.py
+python3 tests/test-agent-residue-safety.py
+python3 tests/test-control-db-pragmas.py
+python3 tests/test-retro-detect-report.py
+python3 tools/retro_detect.py --verify-manifest
+if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+  python3 tools/structure_lint.py --check --against "$(git merge-base HEAD origin/main)"
+fi
+
 echo "=== pinned Rust runtime regression ==="
 cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml
@@ -52,18 +68,46 @@ echo "=== version and release governance ==="
 echo "=== public CLI / contract regressions ==="
 # Catch orphaned full-suite tests and installer config drift before main merge.
 bash tests/test-orphan-suite-coverage.sh
+bash tests/test-single-role-preflight.sh
+python3 tests/test-restore-preflight.py
+python3 tests/test-v24-restore-client-inventory.py
+python3 tests/test-v24-managed-host-retirement.py
+bash tests/test-frp-update.sh
+bash tests/test-cli-information-architecture.sh
 python3 tests/test-worktree-audit.py
 bash tests/test-server-install-config.sh
 ./tests/test-cli-catalog-parity.sh
 python3 tests/test-public-cli-grammar-parity.py
+python3 tests/test-ai-access-rule-discovery.py
+bash tests/test-frpctl-pty-completion.sh
+python3 tests/test-hsi-browser-isolation.py
+# The complete menu copy/route contract is cheap in focused mode; the full
+# 56-case navigation and Wizard suite remains in run-all.sh.
+python3 tests/test-cli-navigation-consistency.py \
+  FrpctlMenuBehaviour.test_every_navigation_action_has_a_purpose_description \
+  FrpctlMenuBehaviour.test_navigation_commands_and_workflows_resolve_to_implementations \
+  PublicCommandInventory.test_help_commands_matches_role_and_hidden_catalog_inventory \
+  PublicCommandInventory.test_every_public_command_path_token_is_reachable_by_tab_for_its_role \
+  PublicCommandInventory.test_question_help_exposes_every_public_path_and_role_argument_choice \
+  PublicCommandInventory.test_question_help_exposes_every_tail_field_and_enum_for_role \
+  PublicCommandInventory.test_question_help_exposes_every_positional_argument_stage \
+  PublicCommandInventory.test_public_positional_selector_candidates_match_role_and_acceptance \
+  PublicCommandInventory.test_tail_fields_and_enumerated_values_are_reachable_by_tab \
+  PublicCommandInventory.test_quoted_paths_with_spaces_remain_one_argument_and_bad_quotes_fail_closed
 # User-visible list -> immutable selector -> detail, plus Zero-Touch LAN authority.
 # These were previously absent from the PR gate despite being release-blocking.
+python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-managed-remote-service-wizard.py
+python3 tests/test-v24-ux03-service-diagnosis.py
+python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
 python3 tests/test-v24-managed-host-liveness.py
 python3 tests/test-cli-inventory-selection-journey.py
 python3 tests/test-enrolled-routed-target-parity.py
 python3 tests/test-mcp-owner-default-access.py
 python3 tests/test-client-installer-url-hostname.py
 python3 tests/test-server-online-bootstrap.py
+python3 tests/test-package-distribution.py
+python3 tests/test-install-txn-state-query.py
 python3 tests/test-zero-touch-entry-fields.py
 python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
@@ -80,6 +124,12 @@ bash tests/test-zero-touch-installer-readiness.sh
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
 python3 tests/test-remote-service-activation-exit.py
+python3 tests/test-hsi-service-hostnames.py
+python3 tests/test-v24-remote-service-distributed-atomicity.py RemoteServiceDistributedAtomicity.test_managed_request_applies_and_receipts_public_hostname
+python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_agent_hostname_value_is_validated_stored_and_returned
+python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn
+python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_legacy_noncanonical_hostname_is_canonicalized_once_then_stable
+python3 tests/test-v24-runtime-allocator.py RuntimeApplyRemoveTests.test_hsi_agent_cli_hostname_is_sent_and_persisted
 python3 tests/test-zero-touch-doc-contract.py
 bash tests/test-zero-touch-short-url.sh
 python3 tests/test-cli-feature-scenario-remediation.py
@@ -121,6 +171,11 @@ python3 tests/test-enrollment-public-guidance.py
 python3 tests/test-no-legacy-current-surface.py
 python3 tests/test-canonical-runtime-policy.py
 python3 tests/test-runtime-generation-atomicity.py
+python3 tests/test-transition-registry-contract.py
+python3 tests/test-schema-migration-transaction-boundaries.py
+python3 tests/test-batch-transaction-ownership.py
+python3 tests/test-legacy-restrictive-fail-closed.py
+python3 tests/test-v24-managed-host-long-jobs.py
 python3 tests/test-server-fixed-pool-migration.py
 python3 tests/test-v24-agent-bundle-absent-idempotency.py
 python3 tests/test-v24-server-bundle-absent-idempotency.py
@@ -139,18 +194,23 @@ python3 tests/test-short-url-qualified-provenance.py
 python3 tests/test-short-url-derived-installer.py
 python3 tests/test-legacy-backup-migration.py
 python3 tests/test-egress-runtime-no-list-permission.py
+python3 tests/test-egress-control.py EgressHardeningFeatureTests.test_large_request_body_spool_is_private_and_unlinked_while_open
+python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-agent-catalog-progress.py
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-fresh-client-trust-bootstrap.py
 python3 tests/test-zero-touch-windows-pin.py
 python3 tests/test-v24-final-closure.py
 python3 tests/test-v24-bundle-duplicate-mapping-keys.py
 python3 tests/test-v24-doc-consistency.py
-python3 tests/test-v24-cli-ai-master-closure.py
+python3 tests/test-e2e-owner-preflight-procedure.py
+python3 tests/test-release-recovery-dual-role-audit-docs-closure.py
+python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-user-lifecycle-ux.py
 python3 tests/test-v24-cli-workflow-semantic-parity.py
 python3 tests/test-v24-rule-activation-ack.py
@@ -180,6 +240,7 @@ python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
+DRLINK_FAST_PR=1 python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py
 python3 tests/test-mcp-bridge-db-ownership.py

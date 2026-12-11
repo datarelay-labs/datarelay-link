@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import secrets
 import socket
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONCURRENT = 256
 DEFAULT_PER_SOURCE_LIMIT = 32
@@ -222,7 +224,9 @@ def _new_ids() -> tuple[str, str]:
 
 
 
-def _authorize_fixed_tcp_isolated(state: TcpEgressState, relay_id: str, source_ip: str) -> tuple[dict, dict]:
+def _authorize_fixed_tcp_isolated(
+    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False
+) -> tuple[dict, dict]:
     """Return the decision and audit config from one isolated authorization.
 
     Never expose the shared SQLite connection to TCP workers. Do not overwrite
@@ -256,6 +260,7 @@ def _authorize_fixed_tcp_isolated(state: TcpEgressState, relay_id: str, source_i
         result = RP.authorize_fixed_tcp(
             plane, relay_id=relay_id, source_ip=source_ip,
             validated_revision=plane._validated_revision,
+            admitted=admitted,
         )
         return result, cfg
     except Exception:
@@ -502,7 +507,7 @@ def _session_still_authorized(state: TcpEgressState, session: dict) -> bool:
     # Revalidation shares the same isolated authorization path as initial
     # admission; concurrent session checks must never reuse one SQLite cursor.
     decision, _cfg = _authorize_fixed_tcp_isolated(
-        state, session.get("relay_id") or "", session["source_ip"],
+        state, session.get("relay_id") or "", session["source_ip"], admitted=True,
     )
     if decision.get("decision") != RP.DECISION_ALLOW:
         return False
@@ -550,12 +555,12 @@ def sync_listeners(state: TcpEgressState) -> None:
         if want is None or want != have:
             try:
                 server.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("TCP relay %s shutdown failed (%s)", rid, type(exc).__name__)
             try:
                 server.server_close()
-            except Exception:
-                pass
+            except OSError as exc:
+                _LOG.warning("TCP relay %s socket close failed (%s)", rid, type(exc).__name__)
             state._servers.pop(rid, None)
     # Start newly enabled relays.
     for rid, (addr, port) in desired.items():
@@ -638,12 +643,12 @@ def serve(config_path: Path) -> None:
         for server in list(state._servers.values()):
             try:
                 server.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
             try:
                 server.server_close()
-            except Exception:
-                pass
+            except OSError as exc:
+                _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
 
 
 def main(argv=None):

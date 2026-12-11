@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Identity OAuth verification for the v2.4 CLI/AI Master.
+"""AI Identity OAuth verification for the v2.4 CLI Reference.
 
 Uses the control plane's existing OAuth Authorization Code and Client Credentials
 primitives. Display-name creation alone never yields VERIFIED.
@@ -92,38 +92,41 @@ def stage_ai_identity_oauth(
     Used by guided wizards so Cancel can discard staged rows without advancing
     config_revisions. Not a substitute for final VERIFIED commit.
     """
+    # Same validation as ControlPlane.add_oauth_redirect_uri: the value is stored in a
+    # newline-joined list, so an unvalidated newline would register extra redirect URIs.
+    redirect_uri = plane._validate_oauth_redirect_uri(redirect_uri)
     now = __import__("drlink_control_db", fromlist=["utc_now_iso"]).utc_now_iso()
-    existing = plane.get_principal(name)
-    if existing is None:
-        pid = "aipr_" + secrets.token_hex(8)
+    with plane.batch():
+        existing = plane.get_principal(name)
+        if existing is None:
+            pid = "aipr_" + secrets.token_hex(8)
+            plane.conn.execute(
+                "INSERT INTO ai_principals(id, name, description, enabled, credential_status, auth_mode, "
+                "row_version, created_at, updated_at) VALUES (?, ?, '', 1, 'pending', 'oauth', 1, ?, ?)",
+                (pid, name, now, now),
+            )
+            principal_id = pid
+            created = True
+        else:
+            principal_id = existing["id"]
+            plane.conn.execute(
+                "UPDATE ai_principals SET auth_mode = 'oauth', credential_status = CASE "
+                "WHEN lower(COALESCE(credential_status,'')) IN ('verified','active','revoked') THEN credential_status "
+                "ELSE 'pending' END, updated_at = ? WHERE id = ?",
+                (now, principal_id),
+            )
+            created = False
+        row = plane.conn.execute(
+            "SELECT redirect_uris FROM ai_oauth_clients WHERE client_id = ?", (name,)
+        ).fetchone()
+        existing_uris = [p for p in str(row["redirect_uris"] if row else "").split("\n") if p]
+        if redirect_uri not in existing_uris:
+            existing_uris.append(redirect_uri)
         plane.conn.execute(
-            "INSERT INTO ai_principals(id, name, description, enabled, credential_status, auth_mode, "
-            "row_version, created_at, updated_at) VALUES (?, ?, '', 1, 'pending', 'oauth', 1, ?, ?)",
-            (pid, name, now, now),
+            "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (name, principal_id, "\n".join(existing_uris), now),
         )
-        principal_id = pid
-        created = True
-    else:
-        principal_id = existing["id"]
-        plane.conn.execute(
-            "UPDATE ai_principals SET auth_mode = 'oauth', credential_status = CASE "
-            "WHEN lower(COALESCE(credential_status,'')) IN ('verified','active','revoked') THEN credential_status "
-            "ELSE 'pending' END, updated_at = ? WHERE id = ?",
-            (now, principal_id),
-        )
-        created = False
-    row = plane.conn.execute(
-        "SELECT redirect_uris FROM ai_oauth_clients WHERE client_id = ?", (name,)
-    ).fetchone()
-    existing_uris = [p for p in str(row["redirect_uris"] if row else "").split("\n") if p]
-    if redirect_uri not in existing_uris:
-        existing_uris.append(redirect_uri)
-    plane.conn.execute(
-        "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, created_at) "
-        "VALUES (?, ?, ?, ?)",
-        (name, principal_id, "\n".join(existing_uris), now),
-    )
-    plane.conn.commit()
     return {"name": name, "principal_id": principal_id, "created": created, "staged": True}
 
 
@@ -136,13 +139,13 @@ def discard_staged_ai_identity(plane: ControlPlane, name: str, *, only_if_unveri
     if only_if_unverified and status in ("verified", "active"):
         return
     pid = row["id"]
-    plane.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (pid,))
-    plane.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (pid,))
-    plane.conn.execute("DELETE FROM ai_oauth_tokens WHERE principal_id = ?", (pid,))
-    plane.conn.execute("DELETE FROM ai_oauth_clients WHERE principal_id = ?", (pid,))
-    plane.conn.execute("DELETE FROM ai_sessions WHERE principal_id = ?", (pid,))
-    plane.conn.execute("DELETE FROM ai_principals WHERE id = ?", (pid,))
-    plane.conn.commit()
+    with plane.batch():
+        plane.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (pid,))
+        plane.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (pid,))
+        plane.conn.execute("DELETE FROM ai_oauth_tokens WHERE principal_id = ?", (pid,))
+        plane.conn.execute("DELETE FROM ai_oauth_clients WHERE principal_id = ?", (pid,))
+        plane.conn.execute("DELETE FROM ai_sessions WHERE principal_id = ?", (pid,))
+        plane.conn.execute("DELETE FROM ai_principals WHERE id = ?", (pid,))
 
 
 def begin_authorization_code(
@@ -173,7 +176,6 @@ def begin_authorization_code(
         resource=resource,
         state=state,
     )
-    plane.conn.commit()
     return {
         "pending_id": pending["id"],
         "client_id": name,
@@ -269,8 +271,8 @@ def verify_authorization_code(
             io.write("This CLI will not approve the request itself.\n")
             ans = io.ask("Continue after external authorization? [Y/n/cancel]: ").strip().lower()
             if ans in ("cancel", "c", "n", "no"):
-                plane.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
-                plane.conn.commit()
+                with plane.batch():
+                    plane.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
                 raise WizardAuthCancelled()
             # Prefer loopback callback, then pasted code / env.
             code = _wait_local_callback(redirect_uri, expected_state, timeout=0.5)
@@ -296,8 +298,8 @@ def verify_authorization_code(
 
     if fail or not code or not verifier:
         if pending_id:
-            plane.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
-            plane.conn.commit()
+            with plane.batch():
+                plane.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
         raise _verification_failed()
 
     # Ensure principal/client exist for exchange binding checks.

@@ -1,8 +1,8 @@
-# Data Relay Link v2.4.0 — ConfigurationBundle and AI-Assisted Configuration
+# Data Relay Link v2.4.0 — ConfigurationBundle
 
 > **Document role:** Canonical operator/developer reference for ConfigurationBundle ingestion
 > **Status:** v2.4 active
-> **Authority:** `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` define public behavior. This document must not redefine those semantics.
+> **Authority:** `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` define public behavior. This document must not redefine those semantics.
 > **Implementation:** `lib/drlink_v24_bundle.py`
 
 ## 1. Purpose
@@ -20,7 +20,7 @@ multiple dependent resources
 → test / diff / apply
 ```
 
-ConfigurationBundle is not a second configuration database or policy engine. It converges on the same Data Relay Link control-plane semantics as Human Guided Wizards and complete AI one-shot CLI.
+ConfigurationBundle is not a second configuration database or policy engine. It converges on the same Data Relay Link control-plane semantics as the guided CLI.
 
 ## 2. Canonical document shape
 
@@ -134,6 +134,7 @@ configurationBundle:
       destination: internal-db
       service: postgres
       enabled: true
+      publicHostname: db.example.net
 ```
 
 The current Agent Host is the implicit owner. When destination is not `this-host`, the current Agent Host acts as the Relay Host.
@@ -190,6 +191,18 @@ configurationBundle:
 ```
 
 This fails validation and applies no change.
+
+### 6.1 Input types, null and size bounds
+
+A malformed Bundle is refused whole with the canonical `No changes were applied.` error. Nothing is coerced or partially read.
+
+- List sections (`networkObjects`, `networkGroups`, `serviceObjects`, `serviceGroups`, `permissionObjects`, `permissionGroups`, `remoteServices`) must be lists of mappings. Access sections (`remoteAccess`, `internetAccess`, `aiAccess`) must be mappings. A boolean, number or text value is rejected.
+- `null` or an omitted section means "not declared" and leaves that part of the configuration unchanged. Only `state: absent` removes a resource or resets a policy.
+- Access `mode: null` and `enforcement: null` mean "not declared", never a value. `expires: null` and `paths: null` keep their documented meaning (clear the expiry, clear the path scopes); the plan reports them as a security impact.
+- `state` accepts only `present` or `absent`, case-insensitive. Any other value is rejected.
+- A service `port` is an integer from 1 to 65535. A quoted decimal integer is accepted. Booleans, floats and other text are rejected instead of being truncated.
+- Field names must be text.
+- Input is limited to 1 MiB (file, standard input and parser) and to a bounded nesting depth.
 
 ## 7. Exact-list fields
 
@@ -285,6 +298,20 @@ configurationBundle:
 
 Equivalent reset semantics apply to `internetAccess` and `aiAccess`.
 
+### 8.1 Optional Rule expiry
+
+`expires` is an optional field of an access rule in `remoteAccess`, `internetAccess` and `aiAccess`
+(WHITELIST allow Rules only). It takes the same values as the one-shot field: a duration such as `24h`, an
+RFC3339 timestamp with an offset, or `never` (also `null`).
+
+- Omitted: a new rule is permanent and an existing rule keeps its stored expiry (reported as `NO_CHANGE`).
+- `never` / `null`: clears the expiry.
+- An absolute value is stored in UTC and is exported back as a UTC absolute time, so export then import
+  round-trips unchanged. A relative duration is resolved once when the apply commits and is never
+  replayed. Import of an already-past absolute time is accepted so a backup or export can be restored;
+  the rule then simply stays expired until it is extended.
+- A rule that is not a WHITELIST allow Rule, or an unparseable value, is rejected before anything changes.
+
 ## 9. Reference and context validation
 
 The whole document is parsed before mutation.
@@ -347,6 +374,12 @@ Internet Access v2.4 is TCP/HTTP/HTTPS-oriented. Unsupported UDP selections fail
 ## 11. Remote Service rules
 
 Agent `remoteServices` use exactly one Service Object.
+
+An optional `publicHostname` is a canonical fully qualified DNS name. It must
+be unique among active Server Remote Services; DNS and the backend TLS
+certificate are operator-managed. The Server allocated port remains in use.
+Omitting the field preserves an existing assignment; set it to `null` to clear
+it.
 
 Supported:
 
@@ -500,7 +533,7 @@ Finish with a line containing only:
 
 `:end` is the CLI terminator and is not part of YAML.
 
-AI output intended for direct paste should contain raw YAML only.
+Input intended for direct paste should contain raw YAML only.
 
 Markdown fences or explanatory prose inside the pasted input must fail safely rather than causing partial application.
 
@@ -561,11 +594,11 @@ persistent credential           verifier/hash only
 
 ConfigurationBundle must not be used as a channel for raw enrollment secrets.
 
-## 21. AI-assisted configuration contract
+## 21. Public interface boundary
 
-AI is a configuration assistant, not a separate control plane.
+ConfigurationBundle is a public input format, not a separate control plane.
 
-For one resource, prefer a complete canonical one-shot command.
+For one resource, use a complete canonical one-shot command.
 
 Example:
 
@@ -575,7 +608,7 @@ set internet-access github-https mode whitelist source ubuntu-prod destination g
 
 For several dependent resources, use a ConfigurationBundle.
 
-AI must use public names and canonical resource nouns. It must not generate direct SQLite edits, internal helper commands, runtime JSON mutations, hidden IDs, or secret-bearing configuration.
+Use public names and canonical resource nouns. Do not use direct SQLite edits, internal helper commands, runtime JSON mutations, hidden IDs, or secret-bearing configuration.
 
 ## 22. Acceptance contract
 
@@ -621,4 +654,4 @@ direct runtime JSON editing
 
 ## 24. Authority rule
 
-When this document conflicts with the current CLI/AI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+When this document conflicts with the current CLI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.

@@ -350,6 +350,8 @@ reset_pm_isolation
 [[ "$(frp_package_for_command python3 apt)" == python3 ]] || fail "python3 package"
 [[ "$(frp_package_for_command sha256sum apt)" == coreutils ]] || fail "sha256sum -> coreutils"
 [[ "$(frp_package_for_command timeout dnf)" == coreutils ]] || fail "timeout -> coreutils"
+[[ "$(frp_package_for_command flock apt)" == util-linux ]] || fail "flock apt -> util-linux"
+[[ "$(frp_package_for_command flock dnf)" == util-linux ]] || fail "flock dnf -> util-linux"
 [[ "$(frp_package_for_command ss apt)" == iproute2 ]] || fail "ss apt -> iproute2"
 [[ "$(frp_package_for_command ss dnf)" == iproute ]] || fail "ss dnf -> iproute"
 [[ "$(frp_package_for_command ip yum)" == iproute ]] || fail "ip yum -> iproute"

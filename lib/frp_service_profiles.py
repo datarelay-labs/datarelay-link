@@ -179,7 +179,7 @@ def _load_health_module():
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod
-        except Exception:
+        except (ImportError, OSError, AttributeError, SyntaxError, ValueError):
             continue
     return None
 

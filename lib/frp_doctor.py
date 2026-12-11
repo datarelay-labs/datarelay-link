@@ -71,6 +71,52 @@ SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Secrets in free-form log text. SECRET_RE only matches a few product-specific
+# shapes; logs also carry generic credentials (JSON fields, headers, assignments,
+# multi-line private keys), so these patterns redact the value and keep the key.
+_PEM_BLOCK_RE = re.compile(
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)',
+    re.DOTALL,
+)
+# A tail-truncated log can start inside a key body, leaving an END marker with no
+# BEGIN. Key body lines are whitespace-free tokens, so the run of such lines right
+# before the stray END is key material; ordinary log lines (which contain
+# whitespace) stop the run and are kept.
+_PEM_END_RE = re.compile(r'-----END [A-Z ]*PRIVATE KEY-----')
+
+
+def _redact_orphan_key_ends(text):
+    # Linear single pass: a regex over the whole text would backtrack
+    # quadratically on long runs of whitespace-free lines.
+    if '-----END ' not in text:
+        return text
+    out = []
+    for line in text.split('\n'):
+        if _PEM_END_RE.search(line):
+            while out and out[-1].strip() and not re.search(r'\s', out[-1].strip()):
+                out.pop()
+            out.append('[redacted private key]')
+        else:
+            out.append(line)
+    return '\n'.join(out)
+_SECRET_FIELD = (
+    r'(?:client[_-]?secret|(?:access|refresh|id|auth|api|session|bootstrap|bearer)[_-]?token|'
+    r'secret|password|passwd|api[_-]?key|private[_-]?key|mgmt[_-]?mac[_-]?key)'
+)
+_AUTH_HEADER_RE = re.compile(
+    r'((?:proxy-)?authorization["\']?\s*[:=]\s*["\']?)(?:(?:bearer|basic|token)\s+)?[^\s"\',;}]+',
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r'\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}', re.IGNORECASE)
+_FIELD_QUOTED_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
+    re.IGNORECASE,
+)
+_FIELD_BARE_RE = re.compile(
+    r'((?<![A-Za-z0-9])["\']?' + _SECRET_FIELD + r'["\']?\s*[:=]\s*)(?!\[redacted\]|<redacted>)[^\s"\',;&}\]]+',
+    re.IGNORECASE,
+)
+
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 SUPPORTED_DISTRO_IDS = {
     'ubuntu', 'rocky', 'almalinux', 'amzn', 'centos', 'rhel', 'debian', 'fedora',
@@ -101,7 +147,7 @@ def _recovery_for_role(role, kind):
         return 'sudo drlink system update engine'
     if role in ('client', 'partial_client'):
         return 'sudo drlink system update product'
-    if role in ('server', 'partial_server', 'dual'):
+    if role in ('server', 'partial_server', 'conflict'):
         return 'sudo drlink system update product'
     return ''
 
@@ -124,7 +170,7 @@ def _recovery_for_operation(operation, role):
             + extra
         )
     if op == 'update':
-        if role in ('client', 'partial_client', 'dual'):
+        if role in ('client', 'partial_client', 'conflict'):
             return 'sudo drlink system update product' + extra
         return 'sudo drlink system update engine' + extra
     return (
@@ -139,6 +185,12 @@ def redact(text):
     if not text:
         return ''
     text = str(text)
+    text = _PEM_BLOCK_RE.sub('[redacted private key]', text)
+    text = _redact_orphan_key_ends(text)
+    text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + '[redacted]', text)
+    text = _BEARER_RE.sub(lambda m: m.group(1) + ' [redacted]', text)
+    text = _FIELD_QUOTED_RE.sub(lambda m: m.group(1) + '"[redacted]"', text)
+    text = _FIELD_BARE_RE.sub(lambda m: m.group(1) + '[redacted]', text)
     # Preserve /i/<redacted> shape for short-URL path logs.
     text = re.sub(r'(/i/)[^/?\s#]+', r'\1<redacted>', text, flags=re.IGNORECASE)
     text = re.sub('((?:https://[^/\\s]+|GET |HEAD )/)([A-Za-z0-9_-]{6,8})(?=[?\\s\\"\\\'#$|)]|$)', lambda m: m.group(1)+'<redacted>' if m.group(2).lower() not in ('enroll','zt0000','zt000000','healthz') else m.group(0), text)
@@ -191,6 +243,24 @@ def run_cmd(args, timeout=10, input_bytes=None):
 
 def openssl_bin():
     return shutil.which('openssl')
+
+
+def _flock_file_held(path):
+    """True when another process holds the flock on the management lock file."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        with open(str(path), 'rb') as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except (IOError, OSError):
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return True
 
 
 def _doctor_is_darwin():
@@ -522,6 +592,19 @@ def kv_file(paths, abs_path, key):
     return ''
 
 
+def _invalid_role_json_marker(paths, abs_path):
+    marker = paths.p(abs_path)
+    if not marker.exists() and not marker.is_symlink():
+        return False
+    if marker.is_symlink() or not marker.is_file():
+        return True
+    try:
+        value = json.loads(marker.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return True
+    return not isinstance(value, dict)
+
+
 def detect_role(paths):
     server_files = [
         '/etc/drlink/config.json',
@@ -545,15 +628,24 @@ def detect_role(paths):
         '/etc/systemd/system/drlink-client.service',
         '/etc/drlink/allocator-ca.crt',
     ]
-    server_hits = [p for p in server_files if paths.exists(p)]
-    client_hits = [p for p in client_files if paths.exists(p)]
-    has_server_config = paths.is_file('/etc/drlink/config.json')
-    has_server_token = paths.is_file('/etc/frp/server_token')
-    has_registry = paths.is_file('/var/lib/drlink/registry.json')
-    has_control_db = paths.is_file('/var/lib/drlink/drlink.db')
-    has_client_state = paths.is_file('/etc/frp/client-state.json')
-    has_frpc_toml = paths.is_file('/etc/frp/frpc.toml')
-    has_client_identity = paths.is_file('/etc/frp/client-identity.key')
+    unreadable_markers = set()
+
+    def role_probe(method, abs_path):
+        try:
+            return getattr(paths, method)(abs_path)
+        except OSError:
+            unreadable_markers.add(abs_path)
+            return False
+
+    server_hits = [p for p in server_files if role_probe('exists', p)]
+    client_hits = [p for p in client_files if role_probe('exists', p)]
+    has_server_config = role_probe('is_file', '/etc/drlink/config.json')
+    has_server_token = role_probe('is_file', '/etc/frp/server_token')
+    has_registry = role_probe('is_file', '/var/lib/drlink/registry.json')
+    has_control_db = role_probe('is_file', '/var/lib/drlink/drlink.db')
+    has_client_state = role_probe('is_file', '/etc/frp/client-state.json')
+    has_frpc_toml = role_probe('is_file', '/etc/frp/frpc.toml')
+    has_client_identity = role_probe('is_file', '/etc/frp/client-identity.key')
     # Strong product evidence, not a file-count. Stale frps/unit files are
     # not a Server. Leftover frpc binaries are not an Agent.
     strong_server = has_server_config or (
@@ -574,8 +666,8 @@ def detect_role(paths):
         server_hits = [p for p in server_hits if p not in stale_server_markers]
     elif strong_server and not strong_agent:
         client_hits = [p for p in client_hits if p not in stale_client_markers]
-    has_frpc_unit = paths.is_file('/etc/systemd/system/drlink-client.service')
-    has_frps_unit = paths.is_file('/etc/systemd/system/drlink-server.service')
+    has_frpc_unit = role_probe('is_file', '/etc/systemd/system/drlink-client.service')
+    has_frps_unit = role_probe('is_file', '/etc/systemd/system/drlink-server.service')
     server_n = len(server_hits)
     client_n = len(client_hits)
 
@@ -591,16 +683,36 @@ def detect_role(paths):
         'missing_server_unit': has_server_config and not has_frps_unit,
     }
 
+    if unreadable_markers:
+        result.update({
+            'role': 'unknown',
+            'label': 'Unknown installation state',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'installation role markers could not be read: %s' %
+                ', '.join(sorted(unreadable_markers)),
+        })
+        return result
+
+    if (_invalid_role_json_marker(paths, '/etc/drlink/config.json') or
+            _invalid_role_json_marker(paths, '/etc/frp/client-state.json')):
+        result.update({
+            'role': 'unknown',
+            'label': 'Unknown installation state',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'Server or Agent identity state is corrupt or unreadable',
+        })
+        return result
+
     if strong_server and strong_agent:
         result.update({
-            'role': 'dual',
-            'label': 'DRLink Server + Agent Host',
-            'confidence': 'complete',
-            'status': PASS,
-            'reason': 'Server and Agent Host markers are both present',
+            'role': 'conflict',
+            'label': 'Conflicting Server and Agent roles',
+            'confidence': 'none',
+            'status': FAIL,
+            'reason': 'Server and Agent identity markers are both present; single-role installation is required',
         })
-        if result['missing_client_unit'] or result['missing_server_unit']:
-            result['confidence'] = 'partial'
         return result
 
     if strong_server:
@@ -643,8 +755,8 @@ def detect_role(paths):
 
     if server_n >= 1 and client_n >= 1:
         result.update({
-            'role': 'ambiguous',
-            'label': 'Ambiguous',
+            'role': 'unknown',
+            'label': 'Unknown or inconsistent Server and Agent markers',
             'confidence': 'none',
             'status': FAIL,
             'reason': 'Server and Agent Host markers are inconsistent',
@@ -1484,8 +1596,8 @@ def check_versions(report, paths, facts):
         report.add('project_version', PASS, 'project version is %s' % installed_proj, '', '', 'installation')
 
     role = report.role
-    bin_path = '/usr/local/bin/frps' if role in ('server', 'dual', 'partial_server') else '/usr/local/bin/frpc'
-    if role == 'dual':
+    bin_path = '/usr/local/bin/frps' if role in ('server', 'conflict', 'partial_server') else '/usr/local/bin/frpc'
+    if role == 'conflict':
         for label, bpath in (('frps', '/usr/local/bin/frps'), ('frpc', '/usr/local/bin/frpc')):
             ver = parse_binary_version(paths, bpath)
             if ver == 'unknown' and not paths.is_file(bpath):
@@ -1644,11 +1756,11 @@ def check_pending(report, paths):
 def check_backups_and_locks(report, paths, role):
     keep = BACKUP_KEEP_DEFAULT
     dirs = []
-    if role in ('server', 'dual', 'partial_server'):
+    if role in ('server', 'conflict', 'partial_server'):
         bdir = paths.p('/var/lib/drlink/backups')
         if bdir.is_dir():
             dirs.append(('/var/lib/drlink/backups', bdir))
-    if role in ('client', 'dual', 'partial_client'):
+    if role in ('client', 'conflict', 'partial_client'):
         bdir = paths.p('/etc/frp/backups')
         if bdir.is_dir():
             dirs.append(('/etc/frp/backups', bdir))
@@ -1687,13 +1799,17 @@ def check_backups_and_locks(report, paths, role):
     lock = paths.p('/etc/frp/client-manage.lock')
     pid = None
     lock_exists = lock.exists()
+    held_by_flock = False
     if lock.is_dir():
         pid_path = lock / 'pid'
         if pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     elif lock.is_file():
+        # The flock lock file is a persistent inode: it exists whether or not
+        # anyone holds it. Only a held lock is reported.
+        held_by_flock = lock_exists = _flock_file_held(lock)
         pid_path = Path(str(lock) + '.pid')
-        if pid_path.is_file():
+        if lock_exists and pid_path.is_file():
             pid = pid_path.read_text(encoding='utf-8', errors='replace').strip()
     if lock_exists:
         alive = False
@@ -1703,8 +1819,8 @@ def check_backups_and_locks(report, paths, role):
                 alive = True
             except OSError:
                 alive = False
-        if alive:
-            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % pid, '', 'state')
+        if alive or held_by_flock:
+            report.add('stale_lock', INFO, 'Agent management lock is held by a live process', 'pid=%s' % (pid or 'unknown'), '', 'state')
         else:
             report.add(
                 'stale_lock', WARN,
@@ -1713,7 +1829,7 @@ def check_backups_and_locks(report, paths, role):
                 'do not remove the lock from doctor; retry sudo drlink after confirming no other operator session is running',
                 'state',
             )
-    elif role in ('client', 'dual', 'partial_client'):
+    elif role in ('client', 'conflict', 'partial_client'):
         report.add('stale_lock', PASS, 'no Agent management lock is present', '', '', 'state')
 
     for dpath, label in (
@@ -2402,6 +2518,7 @@ def check_egress_control(report, paths, facts, cfg):
         return
 
     infra = None
+    infra_load_error = None
     for candidate in [
         Path(__file__).resolve().parent / 'frp_infrastructure_ports.py',
         Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
@@ -2412,8 +2529,8 @@ def check_egress_control(report, paths, facts, cfg):
                 infra = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(infra)
                 break
-            except Exception:
-                pass
+            except (ImportError, OSError, AttributeError, ValueError) as exc:
+                infra_load_error = type(exc).__name__
     if infra is not None:
         try:
             registry_path = paths.p('/var/lib/drlink/registry.json')
@@ -2444,6 +2561,14 @@ def check_egress_control(report, paths, facts, cfg):
                 INTERNET_ACCESS_LISTENER_RECOVERY,
                 'state',
             )
+    elif infra_load_error:
+        report.add(
+            'EGRESS_PORT_COLLISION', INFO,
+            'Internet Access listener port collision check is unavailable',
+            'infrastructure port registry could not be loaded (%s)' % infra_load_error,
+            're-run the server installer or restore frp_infrastructure_ports.py',
+            'state',
+        )
 
     conn_rel = '/var/log/drlink/egress/connections.jsonl'
     if isinstance(cfg, dict):
@@ -2485,8 +2610,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            unit_active = 'unknown'
+            unit_enabled = 'unknown'
     if unit_enabled in ('enabled', 'static', 'linked'):
         report.add('EGRESS_UNIT_ENABLED', PASS, 'drlink-egress is enabled', unit_enabled, '', 'runtime')
     elif unit_enabled == 'disabled':
@@ -2528,8 +2654,9 @@ def check_egress_control(report, paths, facts, cfg):
                 capture_output=True, text=True, timeout=5,
             )
             tcp_unit_enabled = (proc.stdout or '').strip() or 'unknown'
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            tcp_unit_active = 'unknown'
+            tcp_unit_enabled = 'unknown'
     if tcp_unit_enabled in ('enabled', 'static', 'linked'):
         report.add(
             'EGRESS_TCP_UNIT_ENABLED', PASS,
@@ -2838,6 +2965,7 @@ def check_egress_control(report, paths, facts, cfg):
 def check_server(report, paths, facts, skip_network):
     expect_root = bool(facts.get('expect_root_owner'))
     cfg, err = load_json_path(paths, '/etc/drlink/config.json')
+    config_available = not err and isinstance(cfg, dict)
     if err:
         report.add(
             'server_config', FAIL,
@@ -3271,7 +3399,7 @@ def check_server(report, paths, facts, skip_network):
 
     bootstrap_abs = '/var/lib/drlink/bootstrap'
     enrollments_abs = '/var/lib/drlink/enrollments'
-    retention_days = 30
+    retention_days = 30 if config_available else None
     if cfg:
         configured = str(cfg.get('bootstrap_dir') or '').strip()
         enrollments = str(cfg.get('enrollments_dir') or '').strip()
@@ -3297,13 +3425,23 @@ def check_server(report, paths, facts, skip_network):
             except Exception:
                 elc = None
             break
-    if elc is not None and cfg:
+    if not config_available:
+        config_detail = err or 'server config.json is not an object'
+        report.add(
+            'enrollment_retention_config', WARN,
+            'enrollment retention policy is unknown because server config.json is unavailable',
+            config_detail,
+            'Restore /etc/drlink/config.json from backup or re-run the same immutable Server installer; '
+            'preserve deployment mode and Server identity. Do not assume a retention period while the configuration is unreadable.',
+            'state',
+        )
+    elif elc is not None and cfg:
         try:
             retention_days = elc.retention_days_from_config(cfg)
         except Exception as exc:
             report.add(
                 'enrollment_retention_config', WARN,
-                'enrollment_retention_days is invalid; using default 30',
+                'enrollment_retention_days is invalid; retention policy is unknown',
                 str(exc),
                 'Enrollment retention is installer-owned. Use the same immutable Server installer '
                 'to restore the supported 30-day default; preserve deployment mode and Server identity. '
@@ -3311,9 +3449,17 @@ def check_server(report, paths, facts, skip_network):
                 'and system diagnostics. Do not invent a retention set command or edit config.json by hand.',
                 'state',
             )
-            retention_days = 30
+            retention_days = None
     if paths.is_dir(bootstrap_abs) or paths.is_dir(enrollments_abs):
-        if elc is not None:
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown; age-based eligibility was not evaluated',
+                'valid Server configuration is required to evaluate retained enrollment records',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        elif elc is not None:
             findings, status = elc.doctor_scan_enrollment_lifecycle(
                 enrollments_abs, bootstrap_abs, retention_days
             )
@@ -3363,13 +3509,22 @@ def check_server(report, paths, facts, skip_network):
                 'state',
             )
     else:
-        report.add(
-            'enrollment_retention', INFO,
-            'enrollment retention policy: %s days' % retention_days,
-            'active=0 terminal=0 eligible=0',
-            '',
-            'state',
-        )
+        if retention_days is None:
+            report.add(
+                'enrollment_retention', WARN,
+                'enrollment retention policy is unknown',
+                'valid Server configuration is required to determine retention',
+                'Restore the configuration using the supported installer recovery guidance, then run system diagnostics again.',
+                'state',
+            )
+        else:
+            report.add(
+                'enrollment_retention', INFO,
+                'enrollment retention policy: %s days' % retention_days,
+                'active=0 terminal=0 eligible=0',
+                '',
+                'state',
+            )
 
     if cfg:
         ports = server_config_ports(cfg)
@@ -3716,7 +3871,7 @@ def check_client(report, paths, facts, skip_network):
             )
         else:
             report.add('access_info', PASS, 'access-info.txt is present', '', '', 'state')
-    elif not paths.is_file(toml_path) and report.role in ('client', 'dual', 'partial_client'):
+    elif not paths.is_file(toml_path) and report.role in ('client', 'conflict', 'partial_client'):
         report.add('frpc_config', FAIL, 'frpc.toml is missing', '', 'sudo drlink system synchronize, or restore from backup', 'state')
 
     check_agent_runtime_projection(report, paths, state)
@@ -3861,7 +4016,7 @@ def check_mcp_tls(report, paths):
             )
         if plane is not None:
             try:
-                if report.role in ('server', 'partial_server', 'dual'):
+                if report.role in ('server', 'partial_server', 'conflict'):
                     native = plane.native_mcp_runtime_status()
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
@@ -4115,7 +4270,7 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
         {
             'partial_client': 'complete the Agent install or run sudo drlink system update product; do not re-enroll over a damaged identity',
             'partial_server': 're-run the server installer to complete missing components',
-            'ambiguous': 'inspect leftover Server and Agent files before taking further action',
+            'conflict': 'inspect inconsistent Server and Agent files before taking further action',
             'uninstalled': 'install the Server or Agent bootstrap first',
         }.get(report.role, ''),
         'host',
@@ -4127,9 +4282,15 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
     check_backups_and_locks(report, paths, report.role)
 
     checks = []
-    if report.role in ('server', 'dual', 'partial_server'):
+    server_identity_present = paths.exists('/etc/drlink/config.json') or paths.exists('/etc/frp/server_token')
+    client_identity_present = paths.exists('/etc/frp/client-state.json') or (
+        paths.exists('/etc/frp/frpc.toml') and paths.exists('/etc/frp/client-identity.key')
+    )
+    if report.role in ('server', 'conflict', 'partial_server') or (
+            report.role == 'unknown' and server_identity_present):
         checks.append(('Server', lambda: check_server(report, paths, facts, skip_network)))
-    if report.role in ('client', 'dual', 'partial_client'):
+    if report.role in ('client', 'conflict', 'partial_client') or (
+            report.role == 'unknown' and client_identity_present):
         checks.append(('Agent', lambda: check_client(report, paths, facts, skip_network)))
     checks.append(('MCP', lambda: check_mcp_tls(report, paths)))
     for label, check in checks:
@@ -4174,6 +4335,8 @@ def run_doctor(root, facts, fmt='human', quiet=False, verbose=False, skip_networ
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Read-only Data Relay Link doctor')
     parser.add_argument('--root', default='', help='test-root prefix; empty for live paths')
+    parser.add_argument('--require-role', choices=('server', 'client'), default='',
+                        help='read-only service-start preflight for the required host role')
     parser.add_argument('--facts', default='', help='JSON facts from the shell wrapper')
     parser.add_argument('--format', choices=('human', 'json'), default='human')
     parser.add_argument('--verbose', action='store_true')
@@ -4183,6 +4346,20 @@ def main(argv=None):
     parser.add_argument('--pinned-frp', default=PINNED_FRP_DEFAULT)
     parser.add_argument('--scope', choices=PUBLIC_DIAGNOSTIC_SCOPES, default='')
     args = parser.parse_args(argv)
+
+    if args.require_role:
+        try:
+            actual_role = detect_role(Paths(args.root)).get('role') or 'unknown'
+        except Exception as exc:
+            sys.stderr.write('ERROR: service role preflight failed; refusing startup: %s\n' % redact(str(exc)))
+            return 1
+        if actual_role != args.require_role:
+            sys.stderr.write(
+                'ERROR: service requires single %s role; detected %s. Refusing startup.\n'
+                % (args.require_role, actual_role)
+            )
+            return 1
+        return 0
 
     facts = {}
     if args.facts:

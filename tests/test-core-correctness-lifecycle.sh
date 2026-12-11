@@ -133,7 +133,7 @@ frp_txn_clear client
 [[ ! -f "$TREE/var/lib/drlink/client-update-pending.json" ]] || fail "client clear failed"
 [[ -f "$TREE/var/lib/drlink/server-update-pending.json" ]] || fail "server marker cleared by client clear"
 pass "ROLE_SPECIFIC_TXN_MARKERS"
-pass "DUAL_ROLE_TRANSACTION_ISOLATION"
+pass "ROLE_SPECIFIC_TRANSACTION_MARKER_ISOLATION"
 
 # Legacy adopt
 rm -f "$TREE/var/lib/drlink/server-update-pending.json" \
@@ -151,96 +151,51 @@ fi
 rm -f "$TREE/var/lib/drlink/update-pending.json"
 pass "LEGACY_TXN_MARKER_HANDLING"
 
-# Client uninstall preserves server marker
-mkdir -p "$TREE/var/lib/drlink"
-echo '{"operation":"project-update","phase":"commit"}' \
-  >"$TREE/var/lib/drlink/server-update-pending.json"
-echo '{"operation":"client-update","phase":"commit"}' \
-  >"$TREE/var/lib/drlink/client-update-pending.json"
-echo '{"machine_id":"m1"}' >"$TREE/etc/frp/client-state.json"
-FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
-  bash "$ROOT/uninstall-client.sh" >/dev/null
-[[ -f "$TREE/var/lib/drlink/server-update-pending.json" ]] || fail "client uninstall cleared server marker"
-[[ ! -f "$TREE/var/lib/drlink/client-update-pending.json" ]] || fail "client uninstall left client marker"
-pass "client uninstall preserves server pending marker"
-
-# --- Purge compatibility: --purge is an alias for complete uninstall ---
-# Restore minimal server+client dual role for complete-removal tests
-mkdir -p "$TREE/usr/local/lib/drlink" \
-  "$TREE/var/lib/drlink/client-upgrades" \
-  "$TREE/etc/frp" \
-  "$TREE/etc/drlink"
+# --- Purge compatibility: --purge is an alias for complete single-role uninstall ---
+mkdir -p "$TREE/usr/local/lib/drlink" "$TREE/etc/drlink"
 echo 'shared' >"$TREE/usr/local/lib/drlink/frp-common.sh"
-echo 'client' >"$TREE/usr/local/lib/drlink/frp_enrollment_lifecycle.py"
 echo '{}' >"$TREE/var/lib/drlink/registry.json"
-echo 'draft' >"$TREE/var/lib/drlink/client-draft.json"
-mkdir -p "$TREE/var/lib/drlink/client-upgrades/x"
-echo '{"machine_id":"m1"}' >"$TREE/etc/frp/client-state.json"
-echo 'cfg' >"$TREE/etc/drlink/config.json"
+echo '{}' >"$TREE/etc/drlink/config.json"
 # Copy minimal project files helper into tree for uninstall
 cp "$ROOT/lib/frp_project_files.py" "$TREE/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$TREE/usr/local/lib/drlink/"
 
 if ! FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
     env -u FRP_PURGE_CONFIRM bash "$ROOT/uninstall-server.sh" --purge >/dev/null 2>"$WORK/purge-alias.err"; then
+  cat "$WORK/purge-alias.err" >&2
   fail "uninstall --purge alias should succeed without FRP_PURGE_CONFIRM"
 fi
 pass "PURGE_COMPAT_ALIAS"
 
-# Dual-role complete uninstall preserves client state
+# Conflicting Server and Agent identity must refuse uninstall without mutation.
 mkdir -p "$TREE/usr/local/lib/drlink" \
-  "$TREE/var/lib/drlink/client-upgrades/x" \
+  "$TREE/var/lib/drlink" \
   "$TREE/etc/frp" \
   "$TREE/etc/drlink"
 echo 'shared' >"$TREE/usr/local/lib/drlink/frp-common.sh"
 echo '{}' >"$TREE/var/lib/drlink/registry.json"
-echo 'draft' >"$TREE/var/lib/drlink/client-draft.json"
 echo '{"machine_id":"m1"}' >"$TREE/etc/frp/client-state.json"
-echo 'cfg' >"$TREE/etc/drlink/config.json"
+echo '{}' >"$TREE/etc/drlink/config.json"
 cp "$ROOT/lib/frp_project_files.py" "$TREE/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$TREE/usr/local/lib/drlink/"
-FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
-  bash "$ROOT/uninstall-server.sh" --purge --yes >/dev/null 2>"$WORK/purge.out" || true
-[[ -f "$TREE/etc/frp/client-state.json" ]] || fail "uninstall removed client-state"
-[[ -f "$TREE/var/lib/drlink/client-draft.json" ]] || fail "uninstall removed client-draft"
-[[ -d "$TREE/var/lib/drlink/client-upgrades" ]] || fail "uninstall removed client-upgrades"
-[[ ! -f "$TREE/var/lib/drlink/registry.json" ]] || fail "uninstall left registry"
-pass "SERVER_UNINSTALL_PRESERVES_CLIENT_ROLE"
-
-# --- Dual-role shared lib ownership ---
-mkdir -p "$TREE/usr/local/lib/drlink" "$TREE/usr/local/bin" \
-  "$TREE/etc/frp" "$TREE/etc/drlink"
-for f in frp-common.sh frp_mgmt_auth.py frp-client-common.sh \
-  frp-doctor-common.sh frp_doctor.py frp_ctl_grammar.py frp_cli_catalog.py frp_ctl_repl.py \
-  frp-role-ownership.sh frp_project_files.py server-project-files.manifest; do
-  cp "$ROOT/lib/$f" "$TREE/usr/local/lib/drlink/" 2>/dev/null \
-    || echo "x" >"$TREE/usr/local/lib/drlink/$f"
-done
-cp "$ROOT/lib/frp_project_files.py" "$TREE/usr/local/lib/drlink/"
-cp "$ROOT/lib/server-project-files.manifest" "$TREE/usr/local/lib/drlink/"
-cp "$ROOT/lib/frp-role-ownership.sh" "$TREE/usr/local/lib/drlink/"
-echo '{"machine_id":"m1"}' >"$TREE/etc/frp/client-state.json"
-echo '#!/bin/sh' >"$TREE/usr/local/bin/frp-client"
-chmod +x "$TREE/usr/local/bin/frp-client"
-echo 'cfg' >"$TREE/etc/drlink/config.json"
-# Server-only file that must be removed
-echo 'server-only' >"$TREE/usr/local/lib/drlink/frp-port-allocator.py"
-
-FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
-  bash "$ROOT/uninstall-server.sh" >/dev/null
-[[ -f "$TREE/usr/local/lib/drlink/frp-doctor-common.sh" ]] || fail "server uninstall removed doctor shared lib"
-[[ -f "$TREE/usr/local/lib/drlink/frp_ctl_grammar.py" ]] || fail "server uninstall removed ctl shared lib"
-[[ -f "$TREE/usr/local/lib/drlink/frp_cli_catalog.py" ]] || fail "server uninstall removed ctl catalog"
-[[ -f "$TREE/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "server uninstall removed client-common"
-[[ -f "$TREE/usr/local/bin/frp-client" ]] || fail "server uninstall removed frp-client"
-[[ ! -f "$TREE/usr/local/lib/drlink/frp-port-allocator.py" ]] || fail "server uninstall left server-only lib"
-pass "DUAL_ROLE_SERVER_UNINSTALL_PRESERVES_CLIENT_LIBS"
+before_conflict="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum)"
+if FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
+    bash "$ROOT/uninstall-server.sh" --purge --yes >/dev/null 2>"$WORK/conflict-uninstall.err"; then
+  fail "Server uninstall accepted conflicting Server/Agent identities"
+fi
+grep -qi 'conflict\|refusing' "$WORK/conflict-uninstall.err" || {
+  cat "$WORK/conflict-uninstall.err" >&2
+  fail "conflicting-role uninstall did not report refusal"
+}
+after_conflict="$(find "$TREE" -type f -print0 | sort -z | xargs -0 sha256sum)"
+[[ "$after_conflict" == "$before_conflict" ]] || fail "conflicting-role uninstall mutated installed data"
+pass "CONFLICTING_ROLE_UNINSTALL_NO_MUTATION"
 
 # --- Allocator runtime helpers list ---
 # shellcheck source=lib/frp-server-upgrade.sh
 . "$ROOT/lib/frp-server-upgrade.sh"
 for need in frp_mgmt_auth.py frp_pki.py frp_client_registry.py \
-  frp_enrollment_lifecycle.py frp_zero_touch.py frp_audit.py; do
+  frp_enrollment_lifecycle.py frp_zero_touch.py frp_audit.py drlink_v24.py; do
   found=0
   for rel in "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     [[ "$rel" == "$need" ]] && found=1

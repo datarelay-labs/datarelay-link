@@ -977,7 +977,8 @@ mkdir -p "$PURGE_ALIAS/etc/frp" "$PURGE_ALIAS/etc/drlink/pki" "$PURGE_ALIAS/var/
 echo token >"$PURGE_ALIAS/etc/frp/server_token"
 echo cakey >"$PURGE_ALIAS/etc/drlink/pki/ca.key"
 echo '{"clients":{}}' >"$PURGE_ALIAS/var/lib/drlink/registry.json"
-echo cfg >"$PURGE_ALIAS/etc/drlink/config.json"
+echo '{}' >"$PURGE_ALIAS/etc/drlink/config.json"
+cp "$ROOT/lib/frp_doctor.py" "$PURGE_ALIAS/usr/local/lib/drlink/"
 cp "$ROOT/lib/frp_project_files.py" "$PURGE_ALIAS/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$PURGE_ALIAS/usr/local/lib/drlink/"
 export FRP_UNINSTALL_TEST_ROOT="$PURGE_ALIAS"
@@ -995,7 +996,8 @@ mkdir -p "$PURGE_TREE/etc/frp" "$PURGE_TREE/etc/drlink/pki" "$PURGE_TREE/var/lib
 echo token >"$PURGE_TREE/etc/frp/server_token"
 echo cakey >"$PURGE_TREE/etc/drlink/pki/ca.key"
 echo '{"clients":{}}' >"$PURGE_TREE/var/lib/drlink/registry.json"
-echo cfg >"$PURGE_TREE/etc/drlink/config.json"
+echo '{}' >"$PURGE_TREE/etc/drlink/config.json"
+cp "$ROOT/lib/frp_doctor.py" "$PURGE_TREE/usr/local/lib/drlink/"
 cp "$ROOT/lib/frp_project_files.py" "$PURGE_TREE/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$PURGE_TREE/usr/local/lib/drlink/"
 export FRP_UNINSTALL_TEST_ROOT="$PURGE_TREE"
@@ -1015,7 +1017,8 @@ mkdir -p "$PARTIAL/etc/frp" "$PARTIAL/etc/drlink/pki" "$PARTIAL/var/lib/drlink" 
 echo token >"$PARTIAL/etc/frp/server_token"
 echo cakey >"$PARTIAL/etc/drlink/pki/ca.key"
 echo '{"clients":{}}' >"$PARTIAL/var/lib/drlink/registry.json"
-echo cfg >"$PARTIAL/etc/drlink/config.json"
+echo '{}' >"$PARTIAL/etc/drlink/config.json"
+cp "$ROOT/lib/frp_doctor.py" "$PARTIAL/usr/local/lib/drlink/"
 cp "$ROOT/lib/frp_project_files.py" "$PARTIAL/usr/local/lib/drlink/"
 cp "$ROOT/lib/server-project-files.manifest" "$PARTIAL/usr/local/lib/drlink/"
 export FRP_UNINSTALL_TEST_ROOT="$PARTIAL"
@@ -1097,101 +1100,15 @@ run_test_uninstaller client >"$WORKDIR/cu2.out" 2>"$WORKDIR/cu2.err" || fail "cl
 [[ ! -e "$CL/var/lib/drlink" ]] || fail "second client uninstall recreated var/lib"
 pass "CLIENT_UNINSTALL_IDEMPOTENT"
 
-# Internal shared-storage cleanup fixture, not supported dual-role product usage:
-# Agent uninstall must not delete pre-existing Server files / shared CLI.
-DUAL="$WORKDIR/dual"
-mkdir -p "$DUAL/etc/frp" "$DUAL/etc/drlink" "$DUAL/usr/local/bin" "$DUAL/usr/local/lib/drlink"
-echo server-token >"$DUAL/etc/frp/server_token"
-chmod 600 "$DUAL/etc/frp/server_token"
-echo 'bindPort=443' >"$DUAL/etc/frp/frps.toml"
-echo '{"public_host":"203.0.113.10"}' >"$DUAL/etc/drlink/config.json"
-echo '{"schema_version":1}' >"$DUAL/etc/frp/client-state.json"
-# Shared management entrypoints present before client uninstall.
-cat >"$DUAL/usr/local/bin/drlink" <<'EOF'
-#!/bin/sh
-case "$1" in
-  system)
-    case "$2" in
-      version) echo "drlink test 0.0.0";;
-      diagnostics) echo "doctor ok";;
-      *) echo "drlink $*";;
-    esac
-    ;;
-  show) if [ "$2" = "status" ]; then echo "Server status: ok (fixture)"; else echo "drlink $*"; fi;;
-  support) echo "support bundle ok";;
-  *) echo "drlink $*";;
-esac
-EOF
-chmod 0755 "$DUAL/usr/local/bin/drlink"
-printf '#!/bin/sh\necho frpctl\n' >"$DUAL/usr/local/bin/frpctl"
-chmod 0755 "$DUAL/usr/local/bin/frpctl"
-printf '#!/bin/sh\necho bundle\n' >"$DUAL/usr/local/bin/frp-support-bundle"
-chmod 0755 "$DUAL/usr/local/bin/frp-support-bundle"
-printf '#!/bin/sh\necho frpc\n' >"$DUAL/usr/local/bin/frpc"
-chmod 0755 "$DUAL/usr/local/bin/frpc"
-printf '#!/bin/sh\necho frp-client\n' >"$DUAL/usr/local/bin/frp-client"
-chmod 0755 "$DUAL/usr/local/bin/frp-client"
-echo 'shared' >"$DUAL/usr/local/lib/drlink/frp_doctor.py"
-echo 'shared' >"$DUAL/usr/local/lib/drlink/frp_support_bundle.py"
-echo 'client-only' >"$DUAL/usr/local/lib/drlink/frp-client-common.sh"
-export FRP_UNINSTALL_TEST_ROOT="$DUAL"
-run_test_uninstaller client >"$WORKDIR/dual.out" 2>"$WORKDIR/dual.err" || fail "dual-role client uninstall"
-[[ -f "$DUAL/etc/frp/server_token" ]] || fail "dual-role deleted server token"
-[[ -f "$DUAL/etc/drlink/config.json" ]] || fail "dual-role deleted server config"
-[[ ! -f "$DUAL/etc/frp/client-state.json" ]] || fail "dual-role left client state"
-[[ ! -f "$DUAL/usr/local/bin/frpc" ]] || fail "dual-role left frpc"
-[[ ! -f "$DUAL/usr/local/bin/frp-client" ]] || fail "dual-role left frp-client"
-[[ ! -f "$DUAL/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "dual-role left client-only lib"
-[[ -x "$DUAL/usr/local/bin/drlink" ]] || fail "dual-role removed shared drlink"
-[[ -x "$DUAL/usr/local/bin/frpctl" ]] || fail "dual-role removed shared frpctl"
-[[ -x "$DUAL/usr/local/bin/frp-support-bundle" ]] || fail "dual-role removed support-bundle"
-[[ -f "$DUAL/usr/local/lib/drlink/frp_doctor.py" ]] || fail "dual-role removed doctor lib"
-"$DUAL/usr/local/bin/drlink" system version | grep -q 'drlink test' || fail "dual-role drlink version broken"
-"$DUAL/usr/local/bin/drlink" show status | grep -q 'Server status' || fail "dual-role drlink status broken"
-"$DUAL/usr/local/bin/drlink" system diagnostics | grep -q 'doctor ok' || fail "dual-role doctor missing"
-pass "DUAL_ROLE_CLIENT_UNINSTALL_PRESERVES_SERVER_CLI"
-
-# Opposite internal shared-storage cleanup fixture (dual-role use is unsupported):
-# Server uninstall must keep the remaining Agent files / shared CLI usable.
-DUAL2="$WORKDIR/dual2"
-mkdir -p "$DUAL2/etc/frp" "$DUAL2/etc/drlink" "$DUAL2/usr/local/bin" "$DUAL2/usr/local/lib/drlink" \
-  "$DUAL2/etc/systemd/system" "$DUAL2/var/lib/drlink"
-echo server-token >"$DUAL2/etc/frp/server_token"
-chmod 600 "$DUAL2/etc/frp/server_token"
-echo 'bindPort=443' >"$DUAL2/etc/frp/frps.toml"
-echo '{"public_host":"203.0.113.10","registry_file":"/var/lib/drlink/registry.json"}' >"$DUAL2/etc/drlink/config.json"
-echo '{"schema_version":2,"clients":{}}' >"$DUAL2/var/lib/drlink/registry.json"
-echo '{"schema_version":1}' >"$DUAL2/etc/frp/client-state.json"
-touch "$DUAL2/etc/systemd/system/drlink-server.service"
-touch "$DUAL2/etc/systemd/system/drlink-client.service"
-cat >"$DUAL2/usr/local/bin/drlink" <<'EOF'
-#!/bin/sh
-case "$1" in
-  system) if [ "$2" = "version" ]; then echo "drlink Agent Host 0.0.0"; else echo "drlink $*"; fi;;
-  show) if [ "$2" = "status" ]; then echo "Agent status: ok (fixture)"; else echo "drlink $*"; fi;;
-  *) echo "drlink $*";;
-esac
-EOF
-chmod 0755 "$DUAL2/usr/local/bin/drlink"
-printf '#!/bin/sh\necho frpc\n' >"$DUAL2/usr/local/bin/frpc"
-chmod 0755 "$DUAL2/usr/local/bin/frpc"
-echo 'client-only' >"$DUAL2/usr/local/lib/drlink/frp-client-common.sh"
-echo 'shared' >"$DUAL2/usr/local/lib/drlink/frp_doctor.py"
-export FRP_UNINSTALL_TEST_ROOT="$DUAL2"
-run_test_uninstaller server >"$WORKDIR/dual2.out" 2>"$WORKDIR/dual2.err" || fail "dual-role server uninstall"
-[[ -f "$DUAL2/etc/frp/client-state.json" ]] || fail "dual-role server uninstall removed client state"
-[[ -x "$DUAL2/usr/local/bin/drlink" ]] || fail "dual-role server uninstall removed client drlink"
-[[ -x "$DUAL2/usr/local/bin/frpc" ]] || fail "dual-role server uninstall removed frpc"
-[[ -f "$DUAL2/usr/local/lib/drlink/frp-client-common.sh" ]] || fail "dual-role server uninstall removed client-common"
-[[ ! -f "$DUAL2/etc/frp/server_token" ]] || fail "dual-role server uninstall left server token"
-[[ ! -f "$DUAL2/etc/drlink/config.json" ]] || fail "dual-role server uninstall left server config"
-[[ ! -f "$DUAL2/var/lib/drlink/registry.json" ]] || fail "dual-role server uninstall left registry"
-"$DUAL2/usr/local/bin/drlink" system version | grep -q 'drlink Agent Host' || fail "remaining Agent drlink broken after Server uninstall"
-pass "DUAL_ROLE_SERVER_UNINSTALL_PRESERVES_CLIENT_CLI"
+# Combined Server/Agent uninstall behavior is covered by the fail-closed
+# no-mutation regressions in test-server-uninstall-fail-closed.sh and
+# test-uninstall-zero-residue.sh; this lifecycle suite exercises supported
+# single-role installation and removal only.
 
 # ---------------------------------------------------------------------------
 # Client installer re-run
 # ---------------------------------------------------------------------------
+unset FRP_SERVER_TEST_ROOT FRP_UNINSTALL_TEST_ROOT FRP_ROLE_TEST_ROOT
 export FRP_CLIENT_SOURCED=1
 # shellcheck source=../install-client.sh
 . "$ROOT/install-client.sh"
@@ -1502,11 +1419,15 @@ pass "BACKUP_RETENTION"
 # Role detection
 export FRP_ROLE_TEST_ROOT="$SRV"
 frp_detect_host_role
-[[ "$FRP_HOST_ROLE" == server || "$FRP_HOST_ROLE" == both ]] || fail "detect server role got $FRP_HOST_ROLE"
+[[ "$FRP_HOST_ROLE" == server ]] || fail "detect server role got $FRP_HOST_ROLE"
 export FRP_ROLE_TEST_ROOT="$UP"
 frp_detect_host_role
 [[ "$FRP_HOST_ROLE" == client ]] || fail "detect client role got $FRP_HOST_ROLE"
 pass "ROLE_DETECTION"
+unset FRP_ROLE_TEST_ROOT
+
+bash "$ROOT/tests/test-single-role-preflight.sh" || fail "SINGLE_ROLE_PREFLIGHT"
+pass "SINGLE_ROLE_PREFLIGHT"
 
 # systemd unit update uses atomic install helpers
 grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "unit writer"

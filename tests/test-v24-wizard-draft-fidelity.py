@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Wizard draft fidelity (F-01/F-03/F-04/F-05).
+
+The Remote Access / Internet Access Wizards must apply exactly what the operator reviewed:
+the stored or drafted Enabled value is the default (never a silent re-enable), a draft object
+that the operator abandoned in Review/Edit is never committed, and an optional Expires field
+exists in the Edit path. Real ControlPlane fixtures and the real Wizard are used.
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_control_cli as cli  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_v24_wizard import ScriptedIO, set_wizard_io  # noqa: E402
+
+_OPTION = re.compile(r"^\s*(\d+)\) (.+)$")
+
+
+class LabelIO(ScriptedIO):
+    """Answers by the label shown in the latest menu; other answers are typed as-is."""
+
+    def __init__(self, answers):
+        super().__init__(answers)
+        self._menu: dict[str, str] = {}
+        self._seen: dict[str, str] = {}
+
+    def write(self, text):
+        super().write(text)
+        for line in str(text).splitlines():
+            found = _OPTION.match(line)
+            if found:
+                self._seen[found.group(2).strip()] = found.group(1)
+
+    def ask(self, prompt=""):
+        self._menu, self._seen = dict(self._seen), {}
+        raw = super().ask(prompt)
+        return self._menu.get(raw, raw)
+
+
+def _server_root(tmp: str) -> None:
+    for sub in ("etc/frp", "etc/drlink", "var/lib/drlink"):
+        Path(tmp, sub).mkdir(parents=True, exist_ok=True)
+    Path(tmp, "etc/frp/frps.toml").write_text('bindPort = 7000\n', encoding="utf-8")
+
+
+class WizardDraftFidelity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-wizfid-")
+        _server_root(self.tmp)
+        os.environ.update({"FRP_DEPLOY_TEST_ROOT": self.tmp, "DRLINK_CONFIRM": "yes",
+                           "DRLINK_SKIP_ACTIVATION": "1"})
+        self.plane = ControlPlane(self.tmp)
+        v24.ensure_v2_schema(self.plane.conn)
+        for name, value in (("ubuntu-prod", "198.51.100.10"), ("lab", "198.51.100.20")):
+            self.plane.set_object_type(name, "host")
+            self.plane.set_object_value(name, value)
+        v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
+        self._rule("base")  # the first Rule fixes the whitelist policy, so the Wizard never asks the mode
+
+    def tearDown(self):
+        set_wizard_io(None)
+        self.plane.close()
+        for key in ("FRP_DEPLOY_TEST_ROOT", "DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION"):
+            os.environ.pop(key, None)
+
+    def _rule(self, name, **kwargs):
+        kwargs.setdefault("enabled", True)
+        v24.set_access_rule(self.plane, "remote", name, mode="whitelist", source="ubuntu-prod",
+                            destination="lab", service="ssh", oneshot=True, **kwargs)
+
+    def _wizard(self, name, answers, family="remote-access"):
+        scripted = LabelIO(answers)
+        set_wizard_io(scripted)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.dispatch(["set", family, name], root=self.tmp, plane=self.plane)
+        return rc, out.getvalue() + "".join(scripted.out)
+
+    def _saved(self, name):
+        return self.plane._get_rule("remote", name)
+
+    def test_enter_at_enabled_keeps_a_disabled_rule_disabled(self):
+        self._rule("keep-off", enabled=False)
+        self.assertEqual(self._saved("keep-off")["enabled"], 0)
+        rc, text = self._wizard("keep-off", ["ubuntu-prod", "lab", "ssh", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self._saved("keep-off")["enabled"], 0, text)
+        self.assertIn("Enabled     : NO", text)
+
+    def test_edit_after_choosing_no_keeps_the_disabled_draft(self):
+        rc, text = self._wizard("draft-off", ["ubuntu-prod", "lab", "ssh", "n", "Edit",
+                                              "ubuntu-prod", "lab", "ssh", "", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self._saved("draft-off")["enabled"], 0, text)
+
+    def test_new_rule_still_defaults_to_enabled(self):
+        rc, text = self._wizard("fresh-on", ["ubuntu-prod", "lab", "ssh", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self._saved("fresh-on")["enabled"], 1, text)
+
+    def test_abandoned_inline_object_is_not_committed(self):
+        rc, text = self._wizard("abandon", [
+            "+ Create Network Object", "tmp-src", "ip", "203.0.113.10", "lab", "ssh", "y", "Edit",
+            "ubuntu-prod", "lab", "ssh", "y", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertIsNotNone(self._saved("abandon"), text)
+        self.assertIsNone(self.plane.get_object("tmp-src"), "the abandoned draft object was committed")
+
+    def test_inline_object_that_stays_selected_is_still_created(self):
+        rc, text = self._wizard("keep-inline", [
+            "+ Create Network Object", "kept-src", "ip", "203.0.113.11", "lab", "ssh", "y", "Edit",
+            "kept-src", "lab", "ssh", "y", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertIsNotNone(self.plane.get_object("kept-src"), text)
+
+    def test_expiry_is_an_optional_field_in_the_edit_path_only(self):
+        rc, text = self._wizard("exp-new", ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertNotIn("Expires (", text, "normal flow must not gain a prompt")
+        self.assertIsNone(v24.rx.row_expires_at(self._saved("exp-new")) if hasattr(v24, "rx") else None)
+        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "Edit",
+                                             "ubuntu-prod", "lab", "ssh", "y", "24h", "Apply"])
+        self.assertEqual(rc, 0, text)
+        import drlink_rule_expiry as rx
+        self.assertIsNotNone(rx.row_expires_at(self._saved("exp-edit")), text)
+
+    def test_existing_expiry_is_kept_on_enter_and_cleared_by_never(self):
+        import drlink_rule_expiry as rx
+        self._rule("exp-keep", expires="24h")
+        before = rx.row_expires_at(self._saved("exp-keep"))
+        self.assertIsNotNone(before)
+        rc, text = self._wizard("exp-keep", ["ubuntu-prod", "lab", "ssh", "y", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(rx.row_expires_at(self._saved("exp-keep")), before, text)
+        rc, text = self._wizard("exp-keep", ["ubuntu-prod", "lab", "ssh", "y", "never", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertIsNone(rx.row_expires_at(self._saved("exp-keep")), text)
+
+    def test_invalid_expiry_stays_on_the_step_and_changes_nothing(self):
+        rc, text = self._wizard("exp-bad", ["ubuntu-prod", "lab", "ssh", "y", "Edit",
+                                            "ubuntu-prod", "lab", "ssh", "y", "tomorrow", "cancel"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("expires needs", text)
+        self.assertIsNone(self._saved("exp-bad"))
+
+
+    def test_inline_service_object_never_replaces_an_existing_definition(self):
+        rc, text = self._wizard("dup-svc", ["ubuntu-prod", "lab", "+ Create Service Object", "ssh"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("already exists", text)
+        row = self.plane.conn.execute("SELECT port FROM service_objects WHERE name='ssh'").fetchone()
+        self.assertEqual(row["port"], 22, text)
+
+    def test_inline_network_object_never_replaces_an_existing_definition(self):
+        before = dict(self.plane.get_object("lab"))
+        rc, text = self._wizard("dup-net", ["+ Create Network Object", "lab"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("already exists", text)
+        self.assertEqual(dict(self.plane.get_object("lab")), before, text)
+
+    def test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit(self):
+        rc, text = self._wizard("svc-draft", ["this-host", "ssh", "none", "n", "Edit",
+                                              "this-host", "ssh", "", "", "Cancel"], family="remote-service")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(text.count("Enabled     : NO"), 2, text)
+        self.assertNotIn("Enabled     : YES", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

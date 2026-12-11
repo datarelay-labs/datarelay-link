@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MASTER = ROOT / "docs" / "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"
+MASTER = ROOT / "docs" / "DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md"
 IA = ROOT / "docs" / "Data Relay Link CLI Information Architecture.md"
 PRODUCT = ROOT / "docs" / "PRODUCT_MASTER.md"
 
@@ -29,12 +29,32 @@ FORBIDDEN_AS_NORMATIVE_ROOT = (
 
 
 class DocConsistencyV24(unittest.TestCase):
+    def test_retired_ai_specific_cli_master_path_is_absent(self):
+        retired = ROOT / "docs" / "DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md"
+        self.assertFalse(retired.exists(), str(retired))
+
+    def test_runtime_and_test_callers_use_generic_cli_reference_name(self):
+        paths = (
+            ROOT / "lib/drlink_v24_wizard.py",
+            ROOT / "lib/drlink_v24_ai_identity.py",
+            ROOT / "tests/test-session-expiry-admission-only.py",
+            ROOT / "tests/test-v24-cli-product-closure.py",
+            ROOT / "tools/generate_cli_only_e2e_contract.py",
+        )
+        for path in paths:
+            self.assertTrue(path.is_file(), str(path))
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("CLI/AI Master", text, str(path))
+        for path in paths[:3]:
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("CLI Reference", text, str(path))
+
     def test_master_exists(self):
         self.assertTrue(MASTER.is_file())
 
     def test_ia_defers_to_master(self):
         text = IA.read_text(encoding="utf-8")
-        self.assertIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", text)
+        self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", text)
         self.assertIn("the Master wins", text)
         for item in REQUIRED_SERVER_MENU:
             self.assertIn(item, text)
@@ -46,7 +66,7 @@ class DocConsistencyV24(unittest.TestCase):
 
     def test_product_master_cli_aligned(self):
         text = PRODUCT.read_text(encoding="utf-8")
-        self.assertIn("DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md", text)
+        self.assertIn("DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md", text)
         for item in REQUIRED_SERVER_MENU:
             self.assertIn(item, text)
         self.assertIn("Fixed TCP is a Service Object subtype", text)
@@ -83,6 +103,12 @@ class DocConsistencyV24(unittest.TestCase):
         self.assertIn("canonical `configurationBundle` mapping", checklist)
         self.assertNotIn("kind: ConfigurationBundle", bundle)
 
+    def test_release_checklist_scopes_retained_ai_mcp_to_applicable_surfaces(self):
+        checklist = (ROOT / "docs" / "RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
+        self.assertIn("retained AI/MCP evidence is required only for the product surfaces specified by the canonical FCS contract", checklist)
+        self.assertIn("Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror", checklist)
+        self.assertNotIn("Every applicable feature/FCS requires 100% Direct-user and AI-assisted persona coverage", checklist)
+
     def test_changelog_target_matches_current_policy_and_agent_menu(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         target = changelog.split("## 2.4.0 — development target", 1)[1].split("## Historical releases", 1)[0]
@@ -108,7 +134,7 @@ class DocConsistencyV24(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "lib"))
         import frp_cli_catalog as catalog
         paths = [ROOT / "README.md", ROOT / "README.ko.md", *(ROOT / "docs").glob("*.md")]
-        obsolete = re.compile(r"\bai-mcp\b|AI MCP Setup|Connect or manage AI service|MCP Bridge settings / diagnostics")
+        obsolete = re.compile(r"(?<!retained-)\bai-mcp\b|AI MCP Setup|Connect or manage AI service|MCP Bridge settings / diagnostics")
         for path in paths:
             text = path.read_text(encoding="utf-8")
             with self.subTest(path=path.name):

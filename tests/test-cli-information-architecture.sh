@@ -45,14 +45,32 @@ for label in Status Diagnostics "Support Bundle" "Version Information" Updates; 
 done
 pass CLIENT_ROOT_DOMAINS
 
-BOTH_MENU="$(python3 - <<'PY'
+INVALID_ROLE_MENU="$(python3 - <<'PY'
 import frp_cli_catalog as c
 print(c.render_guided_menu("both"))
 PY
 )"
-echo "$BOTH_MENU" | grep -q 'Managed Hosts' || fail "dual-role must use server domain root"
-! echo "$BOTH_MENU" | grep -q 'Client operations' || fail "dual-role must not split Client/Server ops"
-pass DUAL_ROLE_SERVER_DOMAIN_ROOT
+[[ -z "$INVALID_ROLE_MENU" ]] || fail "unsupported both-role menu must be empty"
+python3 - <<'PY' || fail "unsupported role must not resolve to a product role"
+import frp_cli_catalog as c
+import frp_ctl_grammar as g
+assert c.role_parts("both") == (False, False)
+assert c.role_parts("dual") == (False, False)
+assert c._nav_key_for_role("conflict") == ""
+assert g._role_parts("both") == (False, False)
+assert g._role_parts("dual") == (False, False)
+PY
+pass REJECT_UNSUPPORTED_COMBINED_ROLE
+
+# Public reference must match the enforced single-role installation contract.
+if grep -q 'A dual-role host exposes' "$ROOT/docs/CLI_REFERENCE.md"; then
+  fail "CLI_REFERENCE_MUST_NOT_DOCUMENT_UNSUPPORTED_DUAL_ROLE"
+fi
+grep -q 'A host supports one installed role: Server or Agent' "$ROOT/docs/CLI_REFERENCE.md" ||
+  fail "CLI_REFERENCE_MUST_EXPLAIN_SINGLE_ROLE_BOUNDARY"
+grep -q 'read-only `system diagnostics` remains available to inspect that state' "$ROOT/docs/CLI_REFERENCE.md" ||
+  fail "CLI_REFERENCE_MUST_PRESERVE_READ_ONLY_CONFLICT_DIAGNOSTICS"
+pass CLI_REFERENCE_SINGLE_ROLE_CONTRACT
 
 # --- ROOT ? / help domain-oriented ---
 QMARK="$(python3 - <<'PY'
@@ -244,8 +262,10 @@ pass SUBMENU_VERSION_BANNER_NOT_REPEATED
 grep -q 'CLI Information Architecture' docs/PRODUCT_MASTER.md \
   || fail "PRODUCT_MASTER missing IA section"
 grep -q 'Internet Access' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Internet Access"
-grep -q 'DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md' docs/PRODUCT_MASTER.md \
-  || fail "PRODUCT_MASTER missing CLI/AI Master SSOT"
+grep -q 'DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md' docs/PRODUCT_MASTER.md \
+  || fail "PRODUCT_MASTER missing CLI Master SSOT"
+! grep -q 'CLI/AI Master SSOT' docs/PRODUCT_MASTER.md \
+  || fail "PRODUCT_MASTER still labels the generic CLI Master as AI-specific"
 grep -q 'Managed Hosts' docs/PRODUCT_MASTER.md || fail "PRODUCT_MASTER missing Managed Hosts"
 grep -q 'help commands' docs/CLI_REFERENCE.md || fail "CLI_REFERENCE missing help commands"
 ! grep -qE '^access list$' docs/CLI_REFERENCE.md || fail "CLI_REFERENCE still teaches access list"

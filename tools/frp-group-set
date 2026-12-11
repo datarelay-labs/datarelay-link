@@ -103,8 +103,8 @@ def audit(event, **fields):
     if module is not None:
         try:
             module.emit(event, **fields)
-        except Exception:
-            pass
+        except Exception as exc:
+            print('WARNING: managed-host group audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 
 
 def cmd_create(args):

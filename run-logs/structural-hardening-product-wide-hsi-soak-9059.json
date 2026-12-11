@@ -1,0 +1,23 @@
+{
+  "source_head": "9059d44a25bf6c0c5a8388dc9b1ff687f057906b",
+  "configured_timeout_seconds": 3600,
+  "sni": "svc-a.test",
+  "fixture": "isolated loopback nginx stream",
+  "connected_at_utc": "2026-12-06T13:51:53.520298+00:00",
+  "started_monotonic": 4922791.916997231,
+  "started_boottime": 4922791.917037321,
+  "started_realtime": 1796565113.5202847,
+  "last_open_monotonic_seconds": 3300.814,
+  "last_open_wall_elapsed_seconds": 3300.814,
+  "last_open_boottime_seconds": 3300.814,
+  "last_open_at_utc": "2026-12-06T14:46:54.334068+00:00",
+  "still_open_at_seconds": 3590.158,
+  "still_open_wall_elapsed_seconds": 3590.158,
+  "still_open_boottime_seconds": 3590.158,
+  "still_open_at_utc": "2026-12-06T14:51:43.678030+00:00",
+  "closed_at_seconds": 3599.999,
+  "closed_wall_elapsed_seconds": 3599.999,
+  "closed_boottime_seconds": 3599.999,
+  "closed_at_utc": "2026-12-06T14:51:53.518991+00:00",
+  "result": "PASS"
+}

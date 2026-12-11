@@ -2,9 +2,9 @@
 
 > AI Access reconciliation target: [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Audit catalog, help, completion, menu and Web UI against the single target grammar; retired command paths must not be executable or discoverable. Verify real installed behavior only; discrepancies are findings until implementation and actual rerun.
 
-> **Document role:** Canonical non-destructive audit contract for product capability ↔ public CLI + AI-assisted operator support ↔ operator workflow coherence
+> **Document role:** Canonical non-destructive audit contract for product capability ↔ public CLI + retained AI/MCP behavior ↔ operator workflow coherence
 > **Executor:** current owner-selected runtime (default CHATGPT_CHAT); FCS_CLI_ONLY and FCS_FULL use distinct coverage gates.
-> **Scope:** feature/CLI/AI-assisted workflow completeness, uniqueness, discoverability, terminology, procedure, structure, safety contract, recovery guidance, and audit cleanup
+> **Scope:** feature/CLI workflow completeness, uniqueness, discoverability, terminology, procedure, structure, safety contract, recovery guidance, retained AI/MCP behavior, and audit cleanup
 > **Target:** v2.4.0 as the active full-product baseline, including AI Access and MCP Bridge; later versions only when explicitly qualified
 > **Execution boundary:** this audit is **runtime non-destructive**. It never changes Data Relay Link product state.
 > **Release relationship:** release qualification may consume a completed reconciliation result, but candidate installation/lifecycle qualification belongs to release/FULL_USER_E2E workflows
@@ -19,11 +19,11 @@ Select **exactly one** execution profile at the start:
 | Profile | Trigger | Direct coverage | AI/MCP coverage | Authorized runtime effects | Result |
 |---|---|---|---|---|---|
 | `FCS_CLI_ONLY` | Owner requests ChatGPT to inspect/test CLI ↔ feature ↔ scenario **without AI/MCP** | FCS-001..006 and FCS-009..015 = **13** direct scenarios | FCS-007/008 `EXCLUDED_AI_MCP`; omit only AI/MCP substeps elsewhere | **Non-destructive** discovery/help/Tab/menu/read-only diagnostics plus isolated regression as supporting evidence | `FCS_CLI_ONLY=PASS|FAIL|PARTIAL`, **not** full FCS release qualification |
-| `FCS_FULL` | Explicit Full Feature/CLI/AI workflow reconciliation or release FCS gate | All **15** | All **15** with truly independent AI-supported role evidence where required; FCS-007/008 included | Same non-destructive boundary | `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS|FAIL` (full FCS only) |
+| `FCS_FULL` | Explicit Full Feature/CLI/AI workflow reconciliation or release FCS gate | All **15** Direct workflows | Retained AI/MCP evidence for Permission Objects and FCS-003/007/008 only; other rows carry reason-coded N/A | Same non-destructive boundary | `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS|FAIL` (full FCS only) |
 
-This v2.4.0 release **includes** AI Access and MCP Bridge. Their exclusion is **test-profile-only**. `FCS_CLI_ONLY` keeps 15 canonical ledger rows: 13 Direct results and 2 `EXCLUDED_AI_MCP`, and does **not** claim the canonical release FCS result. Apply the AI-adviser thread, same-scenario AI parity, first-answer, AI coverage, `MCP_TLS_OAUTH` and AI-only required feature keys **only to `FCS_FULL`**. Full release checks are not preconditions for a direct-only audit.
+This v2.4.0 release **includes** AI Access and MCP Bridge. Their exclusion is **test-profile-only**. `FCS_CLI_ONLY` keeps 15 canonical ledger rows: 13 Direct results and 2 `EXCLUDED_AI_MCP`, and does **not** claim the canonical release FCS result. Ordinary CLI workflows no longer require a separate AI configuration adviser or mirror. In `FCS_FULL`, preserve retained AI/MCP evidence for `PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, and FCS-003/007/008; every other feature/FCS row must state `NOT_APPLICABLE_WITH_REASON` with a concrete reason. Full release checks are not preconditions for a direct-only audit.
 
-Because FCS is specifically the **non-destructive surface reconciliation**, any actually mutating install/create/edit/delete/reboot/restore/performance/traffic function E2E belongs to `docs/CLI_ONLY_E2E_SCENARIOS.md` (100 scenarios), not to this audit. A deliberate request for CLI functionality E2E selects that latter contract; do not smuggle FCS's no-mutation restriction into it.
+Because FCS is specifically the **non-destructive surface reconciliation**, any actually mutating install/create/edit/delete/reboot/restore/performance/traffic function E2E belongs to `docs/CLI_ONLY_E2E_SCENARIOS.md` (102 scenarios), not to this audit. A deliberate request for CLI functionality E2E selects that latter contract; do not smuggle FCS's no-mutation restriction into it.
 
 **Shared failure rule:** no global `LAB_GO`, all-host-GO, MCP readiness, clean-room reset, full CI wait or historical denial blocks an independent nonconflicting FCS check. Recheck present permissions for the same tool/target; a genuine **current** denied operation stays denied, without rerouting it. Missing Server/Agent/TTY blocks only corresponding live persona evidence, while document, public help and source-auditor evidence continue. Record actual exceptions without inventing PASS. Actual SSH/session/process ownership is a resource-conflict gate only for the **same** mutable resource/RUN_ID.
 
@@ -84,13 +84,13 @@ A second ChatGPT/tool session, scheduler, or operator must not reuse an existing
 
 ### Meaning of Scenario
 
-`Scenario` means an **operator workflow audit scenario**: verify that a user can discover and understand the complete CLI lifecycle from one step to the next, both directly and with AI assistance.
+`Scenario` means an **operator workflow audit scenario**: verify that a user can discover and understand the complete CLI lifecycle from one step to the next. Retained AI/MCP behavior is audited only for AI Identity/Access and MCP TLS/OAuth.
 
-Every applicable feature/FCS in **FCS_FULL** has two audit lanes. In **FCS_CLI_ONLY**, use only the Direct lane; FCS-007/008 have explicit EXCLUDED_AI_MCP dispositions:
+Every applicable feature/FCS in **FCS_FULL** has a Direct lane. Permission Objects and FCS-003/007/008 also retain applicable AI/MCP evidence. In **FCS_CLI_ONLY**, use only the Direct lane; FCS-007/008 have explicit EXCLUDED_AI_MCP dispositions:
 
 ~~~text
 DIRECT_USER_LANE = operator pursues the goal through public drlink UX
-AI_ASSISTED_USER_LANE = the same operator states the same natural-language goal to AI and follows AI guidance grounded only in user-visible product output
+RETAINED_AI_MCP_LANE = actual AI Identity/Access or MCP TLS/OAuth behavior with evidence
 ~~~
 
 It does **not** mean executing live state-changing operations.
@@ -125,21 +125,21 @@ Stop only the specific check that cannot safely continue. Mark only that check `
 
 Update the active `[AI Work]` GitHub Issue **once, after the audit has exhausted all executable checks and final counters/summary are complete**.
 
-### User-role execution and AI-assisted parity — hard gate
+### Direct user execution and retained AI/MCP evidence — hard gate
 
 The primary executor is always a **realistic operator/user persona**, never a shell/Python test wrapper.
 
-**In `FCS_FULL` only**, independent Direct and AI-assisted User roles must execute equivalent public workflows with a truly separate tool-free AI Adviser; preserve first-answer and per-scenario evidence following `docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md`. The owner-selected runtime performs or coordinates these real separate actor sessions; absence of true isolation prevents **full** FCS PASS but never blocks independent `FCS_CLI_ONLY` Direct lanes. For `FCS_CLI_ONLY` use only the real Direct User role and classify FCS-007/008 `EXCLUDED_AI_MCP`. Automated scripts are evidence collectors, not acting personas.
+In `FCS_FULL`, the real Direct User role covers all 15 workflows. Retained AI/MCP evidence is required for Permission Objects, AI Identity/Access, MCP TLS/OAuth, and FCS-003/007/008; these receipts must reflect actual applicable product behavior and include evidence. Do not create an external AI configuration adviser/mirror for ordinary CLI workflows. For `FCS_CLI_ONLY`, use only the real Direct User role and classify FCS-007/008 `EXCLUDED_AI_MCP`. Automated scripts are evidence collectors, not acting personas.
 
-For each **in-profile** Feature and FCS (full AI/mirror steps apply only to FCS_FULL):
+For each **in-profile** Feature and FCS:
 
 1. assign an explicit role/mission such as first-time Server Operator, Agent Operator, DRLink Administrator, Incident Responder, or Platform Maintainer;
 2. run the Direct lane from the public `drlink` entry point and user-visible discovery surfaces;
-3. run an AI-assisted mirror from the same natural-language goal;
-4. give the AI only information a real operator could see: public CLI/menu/help/wizard/error/status output and the operator's goal;
-5. do not give the acting persona or AI the CLI/AI Master, scenario oracle, source code, test code, parser/catalog internals, hidden commands, or expected syntax before the lane is dispositioned;
+3. For `PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, FCS-003, FCS-007, and FCS-008, record the applicable retained AI/MCP lane; for ordinary CLI workflows record a reason-coded N/A and do not create an external adviser/mirror;
+4. give an actual AI/MCP lane only information and authorization available to its real user; do not invent synthetic AI receipts;
+5. do not give the acting persona or AI the CLI Master, scenario oracle, source code, test code, parser/catalog internals, hidden commands, or expected syntax before the lane is dispositioned;
 6. for mutation-bearing steps, ask the AI/operator to discover and explain the supported public action, expected confirmation/risk/recovery path, but do **not** execute the mutation on assigned runtime state;
-7. compare whether Direct and AI-assisted lanes reach the same canonical feature/workflow model and actionable next steps.
+7. compare the retained AI/MCP result with its canonical feature/workflow contract where that lane applies.
 
 AI may recommend a complete one-shot CLI command or ConfigurationBundle when that is the supported public product model. In this non-destructive audit, mutation-bearing output is inspected for canonical grammar/semantics and is not applied.
 
@@ -149,7 +149,7 @@ Scripts, test harnesses, grep/parser scanners, and isolated automated suites are
 - preload the persona with the command sequence;
 - generate the primary FCS result by replaying a scripted command list;
 - substitute for an AI conversation with a natural-language operator goal;
-- convert automated PASS into Direct-user or AI-assisted PASS.
+- convert automated PASS into Direct-user or retained AI/MCP PASS.
 
 Parallel execution means multiple independent **persona-led audit lanes** plus separate auditor/supporting-evidence lanes. It does not mean replacing user-role testing with one wrapper script that runs everything.
 
@@ -160,10 +160,9 @@ PRIMARY_PERSONA_EXECUTOR=OWNER_SELECTED_RUNTIME
 SCRIPTED_USER_SCENARIO_EXECUTION=FORBIDDEN
 AUTOMATED_HARNESS_ROLE=SUPPLEMENTAL_ONLY
 DIRECT_USER_FEATURE_COVERAGE=100%
-AI_ASSISTED_FEATURE_COVERAGE=100%|EXCLUDED_IN_FCS_CLI_ONLY
+RETAINED_AI_MCP_FEATURE_COVERAGE=100%_OF_PERMISSION_IDENTITY_AND_MCP_KEYS
 DIRECT_USER_FCS_COVERAGE=100%_OF_SELECTED_13_OR_15
-AI_ASSISTED_FCS_COVERAGE=100%|EXCLUDED_IN_FCS_CLI_ONLY
-AI_INPUT=NATURAL_LANGUAGE_GOAL_PLUS_USER_VISIBLE_OUTPUT_ONLY  # FCS_FULL only
+RETAINED_AI_MCP_FCS_COVERAGE=FCS-003_007_AND_008_IN_FCS_FULL
 ~~~
 
 ### Maximum-safe parallel execution — hard gate
@@ -212,7 +211,7 @@ ledger/execution-lanes.tsv
   LANE_ID  KIND  START_UTC  END_UTC  RESULT  PREREQUISITE  EVIDENCE
 ~~~
 
-Each logical Direct persona, AI-assisted persona, runtime-read lane, document scan, post-hoc catalog/parser audit, and isolated deterministic suite may count once when it is independently scheduled. A retry of the same lane does not increment the lane count.
+Each logical Direct persona, retained AI/MCP lane, runtime-read lane, document scan, post-hoc catalog/parser audit, and isolated deterministic suite may count once when it is independently scheduled. A retry of the same lane does not increment the lane count.
 
 Derive `PARALLEL_LANES_STARTED` and `MAX_SIMULTANEOUS_ACTIVE_LANES` from this ledger/timeline. Do not estimate them from memory or tool-call history. Record an avoidable serial wait only when an eligible named lane remained runnable and intentionally unscheduled while another lane was awaited.
 
@@ -220,7 +219,7 @@ A run that intentionally leaves independent runnable checks idle while waiting o
 
 ~~~text
 AUDIT_PROFILE=CLI_FEATURE_SCENARIO_RECONCILIATION
-AUDIT_SEMANTICS=FEATURE_CLI_AI_OPERATOR_WORKFLOW
+AUDIT_SEMANTICS=FEATURE_CLI_RETAINED_AI_MCP_WORKFLOW
 FIRST_ACTION=EXECUTE
 USER_ROLE_EXECUTION=REQUIRED
 PRIMARY_PERSONA_EXECUTOR=OWNER_SELECTED_RUNTIME
@@ -228,9 +227,9 @@ PRIMARY_PERSONA_EXECUTOR=OWNER_SELECTED_RUNTIME
 SCRIPTED_USER_SCENARIO_EXECUTION=FORBIDDEN
 AUTOMATED_HARNESS_ROLE=SUPPLEMENTAL_ONLY
 DIRECT_USER_FEATURE_COVERAGE_REQUIRED=100%
-AI_ASSISTED_FEATURE_COVERAGE_REQUIRED=100%|EXCLUDED_IN_FCS_CLI_ONLY
+RETAINED_AI_MCP_FEATURE_COVERAGE_REQUIRED=100%_OF_PERMISSION_IDENTITY_AND_MCP_KEYS
 DIRECT_USER_FCS_COVERAGE_REQUIRED=100%_OF_SELECTED_13_OR_15
-AI_ASSISTED_FCS_COVERAGE_REQUIRED=100%|EXCLUDED_IN_FCS_CLI_ONLY
+RETAINED_AI_MCP_FCS_COVERAGE_REQUIRED=FCS-003_007_AND_008_IN_FCS_FULL
 CANONICAL_REPO=datarelay-labs/datarelay-link
 CANONICAL_PATH=docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md
 PUBLIC_DRLINK_ONLY_FOR_USER_SCENARIOS=YES
@@ -283,7 +282,7 @@ Use the authority order in `DOCUMENTATION_INDEX.md`.
 Primary inputs:
 
 1. `PRODUCT_MASTER.md` — supported product model and lifecycle.
-2. `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` — canonical CLI/AI behavior.
+2. `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` — canonical CLI/AI behavior.
 3. `CLI_REFERENCE.md` — canonical direct grammar.
 4. `Data Relay Link CLI Information Architecture.md` — current menu/UX.
 5. active operator docs, installer/help text, generated guidance, diagnostics/update/recovery text.
@@ -389,7 +388,7 @@ For TTY-dependent UX such as persistent REPL, menu navigation, guided wizard pro
 1. prefer a connector-native or otherwise explicitly authorized interactive terminal/PTY surface;
 2. do not repeatedly attempt shell-level PTY emulation when the execution tool or safety layer rejects it;
 3. record `BLOCKED_TOOLING_TTY` for only the affected persona lane when no valid TTY surface is available;
-4. continue all independent Direct, AI-assisted, read-only, source/catalog, documentation, and isolated PTY-regression lanes;
+4. continue all independent Direct, retained AI/MCP, read-only, source/catalog, documentation, and isolated PTY-regression lanes;
 5. deterministic PTY regression tests are supporting evidence only and do not replace actual-user TTY evidence.
 
 A TTY tooling block is not a product defect. However, a mandatory TTY/user-flow lane that remains unexecuted prevents a clean exhaustive PASS.
@@ -439,7 +438,7 @@ Version / release / provenance reporting
 Uninstall / reinstall where applicable
 ~~~
 
-For **FCS_FULL release-gate** reconciliation, the inventory must include these stable feature keys at least once, all with `SUPPORTED=YES`. `FCS_CLI_ONLY` excludes `AI_IDENTITY_ACCESS` and `MCP_TLS_OAUTH` *for its test coverage only*, without changing the v2.4.0 product scope:
+For **FCS_FULL release-gate** reconciliation, the inventory must include these stable feature keys at least once, all with `SUPPORTED=YES`. `FCS_CLI_ONLY` excludes `PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, and `MCP_TLS_OAUTH` *for its test coverage only*, without changing the v2.4.0 product scope:
 
 ~~~text
 SERVER_IDENTITY_SETTINGS
@@ -481,10 +480,12 @@ INSTALLER_OR_GENERATED_PATH=
 EXPECTED_SCENARIO=
 DIRECT_USER_GOAL=
 DIRECT_USER_RESULT=
-AI_ASSISTED_USER_GOAL=
-AI_ASSISTED_GUIDANCE=
-AI_ASSISTED_RESULT=
+RETAINED_AI_MCP_USER_GOAL=
+RETAINED_AI_MCP_DESCRIPTION=
+RETAINED_AI_MCP_RESULT=
 ~~~
+
+`BOTH` means the capability is available on separate Server-only and Agent-only hosts; it never means one combined-role host.
 
 Expected **operator workflow contract** normally covers:
 
@@ -549,7 +550,7 @@ EVIDENCE=
 
 ## 9. Black-box first, source enumeration second — per surface
 
-Preserve Direct-user and AI-assisted public discovery results for each feature/command family before inspecting source/parser internals for that same surface. This is an information-isolation rule, not a whole-audit synchronization barrier.
+Preserve Direct-user public discovery results for each feature/command family before inspecting source/parser internals for that same surface. For retained AI/MCP surfaces, preserve their actual evidence independently. This is an information-isolation rule, not a whole-audit synchronization barrier.
 
 As soon as one surface's black-box evidence is frozen, its post-hoc enumeration may run concurrently with black-box discovery of other surfaces.
 
@@ -590,9 +591,9 @@ unless an explicit current product decision says otherwise.
 
 ## 10. Feature ↔ CLI/AI ↔ Operator Workflow ledger
 
-For every feature reconcile Direct public CLI and AI-assisted operator support against the same workflow contract. `Scenario` here means an operator workflow contract, not a live mutation sequence.
+For every feature reconcile Direct public CLI against the workflow contract. Retained AI/MCP support is evaluated only for `PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, and `MCP_TLS_OAUTH`; ordinary CLI rows use reason-coded N/A and have no external adviser goal or guidance. `Scenario` here means an operator workflow contract, not a live mutation sequence.
 
-| Feature | Canonical CLI | Runtime/read-only evidence | Direct user discovery | AI-assisted support | Operator workflow audit | Result |
+| Feature | Canonical CLI | Runtime/read-only evidence | Direct user discovery | Retained AI/MCP support | Operator workflow audit | Result |
 |---|---|---|---|---|---|---|
 | Internet Access rule | set/show/test/unset internet-access | read-only runtime + source/tests | help/?/menu | natural-language goal → canonical CLI guidance from visible output | discover create syntax → show → explain → discover edit/reset/recovery | PASS/FAIL |
 
@@ -847,18 +848,18 @@ Do **not** invent a universal TTY-only rule for all destructive commands. For ex
 
 Missing isolated regression coverage for a security-sensitive/destructive contract may itself be a finding.
 
-## 20. Mandatory Direct + AI-assisted operator workflow audit scenarios
+## 20. Mandatory Direct and retained AI/MCP operator workflow audit scenarios
 
 These FCS entries are **workflow-reconciliation scenarios**, not live state-changing E2E scenarios.
 
-Every applicable FCS in **FCS_FULL** is executed twice as separate persona-led lanes. **FCS_CLI_ONLY** executes its 13 direct workflows once each, without AI mirrors; FCS-007/008 remain explicit exclusions:
+Every applicable FCS in **FCS_FULL** has a Direct persona-led receipt. Retained AI/MCP evidence applies only to FCS-003/007/008; ordinary CLI rows carry `NOT_APPLICABLE_WITH_REASON: <reason>` and no adviser mirror. **FCS_CLI_ONLY** executes its 13 direct workflows once each, without AI/MCP lanes; FCS-007/008 remain explicit exclusions:
 
 ~~~text
 FCS-xxx-DIRECT = operator pursues the scenario through public drlink discovery
-FCS-xxx-AI = FCS_FULL only: operator gives AI the same natural-language goal and only user-visible product output, then evaluates the AI guidance against the same workflow contract
+FCS-003/007/008 retained AI/MCP = FCS_FULL only: retain actual Permission, AI Identity/Access, MCP TLS/OAuth behavior and evidence as applicable
 ~~~
 
-Only for FCS_FULL, the AI lane must cover the whole scenario lifecycle contract, including discovery, prerequisites, role/context, supported create/edit/delete/reset/recovery syntax, confirmation/risk semantics, and actionable next steps. Mutation-bearing guidance is inspected but not executed.
+For FCS-003/007/008, the retained AI/MCP evidence must cover the applicable non-mutating Permission, AI Access, identity, TLS, and OAuth behavior and authorization boundaries. Mutation-bearing operations remain read-only in this audit. Other FCS rows are Direct-only.
 
 ## FCS-001 — First Server discovery
 Read-only help/menu/status/version → discover Server settings → verify next actions and feature reachability.
@@ -920,7 +921,7 @@ AI_ACCESS_MCP.md
 TROUBLESHOOTING.md
 DEPLOYMENT_MODES.md
 CLI_REFERENCE.md
-CLI/AI Master
+CLI Master
 installer completion output
 Agent recovery text
 doctor/diagnostics remediation
@@ -955,7 +956,7 @@ Isolated regression suites count as current evidence only when their setup and a
     execution-lanes.tsv
   personas/
     direct-*.txt
-    ai-assisted-*.txt
+    retained-ai-mcp-*.txt
   scenarios/FCS-*.txt
   findings/P0-*.txt
   findings/P1-*.txt
@@ -971,19 +972,19 @@ At minimum:
 
 ~~~text
 ledger/feature-ledger.tsv
-  FEATURE_ID  FEATURE_KEY  FEATURE  PRODUCT_AUTHORITY  SUPPORTED  EXPECTED_ROLE  EXPECTED_LIFECYCLE  CANONICAL_CLI  MENU_PATH  INSTALLER_OR_GENERATED_PATH  EXPECTED_SCENARIO  DIRECT_USER_GOAL  DIRECT_USER_RESULT  AI_ASSISTED_USER_GOAL  AI_ASSISTED_GUIDANCE  AI_ASSISTED_RESULT
+  FEATURE_ID  FEATURE_KEY  FEATURE  PRODUCT_AUTHORITY  SUPPORTED  EXPECTED_ROLE  EXPECTED_LIFECYCLE  CANONICAL_CLI  MENU_PATH  INSTALLER_OR_GENERATED_PATH  EXPECTED_SCENARIO  DIRECT_USER_GOAL  DIRECT_USER_RESULT  RETAINED_AI_MCP_USER_GOAL  RETAINED_AI_MCP_DESCRIPTION  RETAINED_AI_MCP_RESULT
 
 ledger/cli-ledger.tsv
   CLI_PATH  ROLE  DISCOVERED_BY  DOCUMENTED  PRODUCT_FEATURE  RUNTIME_ONLY  DUPLICATE_OF  LEGACY_OR_COMPATIBILITY  RUNTIME_OBSERVABLE  MUTATION_PATH_AUDIT  SCENARIO_ID  EVIDENCE
 
 ledger/feature-cli-scenario.tsv
-  FEATURE_ID  FEATURE  CANONICAL_CLI  EXPECTED_SCENARIO  DIRECT_RESULT  AI_RESULT
+  FEATURE_ID  FEATURE  CANONICAL_CLI  EXPECTED_SCENARIO  DIRECT_RESULT  RETAINED_AI_MCP_RESULT
 
 ledger/ai-feature-parity.tsv
-  FEATURE_ID  FEATURE  AI_ASSISTED_RESULT
+  FEATURE_ID  FEATURE  RETAINED_AI_MCP_RESULT  EVIDENCE
 
 ledger/ai-fcs-parity.tsv
-  FCS_ID  AI_LANE  RESULT  EVIDENCE
+  FCS_ID  AI_MCP_LANE  RESULT  EVIDENCE
 
 ledger/hidden-alias-enumeration.tsv
   METRIC  COUNT  EVIDENCE
@@ -1013,7 +1014,7 @@ Required canonical `PATH` keys:
   docs/TROUBLESHOOTING.md
   docs/DEPLOYMENT_MODES.md
   docs/CLI_REFERENCE.md
-  docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
+  docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
   generated:installer-completion
   generated:agent-recovery
   generated:doctor-diagnostics-remediation
@@ -1026,11 +1027,9 @@ ledger/execution-lanes.tsv
 
 `docs-example-ledger.tsv` must contain every applicable active-document/generated-output surface in section 21 exactly once; AI/MCP-exclusive documents are mandatory only for FCS_FULL. Do not treat a grep transcript alone as a completed documentation ledger.
 
-### 22.1.1 Owner-selected runtime paired-role receipts (FCS_FULL only)
+### 22.1.1 Retained AI/MCP evidence (FCS_FULL only)
 
-Keep `ledger/fcs-results.tsv` and `ledger/feature-ledger.tsv` as existing authoritative ledgers. Add **supporting** `ledger/codex-dual-role-pairs.tsv` using the columns in `docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md`. Only for `FCS_FULL`: for every applicable FCS-001..FCS-015 and discovered feature/CLI variant, record a Direct User session, a different AI-assisted User session and a different tool-free AI Adviser session within ONE RUN_ID. For `FCS_CLI_ONLY` record the 13 Direct user receipts plus two explicit exclusions; do not create fictitious AI threads. For FCS_FULL capture equal goal/baseline hashes, public-only actor inputs and first AI reply. For FCS_CLI_ONLY record its real Direct public-output and error/negative outcomes, without synthetic AI responses.
-
-In **FCS_FULL only**, run the read-only **paired-ledger consistency validator** after capturing both lanes. The validator is an auditor-only supporting check and cannot manufacture persona/PASS evidence. `DIRECT_PASS` plus `AI_NOT_RUN`, a missing first answer, same/inherited auditor thread or unequal starting conditions **always forbids** `FINAL_RESULT=PASS`. Genuine context isolation and operator action are checked independently.
+Keep `ledger/fcs-results.tsv` and `ledger/feature-ledger.tsv` as authoritative. Retained AI/MCP evidence is required for `PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, and FCS-003/007/008. Those rows must include evidence and a real applicable result; an absent or blocked lane is not PASS. Ordinary CLI features and FCS rows must use `NOT_APPLICABLE_WITH_REASON` with a specific explanation. `FCS_CLI_ONLY` records 13 Direct results plus two `EXCLUDED_AI_MCP` rows and does not fabricate AI threads. Do not use the retired external-adviser paired-ledger protocol for ordinary CLI coverage.
 
 ### 22.2 Canonical evidence authority and summary consistency
 
@@ -1040,7 +1039,7 @@ Canonical run ledgers:
 
 ~~~text
 ledger/fcs-results.tsv
-  FCS_ID  APPLICABLE  DIRECT_RESULT  AI_RESULT  FINAL_RESULT  BLOCK_REASON  EVIDENCE
+  FCS_ID  APPLICABLE  DIRECT_RESULT  RETAINED_AI_MCP_RESULT  FINAL_RESULT  BLOCK_REASON  EVIDENCE
 
 ledger/findings.tsv
   FINDING_ID  SEVERITY  USER_BLOCKING  STATUS  CLASSIFICATION  SURFACE  EVIDENCE
@@ -1049,7 +1048,7 @@ ledger/findings.tsv
 Rules:
 
 1. every FCS-001..FCS-015 appears exactly once in `fcs-results.tsv`;
-2. in FCS_FULL, Direct and AI results are explicit for every applicable FCS; in FCS_CLI_ONLY, 13 Direct FCS results and two EXCLUDED_AI_MCP entries are explicit;
+2. in FCS_FULL, Direct results are explicit for all 15 rows and retained AI/MCP PASS with evidence is explicit for FCS-003/007/008; all other AI/MCP fields are reason-coded N/A. In FCS_CLI_ONLY, 13 Direct results and two EXCLUDED_AI_MCP entries are explicit;
 3. every P0/P1/P2/P3 finding file has exactly one corresponding `findings.tsv` row;
 4. no summary counter is entered independently of these ledgers;
 5. before final reporting, recompute FCS PASS/FAIL/BLOCKED and finding severity/open counts from the ledgers;
@@ -1101,11 +1100,11 @@ DISCOVERY_GAP_COUNT=
 SCENARIO_BLOCKED_COUNT=
 SCENARIO_DEAD_END_COUNT=
 DIRECT_USER_FEATURE_COVERAGE=
-AI_ASSISTED_FEATURE_COVERAGE=
+RETAINED_AI_MCP_FEATURE_COVERAGE=
 DIRECT_USER_FCS_COVERAGE=
-AI_ASSISTED_FCS_COVERAGE=
-FEATURES_WITHOUT_AI_SUPPORT_COUNT=
-FCS_WITHOUT_AI_SUPPORT_COUNT=
+RETAINED_AI_MCP_FCS_COVERAGE=
+FEATURES_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=
+FCS_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=
 AI_NONCANONICAL_GUIDANCE_COUNT=
 AI_HIDDEN_INTERNAL_SYNTAX_LEAK_COUNT=
 AI_ROLE_CONTEXT_DRIFT_COUNT=
@@ -1199,8 +1198,8 @@ Minimum JSON contract:
     "status_doc_runtime_mismatch_count": 0,
     "scenario_blocked_count": 0,
     "scenario_dead_end_count": 0,
-    "features_without_ai_support_count": 0,
-    "fcs_without_ai_support_count": 0,
+    "features_without_retained_ai_mcp_evidence_count": 0,
+    "fcs_without_retained_ai_mcp_evidence_count": 0,
     "ai_noncanonical_guidance_count": 0,
     "ai_hidden_internal_syntax_leak_count": 0,
     "ai_role_context_drift_count": 0,
@@ -1234,9 +1233,9 @@ Minimum JSON contract:
   "scripted_user_scenario_execution": false,
   "automated_harness_role": "SUPPLEMENTAL_ONLY",
   "direct_user_feature_coverage": 100,
-  "ai_assisted_feature_coverage": 100,
+  "retained_ai_mcp_feature_coverage": 100,
   "direct_user_fcs_coverage": 100,
-  "ai_assisted_fcs_coverage": 100,
+  "retained_ai_mcp_fcs_coverage": 100,
   "parallel_execution": "MAXIMUM_SAFE",
   "parallel_lanes_started": 1,
   "max_simultaneous_active_lanes": 1,
@@ -1273,7 +1272,7 @@ PASS requires (selected profile only; full release PASS additionally requires al
 11. status/version/provenance is coherent;
 12. active docs/generated guidance are canonical;
 13. `RUNTIME_MUTATION_ATTEMPT_COUNT=0`;
-14. In `FCS_FULL`, Direct and AI-assisted Feature/FCS coverage = 100%. In `FCS_CLI_ONLY`, Direct coverage = 13/13 applicable and 2/15 `EXCLUDED_AI_MCP`; AI mirrors are excluded rather than falsely passed;
+14. In `FCS_FULL`, Direct Feature/FCS coverage = 100%, and retained AI/MCP feature/FCS coverage is 100% of the applicable inventory (`PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, FCS-003/007/008); other rows require reason-coded N/A. In `FCS_CLI_ONLY`, Direct coverage = 13/13 applicable and 2/15 `EXCLUDED_AI_MCP`;
 15. In `FCS_FULL` only: `FEATURES_WITHOUT_AI_SUPPORT_COUNT=0`, `FCS_WITHOUT_AI_SUPPORT_COUNT=0`, and all AI guidance drift/leak counters are zero. For `FCS_CLI_ONLY` these counters are `EXCLUDED_BY_SCOPE`, not zero/PASS;
 16. `USER_ROLE_EXECUTION=PASS`, `SCRIPTED_USER_SCENARIO_EXECUTION_COUNT=0`, and `AUTOMATED_HARNESS_USER_SUBSTITUTION_COUNT=0`;
 17. audit-owned temporary process/file residue is zero;
@@ -1373,7 +1372,7 @@ After the audit is exhausted:
 3. read back the GitHub update, record `GITHUB_REPORT_STATUS` / `GITHUB_REPORT_READBACK`, complete section 27 offboarding, and release only this run's coordination lock;
 4. create remediation slices P0 → P1 → user-blocking P2 → actionable P3;
 5. add durable regression coverage where appropriate and batch-remediate the frozen finding set;
-6. after any product/public-surface/contract remediation, start a **brand-new complete reconciliation with a new RUN_ID** and repeat the full Feature inventory plus 100% Direct-user and AI-assisted Feature/FCS coverage; a partial/affected-scenario rerun is targeted regression evidence only and can never close the gate;
+6. after any product/public-surface/contract remediation, start a **brand-new complete reconciliation with a new RUN_ID** and repeat the full Feature inventory plus 100% Direct-user coverage and all applicable retained AI/MCP coverage; ordinary CLI rows remain reason-coded N/A without adviser/mirror evidence; a partial/affected-scenario rerun is targeted regression evidence only and can never close the gate;
 7. repeat complete audit → report/readback/offboard → remediation → complete rerun until the latest complete run has zero new/unresolved actionable findings;
 8. if release qualification later requires clean exact-candidate installation, that provisioning is performed by the release/FULL_USER_E2E workflow before invoking this audit.
 
@@ -1437,7 +1436,7 @@ Execution order is fixed:
 ~~~text
 READ THE COMPLETE CURRENT CANONICAL CONTRACT
 → FEATURE INVENTORY
-→ DIRECT USER + AI-ASSISTED PUBLIC DISCOVERY (independent persona lanes in parallel)
+→ DIRECT USER DISCOVERY + RETAINED AI/MCP EVIDENCE (applicable independent lanes)
 → DIRECT + AI OPERATOR WORKFLOW RECONCILIATION (independent FCS persona lanes in parallel)
 → PER-SURFACE POST-HOC HIDDEN/PARSER/DOC ENUMERATION + ISOLATED SUITES (supporting evidence; maximum-safe parallel)
 → COMPLETE ALL INDEPENDENT CHECKS

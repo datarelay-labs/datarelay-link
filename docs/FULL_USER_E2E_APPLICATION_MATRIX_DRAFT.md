@@ -35,8 +35,8 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 | O-010 | Reboot/autostart recovery — MANDATORY | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | O-011 | Agent uninstall/reinstall behavior — MANDATORY on disposable host | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | O-012 | Wrong-context commands — MANDATORY | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| O-013 | AI-assisted one-resource CLI loop — MANDATORY | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| O-014 | AI-assisted multi-resource ConfigurationBundle loop — MANDATORY | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| O-013 | Direct one-resource CLI workflow — MANDATORY | Operator | Direct public CLI creation/edit, negative atomicity, discovery, and real traffic | Applicable retained AI/MCP criteria remain separate | PENDING |
+| O-014 | Direct multi-resource ConfigurationBundle workflow — MANDATORY | Operator | Direct Bundle validation/diff/apply, idempotency, atomicity, and real traffic | Applicable retained AI/MCP criteria remain separate | PENDING |
 | O-015 | Wizard draft/cancel/invalid-input atomicity — MANDATORY | Operator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-001 | Managed Host inventory and lifecycle — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-002 | Network Objects and Groups — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |

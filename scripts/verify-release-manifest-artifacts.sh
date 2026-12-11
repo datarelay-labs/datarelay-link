@@ -36,6 +36,9 @@ for name, meta in artifacts.items():
     path = str(meta.get('path') or '').strip()
     if not path:
         continue
+    if path.startswith('run-logs/'):
+        errors.append('%s: evidence path is not a release artifact: %s' % (name, path))
+        continue
     if path in ('SHA256SUMS', 'release-manifest.json', 'dist/sbom.spdx.json'):
         continue
     want = str(meta.get('sha256') or '').strip().lower()

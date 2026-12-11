@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client
 Type=simple
 # Clear stale runtime_verified and push DEGRADED before frpc starts so a short
 # OS reboot that never flips Server connected cannot keep false HEALTHY.

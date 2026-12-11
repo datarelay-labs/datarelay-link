@@ -290,7 +290,7 @@ CHATGPT_OWNER_UI_USER_AUTH_STATUS=BLOCKED_PENDING_OWNER_UI_AUTH
 features.mcp_included=true   # on the development candidate once MCP Bridge/AI Access are present
 ```
 
-The final v2.4.0 target includes the Control Plane/Object/Policy/MCP behavior frozen by `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`; `CONTROL_PLANE_ARCHITECTURE.md` defines current internal architecture without alternate historical public policy examples.
+The final v2.4.0 target includes the Control Plane/Object/Policy/MCP behavior frozen by `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`; `CONTROL_PLANE_ARCHITECTURE.md` defines current internal architecture without alternate historical public policy examples.
 
 MCP inclusion is the current product requirement. Feature presence and release qualification are independent; every checklist, test, manifest, generated artifact and support statement must reflect actual candidate bytes.
 

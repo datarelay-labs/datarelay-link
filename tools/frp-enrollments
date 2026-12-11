@@ -6,6 +6,7 @@ bootstrap tickets (bootstrap_dir). Paired zero-touch enrollment+ticket rows
 are deduplicated to a single logical enrollment (the bootstrap ticket ID).
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -209,30 +210,36 @@ def main(argv=None):
         print('  %sshow enrollments' % prefix)
         print('  %sunset enrollment <ID>' % prefix)
         print()
-        print('Active enrollment:')
+        print('Active enrollment (pending or bound):')
         print('  unset revokes it.')
         print()
         print('Completed, expired or revoked enrollment:')
         print('  unset removes the retained record.')
-    retention_days = 30
+    retention_text = None
     lifecycle = None
-    try:
-        here = Path(__file__).resolve()
-        for path in (
-            here.parent.parent / 'lib' / 'frp_enrollment_lifecycle.py',
-            Path('/usr/local/lib/drlink/frp_enrollment_lifecycle.py'),
-        ):
-            if path.is_file():
-                spec = importlib.util.spec_from_file_location('frp_enrollment_lifecycle', str(path))
-                lifecycle = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(lifecycle)
-                break
-        if lifecycle is not None:
+    here = Path(__file__).resolve()
+    for path in (
+        here.parent.parent / 'lib' / 'frp_enrollment_lifecycle.py',
+        Path('/usr/local/lib/drlink/frp_enrollment_lifecycle.py'),
+    ):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('frp_enrollment_lifecycle', str(path))
+            if spec is None or spec.loader is None:
+                raise RuntimeError('Enrollment lifecycle module cannot be loaded: %s' % path)
+            lifecycle = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(lifecycle)
+            break
+    if lifecycle is not None:
+        try:
             retention_days = lifecycle.retention_days_from_config(cfg)
-    except Exception:
-        retention_days = 30
+        except lifecycle.EnrollmentLifecycleError as exc:
+            retention_text = 'unavailable (%s)' % terminal_safe(exc, limit=160)
+        else:
+            retention_text = '%s days' % retention_days
+    else:
+        retention_text = 'unavailable (lifecycle policy module not found)'
     print()
-    print('Terminal records are automatically retained for %s days.' % retention_days)
+    print('Terminal records are automatically retained for %s.' % retention_text)
     return 0
 
 

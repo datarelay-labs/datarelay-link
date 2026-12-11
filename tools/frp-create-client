@@ -884,7 +884,7 @@ def _enrollment_track_hints(tracking_id=''):
         '  %sshow enrollments' % prefix,
         '  %sunset enrollment %s' % (prefix, tid),
         '',
-        'Active enrollment:',
+        'Active enrollment (pending or bound):',
         '  unset revokes it.',
         '',
         'Completed, expired or revoked enrollment:',
@@ -1139,8 +1139,8 @@ def main(argv=None):
                         details={'mode': 'manual', 'label': client_name, 'enrollment_id': enrollment_id},
                     )
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            print('WARNING: enrollment audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
         return 0
 
     # Re-check the same gate at issuance: a Server setting or certificate may
@@ -1217,8 +1217,8 @@ def main(argv=None):
                 spec.loader.exec_module(audit)
                 audit.try_emit('enrollment.created', details={'label': client_name})
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        print('WARNING: enrollment audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
     return 0
 
 

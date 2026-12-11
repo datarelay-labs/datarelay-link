@@ -9,6 +9,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -199,5 +200,5 @@ try:
             spec.loader.exec_module(audit)
             audit.try_emit('client.revoked', client_id=mid)
             break
-except Exception:
-    pass
+except Exception as exc:
+    print('WARNING: client revoke audit emission failed: %s' % type(exc).__name__, file=sys.stderr)

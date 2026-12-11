@@ -389,11 +389,12 @@ host_role="Server"
 if type frp_detect_host_role >/dev/null 2>&1; then
   frp_detect_host_role
   case "${FRP_HOST_ROLE:-}" in
-    both) host_role="Server + Client" ;;
+    conflict) host_role="Conflicting Server and Agent roles" ;;
     client) host_role="Client" ;;
     server) host_role="Server" ;;
-    partial-server) host_role="Partial server installation" ;;
-    partial-client) host_role="Partial client installation" ;;
+    partial_server) host_role="Partial server installation" ;;
+    partial_client) host_role="Partial Agent installation" ;;
+    unknown) host_role="Unknown installation state" ;;
   esac
 fi
 

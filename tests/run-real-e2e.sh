@@ -113,16 +113,16 @@ apply_profile() {
     rocky-linux-8.10|rocky8|rocky)
       PROFILE=rocky-linux-8.10
       CLIENT_ALIAS="${CLIENT_ALIAS:-frp-e2e-rocky8}"
-      EXPECTED_CLIENT_HOST="${EXPECTED_CLIENT_HOST:-localhost.localdomain}"
-      TUNNEL_SSH_USER="${TUNNEL_SSH_USER:-root}"
+      # Host identity and tunnel account come from the ssh inventory/env, not source.
+      EXPECTED_CLIENT_HOST="${EXPECTED_CLIENT_HOST:-}"
       CLIENT_LABEL="${CLIENT_LABEL:-real-e2e-rocky8}"
       PLATFORM_KIND=linux
       ;;
     rocky-linux-9.4|rocky9)
       PROFILE=rocky-linux-9.4
-      CLIENT_ALIAS="${CLIENT_ALIAS:-frp-e2e-rocky9-rescue}"
-      EXPECTED_CLIENT_HOST="${EXPECTED_CLIENT_HOST:-localhost.localdomain}"
-      TUNNEL_SSH_USER="${TUNNEL_SSH_USER:-root}"
+      CLIENT_ALIAS="${CLIENT_ALIAS:-frp-e2e-rocky9}"
+      # Host identity and tunnel account come from the ssh inventory/env, not source.
+      EXPECTED_CLIENT_HOST="${EXPECTED_CLIENT_HOST:-}"
       CLIENT_LABEL="${CLIENT_LABEL:-real-e2e-rocky9}"
       PLATFORM_KIND=linux
       ;;
@@ -846,6 +846,9 @@ scenario_uninstall_reinstall() {
   run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || fail_stop
   run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || fail_stop
   run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
+  # Local uninstall leaves the Server registry record bound to the old key; release it
+  # (same step as the other scenarios) so zero-touch re-enrollment is not rejected.
+  run_server 54b-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || fail_stop
 
   create_zero_touch "$OUT_DIR/55-zero-touch-create.log" "$OUT_DIR/55-zero-touch-command.sh" 55-zero-touch-create "uninstall-reinstall-$PROFILE" || fail_stop
   run_local 56-reinstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/55-zero-touch-command.sh'" || fail_stop

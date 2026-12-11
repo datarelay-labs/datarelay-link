@@ -22,9 +22,10 @@ from e2e_candidate_identity import bound_installed_head
 
 ALLOWED_ALIASES = frozenset({
     "frp-e2e-server", "frp-e2e-client", "frp-e2e-aws",
-    "frp-e2e-rocky8", "frp-e2e-rocky9-rescue", "frp-e2e-windows",
+    "frp-e2e-rocky8", "frp-e2e-rocky9", "frp-e2e-rocky9-rescue",
+    "frp-e2e-linux114", "frp-e2e-windows",
 })
-EXCLUDED_ALIASES = frozenset({"frp-e2e-linux114", "frp-e2e-macos"})
+EXCLUDED_ALIASES = frozenset({"frp-e2e-macos"})
 SOURCE_RE = re.compile(r"^[0-9a-f]{40}$")
 MCP_SERVER_ALIAS = "mcp-link"
 # Historical private inventories remain readable; new runs use mcp-link.
@@ -405,8 +406,8 @@ def evaluate(manifest: dict, hosts: list[dict], repo_head: str) -> dict:
         "No public trusted certificate/real ingress verification")
     add("OWNER_OAUTH_UI", approvals.get("actual_owner_oauth_ui_accepted") is True,
         "A real owner-side ChatGPT OAuth accept is required; no mock")
-    add("AI_PERSONA_ISOLATION", approvals.get("separate_ai_personas_ready") is True,
-        "Independent first-answer adviser with natural-language goal + public output only")
+    add("RETAINED_AI_MCP_LANES", approvals.get("retained_ai_mcp_lanes_ready") is True,
+        "Applicable retained AI/MCP acceptance follows the canonical scenario contract; ordinary CLI/Bundle work needs no external adviser or mirror")
     add("PROSPECTIVE_PROCESS_LEDGER", approvals.get("prospective_process_registry_ready") is True,
         "Process/TTY/operator identity recorded at creation, not reconstructed after")
     add("NATIVE_APPROVALS", approvals.get("native_platform_security_denials_resolved") is True,

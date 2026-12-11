@@ -118,6 +118,25 @@ class ServerSelfMCPTest(unittest.TestCase):
             self.assertEqual(self.plane._read_server_config(), {})
             self.assertEqual(self.plane.mcp_public_url(), "Not configured")
 
+    def test_unreadable_explicit_server_config_is_logged_without_exposing_contents(self):
+        config_path = Path(self.root) / "broken-server-config.json"
+        config_path.write_text('{"secret":"DO_NOT_LOG"', encoding="utf-8")
+        with patch.dict(os.environ, {"DRLINK_SERVER_CONFIG": str(config_path)}):
+            with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                self.assertEqual(self.plane._read_server_config(), {})
+        self.assertTrue(any(str(config_path) in line for line in logs.output))
+        self.assertFalse(any("DO_NOT_LOG" in line for line in logs.output))
+
+    def test_native_runtime_inspection_failure_is_logged_without_environment_values(self):
+        import subprocess
+
+        with patch.object(self.plane, "root", "/"), \
+                patch.object(subprocess, "run", side_effect=PermissionError("environment denied")):
+            with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                self.assertIsNone(self.plane._native_mcp_runtime_settings())
+        self.assertTrue(any("Native MCP environment" in line for line in logs.output))
+        self.assertFalse(any("DRLINK_MCP_SERVER_" in line for line in logs.output))
+
     def test_native_public_https_identity_is_separate_from_frp_direct_mode(self):
         from drlink_control_db import ControlPlaneError
         self.assertNotIn("https://native.xdr.ooo/mcp", self.bridge.canonical_resource())

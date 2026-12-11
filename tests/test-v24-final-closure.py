@@ -533,9 +533,17 @@ class HelpTerminologyClosure(unittest.TestCase):
 
     def test_ROLE_SPECIFIC_WORKFLOW_HELP(self):
         server = catalog.workflow_help("server")
+        agent = catalog.workflow_help("client")
         self.assertIn("system backup", server)
         self.assertIn("Remote Access", server)
         self.assertNotIn("Permission Objects — not legacy", server)
+        self.assertIn("ConfigurationBundle", server)
+        self.assertIn("ConfigurationBundle", agent)
+        self.assertNotIn("ConfigurationBundle", catalog.workflow_help("both"))
+
+    def test_workflows_use_only_single_role_or_shared_scope(self):
+        scopes = {scope for _title, _steps, _note, scope in catalog.WORKFLOWS}
+        self.assertTrue(scopes <= {"server", "agent", "any"}, scopes)
 
 
 if __name__ == "__main__":

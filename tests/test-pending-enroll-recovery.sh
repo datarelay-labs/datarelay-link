@@ -57,18 +57,21 @@ start_allocator() {
 
 ALLOC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 ALLOC_ROOT="$WORKDIR/allocator"
-mkdir -p "$ALLOC_ROOT/enrollments" "$ALLOC_ROOT/bootstrap"
+LIVE_TREE="$WORKDIR/live-server"
+mkdir -p "$LIVE_TREE/etc/drlink" "$LIVE_TREE/var/lib/drlink/enrollments" \
+  "$LIVE_TREE/var/lib/drlink/bootstrap" "$LIVE_TREE/etc/frp"
 python3 "$ROOT/lib/frp_pki.py" ensure --pki-dir "$ALLOC_ROOT/pki" --public-host 127.0.0.1 >/dev/null
 CA_FP="$(python3 "$ROOT/lib/frp_pki.py" fingerprint --cert "$ALLOC_ROOT/pki/ca.crt")"
-python3 - "$ALLOC_ROOT" "$ALLOC_PORT" <<'PY'
+python3 - "$ALLOC_ROOT" "$ALLOC_PORT" "$LIVE_TREE" <<'PY'
 import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 port = int(sys.argv[2])
+live_tree = Path(sys.argv[3])
 pki = root / 'pki'
 (root / 'server_token').write_text('test-enroll-token-do-not-use\n')
 (root / 'server_token').chmod(0o600)
-(root / 'registry.json').write_text(json.dumps({
+(live_tree / 'var/lib/drlink/registry.json').write_text(json.dumps({
     'schema_version': 2, 'reserved': [], 'clients': {},
 }, indent=2) + '\n')
 (root / 'config.json').write_text(json.dumps({
@@ -85,9 +88,11 @@ pki = root / 'pki'
     'tls_ca_cert': str(pki / 'ca.crt'),
     'tls_server_cert': str(pki / 'server.crt'),
     'tls_server_key': str(pki / 'server.key'),
-    'registry_file': str(root / 'registry.json'),
-    'enrollments_dir': str(root / 'enrollments'),
-    'bootstrap_dir': str(root / 'bootstrap'),
+    'registry_file': str(live_tree / 'var/lib/drlink/registry.json'),
+    'enrollments_dir': str(live_tree / 'var/lib/drlink/enrollments'),
+    # The product rejects symlinked secret directories. Share the exact
+    # isolated directory with the test Server instead of aliasing it.
+    'bootstrap_dir': str(live_tree / 'var/lib/drlink/bootstrap'),
     'token_file': str(root / 'server_token'),
     'control_plane_root': str(root),
     'client_installer_url': 'https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh',
@@ -122,8 +127,6 @@ done
 SSH_PROBE_PORT="$(cat "$SSH_PROBE_FILE")"
 
 # Server-side tree used only by frp-create-client to mint tickets.
-LIVE_TREE="$WORKDIR/live-server"
-mkdir -p "$LIVE_TREE/etc/drlink" "$LIVE_TREE/var/lib/drlink" "$LIVE_TREE/etc/frp"
 cp -a "$ALLOC_ROOT/pki" "$LIVE_TREE/etc/drlink/pki"
 python3 - "$LIVE_TREE" "$ALLOC_PORT" <<'PY'
 import json, sys
@@ -141,19 +144,19 @@ port = int(sys.argv[2])
     'tls_server_key': '/etc/drlink/pki/server.key',
     'client_installer_url': 'https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh',
     'enrollments_dir': '/var/lib/drlink/enrollments',
-    'bootstrap_dir': '/var/lib/drlink/bootstrap',
+    'bootstrap_dir': str(tree / 'var/lib/drlink/bootstrap'),
     'registry_file': '/var/lib/drlink/registry.json',
     'token_file': '/etc/frp/server_token',
     'control_plane_root': str(tree),
 }, indent=2) + '\n')
 PY
-ln -sfn "$ALLOC_ROOT/enrollments" "$LIVE_TREE/var/lib/drlink/enrollments"
-ln -sfn "$ALLOC_ROOT/bootstrap" "$LIVE_TREE/var/lib/drlink/bootstrap"
-ln -sfn "$ALLOC_ROOT/registry.json" "$LIVE_TREE/var/lib/drlink/registry.json"
 ln -sfn "$ALLOC_ROOT/server_token" "$LIVE_TREE/etc/frp/server_token"
 
 issue_ticket() {
   local note="$1"
+  for state_dir in "$LIVE_TREE/var/lib/drlink/enrollments" "$LIVE_TREE/var/lib/drlink/bootstrap"; do
+    [[ -d "$state_dir" && ! -L "$state_dir" ]] || fail "protected test state directory is not a real directory"
+  done
   FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-create-client" \
     --one-line --ssh --ssh-port "$SSH_PROBE_PORT" --note "$note"
 }

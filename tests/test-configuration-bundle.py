@@ -25,7 +25,8 @@ from drlink_configuration_bundle import (
     read_bundle_from_path_or_stdin,
 )
 import drlink_control_cli as cli
-from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
+from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan, export_configuration_v24
+import drlink_v24 as v24
 
 
 def _public_bundle(name, address):
@@ -521,6 +522,79 @@ class ConfigurationBundleTests(unittest.TestCase):
         ai_ops = [c for c in plan.changes if c.family == "aiAccess"]
         self.assertTrue(ai_ops)
         self.assertTrue(all(c.op == "NO_CHANGE" for c in ai_ops))
+
+    def _seed_ai_endpoint(self, plane):
+        now = "2026-01-01T00:00:00Z"
+        plane.conn.execute(
+            "INSERT INTO objects(id, name, type, origin, description, status, row_version, created_at, updated_at) "
+            "VALUES (?, ?, 'managed_endpoint', 'managed', '', 'active', 1, ?, ?)",
+            ("obj_ep1", "ep1", now, now),
+        )
+        plane.conn.execute(
+            "INSERT INTO managed_endpoints(id, object_id, client_id) VALUES (?, ?, NULL)",
+            ("mep_ep1", "obj_ep1"),
+        )
+        plane.conn.commit()
+
+    def test_ai_rule_creation_applies_from_bundle_on_fresh_plane(self):
+        """Requirement: applying a bundle creates the AI access rule it describes (create path, not NO_CHANGE)."""
+        self._seed_ai_endpoint(self.plane)
+        self.plane.set_ai_principal("bot")
+        self.plane.set_ai_rule("r1")
+        self.plane.set_ai_rule_principal("r1", "bot")
+        self.plane.set_ai_rule_target("r1", "endpoint", "ep1")
+        self.plane.set_ai_rule_capability("r1", "list_hosts")
+        self.plane.set_ai_rule_action("r1", "allow")
+        self.plane.set_ai_rule_enabled("r1", True)
+        import yaml
+        doc = yaml.safe_load(export_configuration(self.plane))
+        doc.get("metadata", {}).pop("sourceRevision", None)
+        exported = yaml.safe_dump(doc, sort_keys=False)
+        other_tmp = tempfile.mkdtemp(prefix="drlink-cfg-bundle-fresh-")
+        fresh = ControlPlane(other_tmp)
+        try:
+            self._seed_ai_endpoint(fresh)
+            fresh.set_ai_principal("bot")
+            plan = prepare_plan(fresh, exported)
+            creates = [c for c in plan.changes if c.family == "aiAccess" and c.op != "NO_CHANGE"]
+            self.assertTrue(creates, "fresh plane must plan AI access changes")
+            result = apply_change_plan(fresh, plan, confirm=True)
+            self.assertNotEqual(result["status"], "NO_CHANGE")
+            again = prepare_plan(fresh, exported)
+            ai_ops = [c for c in again.changes if c.family == "aiAccess"]
+            self.assertTrue(ai_ops)
+            self.assertTrue(all(c.op == "NO_CHANGE" for c in ai_ops))
+            applied = export_configuration(fresh)
+            self.assertIn("r1", applied)
+            self.assertIn("list_hosts", applied)
+            self.assertIn("ep1", applied)
+        finally:
+            fresh.close()
+
+    def test_ai_async_job_timeout_cap_round_trips_and_inherit_clears(self):
+        self.plane.set_ai_principal("job-bot", enabled=True)
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET credential_status='active' WHERE name='job-bot'"
+        )
+        self.plane.commit_if_autonomous()
+        v24.set_permission_object(self.plane, "job-run", permissions=["command-exec"], oneshot=True)
+        v24.set_ai_access_rule(
+            self.plane, "job-timeout-rule", mode="whitelist", source="job-bot",
+            destination=v24.SERVER_SELF_TARGET, permission="job-run", enabled=False,
+            oneshot=True, job_timeout_seconds=120,
+        )
+        exported = export_configuration_v24(self.plane)
+        self.assertIn("job_timeout_seconds: 120", exported)
+        plan = prepare_v24_plan(self.plane, exported, role="server")
+        self.assertTrue(plan.no_change)
+        clear = exported.replace("job_timeout_seconds: 120", "job_timeout_seconds: null")
+        clear_plan = prepare_v24_plan(self.plane, clear, role="server")
+        self.assertFalse(clear_plan.no_change)
+        apply_v24_plan(self.plane, clear_plan, confirm=True)
+        row = self.plane.conn.execute(
+            "SELECT job_timeout_seconds FROM ai_policy_rules WHERE name='job-timeout-rule'"
+        ).fetchone()
+        self.assertIsNone(row[0])
 
 
 if __name__ == "__main__":

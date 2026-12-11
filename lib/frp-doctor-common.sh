@@ -428,7 +428,7 @@ frp_doctor_main() {
   local fmt="human" verbose=0 quiet=0 scope=""
   local scopes="control-plane, runtime, mcp"
   frp_detect_host_role
-  if [[ "$FRP_HOST_ROLE" == "client" || "$FRP_HOST_ROLE" == "partial-client" ]]; then
+  if [[ "$FRP_HOST_ROLE" == "client" || "$FRP_HOST_ROLE" == "partial_client" ]]; then
     scopes="runtime"
   fi
   local arg py facts_file rc=0

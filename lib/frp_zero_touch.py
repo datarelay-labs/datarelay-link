@@ -319,7 +319,7 @@ entry_macos_python_path() {
   printf '%s' "$bin"
 }
 entry_macos_install_python() (
-  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got
+  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
     echo "ERROR: the managed runtime requires Apple Silicon macOS" >&2; return 1
   }
@@ -337,8 +337,20 @@ entry_macos_install_python() (
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
   archive="$scratch/drlink-macos-python.tar.gz"
+  runtime_url='@MACOS_URL@'
+  if [[ -n "${FRP_MACOS_RUNTIME_URL:-}" ]]; then
+    runtime_url="$FRP_MACOS_RUNTIME_URL"
+    test_runtime=1
+    [[ "$runtime_url" =~ ^https://download\.datarelay\.run/test/pr-339/[0-9a-f]{40}/[1-9][0-9]*/r2-package-runtime/macos-python-runtime\.tar\.gz$ ]] || {
+      echo "ERROR: invalid TEST macOS runtime URL" >&2; return 1
+    }
+  fi
   echo "Preparing Data Relay Link managed Python runtime ..." >&2
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 @MACOS_URL@ -o "$archive" || return 1
+  if [[ "$test_runtime" == 1 ]]; then
+    curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  fi
   got="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')" || return 1
   [[ "$got" == @MACOS_SHA@ ]] || {
     echo "ERROR: managed Python archive SHA256 mismatch" >&2; return 1
@@ -673,7 +685,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     return '\n'.join(lines)
 
 
-def _entry_windows_download_client(private_ca_origin):
+def _entry_windows_download_client(private_ca_origin, installer_url):
     """Request-local .NET validator usable on both WinPS 5.1 and PowerShell 7.
 
     ServicePointManager scriptblock callbacks do not reliably apply to real
@@ -693,7 +705,7 @@ namespace DataRelayLinkBootstrap {
   private readonly Uri pinnedOrigin;
   public EntryDownloadV1(X509Certificate2 certificate, string origin) {
    ca = certificate;
-   pinnedOrigin = certificate == null ? null : new Uri(origin);
+   pinnedOrigin = String.IsNullOrEmpty(origin) ? null : new Uri(origin);
   }
   private bool Validate(object sender, X509Certificate certificate,
                         X509Chain peerChain, SslPolicyErrors errors) {
@@ -769,10 +781,11 @@ namespace DataRelayLinkBootstrap {
         "\n'@ -IgnoreWarnings -WarningAction SilentlyContinue\n"
         "  }\n"
     )
+    installer_origin = urlparse(str(installer_url))._replace(path='', params='', query='', fragment='').geturl().rstrip('/')
     if private_ca_origin:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, ([Uri]$artifactOrigin).GetLeftPart([UriPartial]::Authority))"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, %s)" % powershell_quote(installer_origin)
     else:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, '')"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, %s)" % powershell_quote(installer_origin)
     return setup
 
 
@@ -900,9 +913,7 @@ def render_short_url_windows_bootstrap_script(
         ])
     if entry:
         lines.append("  $artifactOrigin = %s" % powershell_quote(installer))
-        lines.append(_entry_windows_download_client(private_ca_origin))
-    else:
-        lines.append('  $wc = New-Object Net.WebClient')
+    lines.append(_entry_windows_download_client(private_ca_origin, installer))
     lines.extend([
         '  $wc.DownloadFile(%s, $sums)' % powershell_quote(sums_url),
         '  $wc.DownloadFile(%s, $installer)' % powershell_quote(installer),

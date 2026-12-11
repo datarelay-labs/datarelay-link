@@ -32,25 +32,6 @@ if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err
 fi
 grep -q 'explicitly' /tmp/release-target.err || fail "empty target error"
 
-export FRP_E2E_SERVER_IP=221.139.249.113
-export FRP_E2E_PUBLIC_HOSTNAME=203.0.113.10.nip.io
-export FRP_E2E_SERVER_ALIAS=frp-release-example
-if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
-  fail "historical IP was accepted"
-fi
-
-export FRP_E2E_SERVER_IP=203.0.113.10
-export FRP_E2E_PUBLIC_HOSTNAME=221.139.249.113.nip.io
-if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
-  fail "historical hostname was accepted"
-fi
-
-export FRP_E2E_PUBLIC_HOSTNAME=203.0.113.10.nip.io
-export FRP_E2E_SERVER_ALIAS=frp-e2e-server
-if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
-  fail "historical alias was accepted"
-fi
-
 RESOLVER="$(mktemp -d)"
 cat >"$RESOLVER/getent" <<'EOF'
 #!/bin/sh
@@ -74,8 +55,8 @@ for arg in "$@"; do
   prev="$arg"
 done
 case "$alias_name" in
-  frp-release-example) printf '%s\n' "hostname match.example.test" ;;
-  frp-mismatch-alias) printf '%s\n' "hostname 198.51.100.21" ;;
+  frp-e2e-rocky8) printf '%s\n' "hostname match.example.test" ;;
+  frp-e2e-rocky9) printf '%s\n' "hostname 198.51.100.21" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -83,22 +64,39 @@ chmod 755 "$RESOLVER/getent" "$RESOLVER/ssh"
 export PATH="$RESOLVER:$PATH"
 
 export FRP_E2E_SERVER_IP=203.0.113.10
+export FRP_E2E_PUBLIC_HOSTNAME=match.example.test
+export FRP_E2E_SERVER_ALIAS=frp-e2e-rocky8
+frp_require_release_target || fail "assigned alias with a matching explicit target tuple was rejected"
+
+for alias in frp-release-example frp-e2e-macos; do
+  export FRP_E2E_SERVER_ALIAS="$alias"
+  if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
+    fail "unassigned/excluded alias was accepted: $alias"
+  fi
+  grep -q 'assigned E2E host inventory' /tmp/release-target.err || fail "unassigned alias error: $alias"
+done
+
 export FRP_E2E_PUBLIC_HOSTNAME=mismatch.example.test
-export FRP_E2E_SERVER_ALIAS=frp-release-example
+export FRP_E2E_SERVER_ALIAS=frp-e2e-rocky8
 if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
   fail "mismatched hostname/IP was accepted"
 fi
 grep -q 'FRP_E2E_PUBLIC_HOSTNAME' /tmp/release-target.err || fail "hostname mismatch error"
 
 export FRP_E2E_PUBLIC_HOSTNAME=match.example.test
-export FRP_E2E_SERVER_ALIAS=frp-mismatch-alias
+export FRP_E2E_SERVER_ALIAS=frp-e2e-rocky9
 if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
   fail "mismatched alias/IP was accepted"
 fi
 grep -q 'FRP_E2E_SERVER_ALIAS' /tmp/release-target.err || fail "alias mismatch error"
 
-export FRP_E2E_SERVER_ALIAS=frp-release-example
-frp_require_release_target || fail "matching alias/hostname/IP rejected"
+export FRP_E2E_SERVER_ALIAS=frp-e2e-rocky8
+frp_require_release_target || fail "matching assigned alias/hostname/IP rejected"
+export FRP_E2E_SERVER_ALIAS=frp-e2e-rocky9
+if frp_require_release_target >/tmp/release-target.out 2>/tmp/release-target.err; then
+  fail "assigned alias resolving to a different IP was accepted"
+fi
+grep -q 'FRP_E2E_SERVER_ALIAS' /tmp/release-target.err || fail "alias mismatch error"
 
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
 import sys

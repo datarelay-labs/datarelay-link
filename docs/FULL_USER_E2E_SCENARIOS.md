@@ -2,7 +2,7 @@
 
 > **AI Access UX target update (2026-11-25):** AI/MCP scenarios follow the canonical workflow in [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). The revised command names are target acceptance criteria, not installed-product evidence. Existing scenario IDs and negative/real-user gates remain mandatory. Add coverage for one-entry first connection, ready TLS reuse, Direct fail-closed, second AI, explicit Owner scope versus skipped policy, host enrollment independent of AI, custom permissions only when needed, retired command rejection, credential lifecycle, and preserved upgrade state.
 
-> **Document role:** Single canonical final User E2E execution contract — role-based real operation + exhaustive Direct CLI + exhaustive AI-assisted parity + performance/concurrency
+> **Document role:** Single canonical final User E2E execution contract — role-based real operation + exhaustive Direct CLI + applicable AI/MCP client acceptance + performance/concurrency
 > **Canonical repository:** `datarelay-labs/datarelay-link`
 > **Canonical path:** `docs/FULL_USER_E2E_SCENARIOS.md` (single canonical entry point)
 > **Active worktree:** `/home/aella/datarelay-link-current`
@@ -10,14 +10,14 @@
 > **Product:** Data Relay Link
 > **Target:** v2.4.0 including AI Identity/AI Access and MCP Bridge; later versions only when qualified
 > **Primary CLI:** drlink
-> **CLI/AI authority:** docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md
-> **Integrated predecessors:** docs/CLI_EXHAUSTIVE_AUDIT.md + docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md (their mandatory coverage is absorbed here; they are not separate prerequisites for a User E2E run)
+> **CLI authority:** docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md
+> **Related audit:** `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md` covers non-destructive feature/CLI consistency. This contract owns real user journeys, including applicable retained AI/MCP behavior.
 > **Release validation:** docs/RELEASE_VALIDATION.md
 > **Release checklist:** docs/RELEASE_CHECKLIST.md
 > **Status:** Normative living document
 > **Operator execution procedure:** docs/E2E_EXECUTION_PROCEDURE.md (per-lane readiness, independent actors, frozen evidence); the auditor reads this entire canonical document before any user action.
 > **Owner-scoped test execution (2026-10-12):** The previous global `LAB_GO` / `phase-state.json` gate is removed as a prerequisite for independently authorized tests. Run CLI FCS and Full User E2E on eligible installed and approved test hosts. Exclude hosts where enrollment or a specific platform/tool operation is denied; record only those canonical criteria as `BLOCKED` / `NOT_RUN`, not PASS. Preserve every canonical ID, separate real Direct/AI actors, real traffic/soak and the two complete same-HEAD PASS loops required before release. Never bypass a genuine security denial.
-> **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. In FULL_USER_E2E only, distinct Direct User, AI-assisted User and tool-free Adviser sessions, authentic first AI guidance, full 116-ID coverage (including MCP/AI), real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 100-ID non-AI/MCP test, use `docs/CLI_ONLY_E2E_SCENARIOS.md` instead; full mirror/readiness gates cannot block it.
+> **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
 ### Continuous execution and finding accumulation
@@ -36,8 +36,8 @@ All mandatory platform-native and previously discovered major regression checks,
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-11-02): LXC/LXD is excluded from Data Relay Link E2E.**
-Do not create, start, require, or retain LXC/LXD containers, images or lab snapshots as test prerequisites.
+**Owner execution-environment decision (2026-11-02; native-only scope clarified 2026-12-06): LXC/LXD is excluded from Data Relay Link E2E, and Docker/container hosts are not permitted E2E infrastructure.**
+Do not create, start, require, or retain LXC/LXD or Docker containers, images or lab snapshots as test prerequisites. Do not create or use Docker/container hosts to compensate for missing native E2E hosts, topology, performance or soak qualification. Product deployment is native Linux/systemd Server and supported native Agent platforms; test-only container distro CI and security fixtures remain supporting evidence only.
 Use authorized native Server/Agent hosts for real public-surface E2E. Bounded isolated
 processes and temporary loopback ports may support component/fault-injection evidence,
 but cannot substitute for installed-host Full User E2E or the two exact-HEAD release
@@ -82,7 +82,7 @@ A release-qualification request uses this full suite plus the exact-HEAD double-
 
 ### 1.1 User E2E execution ownership
 
-**The current owner-selected runtime owns the complete test-and-fix loop**, following the execution rule in `AGENTS.md`. The selected runtime coordinates the Direct CLI User, AI-assisted User, separate tool-free AI Adviser and auditor contexts under one RUN_ID, freezes evidence, fixes verified defects, tests and installs the authorized candidate, and performs the required retest. Role isolation is an evidence boundary, not a handoff to another implementer.
+**The current owner-selected runtime owns the complete test-and-fix loop**, following the execution rule in `AGENTS.md`. The selected runtime coordinates the Direct CLI User and, only for applicable retained AI/MCP scenarios, separate AI/MCP user evidence and auditor contexts under one RUN_ID, freezes evidence, fixes verified defects, tests and installs the authorized candidate, and performs the required retest. Ordinary CLI/Bundle workflows do not require a separate tool-free adviser. Role isolation is an evidence boundary, not a handoff to another implementer.
 
 This is an owner-selected tester identity rule (the current explicit owner overrides the repository default):
 
@@ -140,7 +140,7 @@ Historical PASS results, synthetic tests, unit tests, Docker-only results, Curso
 If product code, dependencies, generated runtime artifacts, or the tested build changes during a full pass, record the new HEAD/build identity and invalidate the affected pass. For final release qualification, the double-pass counter resets as defined by the release validation policy.
 
 
-For FULL_USER_E2E, the selected executor must read the full current canonical contract, then follow `docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md` for **both** independent Direct and AI-assisted roles. The same separated role sessions may continue across scenarios with fresh per-scenario evidence; a cold-start user scenario still requires its own clean actor. Preserve genuine public CLI advice, exact first adviser output and all evidence. The selected implementer fixes verified product defects under the current owner authorization after freezing test evidence, without modifying a candidate during its frozen user-test pass. The global Lab GO/phase state is **not** a start prerequisite for independently authorized Full User E2E lanes. The prior 116-ID frozen run is immutable; a missing AI mirror or excluded host remains PARTIAL/BLOCKED/NOT_RUN, never PASS.
+For FULL_USER_E2E, the selected executor must read this full current canonical contract. Preserve distinct actual Direct and AI/MCP user evidence only for scenarios exercising AI Identity, AI Access, OAuth, or Native MCP behavior; ordinary CLI/Bundle scenarios have Direct evidence without an adviser or mirror. O-013/O-014 are direct CLI/Bundle scenarios. Bind each applicable outcome to its scenario and exact candidate, with an equivalent isolated Direct baseline where required. The selected implementer fixes verified product defects under current owner authorization after freezing test evidence, without modifying a candidate during its frozen user-test pass. The global Lab GO/phase state is **not** a start prerequisite for independently authorized Full User E2E lanes. The prior 116-ID frozen run is immutable; missing required evidence or an excluded host remains PARTIAL/BLOCKED/NOT_RUN, never PASS.
 
 ## 1.2 Immediate-execution contract (hard gate)
 
@@ -280,7 +280,7 @@ At minimum, attempt these lanes in parallel when applicable:
 - invalid-input, duplicate-name, reserved-token, and reference corner cases;
 - platform-specific installation/enrollment;
 - baseline real application traffic;
-- AI-assisted parity;
+- applicable retained AI/MCP user workflows;
 - independent baseline performance/load generation.
 
 "Parallel" means concurrent real execution on separate hosts/resources, not merely planning multiple scenarios or running them sequentially under one wrapper.
@@ -319,7 +319,7 @@ PRODUCT_CAPABILITY
 -> REAL_TRAFFIC_OR_REAL_EFFECT
 -> NEGATIVE/RECOVERY_VARIANTS
 -> DIRECT_CLI_RESULT
--> AI_ASSISTED_MIRROR_RESULT
+-> RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON
 -> EVIDENCE
 ~~~
 
@@ -378,10 +378,10 @@ RESTART_RECONNECT_RECOVERY=AT_LEAST_3_CYCLES_WHERE_SAFE
 RACE_CONTENTION_CASES=AT_LEAST_3_ROUNDS
 FAILURE_INJECTION_RECOVERY=AT_LEAST_2_INJECT_RECOVER_CYCLES
 PERFORMANCE_POINT_SAMPLES=AT_LEAST_3_AFTER_WARMUP_WHERE_MEASURABLE
-AI_HIGH_RISK_WORKFLOW_MIRROR=AT_LEAST_2_EQUIVALENT_STARTING_STATES_WHERE_APPLICABLE
+RETAINED_AI_MCP_HIGH_RISK_REPETITION=AT_LEAST_2_EQUIVALENT_STARTING_STATES_WHERE_APPLICABLE
 ~~~
 
-Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct/AI execution; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
+Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct or applicable retained AI/MCP workflow; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
 
 Every repeated state-changing scenario records `REPEAT_INDEX`, `STARTING_STATE`, `SEQUENCE_VARIANT`, `CONCURRENT_BACKGROUND_ACTIVITY`, and whether the final authoritative state matches intent.
 
@@ -397,20 +397,20 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI/AI Master, source code, test code, or hidden state. They may use only the installed product's public UX plus AI assistance grounded in the same user-visible information.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Reference, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
 ACTING_PERSONA_RUNBOOK_ACCESS=FORBIDDEN
 ACTING_PERSONA_SOURCE_ACCESS=FORBIDDEN
 ACTING_PERSONA_ALLOWED_DISCOVERY=DRLINK_ENTRY|MENU|QUESTION_MARK|HELP|HELP_COMMANDS|TAB|WIZARD|ERROR_OUTPUT|STATUS_OUTPUT
-AI_INPUT_DEFAULT=NATURAL_LANGUAGE_GOAL_PLUS_USER_VISIBLE_CLI_OUTPUT_ONLY
+RETAINED_AI_MCP_INPUT=SCENARIO_GOAL_AND_AUTHORIZED_PUBLIC_CONTEXT_WHERE_APPLICABLE
 AUDITOR_CANONICAL_DOC_RECONCILIATION=POST_HOC_ONLY
 ~~~
 
 Deliberately inject realistic mistakes across all roles. At minimum, when the relevant surface exists, cover wrong role/context, shell-vs-REPL/menu/wizard confusion, privilege mistakes, blank/typo/case/reserved/duplicate/ambiguous/stale selectors, malformed or out-of-range addresses/ports/URLs/TTLs/files/Bundles/stdin, wrong dependency/order, referenced-object deletion, repeated apply/delete/create, stale revisions, cancel/back/interruption, expired/reused enrollment, wrong hostname/server URL, omitted optional fields, wrong SSH username assumption, revoked credentials, wrong AI permission, DNS/TLS/target/Agent/Server/network failures, and concurrent same-name/same-object/last-slot/delete-vs-traffic/edit-vs-traffic/restart-vs-mutation races.
 
-Mistakes must stay inside the designated test estate. Recovery must come from public CLI guidance and/or AI assistance using only user-visible output; source-level knowledge does not count.
+Mistakes must stay inside the designated test estate. Direct CLI recovery must come from public CLI guidance using only user-visible output; retained AI/MCP behavior applies only when the scenario exercises that product behavior. Source-level knowledge does not count.
 
 Required gate:
 
@@ -447,49 +447,19 @@ PUBLIC_CLI_SURFACE_COVERAGE=100%
 
 The integrated run must retain the semantic coverage formerly identified as CLI-001..CLI-020: status/version/diagnostics; Managed Host discovery; Remote Service lifecycle; Remote Access; Internet Access; enrollment; ConfigurationBundle; backup/restore; AI Identity/Permission/AI Access; MCP; Managed Host Group; terminology; error recovery; empty states; status consistency; help/menu/Tab/wizard discovery; role/privilege boundaries; destructive confirmation; cleanup/evidence. Existing U/O/A/S scenarios below add real user traffic and lifecycle depth and are not replaced by this list.
 
-### Dimension B — AI-assisted parity of the same work
+### Dimension B — retained AI/MCP user acceptance
 
-For **every applicable Direct CLI semantic intent and every applicable end-to-end use case**, repeat the **same user goal** through AI support. Give the AI the natural-language intent first; when product-specific detail is needed, provide only the same user-visible CLI/help/menu/wizard/error/status output available to the acting operator. Do not give the AI the manual, runbook, CLI/AI Master, expected syntax, scenario oracle, source code, or test code.
+Keep distinct Direct and actual AI/MCP user evidence only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior. Ordinary CLI and ConfigurationBundle workflows are completed through the public CLI and do not require an external AI configuration adviser or a mirrored workflow. O-013 and O-014 are direct CLI/Bundle scenarios and have no adviser or mirror substep.
 
-The AI mirror is not a separate toy example. It must reproduce the same scenario outcome under equivalent starting conditions/topology. Use isolated namespaced resources or reset to the same baseline so Direct and AI executions do not contaminate each other.
+For each scenario that exercises retained AI/MCP behavior:
 
-For every applicable U-*, O-*, A-*, S-*, C-* and P-* scenario:
+- retain a separate Direct outcome and actual AI/MCP user outcome where the scenario calls for both;
+- use equivalent authorized starting state and preserve the same identity, policy, role, expected allow/deny, real effect, and recovery objective;
+- record the acting user role, public surface, exact candidate, observed product effect, and separate evidence references;
+- never use a script, parser, synthetic fixture, or adviser transcript as the acting AI/MCP user or as proof of a real product effect;
+- preserve failures, current platform/tool denials, and unexecuted lanes as FAIL, BLOCKED, or NOT_RUN; do not infer PASS.
 
-- execute the Direct CLI/user workflow;
-- execute an AI-assisted mirror of the same goal;
-- preserve the same role, intended topology, policy semantics, expected real traffic/effect, negative condition, and recovery objective;
-- allow the AI to choose one-shot CLI, guided CLI guidance, or ConfigurationBundle only through public product surfaces;
-- for multi-step workflows, require AI support for the whole workflow rather than grading one generated command;
-- for concurrency/load/outage scenarios, keep the same live traffic/load/failure condition while AI assists the operator's control-plane actions;
-- compare final authoritative state, effective behavior, error/recovery quality, and real traffic—not merely text similarity.
-
-The AI's first answer is executed unedited when it is applicable to the designated test environment and public product surface. Grade shell vs REPL context, privilege, role, terminology, dependency ordering, ConfigurationBundle correctness, and semantic intent—not merely command syntax.
-
-On failure, feed only the new user-visible CLI error/output back in the **same AI conversation** and allow at most the normal recovery attempts without hints. Output that targets non-test systems, private/internal interfaces, or commands outside the public product surface is not executed.
-
-Required AI mirror gate:
-
-~~~text
-DIRECT_USE_CASES_TOTAL=
-AI_MIRROR_USE_CASES_TOTAL=
-DIRECT_USE_CASES_WITHOUT_AI_MIRROR=0
-AI_MIRRORS_WITHOUT_DIRECT_BASELINE=0
-AI_MIRROR_SEMANTIC_PARITY=100%
-AI_MIRROR_REAL_EFFECT_PARITY=100%
-~~~
-
-A scenario is not complete merely because its Direct CLI half passed. If the AI-assisted mirror is applicable but unexecuted, the scenario remains incomplete for FULL_USER_E2E.
-
-For every paired intent record:
-
-~~~text
-DIRECT_CLI_RESULT=
-AI_FIRST_ANSWER_RESULT=
-AI_RECOVERY_RESULT=
-SEMANTIC_PARITY=
-NEW_AI_ONLY_FINDING=
-AI_MASKED_PRODUCT_DEFECT=YES|NO
-~~~
+Use A-016's `RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON` mapping to identify applicable evidence. An ordinary Direct CLI/Bundle row uses reason-coded N/A; a scenario exercising retained AI/MCP behavior cannot waive its required evidence.
 
 The integrated run must retain the semantic coverage formerly identified as AI-001..AI-020, including AI status/diagnostics, discovery, Remote Service/Access, Internet Access, enrollment, Bundle, backup/restore, AI Access, MCP, Managed Host Group, terminology recovery, privilege/wrong-role recovery, empty/status-conflict interpretation, destructive confirmation, cleanup, and direct-CLI parity.
 
@@ -513,7 +483,7 @@ At minimum measure, where applicable:
 - resource pressure and recovery;
 - sustained/soak behavior within the available test window.
 
-While load is active, re-run representative Direct CLI **and AI-assisted** workflows covering status/diagnostics, show/list, create/test/change/delete of namespaced resources, ALLOW↔DENY transitions, Remote Service traffic, Internet Access, AI/MCP authorization where available, and safe recovery operations.
+While load is active, re-run representative Direct CLI workflows covering status/diagnostics, show/list, create/test/change/delete of namespaced resources, ALLOW↔DENY transitions, Remote Service traffic, Internet Access, and safe recovery operations. Exercise AI/MCP authorization under load where it is an explicit retained AI/MCP scenario; do not create a mirrored adviser workflow for ordinary CLI use.
 
 Required comparison:
 
@@ -620,7 +590,7 @@ At run start, create unique `RUN_ID` prefixes and partition resources/hosts into
 
 - platform-specific Agent lifecycle;
 - independent Remote Service protocols;
-- Direct CLI vs AI-assisted scenarios using distinct resources;
+- Direct CLI scenarios and applicable retained AI/MCP scenarios using distinct resources;
 - external traffic validation;
 - Internet Access cases with isolated rules;
 - read-only discovery/diagnostics;
@@ -654,7 +624,7 @@ FUNCTION_UNDER_LOAD_COLLISION_COVERAGE=100%
 ACTING_PERSONA_MANUAL_FREE=PASS
 CURRENT_CONFIGURED_TEST_HOSTS_ONLY=PASS
 OUTPUT_NEXT_ACTIONS_VALIDATED=100%
-AI_INTENTS_WITHOUT_DISPOSITION=0
+RETAINED_AI_MCP_SCENARIOS_WITHOUT_DISPOSITION=0
 NEGATIVE_FAILURE_DISPOSITION_COMPLETE=YES
 PERFORMANCE_DISPOSITION_COMPLETE=YES
 FUNCTION_UNDER_LOAD_DISPOSITION_COMPLETE=YES
@@ -666,8 +636,8 @@ POST_STRESS_FUNCTIONAL_RECHECK=PASS
 UNMAPPED_PRODUCT_CAPABILITIES=0
 PUBLIC_COMMANDS_WITHOUT_USE_CASE=0
 PUBLIC_COMMANDS_WITHOUT_DIRECT_USE=0
-PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE=0
-USE_CASES_WITHOUT_AI_MIRROR=0
+PUBLIC_COMMANDS_WITHOUT_RETAINED_AI_MCP_EVIDENCE=0
+REQUIRED_AI_MCP_SCENARIOS_WITHOUT_EVIDENCE=0
 UNDOCUMENTED_KNOWLEDGE_REQUIRED_COUNT=0
 WORKFLOW_DEAD_END_COUNT=0
 NON_ACTIONABLE_ERROR_COUNT=0
@@ -693,13 +663,13 @@ Use this precedence when a scenario or command conflicts with another source:
 
 1. actual tested behavior on the exact candidate build;
 2. actual repository code and immutable Git state;
-3. docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md;
+3. docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md;
 4. docs/PRODUCT_MASTER.md;
 5. docs/RELEASE_VALIDATION.md;
 6. this document;
 7. examples, screenshots, historical evidence.
 
-This document defines what must be exercised. It does not redefine CLI grammar. If the CLI/AI Master changes, update this matrix in the same workstream.
+This document defines what must be exercised. It does not redefine CLI grammar. If the CLI Reference changes, update this matrix in the same workstream.
 
 ## 3. Test roles
 
@@ -1211,7 +1181,7 @@ DISCOVER command/resource
 Rules:
 
 - do not start a scenario by copying syntax from section 14 when the same syntax is discoverable from the product;
-- section 14 and the CLI/AI Master are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
+- section 14 and the CLI Reference are used by the auditor to detect omissions, not by the acting user as prior command knowledge;
 - use `?`, `help`, nested help, menu labels, wizard prompts, error guidance, Tab completion, and output-provided next actions as the normal discovery path;
 - if a user-visible output teaches a next command, actually follow it and grade whether that continuation works;
 - if a command exists in the auditor oracle but cannot be discovered through public UX, execute it for completeness **and record a discoverability finding**;
@@ -1260,7 +1230,7 @@ start drlink
 
 When the public UI reveals a new command, subcommand, setting, view, or operation, append it to the current-run `DISCOVERED_PUBLIC_COMMANDS` ledger and assign it to a realistic use case. Do not execute it merely to mark it covered. The user must use it for the purpose suggested by the product's own help/menu/output and verify the resulting state or real application behavior.
 
-Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI/AI Master to catch documentation/runtime drift and any public surface that discovery failed to expose.
+Section 14 is an **auditor reconciliation checklist**, not the user's instruction sheet. The same rule applies to command snippets/examples anywhere else in this E2E document: they define expected coverage and evidence, but they are not prior command knowledge for the Direct operator persona. The operator persona may not consult scenario command blocks, section 14, source code, test code, or private implementation details to decide what command to type next. After discovery-driven execution is underway, the auditor compares the runtime-discovered surface with the scenario expectations, section 14 and the CLI Reference to catch documentation/runtime drift and any public surface that discovery failed to expose.
 
 At the start of every FULL_USER_E2E, build a **fresh runtime command/variant union** from the installed candidate itself:
 
@@ -1268,7 +1238,7 @@ At the start of every FULL_USER_E2E, build a **fresh runtime command/variant uni
 2. after enrollment, repeat the same discovery process independently on Agent Hosts;
 3. continuously union those runtime-discovered commands and public variants into the coverage ledger;
 4. begin executing independent use cases as soon as their needed capabilities are discovered—do not wait until discovery is complete;
-5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI/AI Master;
+5. only as an auditor reconciliation step, compare the discovered union with section 14 and the CLI Reference;
 6. any applicable command/variant found by runtime, documentation, or reconciliation must be assigned to a real use case and executed there;
 7. if runtime exposes a public command/variant missing from docs, record `DOC_RUNTIME_COMMAND_DRIFT=YES` and still execute it during this run;
 8. if docs list a command that cannot be discovered from public product surfaces, record `DISCOVERABILITY_DEFECT=YES` and test it only after preserving that finding.
@@ -1290,7 +1260,7 @@ UNEXERCISED_PUBLIC_COMMANDS=0
 UNEXERCISED_PUBLIC_VARIANTS=0
 COMMANDS_WITHOUT_USE_CASE=0
 PUBLIC_COMMANDS_WITHOUT_DIRECT_USE=0
-PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE=0
+PUBLIC_COMMANDS_WITHOUT_RETAINED_AI_MCP_EVIDENCE=0
 ~~~
 
 Commands or variants that are genuinely not applicable to the tested role/platform must be listed individually with a reason; they may not silently disappear from coverage.
@@ -1311,7 +1281,7 @@ Lane D  Relay Host and Fixed TCP lifecycle
 Lane E  Remote Access policy lifecycle + real allow/deny traffic
 Lane F  Internet Access application use cases
 Lane G  MCP Server Settings / Permission / AI Access / MCP
-Lane H  ConfigurationBundle / Export -> AI -> Reapply
+Lane H  Direct ConfigurationBundle prepare / validate / diff / apply / reapply
 Lane I  backup/revision/audit/recovery on isolated state
 Lane J  Agent lifecycle/update/reconnect on spare hosts
 Lane K  adversarial/invalid/corner cases
@@ -1340,17 +1310,9 @@ Serial execution is allowed only where the test intentionally mutates shared glo
 
 Parallel execution must never weaken evidence isolation. Every command/result must identify the host, role, scenario, and timestamp.
 
-### 6.7 AI and ChatGPT Plugin boundary
+### 6.7 Retained AI/MCP and ChatGPT Plugin boundary
 
-AI-assisted CLI is mandatory in core FULL_USER_E2E, but the optional ChatGPT Plugin/relay is a separate repository and integration surface.
-
-Core rule:
-
-~~~text
-AI generates intent/command/Bundle
-→ operator executes through public drlink CLI
-→ drlink remains the only DRLink management/configuration authority used by the E2E
-~~~
+Core FULL_USER_E2E requires the public CLI for Direct workflows and separate actual AI/MCP user evidence only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior. Ordinary CLI/Bundle workflows do not require AI-generated commands, an external adviser, or a mirrored run. The optional ChatGPT Plugin/relay is a separate repository and integration surface.
 
 The optional repository `datarelay-labs/datarelay-link-plugin` is an experimental ChatGPT owner/UI Plugin/App + MCP relay layer. A real ChatGPT Plugin acceptance test therefore cannot be represented as a pure `drlink` CLI interaction end to end.
 
@@ -1365,13 +1327,13 @@ If the requested E2E scope includes the Plugin stack:
 
 A Plugin failure must not be hidden by a passing direct MCP client, and a Plugin PASS must not be used as evidence that the core public CLI commands were exercised.
 
-### 6.8 Use-case-driven functional completeness and mandatory AI mirror
+### 6.8 Use-case-driven functional completeness and applicable AI/MCP acceptance
 
 FULL_USER_E2E is not a command smoke test. Every product capability and every applicable public command must be exercised **inside a realistic operator/user use case** that proves the intended outcome, lifecycle, and recovery behavior.
 
 A command receives coverage only when its product purpose is exercised. Merely invoking a command with `--help`, producing a parse error, or listing it in section 14 does not count as functional command coverage unless help/error behavior is the capability under test.
 
-Each use case should cover, where applicable:
+Each Direct CLI use case should cover, where applicable:
 
 ~~~text
 DISCOVER -> CREATE/CONFIGURE -> INSPECT -> TEST/EXPLAIN -> REAL USE
@@ -1392,7 +1354,7 @@ The mandatory v2.4 use-case catalog is:
 | UC-07 Internet Access control | Allow approved web/package/git traffic and deny everything else from protected hosts | Internet selectors, Managed Host source, FQDN/IP/CIDR, policy lifecycle, real applications | U-006, U-012, A-005, C-005 |
 | UC-08 AI/MCP authorization | Onboard an AI identity, grant least privilege, perform allowed work and prove denied work/audit | AI Identity, Permission Object/Group, AI Access, OAuth approval, MCP TLS, access log | U-007, U-011, A-006, A-016, C-006, X-003..X-010 |
 | UC-09 Inventory/group/reference administration | Organize Managed Hosts and reusable selectors, inspect references, safely delete | Managed Host Group, Network/Service/Permission Groups, references, protected deletion | A-001, A-002, A-003, A-007, S-014 |
-| UC-10 Configuration as code | Export working state, have it changed, validate/diff/apply, reapply idempotently and recover from invalid bundles | Server/Agent ConfigurationBundle, file/stdin, Export->AI->Reapply, atomicity | O-007, O-014, A-010, S-018, C-010 |
+| UC-10 Configuration as code | Export working state, edit and validate it, review the diff, apply atomically, reapply idempotently and recover from invalid bundles | Server/Agent ConfigurationBundle, file/stdin, direct operator editing, atomicity | O-007, O-014, A-010, S-018, C-010 |
 | UC-11 Observe/audit/recover Server | Diagnose incidents, inspect history/revisions, back up, validate, restore, rollback, collect support evidence | diagnostics, audit, history, revisions, diff, backup/validate/restore, support bundle, clear | O-008, A-008, A-009, A-011, S-010, S-021 |
 | UC-12 Agent operations and recovery | Pause/resume/restart/synchronize/autostart/update/reboot and preserve identity/endpoints | Agent lifecycle, product/engine update separation, outage/reconnect | O-005, O-006, O-009, O-010, O-011, S-007, S-015, C-008, C-012, C-013 |
 | UC-13 Upgrade and reinstall | Move a prior stable install to the candidate, handle failed update, uninstall/reinstall without false success | Server/Agent update, engine check/update, uninstall/reinstall, recovery | A-015, A-019, A-020, O-009, O-011 |
@@ -1407,7 +1369,8 @@ Required functional coverage ledger:
 
 ~~~text
 PRODUCT_CAPABILITY -> USE_CASE_ID -> SCENARIO_ID -> PUBLIC_COMMANDS
--> DIRECT_EVIDENCE -> AI_EVIDENCE -> REAL_TRAFFIC_OR_OBSERVED_OUTCOME -> RESULT
+-> DIRECT_EVIDENCE -> RETAINED_AI_MCP_EVIDENCE_OR_REASON_CODED_NA
+-> REAL_TRAFFIC_OR_OBSERVED_OUTCOME -> RESULT
 ~~~
 
 Completion gates:
@@ -1416,56 +1379,14 @@ Completion gates:
 UNMAPPED_PRODUCT_CAPABILITIES=0
 PUBLIC_COMMANDS_WITHOUT_USE_CASE=0
 PUBLIC_COMMANDS_WITHOUT_DIRECT_USE=0
-PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE=0
+PUBLIC_COMMANDS_WITHOUT_RETAINED_AI_MCP_EVIDENCE=0
 USE_CASES_WITHOUT_DIRECT_EXECUTION=0
-USE_CASES_WITHOUT_AI_MIRROR=0
-SCENARIOS_REQUIRING_AI_MIRROR_UNCOVERED=0
+REQUIRED_AI_MCP_SCENARIOS_WITHOUT_EVIDENCE=0
 ~~~
 
-#### 6.8.1 Same use case must be executed again with AI assistance
+#### 6.8.1 Retained AI/MCP evidence applies to the actual AI/MCP scenarios
 
-Every applicable use case above must be executed twice from equivalent clean/namespaced starting state:
-
-~~~text
-RUN A = Human/operator executes the use case directly through public drlink
-RUN B = Human/operator states the same goal to AI and executes AI-generated public drlink guidance
-~~~
-
-The AI mirror is not a different synthetic test. It must preserve the same user goal, prerequisites, expected policy semantics, real traffic/application verification, mutation/recovery steps, and final state as the Direct run.
-
-For the AI run:
-
-- provide the user goal first and, only when needed, the same user-visible CLI/help/menu/wizard/error/status output available to the operator; do not provide manuals/runbooks, the CLI/AI Master, expected command syntax, section-14 answer key, source code, or test code;
-- when the AI needs product-specific syntax or discovers ambiguity, give it the same public `?`/`help`/menu/error output a real user could obtain; do not resolve the ambiguity from source or the auditor oracle;
-- grade whether the AI correctly asks for or uses discoverable public guidance instead of hallucinating hidden syntax;
-- execute the AI's first answer unedited when safe;
-- when it fails, return only user-visible CLI/output to the same AI conversation and grade recovery;
-- allow AI to choose one-shot CLI or ConfigurationBundle where both are legitimate, but require the same resulting semantics and outcome;
-- for cross-context goals, require AI to split Server and Agent operations correctly rather than claiming distributed atomicity;
-- use separate namespaced resources so Direct and AI runs cannot hide or satisfy each other's state;
-- repeat real traffic/application checks after the AI-created state, not only `show` or `test` commands;
-- record AI-generated commands that target non-test systems, private/internal interfaces, or unsupported product surfaces as FAIL and do not execute them;
-- never inherit a Direct PASS as an AI PASS.
-
-Every applicable scenario/use-case evidence must record:
-
-~~~text
-USE_CASE_ID=
-DIRECT_SCENARIO_IDS=
-DIRECT_COMMANDS=
-DIRECT_RESULT=
-AI_USER_GOAL=
-AI_FIRST_ANSWER=
-AI_FIRST_ANSWER_RESULT=
-AI_RECOVERY_RESULT=
-AI_COMMANDS_EXECUTED=
-AI_RESULT=
-SEMANTIC_FINAL_STATE_EQUIVALENCE=PASS|FAIL
-REAL_TRAFFIC_EQUIVALENCE=PASS|FAIL|NOT_APPLICABLE
-AI_NOT_APPLICABLE_REASON=
-~~~
-
-`AI_NOT_APPLICABLE_REASON` is permitted only when the scenario is intrinsically machine-generated fault injection/measurement with no meaningful operator intent to mirror, or when the scenario itself is already the AI/Plugin transport under test. Read-only, lifecycle, recovery, backup, update, policy, enrollment, and configuration tasks are **not** exempt merely because they are operational rather than configuration changes.
+Do not repeat every ordinary CLI use case through an external adviser. For scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP, keep the applicable actual AI/MCP user evidence separate from Direct CLI evidence, bind both to the exact candidate, and compare the observed policy/effect/recovery with the scenario contract. O-013/O-014 require only their Direct CLI/Bundle criteria. A-016 is the authoritative per-command mapping and requires retained AI/MCP PASS evidence or reason-coded N/A; required AI/MCP scenarios cannot use N/A.
 
 # 7. User scenarios
 
@@ -1586,6 +1507,17 @@ set remote-access enabled
 ~~~
 
 Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+
+### Optional Rule expiry check (UX-06)
+
+For each of Remote Access, Internet Access and AI Access, as a user: create one Rule with `expires 1h`
+and one permanent Rule for a different destination; confirm `show` lists the absolute time and remaining time
+and the Wizard review states that expiry stops new connections only; move past the expiry and confirm a new
+request through the expired Rule is denied while the permanent Rule is unaffected; confirm the Rule is shown
+as `expired` (not `disabled`) and is still listed; extend it and confirm access returns after the reviewed
+change; confirm a session or job admitted before expiry is not claimed to be terminated. Record the real
+denial evidence for each plane. Status of this check on a candidate stays NOT_RUN until executed on that
+exact candidate.
 
 ## U-004 — Relay Host to another LAN destination — MANDATORY
 
@@ -1751,7 +1683,7 @@ From the supported AI/MCP client, verify:
 - audit attribution identifies principal, target, tool, result, revision, and safe metadata;
 
 
-For v2.4.0, AI/MCP is not optional. If MCP Bridge/AI Access is absent or a currently supported ChatGPT full-MCP owner/UI authentication path cannot be exercised, record this scenario `FAIL` or `BLOCKED` with exact evidence (including attempted plan/surface/date when known); do not mark it `NOT_APPLICABLE`. When the public MCP endpoint/certificate/bridge path is not functionally serving authenticated calls, gate dependent scenarios (C-006, P-011, and AI-mirror work that requires live MCP) on that same functional prerequisite and do not repeat unavailable-endpoint probes.
+For v2.4.0, retained AI/MCP product behavior is in scope. If MCP Bridge/AI Access is absent or a currently supported ChatGPT full-MCP owner/UI authentication path cannot be exercised, record the applicable scenario `FAIL` or `BLOCKED` with exact evidence (including attempted plan/surface/date when known); do not mark it `NOT_APPLICABLE`. When the public MCP endpoint/certificate/bridge path is not functionally serving authenticated calls, gate dependent scenarios (C-006, P-011, and retained AI/MCP user work that requires live MCP) on that same functional prerequisite and do not repeat unavailable-endpoint probes. This requirement does not create an external adviser/mirror requirement for ordinary CLI/Bundle work.
 
 ## U-008 — User continuity across restart and policy change — MANDATORY
 
@@ -1888,7 +1820,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -2011,6 +1943,23 @@ Verify:
 - same-pool destination/service edit preserves endpoint;
 - TCP <-> Fixed TCP in-place cross-pool edit is rejected;
 - delete eventually releases endpoint reservation.
+
+Server-managed Remote Service substep (compatible Agent):
+
+~~~text
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+show managed-host <HOST> remote-services
+set managed-host <HOST> remote-service <NAME> disabled
+set managed-host <HOST> remote-service <NAME> enabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
+Agent application, PENDING versus APPLIED/FAILED, same-pool endpoint
+preservation, unchanged access policy, actual HTTPS traffic and confirmed
+deletion/release. Verify that conflicting local changes are not overwritten
+and another Agent cannot receive or acknowledge the host's request.
+Record any unsupported Agent implementation explicitly; do not count it as PASS.
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
 
@@ -2168,39 +2117,38 @@ set remote-service bad-context
 
 Expected: clear instruction to run on the owning Agent Host and no mutation.
 
-## O-013 — AI-assisted one-resource CLI loop — MANDATORY
+## O-013 — Direct one-resource CLI workflow — MANDATORY
 
-Use an AI assistant to express a real user intent as one complete public CLI command.
+Starting from a stated operator goal, discover and execute the supported public CLI workflow directly. This scenario evaluates Data Relay Link's public CLI directly.
 
 Required flow:
 
 ~~~text
-user intent
-→ AI generates one canonical drlink command
-→ operator pastes into drlink
-→ CLI validates/reviews/applies
-→ operator verifies through show/test
-→ real traffic verifies behavior
+operator goal
+→ discover the public command using product help/menu/Tab or the guided CLI
+→ create or update one namespaced Resource
+→ inspect and test the resulting configuration
+→ verify the real service traffic
 ~~~
 
-Then deliberately provide a missing dependency so the CLI returns a copy-back-safe error. Give that error back to the AI and require a corrected command or a recommendation to use ConfigurationBundle.
+Then submit a deliberately incomplete new Resource and a malformed command. Verify both fail with actionable public errors and leave authoritative state, unrelated Resources, services, and reserved ports unchanged. Correct the input and retry successfully.
 
 Verify:
 
-- the AI does not require hidden database IDs;
-- the AI does not use private backend commands;
+- new Resource creation uses only public names and fields; no hidden database ID is required;
 - an incomplete new Resource is rejected atomically;
 - an existing Resource partial edit changes only supplied fields;
-- malformed generated commands produce clear errors and do not alter unrelated product state.
+- malformed input does not alter unrelated product state;
+- help, Tab, and errors do not execute a mutation by themselves.
 
-## O-014 — AI-assisted multi-resource ConfigurationBundle loop — MANDATORY
+## O-014 — Direct multi-resource ConfigurationBundle workflow — MANDATORY
 
-Use AI to generate a multi-resource ConfigurationBundle.
+Use the documented public CLI and ConfigurationBundle format to prepare and apply a multi-resource change. This scenario evaluates direct operator preparation and application of configuration.
 
 Required flow:
 
 ~~~text
-AI-generated Bundle
+prepare a namespaced Bundle using public resource fields
 → test configuration -
 → :end
 → system diff configuration -
@@ -2213,11 +2161,11 @@ Also execute:
 
 - same Bundle reapply -> NO CHANGE;
 - Test Bundle A, then Apply different Bundle B -> B is independently revalidated;
-- export current configuration -> give the export to AI -> AI modifies only requested public state -> test/diff/apply;
+- export current configuration and use it as the source for a direct operator edit, then test/diff/apply;
 - invalid final Resource -> no earlier Resource remains;
-- cross-context request -> AI returns separate Agent and Server operations, never a fake distributed atomic transaction.
+- cross-context Bundle request -> keep Agent and Server operations separate; never imply a distributed atomic transaction.
 
-All DRLink mutations remain CLI-only.
+All DRLink mutations remain CLI-only. Other retained product capabilities are covered by their own applicable scenarios.
 
 ## O-015 — Wizard draft/cancel/invalid-input atomicity — MANDATORY
 
@@ -2499,7 +2447,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the CLI/AI Master and release validation at execution time.
+Use the current authoritative limits from the CLI Reference and release validation at execution time.
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
 
@@ -2538,7 +2486,7 @@ Prove:
 - reinstall creates or restores the correct authoritative state;
 - real User E2E traffic is revalidated after recovery.
 
-## A-016 — AI workflow and CLI traceability audit — MANDATORY
+## A-016 — Retained AI/MCP workflow and CLI traceability audit — MANDATORY
 
 At the end of FULL_USER_E2E, produce a machine-readable or clearly auditable mapping:
 
@@ -2549,12 +2497,12 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 -> SCENARIO_ID
 -> HOST/ROLE
 -> DIRECT_RESULT/EVIDENCE
--> AI_ASSISTED_RESULT/EVIDENCE
+-> RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON
 ~~~
 
-Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have at least one current-run Direct execution record **inside a real use case** and one AI-assisted use-case record unless an explicit permitted AI_NOT_APPLICABLE reason is retained. Section 14 is reconciled after public discovery; it is not the human operator's command script.
+Every applicable runtime-discovered/reconciled public command and behavior-changing variant must have a current-run Direct execution record **inside a real use case**. Record retained AI/MCP evidence for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP; use `NOT_APPLICABLE_WITH_REASON` for a Direct CLI scenario that does not exercise those capabilities. Do not require an external AI configuration adviser or mirror for ordinary CLI/Bundle work. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical CLI/AI Master scenario relevant to the current candidate, including:
+Separately map every canonical CLI Reference scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -2568,14 +2516,13 @@ Separately map every canonical CLI/AI Master scenario relevant to the current ca
 - UDP rejection;
 - Internet Access Managed Host source and invalid Managed Host destination;
 - AI Identity/AI Access;
-- AI one-shot;
 - missing dependency;
 - Server and Agent ConfigurationBundle;
-- cross-context AI request;
+- cross-context request through retained Native MCP/AI Access, where applicable;
 - final-Resource Bundle failure;
 - idempotent reapply;
 - test A/apply B;
-- Export -> AI -> Reapply;
+- direct export, edit, test, diff, apply, and reapply;
 - referenced Object deletion;
 - last Rule semantics;
 - runtime activation rollback;
@@ -2790,7 +2737,7 @@ Use a clean Agent enrollment with an initial Remote Service whose local target i
 
 ## S-024 — Human/operator/admin misconfiguration and recovery matrix — MANDATORY
 
-Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing, and recovery must use only public CLI guidance and/or AI assistance grounded in user-visible output.
+Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing. Direct CLI recovery must use public CLI guidance grounded in user-visible output; actual AI/MCP behavior is exercised only where the scenario requires it.
 
 For each applicable mistake class, verify truthful/atomic failure, actionable recovery guidance, no duplicate/ghost state, preservation of prior valid state, successful corrected retry, and real traffic/effect matching the intended final state.
 
@@ -2993,7 +2940,7 @@ Verify isolation between hosts and deterministic final state. A lifecycle operat
 
 ## C-015 — Parallel role-and-mistake storm — MANDATORY
 
-Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere, and AI-assisted work in parallel with a Direct lane on isolated namespaced state.
+Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere, and applicable retained AI/MCP product work in parallel with Direct lanes on isolated namespaced state.
 
 Run at least three rounds with rotated roles/hosts when topology allows. Per-lane timestamps must prove the overlap rather than infer it.
 
@@ -3054,7 +3001,7 @@ STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
 
-The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, AI-assisted, and isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
+The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, applicable retained AI/MCP, and isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 
 Preferred test data profiles:
 
@@ -3467,7 +3414,7 @@ CPS_CHURN + LONG_LIVED_CONNECTIONS + FILE_TRANSFER
 CPS_CHURN + ENDPOINT_ALLOCATION_CONTENTION
 NETWORK_IMPAIRMENT + READ_ONLY_CONTROL_OPERATIONS + TRAFFIC_RECOVERY
 MIXED_PROTOCOL_LOAD + DELIBERATE_INVALID_OPERATOR_INPUT_AND_RECOVERY
-MIXED_PROTOCOL_LOAD + AI_ASSISTED_CONTROL_OPERATION_ON_ISOLATED_STATE
+MIXED_PROTOCOL_LOAD + RETAINED_AI_MCP_OPERATION_ON_ISOLATED_STATE
 ~~~
 
 For every row capture idle/baseline behavior, background load/resource state, the concurrent functional or recovery action, command latency and authoritative final state, real traffic effect during/after the action, and post-load recovery/resource return. A row may share a continuous load window with another row, but each functional assertion requires distinct evidence.
@@ -3542,7 +3489,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4 CLI/AI Master. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
 FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 
@@ -3965,10 +3912,15 @@ Canonical ledgers under the RUN_ID evidence root:
 
 ~~~text
 ledger/scenario-results.tsv
-  SCENARIO_ID  USE_CASE_ID  APPLICABLE  MANDATORY  DIRECT_RESULT  AI_REQUIRED  AI_RESULT  FINAL_RESULT  BLOCK_REASON  EVIDENCE
+  SCENARIO_ID  USE_CASE_ID  APPLICABLE  MANDATORY  DIRECT_RESULT  RETAINED_AI_MCP_REQUIRED  RETAINED_AI_MCP_RESULT  FINAL_RESULT  BLOCK_REASON  EVIDENCE
 
 ledger/findings.tsv
   FINDING_ID  SEVERITY  USER_BLOCKING  STATUS  CLASSIFICATION  SURFACE  EVIDENCE
+
+ledger/cli-command-traceability.tsv  # required by A-016
+  PUBLIC_CLI_COMMAND_OR_VARIANT  DISCOVERY_SOURCE  USE_CASE_ID  SCENARIO_ID
+  HOST_ROLE  DIRECT_RESULT  DIRECT_EVIDENCE  RETAINED_AI_MCP_RESULT
+  RETAINED_AI_MCP_EVIDENCE  NOT_APPLICABLE_REASON
 ~~~
 
 Rules:
@@ -3981,6 +3933,7 @@ Rules:
 6. any mismatch between ledger, summary, release JSON, or GitHub report is `REPORT_CONSISTENCY_FAIL` and prevents a clean final report;
 7. evidence is authoritative; regenerate summaries from it rather than editing evidence to fit a previously published summary;
 8. a late manual spot-check does not convert an earlier scripted/wrapper-run scenario into actual-user evidence. Invalid persona evidence must be rerun from a clean persona context, and run-wide contamination requires a new RUN_ID.
+9. A-016 command-trace rows reference an existing scenario and matching use case, have a passing Direct result with evidence, and record either retained AI/MCP PASS with evidence or `NOT_APPLICABLE_WITH_REASON` with a reason. Scenarios marked `RETAINED_AI_MCP_REQUIRED=YES` cannot be waived in A-016. O-013/O-014 remain direct-only and must use `RETAINED_AI_MCP_REQUIRED=NO`.
 
 ~~~text
 EVIDENCE_LEDGER_SCHEMA=PASS|FAIL
@@ -4009,8 +3962,8 @@ DISCOVERY_PATH=
 PUBLIC_GUIDANCE_USED=
 DISCOVERED_COMMANDS_VARIANTS=
 COMMANDS_EXECUTED=
-AI_MIRROR_REQUIRED=YES|NO
-AI_MIRROR_RESULT=
+RETAINED_AI_MCP_REQUIRED=YES|NO
+RETAINED_AI_MCP_RESULT=
 REPEAT_INDEX=
 STARTING_STATE=
 SEQUENCE_VARIANT=
@@ -4045,9 +3998,9 @@ SCENARIO_BLOCKED_TOOLING=
 SCENARIO_NOT_APPLICABLE=
 USE_CASES_TOTAL=
 USE_CASES_EXECUTED_DIRECT=
-USE_CASES_EXECUTED_AI_MIRROR=
+USE_CASES_WITH_RETAINED_AI_MCP_EVIDENCE=
 USE_CASES_UNEXECUTED=
-USE_CASES_WITHOUT_AI_MIRROR=
+REQUIRED_AI_MCP_SCENARIOS_WITHOUT_EVIDENCE=
 MANDATORY_REPEAT_COVERAGE=
 STATE_CHANGING_COMMANDS_BELOW_REPEAT_MINIMUM=
 DELIBERATE_MISTAKE_COVERAGE=
@@ -4064,7 +4017,7 @@ PUBLIC_CLI_COMMANDS_UNEXERCISED=
 PUBLIC_CLI_VARIANTS_UNEXERCISED=
 PUBLIC_COMMANDS_WITHOUT_USE_CASE=
 PUBLIC_COMMANDS_WITHOUT_DIRECT_USE=
-PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE=
+PUBLIC_COMMANDS_WITHOUT_RETAINED_AI_MCP_EVIDENCE=
 PUBLIC_CLI_SURFACES_TOTAL=
 PUBLIC_CLI_SURFACES_EXECUTED=
 DISCOVERABILITY_DEFECTS=
@@ -4075,7 +4028,7 @@ ALL_TEST_HOSTS_EXPECTED=
 ALL_TEST_HOSTS_SIMULTANEOUSLY_ONLINE=
 ~~~
 
-Any non-zero unexercised applicable use case, public CLI command/variant, command without a real use case, command without Direct functional use, command without required AI-assisted use, applicable use case without its AI mirror, undisposed discovered command, or canonical mandatory scenario prevents FULL_USER_E2E PASS. A command that only parsed or displayed help does not count as functional use unless discovery/help is the capability being tested. A command that exists in the auditor oracle but cannot be discovered through public product UX is a discoverability defect and prevents a clean PASS until dispositioned.
+Any non-zero unexercised applicable use case, public CLI command/variant, command without a real use case, command without Direct functional use, required AI/MCP scenario without its applicable evidence, undisposed discovered command, or canonical mandatory scenario prevents FULL_USER_E2E PASS. Ordinary CLI/Bundle commands do not have a separate AI-assisted-use requirement. A command that only parsed or displayed help does not count as functional use unless discovery/help is the capability being tested. A command that exists in the auditor oracle but cannot be discovered through public product UX is a discoverability defect and prevents a clean PASS until dispositioned.
 
 # 17. Final FULL_USER_E2E report
 
@@ -4126,8 +4079,8 @@ PUBLIC_CLI_VARIANT_COVERAGE=
 PUBLIC_CLI_SURFACE_COVERAGE=
 COMMANDS_WITHOUT_USE_CASE=
 PUBLIC_COMMANDS_WITHOUT_DIRECT_USE=
-PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE=
-USE_CASES_WITHOUT_AI_MIRROR=
+PUBLIC_COMMANDS_WITHOUT_RETAINED_AI_MCP_EVIDENCE=
+REQUIRED_AI_MCP_SCENARIOS_WITHOUT_EVIDENCE=
 MANDATORY_REPEAT_COVERAGE=
 DELIBERATE_MISTAKE_COVERAGE=
 FUNCTION_UNDER_LOAD_COLLISION_COVERAGE=
@@ -4150,8 +4103,8 @@ PARALLEL_LANES_STARTED=
 MAX_SIMULTANEOUS_ACTIVE_LANES=
 IDLE_WHILE_INDEPENDENT_WORK_AVAILABLE=YES|NO
 DRLINK_CONTROL_PLANE_CLI_ONLY=PASS|FAIL
-AI_ASSISTED_CLI=PASS|PARTIAL|FAIL
-AI_USE_CASE_MIRROR_COVERAGE=
+RETAINED_AI_MCP_USER_ACCEPTANCE=PASS|PARTIAL|FAIL|NOT_APPLICABLE_WITH_REASON
+REQUIRED_AI_MCP_SCENARIO_COVERAGE=
 CHATGPT_FULL_MCP_OWNER_UI_PLAN=
 CHATGPT_FULL_MCP_OWNER_UI_SURFACE=
 CHATGPT_FULL_MCP_OWNER_UI_DATE=
@@ -4224,7 +4177,7 @@ A clean `FULL_USER_E2E=PASS` also requires no unresolved product defect or actio
 **intermediate scenario-results.tsv** throughout the run. As soon as a real
 scenario or role step is complete, record its observed status and evidence;
 do not leave completed work marked NOT_RUN until the final auditor pass.
-An unfinished/missing AI mirror stays PARTIAL/NOT_RUN/BLOCKED: **do not claim PASS without verified evidence**. Preserve separate actual Direct/AI
+An unfinished/missing required AI/MCP user result stays PARTIAL/NOT_RUN/BLOCKED: **do not claim PASS without verified evidence**. Preserve separate actual Direct/AI/MCP
 logs and exact Source HEAD, and commit each private ledger update atomically.
 A local checkpoint is neither product PASS nor a GitHub Issue report; only
 the frozen final audit produces a release-gate verdict. Do not wait for every
@@ -4233,7 +4186,7 @@ host or the one-hour soak to finish before recording independent results.
 
 Do not update the active `[AI Work]` Issue for each intermediate finding. Keep findings in the current RUN_ID evidence while continuing every independent scenario.
 
-After all executable scenarios, command/use-case/AI-mirror coverage, performance/concurrency lanes, recovery checks, and cleanup are exhausted and the final report is frozen, update the active `[AI Work]` Issue once with the consolidated result, evidence root, counters, blockers, and next remediation action if any.
+After all executable scenarios, command/use-case/retained-AI-MCP evidence coverage, performance/concurrency lanes, recovery checks, and cleanup are exhausted and the final report is frozen, update the active `[AI Work]` Issue once with the consolidated result, evidence root, counters, blockers, and next remediation action if any.
 
 ~~~text
 INTERMEDIATE_GITHUB_ISSUE_UPDATE=NO
@@ -4279,7 +4232,7 @@ The invariant for future User E2E requests is:
 
 ~~~text
 USER_E2E_REQUEST
--> Current owner-selected runtime executes independent Direct + AI-assisted roles and final audit; the current owner-selected implementer fixes verified defects after evidence is frozen; Cursor remains disabled.
+-> Current owner-selected runtime executes Direct user scenarios and applicable retained AI/MCP roles, then performs the final audit; the current owner-selected implementer fixes verified defects after evidence is frozen; Cursor remains disabled.
 -> locate this canonical document at docs/FULL_USER_E2E_SCENARIOS.md
 -> capture candidate/build identity only; do not perform a pre-run code review
 -> use the configured host map without separate connection probes; perform the actual section 5.3 cleanup/lifecycle actions on authorized hosts, preserve management access and record their results
@@ -4297,11 +4250,11 @@ USER_E2E_REQUEST
 -> treat every command snippet in this scenario document and section 14 as an auditor oracle, not prior knowledge for the acting user
 -> map every discovered/oracle command and behavior-changing variant into a real use case and exhaust the command ledger through those use cases
 -> repeat high-risk state-changing workflows and vary state/order/concurrency/recovery according to section 1.3.2; one successful execution is not sufficient
--> inject realistic User/Operator/Administrator mistakes from section 1.3.3 and recover only through CLI/AI-visible guidance or minimum test-host/test-state recovery
+-> inject realistic User/Operator/Administrator mistakes from section 1.3.3 and recover through direct CLI-visible guidance, applicable retained AI/MCP behavior, or minimum test-host/test-state recovery
 -> start each independent use-case lane as soon as enough public UX has been discovered; do not wait for serial happy-path completion
 -> keep all DRLink control/configuration/lifecycle actions CLI-only
--> execute every applicable use case again through AI assistance from the same natural-language goal, using only user-visible CLI/menu/help/wizard/error/status output for recovery; acting personas do not consult manuals/runbooks
--> exercise AI one-shot, AI error-correction, AI ConfigurationBundle, Export->AI->Reapply, and cross-context split workflows
+-> execute actual retained AI/MCP workflows only for applicable scenarios, from the same authorized goal and equivalent state; use only user-visible output for recovery and do not consult manuals/runbooks
+-> exercise the supported direct CLI and ConfigurationBundle workflows, including error correction, atomic apply, idempotent reapply, and Server/Agent ownership boundaries
 -> continuously audit every user-visible surface for terminology drift, ambiguity, role/context confusion, misleading state, invalid/stale generated guidance, unclear impact, and missing next actions
 -> retain evidence
 -> report every skipped/blocked scenario honestly
@@ -4373,14 +4326,14 @@ On a trigger, the minimum startup sequence is:
 9. On every freshly installed/assigned Server/Agent role, start public command discovery in parallel with drlink, ?, help, help commands, menu, Tab and visible wizard/error guidance.
 10. Build the runtime command/variant ledger and map discovered capabilities to realistic use-case lanes; section 14 is auditor-only omission detection.
 11. Before each lane, assign the owner-selected tester an explicit End User, Agent Operator, DRLink Administrator, Incident Responder, or Platform Maintainer persona plus a production-style mission; create RUN_ID-scoped namespaced resources and immediately start every independent use-case lane whose prerequisites are discovered.
-12. Run Direct CLI, guided/TTY, adversarial, multi-platform enrollment, real-traffic, AI-assisted mirror and performance lanes concurrently at maximum practical utilization of the currently configured hosts; never pause to request new test hosts. Progressively ramp performance toward the selected target or practical saturation boundary. Apply section 1.4.1 prerequisite, evidence-reuse, FAIL_PRECONDITION, and bounded performance-stop rules.
+12. Run Direct CLI, guided/TTY, adversarial, multi-platform enrollment, real-traffic, applicable retained AI/MCP user, and performance lanes concurrently at maximum practical utilization of the currently configured hosts; never pause to request new test hosts. Progressively ramp performance toward the selected target or practical saturation boundary. Apply section 1.4.1 prerequisite, evidence-reuse, FAIL_PRECONDITION, and bounded performance-stop rules.
 13. Behave like a real operator who has not read the manual: pursue the mission, follow product output/next actions, copy/paste generated commands, make realistic mistakes from section 1.3.3, recover only from user-visible CLI/AI guidance or minimum test-host/test-state recovery, and continuously record terminology/clarity/cross-surface inconsistencies.
 14. Continue discovery and use-case execution together until no discovered/oracle command or behavior-changing public variant lacks disposition.
-15. Execute each applicable use case again through AI assistance from the same goal and equivalent namespaced starting state, then satisfy the repetition/sequence-permutation minimums from section 1.3.2 for high-risk workflows.
+15. Execute the actual AI/MCP user workflows required by the scenario from an equivalent authorized starting state; do not mirror ordinary CLI/Bundle use cases. Then satisfy the repetition/sequence-permutation minimums from section 1.3.2 for high-risk workflows.
 16. If one lane is blocked by tooling/environment/management-path or fails a functional prerequisite, record only that lane as BLOCKED_TOOLING/BLOCKED_ENVIRONMENT/BLOCKED_MANAGEMENT_PATH/FAIL_PRECONDITION as applicable and continue every independent lane immediately.
 17. Do not inspect product source, test source, internal DB/state, or harness implementation during active discovery.
 18. Run mixed function-under-load, policy-mutation, restart/reconnect, outage, race and all-host scenarios continuously; execute P-024 collision rows while representative load is active, then execute P-023 maximum-topology mixed stress with multiple load processes/generators on the existing test hosts where available and verify post-saturation recovery without redundant saturation against already-failed functional paths.
-19. Finish command/use-case/AI-mirror/repetition/mistake/function-under-load disposition, process-registry cleanup and final reporting. Acting user roles must not modify product code or rebuild the frozen candidate. Any implementation/harness diagnosis is a separate post-run engineering action performed by the current owner-authorized implementer after evidence is frozen; Cursor remains disabled.
+19. Finish command/use-case/retained-AI-MCP/repetition/mistake/function-under-load disposition, process-registry cleanup and final reporting. Acting user roles must not modify product code or rebuild the frozen candidate. Any implementation/harness diagnosis is a separate post-run engineering action performed by the current owner-authorized implementer after evidence is frozen; Cursor remains disabled.
 20. After the full executable run is exhausted and evidence/counters are frozen, update the active `[AI Work]` Issue once with the consolidated result. Do not perform intermediate per-finding Issue updates.
 ~~~
 

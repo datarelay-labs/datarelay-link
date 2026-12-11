@@ -172,6 +172,42 @@ class ShowAgentTests(unittest.TestCase):
 
 
 class DoctorPresentationTests(unittest.TestCase):
+    def test_unreadable_role_marker_fails_closed_without_exception(self):
+        tmp = tempfile.mkdtemp(prefix="drlink-doc-unreadable-role-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = Path(tmp)
+        (root / "etc/frp").mkdir(parents=True)
+        (root / "etc/frp/client-state.json").write_text(
+            '{"schema_version":1,"machine_id":"aabbccddeeff0011","services":{}}\n',
+            encoding="utf-8",
+        )
+        paths = doctor.Paths(str(root))
+        original_exists = doctor.Paths.exists
+        original_is_file = doctor.Paths.is_file
+
+        def deny_server_marker(instance, abs_path):
+            if abs_path == "/etc/drlink/config.json":
+                raise PermissionError(13, "Permission denied", abs_path)
+            return original_exists(instance, abs_path)
+
+        def deny_server_marker_file(instance, abs_path):
+            if abs_path == "/etc/drlink/config.json":
+                raise PermissionError(13, "Permission denied", abs_path)
+            return original_is_file(instance, abs_path)
+
+        with mock.patch.object(doctor.Paths, "exists", deny_server_marker), \
+                mock.patch.object(doctor.Paths, "is_file", deny_server_marker_file):
+            info = doctor.detect_role(paths)
+
+        self.assertEqual(info["role"], "unknown")
+        self.assertEqual(info["status"], doctor.FAIL)
+        self.assertIn("could not be read", info["reason"])
+        help_text = cli_catalog.commands_help(info["role"])
+        self.assertIn("Run: system diagnostics", help_text)
+        self.assertNotIn("show managed-hosts", help_text)
+        self.assertNotIn("show remote-access", help_text)
+        self.assertNotIn("system revisions", help_text)
+
     def test_agent_host_terminology_in_detect_role(self):
         tmp = tempfile.mkdtemp(prefix="drlink-doc-")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -219,9 +255,9 @@ class DoctorPresentationTests(unittest.TestCase):
 
         (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
         (root / "etc/frp/frps.toml").write_text("bindPort = 7000\n", encoding="utf-8")
-        dual = doctor.detect_role(doctor.Paths(str(root)))
-        self.assertEqual(dual["role"], "dual")
-        self.assertEqual(dual["label"], "DRLink Server + Agent Host")
+        conflict = doctor.detect_role(doctor.Paths(str(root)))
+        self.assertEqual(conflict["role"], "conflict")
+        self.assertEqual(conflict["label"], "Conflicting Server and Agent roles")
 
         import frp_support_bundle as support
 
@@ -254,9 +290,9 @@ class DoctorPresentationTests(unittest.TestCase):
         (root / "var/lib/drlink/drlink.db").write_text("", encoding="utf-8")
         (root / "usr/local/bin/frpc").write_text("#!/bin/sh\n", encoding="utf-8")
         (root / "etc/systemd/system/drlink-client.service").write_text("[Unit]\n", encoding="utf-8")
-        dual = doctor.detect_role(doctor.Paths(str(root)))
-        self.assertEqual(dual["role"], "dual")
-        self.assertEqual(dual["label"], "DRLink Server + Agent Host")
+        conflict = doctor.detect_role(doctor.Paths(str(root)))
+        self.assertEqual(conflict["role"], "conflict")
+        self.assertEqual(conflict["label"], "Conflicting Server and Agent roles")
 
         (root / "etc/frp/frpc.toml").unlink()
         (root / "etc/frp/client-identity.key").unlink()
@@ -554,9 +590,13 @@ class RemainingP2UxClosureTests(unittest.TestCase):
             (tmp / "etc/drlink").mkdir(parents=True)
             (tmp / "var/lib/drlink/runtime").mkdir(parents=True)
             (tmp / "etc/drlink/config.json").write_text(
-                '{"registry_file":"/var/lib/drlink/runtime/client-inventory.json"}\n',
+                '{"role":"server","registry_file":"/var/lib/drlink/runtime/client-inventory.json"}\n',
                 encoding="utf-8",
             )
+            (tmp / "etc/systemd/system").mkdir(parents=True)
+            (tmp / "etc/systemd/system/drlink-server.service").write_text("[Unit]\n", encoding="utf-8")
+            (tmp / "usr/local/bin").mkdir(parents=True)
+            (tmp / "usr/local/bin/frps").write_text("#!/bin/sh\n", encoding="utf-8")
             (tmp / "var/lib/drlink/runtime/client-inventory.json").write_text(
                 '{"clients":{},"groups":{}}\n', encoding="utf-8"
             )

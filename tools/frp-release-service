@@ -258,8 +258,8 @@ try:
                     details=details,
                 )
             break
-except Exception:
-    pass
+except Exception as exc:
+    print('WARNING: service release audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 if acl_cleanup_error:
     print(
         'ERROR: service released from registry, but Access Control cleanup failed: %s'

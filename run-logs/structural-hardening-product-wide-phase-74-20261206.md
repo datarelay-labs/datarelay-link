@@ -1,0 +1,19 @@
+# Structural hardening product-wide — Phase 74 (2026-12-06)
+
+## HSI-0..4 current-source live fixture refresh
+
+- Source under test: exact pushed HEAD `dc42d2370502fad30defe360eae0f872048c72a2` (product source unchanged since earlier A1–A15 receipts).
+- `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin python3 tests/test-hsi-service-hostnames.py`: PASS 24/24. This covers pre-DB hostname validation, IDNA normalization/repeat behavior, PROXY protocol default-off, forwarding/header render behavior and 3600-second default plus bounded timeout configuration.
+- Corrected-PATH isolated `McpTlsLifecycleTests.test_public_import_and_purge_converge_live_frontend_sni`: PASS 1/1 using `/usr/sbin/nginx`; certificate import/purge and public SNI activation were exercised. No host nginx service/config was touched.
+- Real Chromium/nginx stream fixture using current `lib/frp_frontend.py` renderer and temporary TLS backends: PASS. One isolated browser context verified multi-FQDN TLS/SNI routing, alpha/beta host-only session independence across login/state checks/logout, parent-domain collision behavior, WebSocket routing, strict certificate rejection, unknown SNI denial, Host/SNI mismatch HTTP 421, and existing port-mode behavior. This fixture did not exercise concurrent login or a refresh endpoint. Cookie values were not printed. It used an extracted nginx stream module, temporary certificates and loopback services only.
+- Current-source active Control connection timeout fixture: PASS; five real TLS requests 15 seconds apart remained active through the configured 60-second minimum timeout; the idle connection then closed after 62 seconds. Listener bound to 127.0.0.1; temporary renderer-selected internal port. This verifies timeout application at the test override, not a 3600-second soak.
+- Fixture attempts before successful Host/SNI coverage: one lacked a Chromium resolver entry for `control.example.test`; another reused the inherited hard-coded loopback port 6443, which was already occupied. No occupant was inspected or changed. The isolated wrapper was corrected to map the control hostname and allocate a fresh internal port; final live fixture passed. An `nginx -t` without approval was denied, then the same temporary config passed `nginx -t` after ordinary scoped approval.
+- Owner-authenticated product applications were not used. Fixture results do not prove application-specific origin, redirect, cookie-domain or authentication behavior.
+
+## Exact residual IDs after Phase 74
+
+- HSI-0..4 are PARTIAL: live renderer, TLS/SNI/Host negative, browser fixture, hostname/IDNA, PROXY-off and timeout override evidence refreshed; owner-authenticated app-origin/redirect/cookie/auth acceptance, concurrent login/refresh browser cases and terminal independent review remain open. No 3600-second active-stream soak was run.
+- N-002 full exception-handler inventory; N-003 independent A1–A15/MHJ review; N-006 current-head review; full A4 binding audit, full retro replay and all 244 behavioral proof rows/formal closures remain open or partial.
+- F-014/F-015/F-012 final exact-HEAD reconciliation; MHJ-0..5 native Windows/macOS/remote Agent, PTY/ConPTY, transport disconnect/restart, four-client and full-suite evidence gaps; PKG-0..5 terminal consumer/install/update/rollback acceptance; P-1/P-4 and H-1/H-2/H-5 remain open.
+- Final same-head non-Docker `run-all.sh`, retirement/restore/package hashes and final exact-head gate remain outstanding. Authenticated ChatGPT/Claude E2E, Apple Silicon and Docker distro matrix remain NOT_RUN. `pull_request_target` remains BLOCKED_PLATFORM_POLICY; stable/official publication remains NOT_RUN.
+- No frozen candidate, other worker, installed/shared host, production, live configuration, permission, stable publication, merge or release was changed.

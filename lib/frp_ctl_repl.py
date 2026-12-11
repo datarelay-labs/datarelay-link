@@ -11,6 +11,7 @@ inline. The input buffer is never cleared or rewritten by Tab.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -20,6 +21,8 @@ try:
     import readline
 except ImportError:  # pragma: no cover
     readline = None
+
+_LOG = logging.getLogger(__name__)
 
 
 def readline_backend():
@@ -67,6 +70,10 @@ class LineEditor:
         self.inventory = payload.get("inventory") or {}
         self._matches = []
         self._last_display_key = None
+        # libedit (macOS) has no usable display-matches hook, so the completer prints the
+        # candidate help itself.  FRP_CTL_COMPLETION_LISTING=direct forces this on GNU Readline
+        # (used by the PTY test to exercise the path on Linux).
+        self._direct_listing = os.environ.get("FRP_CTL_COMPLETION_LISTING") == "direct"
         self.prompt = os.environ.get("FRP_CTL_PROMPT") or "drlink> "
 
     def _completion_kwargs(self):
@@ -96,6 +103,23 @@ class LineEditor:
             # readline can display them via the display hook.
             if not cands:
                 self._matches = []
+                parts = line.rstrip().split()
+                is_access_rule_prefix = (
+                    len(parts) >= 3 and parts[0] == "set"
+                    and parts[1] in ("remote-access", "internet-access", "ai-access")
+                )
+                is_remote_service_name = (
+                    self.role in ("client", "partial_client")
+                    and parts[:2] == ["set", "remote-service"]
+                    and (len(parts) == 2 and trailing or len(parts) >= 3 and not trailing)
+                )
+                if is_access_rule_prefix or is_remote_service_name:
+                    body = self.grammar.format_tab_candidates(
+                        line, [], self.role, names=self.names, clients=self.clients
+                    )
+                    if body:
+                        sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
+                        sys.stdout.flush()
             elif len(cands) == 1:
                 self._matches = [cands[0] + " "]
                 self._last_display_key = None
@@ -110,28 +134,16 @@ class LineEditor:
                     self._last_display_key = None
                 else:
                     self._matches = list(cands)
+                    if self._direct_listing:
+                        self._print_candidates_directly(line, cands)
+                        self._matches = []
         try:
             return self._matches[state]
         except IndexError:
             return None
 
-    def display_matches(self, _substitution, matches, _longest):
-        """Print candidates above the prompt; leave the buffer intact."""
-        if readline is None:
-            return
-        cleaned = []
-        for item in matches or []:
-            text = str(item).rstrip()
-            if text:
-                cleaned.append(text)
-        if len(cleaned) <= 1:
-            return
-        line = readline.get_line_buffer() or ""
-        key = (line, tuple(cleaned))
-        if key == self._last_display_key:
-            # Same line / same candidates: do not spam the list again.
-            return
-        self._last_display_key = key
+    def _candidate_body(self, line, cleaned):
+        """Format candidate help in grammar order for LINE."""
         # Readline may alphabetize matches; restore grammar order for display.
         preferred = self.grammar.completion_candidates(
             line,
@@ -152,6 +164,33 @@ class LineEditor:
             names=self.names,
             clients=self.clients,
         )
+        return body
+
+    def _print_candidates_directly(self, line, cands):
+        """Print the candidate help and redraw the prompt (no display hook available)."""
+        body = self._candidate_body(line, cands)
+        if body:
+            sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
+            sys.stdout.flush()
+
+    def display_matches(self, _substitution, matches, _longest):
+        """Print candidates above the prompt; leave the buffer intact."""
+        if readline is None:
+            return
+        cleaned = []
+        for item in matches or []:
+            text = str(item).rstrip()
+            if text:
+                cleaned.append(text)
+        if len(cleaned) <= 1:
+            return
+        line = readline.get_line_buffer() or ""
+        key = (line, tuple(cleaned))
+        if key == self._last_display_key:
+            # Same line / same candidates: do not spam the list again.
+            return
+        self._last_display_key = key
+        body = self._candidate_body(line, cleaned)
         if not body:
             return
         sys.stdout.write("\n")
@@ -170,6 +209,8 @@ class LineEditor:
         if readline is None:
             return False
         backend = readline_backend()
+        if backend == "libedit":
+            self._direct_listing = True
         try:
             if backend == "libedit":
                 # libedit/editline uses bind syntax, not GNU "tab: complete".
@@ -182,8 +223,8 @@ class LineEditor:
                 ):
                     try:
                         readline.parse_and_bind(stmt)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("readline binding %r unsupported (%s)", stmt, type(exc).__name__)
             else:
                 # GNU Readline (and unknown backends that accept GNU syntax).
                 for stmt in (
@@ -197,45 +238,48 @@ class LineEditor:
                 ):
                     try:
                         readline.parse_and_bind(stmt)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("readline setting %r unsupported (%s)", stmt, type(exc).__name__)
                 if backend == "unknown":
                     # Also attempt libedit Tab binding when detection is unsure.
                     for stmt in ("bind -e", "bind '^I' rl_complete"):
                         try:
                             readline.parse_and_bind(stmt)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOG.debug("libedit fallback binding %r unsupported (%s)", stmt, type(exc).__name__)
             readline.set_completer(self.completer)
             readline.set_completer_delims(" \t")
             hook = getattr(readline, "set_completion_display_matches_hook", None)
-            if hook is not None:
+            if hook is not None and not self._direct_listing:
                 hook(self.display_matches)
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("readline completion setup failed (%s); retrying minimal setup", type(exc).__name__)
             try:
                 readline.set_completer(self.completer)
                 readline.set_completer_delims(" \t")
                 hook = getattr(readline, "set_completion_display_matches_hook", None)
-                if hook is not None:
+                if hook is not None and not self._direct_listing:
                     hook(self.display_matches)
-            except Exception:
+            except Exception as exc:
+                _LOG.debug("minimal readline completion setup failed (%s)", type(exc).__name__)
                 return False
         try:
             readline.clear_history()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("readline history reset unavailable (%s)", type(exc).__name__)
         try:
             readline.set_history_length(1000)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("readline history length unavailable (%s)", type(exc).__name__)
         return True
 
 
 def _looks_secret(grammar, line):
     try:
         return grammar.looks_secret(line)
-    except Exception:
-        return False
+    except Exception as exc:
+        _LOG.debug("secret history classification unavailable (%s)", type(exc).__name__)
+        return True
 
 
 # Set/unset resources are taken from the canonical command catalog so newly
@@ -294,15 +338,15 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     except (OSError, subprocess.TimeoutExpired):
         # Completion is best-effort. Never trap the operator in a stale or
         # unresponsive snapshot after the mutation itself has completed.
-        return
+        return False
     if proc.returncode != 0 or not (proc.stdout or "").strip():
-        return
+        return False
     try:
         payload = json.loads(proc.stdout)
     except Exception:
-        return
+        return False
     if not isinstance(payload, dict):
-        return
+        return False
     editor.payload = payload
     editor.role = payload.get("role") or editor.role
     editor.names = payload.get("names") or []
@@ -314,6 +358,7 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     editor.access_lists = payload.get("access_lists") or []
     editor.service_profiles = payload.get("service_profiles") or []
     editor.inventory = payload.get("inventory") or {}
+    return True
 
 
 def _run_backend(argv, env):
@@ -380,8 +425,8 @@ def run_repl(frpctl_bin, payload):
                     n = readline.get_current_history_length()
                     if n and readline.get_history_item(n) == line:
                         readline.remove_history_item(n - 1)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("secret history entry removal failed (%s)", type(exc).__name__)
         else:
             hist.append(line)
             if readline is not None:
@@ -390,8 +435,8 @@ def run_repl(frpctl_bin, payload):
                     last = readline.get_history_item(n) if n else None
                     if last != line:
                         readline.add_history(line)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("readline history update failed (%s)", type(exc).__name__)
         try:
             tokens = grammar.tokenize(line)
         except grammar.ParseError as exc:
@@ -429,7 +474,11 @@ def run_repl(frpctl_bin, payload):
         if proc.returncode == 75:
             return 0
         if proc.returncode == 0 and _should_refresh_inventory(tokens):
-            _refresh_editor_inventory(editor, frpctl_bin)
+            if not _refresh_editor_inventory(editor, frpctl_bin):
+                sys.stderr.write(
+                    "WARNING: completion inventory may be stale because it could "
+                    "not be refreshed. Run: system diagnostics\n"
+                )
         if proc.returncode not in (0, 130) and tokens[0] not in ("?", "help"):
             print()
             print("Command failed with exit code %s." % proc.returncode)

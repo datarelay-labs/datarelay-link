@@ -663,13 +663,17 @@ HIDDEN_COMPAT_ALIASES = {}
 # --- role helpers ---------------------------------------------------------
 def role_parts(role):
     role = (role or "").strip().lower()
-    return role in ("client", "both", "dual"), role in ("server", "both", "dual")
+    return role in ("client", "partial_client"), role in ("server", "partial_server")
 
 
 def role_allows(roles, role):
     client, server = role_parts(role)
     if roles == "any":
-        return True
+        # "any" means either installed product role, not an unrecognized or
+        # combined role token. Keep the conflict token for the explicit
+        # read-only diagnostics path; tools/frpctl rejects every other action
+        # before dispatch when both role markers are present.
+        return client or server or (role or "").strip().lower() == "conflict"
     if roles == "server":
         return server
     if roles == "client":
@@ -808,6 +812,21 @@ def find(tokens, role=None, include_aliases=False):
             if len(path) > best_len:
                 best = cmd
                 best_len = len(path)
+    if best is not None and best["path"] in (("set", "managed-host"), ("unset", "managed-host")) \
+            and len(tokens) >= 4 and tokens[3] == "remote-service":
+        setting = best["path"][0] == "set"
+        args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
+                _arg("<NAME>", C_CLIENT_SERVICE))
+        best = dict(best, args=args, tail="any" if setting else None,
+                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
+                    confirmation="none" if setting else "y_n",
+                    summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
+                    detail="The request is applied by the authenticated owning Agent. "
+                           "PENDING is not active. Remote Access policy is unchanged.",
+                    examples=(("set managed-host ubuntu-prod remote-service https",
+                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                              if setting else ("unset managed-host ubuntu-prod remote-service https",)))
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
         # This positional leaf removes inventory membership, not the Host.
@@ -819,6 +838,11 @@ def find(tokens, role=None, include_aliases=False):
             "Services and public ports are unchanged. The explicit command "
             "is sufficient approval; no additional confirmation is required."
         )
+        # The shared row advertises group|remote-service; this leaf is the group form only.
+        group_args = list(best["args"])
+        group_args[1] = dict(group_args[1], name="group", complete=["group"])
+        group_args[2] = dict(group_args[2], name="<GROUP>")
+        best["args"] = tuple(group_args)
         best["help_args"] = tuple(dict(arg, required=True) for arg in best["args"])
         best["examples"] = ("unset managed-host ubuntu-prod group edge",)
     if best is not None and best["path"] == ("set", "ai-identity") and len(tokens) >= 4:
@@ -1228,6 +1252,9 @@ def to_internal(tokens):
         return ["doctor"] + rest
     if path == ("system", "support-bundle"):
         # Direct dispatcher action (not create support-bundle).
+        if rest and rest[0] in ("help", "-h", "--help"):
+            # Never write a (diagnostic) bundle named after the help token.
+            return ["support-bundle", "--help"]
         if rest:
             return ["support-bundle", "--output", rest[0]] + list(rest[1:])
         return ["support-bundle"]
@@ -1474,6 +1501,8 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
+            "  set managed-host <HOST> remote-service <NAME>\n"
+            "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
             "  show managed-host <HOST> addresses\n"
             "  set enrollment\n"
@@ -1542,6 +1571,9 @@ def domain_help(topic, role):
             "  show remote-access\n"
             "  set remote-access <RULE>\n"
             "  set remote-access enabled|disabled\n"
+            "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
+            "The root enabled|disabled form controls global enforcement; disabled means ALLOW ALL.\n"
+            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test remote-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "managed-services":
@@ -1557,7 +1589,10 @@ def domain_help(topic, role):
                 "Remote Services are owned by Agent Hosts.\n\n"
                 "On the Server:\n"
                 "  show managed-services\n"
-                "  show managed-host <HOST> remote-services\n\n"
+                "  show managed-host <HOST> remote-services\n"
+                "  set managed-host <HOST> remote-service <NAME>\n"
+                "  unset managed-host <HOST> remote-service <NAME>\n"
+                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1569,12 +1604,14 @@ def domain_help(topic, role):
             "UDP Remote Service is not supported.\n"
             "SERVICE selects a Server-defined TCP or Fixed TCP Service Object.\n"
             "The Server allocates/reserves the public endpoint; do not choose a public port on the Agent.\n"
-            "Use destination this-host for the Agent itself or a supported destination object.\n\n"
+            "Use this-host or a registered Network Object / Managed Host name as the destination.\n"
+            "Literal IP/FQDN values must first be registered as a Network Object on the Server.\n"
+            "A new Remote Service name creates one; an existing name opens its edit Wizard.\n\n"
             "Everyday commands:\n"
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":
@@ -1592,6 +1629,9 @@ def domain_help(topic, role):
             "  show internet-access\n"
             "  set internet-access <RULE>\n"
             "  set internet-access enabled|disabled\n"
+            "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
+            "The root enabled|disabled form controls global enforcement; disabled means DENY ALL.\n"
+            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test internet-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "mcp-server":
@@ -1629,7 +1669,10 @@ def domain_help(topic, role):
             "  set ai-access <RULE> source <IDENTITY> \\\n"
             "      destination <DEST> permission <PERM|GROUP> enabled\n"
             "  set ai-access <RULE> enabled|disabled\n"
+            "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
+            "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"
+            "The Rule-local enabled|disabled form changes only that Rule. Reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test ai-access source <IDENTITY> destination <DEST> permission <PERM>\n"
             "  show ai-access\n"
             "  show ai-access-log\n"
@@ -1761,6 +1804,9 @@ def commands_help(role):
             lines.append("  %s" % usage_line(cmd))
         lines.append("")
     lines.append("See also: help commands")
+    if (role or "").strip().lower() in ("unknown", "uninstalled"):
+        lines.extend(["", "Role-specific commands are unavailable until installation state is known.",
+                      "Run: system diagnostics"])
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1893,7 +1939,8 @@ _IMPACT_BY_PATH = {
         "renewal fails."
     ),
     ("set", "remote-service"): (
-        "Creates or edits a Remote Service; editing or disabling can "
+        "A new name creates a Remote Service; an existing name edits it. "
+        "Editing or disabling can "
         "interrupt connections that use it."
     ),
     ("set", "remote-access", "disabled"): (
@@ -2102,7 +2149,7 @@ WORKFLOWS = (
         ),
         "File or stdin ('-') input is supported. Apply validates, tests, "
         "diffs, confirms, then commits atomically.",
-        "both",
+        "any",
     ),
     (
         "Routine maintenance — Server",
@@ -2133,6 +2180,8 @@ WORKFLOWS = (
 
 def workflow_help(role):
     client, server = role_parts(role)
+    if not client and not server:
+        return ""
     lines = ["Common workflows", "================", ""]
     for title, steps, note, scope in WORKFLOWS:
         if scope == "server" and not server:
@@ -2236,44 +2285,44 @@ NAVIGATION_TREE = {
         ("exit", "Exit", "", "exit", None),
     ),
     "client.remote_services": (
-        ("client_rs_list", "List Remote Services", "", "command", "show remote-services"),
-        ("client_rs_create", "Create Remote Service", "", "workflow", "create_remote_service"),
-        ("client_rs_manage", "Manage Remote Service", "", "workflow", "manage_remote_service"),
+        ("client_rs_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
+        ("client_rs_create", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
+        ("client_rs_manage", "Manage Remote Service", "Review or change an existing service, destination or activation.", "workflow", "manage_remote_service"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent": (
-        ("client_agent_show", "Show Agent", "", "command", "show agent"),
-        ("client_sys_pause", "Pause", "", "command", "system pause"),
-        ("client_sys_resume", "Resume", "", "command", "system resume"),
-        ("client_sys_restart", "Restart", "", "command", "system restart"),
-        ("client_sys_autostart", "Autostart", "", "submenu", "client.agent.autostart"),
-        ("client_sync", "Synchronize Remote Services", "", "command", "system synchronize"),
+        ("client_agent_show", "Show Agent", "Show Agent state and version.", "command", "show agent"),
+        ("client_sys_pause", "Pause", "Pause the Agent runtime; active connections may be interrupted.", "command", "system pause"),
+        ("client_sys_resume", "Resume", "Restore automatic startup and start the Agent.", "command", "system resume"),
+        ("client_sys_restart", "Restart", "Restart the Agent runtime; active connections may be interrupted.", "command", "system restart"),
+        ("client_sys_autostart", "Autostart", "Enable or disable Agent startup after the next boot.", "submenu", "client.agent.autostart"),
+        ("client_sync", "Synchronize Remote Services", "Pull the current Server Remote Service catalog.", "command", "system synchronize"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent.autostart": (
-        ("autostart_status", "Show Autostart", "", "command", "system autostart"),
-        ("autostart_enable", "Enable Autostart", "", "command", "system autostart enable"),
-        ("autostart_disable", "Disable Autostart", "", "command", "system autostart disable"),
+        ("autostart_status", "Show Autostart", "Show the current startup setting.", "command", "system autostart"),
+        ("autostart_enable", "Enable Autostart", "Start the Agent automatically after the next boot.", "command", "system autostart enable"),
+        ("autostart_disable", "Disable Autostart", "Prevent automatic startup after the next boot; the current runtime keeps running.", "command", "system autostart disable"),
         ("back", "Back", "", "back", None),
     ),
     "client.configuration": (
-        ("client_cfg_test", "Test Configuration", "", "command", "test configuration"),
-        ("client_cfg_diff", "Diff Configuration", "", "command", "system diff configuration"),
-        ("client_cfg_apply", "Apply Configuration", "", "command", "system apply configuration"),
-        ("client_cfg_export", "Export Configuration", "", "command", "system export configuration"),
+        ("client_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
+        ("client_cfg_diff", "Diff Configuration", "Compare a bundle with the current Agent configuration.", "command", "system diff configuration"),
+        ("client_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
+        ("client_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
     "client.services": (
-        ("client_svc_list", "List Remote Services", "", "command", "show remote-services"),
-        ("client_svc_add", "Create Remote Service", "", "workflow", "create_remote_service"),
+        ("client_svc_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
+        ("client_svc_add", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
         ("back", "Back", "", "back", None),
     ),
     "client.system": (
-        ("client_sys_status", "Status", "", "command", "show status"),
-        ("client_sys_info", "Connection Information", "", "command", "system info"),
-        ("client_sys_doctor", "Diagnostics", "", "command", "system diagnostics"),
-        ("client_sys_support", "Support Bundle", "", "command", "system support-bundle"),
-        ("client_sys_version", "Version Information", "", "command", "system version"),
+        ("client_sys_status", "Status", "Show overall product and connection state.", "command", "show status"),
+        ("client_sys_info", "Connection Information", "Show the configured Server endpoint and connection details.", "command", "system info"),
+        ("client_sys_doctor", "Diagnostics", "Diagnose local configuration and service health.", "command", "system diagnostics"),
+        ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
+        ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (
             "client_sys_updates",
             "Updates",
@@ -2281,12 +2330,12 @@ NAVIGATION_TREE = {
             "submenu",
             "client.system.updates",
         ),
-        ("client_sys_uninstall", "Uninstall Data Relay Link", "", "command", "system uninstall"),
+        ("client_sys_uninstall", "Uninstall Data Relay Link", "Remove Data Relay Link from this host.", "command", "system uninstall"),
         ("back", "Back", "", "back", None),
     ),
     "client.system.updates": (
-        ("client_sys_update_product", "Update Data Relay Link", "", "command", "system update product"),
-        ("client_sys_update_engine", "Update Relay Engine", "", "command", "system update engine"),
+        ("client_sys_update_product", "Update Data Relay Link", "Download and install a verified Data Relay Link update.", "command", "system update product"),
+        ("client_sys_update_engine", "Update Relay Engine", "Download and install a verified Relay Engine update.", "command", "system update engine"),
         ("back", "Back", "", "back", None),
     ),
     "server": (
@@ -2343,266 +2392,171 @@ NAVIGATION_TREE = {
         ("exit", "Exit", "", "exit", None),
     ),
     "server.hosts": (
-        ("server_hosts_list", "List Managed Hosts", "", "command", "show managed-hosts"),
-        ("server_zt", "Connect New Host", "", "workflow", "create_zero_touch"),
-        ("server_hosts_manage", "Manage Host", "", "workflow", "manage_host"),
-        ("server_enrollments", "Enrollments", "", "submenu", "server.clients.enrollments"),
-        ("server_host_groups", "Managed Host Groups", "", "submenu", "server.hosts.groups"),
+        ("server_hosts_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
+        ("server_zt", "Connect New Host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
+        ("server_hosts_manage", "Manage Host", "Inspect a host, its services and addresses, or start retirement.", "workflow", "manage_host"),
+        ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
+        ("server_host_groups", "Managed Host Groups", "Organize Managed Hosts into named groups.", "submenu", "server.hosts.groups"),
         ("server_managed_services", "Managed Services", "All Remote Services published by enrolled hosts", "command", "show managed-services"),
         ("back", "Back", "", "back", None),
     ),
     "server.hosts.groups": (
-        ("host_groups_list", "List Managed Host Groups", "", "command", "show managed-host-groups"),
-        ("host_groups_create", "Create Managed Host Group", "", "command", "set managed-host-group"),
-        ("host_groups_show", "Show Managed Host Group", "", "command", "show managed-host-group"),
-        ("host_groups_manage", "Manage membership", "", "workflow", "manage_host_group_membership"),
-        ("host_groups_edit", "Edit Managed Host Group", "", "workflow", "edit_host_group"),
-        ("host_groups_delete", "Delete Managed Host Group", "", "command", "unset managed-host-group"),
+        ("host_groups_list", "List Managed Host Groups", "List groups and their current member counts.", "command", "show managed-host-groups"),
+        ("host_groups_create", "Create Managed Host Group", "Create a named group before adding Managed Host membership.", "command", "set managed-host-group"),
+        ("host_groups_show", "Show Managed Host Group", "Inspect one group and its current members.", "command", "show managed-host-group"),
+        ("host_groups_manage", "Manage membership", "Add a host to a group or remove one membership.", "workflow", "manage_host_group_membership"),
+        ("host_groups_edit", "Edit Managed Host Group", "Change the group name or description.", "workflow", "edit_host_group"),
+        ("host_groups_delete", "Delete Managed Host Group", "Delete a group after reference checks and confirmation.", "command", "unset managed-host-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients": (
-        ("server_zt", "Connect a new host", "", "workflow", "create_zero_touch"),
-        ("server_clients_list", "List Managed Hosts", "", "command", "show managed-hosts"),
-        ("server_clients_manage", "View or manage a host", "", "command", "show managed-hosts"),
-        ("server_enrollments", "Enrollments", "", "submenu", "server.clients.enrollments"),
+        ("server_zt", "Connect a new host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
+        ("server_clients_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
+        ("server_clients_manage", "View or manage a host", "Inspect a host, its services and addresses, or start retirement.", "command", "show managed-hosts"),
+        ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.groups": (
         ("back", "Back", "", "back", None),
     ),
     "server.network_objects": (
-        ("server_no_list", "Network Objects", "", "command", "show network-objects"),
-        ("server_no_create", "Create Network Object", "", "command", "set network-object"),
-        ("server_ng_list", "Network Groups", "", "command", "show network-groups"),
-        ("server_ng_create", "Create Network Group", "", "command", "set network-group"),
+        ("server_no_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
+        ("server_no_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_ng_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
+        ("server_ng_create", "Create Network Group", "Create a named group of existing Network Objects.", "command", "set network-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.service_objects": (
-        ("server_so_list", "Service Objects", "", "command", "show service-objects"),
-        ("server_so_create", "Create Service Object", "", "command", "set service-object"),
-        ("server_sg_list", "Service Groups", "", "command", "show service-groups"),
-        ("server_sg_create", "Create Service Group", "", "command", "set service-group"),
+        ("server_so_list", "Service Objects", "List named TCP, UDP and Fixed TCP service definitions.", "command", "show service-objects"),
+        ("server_so_create", "Create Service Object", "Define a named protocol and port for access rules or Remote Services.", "command", "set service-object"),
+        ("server_sg_list", "Service Groups", "List groups of Service Objects.", "command", "show service-groups"),
+        ("server_sg_create", "Create Service Group", "Create a named group of existing Service Objects.", "command", "set service-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.objects": (
-        ("server_obj_list", "Network Objects", "", "command", "show network-objects"),
-        ("server_obj_create", "Create Network Object", "", "command", "set network-object"),
-        ("server_og_list", "Network Groups", "", "command", "show network-groups"),
+        ("server_obj_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
+        ("server_obj_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_og_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
         ("back", "Back", "", "back", None),
     ),
     "server.remote": (
-        ("server_ra_list", "Rules", "", "command", "show remote-access"),
-        ("server_ra_create", "Create Remote Access rule", "", "command", "set remote-access"),
-        ("server_ra_enable", "Enable Enforcement", "", "command", "set remote-access enabled"),
-        ("server_ra_disable", "Disable Enforcement", "", "command", "set remote-access disabled"),
-        ("server_ra_test", "Test / Explain", "", "command", "test remote-access"),
+        ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
+        ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not change global enforcement.", "command", "set remote-access"),
+        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement.", "command", "set remote-access enabled"),
+        ("server_ra_disable", "Disable Enforcement", "Disable global Remote Access enforcement; this means ALLOW ALL.", "command", "set remote-access disabled"),
+        ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
         ("back", "Back", "", "back", None),
     ),
     "server.ai": (
         ("server_ai_mcp", "MCP Server Settings", "Configure MCP Server connectivity and execution", "command", "set mcp-server"),
         ("server_ai_identities", "AI Identities", "List AI Identities and authentication status", "command", "show ai-identities"),
-        ("server_ai_connect", "Connect or manage AI Identity", "", "command", "set ai-identity"),
-        ("server_ai_rules", "Access Rules", "", "command", "show ai-access"),
-        ("server_ai_create_rule", "Create or edit Access Rule", "", "command", "set ai-access"),
-        ("server_ai_permissions", "Permission Objects / Groups", "", "submenu", "server.ai.permissions"),
-        ("server_ai_enable", "Enable Enforcement", "", "command", "set ai-access enabled"),
-        ("server_ai_disable", "Disable Enforcement", "", "command", "set ai-access disabled"),
-        ("server_ai_log", "Access Log", "", "command", "show ai-access-log"),
-        ("server_ai_test", "Test / Explain", "", "command", "test ai-access"),
+        ("server_ai_connect", "Connect or manage AI Identity", "Connect and authenticate an AI client identity.", "command", "set ai-identity"),
+        ("server_ai_rules", "Access Rules", "List AI Access Rules and their Rule-local state.", "command", "show ai-access"),
+        ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not change global enforcement.", "command", "set ai-access"),
+        ("server_ai_permissions", "Permission Objects / Groups", "Review the permission sets available to AI Access Rules.", "submenu", "server.ai.permissions"),
+        ("server_ai_enable", "Enable Enforcement", "Enable global AI Access enforcement; existing Rules remain unchanged.", "command", "set ai-access enabled"),
+        ("server_ai_disable", "Disable Enforcement", "Disable global AI Access enforcement; this does not edit a Rule.", "command", "set ai-access disabled"),
+        ("server_ai_log", "Access Log", "Review recorded AI Access decisions.", "command", "show ai-access-log"),
+        ("server_ai_test", "Test / Explain", "Evaluate an AI Access request against current policy.", "command", "test ai-access"),
         ("back", "Back", "", "back", None),
     ),
     "server.ai.permissions": (
-        ("server_ai_perm", "Permission Objects", "", "command", "show permission-objects"),
-        ("server_ai_perm_groups", "Permission Groups", "", "command", "show permission-groups"),
+        ("server_ai_perm", "Permission Objects", "List named permission sets available to AI Access Rules.", "command", "show permission-objects"),
+        ("server_ai_perm_groups", "Permission Groups", "List groups of Permission Objects.", "command", "show permission-groups"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.enrollments": (
-        ("server_enroll_list", "List enrollments", "", "command", "show enrollments"),
-        ("server_enroll_create", "Create manual enrollment code", "", "workflow", "create_enrollment"),
-        ("server_enroll_bulk", "Create enrollment codes in bulk", "", "command", "set enrollment bulk"),
-        ("server_enroll_revoke", "Revoke active enrollment", "", "workflow", "revoke_enrollment"),
-        ("server_enroll_delete", "Delete terminal enrollment record", "", "workflow", "delete_enrollment"),
+        ("server_enroll_list", "List enrollments", "Review enrollment state and expiration.", "command", "show enrollments"),
+        ("server_enroll_create", "Create manual enrollment code", "Issue a code for an operator-controlled Agent enrollment.", "workflow", "create_enrollment"),
+        ("server_enroll_bulk", "Create enrollment codes in bulk", "Issue multiple enrollment codes in one reviewed request.", "command", "set enrollment bulk"),
+        ("server_enroll_revoke", "Revoke active enrollment", "Revoke an unused active code so it cannot enroll a host.", "workflow", "revoke_enrollment"),
+        ("server_enroll_delete", "Delete terminal enrollment record", "Remove an expired, consumed or revoked enrollment record.", "workflow", "delete_enrollment"),
         ("back", "Back", "", "back", None),
     ),
     "server.services": (
-        ("server_svc_list", "List Managed Services", "", "command", "show managed-services"),
+        ("server_svc_list", "List Managed Services", "List Server port mappings with host, service, target and status.", "command", "show managed-services"),
         ("back", "Back", "", "back", None),
     ),
     "server.internet": (
-        ("server_ia_list", "Rules", "", "command", "show internet-access"),
-        ("server_ia_create", "Create Internet Access rule", "", "command", "set internet-access"),
-        ("server_ia_enable", "Enable Enforcement", "", "command", "set internet-access enabled"),
-        ("server_ia_disable", "Disable Enforcement", "", "command", "set internet-access disabled"),
-        ("server_ia_test", "Test / Explain", "", "command", "test internet-access"),
+        ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
+        ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not change global enforcement.", "command", "set internet-access"),
+        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement.", "command", "set internet-access enabled"),
+        ("server_ia_disable", "Disable Enforcement", "Disable global Internet Access enforcement; this means DENY ALL.", "command", "set internet-access disabled"),
+        ("server_ia_test", "Test / Explain", "Evaluate an Internet Access request against current policy.", "command", "test internet-access"),
         ("back", "Back", "", "back", None),
     ),
     "server.internet.tcp": (
-        ("server_egt_list", "Fixed TCP Service Objects", "", "command", "show service-objects"),
-        ("server_egt_create", "Create Fixed TCP Service Object", "", "command", "set service-object"),
+        ("server_egt_list", "Fixed TCP Service Objects", "List Service Objects that reserve a fixed TCP port.", "command", "show service-objects"),
+        ("server_egt_create", "Create Fixed TCP Service Object", "Define a named TCP port that Remote Services can publish.", "command", "set service-object"),
         ("back", "Back", "", "back", None),
     ),
     "server.system": (
-        ("server_sys_status", "Status", "", "command", "system status"),
-        ("server_sys_settings", "Server Settings", "", "submenu", "server.system.settings"),
-        ("server_sys_backup", "Backup & Restore", "", "submenu", "server.system.backup"),
-        ("server_sys_updates", "Updates", "", "submenu", "server.system.updates"),
-        ("server_sys_diag", "Diagnostics", "", "submenu", "server.system.diagnostics"),
-        ("server_sys_audit", "Audit Log", "", "command", "system audit"),
+        ("server_sys_status", "Status", "Show Server health, configured endpoints and runtime state.", "command", "system status"),
+        ("server_sys_settings", "Server Settings", "Review or configure Server endpoints and hostnames.", "submenu", "server.system.settings"),
+        ("server_sys_backup", "Backup & Restore", "Create backups, validate them, or restore Server state.", "submenu", "server.system.backup"),
+        ("server_sys_updates", "Updates", "Check or apply Data Relay Link and Relay Engine updates.", "submenu", "server.system.updates"),
+        ("server_sys_diag", "Diagnostics", "Run health checks or collect a support bundle.", "submenu", "server.system.diagnostics"),
+        ("server_sys_audit", "Audit Log", "Review recorded administrative and policy events.", "command", "system audit"),
         ("server_sys_export", "Configuration", "Test, diff, apply and export ConfigurationBundle", "submenu", "server.system.configuration"),
-        ("server_sys_version", "Version Information", "", "command", "system version"),
-        ("server_sys_uninstall", "Uninstall Data Relay Link", "", "command", "system uninstall"),
-        ("server_sys_revisions", "Revisions / Rollback", "", "submenu", "server.system.revisions"),
-        ("server_sys_certificates", "Certificates", "", "submenu", "server.system.certificates"),
+        ("server_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
+        ("server_sys_uninstall", "Uninstall Data Relay Link", "Remove the Server installation from this host.", "command", "system uninstall"),
+        ("server_sys_revisions", "Revisions / Rollback", "Inspect configuration history, compare revisions or request rollback.", "submenu", "server.system.revisions"),
+        ("server_sys_certificates", "Certificates", "Check certificate status and prerequisites, or manage certificates.", "submenu", "server.system.certificates"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.configuration": (
-        ("server_cfg_test", "Test Configuration", "", "command", "test configuration"),
-        ("server_cfg_diff", "Diff Configuration", "", "command", "system diff configuration"),
-        ("server_cfg_apply", "Apply Configuration", "", "command", "system apply configuration"),
-        ("server_cfg_export", "Export Configuration", "", "command", "system export configuration"),
+        ("server_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
+        ("server_cfg_diff", "Diff Configuration", "Compare a bundle with the current Server configuration.", "command", "system diff configuration"),
+        ("server_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
+        ("server_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.revisions": (
-        ("revisions_list", "List Revisions", "", "command", "system revisions"),
-        ("revision_show", "Show Revision", "", "command", "system revision"),
-        ("revision_diff", "Compare Revisions", "", "workflow", "diff_revisions"),
+        ("revisions_list", "List Revisions", "List saved configuration revisions and their identifiers.", "command", "system revisions"),
+        ("revision_show", "Show Revision", "Inspect the saved configuration for one revision.", "command", "system revision"),
+        ("revision_diff", "Compare Revisions", "Compare two saved revisions without applying either one.", "workflow", "diff_revisions"),
         ("revision_rollback", "Rollback to Revision", "Confirmation required", "command", "system rollback"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.certificates": (
-        ("certificate_status", "Certificate Status", "", "command", "system certificate status"),
-        ("certificate_preflight", "Check Prerequisites", "", "command", "system certificate preflight"),
-        ("certificate_issue", "Issue Certificate", "", "command", "system certificate issue"),
-        ("certificate_import", "Import Certificate", "", "workflow", "import_mcp_certificate"),
-        ("certificate_renew", "Renew Certificate", "", "command", "system certificate renew"),
+        ("certificate_status", "Certificate Status", "Show the configured certificate and its validity.", "command", "system certificate status"),
+        ("certificate_preflight", "Check Prerequisites", "Check DNS, port and configuration prerequisites before issuance.", "command", "system certificate preflight"),
+        ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
+        ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
+        ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (
-        ("server_show_settings", "Show current Server settings", "", "command", "system status"),
-        ("server_set_public", "Remote Service public hostname", "", "workflow", "set_public_hostname"),
-        ("server_set_bootstrap", "Bootstrap hostname", "", "workflow", "set_bootstrap_hostname"),
+        ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
+        ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
+        ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (
-        ("server_bak_create", "Create backup", "", "command", "system backup"),
+        ("server_bak_create", "Create backup", "Create a consistent backup of Server configuration and state.", "command", "system backup"),
         ("server_bak_restore", "Restore backup", "First validate read-only: system backup validate <PATH>", "workflow", "restore_backup"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.updates": (
-        ("server_upd_product", "Update Data Relay Link", "", "command", "system update product"),
-        ("server_upd_upstream", "Check upstream relay-engine release", "", "command", "system update check-engine"),
-        ("server_upd_engine", "Update Relay Engine (FRP)", "", "command", "system update engine"),
+        ("server_upd_product", "Update Data Relay Link", "Download and install a verified Data Relay Link update.", "command", "system update product"),
+        ("server_upd_upstream", "Check upstream relay-engine release", "Check the available upstream Relay Engine release without installing it.", "command", "system update check-engine"),
+        ("server_upd_engine", "Update Relay Engine (FRP)", "Download and install a verified Relay Engine update.", "command", "system update engine"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.diagnostics": (
-        ("server_diag_doctor", "Run health checks", "", "command", "system diagnostics"),
-        ("server_diag_support", "Create support bundle", "", "command", "system support-bundle"),
+        ("server_diag_doctor", "Run health checks", "Check Server configuration, dependencies and service health.", "command", "system diagnostics"),
+        ("server_diag_support", "Create support bundle", "Collect Server diagnostics and logs for support.", "command", "system support-bundle"),
         ("back", "Back", "", "back", None),
     ),
 }
 
-# Dual-role hosts use the server product-domain root (not Client/Server ops),
-# and distinguish published vs local services inside Services.
-NAVIGATION_TREE["both"] = (
-    (
-        "both_hosts",
-        "Managed Hosts",
-        "Connect and manage Managed Hosts / Agents",
-        "submenu",
-        "server.hosts",
-    ),
-    (
-        "both_network_objects",
-        "Network Objects",
-        "IP, CIDR, FQDN Network Objects and Groups",
-        "submenu",
-        "server.network_objects",
-    ),
-    (
-        "both_service_objects",
-        "Service Objects",
-        "TCP, UDP and Fixed TCP Service Objects and Groups",
-        "submenu",
-        "server.service_objects",
-    ),
-    (
-        "both_remote",
-        "Remote Access",
-        "Remote Access policy rules and tests",
-        "submenu",
-        "server.remote",
-    ),
-    (
-        "both_remote_services",
-        "Remote Services",
-        "Agent-local Remote Services on this host",
-        "submenu",
-        "client.remote_services",
-    ),
-    (
-        "both_internet",
-        "Internet Access",
-        "Internet Access policy rules and tests",
-        "submenu",
-        "server.internet",
-    ),
-    (
-        "both_ai",
-        "AI Access",
-        "MCP Server, AI Identities, Access Rules, Permissions and Log",
-        "submenu",
-        "server.ai",
-    ),
-    (
-        "both_system",
-        "System",
-        "Status, settings, backup, updates, agent lifecycle and diagnostics",
-        "submenu",
-        "both.system",
-    ),
-    ("both_help", "Help", "", "help", None),
-    ("exit", "Exit", "", "exit", None),
-)
-NAVIGATION_TREE["both.system"] = (
-    ("both_sys_status", "Status", "", "command", "system status"),
-    ("both_sys_settings", "Server Settings", "", "submenu", "server.system.settings"),
-    ("both_sys_backup", "Backup & Restore", "", "submenu", "server.system.backup"),
-    ("both_sys_pause", "Pause Agent", "", "command", "system pause"),
-    ("both_sys_resume", "Resume Agent", "", "command", "system resume"),
-    ("both_sys_restart", "Restart Agent", "", "command", "system restart"),
-    ("both_sys_autostart", "Agent Autostart", "", "submenu", "client.agent.autostart"),
-    ("both_sys_updates", "Updates", "", "submenu", "server.system.updates"),
-    ("both_sys_diag", "Diagnostics", "", "submenu", "server.system.diagnostics"),
-    ("both_sys_audit", "Audit Log", "", "command", "system audit"),
-    ("both_sys_version", "Version Information", "", "command", "system version"),
-    ("both_sys_uninstall", "Uninstall Data Relay Link", "", "command", "system uninstall"),
-    ("both_sys_config", "Configuration", "", "submenu", "server.system.configuration"),
-    ("both_sys_revisions", "Revisions / Rollback", "", "submenu", "server.system.revisions"),
-    ("both_sys_certificates", "Certificates", "", "submenu", "server.system.certificates"),
-    ("both_sys_agent", "Agent status", "", "command", "show agent"),
-    ("both_sys_sync", "Synchronize Remote Services", "", "command", "system synchronize"),
-    ("back", "Back", "", "back", None),
-)
-NAVIGATION_TREE["both.services"] = (
-    ("both_svc_published", "Remote Services (Agent)", "", "command", "show remote-services"),
-    (
-        "both_svc_local",
-        "Remote Services on this machine",
-        "",
-        "submenu",
-        "client.remote_services",
-    ),
-    ("back", "Back", "", "back", None),
-)
-
-
 def _nav_key_for_role(role):
     client, server = role_parts(role)
-    if client and server:
-        return "both"
     if client:
         return "client"
-    return "server"
+    if server:
+        return "server"
+    return ""
 
 
 def navigation_entries(menu_key):
@@ -2645,7 +2599,7 @@ def navigation_resolve(menu_key, choice):
 # --- U-013: consistent navigation semantics -----------------------------------
 #   ?  context help for the current menu (stay in the menu)
 #   0  previous menu (submenus); not available at a top-level menu
-NAV_ROOT_KEYS = frozenset({"client", "server", "both"})
+NAV_ROOT_KEYS = frozenset({"client", "server"})
 
 
 def navigation_is_root(menu_key):
@@ -2698,6 +2652,8 @@ def navigation_classify(menu_key, choice):
       select  -- a valid number; entry is the navigation row
       invalid -- anything else; stay
     """
+    if not navigation_entries(menu_key):
+        return ("invalid", None)
     text = str(choice or "").strip()
     if text == "?":
         return ("help", None)
@@ -2814,6 +2770,8 @@ def guided_menu_entries(role):
 def render_guided_menu(role):
     """Text block for the numbered guided menu (root domains only)."""
     key = _guided_menu_key(role)
+    if not key:
+        return ""
     title = "Data Relay Link — " + (
         "Agent Host" if key == "client" else "DRLink Server"
     )

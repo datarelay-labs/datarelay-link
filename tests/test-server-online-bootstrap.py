@@ -34,7 +34,7 @@ for opt in ('--connect-timeout','--max-time','--speed-time','--speed-limit','--p
     assert opt in args, opt
 assert args[args.index('--proto')+1]=='=https'
 assert args[args.index('--proto-redir')+1]=='=https'
-prefix='https://raw.githubusercontent.com/datarelay-labs/datarelay-link/'+os.environ['TEST_REF']+'/'
+prefix=os.environ.get('TEST_BASE_URL', 'https://raw.githubusercontent.com/datarelay-labs/datarelay-link/'+os.environ['TEST_REF'])+'/'
 assert args[-1].startswith(prefix)
 rel=args[-1][len(prefix):]
 with open(os.environ['TEST_LOG'],'a') as out: out.write(rel+'\\n')
@@ -157,6 +157,22 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assert_success('x86_64','linux_amd64.tar.gz')
     def test_arm64(self):
         self.assert_success('aarch64','linux_arm64.tar.gz')
+    def test_explicit_https_package_base_is_used_without_github_fallback(self):
+        base='https://download.datarelay.run/test/pr-339/'+self.env['TEST_REF']+'/12345'
+        result=self.run_installer(FRP_SERVER_PACKAGE_BASE_URL=base,TEST_BASE_URL=base)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
+        self.assertEqual(len(self.log.read_text().splitlines()),5)
+    def test_invalid_package_base_fails_before_any_download(self):
+        for base in ('http://download.datarelay.run/test/x',
+                     'https://user@download.datarelay.run/test/x',
+                     'https://download.datarelay.run/test/x?token=secret',
+                     'https://download.datarelay.run/test/x#fragment'):
+            with self.subTest(base=base):
+                result=self.run_installer(FRP_SERVER_PACKAGE_BASE_URL=base)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('Package base URL must be HTTPS',result.stderr)
+                self.assertFalse(self.log.exists())
     def test_corrupted_core_never_executes(self):
         result=self.run_installer(TEST_CORRUPT='dist/bootstrap-server-core.tar')
         self.assertNotEqual(result.returncode,0)

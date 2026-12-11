@@ -34,7 +34,32 @@ pass "README_VERSION"
 [[ -f docs/RELEASE_VALIDATION.md ]] || fail "docs/RELEASE_VALIDATION.md missing"
 pass "RELEASE_DOCS_PRESENT"
 
-for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md; do
+# Release evidence follows the owner-approved direct CLI/Bundle contract.
+# Retained AI Identity/Access/MCP behavior stays covered in its applicable
+# scenarios without reviving a generic configuration-adviser mirror gate.
+grep -qF 'Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror.' docs/RELEASE_VALIDATION.md \
+  || fail "release validation requires a retired ordinary-workflow AI adviser/mirror"
+grep -qF 'Retained AI Identity/Access, OAuth, and Native MCP behavior is qualified in its applicable user scenarios with separate evidence' docs/RELEASE_VALIDATION.md \
+  || fail "release validation omits retained AI/MCP acceptance scope"
+if grep -nE 'AI_COPY_PASTE_REAL_E2E|CONFIGURATION_AI_COPY_PASTE_REAL_E2E|AI-assisted parity' docs/RELEASE_VALIDATION.md docs/RELEASE_CHECKLIST.md; then
+  fail "release docs retain the retired blanket AI configuration mirror gate"
+fi
+pass "RETAINED_AI_MCP_RELEASE_SCOPE"
+
+# Keep the package guide bound to the actual TEST workflow effects: Linux
+# installs the downloaded Server package under an isolated root, while the
+# Windows/macOS client bootstrap checks are help-only and are not install proof.
+grep -qF 'installs the Server package there' docs/PACKAGE_DISTRIBUTION.md \
+  || fail "R2 package docs omit the isolated Server installation"
+grep -qF 'Full Agent install, upgrade, rollback and native client lifecycle acceptance remain tracked requirements.' \
+  docs/PACKAGE_DISTRIBUTION.md || fail "R2 package docs overstate Agent lifecycle coverage"
+grep -qF 'FRP_SERVER_TEST_ROOT="$test_root"' .github/workflows/package-r2-test.yml \
+  || fail "R2 workflow no longer isolates Server installation state"
+grep -qF 'test -x "$test_root/usr/local/bin/frps"' .github/workflows/package-r2-test.yml \
+  || fail "R2 workflow does not verify the installed Server binary"
+pass "R2_WORKFLOW_DOCS_MATCH_ISOLATED_SERVER_INSTALL"
+
+for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md; do
   for cmd in \
     'set server public-hostname <FQDN>' \
     'set server bootstrap-hostname <FQDN>' \
@@ -44,7 +69,7 @@ for doc in docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.m
   done
 done
 if grep -nE '^[[:space:]]*set (installer-url|windows-installer-url)[[:space:]]' \
-  docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md; then
+  docs/CLI_REFERENCE.md docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md; then
   fail "canonical docs advertise duplicate standalone installer URL setters"
 fi
 pass "SERVER_SETTINGS_CANONICAL_DOCS"

@@ -45,6 +45,14 @@ try {
     Assert-FrpEqual $origState ((Get-Content -LiteralPath (Get-FrpStatePath) -Raw).Trim()) 'state restored'
     Assert-FrpEqual $origVer ((Get-Content -LiteralPath (Get-FrpVersionPath) -Raw).Trim()) 'version restored'
 
+    # F-14: a file that did not exist before the update (no frpc.exe yet) must be removed again by
+    # the rollback; restoring only snapshotted files would leave the failed replacement behind.
+    Remove-Item -LiteralPath (Get-FrpFrpcPath) -Force
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'precondition: frpc.exe absent before the update'
+    $rc = Invoke-FrpClientUpdate
+    Assert-FrpEqual 1 $rc 'update on a host without an engine returns failure'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'rollback removes the engine file that did not exist before'
+
     Write-FrpTestPass 'test-update-rollback'
 } finally {
     Remove-Item Env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE -ErrorAction SilentlyContinue

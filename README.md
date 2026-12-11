@@ -26,7 +26,7 @@
 
 ---
 
-> **User E2E:** [docs/FULL_USER_E2E_SCENARIOS.md](docs/FULL_USER_E2E_SCENARIOS.md) — canonical functional FULL_USER_E2E execution contract for real role-based operation, failure/recovery, AI-assisted parity, and performance/concurrency. On `dev-drlink`, resolve the active repository through `/home/aella/datarelay-link-current` rather than the shell's initial working directory.
+> **User E2E:** [docs/FULL_USER_E2E_SCENARIOS.md](docs/FULL_USER_E2E_SCENARIOS.md) — canonical functional FULL_USER_E2E execution contract for real role-based operation, failure/recovery, applicable AI/MCP acceptance, and performance/concurrency. On `dev-drlink`, resolve the active repository through `/home/aella/datarelay-link-current` rather than the shell's initial working directory.
 
 > **License — Source Available:** Data Relay Link is free for personal use and for an organization's own internal commercial operations. Internal source modifications are allowed. Resale, commercial redistribution, OEM/white-label use, competing or derivative commercial products, and SaaS/hosted/managed-service offerings require a separate written commercial license. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
@@ -110,7 +110,7 @@ flowchart LR
 
 No external database service is required. The Server remains Linux-based. macOS and Windows are supported Agent Host platforms according to the validated platform matrix.
 
-Docker Server deployment is not part of the v2.4 target; it is roadmap work for a later release line.
+**Product deployment is native only:** Server on Linux/systemd and Agent on supported native platforms. Docker/Compose/container deployment is outside the product scope, not a later-release roadmap item. Test-only container distro matrices and security fixtures do not represent a supported deployment or replace native-host qualification.
 
 ## Key capabilities
 
@@ -214,7 +214,7 @@ Remote Access policy permits the flow
 (or no policy is configured)
 ```
 
-Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI/AI Master for the exact matrix.
+Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI Master for the exact matrix.
 
 ## Internet Access and AI Access
 
@@ -257,11 +257,13 @@ Managed Host / private target
 
 AI Access source is a verified **AI Identity**. The [AI connection and access guide](docs/AI_ACCESS_MCP.md) separates Managed Host enrollment, MCP Server Settings (`set mcp-server`), AI Identity authentication (`set ai-identity`), and firewall-style authorization (`set ai-access`). Built-in permission profiles avoid custom Object creation for ordinary rules. Authentication alone grants no access; local Server execution requires separate explicit OS-account approval. Installed release qualification is separate.
 
-## ConfigurationBundle / AI-assisted configuration
+## Configuration management
 
 Use direct CLI for one independent resource.
 
-Use ConfigurationBundle for multiple dependent resources. Human Wizard, AI one-shot CLI, and ConfigurationBundle share one Change Plan / mutation engine.
+Use ConfigurationBundle for multiple dependent resources. The guided CLI and ConfigurationBundle share one Change Plan / mutation engine.
+
+An external tool may prepare ordinary public CLI input or a ConfigurationBundle. DRLink has no separate AI configuration control plane.
 
 Atomicity is scoped to the current CLI context:
 
@@ -324,7 +326,7 @@ Start here:
 
 - [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) — authoritative documentation map and status
 - [`docs/PRODUCT_MASTER.md`](docs/PRODUCT_MASTER.md) — product-level decisions
-- [`docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md) — CLI/AI SSOT
+- [`docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md) — canonical CLI specification
 - [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) — target direct grammar
 - [`docs/Data Relay Link CLI Information Architecture.md`](docs/Data%20Relay%20Link%20CLI%20Information%20Architecture.md) — CLI UX
 - [`docs/CONFIGURATION_BUNDLE.md`](docs/CONFIGURATION_BUNDLE.md) — declarative / AI copy-paste contract
@@ -345,7 +347,7 @@ v2.4.0 does not require:
 
 ```text
 Web UI
-Docker Server deployment
+Docker/Compose/container product deployment (out of scope)
 external database server
 central SaaS control plane
 HA database cluster

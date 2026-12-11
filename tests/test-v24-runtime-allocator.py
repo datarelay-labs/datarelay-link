@@ -257,6 +257,35 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
             self.assertEqual(second, first)
             self.assertEqual(identity.call_count, 2)  # no cache across operations
 
+    def test_hsi_agent_cli_hostname_is_sent_and_persisted(self):
+        import drlink_mgmt_sync as mgmt
+        captured = {}
+
+        def upsert(**body):
+            captured.update(body)
+            return {
+                "status": "HEALTHY", "endpoint_host": body["public_hostname"],
+                "public_hostname": body["public_hostname"], "endpoint_port": 6010,
+                "pending_allocation": 0, "reason": "",
+            }
+
+        with mock.patch.object(mgmt, "use_live_mgmt_path", return_value=True), \
+             mock.patch.object(v24, "sync_agent_catalog_from_server"), \
+             mock.patch.object(mgmt, "upsert_remote_service_on_server", side_effect=upsert), \
+             mock.patch.object(runtime, "apply_agent_runtime", return_value={"ok": True}), \
+             mock.patch.object(runtime, "verified_remote_service_status", return_value=("HEALTHY", "")), \
+             mock.patch.object(v24, "_push_agent_remote_service_status"):
+            result = v24.set_remote_service_agent(
+                self.plane, "web", destination="agent-1", service="web",
+                public_hostname="Portal.Example.com.", enabled=True, root=self.tmp,
+            )
+        self.assertEqual(captured["public_hostname"], "portal.example.com")
+        row = self.plane.conn.execute(
+            "SELECT public_hostname, endpoint_host, endpoint_port FROM agent_remote_services WHERE name='web'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("portal.example.com", "portal.example.com", 6010))
+        self.assertIn("Hostname    : portal.example.com", v24.format_remote_service_view(result["view"]))
+
     def test_capacity_single_service_status_only_resolves_its_target(self):
         self._populate_capacity_projection()
         queries = []

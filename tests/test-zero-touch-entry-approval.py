@@ -358,7 +358,9 @@ exit $rc
             proc=subprocess.Popen(["pwsh","-NoProfile","-NonInteractive","-Command",ps],cwd=ROOT,
                                   env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log)
             try:
-                proc.wait(timeout=40)
+                # Linux PowerShell + curl exercises the full allocator flow but is slower
+                # than native Windows. Keep enough margin for loaded CI containers.
+                proc.wait(timeout=90)
                 log.seek(0); output=log.read()
                 self.assertNotIn("Waiting for the Server operator", output)
                 self.assertEqual(proc.returncode,0,output)

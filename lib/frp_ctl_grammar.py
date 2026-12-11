@@ -111,6 +111,17 @@ def read_only_completion_inventory(role, root=""):
                     (CATALOG.C_AI_RULE, "ai_policy_rules"),
                 )
             }
+            result["inventory"][CATALOG.C_REMOTE_RULE] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM policy_rules WHERE plane = 'remote' ORDER BY name"
+            )]
+            result["inventory"][CATALOG.C_INTERNET_RULE] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM policy_rules WHERE plane = 'internet' ORDER BY name"
+            )]
+            result["inventory"]["configuration-revisions"] = [str(row["revision"]) for row in conn.execute(
+                "SELECT revision FROM config_revisions ORDER BY revision DESC"
+            )]
+            result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name")]
@@ -741,8 +752,8 @@ def quote_token(token):
 
 def _role_parts(role):
     role = (role or "").strip().lower()
-    client = role in ("client", "both", "dual")
-    server = role in ("server", "both", "dual")
+    client = role in ("client", "partial_client")
+    server = role in ("server", "partial_server")
     return client, server
 
 
@@ -1307,6 +1318,11 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
             rendered += "\n\nAdditional forms:\n" + "\n".join(
                 "  %s" % tok for tok in nxt
             )
+        if (len(probe) == 2 and probe[0] == "unset"
+                and probe[1] in ("remote-access", "internet-access", "ai-access")):
+            bulk = CATALOG.find(list(probe) + ["policy"])
+            if bulk is not None and CATALOG.role_allows(bulk["roles"], role):
+                rendered += "\n\nBulk reset impact and confirmation:\n" + CATALOG.command_help(bulk).rstrip()
         return rendered + "\n"
 
     # Managed Host retirement is the bare unset operation; after a Host is
@@ -2124,6 +2140,11 @@ def _canonical_result(tokens, role, names=None):
 
     if not CATALOG.role_allows(cmd["roles"], role):
         path = tuple(cmd.get("path") or ())
+        # Diagnostics are read-only and are the recovery surface for hosts
+        # where role markers are absent or unreadable. Keep every other
+        # role-bound command fail-closed.
+        if path == ("system", "diagnostics") and role in ("uninstalled", "unknown"):
+            return None, None
         return None, {
             "status": "role",
             "need": cmd["roles"],
@@ -2200,12 +2221,15 @@ def match(tokens, role, names=None, clients=None):
         exact_cmd = CATALOG.find(raw_focus, include_aliases=True) if raw_focus else None
         if exact_cmd is not None and not CATALOG.role_allows(exact_cmd["roles"], role):
             path = tuple(exact_cmd.get("path") or ())
-            return {
-                "status": "role",
-                "need": exact_cmd["roles"],
-                "command": " ".join(path) if path else " ".join(raw_focus),
-                "message": _ownership_error_message(path, exact_cmd["roles"]),
-            }
+            if path == ("system", "diagnostics") and role in ("uninstalled", "unknown"):
+                exact_cmd = None
+            else:
+                return {
+                    "status": "role",
+                    "need": exact_cmd["roles"],
+                    "command": " ".join(path) if path else " ".join(raw_focus),
+                    "message": _ownership_error_message(path, exact_cmd["roles"]),
+                }
         if raw_focus and raw_focus[0] not in _PUBLIC_ROOTS:
             message = context_help(raw_focus, role, names=names, clients=clients)
             return {
@@ -2596,7 +2620,7 @@ def _match_system(tokens, role, names=None):
                 "message": _ownership_error_message(("system", "diagnostics", tokens[2]), "server"),
             }
         allowed_scopes = ("control-plane", "runtime", "mcp") if server else ("runtime",)
-        if len(tokens) > 2 and tokens[2] not in allowed_scopes:
+        if len(tokens) > 2 and tokens[2] not in allowed_scopes and not tokens[2].startswith("--"):
             examples = ["system diagnostics"] + [
                 "system diagnostics %s" % scope for scope in allowed_scopes
             ]
@@ -4407,20 +4431,83 @@ def _tab_desc_map(line, role, names=None, clients=None):
 def format_tab_candidates(line, matches, role, names=None, clients=None):
     """Format ambiguous Tab matches for operator display. Never prints secrets."""
     matches = [m.rstrip() for m in (matches or []) if m is not None and str(m).strip()]
+    access_rule_titles = {
+        "remote-access": "Remote Access Rule",
+        "internet-access": "Internet Access Rule",
+        "ai-access": "AI Access Rule",
+    }
+    parts = line.rstrip().split()
+    if (role in ("client", "partial_client") and len(parts) == 3
+            and parts[:2] == ["set", "remote-service"]
+            and not line[-1:].isspace() and not matches):
+        return "\n".join([
+            "No existing Remote Service matches this prefix.",
+            "Type a new Remote Service name to create it; an existing name edits that service.",
+        ])
+    if (role in ("client", "partial_client") and len(parts) == 2
+            and parts == ["set", "remote-service"] and line[-1:].isspace()):
+        rows = [
+            "<NAME>  Type a new Remote Service name to create it; select an existing name to edit that service."
+        ]
+        rows.extend("%s  Edit this Remote Service" % item for item in matches)
+        if not matches:
+            rows.append("No existing Remote Service names are available; a new name is still accepted.")
+        return "\n".join(rows)
+    if (not matches and len(parts) == 3 and parts[0] == "set"
+            and parts[1] in access_rule_titles and not line[-1:].isspace()):
+        title = access_rule_titles[parts[1]]
+        return "\n".join([
+            "No existing %s matches this prefix." % title,
+            "Type a new Rule name to create it; an existing name edits that Rule.",
+            "The reserved names enabled and disabled control global enforcement.",
+        ])
     if not matches:
         return ""
-    if line.rstrip() == "set ai-access" and line[-1:].isspace():
-        return "\n".join(["<Enter>  Create or configure an AI Access Rule", "<RULE>   Type a new Rule name to create; select an existing Rule to edit"] + [
-            "%s  %s" % (item, {
-                "enabled": "Enable AI Access enforcement",
-                "disabled": "Disable AI Access enforcement (DENY ALL)",
-            }.get(item, "Edit this AI Access Rule")) for item in matches
-        ])
-    if line.rstrip() == "unset ai-access" and line[-1:].isspace():
+    if (len(parts) == 2 and parts[0] == "set" and parts[1] in access_rule_titles
+            and line[-1:].isspace()):
+        resource = parts[1]
+        title = access_rule_titles[resource]
+        if resource == "remote-access":
+            toggle_help = {
+                "enabled": "Global enforcement ON; saved mode and Rules apply",
+                "disabled": "Global enforcement OFF (ALLOW ALL)",
+            }
+        elif resource == "internet-access":
+            toggle_help = {
+                "enabled": "Global enforcement ON; saved WHITELIST Rules apply",
+                "disabled": "Global enforcement OFF (DENY ALL)",
+            }
+        else:
+            toggle_help = {
+                "enabled": "Global enforcement ON; this does not create or enable a Rule",
+                "disabled": "Global enforcement OFF (DENY ALL)",
+            }
         return "\n".join([
-            "%s  %s" % (item, "DANGER: reset ALL AI Access rules and policy" if item == "policy"
-                         else "Delete only this AI Access Rule") for item in matches
+            "<Enter>  Create or configure %s" % title,
+            "<RULE>   Type a new Rule name to create; select an existing Rule to edit",
+        ] + [
+            "%s  %s" % (item, toggle_help.get(item, "Edit this %s" % title))
+            for item in matches
         ])
+    unset_access_titles = {
+        "remote-access": "Remote Access",
+        "internet-access": "Internet Access",
+        "ai-access": "AI Access",
+    }
+    parts = line.rstrip().split()
+    if (len(parts) == 2 and parts[0] == "unset" and parts[1] in unset_access_titles
+            and line[-1:].isspace()):
+        title = unset_access_titles[parts[1]]
+        return "\n".join([
+            "%s  %s" % (item, "DANGER: reset ALL %s rules and policy" % title
+                         if item == "policy" else "Delete only this %s Rule" % title)
+            for item in matches
+        ])
+    if line.rstrip() == "system diff" and line[-1:].isspace():
+        rows = ["%s  %s" % (
+            item, "Compare this revision with another revision" if item.isdigit()
+            else "Diff a ConfigurationBundle from PATH or stdin") for item in matches]
+        return "\n".join(rows + ["Use two revision IDs for a revision-to-revision diff."])
     descs, style = _tab_desc_map(line, role, names=names, clients=clients)
     if style == "clients":
         from frp_client_registry import sanitize_display
@@ -4518,8 +4605,8 @@ def _inventory(
         CATALOG.C_ACCESS_LIST: list(access_lists or []),
         CATALOG.C_PROFILE: list(service_profiles or []),
     }
-    for kind in (CATALOG.C_OBJECT, CATALOG.C_OBJECT_GROUP,
-                 CATALOG.C_AI_PRINCIPAL, CATALOG.C_AI_RULE):
+    for kind in (CATALOG.C_OBJECT, CATALOG.C_OBJECT_GROUP, CATALOG.C_AI_PRINCIPAL,
+                 CATALOG.C_AI_RULE, CATALOG.C_REMOTE_RULE, CATALOG.C_INTERNET_RULE):
         pools[kind] = list((inventory or {}).get(kind) or [])
     return pools
 
@@ -4594,8 +4681,6 @@ def _catalog_candidates(
         if nxt:
             return _filter(nxt, prefix)
         return None if root in FALLTHROUGH_ROOTS else []
-    if not CATALOG.role_allows(cmd["roles"], role):
-        return None if root in FALLTHROUGH_ROOTS else []
     def _longer_path_children():
         nxt = []
         for row in CATALOG.COMMANDS:
@@ -4610,6 +4695,42 @@ def _catalog_candidates(
                     nxt.append(tok)
         return _filter(nxt, prefix)
 
+    if not CATALOG.role_allows(cmd["roles"], role):
+        child_candidates = _longer_path_children()
+        if child_candidates:
+            return child_candidates
+        return None if root in FALLTHROUGH_ROOTS else []
+    if probe in (["set", "remote-access"], ["set", "internet-access"], ["set", "ai-access"]):
+        # Keep global enforcement tokens visible alongside existing Rule
+        # selectors. The Tab display explains how to type a new name.
+        rule_pool = {
+            "remote-access": CATALOG.C_REMOTE_RULE,
+            "internet-access": CATALOG.C_INTERNET_RULE,
+            "ai-access": CATALOG.C_AI_RULE,
+        }[probe[1]]
+        rules = list((inventory or {}).get(rule_pool) or [])
+        candidates = ["enabled", "disabled"] + [
+            name for name in rules
+            if str(name).casefold() not in {"enabled", "disabled"}
+        ]
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if probe in (["unset", "remote-access"], ["unset", "internet-access"], ["unset", "ai-access"]):
+        rule_pool = {
+            "remote-access": CATALOG.C_REMOTE_RULE,
+            "internet-access": CATALOG.C_INTERNET_RULE,
+            "ai-access": CATALOG.C_AI_RULE,
+        }[probe[1]]
+        rules = list((inventory or {}).get(rule_pool) or [])
+        candidates = rules + ["policy"]
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if probe == ["system", "diff"]:
+        revisions = list((inventory or {}).get("configuration-revisions") or [])
+        candidates = ["configuration"] + revisions
+        return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
+    if len(probe) == 3 and probe[:2] == ["system", "diff"]:
+        revisions = list((inventory or {}).get("configuration-revisions") or [])
+        if probe[2] in revisions:
+            return [item for item in revisions if item != probe[2] and item.casefold().startswith(prefix.casefold())]
     index = len(probe) - len(cmd["path"])
     # Hidden / arity-1 flags take precedence over positional arg completion so
     # Tab never advertises preset/property overlays after `--preset `.
@@ -4679,6 +4800,11 @@ def _catalog_candidates(
                 pos += 1
                 continue
             if pos + 1 == len(tail):
+                if tuple(cmd["path"]) == ("set", "managed-host") and probe[3] == "remote-service":
+                    if field == "destination":
+                        return _filter(["this-host"] + list((inventory or {}).get(CATALOG.C_OBJECT, [])), prefix)
+                    if field == "service":
+                        return _filter(list((inventory or {}).get("service-objects", [])), prefix)
                 if isinstance(choices, list):
                     return _filter(choices, prefix)
                 return []

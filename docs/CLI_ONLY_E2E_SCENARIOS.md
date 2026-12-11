@@ -1,20 +1,20 @@
-# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenarios)
+# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenarios)
 
 > **Status:** Independent, executable CLI-only user test contract. **Not** Full User E2E / MCP / AI qualification.
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `46fbf10ab9fa914902e83327abd07ef727a50cf88d32cd4ceea9f070baccf13a`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02). Use authorized native hosts for user E2E; isolated processes/temporary ports provide supporting evidence only.
+> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02); Docker/container hosts are not permitted E2E infrastructure (native-only scope clarified 2026-12-06). Do not create/use containers to replace missing native E2E hosts or to qualify topology, performance or soak behavior. Use authorized native hosts; test-only container distro CI/security fixtures remain supporting evidence only.
 
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
-- **CLI-only:** 100 retained original IDs, including mixed IDs with only the specifically excluded AI/MCP substeps removed.
-- **Excluded AI/MCP-only:** U-007, U-011, O-013, O-014, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
+- **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
+- **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
 - **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
@@ -35,7 +35,7 @@
 
 ## 3. Per-run state, ownership, lifecycle and evidence
 
-- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (100 CLI-only + 16 exclusions) using:
+- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (102 CLI-only + 14 exclusions) using:
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
@@ -87,9 +87,10 @@ RESTART_RECONNECT_RECOVERY=AT_LEAST_3_CYCLES_WHERE_SAFE
 RACE_CONTENTION_CASES=AT_LEAST_3_ROUNDS
 FAILURE_INJECTION_RECOVERY=AT_LEAST_2_INJECT_RECOVER_CYCLES
 PERFORMANCE_POINT_SAMPLES=AT_LEAST_3_AFTER_WARMUP_WHERE_MEASURABLE
+RETAINED_AI_MCP_HIGH_RISK_REPETITION=AT_LEAST_2_EQUIVALENT_STARTING_STATES_WHERE_APPLICABLE
 ~~~
 
-Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct CLI execution; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
+Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct or applicable retained AI/MCP workflow; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
 
 Every repeated state-changing scenario records `REPEAT_INDEX`, `STARTING_STATE`, `SEQUENCE_VARIANT`, `CONCURRENT_BACKGROUND_ACTIVITY`, and whether the final authoritative state matches intent.
 
@@ -105,19 +106,20 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, private CLI Master, source code, test code, or hidden state. They may use only the installed product's public UX; this direct-only profile does not include an AI Adviser.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Reference, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
 ACTING_PERSONA_RUNBOOK_ACCESS=FORBIDDEN
 ACTING_PERSONA_SOURCE_ACCESS=FORBIDDEN
 ACTING_PERSONA_ALLOWED_DISCOVERY=DRLINK_ENTRY|MENU|QUESTION_MARK|HELP|HELP_COMMANDS|TAB|WIZARD|ERROR_OUTPUT|STATUS_OUTPUT
+RETAINED_AI_MCP_INPUT=SCENARIO_GOAL_AND_AUTHORIZED_PUBLIC_CONTEXT_WHERE_APPLICABLE
 AUDITOR_CANONICAL_DOC_RECONCILIATION=POST_HOC_ONLY
 ~~~
 
 Deliberately inject realistic mistakes across all roles. At minimum, when the relevant surface exists, cover wrong role/context, shell-vs-REPL/menu/wizard confusion, privilege mistakes, blank/typo/case/reserved/duplicate/ambiguous/stale selectors, malformed or out-of-range addresses/ports/URLs/TTLs/files/Bundles/stdin, wrong dependency/order, referenced-object deletion, repeated apply/delete/create, stale revisions, cancel/back/interruption, expired/reused enrollment, wrong hostname/server URL, omitted optional fields, wrong SSH username assumption, revoked credentials, DNS/TLS/target/Agent/Server/network failures, and concurrent same-name/same-object/last-slot/delete-vs-traffic/edit-vs-traffic/restart-vs-mutation races.
 
-Mistakes must stay inside the designated test estate. Recovery must come from public CLI guidance using only user-visible output; source-level knowledge does not count.
+Mistakes must stay inside the designated test estate. Direct CLI recovery must come from public CLI guidance using only user-visible output; retained AI/MCP behavior applies only when the scenario exercises that product behavior. Source-level knowledge does not count.
 
 Required gate:
 
@@ -302,6 +304,17 @@ set remote-access enabled
 ~~~
 
 Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+
+### Optional Rule expiry check (UX-06)
+
+For Remote Access and Internet Access, as a user: create one Rule with `expires 1h`
+and one permanent Rule for a different destination; confirm `show` lists the absolute time and remaining time
+and the Wizard review states that expiry stops new connections only; move past the expiry and confirm a new
+request through the expired Rule is denied while the permanent Rule is unaffected; confirm the Rule is shown
+as `expired` (not `disabled`) and is still listed; extend it and confirm access returns after the reviewed
+change; confirm a session or job admitted before expiry is not claimed to be terminated. Record the real
+denial evidence for each plane. Status of this check on a candidate stays NOT_RUN until executed on that
+exact candidate.
 
 
 ## U-004 — Relay Host to another LAN destination — MANDATORY
@@ -543,7 +556,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -670,6 +683,23 @@ Verify:
 - same-pool destination/service edit preserves endpoint;
 - TCP <-> Fixed TCP in-place cross-pool edit is rejected;
 - delete eventually releases endpoint reservation.
+
+Server-managed Remote Service substep (compatible Agent):
+
+~~~text
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+show managed-host <HOST> remote-services
+set managed-host <HOST> remote-service <NAME> disabled
+set managed-host <HOST> remote-service <NAME> enabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
+Agent application, PENDING versus APPLIED/FAILED, same-pool endpoint
+preservation, unchanged access policy, actual HTTPS traffic and confirmed
+deletion/release. Verify that conflicting local changes are not overwritten
+and another Agent cannot receive or acknowledge the host's request.
+Record any unsupported Agent implementation explicitly; do not count it as PASS.
 
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
@@ -834,6 +864,58 @@ set remote-service bad-context
 ~~~
 
 Expected: clear instruction to run on the owning Agent Host and no mutation.
+
+
+## O-013 — Direct one-resource CLI workflow — MANDATORY
+
+Starting from a stated operator goal, discover and execute the supported public CLI workflow directly. This scenario evaluates Data Relay Link's public CLI directly.
+
+Required flow:
+
+~~~text
+operator goal
+→ discover the public command using product help/menu/Tab or the guided CLI
+→ create or update one namespaced Resource
+→ inspect and test the resulting configuration
+→ verify the real service traffic
+~~~
+
+Then submit a deliberately incomplete new Resource and a malformed command. Verify both fail with actionable public errors and leave authoritative state, unrelated Resources, services, and reserved ports unchanged. Correct the input and retry successfully.
+
+Verify:
+
+- new Resource creation uses only public names and fields; no hidden database ID is required;
+- an incomplete new Resource is rejected atomically;
+- an existing Resource partial edit changes only supplied fields;
+- malformed input does not alter unrelated product state;
+- help, Tab, and errors do not execute a mutation by themselves.
+
+
+## O-014 — Direct multi-resource ConfigurationBundle workflow — MANDATORY
+
+Use the documented public CLI and ConfigurationBundle format to prepare and apply a multi-resource change. This scenario evaluates direct operator preparation and application of configuration.
+
+Required flow:
+
+~~~text
+prepare a namespaced Bundle using public resource fields
+→ test configuration -
+→ :end
+→ system diff configuration -
+→ system apply configuration -
+→ show/test verification
+→ real traffic verification
+~~~
+
+Also execute:
+
+- same Bundle reapply -> NO CHANGE;
+- Test Bundle A, then Apply different Bundle B -> B is independently revalidated;
+- export current configuration and use it as the source for a direct operator edit, then test/diff/apply;
+- invalid final Resource -> no earlier Resource remains;
+- cross-context Bundle request -> keep Agent and Server operations separate; never imply a distributed atomic transaction.
+
+All DRLink mutations remain CLI-only. Other retained product capabilities are covered by their own applicable scenarios.
 
 
 ## O-015 — Wizard draft/cancel/invalid-input atomicity — MANDATORY
@@ -1068,7 +1150,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the current v2.4.0 CLI Reference and release validation at execution time.
+Use the current authoritative limits from the CLI Reference and release validation at execution time.
 
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
@@ -1124,9 +1206,9 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 -> DIRECT_RESULT/EVIDENCE
 ~~~
 
-Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have at least one current-run Direct execution record **inside a real use case**. Section 14 is reconciled after public discovery; it is not the human operator's command script.
+Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have a current-run Direct execution record **inside a real use case**. Record Direct CLI execution inside a real use case for each applicable command and behavior-changing variant. This direct-only profile does not require external AI configuration adviser or mirror evidence. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical current v2.4.0 CLI Reference scenario relevant to the current candidate, including:
+Separately map every canonical CLI Reference scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -1144,6 +1226,7 @@ Separately map every canonical current v2.4.0 CLI Reference scenario relevant to
 - final-Resource Bundle failure;
 - idempotent reapply;
 - test A/apply B;
+- direct export, edit, test, diff, apply, and reapply;
 - referenced Object deletion;
 - last Rule semantics;
 - runtime activation rollback;
@@ -1381,7 +1464,7 @@ Use a clean Agent enrollment with an initial Remote Service whose local target i
 
 ## S-024 — Human/operator/admin misconfiguration and recovery matrix — MANDATORY
 
-Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing, and recovery must use only public CLI guidance grounded in user-visible output.
+Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing. Direct CLI recovery must use public CLI guidance grounded in user-visible output.
 
 For each applicable mistake class, verify truthful/atomic failure, actionable recovery guidance, no duplicate/ghost state, preservation of prior valid state, successful corrected retry, and real traffic/effect matching the intended final state.
 
@@ -1586,7 +1669,7 @@ Verify isolation between hosts and deterministic final state. A lifecycle operat
 
 ## C-015 — Parallel role-and-mistake storm — MANDATORY
 
-Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere, and direct CLI work in parallel with a Direct lane on isolated namespaced state.
+Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere.
 
 Run at least three rounds with rotated roles/hosts when topology allows. Per-lane timestamps must prove the overlap rather than infer it.
 
@@ -2064,7 +2147,7 @@ CPS_CHURN + LONG_LIVED_CONNECTIONS + FILE_TRANSFER
 CPS_CHURN + ENDPOINT_ALLOCATION_CONTENTION
 NETWORK_IMPAIRMENT + READ_ONLY_CONTROL_OPERATIONS + TRAFFIC_RECOVERY
 MIXED_PROTOCOL_LOAD + DELIBERATE_INVALID_OPERATOR_INPUT_AND_RECOVERY
-MIXED_PROTOCOL_LOAD + DIRECT_CLI_CONTROL_OPERATION_ON_ISOLATED_STATE
+MIXED_PROTOCOL_LOAD + RETAINED_AI_MCP_OPERATION_ON_ISOLATED_STATE
 ~~~
 
 For every row capture idle/baseline behavior, background load/resource state, the concurrent functional or recovery action, command latency and authoritative final state, real traffic effect during/after the action, and post-load recovery/resource return. A row may share a continuous load window with another row, but each functional assertion requires distinct evidence.
@@ -2140,7 +2223,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4.0 direct CLI Reference. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
 CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 
@@ -2363,7 +2446,7 @@ Use only the commands actually applicable to the target OS/application.
 Retain the 116-row original-ID inventory and machine-readable ledger from
 tools/cli_only_e2e_inventory.py. A qualified PASS requires actual matching
 installed Source HEAD, direct user action/traffic evidence and verified cleanup.
-Report all 100 CLI-only outcomes and 16 EXCLUDED_AI_MCP outcomes with true
+Report all 102 CLI-only outcomes and 14 EXCLUDED_AI_MCP outcomes with true
 substep, platform, performance and safety dispositions. This does not confer
 Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 

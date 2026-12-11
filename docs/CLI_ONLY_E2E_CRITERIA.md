@@ -1,6 +1,6 @@
 # CLI-only E2E criterion groups
 
-These stable tracking groups cover all 100 original IDs. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
+These stable tracking groups cover all 102 original IDs. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
 
 Use the owner-configured test host inventory and actual product actions; no standalone connection checks. Reuse compatible same-run evidence across groups. Historical evidence can prioritize retests but cannot qualify a changed HEAD.
 
@@ -80,6 +80,17 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-012.01 | Server wrong-context |
 | O-012.02 | Agent wrong-context |
 | O-012.03 | actionable no mutation |
+| O-013.01 | discover and create one public CLI Resource |
+| O-013.02 | partial edit preserves omitted fields |
+| O-013.03 | malformed and incomplete input leaves state unchanged |
+| O-013.04 | show/test and real traffic verification |
+| O-013.05 | help and completion do not mutate |
+| O-014.01 | Bundle validation and diff before apply |
+| O-014.02 | idempotent reapply and independent B validation |
+| O-014.03 | direct edit from exported Bundle |
+| O-014.04 | invalid final Resource is atomic |
+| O-014.05 | Agent and Server operations remain separate |
+| O-014.06 | applied state and real traffic verification |
 | O-015.01 | Server wizard cancel invalid input |
 | O-015.02 | Agent wizard back cancel |
 | O-015.03 | atomic cleanup |
@@ -330,7 +341,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 
 ## Execute and resume
 
-Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 321-group JSON; old runs remain readable and unchanged.
+Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 332-group JSON; old runs remain readable and unchanged.
 
 - Initialize once: `python3 tools/cli_only_e2e_inventory.py init --run-root <RUN_ID> --source-head <SHA>`. Add `--extended-soak` only when requested.
 - After real actions, record each group with `record-criterion --criterion-id U-001.01 --result PASS --target <HOST> --installed-head <SHA> --actual-command <REDACTED_COMMAND> --evidence <RELATIVE_RECEIPT>` and the same run root. Receipt must contain every applicable assertion, actual exit code, observed effect and cleanup as required by the canonical contract.

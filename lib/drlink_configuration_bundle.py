@@ -107,6 +107,24 @@ class BundleError(ControlPlaneError):
     """ConfigurationBundle validation/apply failure."""
 
 
+# A ConfigurationBundle is a hand-written declaration, not a data transfer. The
+# bound is enforced where text enters (file, stdin, parser) so an oversized or
+# hostile input is refused before it is parsed.
+MAX_BUNDLE_BYTES = 1024 * 1024
+
+
+def bundle_too_large_error() -> BundleError:
+    return BundleError(
+        "ERROR:\nConfiguration input is too large (limit %d bytes).\n\n"
+        "No changes were applied." % MAX_BUNDLE_BYTES
+    )
+
+
+def check_bundle_size(text: str) -> None:
+    if len(text.encode("utf-8", "replace")) > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
+
+
 @dataclass
 class PlannedChange:
     op: str  # CREATE|UPDATE|DELETE|REORDER|ENABLE|DISABLE|NO_CHANGE|CLIENT_ACTION_REQUIRED
@@ -198,7 +216,13 @@ def _load_yaml_reject_duplicate_keys(text: str) -> Any:
                     ) from None
             return super().construct_mapping(node, deep=deep)
 
-    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    try:
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except RecursionError:
+        raise BundleError(
+            "ERROR:\nConfiguration input is nested too deeply.\n\n"
+            "No changes were applied."
+        ) from None
 
 
 def _public_yaml_error_detail(exc: Exception) -> str:
@@ -282,6 +306,7 @@ def bundle_content_hash(raw_text: str) -> str:
 
 
 def parse_bundle(raw_text: str) -> dict:
+    check_bundle_size(raw_text)
     data = _safe_load_yaml(raw_text)
     if data is None:
         raise BundleError("Empty ConfigurationBundle")
@@ -340,11 +365,14 @@ def read_bundle_from_path_or_stdin(source: str, stdin_text: Optional[str] = None
         if stdin_text is None:
             import sys
 
-            stdin_text = sys.stdin.read()
+            stdin_text = sys.stdin.read(MAX_BUNDLE_BYTES + 1)
+        check_bundle_size(stdin_text)
         return stdin_text, "stdin"
     path = Path(source)
     if not path.is_file():
         raise BundleError("Configuration file not found: %s" % source)
+    if path.stat().st_size > MAX_BUNDLE_BYTES:
+        raise bundle_too_large_error()
     return path.read_text(encoding="utf-8"), "file"
 
 
@@ -425,27 +453,29 @@ def _normalize_policy_rule_item(item: dict, family: str) -> dict:
     return out
 
 
-def _network_values_broaden(old_vals: list[str], new_vals: list[str]) -> bool:
-    """True when proposed network/host values enlarge effective coverage."""
+def _parse_network_value(value: str):
     import ipaddress
 
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def _network_values_broaden(old_vals: list[str], new_vals: list[str]) -> bool:
+    """True when proposed network/host values enlarge effective coverage."""
     old_set = set(old_vals)
     new_set = set(new_vals)
     added = new_set - old_set
     if not added:
         return False
-    old_nets = []
-    for v in old_vals:
-        try:
-            old_nets.append(ipaddress.ip_network(v, strict=False))
-        except ValueError:
-            continue
+    # No assignment expression here: Python 3.7 (Amazon Linux 2) must still parse this module.
+    old_nets = [net for net in (_parse_network_value(v) for v in old_vals) if net is not None]
     if not old_nets:
         return True
     for v in added:
-        try:
-            net = ipaddress.ip_network(v, strict=False)
-        except ValueError:
+        net = _parse_network_value(v)
+        if net is None:
             return True
         # Broadens when new coverage is not contained in some prior network,
         # or when it properly contains a prior network (supernet expansion).
@@ -667,44 +697,38 @@ def export_configuration(plane: ControlPlane) -> str:
         spec["aiAccess"] = ai_rules
 
     plans = []
-    try:
-        for row in plane.conn.execute("SELECT * FROM enrollment_plans ORDER BY name"):
-            plans.append(
-                {
-                    "name": row["name"],
-                    "platform": row["platform"],
-                    "clientGroups": json.loads(row["client_groups_json"] or "[]"),
-                    "initialServices": json.loads(row["initial_services_json"] or "[]"),
-                    "description": row["description"] or "",
-                    "state": "present",
-                }
-            )
-    except Exception:
-        pass
+    for row in plane.conn.execute("SELECT * FROM enrollment_plans ORDER BY name"):
+        plans.append(
+            {
+                "name": row["name"],
+                "platform": row["platform"],
+                "clientGroups": json.loads(row["client_groups_json"] or "[]"),
+                "initialServices": json.loads(row["initial_services_json"] or "[]"),
+                "description": row["description"] or "",
+                "state": "present",
+            }
+        )
     if plans:
         spec["enrollmentPlans"] = plans
 
     # Non-secret MCP TLS intent only (never keys/certs).
-    try:
-        import drlink_mcp_tls as mcp_tls
+    import drlink_mcp_tls as mcp_tls
 
-        tls = mcp_tls.load_state(plane)
-        if tls.get("mode") or tls.get("hostname"):
-            spec["mcpTls"] = {
-                "state": "present",
-                "mode": tls.get("mode") or "",
-                "hostname": tls.get("hostname") or "",
-                "acmeEnvironment": tls.get("acme_environment") or "",
-                "contactEmail": tls.get("contact_email") or "",
-                "acmeDirectoryUrl": tls.get("acme_directory_url") or "",
-                "certificateStatus": tls.get("status") or "",
-                "fingerprintSha256": tls.get("fingerprint_sha256") or "",
-                "issuer": tls.get("issuer") or "",
-                "notAfter": tls.get("not_after") or "",
-                "autoRenewal": bool(tls.get("renewal_enabled")),
-            }
-    except Exception:
-        pass
+    tls = mcp_tls.load_state(plane)
+    if tls.get("mode") or tls.get("hostname"):
+        spec["mcpTls"] = {
+            "state": "present",
+            "mode": tls.get("mode") or "",
+            "hostname": tls.get("hostname") or "",
+            "acmeEnvironment": tls.get("acme_environment") or "",
+            "contactEmail": tls.get("contact_email") or "",
+            "acmeDirectoryUrl": tls.get("acme_directory_url") or "",
+            "certificateStatus": tls.get("status") or "",
+            "fingerprintSha256": tls.get("fingerprint_sha256") or "",
+            "issuer": tls.get("issuer") or "",
+            "notAfter": tls.get("not_after") or "",
+            "autoRenewal": bool(tls.get("renewal_enabled")),
+        }
 
     doc = {
         "apiVersion": API_VERSION,
@@ -1384,11 +1408,7 @@ def _sync_client_group(plane: ControlPlane, name: str, members: list, descriptio
             cur.append(c["label"] or c["id"])
     for m in cur:
         if m not in members:
-            # best-effort unset
-            try:
-                plane.unset_client_group_member(name, m)
-            except Exception:
-                pass
+            plane.unset_client_group_member(name, m)
     for m in members:
         plane.set_client_group_member(name, m)
     return {"operation": "update", "entity": {"type": "client-group", "name": name}}
@@ -1511,22 +1531,23 @@ def _plan_policy_rule(plane: ControlPlane, plan: ChangePlan, family: str, plane_
 
     def _apply(pl, pn=plane_name, n=name, srcs=list(sources), dsts=list(destinations),
                svcs=list(parsed_services), act=action, en=enabled, d=description):
-        pl.set_rule(pn, n)
-        # Replace memberships: clear then set
-        rule = pl._require_rule(pn, n)
-        pl.conn.execute("DELETE FROM rule_sources WHERE rule_id = ?", (rule["id"],))
-        pl.conn.execute("DELETE FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
-        pl.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule["id"],))
-        for s in srcs:
-            pl.set_rule_source(pn, n, s)
-        for s in dsts:
-            pl.set_rule_destination(pn, n, s)
-        for proto, port in svcs:
-            pl.set_rule_service(pn, n, proto, port)
-        pl.set_rule_action(pn, n, act)
-        if d:
-            pl.set_rule_description(pn, n, d)
-        pl.set_rule_enabled(pn, n, en)
+        with pl.batch():
+            pl.set_rule(pn, n)
+            # Replace memberships: clear then set
+            rule = pl._require_rule(pn, n)
+            pl.conn.execute("DELETE FROM rule_sources WHERE rule_id = ?", (rule["id"],))
+            pl.conn.execute("DELETE FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
+            pl.conn.execute("DELETE FROM rule_services WHERE rule_id = ?", (rule["id"],))
+            for s in srcs:
+                pl.set_rule_source(pn, n, s)
+            for s in dsts:
+                pl.set_rule_destination(pn, n, s)
+            for proto, port in svcs:
+                pl.set_rule_service(pn, n, proto, port)
+            pl.set_rule_action(pn, n, act)
+            if d:
+                pl.set_rule_description(pn, n, d)
+            pl.set_rule_enabled(pn, n, en)
         return {"operation": "set-rule", "entity": {"type": "%s-access" % pn, "name": n}}
 
     plan.changes.append(
@@ -1622,10 +1643,7 @@ def _plan_ai_rule(plane: ControlPlane, plan: ChangePlan, item: dict):
         pl.set_ai_rule(n)
         pl.set_ai_rule_principal(n, p)
         if desc:
-            try:
-                pl.set_ai_rule_description(n, desc)
-            except Exception:
-                pass
+            pl.set_ai_rule_description(n, desc)
         for t in tg:
             token = str(t)
             if token.startswith("client-group:"):
@@ -1795,44 +1813,39 @@ def prepare_plan(
         scratch = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         scratch.row_factory = sqlite3.Row
         live_conn = plane.conn
-        prev_batch = plane._batch_mode
-        prev_results = plane._batch_results
         try:
             live_conn.backup(scratch)
             scratch.execute("PRAGMA foreign_keys = ON")
             scratch.execute("BEGIN IMMEDIATE")
             plane.conn = scratch
-            plane._batch_mode = True
-            plane._batch_results = []
+            with plane.batch(isolated=True):
 
-            def _prep_order(ch: PlannedChange) -> tuple:
-                family_rank = {
-                    "remoteAccess": 10,
-                    "internetAccess": 10,
-                    "aiAccess": 10,
-                    "fixedTcp": 20,
-                    "publishedServices": 20,
-                    "objectGroups": 30,
-                    "clientGroups": 30,
-                    "objects": 40,
-                    "aiPrincipals": 50,
-                    "servicePresets": 50,
-                    "enrollmentPlans": 60,
-                    "mcpTls": 70,
-                }
-                if ch.op == "DELETE":
-                    return (0, family_rank.get(ch.family, 99), ch.name)
-                if ch.op == "CREATE":
-                    return (1, -family_rank.get(ch.family, 99), ch.name)
-                return (2, family_rank.get(ch.family, 99), ch.name)
+                def _prep_order(ch: PlannedChange) -> tuple:
+                    family_rank = {
+                        "remoteAccess": 10,
+                        "internetAccess": 10,
+                        "aiAccess": 10,
+                        "fixedTcp": 20,
+                        "publishedServices": 20,
+                        "objectGroups": 30,
+                        "clientGroups": 30,
+                        "objects": 40,
+                        "aiPrincipals": 50,
+                        "servicePresets": 50,
+                        "enrollmentPlans": 60,
+                        "mcpTls": 70,
+                    }
+                    if ch.op == "DELETE":
+                        return (0, family_rank.get(ch.family, 99), ch.name)
+                    if ch.op == "CREATE":
+                        return (1, -family_rank.get(ch.family, 99), ch.name)
+                    return (2, family_rank.get(ch.family, 99), ch.name)
 
-            for ch in sorted(plan.mutating_changes, key=_prep_order):
-                ch.apply_fn(plane)
-            plan.test_results = run_embedded_tests(plane, plan.embedded_tests)
+                for ch in sorted(plan.mutating_changes, key=_prep_order):
+                    ch.apply_fn(plane)
+                plan.test_results = run_embedded_tests(plane, plan.embedded_tests)
         finally:
             plane.conn = live_conn
-            plane._batch_mode = prev_batch
-            plane._batch_results = prev_results
             try:
                 scratch.close()
             except sqlite3.Error:
@@ -1921,16 +1934,11 @@ def apply_change_plan(
                 "Re-run diff/test against current state."
                 % (plan.base_revision, current)
             )
-        plane._batch_mode = True
-        plane._batch_results = []
-        try:
+        with plane.batch(isolated=True) as batch_results:
             for ch in ordered:
                 ch.apply_fn(plane)
-        finally:
-            plane._batch_mode = False
-        if not plane._batch_results:
+        if not batch_results:
             plane.conn.execute("ROLLBACK")
-            plane._batch_results = []
             return {
                 "status": "NO_CHANGE",
                 "revision": plan.base_revision,
@@ -1939,7 +1947,7 @@ def apply_change_plan(
             }
         meaningful = [
             r
-            for r in plane._batch_results
+            for r in batch_results
             if not (
                 isinstance(r, dict)
                 and str(r.get("operation") or "") in ("noop", "exists", "absent")
@@ -1947,7 +1955,6 @@ def apply_change_plan(
         ]
         if not meaningful:
             plane.conn.execute("ROLLBACK")
-            plane._batch_results = []
             plane._audit_bundle_attempt(plan, result="NO_CHANGE", result_revision=plan.base_revision)
             return {
                 "status": "NO_CHANGE",
@@ -1988,7 +1995,6 @@ def apply_change_plan(
             )[:2000],
         )
         plane.conn.execute("COMMIT")
-        plane._batch_results = []
     except ConfirmationRequired:
         plane.conn.execute("ROLLBACK")
         raise

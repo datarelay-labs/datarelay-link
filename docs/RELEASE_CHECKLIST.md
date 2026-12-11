@@ -257,7 +257,7 @@ CHATGPT_OWNER_UI_TOOL_DISCOVERY=
 CHATGPT_OWNER_UI_ALLOW_DENY=
 ```
 
-## 14.1 ConfigurationBundle / AI-assisted configuration
+## 14.1 ConfigurationBundle and retained AI/MCP behavior
 
 - [ ] canonical `configurationBundle` mapping with `context: server|agent` validated; unsupported top-level formats rejected without mutation.
 - [ ] file input validated.
@@ -273,8 +273,8 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 - [ ] broadening/destructive confirmation uses existing impact engine and defaults No.
 - [ ] export is redacted and excludes tickets/secrets/private keys.
 - [ ] direct CLI and equivalent bundle have semantic parity.
-- [ ] AI-generated simple changes use canonical public CLI only.
-- [ ] AI-generated complex changes use a copy/paste ConfigurationBundle and public `drlink` only.
+- [ ] ordinary CLI and ConfigurationBundle acceptance is performed directly by the operator; no external AI configuration adviser or mirror is required.
+- [ ] retained AI Identity/Access, OAuth, and Native MCP behavior is qualified separately in applicable scenarios.
 - [ ] unsupported existing-client local target changes report `CLIENT_ACTION_REQUIRED`.
 - [ ] bundle enrollment plans issue 0 secrets during apply.
 - [ ] Zero-Touch issuance request max = 10.
@@ -298,7 +298,7 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 
 ## 16. CLI UX and product-surface reconciliation
 
-- [ ] `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` using `CLI_FEATURE_SCENARIO_RECONCILIATION.md`; this is a runtime non-destructive Feature ↔ CLI/AI ↔ Operator Workflow audit separate from Full User E2E. Every applicable feature/FCS requires 100% Direct-user and AI-assisted persona coverage; scripts/harnesses are supplemental evidence only. The audit uses read-only runtime evidence plus catalog/parser/docs/isolated tests and never changes assigned product state.
+- [ ] `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` using `CLI_FEATURE_SCENARIO_RECONCILIATION.md`; this is a runtime non-destructive Feature ↔ CLI/retained-AI-MCP ↔ Operator Workflow audit separate from Full User E2E. Every applicable feature/FCS requires 100% Direct-user coverage; retained AI/MCP evidence is required only for the product surfaces specified by the canonical FCS contract. Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror. Scripts/harnesses are supplemental evidence only. The audit uses read-only runtime evidence plus catalog/parser/docs/isolated tests and never changes assigned product state.
 - [ ] `CLI_PRODUCT_SURFACE_RECONCILIATION=PASS` is satisfied by the same exact-candidate reconciliation evidence.
 - [ ] reconciliation records the exact executed `TEST_CONTRACT_FILE_SHA256`, uses a committed contract (`TEST_CONTRACT_DIRTY=NO`), and passes single-run coordination; no concurrent run writes the same evidence/report surface.
 - [ ] `execution-lanes.tsv` and `docs-example-ledger.tsv` are complete and their derived counts/surfaces match the final summary/release JSON.
@@ -464,7 +464,7 @@ Any change resets the pass counter.
 - [ ] `DOCUMENTATION_INDEX.md` correctly classifies canonical, operator, qualification, historical, and internal documents.
 - [ ] Product Master matches qualified behavior.
 - [ ] Control Plane Architecture matches implementation and contains no current-behavior first-match/per-rule-ALLOW-DENY drift.
-- [ ] CLI/AI Master, CLI IA, and CLI Reference match tested grammar and semantics.
+- [ ] CLI Master, CLI IA, and CLI Reference match tested grammar and semantics.
 - [ ] `CONFIGURATION_BUNDLE.md` matches the qualified canonical parser/schema and Server/Agent context boundaries.
 - [ ] Installation and upgrade guides use immutable-source/release references appropriate to the release channel.
 - [ ] Remote Access guide matches Remote Service ownership, endpoint lifecycle, and BLACKLIST/WHITELIST behavior.
@@ -517,7 +517,6 @@ CHATGPT_OWNER_UI_USER_AUTH_ACCEPTANCE=REQUIRED
 CHATGPT_OWNER_UI_USER_AUTH_STATUS=PASS|BLOCKED
 CONFIGURATION_BUNDLE=
 CONFIGURATION_DIRECT_CLI_PARITY=
-CONFIGURATION_AI_COPY_PASTE_REAL_E2E=
 ZERO_TOUCH_BOUNDED_BATCH=
 CLI_PRODUCT_SURFACE_RECONCILIATION=PASS|FAIL
 CLI_PRODUCT_SURFACE_EVIDENCE=

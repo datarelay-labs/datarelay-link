@@ -203,6 +203,7 @@ cat >"$MOCKBIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 out="" url=""
+printf '%s\n' "$*" >>"${MOCK_CURL_ARGS_LOG:-/dev/null}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -240,6 +241,8 @@ export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-c
 export FRP_CLIENT_UPDATE_METADATA_URL="https://updates.example.test/main/SHA256SUMS"
 export MOCK_REMOTE_DIR="$REMOTE"
 export MOCK_CURL_LOG="$WORKDIR/curl.log"
+export MOCK_CURL_ARGS_LOG="$WORKDIR/curl-args.log"
+: >"$MOCK_CURL_ARGS_LOG"
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/client-hooks.log"
 unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE || true
 : >"$MOCK_CURL_LOG"
@@ -555,6 +558,14 @@ if grep -E 'installed-update-token-secret|BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE
   "$WORKDIR"/*.out "$WORKDIR"/*.err >/dev/null 2>&1; then
   fail "secret leaked into update logs"
 fi
+# Every Agent update download (remote, Server-local manifest/metadata/bundle) must refuse
+# non-HTTPS protocols and HTTPS->HTTP redirects, matching the HTTPS-only URL gates.
+[[ -s "$MOCK_CURL_ARGS_LOG" ]] || fail "no curl invocations recorded"
+while IFS= read -r curl_line; do
+  [[ "$curl_line" == *"--proto =https"* ]] || fail "curl missing --proto =https: $curl_line"
+  [[ "$curl_line" == *"--proto-redir =https"* ]] || fail "curl missing --proto-redir =https: $curl_line"
+done <"$MOCK_CURL_ARGS_LOG"
+pass "CURL_PROTOCOL_PINNED_HTTPS"
 pass "NO_SECRET_LEAK"
 pass "NO_SELF_REFERENTIAL_CHECKSUM"
 echo "INSTALLED_CLIENT_UPDATE_TEST=PASS"

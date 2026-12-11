@@ -35,10 +35,10 @@ class CompletionInventoryTests(unittest.TestCase):
             "set service-object database ": ["type", "port"],
             "set service-object database type ": ["tcp", "udp", "fixed-tcp"],
             "set service-object database type tcp port ": [],
-            "set remote-access office ": ["mode", "source", "destination", "service", "enabled", "disabled"],
+            "set remote-access office ": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
             "set remote-access office mode ": ["blacklist", "whitelist"],
-            "set remote-access office mode whitelist ": ["source", "destination", "service", "enabled", "disabled"],
-            "set remote-access office enabled ": ["mode", "source", "destination", "service"],
+            "set remote-access office mode whitelist ": ["source", "destination", "service", "expires", "enabled", "disabled"],
+            "set remote-access office enabled ": ["mode", "source", "destination", "service", "expires"],
             "set remote-access enabled ": [],
             "set network-object office unknown ": [],
         }
@@ -64,8 +64,8 @@ class CompletionInventoryTests(unittest.TestCase):
             "service-group": ["members"],
             "permission-group": ["members"],
             "permission-object": ["permissions"],
-            "internet-access": ["mode", "source", "destination", "service", "enabled", "disabled"],
-            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "enabled", "disabled"],
+            "internet-access": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
+            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "expires", "enabled", "disabled"],
             "remote-service": ["destination", "service", "enabled", "disabled"],
         }.items():
             role = "client" if resource == "remote-service" else "server"

@@ -92,23 +92,33 @@ frpctl_path() {
   fi
 }
 
+frpctl_detect_role() {
+  local doctor root
+  doctor="$(frpctl_lib_candidate frp_doctor.py)" || {
+    printf '%s' "unknown"
+    return 0
+  }
+  root="${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}"
+  python3 - "$doctor" "$root" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from frp_doctor import Paths, detect_role
+print(detect_role(Paths(sys.argv[2]))['role'])
+PY
+}
+
+frpctl_role_token() {
+  frpctl_detect_role
+}
+
 frpctl_is_client() {
-  if [[ -f "$(frpctl_path /etc/frp/client-state.json)" ]]; then
-    return 0
-  fi
-  if [[ -f "$(frpctl_path /etc/frp/frpc.toml)" && -f "$(frpctl_path /etc/frp/client-identity.key)" ]]; then
-    return 0
-  fi
+  case "$(frpctl_role_token)" in client|partial_client) return 0 ;; esac
   return 1
 }
 
 frpctl_is_server() {
-  if [[ -f "$(frpctl_path /etc/drlink/config.json)" ]]; then
-    return 0
-  fi
-  if [[ -f "$(frpctl_path /etc/frp/server_token)" && -f "$(frpctl_path /var/lib/drlink/registry.json)" ]]; then
-    return 0
-  fi
+  case "$(frpctl_role_token)" in server|partial_server) return 0 ;; esac
   return 1
 }
 
@@ -227,18 +237,15 @@ frpctl_bundle_sha256() {
 }
 
 frpctl_role_label() {
-  local client=0 server=0
-  frpctl_is_client && client=1
-  frpctl_is_server && server=1
-  if [[ "$client" == "1" && "$server" == "1" ]]; then
-    printf '%s' "Agent Host + DRLink Server"
-  elif [[ "$client" == "1" ]]; then
-    printf '%s' "Agent Host"
-  elif [[ "$server" == "1" ]]; then
-    printf '%s' "DRLink Server"
-  else
-    printf '%s' "unknown"
-  fi
+  case "$(frpctl_role_token)" in
+    server) printf '%s' "DRLink Server" ;;
+    client) printf '%s' "Agent Host" ;;
+    partial_server) printf '%s' "Partial Server installation" ;;
+    partial_client) printf '%s' "Partial Agent installation" ;;
+    conflict) printf '%s' "Conflicting Server and Agent roles" ;;
+    uninstalled) printf '%s' "Uninstalled" ;;
+    *) printf '%s' "Unknown installation state" ;;
+  esac
 }
 
 frpctl_install_state_unreadable() {
@@ -472,21 +479,6 @@ frpctl_repl_py() {
   return 1
 }
 
-frpctl_role_token() {
-  local client=0 server=0
-  frpctl_is_client && client=1
-  frpctl_is_server && server=1
-  if [[ "$client" == "1" && "$server" == "1" ]]; then
-    printf '%s' "both"
-  elif [[ "$client" == "1" ]]; then
-    printf '%s' "client"
-  elif [[ "$server" == "1" ]]; then
-    printf '%s' "server"
-  else
-    printf '%s' "unknown"
-  fi
-}
-
 frpctl_grammar_payload() {
   # Cache within a REPL/session; inventory is read-only and cheap to reuse.
   if [[ -n "${FRP_CTL_GRAMMAR_PAYLOAD:-}" ]]; then
@@ -503,8 +495,8 @@ role, cfg_path, root, state_path, grammar_path = sys.argv[1:6]
 names, services, local_services, clients_meta, groups = [], {}, [], [], []
 egress, access_lists, service_profiles = [], [], []
 inventory_warning = False
-server_role = role in ("server", "both", "dual")
-client_role = role in ("client", "both", "dual")
+server_role = role in ("server", "partial_server")
+client_role = role in ("client", "partial_client")
 cfg = Path(cfg_path)
 
 def unique_short(mid, mids, n=8):
@@ -987,14 +979,6 @@ frpctl_print_server_menu() {
   frpctl_render_nav_menu server
 }
 
-frpctl_print_both_menu() {
-  echo "This host has both Data Relay Link Server and Agent roles installed."
-  echo "Navigation uses the Server product domains; local Agent Remote Services"
-  echo "are under Services when applicable."
-  echo
-  frpctl_render_nav_menu both
-}
-
 frpctl_render_nav_menu() {
   local menu_key="$1"
   local title="${2:-}"
@@ -1010,7 +994,7 @@ spec = importlib.util.spec_from_file_location("frp_cli_catalog", str(path))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 if not title:
-    if menu_key in ("server", "both", "client"):
+    if menu_key in ("server", "client"):
         sys.stdout.write(mod.render_guided_menu(menu_key))
         raise SystemExit(0)
     elif menu_key.endswith(".clients") or menu_key.endswith(".hosts"):
@@ -1715,10 +1699,6 @@ frpctl_client_menu() {
 
 frpctl_server_menu() {
   frpctl_nav_loop server
-}
-
-frpctl_both_menu() {
-  frpctl_nav_loop both
 }
 
 frpctl_input_init() {
@@ -3303,18 +3283,6 @@ frpctl_manage_one_fixed_tcp() {
   done
 }
 
-frpctl_status_both() {
-  echo
-  echo "----- Agent Host -----"
-  echo
-  frpctl_run frp-client status || true
-  echo
-  echo "----- Server -----"
-  echo
-  frpctl_run frp-server-status || true
-  frpctl_control_plane_status
-}
-
 frpctl_client_update() {
   local extra=()
   if [[ -n "${FRP_CLIENT_UPDATE_SOURCE:-}" ]]; then
@@ -3329,19 +3297,12 @@ frpctl_client_update() {
 }
 
 frpctl_status() {
-  local client=0 server=0
-  frpctl_is_client && client=1
-  frpctl_is_server && server=1
-  if [[ "$client" == "1" && "$server" == "1" ]]; then
-    # Dual-role installs are unsupported as a product mode in v2.4; keep a
-    # minimal split view only for legacy hosts that still have both markers.
-    frpctl_status_both
-  elif [[ "$client" == "1" ]]; then
+  if frpctl_is_client; then
     # Agent Host status: prefer control-plane Agent view, fall back to frpc status.
     if ! frpctl_control_plane_status; then
       frpctl_run frp-client status
     fi
-  elif [[ "$server" == "1" ]]; then
+  elif frpctl_is_server; then
     # Public Server status is the SQLite-backed v2.4 control-plane view.
     # frp-server-status remains an internal readiness/upgrade compatibility tool.
     frpctl_control_plane_status
@@ -3352,18 +3313,9 @@ frpctl_status() {
 }
 
 frpctl_update() {
-  local client=0 server=0
-  frpctl_is_client && client=1
-  frpctl_is_server && server=1
-  if [[ "$client" == "1" && "$server" == "1" ]]; then
-    echo "This host has both roles. Updating Agent management tools, then the upstream Relay Engine server binary."
-    echo
+  if frpctl_is_client; then
     frpctl_client_update "$@"
-    echo
-    frpctl_run frp-update "$@"
-  elif [[ "$client" == "1" ]]; then
-    frpctl_client_update "$@"
-  elif [[ "$server" == "1" ]]; then
+  elif frpctl_is_server; then
     frpctl_run frp-update "$@"
   else
     frpctl_require_install
@@ -3373,9 +3325,7 @@ frpctl_update() {
 
 frpctl_interactive() {
   frpctl_require_install || return 1
-  if frpctl_is_client && frpctl_is_server; then
-    frpctl_both_menu
-  elif frpctl_is_client; then
+  if frpctl_is_client; then
     frpctl_client_menu
   else
     frpctl_server_menu
@@ -3434,20 +3384,7 @@ frpctl_repl_help() {
     echo
     return "$help_rc"
   fi
-  if [[ "$client" == "1" && "$server" == "1" ]]; then
-    echo "${FRP_CTL_PRODUCT_NAME} — Commands"
-    echo "=========================="
-    echo
-    echo "This host has both Data Relay Link Agent and Server roles installed."
-    echo
-    echo "Agent Host commands"
-    echo "---------------"
-    echo "Server commands"
-    echo "---------------"
-    echo "Common commands"
-    echo "---------------"
-    echo
-  elif [[ "$client" == "1" ]]; then
+  if [[ "$client" == "1" ]]; then
     echo "${FRP_CTL_PRODUCT_NAME} — Agent Host Commands"
     echo "====================================="
     echo
@@ -3783,58 +3720,6 @@ frpctl_confirm_restore() {
       ;;
   esac
 }
-
-frpctl_verify_dual_role_shared_runtime() {
-  # After a dual-role product update, shared management files must belong to
-  # one coherent installed build identity.
-  local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
-  python3 - "$root" <<'PY'
-import hashlib, sys
-from pathlib import Path
-
-root = Path(sys.argv[1] or "/")
-version = root / "etc/drlink/version"
-if not version.is_file():
-    print("ERROR: dual-role shared runtime check failed: missing /etc/drlink/version", file=sys.stderr)
-    raise SystemExit(1)
-data = {}
-for line in version.read_text(encoding="utf-8").splitlines():
-    if "=" in line:
-        k, v = line.split("=", 1)
-        data[k.strip()] = v.strip()
-source_ref = data.get("SOURCE_REF") or data.get("source_ref") or ""
-bundle = data.get("BUNDLE_SHA256") or data.get("bundle_sha256") or ""
-shared = [
-    "usr/local/lib/drlink/frpctl",
-    "usr/local/lib/drlink/frp_cli_final_commands.json",
-    "usr/local/lib/drlink/frp_cli_catalog.py",
-    "usr/local/bin/drlink",
-]
-missing = []
-digests = []
-for rel in shared:
-    path = root / rel
-    if not path.is_file():
-        missing.append(rel)
-        continue
-    digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
-if missing:
-    print("ERROR: dual-role shared runtime incomplete: %s" % ", ".join(missing), file=sys.stderr)
-    raise SystemExit(1)
-if len(set(digests)) != len(digests) and False:
-    # Placeholder: individual file digests naturally differ; coherence is the
-    # single version identity below plus presence of the shared set.
-    pass
-if not (source_ref or bundle or data.get("PROJECT_VERSION")):
-    print("ERROR: dual-role shared runtime identity is empty", file=sys.stderr)
-    raise SystemExit(1)
-print(
-    "DUAL_ROLE_SHARED_RUNTIME=COHERENT source_ref=%s bundle=%s project=%s"
-    % (source_ref or "-", (bundle[:12] + "…") if bundle else "-", data.get("PROJECT_VERSION") or "-")
-)
-PY
-}
-
 
 frpctl_audit_tail() {
   # Default: human-readable recent events. Optional lightweight filters:
@@ -5027,34 +4912,12 @@ frpctl_dispatch_canonical() {
     update_project)
       frpctl_load_passthrough "$result"
       _frp_up_rc=0
-      if frpctl_is_client && frpctl_is_server; then
-        # Dual-role hosts share management files. Fail fast between role
-        # updates so a partial client failure cannot continue into a mixed
-        # server mutation, then verify shared runtime identity.
-        # NOTE: capture status with `cmd || rc=$?` — `if ! cmd; then rc=$?`
-        # loses the failure code under bash.
-        frpctl_with_pt frpctl_client_update || _frp_up_rc=$?
-        if [[ "${_frp_up_rc}" -ne 0 ]]; then
-          echo "ERROR: Agent role product update failed; Server role update was not started." >&2
-          echo "DUAL_ROLE_PRODUCT_UPDATE=FAIL_FAST" >&2
-        else
-          frpctl_with_pt frpctl_run frp-project-update || _frp_up_rc=$?
-          if [[ "${_frp_up_rc}" -ne 0 ]]; then
-            echo "ERROR: Server role product update failed after Agent role update." >&2
-            echo "DUAL_ROLE_PRODUCT_UPDATE=SERVER_FAILED_AFTER_CLIENT" >&2
-            echo "Shared management files may require recovery; run diagnostics before retrying." >&2
-            frpctl_verify_dual_role_shared_runtime || true
-          else
-            frpctl_verify_dual_role_shared_runtime || _frp_up_rc=$?
-          fi
-        fi
-      elif frpctl_is_client; then
+      if frpctl_is_client; then
         frpctl_with_pt frpctl_client_update || _frp_up_rc=$?
       elif frpctl_is_server; then
         frpctl_with_pt frpctl_run frp-project-update || _frp_up_rc=$?
       else
-        false
-        _frp_up_rc=$?
+        _frp_up_rc=1
       fi
       if ! frpctl_is_client && ! frpctl_is_server; then
         false
@@ -5329,25 +5192,6 @@ frpctl_system_uninstall() {
     echo "ERROR: Data Relay Link is not installed on this host." >&2
     return 1
   fi
-  if [[ "$has_client" == "1" && "$has_server" == "1" ]]; then
-    echo
-    echo "Uninstall Data Relay Link"
-    echo "========================"
-    echo
-    echo "This host has both Server and Agent roles."
-    echo
-    echo "1) Uninstall Agent role"
-    echo "2) Uninstall server role"
-    echo "3) Back"
-    echo
-    choice="$(frpctl_read_menu 3 Back "Select [3]: " "3")" || { frpctl_eof_note; return $?; }
-    case "$choice" in
-      1) frpctl_client_uninstall_flow ;;
-      2) frpctl_server_uninstall_flow ;;
-      *) echo "Cancelled."; return 0 ;;
-    esac
-    return $?
-  fi
   if [[ "$has_server" == "1" ]]; then
     frpctl_server_uninstall_flow
     return $?
@@ -5501,6 +5345,14 @@ frpctl_dispatch() {
   _FRP_CTL_RC=0
   _FRP_CTL_CANON=""
   if [[ -n "$cmd" ]]; then
+    case "$(frpctl_role_token)" in
+      conflict)
+        if [[ "$cmd" != "system" || "${2:-}" != "diagnostics" ]]; then
+          echo "ERROR: conflicting Server and Agent role markers; only read-only system diagnostics is available." >&2
+          return 1
+        fi
+        ;;
+    esac
     frpctl_dispatch_canonical "$@" || canonical_rc=$?
     if [[ "$canonical_rc" -eq 0 ]]; then
       return "${_FRP_CTL_RC:-0}"
@@ -5837,6 +5689,10 @@ frpctl_repl_read_line() {
 frpctl_repl() {
   local rc
   frpctl_require_install || return 1
+  if [[ "$(frpctl_role_token)" == "conflict" ]]; then
+    echo "ERROR: conflicting Server and Agent role markers; resolve host role before using Data Relay Link." >&2
+    return 1
+  fi
   if [[ -z "${FRP_CTL_TEST_INPUT:-}" && ! -t 0 ]]; then
     echo "ERROR: interactive ${FRP_CTL_CMD_NAME} requires a TTY." >&2
     echo "Use: ${FRP_CTL_CMD_NAME} <command>" >&2

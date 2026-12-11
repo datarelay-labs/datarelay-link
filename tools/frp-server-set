@@ -4,8 +4,9 @@
 Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
+  managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
-These mutate advertised/bootstrap metadata only:
+These update server hostname metadata or the Async Job deadline cap:
   - do not restart drlink-server / allocator / frontend
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
@@ -50,6 +51,8 @@ def usage():
         '  frp-server-set hostname --unset\n'
         '  frp-server-set bootstrap-hostname <fqdn>\n'
         '  frp-server-set bootstrap-hostname --unset\n',
+        '  frp-server-set managed-job-timeout-cap <1..86400>\n'
+        '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -59,16 +62,27 @@ def main(argv):
     if len(argv) < 2:
         usage()
     key = argv[0]
-    if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname'):
+    if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
+                   'managed-job-timeout-cap'):
         usage()
-    normalized = 'bootstrap-hostname' if key.startswith('bootstrap') else 'hostname'
+    normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
+                  'managed-job-timeout-cap' if key == 'managed-job-timeout-cap' else 'hostname')
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
+    timeout_cap = None
     if not unset:
         if action.startswith('-'):
             usage()
-        hostname = action
+        if normalized == 'managed-job-timeout-cap':
+            try:
+                timeout_cap = int(action)
+            except ValueError:
+                fail('managed-job-timeout-cap must be an integer from 1 to 86400')
+            if not 1 <= timeout_cap <= 86400:
+                fail('managed-job-timeout-cap must be an integer from 1 to 86400')
+        else:
+            hostname = action
         if len(argv) > 2:
             fail('too many arguments; quote hostnames that contain spaces')
     elif len(argv) > 2:
@@ -92,8 +106,14 @@ def main(argv):
                 # Keep legacy public_host mirrored to control IP/host.
                 if 'public_ip' in cfg and cfg.get('public_ip'):
                     cfg['public_host'] = str(cfg['public_ip']).strip()
-            else:
+            elif normalized == 'bootstrap-hostname':
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
+            else:
+                previous = cfg.get('managed_job_timeout_cap_seconds')
+                if unset:
+                    cfg.pop('managed_job_timeout_cap_seconds', None)
+                else:
+                    cfg['managed_job_timeout_cap_seconds'] = timeout_cap
             SCFG.atomic_write_config(cfg_path, cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
@@ -104,28 +124,28 @@ def main(argv):
 
     try:
         AUDIT = _load('frp_audit', 'frp_audit.py')
-        if normalized == 'hostname':
-            event_set = 'server.hostname_set'
-            event_unset = 'server.hostname_unset'
-            details_host = SCFG.public_hostname(cfg)
-        else:
-            event_set = 'server.bootstrap_hostname_set'
-            event_unset = 'server.bootstrap_hostname_unset'
-            details_host = SCFG.bootstrap_hostname(cfg)
-        if unset:
+        if normalized == 'managed-job-timeout-cap':
             AUDIT.try_emit(
-                event_unset,
+                'server.managed_job_timeout_cap_%s' % ('unset' if unset else 'set'),
                 actor='frp-server-set',
-                details={'previous': previous or ''},
+                details={'seconds': timeout_cap if not unset else None, 'previous': previous},
             )
         else:
-            AUDIT.try_emit(
-                event_set,
-                actor='frp-server-set',
-                details={'hostname': details_host, 'previous': previous or ''},
-            )
-    except Exception:
-        pass
+            if normalized == 'hostname':
+                event_set = 'server.hostname_set'
+                event_unset = 'server.hostname_unset'
+                details_host = SCFG.public_hostname(cfg)
+            else:
+                event_set = 'server.bootstrap_hostname_set'
+                event_unset = 'server.bootstrap_hostname_unset'
+                details_host = SCFG.bootstrap_hostname(cfg)
+            if unset:
+                AUDIT.try_emit(event_unset, actor='frp-server-set', details={'previous': previous or ''})
+            else:
+                AUDIT.try_emit(event_set, actor='frp-server-set',
+                               details={'hostname': details_host, 'previous': previous or ''})
+    except Exception as exc:
+        print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
 
     if normalized == 'hostname':
         if unset:
@@ -137,6 +157,12 @@ def main(argv):
         print()
         print('FRP control endpoint is unchanged: %s' % control)
         print('No services were restarted.')
+        return 0
+
+    if normalized == 'managed-job-timeout-cap':
+        print('Server Async Job timeout cap %s.' %
+              ('unset (hard maximum 86400 seconds)' if unset else 'set to %d seconds' % timeout_cap))
+        print('Synchronous exec remains capped at 30 seconds; running jobs keep their assigned deadline.')
         return 0
 
     if unset:

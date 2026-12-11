@@ -55,8 +55,8 @@ CLI_ZERO_COUNTERS = (
     "cleanup_residue_count",
     "runtime_mutation_attempt_count",
     "avoidable_serial_wait_count",
-    "features_without_ai_support_count",
-    "fcs_without_ai_support_count",
+    "features_without_retained_ai_mcp_evidence_count",
+    "fcs_without_retained_ai_mcp_evidence_count",
     "ai_noncanonical_guidance_count",
     "ai_hidden_internal_syntax_leak_count",
     "ai_role_context_drift_count",
@@ -84,7 +84,6 @@ FULL_PASS_FIELDS = (
     "acting_persona_manual_free",
     "current_configured_test_hosts_only",
     "drlink_control_plane_cli_only",
-    "ai_assisted_cli",
     "remote_access_real_traffic",
     "internet_access_real_traffic",
     "ai_mcp_real_traffic",
@@ -126,6 +125,24 @@ CLI_REQUIRED_FEATURE_KEYS = (
     "UNINSTALL_REINSTALL",
 )
 
+# These canonical cases are direct CLI/ConfigurationBundle workflows. Their
+# owner-approved acceptance criteria explicitly exclude an AI adviser/mirror;
+# retained AI Identity/Access/MCP scenarios remain independently applicable.
+FULL_E2E_DIRECT_ONLY_SCENARIOS = frozenset({"O-013", "O-014"})
+# FCS retains separate AI/MCP evidence only for the product surfaces that
+# exercise AI Identity/Access or MCP TLS/OAuth. Ordinary CLI workflow audits
+# are direct-only after retirement of the configuration adviser surface.
+CLI_RETAINED_AI_MCP_FEATURE_KEYS = frozenset(
+    {"PERMISSION_OBJECTS", "AI_IDENTITY_ACCESS", "MCP_TLS_OAUTH"}
+)
+CLI_RETAINED_AI_MCP_FCS_IDS = frozenset({"FCS-003", "FCS-007", "FCS-008"})
+
+
+def _reasoned_not_applicable(value: object) -> bool:
+    text = str(value or "").strip()
+    prefix = "NOT_APPLICABLE_WITH_REASON:"
+    return text.startswith(prefix) and bool(text[len(prefix):].strip())
+
 CLI_REQUIRED_DOC_SURFACES = (
     "README.md",
     "README.ko.md",
@@ -136,7 +153,7 @@ CLI_REQUIRED_DOC_SURFACES = (
     "docs/TROUBLESHOOTING.md",
     "docs/DEPLOYMENT_MODES.md",
     "docs/CLI_REFERENCE.md",
-    "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md",
+    "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md",
     "generated:installer-completion",
     "generated:agent-recovery",
     "generated:doctor-diagnostics-remediation",
@@ -169,7 +186,6 @@ CLI_HIDDEN_METRIC_TO_COUNTER = {
 FULL_ZERO_FIELDS = (
     "commands_without_use_case",
     "public_commands_without_direct_use",
-    "use_cases_without_ai_mirror",
     "oracle_only_commands_not_discoverable",
     "discoverability_defects",
     "doc_runtime_command_drift",
@@ -289,7 +305,7 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
     root = _resolve_evidence_root(repo_root, data)
     fcs_rows, errors = _read_tsv(
         root / "ledger" / "fcs-results.tsv",
-        ("FCS_ID", "APPLICABLE", "DIRECT_RESULT", "AI_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
+        ("FCS_ID", "APPLICABLE", "DIRECT_RESULT", "RETAINED_AI_MCP_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
         label,
     )
     finding_rows, finding_errors = _read_tsv(
@@ -316,8 +332,8 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
             "FEATURE_ID", "FEATURE_KEY", "FEATURE", "PRODUCT_AUTHORITY", "SUPPORTED", "EXPECTED_ROLE",
             "EXPECTED_LIFECYCLE", "CANONICAL_CLI", "MENU_PATH",
             "INSTALLER_OR_GENERATED_PATH", "EXPECTED_SCENARIO", "DIRECT_USER_GOAL",
-            "DIRECT_USER_RESULT", "AI_ASSISTED_USER_GOAL", "AI_ASSISTED_GUIDANCE",
-            "AI_ASSISTED_RESULT",
+            "DIRECT_USER_RESULT", "RETAINED_AI_MCP_USER_GOAL", "RETAINED_AI_MCP_DESCRIPTION",
+            "RETAINED_AI_MCP_RESULT",
         ),
         label,
     )
@@ -334,22 +350,31 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
     errors += cli_errors
     feature_cli_rows, feature_cli_errors = _read_tsv(
         root / "ledger" / "feature-cli-scenario.tsv",
-        ("FEATURE_ID", "FEATURE", "CANONICAL_CLI", "EXPECTED_SCENARIO", "DIRECT_RESULT", "AI_RESULT"),
+        ("FEATURE_ID", "FEATURE", "CANONICAL_CLI", "EXPECTED_SCENARIO", "DIRECT_RESULT", "RETAINED_AI_MCP_RESULT"),
         label,
     )
     errors += feature_cli_errors
     ai_feature_rows, ai_feature_errors = _read_tsv(
         root / "ledger" / "ai-feature-parity.tsv",
-        ("FEATURE_ID", "FEATURE", "AI_ASSISTED_RESULT"),
+        ("FEATURE_ID", "FEATURE", "RETAINED_AI_MCP_RESULT", "EVIDENCE"),
         label,
     )
     errors += ai_feature_errors
     ai_fcs_rows, ai_fcs_errors = _read_tsv(
         root / "ledger" / "ai-fcs-parity.tsv",
-        ("FCS_ID", "AI_LANE", "RESULT", "EVIDENCE"),
+        ("FCS_ID", "AI_MCP_LANE", "RESULT", "EVIDENCE"),
         label,
     )
     errors += ai_fcs_errors
+    fcs_without_retained_ai_mcp_evidence = sum(
+        1 for row in ai_fcs_rows
+        if str(row.get("FCS_ID") or "").strip() in CLI_RETAINED_AI_MCP_FCS_IDS
+        and (
+            str(row.get("AI_MCP_LANE") or "").strip().upper() != "YES"
+            or not _pass(row.get("RESULT"))
+            or not str(row.get("EVIDENCE") or "").strip()
+        )
+    )
     hidden_rows, hidden_errors = _read_tsv(
         root / "ledger" / "hidden-alias-enumeration.tsv",
         ("METRIC", "COUNT", "EVIDENCE"),
@@ -395,6 +420,10 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
             errors.append(f"{label}: required feature key {key} must have SUPPORTED=YES")
     feature_no_cli_gaps = 0
     features_without_ai_support = 0
+    feature_key_by_id = {
+        str(row.get("FEATURE_ID") or "").strip(): str(row.get("FEATURE_KEY") or "").strip().upper()
+        for row in feature_rows
+    }
     for row in feature_rows:
         fid = str(row.get("FEATURE_ID") or "").strip() or "<missing>"
         supported = str(row.get("SUPPORTED") or "").strip().upper()
@@ -406,9 +435,21 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
         supported_ids.add(fid)
         if not _pass(row.get("DIRECT_USER_RESULT")):
             errors.append(f"{label}: feature {fid} DIRECT_USER_RESULT must be PASS")
-        if not _pass(row.get("AI_ASSISTED_RESULT")):
-            errors.append(f"{label}: feature {fid} AI_ASSISTED_RESULT must be PASS")
-            features_without_ai_support += 1
+        ai_result = row.get("RETAINED_AI_MCP_RESULT")
+        if feature_key_by_id.get(fid) in CLI_RETAINED_AI_MCP_FEATURE_KEYS:
+            if not _pass(ai_result):
+                errors.append(f"{label}: retained AI/MCP feature {fid} RETAINED_AI_MCP_RESULT must be PASS")
+                features_without_ai_support += 1
+            if not str(row.get("RETAINED_AI_MCP_USER_GOAL") or "").strip() or not str(
+                row.get("RETAINED_AI_MCP_DESCRIPTION") or ""
+            ).strip():
+                errors.append(f"{label}: retained AI/MCP feature {fid} requires goal and guidance evidence")
+        elif not _reasoned_not_applicable(ai_result):
+            errors.append(f"{label}: ordinary CLI feature {fid} RETAINED_AI_MCP_RESULT must be NOT_APPLICABLE_WITH_REASON")
+        elif str(row.get("RETAINED_AI_MCP_USER_GOAL") or "").strip() or str(
+            row.get("RETAINED_AI_MCP_DESCRIPTION") or ""
+        ).strip():
+            errors.append(f"{label}: ordinary CLI feature {fid} must not contain adviser goal/guidance")
         if not str(row.get("CANONICAL_CLI") or "").strip() and not str(
             row.get("INSTALLER_OR_GENERATED_PATH") or ""
         ).strip():
@@ -423,16 +464,30 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
         if fid in supported_ids:
             if not _pass(row.get("DIRECT_RESULT")):
                 errors.append(f"{label}: feature-cli {fid} DIRECT_RESULT must be PASS")
-            if not _pass(row.get("AI_RESULT")):
-                errors.append(f"{label}: feature-cli {fid} AI_RESULT must be PASS")
+            ai_result = row.get("RETAINED_AI_MCP_RESULT")
+            if feature_key_by_id.get(fid) in CLI_RETAINED_AI_MCP_FEATURE_KEYS:
+                if not _pass(ai_result):
+                    errors.append(f"{label}: retained AI/MCP feature-cli {fid} RETAINED_AI_MCP_RESULT must be PASS")
+            elif not _reasoned_not_applicable(ai_result):
+                errors.append(f"{label}: ordinary CLI feature-cli {fid} RETAINED_AI_MCP_RESULT must be NOT_APPLICABLE_WITH_REASON")
 
     ai_feature_ids = [str(row.get("FEATURE_ID") or "").strip() for row in ai_feature_rows]
     if set(ai_feature_ids) != set(feature_ids) or len(ai_feature_ids) != len(set(ai_feature_ids)):
         errors.append(f"{label}: ai-feature-parity.tsv must contain each feature exactly once")
     for row in ai_feature_rows:
         fid = str(row.get("FEATURE_ID") or "").strip()
-        if fid in supported_ids and not _pass(row.get("AI_ASSISTED_RESULT")):
-            errors.append(f"{label}: AI feature parity {fid} must be PASS")
+        if fid in supported_ids:
+            result = row.get("RETAINED_AI_MCP_RESULT")
+            if feature_key_by_id.get(fid) in CLI_RETAINED_AI_MCP_FEATURE_KEYS:
+                if not _pass(result):
+                    errors.append(f"{label}: retained AI/MCP parity {fid} must be PASS")
+                if not str(row.get("EVIDENCE") or "").strip():
+                    errors.append(f"{label}: retained AI/MCP parity {fid} requires EVIDENCE")
+            else:
+                if not _reasoned_not_applicable(result):
+                    errors.append(f"{label}: ordinary CLI AI parity {fid} must be NOT_APPLICABLE_WITH_REASON")
+                if str(row.get("EVIDENCE") or "").strip():
+                    errors.append(f"{label}: ordinary CLI AI parity {fid} must not claim adviser evidence")
 
     cli_paths = [str(row.get("CLI_PATH") or "").strip() for row in cli_rows]
     if not cli_paths:
@@ -498,7 +553,8 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
         "runtime_only_cli_count": runtime_only_cli,
         "duplicate_public_path_count": duplicate_cli_paths,
         "legacy_compatibility_path_count": legacy_cli,
-        "features_without_ai_support_count": features_without_ai_support,
+        "features_without_retained_ai_mcp_evidence_count": features_without_ai_support,
+        "fcs_without_retained_ai_mcp_evidence_count": fcs_without_retained_ai_mcp_evidence,
     }
     for key, actual in derived_zero_counts.items():
         declared = _count(counters.get(key))
@@ -522,17 +578,26 @@ def _validate_cli_ledgers(data: dict, repo_root: Path, label: str) -> list[str]:
         errors.append(f"{label}: ai-fcs-parity.tsv must contain each FCS-001..FCS-015 exactly once")
     for row in ai_fcs_rows:
         fid = str(row.get("FCS_ID") or "").strip() or "<missing>"
-        if str(row.get("AI_LANE") or "").strip().upper() != "YES":
-            errors.append(f"{label}: {fid} AI_LANE must be YES")
-        if not _pass(row.get("RESULT")):
-            errors.append(f"{label}: {fid} AI parity RESULT must be PASS")
+        if fid in CLI_RETAINED_AI_MCP_FCS_IDS:
+            if str(row.get("AI_MCP_LANE") or "").strip().upper() != "YES" or not _pass(row.get("RESULT")):
+                errors.append(f"{label}: retained AI/MCP {fid} requires AI_MCP_LANE=YES and RESULT=PASS")
+            if not str(row.get("EVIDENCE") or "").strip():
+                errors.append(f"{label}: retained AI/MCP {fid} requires EVIDENCE")
+        elif (str(row.get("AI_MCP_LANE") or "").strip().upper() != "NO"
+              or not _reasoned_not_applicable(row.get("RESULT"))):
+            errors.append(f"{label}: ordinary CLI {fid} requires AI_MCP_LANE=NO and reason-coded N/A")
     for row in fcs_rows:
         fid = str(row.get("FCS_ID") or "").strip()
         if str(row.get("APPLICABLE") or "").strip().upper() != "YES":
             errors.append(f"{label}: {fid} must be applicable for release-gate PASS")
-        for key in ("DIRECT_RESULT", "AI_RESULT", "FINAL_RESULT"):
+        for key in ("DIRECT_RESULT", "FINAL_RESULT"):
             if not _pass(row.get(key)):
                 errors.append(f"{label}: {fid} {key} must be PASS")
+        if fid in CLI_RETAINED_AI_MCP_FCS_IDS:
+            if not _pass(row.get("RETAINED_AI_MCP_RESULT")):
+                errors.append(f"{label}: retained AI/MCP {fid} RETAINED_AI_MCP_RESULT must be PASS")
+        elif not _reasoned_not_applicable(row.get("RETAINED_AI_MCP_RESULT")):
+            errors.append(f"{label}: ordinary CLI {fid} RETAINED_AI_MCP_RESULT must be reason-coded N/A")
     fcs_counts = {
         "total": len(fcs_rows),
         "pass": sum(_pass(row.get("FINAL_RESULT")) for row in fcs_rows),
@@ -685,7 +750,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
     root = _resolve_evidence_root(repo_root, data)
     scenario_rows, errors = _read_tsv(
         root / "ledger" / "scenario-results.tsv",
-        ("SCENARIO_ID", "USE_CASE_ID", "APPLICABLE", "MANDATORY", "DIRECT_RESULT", "AI_REQUIRED", "AI_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
+        ("SCENARIO_ID", "USE_CASE_ID", "APPLICABLE", "MANDATORY", "DIRECT_RESULT", "RETAINED_AI_MCP_REQUIRED", "RETAINED_AI_MCP_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE"),
         label,
     )
     finding_rows, finding_errors = _read_tsv(
@@ -694,6 +759,16 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         label,
     )
     errors += finding_errors
+    trace_rows, trace_errors = _read_tsv(
+        root / "ledger" / "cli-command-traceability.tsv",
+        (
+            "PUBLIC_CLI_COMMAND_OR_VARIANT", "DISCOVERY_SOURCE", "USE_CASE_ID", "SCENARIO_ID",
+            "HOST_ROLE", "DIRECT_RESULT", "DIRECT_EVIDENCE", "RETAINED_AI_MCP_RESULT",
+            "RETAINED_AI_MCP_EVIDENCE", "NOT_APPLICABLE_REASON",
+        ),
+        label,
+    )
+    errors += trace_errors
     ids = [str(row.get("SCENARIO_ID") or "").strip() for row in scenario_rows]
     if not ids:
         errors.append(f"{label}: scenario-results.tsv must not be empty")
@@ -707,7 +782,7 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         if not str(row.get("USE_CASE_ID") or "").strip():
             errors.append(f"{label}: {sid} USE_CASE_ID must be non-empty")
         flags = {key: str(row.get(key) or "").strip().upper()
-                 for key in ("APPLICABLE", "MANDATORY", "AI_REQUIRED")}
+                 for key in ("APPLICABLE", "MANDATORY", "RETAINED_AI_MCP_REQUIRED")}
         for key, value in flags.items():
             if value not in {"YES", "NO"}:
                 errors.append(f"{label}: {sid} {key} must be YES or NO")
@@ -719,10 +794,12 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
                     errors.append(f"{label}: {sid} NOT_APPLICABLE requires an explicit product/platform reason")
             continue
         applicable_count += 1
+        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and flags["RETAINED_AI_MCP_REQUIRED"] != "NO":
+            errors.append(f"{label}: {sid} is direct-only and requires RETAINED_AI_MCP_REQUIRED=NO")
         if not _pass(row.get("DIRECT_RESULT")):
             errors.append(f"{label}: {sid} DIRECT_RESULT must be PASS")
-        if str(row.get("AI_REQUIRED") or "").strip().upper() == "YES" and not _pass(row.get("AI_RESULT")):
-            errors.append(f"{label}: {sid} AI_RESULT must be PASS")
+        if str(row.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES" and not _pass(row.get("RETAINED_AI_MCP_RESULT")):
+            errors.append(f"{label}: {sid} RETAINED_AI_MCP_RESULT must be PASS")
         if not _pass(row.get("FINAL_RESULT")):
             errors.append(f"{label}: {sid} FINAL_RESULT must be PASS")
     if not applicable_count:
@@ -734,6 +811,64 @@ def _validate_full_ledgers(data: dict, repo_root: Path, label: str) -> list[str]
         "blocked": sum(str(row.get("FINAL_RESULT") or "").strip().upper().startswith("BLOCKED") for row in scenario_rows),
     }
     errors += _compare_count_map(scenario_counts, data.get("scenario_counts"), label, "scenario_counts")
+    scenario_by_id = {str(row.get("SCENARIO_ID") or "").strip(): row for row in scenario_rows}
+    trace_keys: set[tuple[str, str]] = set()
+    trace_scenario_ids: set[str] = set()
+    if not trace_rows:
+        errors.append(f"{label}: cli-command-traceability.tsv must not be empty")
+    valid_discovery_sources = {"MENU", "?", "HELP", "TAB", "ERROR", "DOC-RECONCILIATION"}
+    for row in trace_rows:
+        command = str(row.get("PUBLIC_CLI_COMMAND_OR_VARIANT") or "").strip()
+        sid = str(row.get("SCENARIO_ID") or "").strip()
+        use_case = str(row.get("USE_CASE_ID") or "").strip()
+        key = (command, sid)
+        if not command:
+            errors.append(f"{label}: A-016 command trace requires PUBLIC_CLI_COMMAND_OR_VARIANT")
+        if key in trace_keys:
+            errors.append(f"{label}: A-016 command trace duplicates command/scenario {command!r}/{sid!r}")
+        trace_keys.add(key)
+        trace_scenario_ids.add(sid)
+        discovery = str(row.get("DISCOVERY_SOURCE") or "").strip().upper()
+        if discovery not in valid_discovery_sources:
+            errors.append(f"{label}: A-016 {command or '<missing>'} has invalid DISCOVERY_SOURCE")
+        scenario = scenario_by_id.get(sid)
+        if scenario is None:
+            errors.append(f"{label}: A-016 {command or '<missing>'} references unknown SCENARIO_ID {sid or '<missing>'}")
+        elif use_case != str(scenario.get("USE_CASE_ID") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} USE_CASE_ID does not match {sid}")
+        if not str(row.get("HOST_ROLE") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} requires HOST_ROLE")
+        if not _pass(row.get("DIRECT_RESULT")):
+            errors.append(f"{label}: A-016 {command or '<missing>'} DIRECT_RESULT must be PASS")
+        if not str(row.get("DIRECT_EVIDENCE") or "").strip():
+            errors.append(f"{label}: A-016 {command or '<missing>'} requires DIRECT_EVIDENCE")
+        retained = str(row.get("RETAINED_AI_MCP_RESULT") or "").strip().upper()
+        retained_evidence = str(row.get("RETAINED_AI_MCP_EVIDENCE") or "").strip()
+        not_applicable_reason = str(row.get("NOT_APPLICABLE_REASON") or "").strip()
+        if retained == "PASS":
+            if not retained_evidence:
+                errors.append(f"{label}: A-016 {command or '<missing>'} PASS requires RETAINED_AI_MCP_EVIDENCE")
+            if not_applicable_reason:
+                errors.append(f"{label}: A-016 {command or '<missing>'} PASS cannot include NOT_APPLICABLE_REASON")
+        elif retained == "NOT_APPLICABLE_WITH_REASON":
+            if not not_applicable_reason:
+                errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result requires NOT_APPLICABLE_REASON")
+            if retained_evidence:
+                errors.append(f"{label}: A-016 {command or '<missing>'} non-applicable result cannot claim retained AI/MCP evidence")
+            if sid not in FULL_E2E_DIRECT_ONLY_SCENARIOS and scenario is not None and str(scenario.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES":
+                errors.append(f"{label}: A-016 {command or '<missing>'} omits required AI/MCP evidence for {sid}")
+        else:
+            errors.append(f"{label}: A-016 {command or '<missing>'} RETAINED_AI_MCP_RESULT must be PASS or NOT_APPLICABLE_WITH_REASON")
+        if sid in FULL_E2E_DIRECT_ONLY_SCENARIOS and retained != "NOT_APPLICABLE_WITH_REASON":
+            errors.append(f"{label}: A-016 {command or '<missing>'} for {sid} must use NOT_APPLICABLE_WITH_REASON")
+    required_trace_scenarios = {
+        sid for sid, row in scenario_by_id.items()
+        if str(row.get("APPLICABLE") or "").strip().upper() == "YES"
+        and (sid in FULL_E2E_DIRECT_ONLY_SCENARIOS or str(row.get("RETAINED_AI_MCP_REQUIRED") or "").strip().upper() == "YES")
+    }
+    missing_trace_scenarios = sorted(required_trace_scenarios - trace_scenario_ids)
+    if missing_trace_scenarios:
+        errors.append(f"{label}: A-016 command trace missing required scenario mappings: {','.join(missing_trace_scenarios)}")
     findings = _finding_counts(finding_rows)
     errors += _compare_count_map(findings, data.get("finding_counts"), label, "finding_counts")
     if findings["open"] != 0:
@@ -868,9 +1003,9 @@ def validate_cli_feature(data: dict, head: str, repo_root: Path | None = None) -
         errors.append(f"{label}: automated_harness_role must be SUPPLEMENTAL_ONLY")
     for coverage_key in (
         "direct_user_feature_coverage",
-        "ai_assisted_feature_coverage",
+        "retained_ai_mcp_feature_coverage",
         "direct_user_fcs_coverage",
-        "ai_assisted_fcs_coverage",
+        "retained_ai_mcp_fcs_coverage",
     ):
         coverage = _count(data.get(coverage_key))
         if coverage != 100:

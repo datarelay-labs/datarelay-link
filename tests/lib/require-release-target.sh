@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 # Fail closed unless the release-gate target was chosen explicitly and the
 # alias, public hostname, and IP identify that same host.
-# Historical lab addresses and the frp-e2e-server alias are never implicit
-# defaults. The current authorized address is not stored here.
+# The readiness module is the canonical assigned/excluded alias inventory.
+# Keep this shell guard closed-world without duplicating lab addresses here.
+frp_release_target_alias_is_allowed() {
+  local alias="$1"
+  local repo_root
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || return 1
+  python3 - "$repo_root" "$alias" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import e2e_lab_readiness as lab
+alias = sys.argv[2]
+raise SystemExit(0 if alias in lab.ALLOWED_ALIASES and alias not in lab.EXCLUDED_ALIASES else 1)
+PY
+}
 frp_release_target_name_ips() {
   local name="$1"
   if [[ "$name" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -39,20 +51,8 @@ frp_require_release_target() {
     echo "ERROR: set FRP_E2E_SERVER_IP, FRP_E2E_PUBLIC_HOSTNAME, and FRP_E2E_SERVER_ALIAS explicitly" >&2
     return 1
   fi
-  case "$ip" in
-    221.139.249.113|221.139.249.112)
-      echo "ERROR: $ip is a historical lab address and cannot be a release-gate target" >&2
-      return 1
-      ;;
-  esac
-  case "$host" in
-    *221.139.249.113*|*221.139.249.112*)
-      echo "ERROR: $host is a historical lab hostname and cannot be a release-gate target" >&2
-      return 1
-      ;;
-  esac
-  if [[ "$alias" == "frp-e2e-server" ]]; then
-    echo "ERROR: frp-e2e-server is the historical lab alias and cannot be a release-gate target" >&2
+  if ! frp_release_target_alias_is_allowed "$alias"; then
+    echo "ERROR: FRP_E2E_SERVER_ALIAS $alias is not in the assigned E2E host inventory" >&2
     return 1
   fi
   host_ips="$(frp_release_target_name_ips "$host" || true)"

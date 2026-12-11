@@ -227,7 +227,7 @@ class RoleParserRegression(unittest.TestCase):
                 self.assertEqual(after, before)
 
     def test_obsolete_access_test_rejects_execution_and_help(self):
-        for role in ("server", "client", "both"):
+        for role in ("server", "client"):
             for tokens in (
                 ["test", "access"],
                 ["test", "access", "host", "ssh", "192.0.2.1"],
@@ -246,7 +246,7 @@ class RoleParserRegression(unittest.TestCase):
     def test_current_remote_access_test_stays_supported(self):
         tokens = ["test", "remote-access", "source", "office", "destination",
                   "host", "service", "ssh"]
-        for role in ("server", "both"):
+        for role in ("server",):
             self.assertEqual(grammar.match(tokens, role)["status"], "ok")
         self.assertEqual(grammar.match(tokens, "client")["status"], "role")
 
@@ -254,14 +254,12 @@ class RoleParserRegression(unittest.TestCase):
         help_lines = catalog.domain_help("system", "client").splitlines()
         self.assertIn("  show status", help_lines)
         self.assertNotIn("  system status", help_lines)
-        for role in ("server", "both"):
-            self.assertIn("  system status", catalog.domain_help("system", role).splitlines())
+        self.assertIn("  system status", catalog.domain_help("system", "server").splitlines())
 
     def test_diagnostics_completion_matches_role_ownership(self):
         for role, expected in (
             ("client", ["runtime"]),
             ("server", ["control-plane", "runtime", "mcp"]),
-            ("both", ["control-plane", "runtime", "mcp"]),
         ):
             with self.subTest(role=role):
                 choices = grammar.completion_candidates(

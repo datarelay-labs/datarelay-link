@@ -36,6 +36,10 @@ class ServerLocalWorkerTests(unittest.TestCase):
     def run_worker(self, action, **kwargs):
         return worker_dispatch({"action": action, **kwargs})
 
+    def test_path_root_relation_returns_none_for_nonmatching_root(self):
+        self.assertIsNone(executor._relative_to_root(Path("/outside/file"), self.path))
+        self.assertEqual(executor._relative_to_root(self.path / "inside.txt", self.path), Path("inside.txt"))
+
     def test_read_write_delete_regular_file(self):
         path = self.path / "test.txt"
         result = self.run_worker("write_file", path=str(path), content="safe test")

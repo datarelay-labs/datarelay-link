@@ -499,27 +499,31 @@ pass "EXISTING_INACTIVE_UNIT_RESTORED"
 pass "ENABLED_DISABLED_PRESERVED"
 pass "ABSENT_INACTIVE_DOES_NOT_FAIL_STOP"
 
-# Dual-role: client files survive a failed server install rollback.
-DUAL="$WORKDIR/dual"
-mkdir -p "$DUAL/etc/frp" "$DUAL/usr/local/bin" "$DUAL/usr/local/lib/drlink"
-printf '{"schema_version":1,"machine_id":"aabbccddeeff0011"}\n' >"$DUAL/etc/frp/client-state.json"
-printf '#!/bin/true\n' >"$DUAL/usr/local/bin/drlink"
-printf '#!/bin/true\n' >"$DUAL/usr/local/bin/frp-client"
-chmod +x "$DUAL/usr/local/bin/drlink" "$DUAL/usr/local/bin/frp-client"
-printf 'shared\n' >"$DUAL/usr/local/lib/drlink/frp-common.sh"
-seed_absent_units "$WORKDIR/state-dual"
-export FRP_SERVER_TEST_ROOT="$DUAL"
-export FRP_INSTALL_HOOK_START_FAIL=1
+# Conflicting Server/Agent state is rejected before installation or rollback.
+CONFLICT="$WORKDIR/conflict"
+mkdir -p "$CONFLICT/etc/frp" "$CONFLICT/usr/local/bin" "$CONFLICT/usr/local/lib/drlink"
+printf '{"schema_version":1,"machine_id":"aabbccddeeff0011"}\n' >"$CONFLICT/etc/frp/client-state.json"
+printf '#!/bin/true\n' >"$CONFLICT/usr/local/bin/drlink"
+printf '#!/bin/true\n' >"$CONFLICT/usr/local/bin/frp-client"
+chmod +x "$CONFLICT/usr/local/bin/drlink" "$CONFLICT/usr/local/bin/frp-client"
+printf 'shared\n' >"$CONFLICT/usr/local/lib/drlink/frp-common.sh"
+seed_absent_units "$WORKDIR/state-conflict"
+conflict_before="$(find "$CONFLICT" -type f -print0 | sort -z | xargs -0 sha256sum)"
+export FRP_SERVER_TEST_ROOT="$CONFLICT"
 export FRP_INSTALL_TXN_HOOK_SYSTEMCTL="$WORKDIR/mock-systemctl"
-export FRP_MOCK_SYSTEMCTL_STATE="$WORKDIR/state-dual"
-export FRP_MOCK_SYSTEMCTL_LOG="$WORKDIR/sys-dual.log"
-if frp_server_main >"$WORKDIR/dual.out" 2>"$WORKDIR/dual.err"; then
-  fail "dual-role start-fail should not succeed"
+export FRP_MOCK_SYSTEMCTL_STATE="$WORKDIR/state-conflict"
+export FRP_MOCK_SYSTEMCTL_LOG="$WORKDIR/sys-conflict.log"
+if frp_server_main >"$WORKDIR/conflict.out" 2>"$WORKDIR/conflict.err"; then
+  fail "conflicting Server/Agent install should not succeed"
 fi
-unset FRP_INSTALL_HOOK_START_FAIL FRP_INSTALL_TXN_HOOK_SYSTEMCTL
-[[ -f "$DUAL/etc/frp/client-state.json" ]] || fail "rollback removed client state"
-[[ -x "$DUAL/usr/local/bin/drlink" ]] || fail "rollback removed client frpctl"
-pass "DUAL_ROLE_ROLLBACK_PRESERVES_CLIENT"
+unset FRP_INSTALL_TXN_HOOK_SYSTEMCTL
+grep -qi 'conflict\|refusing' "$WORKDIR/conflict.err" || {
+  cat "$WORKDIR/conflict.out" "$WORKDIR/conflict.err" >&2
+  fail "conflicting Server/Agent install did not report preflight refusal"
+}
+conflict_after="$(find "$CONFLICT" -type f -print0 | sort -z | xargs -0 sha256sum)"
+[[ "$conflict_after" == "$conflict_before" ]] || fail "conflicting Server/Agent install mutated the fixture"
+pass "CONFLICTING_ROLE_INSTALL_NO_MUTATION"
 
 # Bash 4.2 (Amazon Linux 2) + set -u rejects empty "${arr[@]}".
 if grep -nE '\$\{apply\[@\]\}' "$ROOT/install-server.sh"; then

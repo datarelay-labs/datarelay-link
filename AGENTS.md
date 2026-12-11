@@ -66,11 +66,12 @@ The selected runtime performs implementation, deterministic testing, and termina
 
 ## Public product and user tests
 
+- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts. Test-only container distro matrices and security fixtures remain test infrastructure and cannot qualify native product behavior.
 - Actual installed `drlink help commands` and the tested HEAD define public CLI truth, then the current CLI Master/reference documents. Do not use an old FRP or other-repository copy as a command oracle.
 - `docs/FULL_USER_E2E_SCENARIOS.md` is the authoritative **116-ID** live user contract. An E2E request starts the independent runnable criteria immediately without a prerequisite FCS, global lab readiness or preliminary code audit.
 - For E2E, do not run separate connection/reachability, SSH host-key, port, ping, or readiness preflight probes. Use the configured SSH settings and start actual scenario actions directly; record errors only from those actions and continue independent work. Preserve normal security enforcement and actual product security test criteria.
 - `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md` is a separate read-only FCS audit. A CLI audit never authorizes product mutation.
-- For **FULL_USER_E2E**, Direct User and AI-assisted User remain distinct actors with authentic first advice and real command/traffic receipts; `docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md` is a backward-compatible filename for the runtime-neutral role protocol. For **CLI_ONLY_E2E** and `FCS_CLI_ONLY`, no AI Adviser or AI mirror is required. Never count a test wrapper or parser as the acting user.
+- For **FULL_USER_E2E**, preserve distinct Direct and actual AI/MCP user evidence only where the canonical scenario requires it; O-013/O-014 are direct CLI/Bundle workflows without an AI configuration adviser or mirror. Follow `docs/FULL_USER_E2E_SCENARIOS.md` and `docs/E2E_EXECUTION_PROCEDURE.md`; for **CLI_ONLY_E2E** and **FCS_CLI_ONLY**, no AI adviser or AI mirror is required. Never count a test wrapper or parser as the acting user.
 - Assigned disposable test hosts already have owner authorization within the recorded scope; do not repeatedly ask for permission. An actual **current** platform/tool denial (including B014 when freshly reproduced) remains binding **for that exact effect** and must not be bypassed. An older historical refusal is not permanent: recheck current authorization and retry only normally with the same tool/target, then record any renewed denial. Continue unaffected scenarios.
 - Keep product security/fail-closed functionality, real negative tests, independent Direct/AI outcomes, exact Source HEAD, true 3,600-second soak and **two complete Full User E2E PASS runs on the same HEAD** before release. Do not turn a BLOCKED/NOT_RUN result into PASS.
 
@@ -85,6 +86,6 @@ The selected runtime performs implementation, deterministic testing, and termina
 - **CLI-only E2E / CLI 단독 E2E:** immediately execute the separate `docs/CLI_ONLY_E2E_SCENARIOS.md` with its original-ID result ledger. Exclude ONLY AI support and MCP; do not require full-lab GO, AI E2E, finished whole CI, or all hosts online before independent eligible public CLI actions. Genuine denied effects stay denied for that operation; continue other host/functional/performance lanes.
 `CLI 기능 시나리오 연계성` → `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`.
 `CLI 전수 감사` → `docs/CLI_EXHAUSTIVE_AUDIT.md`.
-`AI 지원 명령 전수 감사` → `docs/AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`.
+Retained AI/MCP behavior is audited only where applicable by `docs/FULL_USER_E2E_SCENARIOS.md` and `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`; there is no separate external AI configuration-adviser command audit.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.

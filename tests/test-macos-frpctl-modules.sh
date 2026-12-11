@@ -21,6 +21,7 @@ install -m 0644 "$ROOT/lib/frp-doctor-common.sh" "$TMP/prefix/lib/frp-doctor-com
 install -m 0644 "$ROOT/lib/frp-common.sh" "$TMP/prefix/lib/frp-common.sh"
 install -m 0644 "$ROOT/lib/frp-macos.sh" "$TMP/prefix/lib/frp-macos.sh"
 # Grammar lives only in the macOS state lib, matching a real install.
+install -m 0644 "$ROOT/lib/frp_doctor.py" "$TMP/state/lib/frp_doctor.py"
 install -m 0644 "$ROOT/lib/frp_ctl_grammar.py" "$TMP/state/lib/frp_ctl_grammar.py"
 install -m 0644 "$ROOT/lib/frp_cli_catalog.py" "$TMP/state/lib/frp_cli_catalog.py"
 install -m 0644 "$ROOT/lib/frp_cli_final_commands.json" "$TMP/state/lib/frp_cli_final_commands.json"

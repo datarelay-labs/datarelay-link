@@ -45,7 +45,12 @@ for f in \
   "$BASE_DIR/lib/frp_cli_final_commands.json" \
   "$BASE_DIR/lib/drlink_control_db.py" \
   "$BASE_DIR/lib/drlink_control_plane.py" \
+  "$BASE_DIR/lib/drlink_transitions.py" \
+  "$BASE_DIR/lib/drlink_references.py" \
+  "$BASE_DIR/lib/drlink_rule_expiry.py" \
+  "$BASE_DIR/lib/drlink_expiry_relay.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
+  "$BASE_DIR/lib/drlink_service_diagnosis.py" \
   "$BASE_DIR/lib/drlink_mgmt_sync.py" \
   "$BASE_DIR/lib/drlink_runtime_policy.py" \
   "$BASE_DIR/lib/drlink_ai_agent.py" \
@@ -338,6 +343,55 @@ frp_nginx_bin() {
   command -v nginx 2>/dev/null || true
 }
 
+frp_nginx_stream_module_path() {
+  local candidate
+  for candidate in "${DRLINK_NGINX_STREAM_MODULE:-}" \
+    /usr/lib/nginx/modules/ngx_stream_module.so \
+    /usr/lib64/nginx/modules/ngx_stream_module.so \
+    /usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    printf '%s' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+frp_ensure_nginx_stream_module() {
+  local module
+  if ! python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    cfg = {}
+raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True else 1)
+PY
+  then
+    return 0
+  fi
+  module="$(frp_nginx_stream_module_path || true)"
+  [[ -n "$module" ]] && return 0
+  if frp_server_test_mode; then
+    return 0
+  fi
+  if [[ -z "${PACKAGE_MANAGER:-}" ]]; then
+    frp_detect_package_manager
+  fi
+  case "${PACKAGE_MANAGER:-}" in
+    apt) install_dependencies_apt libnginx-mod-stream ;;
+    dnf) install_dependencies_dnf nginx-mod-stream ;;
+    yum) install_dependencies_yum nginx-mod-stream ;;
+    *)
+      echo "ERROR: nginx stream module is required for shared-443 Remote Service hostnames" >&2
+      return 1
+      ;;
+  esac
+  if ! frp_nginx_stream_module_path >/dev/null; then
+    echo "ERROR: nginx stream module package installed without a compatible module" >&2
+    return 1
+  fi
+}
+
 frp_nginx_ownership_path() {
   frp_server_fs /var/lib/drlink/nginx-ownership
 }
@@ -556,6 +610,7 @@ frp_ensure_nginx() {
   bin="$(frp_nginx_bin)"
   if [[ -n "$bin" && -x "$bin" ]]; then
     FRP_NGINX_BIN="$bin"
+    frp_ensure_nginx_stream_module
     return 0
   fi
   if frp_server_test_mode; then
@@ -586,6 +641,7 @@ frp_ensure_nginx() {
     return 1
   fi
   FRP_NGINX_BIN="$bin"
+  frp_ensure_nginx_stream_module
 }
 
 frp_valid_public_host() {
@@ -1636,6 +1692,7 @@ PY
     --pid-path "${run_dir}/frontend/nginx.pid" \
     --error-log stderr \
     --temp-root "$temp_root" \
+    --service-routes-root "$(frp_server_fs /)" \
     ${mcp_host:+--mcp-tls-hostname "$mcp_host"} \
     ${mcp_cert:+--mcp-tls-cert "$mcp_cert"} \
     ${mcp_key:+--mcp-tls-key "$mcp_key"} \
@@ -1712,13 +1769,15 @@ frp_server_restore_frps_backup() {
 }
 
 frp_server_lock_path() {
-  frp_server_fs /var/lib/drlink/server-lifecycle.lock
+  frp_host_role_lock_path
 }
 
 frp_acquire_server_lock() {
   local lock pid
   # Fixture installs run sequentially in one shell; skip host flock there.
-  if frp_server_test_mode; then
+  # A test that supplies an explicit temporary shared-role lock exercises the
+  # same cross-process exclusion as a native install without touching /run.
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
@@ -1737,12 +1796,13 @@ frp_acquire_server_lock() {
     chmod 600 "$lock" 2>/dev/null || true
     return 0
   fi
-  # Stale mkdir lock from a dead PID must not block forever.
+  # A PID check followed by recursive deletion is racy: another lifecycle
+  # process can replace the directory between the check and removal. Fail
+  # closed and require operator review of any existing portable lock.
   if [[ -d "${lock}.dir" ]]; then
     pid="$(cat "${lock}.dir/pid" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-      rm -rf "${lock}.dir"
-    fi
+    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+    return 1
   fi
   if ! mkdir "${lock}.dir" 2>/dev/null; then
     echo "ERROR: another server install or lifecycle operation is already running." >&2
@@ -1754,7 +1814,7 @@ frp_acquire_server_lock() {
 
 frp_release_server_lock() {
   local lock
-  if frp_server_test_mode; then
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
@@ -1764,7 +1824,13 @@ frp_release_server_lock() {
     unset FRP_SERVER_LOCK_FD
     rm -f "${lock}.pid"
   fi
-  rm -rf "${lock}.dir"
+  if [[ -d "${lock}.dir" ]]; then
+    local dir_owner
+    dir_owner="$(cat "${lock}.dir/pid" 2>/dev/null || true)"
+    if [[ "$dir_owner" == "$$" ]]; then
+      rm -rf "${lock}.dir"
+    fi
+  fi
 }
 
 frp_server_lock_return_trap() {
@@ -2507,8 +2573,13 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
-  # Identity migration for upgrades from pre-rename legacy product installs.
-  frp_migrate_legacy_product_paths || return 1
+  # Enforce the host's single product role before locking or any installer
+  # state change. Recheck under the shared role lock to close the race with an
+  # Agent installer that may complete between this read and lock acquisition.
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
 
   # Server install/reinstall owns the server transaction marker only.
   FRP_TXN_ROLE=server
@@ -2517,6 +2588,13 @@ frp_server_main() {
     return 1
   fi
   trap 'frp_server_lock_return_trap' RETURN
+
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
+  # Identity migration for upgrades from pre-rename legacy product installs.
+  frp_migrate_legacy_product_paths || return 1
 
   frp_server_prepare_host
 

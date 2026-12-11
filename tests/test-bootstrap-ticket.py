@@ -3,15 +3,18 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import re
 import subprocess
 import os
+import stat
 import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1317,8 +1320,339 @@ def test_wrap_without_optional_cryptography():
         env.cleanup()
 
 
+def test_unreadable_configured_wrap_token_fails_closed():
+    """A configured but unreadable token must not silently switch key material."""
+    with tempfile.TemporaryDirectory(prefix='drlink-wrap-token-unreadable-') as tmp:
+        root = Path(tmp)
+        token = root / 'server_token'
+        token.write_text('configured-secret\n', encoding='utf-8')
+        bootstrap = root / 'bootstrap'
+        bootstrap.mkdir()
+        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
+        read_text = Path.read_text
+
+        def deny_configured_token(path, *args, **kwargs):
+            if path == token:
+                raise PermissionError('fixture token read denial')
+            return read_text(path, *args, **kwargs)
+
+        Path.read_text = deny_configured_token
+        try:
+            try:
+                MOD.bootstrap_wrap_secret({'token_file': str(token)}, bootstrap, create=True)
+            except PermissionError:
+                pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED')
+            else:
+                fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED', 'secret fallback was silently selected')
+                return
+        finally:
+            Path.read_text = read_text
+        if key_path.exists():
+            fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY', str(key_path))
+            return
+        pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY')
+
+
+def test_secret_directory_mode_failure_blocks_use():
+    with tempfile.TemporaryDirectory() as tmp:
+        original_fchmod = os.fchmod
+        for name in ('bootstrap', 'enrollments'):
+            target = Path(tmp) / name
+
+            def fail_target_fchmod(fd, mode):
+                raise PermissionError('injected private-directory chmod failure')
+
+            os.fchmod = fail_target_fchmod
+            try:
+                try:
+                    MOD.ensure_secret_dir(target, 0o700)
+                except PermissionError:
+                    pass_('SECRET_DIRECTORY_CHMOD_FAILURE_BLOCKS_' + name.upper())
+                else:
+                    fail('secret directory accepted without private mode', name)
+            finally:
+                os.fchmod = original_fchmod
+
+
+def test_allocator_startup_enforces_private_enrollment_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        enrollments = root / 'enrollments'
+        enrollments.mkdir(mode=0o755)
+        os.chmod(enrollments, 0o755)
+        registry = root / 'registry.json'
+        token = root / 'server_token'
+        token.write_text('fixture-token\n', encoding='utf-8')
+        cfg_path = root / 'config.json'
+        cfg = {
+            'registry_file': str(registry),
+            'enrollments_dir': str(enrollments),
+            'bootstrap_dir': str(root / 'bootstrap'),
+            'token_file': str(token),
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        MOD.atomic_write_json(registry, MOD.empty_registry())
+        original_chmod = os.chmod
+        os.chmod = lambda *_args, **_kwargs: None
+        try:
+            allocator = MOD.Allocator(str(cfg_path))
+            actual = stat.S_IMODE(enrollments.stat().st_mode)
+            if actual != 0o700:
+                fail('allocator startup left enrollment directory insufficiently private', oct(actual))
+                return
+            pass_('ALLOCATOR_STARTUP_ENFORCES_PRIVATE_ENROLLMENT_DIRECTORY')
+        finally:
+            os.chmod = original_chmod
+
+
+def test_retention_cleanup_failure_is_logged_without_changing_best_effort_result():
+    original_cleanup = MOD.ELC.maybe_run_retention_cleanup
+
+    def fail_cleanup(*_args, **_kwargs):
+        raise PermissionError('fixture includes no user data')
+
+    MOD.ELC.maybe_run_retention_cleanup = fail_cleanup
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            result = MOD.cleanup_expired_bootstrap_tickets(
+                '/unused/bootstrap', cfg={'enrollments_dir': '/unused/enrollments'}, force=True
+            )
+    finally:
+        MOD.ELC.maybe_run_retention_cleanup = original_cleanup
+    if result is not None:
+        fail('retention cleanup failure changed best-effort result', repr(result))
+        return
+    if 'allocator enrollment retention cleanup failed (PermissionError)' not in output.getvalue():
+        fail('retention cleanup failure was not observable', output.getvalue())
+        return
+    if 'fixture includes no user data' in output.getvalue():
+        fail('retention cleanup logged raw exception text')
+        return
+    pass_('RETENTION_CLEANUP_FAILURE_LOGGED_WITHOUT_RECORD_DETAILS')
+
+
+def test_ticket_completion_read_failure_log_excludes_path_and_raw_error():
+    env = Env()
+    original_load_json = MOD.load_json
+    output = io.StringIO()
+
+    def fail_ticket_read(path, *args, **kwargs):
+        if Path(path).parent == env.allocator.bootstrap_dir:
+            raise PermissionError('fixture sensitive path ' + str(path))
+        return original_load_json(path, *args, **kwargs)
+
+    try:
+        _ticket, _enrollment, record = env.issue()
+        MOD.load_json = fail_ticket_read
+        with redirect_stdout(output):
+            completed = env.allocator.complete_bootstrap_for_enrollment(
+                record['enrollment_id'], 'fixture-machine'
+            )
+        if completed:
+            fail('ticket completion accepted unreadable ticket state')
+            return
+        message = output.getvalue()
+        if 'PermissionError' not in message or 'fixture sensitive path' in message:
+            fail('ticket completion log was not sanitized', message)
+            return
+        pass_('TICKET_COMPLETION_READ_FAILURE_LOG_SANITIZED')
+    finally:
+        MOD.load_json = original_load_json
+        env.cleanup()
+
+
+def test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key():
+    with tempfile.TemporaryDirectory() as tmp:
+        bootstrap = Path(tmp) / 'bootstrap'
+        original_write = os.write
+        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
+        calls = 0
+
+        def short_write(fd, data):
+            return original_write(fd, data[:1])
+
+        os.write = short_write
+        try:
+            secret = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
+            stored = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=False)
+            if stored != secret or len(stored) != 64:
+                fail('wrap key short write was not completed', 'stored key did not match generated key')
+                return
+            pass_('WRAP_KEY_SHORT_WRITE_COMPLETED')
+        finally:
+            os.write = original_write
+        key_path.unlink()
+
+        def fail_after_partial(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_write(fd, data[:1])
+            raise OSError('fixture wrap-key write failure')
+
+        os.write = fail_after_partial
+        try:
+            try:
+                MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
+            except OSError:
+                if key_path.exists():
+                    fail('partial wrap key remained after write failure')
+                    return
+                pass_('WRAP_KEY_WRITE_FAILURE_REMOVES_PARTIAL_KEY')
+            else:
+                fail('wrap key write failure was not propagated')
+                return
+        finally:
+            os.write = original_write
+
+
+def test_secret_directory_symlink_is_rejected_without_changing_target():
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / 'outside'
+        target.mkdir()
+        os.chmod(target, 0o755)
+        alias = Path(tmp) / 'bootstrap'
+        alias.symlink_to(target, target_is_directory=True)
+        try:
+            MOD.ensure_secret_dir(alias, 0o700)
+        except OSError:
+            if stat.S_IMODE(target.stat().st_mode) != 0o755:
+                fail('secret directory symlink changed target permissions')
+                return
+            pass_('SECRET_DIRECTORY_SYMLINK_REJECTED_WITHOUT_TARGET_CHANGE')
+        else:
+            fail('secret directory symlink was accepted')
+
+
+def test_ticket_persistence_reports_incomplete_compensation():
+    env = Env()
+    original_atomic_write = MOD.atomic_write_json
+    original_unlink = Path.unlink
+    writes = 0
+
+    def fail_after_ticket_write(path, data, mode=0o600, *, compact=False):
+        nonlocal writes
+        writes += 1
+        result = original_atomic_write(path, data, mode=mode, compact=compact)
+        if writes == 2:
+            raise OSError('injected failure after ticket record write')
+        return result
+
+    def fail_enrollment_unlink(path, *args, **kwargs):
+        if path.parent == env.enrollments and path.suffix == '.json':
+            raise PermissionError('injected enrollment rollback failure')
+        return original_unlink(path, *args, **kwargs)
+
+    MOD.atomic_write_json = fail_after_ticket_write
+    Path.unlink = fail_enrollment_unlink
+    try:
+        try:
+            env.allocator.issue_bootstrap_ticket(env.ssh_services(), 600)
+        except Exception as exc:
+            if 'ROLLBACK_INCOMPLETE' not in str(exc) or 'PermissionError' not in str(exc):
+                fail('incomplete ticket rollback was hidden', str(exc))
+                return
+            leftovers = list(env.enrollments.glob('*.json'))
+            if len(leftovers) != 1:
+                fail('unexpected enrollment residue after injected rollback failure', str(leftovers))
+                return
+            pass_('TICKET_PERSISTENCE_REPORTS_INCOMPLETE_COMPENSATION')
+        else:
+            fail('ticket persistence failure was not reported')
+    finally:
+        MOD.atomic_write_json = original_atomic_write
+        Path.unlink = original_unlink
+        for path in env.enrollments.glob('*.json'):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        env.cleanup()
+
+
+def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
+    env = Env()
+    original_fchmod = os.fchmod
+    chmod_calls = 0
+
+    def fail_enrollment_fchmod(fd, mode):
+        nonlocal chmod_calls
+        chmod_calls += 1
+        if chmod_calls == 2:
+            raise PermissionError('injected batch enrollment chmod failure')
+        return original_fchmod(fd, mode)
+
+    os.fchmod = fail_enrollment_fchmod
+    try:
+        try:
+            MOD.issue_bootstrap_ticket_batch(
+                env.enrollments,
+                env.allocator.bootstrap_dir,
+                [{'services': env.ssh_services()}],
+                600,
+                cfg=json.loads(env.cfg.read_text(encoding='utf-8')),
+                entry_platform='linux',
+            )
+        except PermissionError:
+            if list(env.enrollments.glob('*.json')) or list(env.allocator.bootstrap_dir.glob('*.json')):
+                fail('batch issuance left credentials after mode failure')
+                return
+            pass_('BATCH_TICKET_ISSUE_BLOCKS_INSECURE_ENROLLMENT_DIRECTORY')
+        else:
+            fail('batch issuance accepted insecure enrollment directory')
+    finally:
+        os.fchmod = original_fchmod
+        env.cleanup()
+
+
+def test_batch_ticket_issue_blocks_insecure_handle_index_directory():
+    env = Env()
+    original_fchmod = os.fchmod
+    chmod_calls = 0
+
+    def fail_handle_index_fchmod(fd, mode):
+        nonlocal chmod_calls
+        chmod_calls += 1
+        if chmod_calls == 3:
+            raise PermissionError('injected handle-index chmod failure')
+        return original_fchmod(fd, mode)
+
+    os.fchmod = fail_handle_index_fchmod
+    try:
+        try:
+            MOD.issue_bootstrap_ticket_batch(
+                env.enrollments,
+                env.allocator.bootstrap_dir,
+                [{'services': env.ssh_services()}],
+                600,
+                cfg=json.loads(env.cfg.read_text(encoding='utf-8')),
+            )
+        except PermissionError:
+            leftovers = list(env.enrollments.glob('*.json')) + list(env.allocator.bootstrap_dir.rglob('*.json'))
+            if leftovers:
+                fail('batch issuance left credential/index files after mode failure', str(leftovers))
+                return
+            pass_('BATCH_TICKET_ISSUE_BLOCKS_INSECURE_HANDLE_INDEX_DIRECTORY')
+        else:
+            fail('batch issuance accepted insecure handle-index directory')
+    finally:
+        os.fchmod = original_fchmod
+        env.cleanup()
+
+
 def main():
     test_issue_hashed_and_entropy()
+    test_unreadable_configured_wrap_token_fails_closed()
+    test_secret_directory_mode_failure_blocks_use()
+    test_allocator_startup_enforces_private_enrollment_directory()
+    test_retention_cleanup_failure_is_logged_without_changing_best_effort_result()
+    test_ticket_completion_read_failure_log_excludes_path_and_raw_error()
+    test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key()
+    test_secret_directory_symlink_is_rejected_without_changing_target()
+    test_ticket_persistence_reports_incomplete_compensation()
+    test_batch_ticket_issue_blocks_insecure_enrollment_directory()
+    test_batch_ticket_issue_blocks_insecure_handle_index_directory()
     test_wrap_without_optional_cryptography()
     test_obsolete_unwrapped_ticket_is_rejected()
     test_compact_collision_does_not_overwrite()

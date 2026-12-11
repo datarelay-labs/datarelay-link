@@ -10,12 +10,14 @@ Use BoundedThreadingMixIn (or wrap process_request) so the limit is real.
 from __future__ import annotations
 
 import contextlib
+import logging
 import socket
 import threading
 from typing import Iterator, Optional
 
 # The server whose worker thread is running this request (None outside one).
 _current = threading.local()
+_LOG = logging.getLogger(__name__)
 
 # Held requests (long-poll claims) that wait without a request slot are capped
 # separately; above the cap the caller must answer immediately instead.
@@ -70,20 +72,24 @@ class BoundedThreadingMixIn:
         # tighten this further (e.g. short TLS handshake deadline).
         try:
             request.settimeout(float(self.request_timeout))
-        except (OSError, AttributeError):
-            pass
+        except (OSError, AttributeError) as exc:
+            _LOG.warning("bounded server idle timeout setup failed (%s); request will be closed",
+                         type(exc).__name__)
+            try:
+                request.close()
+            except OSError as close_exc:
+                _LOG.warning("bounded server close after timeout setup failure also failed (%s)",
+                             type(close_exc).__name__)
+            return
         acquired = self._slot_sem.acquire(blocking=False)
         if not acquired:
             try:
                 cb = getattr(self, "reject_callback", None)
                 if callable(cb):
                     cb(request, client_address)
-            except Exception:
-                pass
-            try:
-                request.close()
-            except OSError:
-                pass
+            except Exception as exc:
+                _LOG.warning("bounded server reject callback failed (%s)", type(exc).__name__)
+            close_quietly(request)
             return
 
         def run():
@@ -105,13 +111,13 @@ class BoundedThreadingMixIn:
                     finally:
                         try:
                             self.shutdown_request(sock)
-                        except Exception:
-                            pass
+                        except OSError as exc:
+                            _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
                 else:
                     try:
                         self.shutdown_request(sock)
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
             finally:
                 _current.server = None
                 self._slot_sem.release()
@@ -125,8 +131,9 @@ class BoundedThreadingMixIn:
             # the slot back here or capacity shrinks permanently.
             try:
                 self._slot_sem.release()
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOG.warning("bounded server request slot release failed (%s)",
+                             type(exc).__name__)
             close_quietly(request)
             return
 
@@ -165,5 +172,5 @@ def close_quietly(sock: Optional[socket.socket]) -> None:
         return
     try:
         sock.close()
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOG.warning("bounded server socket close failed (%s)", type(exc).__name__)

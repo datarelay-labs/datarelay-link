@@ -2,7 +2,7 @@
 
 > **Status:** Living roadmap aligned to the v2.4.0 Control Plane / Policy / MCP architecture
 > **Product Master:** `PRODUCT_MASTER.md`
-> **Public model:** `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public model:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Roadmap principle
 
@@ -26,7 +26,7 @@ runtime generation
 backup / migration
 canonical CLI nouns
 ConfigurationBundle + shared Change Plan
-AI-generated canonical CLI / copy-paste bundle workflow
+canonical CLI and ConfigurationBundle workflows; retained Native MCP behavior is separately scoped
 bounded Zero-Touch issuance (max 10/request and active unused)
 short-only Zero-Touch launcher (ZT-P0-CONTRACT-20261026, owner revision 2026-11-24)
 ```
@@ -418,7 +418,9 @@ No stale test is allowed to redefine the approved architecture.
 
 **Status:** Required before v2.4.0 stable.
 
-Implement one shared Change Plan path for direct CLI, AI-generated commands, and declarative ConfigurationBundle input.
+Implement one shared Change Plan path for direct CLI and declarative ConfigurationBundle input.
+
+Generic external tools may help users formulate valid CLI or Bundle input; this is not a separate product adviser or export workflow. Retained Native MCP behavior remains separately scoped.
 
 Required closure:
 
@@ -431,7 +433,7 @@ revision conflict protection
 policy-impact confirmation
 redacted export
 secret exclusion
-AI copy/paste real CLI E2E
+Direct CLI and ConfigurationBundle real-user E2E; retained Native MCP user evidence where applicable
 CLIENT_ACTION_REQUIRED boundary
 Zero-Touch enrollment plans separate from ticket issuance
 max 10 tickets per issuance request
@@ -576,6 +578,38 @@ signed policy/export packages
 
 These additions should reuse, not replace, the v2.4 identity/Object/policy/database foundation.
 
+### Owner-approved CLI usability improvements (2026-12-01) — UX-02, UX-03, UX-06 only
+
+**Status:** IMPLEMENTED on feature branch `feat/cli-ux-02-03-06-20261201` (draft PR, not merged); focused regressions green. Surface Reconciliation, Full User E2E and exact-HEAD CI remain NOT_RUN until executed on the exact candidate. P0 and P1 below order this improvement workstream, not an automatic change to the frozen v2.4 release scope. Claude is the owner-requested implementer for this workstream. Reconcile active lanes and existing implementations first; do not duplicate or disrupt them. Implement only demonstrated gaps. No P2 expansion.
+
+**Mandatory simplicity contract:** Keep existing action-first verbs/resources, Server/Agent ownership, CLI menus, object/group model and shared Change Plan / policy engine. No new top-level commands, duplicate wizards, additional menu trees, parallel engines, mandatory parameters, or automatic authorization expansion. Existing commands, defaults, scripts and automation remain compatible. Common tasks must require no extra mandatory steps compared with the baseline; advanced controls stay optional/contextual. Use current installed help/catalog/grammar and CLI Master as the baseline; measure before/after user journeys (steps, prompts, required inputs, errors) rather than adding features for their own sake. Keep help, Tab, ?, Wizard, one-shot, ConfigurationBundle and applicable existing UI surfaces aligned. No separate new Web UI, VPN, DNS/SSH gateway, or unrelated feature.
+
+- [x] **UX-02 (P0) — purpose-oriented existing Wizard.** Starting from existing menus/named set flows, complete publishing a Remote Service, allowing Internet Access, or authorizing AI Access without forcing separate Object-menu visits for routine cases. Reuse exact matching objects; offer inline creation when needed, never silently pick ambiguous or broader objects. Preserve Agent-owned Remote Service mutation and Server-owned policies. Use existing reviewed Change Plan and context-local atomicity; do not claim distributed atomicity or silently create access grants. Preserve current defaults, cancellation and rollback. Acceptance: a new operator can complete each routine task using existing discovery/help, with no new mandatory prompt, duplicate object or unauthorized change; existing one-shot forms and advanced object management still work.
+- [x] **UX-03 (P0) — service-level diagnostics.** Extend existing status/detail and system diagnostics flows; select an existing host/service or policy context rather than creating a diagnostic command family. Report a concise status, first actionable failing stage and next action; additional evidence only on demand. Remote Access: endpoint, policy for the specified source, reservation, tunnel/Agent, target reachability. Internet Access: proxy, source/destination policy, DNS and upstream connection. AI Access: endpoint/TLS, verified identity, effective permission, executor readiness. Use existing read-only diagnostic mechanisms and safe probes; never execute an arbitrary command or change policy as a diagnostic. Distinguish configured, observed and externally unverified states; show NOT TESTED where evidence is absent. Acceptance: injected failures are localized accurately; healthy checks do not claim external connectivity without actual evidence; existing system diagnostics remain valid.
+- [x] **UX-06 (P1) — optional expiry of existing WHITELIST allow Rules.** Remote, Internet and AI Access use one optional Rule property, not a new Temporary Access resource/menu/service. New Rules default to permanent; an existing Rule edit that omits expiry preserves it. Keep the normal guided flow unchanged for permanent Rules; expose expiry as an optional field in the existing review/edit path, showing remaining time and absolute expiry when set. Proposed single additive one-shot field: `expires 24h` (duration), `expires <RFC3339 timestamp with offset>` (absolute), `expires never` (explicit clear); same semantics in ConfigurationBundle. Validate against existing grammar before finalizing the field; no aliases or additional commands. Persist UTC absolute expiry, preserve on restart, upgrade, backup/restore and export/import; relative duration resolves once at committed mutation, not on replay/preview/restart. Existing rows migrate as permanent. Disabled/expired states must be distinguished, and expired Rules retained for inspection and audit; explicit reviewed extension may reactivate an enabled expired Rule. Expiry is evaluated at runtime for each new authorization (including queued AI jobs before execution), not dependent on a cleanup timer; cached authorization cannot outlive expiry. Audit creation/change/expiry observation without per-request log flooding. Initial scope: WHITELIST allow only, no timed BLACKLIST, no automatic policy disable/delete or fallback to Remote Access no-policy ALLOW when last Rule expires. Other valid grants remain effective. Fail closed for invalid time/state; test clock changes and stale generations. **Admission-only expiry:** new connections/requests/jobs denied at expiry unless separately allowed; already admitted TCP/CONNECT sessions and executing jobs are not guaranteed to terminate, and the Wizard/help must state this clearly. Hard session cutoff is not included; do not present expiry as a hard disconnect. Acceptance: permanent compatibility, omission/clear/extend, absolute-time roundtrip, overlapping grants, last-rule expiry, disabled/expired distinction, restart/upgrade/restore, cache-boundary and real negative authorization evidence across the three planes.
+
+**Implementation record (2026-12-01):** UX-02 (existing Wizard reuses exact objects and creates inline), UX-03 (`show remote-service` / `show internet-access` / `show ai-access` diagnosis, `NOT TESTED` without evidence) and UX-06 (`expires` one-shot field, ConfigurationBundle `expires`, Wizard review and `show` display, admission-only disclosure, per-plane evaluation, queued AI job re-check at claim, deduplicated expiry-observation audit) are implemented without a new command, menu or resource. Still NOT_RUN: Surface Reconciliation, Full User E2E on the exact candidate, exact-HEAD CI, and a real-network negative authorization run (the three planes are covered by in-process authorization tests only). Not included by design: hard session/job cutoff and timed BLACKLIST.
+
+**Real-environment verification (2026-12-01, installed Server + Agent, candidate 3cf561da; CI wiring fix 183beb50):** F1a and F1b are resolved without widening the egress DB permission: the first lapsed-Rule denial writes exactly one `rule-expiry-observed` audit event for Remote (real Agent destination) and Internet (egress relays through the drlink-access private socket; a regression found while verifying — egress could not import `drlink_expiry_relay` from the non-listable lib dir and failed Internet Access closed — is fixed and covered by `tests/test-egress-runtime-no-list-permission.py`). Executed on the real product: Remote allow ×2 / lapsed deny ×3 / one audit event; Internet allow / out-of-rule deny / expiry (`EXPIRED`) with one audit event; upgrade state preservation (f92d774b and c97f35eb → candidates); Server reboot continuity (state, Rules, audit, relay socket recreated, Agent reconnect); Zero-Touch enrollment through the guided TTY flow (ticket issued, one-time command never recorded; the earlier stall was a test-driver error, not a product defect); UX-03 `show remote-service` on the real Agent — baseline HEALTHY, target stopped (status stays HEALTHY and reports `Target reachability = NOT TESTED`, by design), Agent tunnel stopped (`DEGRADED`, first failing stage `Tunnel/Agent`, next action), disabled, restored; U-002/U-005 HTTP, HTTPS, Custom TCP and Fixed TCP allow plus deny after Rule removal, Fixed endpoint unchanged across Agent restart; AI Access real MCP bridge allow (audited) and deny (`NO_COMPLETE_EXECUTION_GRANT`, audited). NOT_RUN/BLOCKED: AI Access new-identity provisioning and Rule expiry through the real bridge (OAuth user consent), Termius GUI (user), and the remaining Full User E2E IDs that need two independently assigned Servers, persona receipts and clean-room gates. Details: Issue #45 `[Claude]` comment and the validation ledger.
+
+**Server-managed Remote Service verification (2026-12-03, Server + Linux Agent, candidate 27198375; PR #337, Issue #45):** a real-traffic check found that queueing and acknowledging a Managed Host Remote Service request advanced the config revision without advancing the runtime generation, so live user traffic failed closed with `GENERATION_MISMATCH` after every request; both mutations now recompile the runtime in the same commit (regression `tests/test-runtime-generation-atomicity.py`), and `drlink_v24.py` is now an allocator runtime helper so an upgrade restarts the long-running allocator when it changes (`tests/test-core-correctness-lifecycle.sh`). Executed on the real product: Server-initiated add, edit, disable, enable and delete of an Agent-owned Remote Service with HTTP/HTTPS/TCP/SSH traffic probes after each step, other services and public ports unchanged, a re-created service regains its previous public port, offline queue stays `PENDING` and the reconnecting Agent reports `CONFLICT` for a diverged local edit, and a duplicate destination+Service Object request fails closed with no change. A duplicate destination+Service Object is now rejected at queue time by the Server CLI with the existing Remote Service name and the `unset managed-host <HOST> remote-service <NAME>` resolution (no request is created), and `show managed-host <HOST> remote-services` adds a one-line cause and resolution under each `FAILED` request (`APPLY_FAILED`, `CONFLICT`, `INTERRUPTED`) instead of only the reason code (`tests/test-v24-remote-service-distributed-atomicity.py`). Also executed on the real product with the upgraded candidate: the allocator restarted automatically during the upgrade (PID changed, no manual step), and the Server CLI wizard create (Apply), edit (Before/After review, disable) and cancel (Ctrl-C and Cancel menu) with real traffic after each step. NOT_RUN: macOS real host, Full E2E (owner feedback pending).
+
+### Owner feedback — central Remote Service management (2026-12-03)
+
+- [ ] **Server managed-host Remote Service lifecycle.** Extend existing host
+  selection with remote-service Tab completion, reviewed wizard, one-shot
+  create/edit/enable/disable and confirmed deletion. Use the authenticated
+  Agent lifecycle exchange; preserve Agent ownership, endpoint reservation and
+  access policy. Queue and acknowledge typed requests, reject stale definitions,
+  prevent replay, and display pending/failed separately from runtime health.
+  The Python lifecycle worker (Linux/macOS) and the PowerShell lifecycle worker
+  (Windows) both apply the typed requests; exact-candidate CI and native
+  Server/Agent traffic acceptance remain required before claiming complete
+  cross-platform delivery. User acceptance precedes
+  Full User E2E.
+
+**Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:
@@ -619,9 +653,12 @@ Reason:
 Narrowing systemd User=/CapabilityBoundingSet= for drlink-access,
 drlink-client (frpc), drlink-server (frps), and the allocator requires
 platform-specific installer compatibility validation (Amazon Linux 2 and
-older systemd) plus dual-role file ownership audits. Shipping that during
-v2.4.0 qualification risks installer/runtime instability for the 1–50 client
-target without changing the product contract.
+older systemd). Shipping that during v2.4.0 qualification risks
+installer/runtime instability for the 1–50 client target without changing the
+product contract.
+
+The former dual-role file-ownership audit is out of current scope because
+supported installations use one role per host.
 
 Post-v2.4 follow-up:
 
@@ -677,3 +714,41 @@ weaken any global E2E/security/release requirement, or authorize release.
 PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
 authorization and global gates. Real-user E2E and release qualification are
 deferred.
+
+## Independent full audit — integrated defect list and fix priority (2026-12-03, Issue #45, audited HEAD `caed4587`)
+
+Claude and ChatGPT audited the same HEAD independently; the merged result is
+IA-01…IA-22 in Issue #45 (comment 7366748139) and on dev-drlink
+`/home/aella/audit/AUDIT-INTEGRATED-20261203-caed4587.md`. This entry records
+priorities only. It does not convert any NOT_RUN item to PASS, lower the MCP
+mixed-load p95 ceiling (500 ms preferred / 550 ms max), exclude any test, or
+authorize merge, deployment or release. The full audit is not complete; the
+UNVERIFIED list in the report remains open.
+
+- [ ] **P0 — AI Access claim-time re-evaluation (IA-01/02/03).** A queued AI job
+  must be re-authorized against current Rules, identity and path operand when it
+  is claimed; temporary-Rule expiry must not be masked by an unrelated permanent
+  Rule; an empty stored `expires_at` must fail closed.
+- [ ] **P0 — Restore and pending-intent integrity (IA-05, IA-04).** Restore must
+  reconcile Server-managed Remote Service requests the way it reconciles AI jobs,
+  and a pending request must protect the Service Object it references.
+- [ ] **P1 — Remote Service request lifecycle (IA-08, IA-06, IA-07, IA-09, IA-10, IA-12).**
+  Cancel/withdraw/expire for PENDING, consistent state after transient catalog
+  failure, rollback that accounts for queued requests, duplicate destination
+  rejection, accurate INTERRUPTED reporting, status/retention without silent loss.
+- [ ] **P2 — Management response MAC and upgrade restart coverage (IA-14, IA-15, IA-18),
+  central wizard create/edit (IA-13).**
+- IA-19 (MCP mixed-load p95) is withdrawn as a defect. The audit first ran the
+  gate without `SCALE_AGENT_PROCS=8 SCALE_SERVER_PROCS=2 SCALE_BRIDGE_PROCS=8`
+  (one process, one GIL: ~2.5 s, the harness-configuration failure recorded
+  above). With the documented topology the shared-plane gate passes (p95 436 ms,
+  90/90 jobs, 20/20 acks, 21 audit IDs, 0 forbidden connects). Targets and tests
+  are unchanged. Open LOW observation: the standalone single-host worst case
+  measured 507 ms once against its retained 500 ms assertion (unregistered
+  characterization); repeat it before any decision, and consider a runner
+  default or warning for the topology variables.
+- [ ] **P3 — IA-11, IA-16, IA-17, IA-20, IA-21, IA-22** (messages, insecure-TLS env
+  guard, constant-time token compare, apple-silicon gating, expiry-relay failure
+  handling, documentation consistency).
+- Recorded design decision, not a defect: the fixed Zero-Touch entry uses
+  `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.

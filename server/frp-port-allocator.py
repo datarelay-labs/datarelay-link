@@ -177,6 +177,14 @@ def _open_control_plane(cfg):
         return None
 
 
+def _close_control_plane(plane, context):
+    """Close a request-owned plane without hiding cleanup failures in logs."""
+    try:
+        plane.close()
+    except Exception as exc:
+        print('allocator control-plane close failed during %s: %s' % (context, exc), flush=True)
+
+
 def enrollment_service_projection(existing_services, requested):
     """Match a client's promoted proxy keys back to its enrollment Service IDs.
 
@@ -237,10 +245,7 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
     except Exception as exc:
         print('allocator control-plane sync failed: %s' % exc, flush=True)
     finally:
-        try:
-            plane.close()
-        except Exception:
-            pass
+        _close_control_plane(plane, 'enrollment sync')
 
 
 def _load_machine_id():
@@ -621,11 +626,23 @@ def hmac_hex(secret, message):
     return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
-def unlink_quiet(path):
-    try:
-        Path(path).unlink()
-    except OSError:
-        pass
+def rollback_paths_or_raise(paths, cause):
+    failures = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(type(exc).__name__)
+    if failures:
+        kinds = ','.join(sorted(set(failures)))
+        raise RuntimeError(
+            'BOOTSTRAP_TICKET_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+            (type(cause).__name__, kinds)
+        ) from None
 
 
 def hash_bootstrap_secret(secret):
@@ -837,7 +854,7 @@ def bootstrap_wrap_matches_record(raw_ticket, record):
 def _read_text_secret(path):
     try:
         return Path(path).read_text(encoding='utf-8').strip()
-    except OSError:
+    except FileNotFoundError:
         return ''
 
 
@@ -858,24 +875,46 @@ def bootstrap_wrap_secret(cfg=None, bootstrap_dir=None, create=False):
     if not bootstrap_dir:
         return ''
     key_path = Path(bootstrap_dir) / BOOTSTRAP_WRAP_KEY_NAME
+    ensure_secret_dir(key_path.parent, 0o700)
     secret = _read_text_secret(key_path)
     if secret or not create:
         return secret
     secret = secrets.token_hex(32)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         fd = os.open(str(key_path), flags, 0o600)
     except FileExistsError:
         return _read_text_secret(key_path)
     try:
-        os.write(fd, (secret + '\n').encode('utf-8'))
-    finally:
+        payload = (secret + '\n').encode('ascii')
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError('bootstrap wrap-key write made no progress')
+            offset += written
+        os.fsync(fd)
         os.close(fd)
-    try:
-        os.chmod(str(key_path), 0o600)
-    except OSError:
-        pass
+        fd = None
+    except Exception as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            key_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_exc:
+            raise RuntimeError(
+                'BOOTSTRAP_WRAP_KEY_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+                (type(exc).__name__, type(cleanup_exc).__name__)
+            ) from None
+        raise
     return secret
 
 
@@ -1012,13 +1051,15 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     count = 0
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return 0
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing capacity calculation') from exc
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            # Capacity must not be understated when persisted ticket state is
+            # unreadable. Refuse issuance until the operator repairs the file.
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing capacity calculation' % path) from exc
         if bootstrap_ticket_is_active_unused(record, now=now):
             count += 1
     return count
@@ -1071,15 +1112,16 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     bootstrap_dir = Path(bootstrap_dir)
     now_iso = now_iso or utc_now_iso()
     revoked = []
+    write_failures = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return revoked
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing batch revocation') from exc
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing batch revocation' % path) from exc
         if not isinstance(record, dict):
             continue
         if str(record.get('batch_id') or '') != batch_id:
@@ -1089,9 +1131,16 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
         record['revoked_at'] = now_iso
         try:
             atomic_write_json(path, record, mode=0o600)
-        except OSError:
+        except OSError as exc:
+            write_failures.append(type(exc).__name__)
             continue
         revoked.append(str(record.get('id') or path.stem))
+    if write_failures:
+        kinds = ','.join(sorted(set(write_failures)))
+        raise RuntimeError(
+            'failed to persist %d bootstrap ticket revocation(s); refusing to report batch revocation success '
+            '(error_types=%s)' % (len(write_failures), kinds)
+        ) from None
     return revoked
 
 
@@ -1134,10 +1183,19 @@ def bootstrap_dir_from_cfg(cfg):
 def ensure_secret_dir(path, mode=0o700):
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
+    required_flags = ('O_DIRECTORY', 'O_NOFOLLOW')
+    if any(not hasattr(os, flag) for flag in required_flags):
+        raise OSError('safe secret directory open flags are unavailable')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(str(p), flags)
     try:
-        os.chmod(str(p), mode)
-    except OSError:
-        pass
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(str(p))
+        os.fchmod(fd, mode)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            raise PermissionError('private directory mode was not applied')
+    finally:
+        os.close(fd)
     return p
 
 
@@ -1180,7 +1238,11 @@ def cleanup_expired_bootstrap_tickets(
             now=now,
             already_locked=already_locked,
         )
-    except Exception:
+    except Exception as exc:
+        print(
+            'allocator enrollment retention cleanup failed (%s)' % type(exc).__name__,
+            flush=True,
+        )
         return
 
 
@@ -1292,11 +1354,7 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     if enroll_path.exists() or ticket_path.exists() or (index_path is not None and index_path.exists()):
         raise BootstrapPathExists('bootstrap ticket path already exists')
     if index_path is not None:
-        index_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(index_path.parent), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(index_path.parent, 0o700)
     try:
         atomic_write_json(enroll_path, enroll_record, mode=0o600)
         try:
@@ -1315,11 +1373,8 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
                 {'ticket_id': public_ticket['id'], 'handle_hash': handle_hash},
                 mode=0o600,
             )
-    except Exception:
-        if index_path is not None:
-            unlink_quiet(index_path)
-        unlink_quiet(ticket_path)
-        unlink_quiet(enroll_path)
+    except Exception as exc:
+        rollback_paths_or_raise((index_path, ticket_path, enroll_path), exc)
         raise
     return enroll_path, ticket_path
 
@@ -1366,12 +1421,12 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             return raw_ticket, enroll_record, ticket_record
         except BootstrapPathExists as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             last = exc
             continue
-        except Exception:
+        except Exception as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             raise
     raise RuntimeError('failed to allocate a unique bootstrap ticket') from last
 
@@ -1409,14 +1464,7 @@ def issue_bootstrap_ticket(
     """
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(enrollments_dir), 0o700)
-        except OSError:
-            pass
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
@@ -1474,10 +1522,7 @@ def issue_bootstrap_ticket_batch(
     batch_id = str(batch_id or secrets.token_hex(8))
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
@@ -1523,14 +1568,11 @@ def issue_bootstrap_ticket_batch(
                 locator_path = entry_locator_index_path(bootstrap_dir, ticket_record.get('_entry_locator'))
                 created_paths.append((enroll_path, ticket_path, index_path, locator_path))
                 issued.append((raw_ticket, enroll_record, ticket_record))
-        except Exception:
+        except Exception as exc:
+            rollback_paths = []
             for enroll_path, ticket_path, index_path, locator_path in created_paths:
-                if locator_path is not None:
-                    unlink_quiet(locator_path)
-                if index_path is not None:
-                    unlink_quiet(index_path)
-                unlink_quiet(ticket_path)
-                unlink_quiet(enroll_path)
+                rollback_paths.extend((locator_path, index_path, ticket_path, enroll_path))
+            rollback_paths_or_raise(rollback_paths, exc)
             raise
     return batch_id, issued
 
@@ -2036,11 +2078,7 @@ class Allocator:
         self._entry_rate_sources = {}
         self.cfg = {}
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
-        self.enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(self.enrollments_dir), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
     def _config_mtime_ns(self):
@@ -2936,8 +2974,16 @@ class Allocator:
         for path in entries:
             try:
                 record = load_json(path)
-            except Exception:
-                continue
+            except (OSError, ValueError, UnicodeError) as exc:
+                # Unknown ticket state may include the enrollment being
+                # completed; do not report success while a reusable ticket
+                # could not be inspected.
+                print(
+                    'cannot inspect bootstrap ticket during enrollment completion (%s)'
+                    % type(exc).__name__,
+                    flush=True,
+                )
+                return False
             if not isinstance(record, dict):
                 continue
             if str(record.get('enrollment_id') or '') != str(enrollment_id):
@@ -3381,6 +3427,8 @@ class Allocator:
             'registry_service_ids': registry_service_ids,
         }
         response_payload['public_hostname'] = cfg_public_hostname(self.cfg)
+        # Bind the signed response to the authenticated request that produced it.
+        response_payload['request_nonce'] = str(headers.get('X-Mgmt-Nonce') or '').strip().lower()
         response_payload['response_hmac'] = MGMT.hmac_hex(
             response_mac_key, canonical_json(response_payload)
         )
@@ -3813,6 +3861,9 @@ class Allocator:
                     'management response authentication is not available',
                     'SERVER_MUTATION_FAILED',
                 )
+            response_payload['request_nonce'] = str(
+                headers.get('X-Mgmt-Nonce') or ''
+            ).strip().lower()
             response_payload['response_hmac'] = MGMT.hmac_hex(
                 mac_secret, canonical_json(response_payload)
             )
@@ -4127,10 +4178,7 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'catalog GET')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
@@ -4226,10 +4274,7 @@ def make_handler(allocator):
                                 self.send_json(handled[0], handled[1])
                                 return
                         finally:
-                            try:
-                                plane.close()
-                            except Exception:
-                                pass
+                            _close_control_plane(plane, 'management POST')
                     self.send_json(404, {'error': 'not found'})
                 except json.JSONDecodeError:
                     self.send_json(400, api_error('invalid JSON', 'AUTH_FAILED'))
@@ -4293,10 +4338,7 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'management DELETE')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
