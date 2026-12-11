@@ -124,6 +124,7 @@ python3 tests/test-agent-proxy-mgmt.py
 python3 tests/test-agent-proxy-cli.py
 python3 tests/test-agent-proxy-grammar.py
 ./tests/test-agent-proxy-cli.sh
+python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-allocator-url.sh
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh

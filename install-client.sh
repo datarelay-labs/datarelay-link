@@ -962,6 +962,7 @@ frp_client_main() {
   FRPC_TOML="$(frp_client_path /etc/frp/frpc.toml)"
   ACCESS_INFO="$(frp_client_path /etc/frp/access-info.txt)"
   mkdir -p "$(dirname "$FRPC_TOML")"
+  frp_client_persist_customer_proxy "$(dirname "$FRPC_TOML")" || exit 1
   echo "Validating configuration ..."
   render_frpc_toml "$FRPC_TOML" "$FRP_SERVER" "$FRP_SERVER_PORT" "$FRP_TOKEN" "$HOST_ID" "$SERVICES_FILE" "${FRP_TRANSPORT:-tcp}"
   frp_client_verify_config "$FRPC_TOML" || exit 1

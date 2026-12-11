@@ -111,3 +111,35 @@ out="$(frp_client_proxy_cmd unset)"
 grep -qi 'already' <<<"$out" || fail "unset noop message: $out"
 [[ "$(sha256sum "$TREE/etc/frp/client-state.json" | cut -d' ' -f1)" == "$STATE_SUM" ]] || fail "state changed at end"
 pass "unset when Direct is a no-op"
+
+# 9. Installer-carried customer proxy is persisted for this Agent only.
+D="$WORKDIR/install"; mkdir -p "$D"
+SERVICES="$WORKDIR/services.json"
+cat >"$SERVICES" <<'EOF'
+[{"id":"ssh","name":"SSH","protocol":"tcp","local_ip":"127.0.0.1","local_port":22,"remote_port":6002,"preset":"ssh"}]
+EOF
+( DRLINK_CUSTOMER_PROXY="http://127.0.0.1:$OK_PORT" frp_client_persist_customer_proxy "$D" >/dev/null ) \
+  || fail "installer proxy persist"
+[[ -f "$D/agent-proxy.json" ]] || fail "installer proxy store missing"
+[[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$D/agent-proxy.json")" == 0o600 ]] \
+  || fail "installer proxy store mode"
+render_frpc_toml "$D/frpc.toml" "203.0.113.10" "443" "tok" "host-b" "$SERVICES" || fail "render with installer proxy"
+grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$D/frpc.toml" || fail "installer proxy not in frpc.toml"
+[[ ! -e "$D/agent-proxy.json.candidate" ]] || fail "installer left a candidate"
+pass "installer persists the carried proxy"
+
+# 10. A credential-bearing or malformed carried proxy fails closed.
+D2="$WORKDIR/install-bad"; mkdir -p "$D2"
+for bad in "http://alice:s3cret@127.0.0.1:8080" "https://127.0.0.1:8080" "127.0.0.1:8080"; do
+  if ( DRLINK_CUSTOMER_PROXY="$bad" frp_client_persist_customer_proxy "$D2" >/dev/null 2>&1 ); then
+    fail "carried proxy accepted: $bad"
+  fi
+  [[ ! -e "$D2/agent-proxy.json" ]] || fail "store written for bad carried proxy"
+done
+pass "invalid carried proxy fails closed"
+
+# 11. No carried proxy leaves the Agent direct.
+D3="$WORKDIR/install-direct"; mkdir -p "$D3"
+( unset DRLINK_CUSTOMER_PROXY; frp_client_persist_customer_proxy "$D3" ) || fail "direct install persist"
+[[ ! -e "$D3/agent-proxy.json" ]] || fail "direct install wrote a store"
+pass "no carried proxy stays Direct"

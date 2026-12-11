@@ -1335,8 +1335,13 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     windows_inputs=None,
     wrap_secret='',
     entry_platform=None,
+    entry_proxy='',
 ):
     """Persist one pair, retrying when the ticket or handle path already exists."""
+    # Owner-approved, credential-free customer proxy for this enrollment only.
+    if entry_proxy and ZT is None:
+        raise ValueError('customer proxy requires the Zero-Touch module')
+    customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
         raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
@@ -1355,7 +1360,8 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
                                           entry_platform, ticket_record['expires_at'])
             locator_path = entry_locator_index_path(bootstrap_dir, locator)
-            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim', 'candidates': {}}
+            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
+                                               'candidates': {}, 'customer_proxy': customer_proxy}
             ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
             ticket_record['_entry_locator'] = locator
             enroll_record['entry_ticket_id'] = ticket_record['id']
@@ -1388,6 +1394,7 @@ def issue_bootstrap_ticket(
     batch_id='',
     requested_count=1,
     entry_platform=None,
+    entry_proxy='',
 ):
     """Create a hashed bootstrap ticket plus a normal enrollment record.
 
@@ -1448,6 +1455,7 @@ def issue_bootstrap_ticket(
             windows_inputs=windows_inputs,
             wrap_secret=wrap_secret,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
 
@@ -2396,7 +2404,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2409,6 +2417,7 @@ class Allocator:
             batch_id=batch_id,
             requested_count=requested_count,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
     def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
@@ -2680,10 +2689,12 @@ class Allocator:
         record, _path = self._entry_active_ticket(locator, allow_completed=True)
         if record is None:
             return None
-        return self._render_bootstrap_script(record['entry_approval']['platform'], None,
-                                             entry_locator=locator)
+        approval = record['entry_approval']
+        return self._render_bootstrap_script(
+            approval['platform'], None, entry_locator=locator,
+            customer_proxy=approval.get('customer_proxy') or '')
 
-    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None):
+    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
         self.reload_cfg_if_changed()
         allocator = str(self.cfg.get('allocator_public_url') or '').strip()
         try:
@@ -2711,7 +2722,8 @@ class Allocator:
                             if entry_locator is not None else {})
             if platform == 'windows':
                 return ZT.render_short_url_windows_bootstrap_script(
-                    allocator, ca_fp, credential, installer, **entry_kwargs
+                    allocator, ca_fp, credential, installer,
+                    customer_proxy=customer_proxy, **entry_kwargs
                 )
             provenance = None
             # Public DNS aliases can differ from the allocator's pinned-IP
@@ -2733,7 +2745,8 @@ class Allocator:
                     return None
             return ZT.render_short_url_bootstrap_script(
                 allocator, ca_fp, credential, installer,
-                qualified_provenance=provenance, **entry_kwargs,
+                qualified_provenance=provenance, customer_proxy=customer_proxy,
+                **entry_kwargs,
             )
         except (ValueError, OSError):
             return None

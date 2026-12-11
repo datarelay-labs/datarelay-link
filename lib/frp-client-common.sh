@@ -5545,6 +5545,18 @@ frp_client_proxy_activate() {
   frp_client_wait_proxies "${names[@]}" || return 1
 }
 
+frp_client_persist_customer_proxy() {
+  # Record an owner-approved customer proxy carried by Bootstrap/installer.
+  # The URL is credential-free; it applies to this Agent only.
+  local dir="$1" url="${DRLINK_CUSTOMER_PROXY:-}" py
+  [[ -n "$url" ]] || return 0
+  py="$(frp_client_proxy_helper)" || return 1
+  python3 "$py" candidate --dir "$dir" "$url" >/dev/null || return 1
+  python3 "$py" activate --dir "$dir" || return 1
+  python3 "$py" finish --dir "$dir" || true
+  echo "Customer proxy recorded for this Agent only."
+}
+
 frp_client_proxy_cmd() {
   local action="${1:-show}" py dir state token rc=0
   shift || true

@@ -2107,7 +2107,7 @@ frpctl_zt_identify_then_run() {
 }
 
 frpctl_zt_prompt_client_identification() {
-  local name="" note=""
+  local name="" note="" proxy=""
   echo
   echo "Managed Host details"
   echo "===================="
@@ -2121,8 +2121,12 @@ frpctl_zt_prompt_client_identification() {
   note="$(frpctl_read_step "Description [optional]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
   note="${note#"${note%%[![:space:]]*}"}"
   note="${note%"${note##*[![:space:]]}"}"
+  proxy="$(frpctl_read_step "Customer proxy URL [optional, http://host:port]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
+  proxy="${proxy#"${proxy%%[![:space:]]*}"}"
+  proxy="${proxy%"${proxy##*[![:space:]]}"}"
   _FRP_ZT_CLIENT_NAME="$name"
   _FRP_ZT_NOTE="$note"
+  _FRP_ZT_PROXY="$proxy"
   return 0
 }
 
@@ -2167,6 +2171,9 @@ frpctl_zt_invoke_create_client() {
   # not trigger a second Managed Host details prompt in the backend.
   if [[ -n "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
     args+=(--note "${_FRP_ZT_NOTE:-}")
+  fi
+  if [[ -n "${_FRP_ZT_PROXY:-}" ]]; then
+    args+=(--proxy "$_FRP_ZT_PROXY")
   fi
   frpctl_run frp-create-client "${args[@]}"
 }
@@ -2488,18 +2495,21 @@ frpctl_guided_zero_touch() {
       frpctl_zt_preflight linux || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_linux
       ;;
     2)
       frpctl_zt_preflight windows || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_windows
       ;;
     3)
       frpctl_zt_preflight linux || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_macos
       ;;
     4|"") return 0 ;;
