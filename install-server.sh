@@ -2599,6 +2599,7 @@ frp_server_main() {
   local hash_unit_tcp_egress_before hash_tcp_egress_before hash_egress_runtime_before
   local hash_frontend_conf_before hash_unit_frontend_before
   local hash_alloc_helpers_before=() alloc_helper_rel
+  local policy_module_rel hash_policy_modules_before=()
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2612,6 +2613,13 @@ frp_server_main() {
   hash_unit_tcp_egress_before="$(frp_file_sha256 "$unit_tcp_egress")"
   hash_tcp_egress_before="$(frp_file_sha256 "${lib_dir}/drlink-tcp-egress.py")"
   hash_egress_runtime_before="$(frp_file_sha256 "${lib_dir}/frp_egress_runtime.py")"
+  # Policy modules imported by the access plugin and both egress gateways. A
+  # running service keeps the code it loaded at start, so a change here must
+  # restart them or an upgraded policy rule would not be enforced.
+
+  for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+    hash_policy_modules_before+=("$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")")
+  done
   # Any Python module imported by the allocator must be listed in FRP_ALLOCATOR_RUNTIME_HELPERS.
   for alloc_helper_rel in frp-port-allocator.py "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     hash_alloc_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${alloc_helper_rel}")")
@@ -2928,6 +2936,15 @@ PY
       need_egress_restart=1
       need_tcp_egress_restart=1
     fi
+    local _policy_idx=0
+    for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")" != "${hash_policy_modules_before[_policy_idx]}" ]]; then
+        need_access_restart=1
+        need_egress_restart=1
+        need_tcp_egress_restart=1
+      fi
+      _policy_idx=$((_policy_idx + 1))
+    done
     if [[ "${PKI_ACTION:-}" == "reissued-server" || "${PKI_ACTION:-}" == "generated" ]]; then
       need_alloc_restart=1
       if frp_mode_is_single443; then

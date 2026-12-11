@@ -129,6 +129,7 @@ python3 tests/test-agent-proxy-grammar.py
 ./tests/test-agent-proxy-cli.sh
 ./tests/test-agent-proxy-dispatch.sh
 python3 tests/test-install-grant.py
+python3 tests/test-server-policy-restart.py
 python3 tests/test-install-grant-api.py
 python3 tests/test-install-grant-client.py
 ./tests/test-install-grant-shell.sh
