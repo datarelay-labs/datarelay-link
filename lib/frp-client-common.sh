@@ -5576,10 +5576,13 @@ frp_client_install_grant_open() {
   module="$(frp_client_install_grant_py)" || return 1
   python3 - "$module" "$@" <<'PY'
 import importlib.util
+import os
 import sys
 
 path = sys.argv[1]
 repositories = sys.argv[2:]
+# The module imports its siblings from the DRLink library directory.
+sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
 spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
 module = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
@@ -5600,9 +5603,11 @@ frp_client_install_grant_close() {
   module="$(frp_client_install_grant_py)" || return 1
   python3 - "$module" "$grant_id" <<'PY'
 import importlib.util
+import os
 import sys
 
 path, grant_id = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
 spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
 module = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)

@@ -11,11 +11,14 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 STUBLIB="$WORKDIR/lib"
 mkdir -p "$STUBLIB"
 : >"$STUBLIB/frp_health_check.py"
+: >"$STUBLIB/ig_sibling_module.py"
 CALLS="$WORKDIR/calls.log"
 cat >"$STUBLIB/drlink_mgmt_sync.py" <<'PY'
 """Stub of the Agent-side grant client: records calls, no network."""
 import os
 from urllib.parse import urlparse
+
+import ig_sibling_module  # the real module imports its siblings from its own directory
 
 LOG = os.environ["IG_CALLS"]
 
