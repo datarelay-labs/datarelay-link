@@ -6035,6 +6035,33 @@ PY
   return 0
 }
 
+frp_client_upgrade_reconcile_customer_proxy() {
+  # An Agent that recorded a customer proxy while the runtime renderer dropped
+  # it keeps an frpc.toml without transport.proxyURL, so frpc dials the FRP
+  # server Direct. Nothing re-renders that file after a software upgrade, so
+  # the upgrade re-applies a saved proxy that is missing from frpc.toml.
+  # A damaged proxy store counts as saved: it must reach the fail-closed
+  # renderer instead of being skipped as Direct.
+  local toml dir store py state token
+  toml="$(frp_client_toml_path)"
+  dir="$(dirname "$toml")"
+  store="${dir}/agent-proxy.json"
+  [[ -e "$store" || -L "$store" ]] || return 0
+  [[ -f "$toml" ]] || return 0
+  if grep -Eq '^[[:space:]]*transport\.proxyURL[[:space:]]*=' "$toml" 2>/dev/null; then
+    return 0
+  fi
+  echo "Customer proxy           : saved but missing from frpc.toml; re-applying"
+  py="$(frp_client_proxy_helper)" || return 1
+  state="$(frp_client_state_path)"
+  frp_load_client_state "$state" || return 1
+  token="$(frp_read_existing_token)" || return 1
+  frp_client_proxy_activate "$py" "$dir" "$state" "$token" || return 1
+  _frp_client_relay_restarted=1
+  echo "Customer proxy           : re-applied to the FRP control connection"
+  return 0
+}
+
 frp_client_upgrade_project_enrolled_catalog() {
   local libdir="${_FRP_CLIENT_CANDIDATE_PAYLOAD_LIBDIR:-${BASE_DIR:-}/lib}"
   python3 - "$libdir" "$(frp_client_mgmt_origin_root)" <<'PY'
@@ -6957,6 +6984,12 @@ PY
 
   if ! frp_client_upgrade_project_enrolled_catalog; then
     echo "ERROR: enrolled services could not be projected into the Agent catalog." >&2
+    frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
+    return 1
+  fi
+  if ! frp_client_upgrade_reconcile_customer_proxy; then
+    echo "ERROR: the saved customer proxy could not be applied to the FRP control connection." >&2
+    echo "The Agent keeps the saved customer proxy and never falls back to Direct; restore the proxy route, then update again." >&2
     frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
     return 1
   fi

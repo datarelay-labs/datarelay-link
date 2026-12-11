@@ -122,6 +122,8 @@ python3 tests/test-agent-proxy-transport.py
 python3 tests/test-agent-proxy-mgmt.py
 ./tests/test-agent-proxy-frpc.sh
 python3 tests/test-agent-runtime-proxy-render.py
+./tests/test-client-upgrade-customer-proxy.sh
+./tests/test-client-upgrade-customer-proxy-e2e.sh
 python3 tests/test-agent-proxy-cli.py
 python3 tests/test-agent-proxy-grammar.py
 ./tests/test-agent-proxy-cli.sh
