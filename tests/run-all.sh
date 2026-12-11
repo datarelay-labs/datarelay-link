@@ -362,6 +362,7 @@ python3 tests/test-release-manifest-schema.py
 ./scripts/check-release-governance.sh
 ./tests/test-install-txn-rollback.sh
 ./tests/test-fresh-install-sandbox-rollback.sh
+./tests/test-install-egress-db-readable.sh
 python3 tests/test-audit-log.py
 python3 tests/test-audit-tail-validation.py
 python3 tests/test-public-audit-control-history.py
