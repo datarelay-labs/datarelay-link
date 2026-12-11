@@ -36,12 +36,8 @@ All mandatory platform-native and previously discovered major regression checks,
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-11-02): LXC/LXD is excluded from Data Relay Link E2E.**
-Do not create, start, require, or retain LXC/LXD containers, images or lab snapshots as test prerequisites.
-Use authorized native Server/Agent hosts for real public-surface E2E. Bounded isolated
-processes and temporary loopback ports may support component/fault-injection evidence,
-but cannot substitute for installed-host Full User E2E or the two exact-HEAD release
-passes. Missing LXC infrastructure must never be recorded as an E2E blocker.
+**Owner execution-environment decision (2026-12-12): Native OS hosts and actual VMs only.**
+Use authorized native Server/Agent hosts or actual VMs for all product qualification. Docker, Kubernetes, LXC/LXD and other container-based test environments are prohibited, including CI. Ordinary unit tests and isolated local processes may support component evidence but cannot substitute for installed-host Full User E2E or the two exact-HEAD release passes.
 
 When the user asks for any of the following without explicitly narrowing scope:
 
@@ -135,7 +131,7 @@ User E2E
 
 If the owner-selected tester cannot execute a mandatory scenario because the real environment is unavailable, the result is `BLOCKED_ENVIRONMENT`; the scenario must not be delegated to Cursor merely to obtain PASS.
 
-Historical PASS results, synthetic tests, unit tests, Docker-only results, Cursor-run results, or results from another Git HEAD do not replace a requested real User E2E run by the owner-selected tester.
+Historical PASS results, synthetic tests, unit tests, Cursor-run results, or results from another Git HEAD do not replace a requested real User E2E run by the owner-selected tester.
 
 If product code, dependencies, generated runtime artifacts, or the tested build changes during a full pass, record the new HEAD/build identity and invalidate the affected pass. For final release qualification, the double-pass counter resets as defined by the release validation policy.
 
@@ -3502,13 +3498,12 @@ For each platform record one of:
 ~~~text
 PASS_REAL
 PASS_SYSTEM_SERVICE
-PASS_CONTAINER_ONLY
 NOT_APPLICABLE
 BLOCKED_ENVIRONMENT
 FAIL
 ~~~
 
-Do not upgrade container/userspace evidence into Real E2E PASS.
+Only evidence from the authorized native host or VM qualifies for Real E2E PASS.
 
 Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
 

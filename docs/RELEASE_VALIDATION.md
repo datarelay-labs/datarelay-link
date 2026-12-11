@@ -17,10 +17,7 @@ An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체
 
 Appendix A of the same file retains the v2.4 operator manual runbook. It does not replace FULL_USER_E2E and it is not a second canonical document.
 
-**Test environment:** Do not use LXC/LXD for this release's E2E (owner decision
-2026-11-02). Validate on authorized native Server/Agent hosts; isolated local
-processes and temporary ports are supporting smoke evidence only, never a
-substitute for mandatory installed-host acceptance.
+**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts and actual VMs. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
 
 A targeted subset is valid only when the requested scope is explicitly narrowed. Final release qualification still requires the exact-HEAD double Full Real E2E passes defined later in this document.
 
@@ -732,7 +729,6 @@ Record qualification level honestly:
 
 ```text
 code-only
-container
 system service
 real VM/physical
 field validated

@@ -35,7 +35,7 @@ Maintain exactly one row per canonical U/O/A/S/C/P/X ID in the draft inventory. 
 - required Direct and AI-assisted persona receipts where the live contract requires them, minimum number of independent hosts, test-fixture ownership and independently observed oracle;
 - required evidence, predecessor/prerequisite IDs, exclusive global resources, candidate release scope, reviewer/owner disposition and reason if a cell is NOT_APPLICABLE.
 
-A single example Linux Agent may demonstrate a shared Core protocol assertion; it cannot replace Windows Schannel, native Windows uninstall/reinstall, macOS launchd/sleep/wake/reconnect, Linux systemd, platform bootstrap, or OS-specific persistence assertions. Preserve actual physical/VM/system-service qualification level; a container PASS is not equivalent.
+A single example Linux Agent may demonstrate a shared Core protocol assertion; it cannot replace Windows Schannel, native Windows uninstall/reinstall, macOS launchd/sleep/wake/reconnect, Linux systemd, platform bootstrap, or OS-specific persistence assertions. Preserve actual physical/VM/system-service qualification level. Only authorized native OS hosts and actual VMs are eligible.
 
 **Matrix safety:** Before owner signature, every not-yet-mapped applicability remains REVIEW_REQUIRED, *not* NOT_IN_SCOPE, NOT_RUN(owner skip), or PASS. No reduction is effective merely because a draft suggests fewer cells. Compare the matrix against all 116 current ID headings, historical major findings and the candidate's supported platform/topology claims. A discrepancy keeps the current stricter contract in force.
 
