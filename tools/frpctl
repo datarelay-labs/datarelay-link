@@ -4782,7 +4782,13 @@ frpctl_dispatch_canonical() {
       ;;
     client_proxy)
       frpctl_require_client || return 1
-      frpctl_invoke frp-client proxy "$(frpctl_json_get "$result" mode)" "$(frpctl_json_get "$result" url)"
+      # Only `set` carries a URL. An empty trailing argument would make
+      # `unset proxy` fail its "no arguments" validation on every Agent.
+      if [[ "$(frpctl_json_get "$result" mode)" == "set" ]]; then
+        frpctl_invoke frp-client proxy set "$(frpctl_json_get "$result" url)"
+      else
+        frpctl_invoke frp-client proxy "$(frpctl_json_get "$result" mode)"
+      fi
       ;;
     system_uninstall)
       frpctl_load_passthrough "$result"
