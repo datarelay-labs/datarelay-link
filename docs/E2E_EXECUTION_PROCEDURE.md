@@ -4,6 +4,8 @@
 
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.
 
+**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations and authorized actual VMs only. No alternative test infrastructure may replace missing native hosts.
+
 ### Test-method documentation proposal — review boundary (2026-11-01)
 
 [E2E_TEST_METHOD_POLICY.md](E2E_TEST_METHOD_POLICY.md) records the proposed three-track schedule, platform/assertion evidence schema, independent-oracle harness, resource locks and owner decision record; [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md) enumerates all 116 canonical IDs for owner applicability review. These are **draft design artifacts**, not permission to reduce this procedure's mandatory tests or to mutate a live RUN_ID. Preserve current per-scenario checkpoints until a versioned cell-events reducer is implemented, validated and approved. Existing AI/Direct actor authenticity, real traffic, 3,600-second Soak and two same-exact-HEAD complete passes remain unaltered.

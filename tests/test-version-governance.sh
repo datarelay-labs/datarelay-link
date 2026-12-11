@@ -146,8 +146,11 @@ if not tail or tail[0].strip() != "if: github.event_name != 'pull_request'":
     raise SystemExit("lint.yml full suite must be gated off ordinary PRs")
 
 # Owner policy: CI must not reintroduce container-based qualification.
-if any(x in lint for x in ("portability-containers:", "run-distro-matrix.sh", "docker run", "container:")):
-    raise SystemExit("lint.yml contains a forbidden test environment")
+import re
+for workflow in Path(".github/workflows").glob("*.y*ml"):
+    workflow_text = workflow.read_text(encoding="utf-8")
+    if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-distro-matrix\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
+        raise SystemExit(f"{workflow} contains a forbidden test environment")
 
 # Explicit v2.4 integration PRs and qualification/ heads targeting main
 # are owner-requested full functional gates. Ordinary PRs remain bounded.
