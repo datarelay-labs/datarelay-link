@@ -27,11 +27,16 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from drlink_control_plane import INSTALL_GRANT_EXPIRY_MARKER, INSTALL_GRANT_RULE_PREFIX
+
 STORE_VERSION = 1
 STORE_NAME = "install-grants.json"
 GRANT_ID_PREFIX = "ig_"
-RULE_PREFIX = "igrant-"
+RULE_PREFIX = INSTALL_GRANT_RULE_PREFIX
 OBJECT_PREFIX = "igrant-"
+# A grant rule carries its own expiry in the policy database; the gateway
+# enforces it where access is decided (see drlink_control_plane).
+EXPIRY_MARKER = INSTALL_GRANT_EXPIRY_MARKER
 DEFAULT_LIFETIME_SEC = 900
 MAX_LIFETIME_SEC = 3600
 MAX_REPOSITORIES = 8
@@ -210,7 +215,7 @@ def _close_record(record: dict, now: int, reason: str) -> None:
     record["closed_at"] = int(now)
 
 
-def _build_policy(plane, token: str, source: str, repos) -> dict:
+def _build_policy(plane, token: str, source: str, repos, expires_at: int) -> dict:
     """Create the grant's objects and rules; the rules are enabled last."""
     src_name = "%s%s-src" % (OBJECT_PREFIX, token)
     record = {"objects": [], "rules": []}
@@ -226,6 +231,8 @@ def _build_policy(plane, token: str, source: str, repos) -> dict:
             plane.set_object_value(dst_name, host)
             plane.set_rule("internet", rule_name)
             record["rules"].append(rule_name)
+            plane.set_rule_description(
+                "internet", rule_name, "%s%d" % (EXPIRY_MARKER, int(expires_at)))
             plane.set_rule_source("internet", rule_name, src_name)
             plane.set_rule_destination("internet", rule_name, dst_name)
             plane.set_rule_service("internet", rule_name, "tcp", port)
@@ -252,7 +259,7 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
     digest = _holder_digest(ident)
     token = secrets.token_hex(8)
     grant_id = GRANT_ID_PREFIX + token
-    built = _build_policy(plane, token, source, repos)
+    built = _build_policy(plane, token, source, repos, moment + lifetime)
     for old_id, old in list(store["grants"].items()):
         holder = old.get("holder") or {}
         if (old.get("status") == STATUS_ACTIVE and holder.get("kind") == kind

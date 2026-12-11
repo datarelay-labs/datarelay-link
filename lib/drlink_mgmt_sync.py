@@ -2410,11 +2410,14 @@ _INSTALL_GRANT_PURGE_INTERVAL_SEC = 15.0
 
 
 def _purge_expired_install_grants(plane) -> None:
-    """Close expired installation grants; best effort, at most every 15 s.
+    """Remove the leftovers of expired installation grants; at most every 15 s.
 
-    Runs after a management request is authenticated so an expired grant stops
-    allowing traffic without a second scheduler. A failure never affects the
-    request itself and never leaves a grant open past its own expiry check.
+    This is housekeeping only. A grant rule carries its own expiry and the
+    gateway stops honouring it at that instant (see
+    drlink_control_plane.install_grant_rule_is_live). The 15 s interval is a
+    cleanup throttle, not a period in which an expired grant still allows new
+    or existing connections. It runs after a management request is
+    authenticated, and a failure never affects that request.
     """
     if INSTALL_GRANT is None:
         return

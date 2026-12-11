@@ -210,7 +210,9 @@ class InstallGrantApi(unittest.TestCase):
         self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
 
     def test_expired_grant_is_purged_by_the_next_signed_management_request(self):
-        code, payload = self.call(OPEN_PATH, {"repositories": REPOS, "lifetime_sec": 1},
+        # The gateway honours a grant only until its own expiry, so the grant
+        # must outlive the signing and database work before the first check.
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS, "lifetime_sec": 60},
                                   op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
         self.assertEqual(code, 200, payload)
         self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")

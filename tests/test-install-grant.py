@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -29,10 +30,12 @@ SOURCE = "203.0.113.77"
 NOW = 1_800_000_000
 
 
-def decide(plane, host, port, *, source=SOURCE, protocol=None):
+def decide(plane, host, port, *, source=SOURCE, protocol=None, at=NOW):
+    """Authorize as the live gateway does, with the wall clock pinned to ``at``."""
     proto = protocol or ("https" if port == 443 else "http")
-    return RP.authorize_internet(
-        plane, source_ip=source, hostname=host, port=port, protocol=proto)["decision"]
+    with mock.patch.object(IG.time, "time", return_value=at):
+        return RP.authorize_internet(
+            plane, source_ip=source, hostname=host, port=port, protocol=proto)["decision"]
 
 
 class PolicyCase(unittest.TestCase):
@@ -112,6 +115,86 @@ class GrantLifecycle(PolicyCase):
             [grant["id"]])
         self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
         self.assertEqual([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)], [])
+
+    def test_expired_grant_denies_new_access_without_waiting_for_a_purge(self):
+        """Expiry is enforced where access is decided, not by a later cleanup."""
+        grant = self.open(lifetime_sec=60)
+        self.assertEqual(grant["expires_at"], NOW + 60)
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=NOW + 59), "ALLOW")
+        for at in (NOW + 60, NOW + 61, NOW + 75):
+            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=at), "DENY", at)
+            self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80, at=at), "DENY", at)
+        # Nothing purged the grant, so this is the decision path itself.
+        self.assertTrue([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)])
+
+    def test_expired_grant_rule_never_hides_another_allow_rule(self):
+        """An expired grant is ignored, not turned into a blanket deny."""
+        self.open(lifetime_sec=60)
+        plane = self.plane
+        plane.set_object_type("keep-src", "host")
+        plane.set_object_value("keep-src", SOURCE)
+        plane.set_object_type("keep-dst", "fqdn")
+        plane.set_object_value("keep-dst", "security.ubuntu.com")
+        plane.set_rule("internet", "keep-rule")
+        plane.set_rule_source("internet", "keep-rule", "keep-src")
+        plane.set_rule_destination("internet", "keep-rule", "keep-dst")
+        plane.set_rule_service("internet", "keep-rule", "tcp", 443)
+        plane.set_rule_action("internet", "keep-rule", "allow")
+        plane.set_rule_enabled("internet", "keep-rule", True, confirm=True)
+        self.assertEqual(decide(plane, "security.ubuntu.com", 443, at=NOW + 600), "ALLOW")
+        self.assertEqual(decide(plane, "archive.ubuntu.com", 80, at=NOW + 600), "DENY")
+
+    def test_a_grant_rule_without_a_valid_expiry_is_never_honoured(self):
+        grant = self.open()
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
+        for bad in ("", "igrant-expires-at=", "igrant-expires-at=soon", "expires 1900000000"):
+            for rule in grant["rules"]:
+                self.plane.set_rule_description("internet", rule, bad)
+            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY", bad)
+            self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "DENY", bad)
+
+    def test_the_gateway_reads_the_expiry_from_the_policy_not_a_private_file(self):
+        self.open()
+        self.store.unlink()
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
+        self.assertEqual(
+            decide(self.plane, "security.ubuntu.com", 443, at=NOW + IG.DEFAULT_LIFETIME_SEC),
+            "DENY")
+
+    def test_an_established_session_is_cut_at_its_next_revalidation_after_expiry(self):
+        """The gateway re-authorizes live sessions; expiry must reach them too."""
+        import frp_egress_runtime as ER
+
+        self.open(lifetime_sec=60)
+        clock = {"now": NOW + 10}
+
+        class LiveCache:
+            def __init__(cache, plane):
+                cache.plane = plane
+
+            def authorize(cache, **kwargs):
+                with mock.patch.object(IG.time, "time", return_value=clock["now"]):
+                    return RP.authorize_internet(
+                        cache.plane, source_ip=kwargs["source_ip"],
+                        hostname=kwargs["hostname"], port=kwargs["port"],
+                        protocol=kwargs["protocol"])
+
+        session = {"source_ip": SOURCE, "hostname": "security.ubuntu.com", "port": 443,
+                   "protocol": "https", "session_id": "s-1"}
+        cache = LiveCache(self.plane)
+        self.assertTrue(ER.session_still_authorized(cache=cache, session=dict(session)))
+        clock["now"] = NOW + 59
+        self.assertTrue(ER.session_still_authorized(cache=cache, session=dict(session)))
+        clock["now"] = NOW + 60
+        self.assertFalse(ER.session_still_authorized(cache=cache, session=dict(session)))
+
+    def test_a_closed_or_replaced_grant_stops_allowing_at_once(self):
+        first = self.open()
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
+        second = self.open(repositories=["archive.ubuntu.com:80"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
+        self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "ALLOW")
 
     def test_one_active_grant_per_holder(self):
         first = self.open()
