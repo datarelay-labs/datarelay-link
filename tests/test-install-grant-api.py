@@ -2,7 +2,8 @@
 """IE-2: Agent-identity-bound installation grants over the management API.
 
 The grant route reuses the existing authenticated management channel and the
-existing Controlled Egress engine; it adds no second proxy and no unsigned path.
+canonical Internet Access policy the Egress gateway enforces; it adds no second
+proxy and no unsigned path.
 """
 from __future__ import annotations
 
@@ -21,7 +22,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane  # noqa: E402
 import drlink_install_grant as IG  # noqa: E402
 import drlink_mgmt_sync as mgmt  # noqa: E402
-import frp_egress_control as EC  # noqa: E402
+import drlink_runtime_policy as RP  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
 import frp_mgmt_auth as MGMT  # noqa: E402
 
 MACHINE_A = "a" * 32
@@ -86,6 +88,9 @@ class InstallGrantApi(unittest.TestCase):
         self.allocator = self.mod.Allocator(str(path))
         self.plane = ControlPlane(str(root))
         self.addCleanup(self.plane.close)
+        os.environ["FRP_DEPLOY_TEST_ROOT"] = str(root)
+        self.addCleanup(os.environ.pop, "FRP_DEPLOY_TEST_ROOT", None)
+        v24.ensure_policy_mode(self.plane, "internet", "whitelist", oneshot=True)
         self.plane.upsert_client(MACHINE_A, label="agent-a")
         self.key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
         state = self.mod.empty_registry()
@@ -95,7 +100,7 @@ class InstallGrantApi(unittest.TestCase):
         }
         self.mod.atomic_write_json(self.cfg["registry_file"], state)
         self.verifier = mgmt.AllocatorMgmtVerifier(self.allocator)
-        self.store = IG.store_path_for(self.cfg)
+        self.store = IG.store_path_for(self.plane)
 
     def call(self, path, payload, *, op, headers=None, peer="203.0.113.77"):
         body = json.dumps(payload).encode("utf-8")
@@ -104,13 +109,16 @@ class InstallGrantApi(unittest.TestCase):
         return mgmt.handle_allocator_http(
             self.plane, "POST", path, head, body, verifier=self.verifier, peer_host=peer)
 
-    def egress_state(self):
-        if not Path(self.cfg["egress_control_file"]).is_file():
-            return EC.empty_egress_state()
-        return EC.load_egress_state(cfg=self.cfg)
-
     def profiles(self):
-        return list((self.egress_state().get("egress_profiles") or {}).values())
+        """The grant's own rules in the canonical Internet Access policy."""
+        return [r["name"] for r in self.plane.conn.execute(
+            "SELECT name FROM policy_rules WHERE plane = 'internet' AND name LIKE ?",
+            (IG.RULE_PREFIX + "%",))]
+
+    def decide(self, host, port, source="203.0.113.77"):
+        return RP.authorize_internet(
+            self.plane, source_ip=source, hostname=host, port=port,
+            protocol="https" if port == 443 else "http")["decision"]
 
     def test_signed_agent_request_opens_a_scoped_grant(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
@@ -121,20 +129,11 @@ class InstallGrantApi(unittest.TestCase):
         self.assertGreater(int(payload["expires_at"]), int(time.time()))
         self.assertEqual(int(payload["proxy"]["port"]), 18080)
         self.assertEqual(payload["proxy"]["host"], "xyz.example.test")
-        profiles = self.profiles()
-        self.assertEqual(len(profiles), 1, profiles)
-        self.assertTrue(profiles[0]["enabled"])
-        source = profiles[0]["sources"][0]["cidr"]
-        self.assertEqual(source, "203.0.113.77/32")
-        state = self.egress_state()
-        allow = EC.authorize_request(state, source_ip=source.split("/")[0],
-                                     hostname="security.ubuntu.com", port=443,
-                                     protocol="https", method="CONNECT")
-        self.assertEqual(allow["decision"], EC.DECISION_ALLOW, allow)
-        deny = EC.authorize_request(state, source_ip=source.split("/")[0],
-                                    hostname="example.com", port=443,
-                                    protocol="https", method="CONNECT")
-        self.assertEqual(deny["decision"], EC.DECISION_DENY, deny)
+        self.assertEqual(len(self.profiles()), len(REPOS), self.profiles())
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
+        self.assertEqual(self.decide("archive.ubuntu.com", 80), "ALLOW")
+        self.assertEqual(self.decide("example.com", 443), "DENY")
+        self.assertEqual(self.decide("security.ubuntu.com", 443, source="198.51.100.9"), "DENY")
 
     def test_missing_observed_source_fails_closed(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
@@ -181,6 +180,7 @@ class InstallGrantApi(unittest.TestCase):
         self.assertEqual(code, 200, closed)
         self.assertTrue(closed.get("closed"))
         self.assertEqual(self.profiles(), [])
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
         code, again = self.call(CLOSE_PATH, {"grant_id": grant_id},
                                 op=MGMT.MGMT_OP_INSTALL_GRANT_CLOSE)
         self.assertEqual(code, 200, again)
@@ -206,7 +206,27 @@ class InstallGrantApi(unittest.TestCase):
                                                verifier=self.verifier, peer_host="203.0.113.77")
         self.assertEqual(code, 200, out)
         self.assertFalse(out.get("closed"))
-        self.assertEqual(len(self.profiles()), 1)
+        self.assertEqual(len(self.profiles()), len(REPOS))
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
+
+    def test_expired_grant_is_purged_by_the_next_signed_management_request(self):
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS, "lifetime_sec": 1},
+                                  op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 200, payload)
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
+        record = json.loads(self.store.read_text(encoding="utf-8"))
+        for grant in record["grants"].values():
+            grant["expires_at"] = int(time.time()) - 5
+        self.store.write_text(json.dumps(record), encoding="utf-8")
+        mgmt._INSTALL_GRANT_PURGE["at"] = 0.0
+        headers = _signed_headers(self.key, MACHINE_A, b"", MGMT.MGMT_OP_CATALOG_READ,
+                                  "GET", "/v1/catalog")
+        code, _out = mgmt.handle_allocator_http(
+            self.plane, "GET", "/v1/catalog", headers, b"",
+            verifier=self.verifier, peer_host="203.0.113.77")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.profiles(), [])
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
 
 
 if __name__ == "__main__":

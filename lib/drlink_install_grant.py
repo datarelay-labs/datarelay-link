@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Time-limited installation grants (IE-1/IE-2) over the existing Egress engine.
+"""Time-limited installation grants (IE-1/IE-2) over the canonical Internet Access policy.
 
-A grant is a narrowly scoped, expiring profile inside the existing Controlled
-Egress state plus a private grant record. There is no second proxy engine, no
-package catalogue, cache or repository mirror here: the existing engine keeps
-enforcing default DENY, SSRF/SNI checks and its own logging.
+A grant is a set of narrowly scoped, expiring allow rules in the existing v2.4
+Internet Access policy -- the authority the live Egress gateway enforces -- plus
+a private grant record. There is no second proxy engine, package catalogue,
+cache or repository mirror here: the existing engine keeps enforcing default
+DENY, SSRF/SNI checks and its own logging, and a grant only adds run-owned
+objects and rules that are removed again on close, expiry or revocation.
 
 A grant is always bound to a holder: a valid Bootstrap/Enrollment credential
-before an Agent exists, or the Agent identity for a later update. Holder ids
-are stored only as a salted-free SHA-256 digest so the record never carries a
-credential in clear.
+before an Agent exists, or the Agent identity for a later update. Holder ids are
+stored only as a SHA-256 digest so the record never carries a credential in
+clear. Grants never change the policy mode and are refused unless the Internet
+Access policy is already in WHITELIST mode.
 """
 from __future__ import annotations
 
@@ -20,30 +23,15 @@ import os
 import re
 import secrets
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
-
-try:
-    import frp_egress_control as EC
-except ImportError:  # pragma: no cover - loaded by path without lib/ on sys.path
-    import importlib.util as _importlib_util
-    import sys as _sys
-
-    _EC_PATH = Path(__file__).resolve().parent / "frp_egress_control.py"
-    if _EC_PATH.is_file():
-        _spec = _importlib_util.spec_from_file_location(
-            "frp_egress_control", str(_EC_PATH))
-        EC = _importlib_util.module_from_spec(_spec)
-        _sys.modules.setdefault("frp_egress_control", EC)
-        _spec.loader.exec_module(EC)
-    else:
-        # Agent payloads carry no Egress engine; grants are a Server role.
-        EC = None
 
 STORE_VERSION = 1
 STORE_NAME = "install-grants.json"
 GRANT_ID_PREFIX = "ig_"
-PROFILE_PREFIX = "install-grant-"
+RULE_PREFIX = "igrant-"
+OBJECT_PREFIX = "igrant-"
 DEFAULT_LIFETIME_SEC = 900
 MAX_LIFETIME_SEC = 3600
 MAX_REPOSITORIES = 8
@@ -51,6 +39,7 @@ HOLDER_KINDS = ("enrollment", "agent")
 ALLOWED_REPOSITORY_PORTS = (80, 443)
 HOLDER_ID_MAX_LEN = 128
 STATUS_ACTIVE = "active"
+REQUIRED_POLICY_MODE = "whitelist"
 
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
                       r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
@@ -60,9 +49,13 @@ class GrantError(ValueError):
     """An installation grant was refused; nothing was changed."""
 
 
-def store_path_for(cfg: Optional[dict] = None) -> Path:
-    """Private grant record file next to the existing egress control state."""
-    return EC.egress_control_path(cfg).parent / STORE_NAME
+def store_path_for(plane) -> Path:
+    """Private grant record file next to the control database."""
+    return Path(plane.db_file).parent / STORE_NAME
+
+
+def _now(now) -> int:
+    return int(now if now is not None else time.time())
 
 
 def _holder_digest(holder_id: str) -> str:
@@ -105,12 +98,12 @@ def _validate_lifetime(lifetime_sec) -> int:
     return value
 
 
-def validate_repository(authority) -> tuple[str, int, str]:
-    """Validate one repository endpoint; returns (host, port, protocol)."""
+def validate_repository(authority) -> tuple[str, int]:
+    """Validate one repository endpoint; returns (host, port)."""
     text = str(authority or "").strip()
     if not text or any(ord(c) < 0x21 or ord(c) == 0x7F for c in text):
         raise GrantError("repository endpoint must be host:port")
-    if "/" in text or "?" in text or "#" in text or "@" in text or "*" in text:
+    if any(ch in text for ch in "/?#@*"):
         raise GrantError("repository endpoint must be host:port with no path or wildcard")
     host, sep, port_text = text.rpartition(":")
     if not sep or not host:
@@ -121,7 +114,7 @@ def validate_repository(authority) -> tuple[str, int, str]:
         raise GrantError("repository port must be a number") from None
     if port not in ALLOWED_REPOSITORY_PORTS:
         raise GrantError("repository port must be 80 or 443")
-    host = host.strip().lower()
+    host = host.strip().lower().rstrip(".")
     try:
         ipaddress.ip_address(host.strip("[]"))
     except ValueError:
@@ -130,13 +123,10 @@ def validate_repository(authority) -> tuple[str, int, str]:
         raise GrantError("repository endpoint must be a public FQDN, not an IP address")
     if not _HOST_RE.match(host):
         raise GrantError("repository endpoint must be a public FQDN")
-    canon, match_mode = EC.canonicalize_hostname(host, allow_wildcard=False)
-    if match_mode != "exact":
-        raise GrantError("repository endpoint must be an exact FQDN")
-    return canon, port, (EC.PROTOCOL_HTTPS if port == 443 else EC.PROTOCOL_HTTP)
+    return host, port
 
 
-def _validate_repositories(repositories) -> list[tuple[str, int, str]]:
+def _validate_repositories(repositories) -> list[tuple[str, int]]:
     if isinstance(repositories, str) or repositories is None:
         raise GrantError("repository endpoints must be a list of host:port values")
     items = list(repositories)
@@ -144,7 +134,7 @@ def _validate_repositories(repositories) -> list[tuple[str, int, str]]:
         raise GrantError("at least one repository endpoint is required")
     if len(items) > MAX_REPOSITORIES:
         raise GrantError("at most %d repository endpoints per grant" % MAX_REPOSITORIES)
-    out = []
+    out: list[tuple[str, int]] = []
     for item in items:
         entry = validate_repository(item)
         if entry not in out:
@@ -189,17 +179,29 @@ def _write_store(store_path, data: dict) -> None:
             os.unlink(tmp)
 
 
-def _drop_profile(state: Optional[dict], record: dict) -> None:
-    """Remove a grant's own profile; never touch any other profile."""
-    if state is None:
-        return
-    for selector in (record.get("profile_id"), record.get("profile")):
-        if not selector:
+def _policy_mode(plane) -> Optional[str]:
+    row = plane.conn.execute(
+        "SELECT mode FROM access_policies WHERE plane = 'internet'").fetchone()
+    return str(row["mode"]).lower() if row and row["mode"] else None
+
+
+def _drop_policy(plane, record: dict) -> None:
+    """Remove a grant's own rules and objects; never touch anything else."""
+    from drlink_control_plane import ControlPlaneError
+
+    for name in record.get("rules") or ():
+        if not str(name).startswith(RULE_PREFIX):
             continue
         try:
-            EC.delete_profile(state, str(selector))
-            return
-        except Exception:
+            plane.unset_rule("internet", str(name), confirm=True)
+        except ControlPlaneError:
+            continue
+    for name in record.get("objects") or ():
+        if not str(name).startswith(OBJECT_PREFIX):
+            continue
+        try:
+            plane.unset_object(str(name), confirm=True)
+        except ControlPlaneError:
             continue
 
 
@@ -208,54 +210,79 @@ def _close_record(record: dict, now: int, reason: str) -> None:
     record["closed_at"] = int(now)
 
 
-def open_grant(*, holder_kind, holder_id, source_ip, repositories, state,
+def _build_policy(plane, token: str, source: str, repos) -> dict:
+    """Create the grant's objects and rules; the rules are enabled last."""
+    src_name = "%s%s-src" % (OBJECT_PREFIX, token)
+    record = {"objects": [], "rules": []}
+    try:
+        plane.set_object_type(src_name, "host")
+        record["objects"].append(src_name)
+        plane.set_object_value(src_name, source)
+        for index, (host, port) in enumerate(repos):
+            dst_name = "%s%s-d%d" % (OBJECT_PREFIX, token, index)
+            rule_name = "%s%s-r%d" % (RULE_PREFIX, token, index)
+            plane.set_object_type(dst_name, "fqdn")
+            record["objects"].append(dst_name)
+            plane.set_object_value(dst_name, host)
+            plane.set_rule("internet", rule_name)
+            record["rules"].append(rule_name)
+            plane.set_rule_source("internet", rule_name, src_name)
+            plane.set_rule_destination("internet", rule_name, dst_name)
+            plane.set_rule_service("internet", rule_name, "tcp", port)
+            plane.set_rule_action("internet", rule_name, "allow")
+        for rule_name in record["rules"]:
+            plane.set_rule_enabled("internet", rule_name, True, confirm=True)
+    except Exception as exc:
+        _drop_policy(plane, record)
+        raise GrantError("installation grant could not be applied: %s" % exc) from None
+    return record
+
+
+def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
                store_path, lifetime_sec=None, now=None) -> dict:
     """Open one scoped, expiring grant for this holder; replaces an earlier one."""
     kind, ident = _validate_holder(holder_kind, holder_id)
     source = _validate_source_ip(source_ip)
     lifetime = _validate_lifetime(lifetime_sec)
     repos = _validate_repositories(repositories)
-    moment = int(now if now is not None else __import__("time").time())
+    if _policy_mode(plane) != REQUIRED_POLICY_MODE:
+        raise GrantError("Internet Access policy must be in WHITELIST mode to grant installation access")
+    moment = _now(now)
     store = read_store(store_path)
     digest = _holder_digest(ident)
-    for grant_id, record in list(store["grants"].items()):
-        if (record.get("status") == STATUS_ACTIVE
-                and record.get("holder", {}).get("kind") == kind
-                and record.get("holder", {}).get("id_sha256") == digest):
-            _drop_profile(state, record)
-            _close_record(record, moment, "replaced")
-    grant_id = GRANT_ID_PREFIX + secrets.token_hex(8)
-    profile_name = PROFILE_PREFIX + grant_id[len(GRANT_ID_PREFIX):]
-    profile_id, _profile = EC.create_profile(
-        state, profile_name,
-        description="Installation grant %s (%s holder); expires automatically." % (grant_id, kind),
-        enabled=False,
-    )
-    EC.add_source(state, profile_id, "%s/32" % source, name="install-grant-source")
-    for host, port, protocol in repos:
-        EC.add_destination(state, profile_id, host, port, protocol=protocol)
-    EC.set_profile_enabled(state, profile_id, True)
+    token = secrets.token_hex(8)
+    grant_id = GRANT_ID_PREFIX + token
+    built = _build_policy(plane, token, source, repos)
+    for old_id, old in list(store["grants"].items()):
+        holder = old.get("holder") or {}
+        if (old.get("status") == STATUS_ACTIVE and holder.get("kind") == kind
+                and holder.get("id_sha256") == digest):
+            _drop_policy(plane, old)
+            _close_record(old, moment, "replaced")
     record = {
         "id": grant_id,
         "holder": {"kind": kind, "id_sha256": digest},
         "source_ip": source,
-        "repositories": ["%s:%d" % (host, port) for host, port, _p in repos],
-        "profile": profile_name,
-        "profile_id": profile_id,
+        "repositories": ["%s:%d" % (host, port) for host, port in repos],
+        "objects": built["objects"],
+        "rules": built["rules"],
         "opened_at": moment,
         "expires_at": moment + lifetime,
         "status": STATUS_ACTIVE,
         "closed_at": None,
     }
     store["grants"][grant_id] = record
-    _write_store(store_path, store)
+    try:
+        _write_store(store_path, store)
+    except Exception:
+        _drop_policy(plane, record)
+        raise
     return {
         "id": grant_id,
-        "profile": profile_name,
-        "profile_id": profile_id,
         "holder_kind": kind,
         "source_ip": source,
         "repositories": list(record["repositories"]),
+        "rules": list(record["rules"]),
         "expires_at": record["expires_at"],
         "lifetime_sec": lifetime,
     }
@@ -273,33 +300,31 @@ def active_grant(grant_id, *, store_path, now=None) -> Optional[dict]:
     record = store["grants"].get(ident)
     if not isinstance(record, dict) or record.get("status") != STATUS_ACTIVE:
         return None
-    moment = int(now if now is not None else __import__("time").time())
-    if moment >= int(record.get("expires_at") or 0):
+    if _now(now) >= int(record.get("expires_at") or 0):
         return None
     return dict(record)
 
 
-def close_grant(grant_id, *, state, store_path, now=None, reason="closed") -> bool:
+def close_grant(grant_id, *, plane, store_path, now=None, reason="closed") -> bool:
     ident = str(grant_id or "").strip()
     store = read_store(store_path)
     record = store["grants"].get(ident)
     if not isinstance(record, dict) or record.get("status") != STATUS_ACTIVE:
         return False
-    moment = int(now if now is not None else __import__("time").time())
-    _drop_profile(state, record)
-    _close_record(record, moment, reason)
+    _drop_policy(plane, record)
+    _close_record(record, _now(now), reason)
     _write_store(store_path, store)
     return True
 
 
-def purge_expired_grants(*, state, store_path, now=None) -> list:
+def purge_expired_grants(*, plane, store_path, now=None) -> list:
     store = read_store(store_path)
-    moment = int(now if now is not None else __import__("time").time())
+    moment = _now(now)
     closed = []
     for grant_id, record in list(store["grants"].items()):
         if (record.get("status") == STATUS_ACTIVE
                 and moment >= int(record.get("expires_at") or 0)):
-            _drop_profile(state, record)
+            _drop_policy(plane, record)
             _close_record(record, moment, "expired")
             closed.append(grant_id)
     if closed:
@@ -307,17 +332,17 @@ def purge_expired_grants(*, state, store_path, now=None) -> list:
     return closed
 
 
-def revoke_grants_for_holder(holder_kind, holder_id, *, state, store_path, now=None) -> list:
+def revoke_grants_for_holder(holder_kind, holder_id, *, plane, store_path, now=None) -> list:
     kind, ident = _validate_holder(holder_kind, holder_id)
     digest = _holder_digest(ident)
     store = read_store(store_path)
-    moment = int(now if now is not None else __import__("time").time())
+    moment = _now(now)
     revoked = []
     for grant_id, record in list(store["grants"].items()):
         holder = record.get("holder") or {}
         if (record.get("status") == STATUS_ACTIVE and holder.get("kind") == kind
                 and holder.get("id_sha256") == digest):
-            _drop_profile(state, record)
+            _drop_policy(plane, record)
             _close_record(record, moment, "revoked")
             revoked.append(grant_id)
     if revoked:

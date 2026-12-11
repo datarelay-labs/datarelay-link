@@ -2331,8 +2331,7 @@ def stop_mgmt_server(server) -> None:
 
 
 def _require_install_grant_support():
-    if INSTALL_GRANT is None or EGRESS_CONTROL is None or getattr(
-            INSTALL_GRANT, "EC", None) is None:
+    if INSTALL_GRANT is None or EGRESS_CONTROL is None:
         raise MgmtSyncError(
             "This Server does not provide installation grants. No changes were applied."
         )
@@ -2356,34 +2355,27 @@ def _install_grant_proxy_endpoint(cfg: dict) -> dict:
     return {"host": host, "port": int(port)}
 
 
-def _install_grant_state(cfg: dict):
-    """Existing Controlled Egress state; initialize only when absent."""
-    path = EGRESS_CONTROL.egress_control_path(cfg)
-    if not path.is_file():
-        EGRESS_CONTROL.initialize_egress_state(path=path, cfg=cfg)
-    return path
+def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dict:
+    """Open a time-limited installation grant bound to this Agent identity.
 
-
-def server_open_install_grant(auth, data: dict, *, peer_host: str) -> dict:
-    """Open a time-limited installation grant bound to this Agent identity."""
+    The grant lives in the canonical Internet Access policy the Egress gateway
+    enforces, scoped to the observed source and the exact repository endpoints.
+    """
     _require_install_grant_support()
     cfg = _install_grant_cfg(auth)
-    store = INSTALL_GRANT.store_path_for(cfg)
-    path = _install_grant_state(cfg)
+    store = INSTALL_GRANT.store_path_for(plane)
     try:
-        def mutate(state):
-            INSTALL_GRANT.purge_expired_grants(state=state, store_path=store)
-            return INSTALL_GRANT.open_grant(
-                holder_kind="agent",
-                holder_id=str(auth.machine_id),
-                source_ip=str(peer_host or ""),
-                repositories=data.get("repositories"),
-                lifetime_sec=data.get("lifetime_sec"),
-                state=state,
-                store_path=store,
-            )
-        grant = EGRESS_CONTROL.mutate_egress_state(mutate, path=path, cfg=cfg)
-    except (INSTALL_GRANT.GrantError, EGRESS_CONTROL.EgressError) as exc:
+        INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+        grant = INSTALL_GRANT.open_grant(
+            holder_kind="agent",
+            holder_id=str(auth.machine_id),
+            source_ip=str(peer_host or ""),
+            repositories=data.get("repositories"),
+            lifetime_sec=data.get("lifetime_sec"),
+            plane=plane,
+            store_path=store,
+        )
+    except INSTALL_GRANT.GrantError as exc:
         raise MgmtSyncError(str(exc)) from None
     return {
         "grant_id": grant["id"],
@@ -2394,11 +2386,10 @@ def server_open_install_grant(auth, data: dict, *, peer_host: str) -> dict:
     }
 
 
-def server_close_install_grant(auth, data: dict) -> dict:
+def server_close_install_grant(plane, auth, data: dict) -> dict:
     """Close one of this Agent's own grants; another holder's grant is untouched."""
     _require_install_grant_support()
-    cfg = _install_grant_cfg(auth)
-    store = INSTALL_GRANT.store_path_for(cfg)
+    store = INSTALL_GRANT.store_path_for(plane)
     grant_id = str((data or {}).get("grant_id") or "").strip()
     record = INSTALL_GRANT.active_grant(grant_id, store_path=store)
     if record is None:
@@ -2407,16 +2398,36 @@ def server_close_install_grant(auth, data: dict) -> dict:
     expected = hashlib.sha256(str(auth.machine_id).encode("utf-8")).hexdigest()
     if holder.get("kind") != "agent" or holder.get("id_sha256") != expected:
         return {"grant_id": grant_id, "closed": False}
-    path = _install_grant_state(cfg)
     try:
-        closed = EGRESS_CONTROL.mutate_egress_state(
-            lambda state: {"closed": INSTALL_GRANT.close_grant(
-                grant_id, state=state, store_path=store)},
-            path=path, cfg=cfg,
-        )
-    except (INSTALL_GRANT.GrantError, EGRESS_CONTROL.EgressError) as exc:
+        closed = INSTALL_GRANT.close_grant(grant_id, plane=plane, store_path=store)
+    except INSTALL_GRANT.GrantError as exc:
         raise MgmtSyncError(str(exc)) from None
-    return {"grant_id": grant_id, "closed": bool(closed.get("closed"))}
+    return {"grant_id": grant_id, "closed": bool(closed)}
+
+
+_INSTALL_GRANT_PURGE = {"at": 0.0}
+_INSTALL_GRANT_PURGE_INTERVAL_SEC = 15.0
+
+
+def _purge_expired_install_grants(plane) -> None:
+    """Close expired installation grants; best effort, at most every 15 s.
+
+    Runs after a management request is authenticated so an expired grant stops
+    allowing traffic without a second scheduler. A failure never affects the
+    request itself and never leaves a grant open past its own expiry check.
+    """
+    if INSTALL_GRANT is None:
+        return
+    now = time.monotonic()
+    if now - _INSTALL_GRANT_PURGE["at"] < _INSTALL_GRANT_PURGE_INTERVAL_SEC:
+        return
+    _INSTALL_GRANT_PURGE["at"] = now
+    try:
+        store = INSTALL_GRANT.store_path_for(plane)
+        if store.is_file():
+            INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+    except Exception:  # pragma: no cover - grants must never break management
+        pass
 
 
 def handle_allocator_http(
@@ -2451,6 +2462,7 @@ def handle_allocator_http(
             )
             _require_managed_host(plane, auth.machine_id)
             _commit_auth_nonce(verifier, auth)
+        _purge_expired_install_grants(plane)
         # Public Agent connectivity is owned exclusively by the dedicated
         # signed lifecycle operation. Catalog, Remote Service, and other
         # management traffic must not revive or refresh lifecycle presence.
@@ -2499,13 +2511,13 @@ def handle_allocator_http(
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
-            result = server_open_install_grant(auth, data, peer_host=peer_host)
+            result = server_open_install_grant(plane, auth, data, peer_host=peer_host)
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/install-grant/close":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
-            result = server_close_install_grant(auth, data)
+            result = server_close_install_grant(plane, auth, data)
             return 200, _with_response_mac(result, auth)
     except MgmtAuthError as exc:
         return 403, _public_auth_error(str(exc))
