@@ -4385,3 +4385,9 @@ On a trigger, the minimum startup sequence is:
 ~~~
 
 No additional planning document, old audit document, historical evidence review, Cursor run, or human host-selection step is a prerequisite.
+
+## Planned IE/AP acceptance extension (owner 2026-12-11; NOT RUN)
+
+After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
+
+The existing 116-ID contract and historical receipts remain unchanged. On implementation, reconcile affected existing IDs and add only necessary new scenario criteria, regenerate derived inventory, and run required exact-candidate release gates. No prior PASS covers IE/AP.

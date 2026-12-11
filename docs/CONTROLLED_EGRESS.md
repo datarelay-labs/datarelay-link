@@ -59,6 +59,12 @@ Applications that use an application-specific standard proxy setting may use tha
 
 A per-command proxy override such as `curl -x ...` is useful for diagnostics, but it is not sufficient evidence that the protected-host user workflow works as designed.
 
+### 2.2 Planned installation/update use of the existing engine (owner 2026-12-11)
+
+Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. The Agent installer may reuse the same Egress engine through a separately authenticated, time-bounded installation grant. Before Agent installation, the valid Bootstrap/Enrollment flow obtains this grant; an installed Agent update uses its existing authenticated identity. Grant scope is installation repository FQDN/port and lifetime only; no package-by-package engine. Ordinary source-IP rules, user policy and default DENY are not relaxed, and shared NAT/customer Proxy IP is never sufficient to identify a grant holder. Existing FQDN, SNI/CONNECT, DNS, SSRF and revalidation protections apply. HTTPS CONNECT does not prove file/package purpose; destination restrictions and short lifetime bound this deliberate limitation.
+
+Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. See roadmap IE-1/2 and deployment modes; this is planned, not yet supported.
+
 ## 3. Policy authority
 
 The authoritative policy is not `egress-control.json`.

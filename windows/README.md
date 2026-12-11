@@ -23,6 +23,10 @@ iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)
 
 The Server selects the OS-specific entry file. No client-side DataRelay prerequisite or inline enrollment configuration. Public/private HTTPS share the target. Downstream integrity and automatic first-claim enrollment are mandatory; `-k` does not authenticate the initial peer. Native Windows and security qualification remain pending. See [canonical contract](../docs/ZERO_TOUCH_REGRESSION_CONTROL.md).
 
+### Planned customer proxy (IE/AP)
+
+Optional customer proxy is selected per Agent in existing enrollment; initial curl.exe download and subsequent DRLink install/update, management and FRP use that route. No Windows system-wide proxy changes or new download server; existing Controlled Egress is reused under a scoped install/update grant if needed. See [Windows Client Guide](../docs/WINDOWS_CLIENT.md) and [Zero-Touch](../docs/ZERO_TOUCH_REGRESSION_CONTROL.md). Pending implementation.
+
 ## Lifecycle
 
 ```text

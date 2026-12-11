@@ -1455,3 +1455,7 @@ Do not turn findings into pauses during an individual audit run. Record them and
 For a **standalone CLI reconciliation request**, a clean result **in its selected profile** completes this trigger; FCS_CLI_ONLY never promotes to the full FCS release gate; it does not itself authorize state-changing FULL_USER_E2E. When the current owner intent / active Work Packet is **release-quality closure**, the scheduler must next resolve `docs/FULL_USER_E2E_SCENARIOS.md`, read that entire current contract before any E2E action, and execute its separate closed loop until clean. Only after both required release-quality gates converge on the same exact HEAD may candidate freeze / release qualification begin.
 
 Do not perform product-state mutation, host discovery, installation, upgrade, uninstall, restart, pause/resume, synchronization, rollback/restore, platform qualification, CI waiting, or release-candidate preparation as part of this CLI trigger.
+
+## Pending IE/AP surface reconciliation (owner 2026-12-11)
+
+Planned only: existing Enrollment guided workflow gains optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics, unchanged update/remote-service grammar; existing Egress engine reused for scoped installation/update without public Internet Access CLI change. Reconcile actual help/catalog/menu/completion, installer and scenario mappings on implementation, not by adding unimplemented commands to the current oracle. See roadmap and Full User E2E planned extension.

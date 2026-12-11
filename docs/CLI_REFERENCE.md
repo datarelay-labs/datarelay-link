@@ -474,6 +474,20 @@ set remote-service internal-db-postgres destination internal-db service postgres
 
 The current Agent Host is the Relay Host.
 
+### Planned Agent customer proxy extension (owner 2026-12-11)
+
+The existing Server `set enrollment zero-touch` / manual enrollment workflow gains one optional customer proxy choice (default none, explicit URL). No new Server command. The no-proxy fixed command remains unchanged; proxy-selected entry adds only native curl/curl.exe proxy option as specified in [Zero-Touch contract](ZERO_TOUCH_REGRESSION_CONTROL.md). Use actual configured authority/port; no password in generated command. The same setting is retained locally across install/update and applied to management and FRP control.
+
+Planned Agent-only commands (not installed until implementation/qualification):
+
+```text
+set proxy <URL>
+show proxy
+unset proxy
+```
+
+`set proxy` supports guided safe local authentication input when necessary; validate the route and apply to that Agent only, preserving identity/ports and recovering prior configuration on failed activation. `show proxy` and `show status` mask credentials; diagnostics report proxy failure without secrets. `unset proxy` explicitly restores direct connection. Existing restart, synchronize, update product/engine and remote-service commands retain their grammar. No OS-wide proxy or general Internet Access rule changes. Installation downloads use existing Egress engine with a short-lived enrollment/update grant automatically. See roadmap IE/AP.
+
 ## 11. Remote Service contract
 
 Remote Service uses exactly one Service Object.

@@ -173,6 +173,12 @@ Enrollment credentials are separate from the eight-character Bootstrap filename,
 
 For manual enrollment, an Enrollment Code is also a one-time authorization for a fresh enrollment operation. After enrollment succeeds, do not reuse that Code for uninstall/reinstall or a later recovery; create a new Enrollment Code instead. If the original `/enroll` response is lost or the installer is interrupted, the Agent resumes from its protected local pending-enrollment state and replays only the original enrollment operation. This crash-recovery replay does not make the consumed Code valid for a new install.
 
+### Planned restricted-network installation (IE/AP roadmap)
+
+Use the existing `sudo drlink set enrollment zero-touch` wizard: select OS and optional customer Proxy (default none), enter URL/port if required. Manual Enrollment must use the same installer route; no new Server command. The generated short command is unchanged for no-proxy hosts; for an explicit proxy it adds only the initial downloader's proxy option (example with trusted HTTPS: `curl -fsS -x http://10.10.10.100:8080 https://remote.isoc.ooo/A3xK9mP2|sudo bash`). Use the actual generated authority/port/locator, and Windows curl.exe/PowerShell equivalent. Credentials use safe local input, never command text. This is an example of proposed behavior, not a currently executable product claim; existing Zero-Touch trust policy remains as documented.
+
+Flow: Bootstrap via DRLink (customer proxy if selected) -> authenticated temporary install grant -> existing Installer checks OS prerequisites -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. See CLI Reference for planned Agent-only proxy commands. Until E2E qualification, do not advertise this as supported.
+
 ## 6. Agent verification
 
 After successful enrollment, on the Agent Host verify:

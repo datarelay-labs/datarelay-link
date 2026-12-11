@@ -140,6 +140,10 @@ When AI is asked to generate a command without further context, it should defaul
 
 ---
 
+## 2.4 Planned Agent-local customer proxy (owner decision 2026-12-11)
+
+Future contract, not currently implemented: existing Server Enrollment wizard (Zero-Touch/manual) adds optional customer HTTP CONNECT proxy URL, default none. Initial native downloader uses the selected proxy; preserve the eight-character short entry and default command, only add the explicit downloader proxy option for selected hosts. Authentication is entered locally, not embedded in command/URL. Per-Agent local setting applies to Bootstrap, install/update, management, FRP control and survives restart/synchronize. No Server/OS-wide settings, no other application or local target traffic changes. Add only Agent `set proxy <URL>`, `show proxy`, `unset proxy`; extend status/diagnostics without credentials; existing remote-service and update grammar unchanged. No separate AI/MCP mutation surface in this scope. Reuse existing Controlled Egress engine for installer requests with authenticated expiring install/update grant; OS package manager resolves dependencies. No new proxy engine or package management. See [CLI Reference](CLI_REFERENCE.md), [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and roadmap IE/AP.
+
 # 3. Common command verbs
 
 The common command meanings are fixed.

@@ -245,6 +245,14 @@ cannot qualify the installed product: see
 the real external operator/Agent E2E gates.
 
 
+### Agent installation egress and optional customer proxy (approved design, pending implementation)
+
+A customer should allow only the configured DRLink Server endpoints for Agent installation, management, update and Remote Access. Reuse the existing default-deny Controlled Egress engine to relay installer-requested HTTP/HTTPS downloads; no new proxy engine, reverse file relay, package catalog, dependency resolver, verification engine, mirror or cache. The existing installer and native package manager decide and resolve required packages; retain existing native and product verification. Agentless Internet Access remains unchanged. A separate, short-lived installation/update grant bound to authenticated Bootstrap/Enrollment or Agent identity is not a general Internet Access rule or a source-IP bypass. Limit destinations to approved installation repositories/ports; end the grant on completion, cancellation, revocation or expiry.
+
+Optional customer HTTP CONNECT proxy settings belong to one Agent Host only, not Server-wide or OS-wide settings. Direct is the default; initial Bootstrap download, later installation/update, management and FRP control all use the selected route; no silent direct fallback. Keep local target connections and unrelated apps unchanged. Use existing configured management/control endpoints in Direct and single-443, without new public ports; qualify the actual chained transport before implementation. The fixed short Zero-Touch entry remains the no-proxy default; an explicit proxy option is the only authorized command-form exception. Agent-only planned CLI: `set proxy <URL>`, `show proxy`, `unset proxy`; secrets must not appear in output, URL commands or exported configuration. Preserve Agent identity and Remote Service allocations.
+
+See the roadmap IE-1/2, AP-1/2 and IE/AP-TEST for planned scope and acceptance. This is not an installed feature claim.
+
 ## 12. Remote Service state and endpoint stability
 
 States:

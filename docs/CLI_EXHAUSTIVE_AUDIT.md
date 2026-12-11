@@ -569,3 +569,7 @@ Rules:
 ## 8. Historical evidence is not a substitute
 
 A prior audit report may be used to select regression targets, but it never counts as a current PASS. Every explicit trigger starts a fresh run against the current candidate.
+
+## Pending IE/AP audit delta
+
+Current fixed-entry assertions apply to the no-proxy default; after implementing the owner-approved proxy-selected exception, qualify the native downloader option, eight-character locator, local auth input, secret-safe outputs, Agent-only set/show/unset proxy, invalid inputs and persisted route. Do not broaden normal Internet Access rules. Retain current installed-product oracle until implementation and update affected tests/catalog together.

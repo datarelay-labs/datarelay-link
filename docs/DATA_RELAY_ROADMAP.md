@@ -49,6 +49,22 @@ broad vendor destination catalogs
 3. Establish automatic first-claim enrollment and preserve downstream authentication, artifact integrity and signed service destinations. The initial unauthenticated execution risk is recorded, not a passed security gate.
 4. Regenerate artifacts, update structural tests, validate native Linux/macOS/Windows, exact-HEAD CI and real external enrollment/service E2E before qualification.
 
+### P0 — restricted Agent installation egress and per-Agent customer proxy (PLANNED, owner decision 2026-12-11)
+
+Two features only; reuse the existing Internet Access / Controlled Egress engine and Agent lifecycle. No new forward/reverse proxy engine, package catalog, dependency resolver, package verification engine, mirror, cache, or new public listener/port. Preserve the normal agentless Internet Access contract and existing FRP engine. Direct and Enterprise single-443 are both in scope, using their configured existing endpoints (Direct normally control 443 / management 6099; single-443 443). No forced mode switch.
+
+| WBS | Minimum deliverable | Status |
+|---|---|---|
+| IE-1 | Bind a short-lived installation egress grant to valid Bootstrap/Enrollment (before Agent installation), or authenticated Agent update; reuse existing Egress destination policy and datapath. Expiry, completion, cancellation and revocation close access; default DENY outside scope. | Planned |
+| IE-2 | Route existing installer package-manager/downloader requests through that engine using process-scoped settings; OS resolves dependencies; retain native signature checks and existing product artifact verification. No host-wide configuration changes or direct external fallback. | Planned |
+| AP-1 | Optional per-Agent customer HTTP CONNECT proxy (including Basic authentication); existing Zero-Touch wizard adds optional proxy URL, initial download uses it, installer persists only local Agent settings; existing direct command unchanged. | Planned |
+| AP-2 | Use that setting for management, installer/update and FRP control (existing `transport.proxyURL`); add Agent-only `set proxy <URL>`, `show proxy`, `unset proxy`; preserve identity, services, port allocations and proxy setting across restart, synchronize and update. | Planned |
+| IE/AP-TEST | Qualify existing supported Linux/Windows/macOS, both deployment modes, direct/proxy/authenticated proxy, missing dependencies, update/reboot, policy denial, isolation across hosts/NAT, no other external destinations or OS-wide changes, real SSH/HTTP/HTTPS. | Planned |
+
+First implementation action: prove a minimal authenticated transport from the pre-dependency Bootstrap to the existing Egress engine over configured management HTTPS (443 or configured management port). When a customer proxy is present, it connects only to the DRLink endpoint, not arbitrary repositories. An installation-scoped loopback adapter or existing HTTPS/WSS ingress adaptation may be used only as a thin transport to the same Egress engine if required; no second policy engine or reverse file relay. Validate initial downloader/runtime availability, HTTPS CONNECT chaining, FRP TCP/WSS proxy compatibility, TLS trust, and endpoint routing before selecting the smallest viable adapter. Do not assume plain HTTP proxy chaining works or that current agentless source-IP rules authenticate enrollment. Do not open a new public port or weaken existing trust to make a test pass.
+
+Execution order: queue after admitted active work without repinning or taking over existing candidates; do not claim implementation or qualification from this roadmap. Canonical product decision: [Product Master](PRODUCT_MASTER.md); protocol and security: [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md); CLI: [CLI Reference](CLI_REFERENCE.md); acceptance: [Full User E2E](FULL_USER_E2E_SCENARIOS.md).
+
 ## 2. Phase DL-0 — proven relay foundation
 
 **Status:** Existing foundation; preserve while redesigning control plane.

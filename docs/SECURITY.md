@@ -174,6 +174,10 @@ Ambiguous parsing or unsafe resolution fails closed.
 
 Internet Access does not turn Managed Host enrollment identity into a proxy authentication credential. A Managed Host used as an Internet Access source remains an address-backed selector: the observed proxy peer IP must match an eligible active address reported for that Managed Host. Internet Access is WHITELIST-only, so inability to prove the source identity is simply a failed match and therefore DENY. This preserves the separate durable Managed Host identity model while refusing to invent per-host identity across NAT.
 
+### 11.1 Planned installation-only Egress grant
+
+The ordinary agentless Internet Access source model above is unchanged. The installer-specific exception is a separate authenticated, expiring grant bound to valid Bootstrap/Enrollment (before Agent exists) or existing authenticated Agent update; not an enrollment credential usable as a general Internet Access login. Default DENY for invalid/expired/revoked grants, non-approved repository destinations, private/special addresses and arbitrary Internet requests. Preserve existing DNS, exact-IP, SNI/CONNECT, redirect destination checks, resource limits and audit; close active install access on completion/cancellation/revocation/expiry. No reliance on a shared NAT or customer Proxy IP. Native package-manager verification and current product artifact trust remain; no new package verification engine. HTTPS CONNECT cannot enforce package-level purpose, so scope is repository FQDN/port plus short-lived authorization. Do not forward customer proxy credentials to upstream repositories or expose them in generated commands, URLs, logs, support bundles or config exports. Store credentials only in the Agent's protected local secret storage; use safe local input for first download authentication. No global OS proxy mutation or silent direct fallback. Existing unauthenticated Stage-0 risk is not waived; do not send grant secrets over an unauthenticated management channel. See Zero-Touch contract and roadmap IE/AP. Planned.
+
 ## 12. Object context validation
 
 Objects are neutral but context validation is mandatory.

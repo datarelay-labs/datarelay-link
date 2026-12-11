@@ -66,6 +66,10 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - After upgrading a pre-v2.4 Windows Agent, run `drlink system synchronize` once. Existing enrolled services are promoted to canonical Remote Services with their existing public ports when the Server catalog provides an unambiguous matching Service Object. ConfigurationBundle export/apply fails closed until that convergence completes.
 - A Remote Service becomes `HEALTHY` only after the owned current `frpc.exe` process logs a successful proxy start in its current Server connection and the Server acknowledges the same endpoint through the signed status API. Old log entries, a replaced process/configuration, failed integrity verification, or a mismatched endpoint cannot establish health. Stable lifecycle heartbeats report status without restarting active Remote Services.
 
+### Planned customer proxy support (IE/AP)
+
+Use the Server-generated short command; if a proxy was selected, the native curl.exe downloader receives its proxy option from the first request. Credentials are entered safely on the local Host. The Agent retains the setting only for its DRLink installer/update, management and FRP control; no machine-wide proxy change. Required downloads use existing Server Egress with a scoped grant; existing Server-local artifacts and verification unchanged. See [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and [CLI Reference](CLI_REFERENCE.md). Pending native Windows qualification.
+
 ## Windows native AI executor (candidate)
 
 Windows install/update protects the installed product root, bin, tools, lib and identified code/provenance files against untrusted write/replace, reparse-point and multiply-linked-file substitution. It preserves existing enrollment and local profile; OS ancestor ACLs are not changed. The local status distinguishes unsafe installed code ACL from absent/invalid execution opt-in. A verified upgrade repairs the product-owned tree, not a potentially compromised operating system. Verify the installed Agent version and Server-observed readiness after updating.
