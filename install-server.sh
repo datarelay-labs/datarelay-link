@@ -48,6 +48,7 @@ for f in \
   "$BASE_DIR/lib/drlink_control_cli.py" \
   "$BASE_DIR/lib/drlink_mgmt_sync.py" \
   "$BASE_DIR/lib/drlink_agent_proxy.py" \
+  "$BASE_DIR/lib/drlink_install_grant.py" \
   "$BASE_DIR/lib/drlink_runtime_policy.py" \
   "$BASE_DIR/lib/drlink_ai_agent.py" \
   "$BASE_DIR/lib/drlink_mcp_runtime.py" \

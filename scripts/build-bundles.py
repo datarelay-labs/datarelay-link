@@ -85,6 +85,7 @@ files=[
  'lib/frp_ctl_repl.py',
  'lib/frp_access_control.py',
  'lib/frp_egress_control.py',
+ 'lib/drlink_install_grant.py',
  'lib/frp_egress_runtime.py',
  'lib/frp_state_paths.py',
  'lib/frp_infrastructure_ports.py',

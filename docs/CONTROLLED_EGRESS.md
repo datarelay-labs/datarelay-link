@@ -65,6 +65,23 @@ Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. T
 
 Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. See roadmap IE-1/2 and deployment modes; this is planned, not yet supported.
 
+### 2.3 Implemented installation grant surface (IE-1/IE-2)
+
+Installation and update downloads reuse the existing Egress engine through a short-lived, scoped grant. There is no second proxy, no package mirror or cache, and no new public port.
+
+An enrolled Agent opens and closes a grant over the existing signed management channel:
+
+```text
+POST /v1/install-grant        {"repositories": ["archive.ubuntu.com:80"], "lifetime_sec": 900}
+POST /v1/install-grant/close  {"grant_id": "ig_..."}
+```
+
+Both operations carry the standard management signature, timestamp and nonce, so an unsigned or replayed request is refused and changes nothing. The Server binds the grant to the Agent identity that signed the request and to the source address it actually observed; a grant cannot be closed by another identity.
+
+A grant is stored as one disabled-then-enabled Egress profile plus a `0600` record in `install-grants.json` beside `egress-control.json`. The profile allows only the requested repository host and port (80 or 443) from the observed `/32` source; every other destination, protocol and source stays at the engine's default DENY. One holder has at most one active grant, grants expire (default 900 s, maximum 3600 s), and expiry, completion, cancellation or revocation removes the profile. Existing profiles are never modified.
+
+The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
+
 ## 3. Policy authority
 
 The authoritative policy is not `egress-control.json`.

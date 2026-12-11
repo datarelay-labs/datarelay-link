@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""IE-1/IE-2 Agent side: request, use and close an installation grant.
+
+The grant is carried on the existing signed management channel and is used only
+by installer-owned download processes; nothing becomes an OS-wide proxy setting.
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_mgmt_sync as mgmt  # noqa: E402
+
+GRANT = {
+    "grant_id": "ig_abc123",
+    "expires_at": 1 << 31,
+    "lifetime_sec": 900,
+    "repositories": ["archive.ubuntu.com:80"],
+    "proxy": {"host": "xyz.example.test", "port": 18080},
+}
+
+
+class ClientGrantCalls(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.response = dict(GRANT)
+        self.base = "https://xyz.example.test:6099"
+        self._request = mgmt._request_json
+        self._resolve = mgmt.resolve_mgmt_base_url
+        mgmt._request_json = self.fake_request
+        mgmt.resolve_mgmt_base_url = lambda root=None: self.base
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        mgmt._request_json = self._request
+        mgmt.resolve_mgmt_base_url = self._resolve
+
+    def fake_request(self, method, url, body=None, *, root=None, timeout=8.0):
+        self.calls.append((method, url, body))
+        return self.response
+
+    def test_open_posts_signed_request_and_returns_proxy_endpoint(self):
+        grant = mgmt.open_install_grant_on_server(
+            root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+        self.assertEqual(self.calls, [(
+            "POST", self.base + "/v1/install-grant",
+            {"repositories": ["archive.ubuntu.com:80"]})])
+        self.assertEqual(grant["grant_id"], "ig_abc123")
+        self.assertEqual(grant["proxy_url"], "http://xyz.example.test:18080")
+
+    def test_open_without_repositories_makes_no_request(self):
+        with self.assertRaises(mgmt.MgmtSyncError):
+            mgmt.open_install_grant_on_server(root="/tmp/none", repositories=[])
+        self.assertEqual(self.calls, [])
+
+    def test_open_without_management_url_makes_no_request(self):
+        mgmt.resolve_mgmt_base_url = lambda root=None: ""
+        with self.assertRaises(mgmt.MgmtSyncError) as ctx:
+            mgmt.open_install_grant_on_server(
+                root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+        self.assertIn("No changes were applied.", str(ctx.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_grant_without_usable_endpoint_fails_closed(self):
+        for proxy in ({}, {"host": "", "port": 18080}, {"host": "h", "port": 0}):
+            with self.subTest(proxy=proxy):
+                self.response = dict(GRANT, proxy=proxy)
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.open_install_grant_on_server(
+                        root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+
+    def test_close_posts_grant_id(self):
+        self.response = {"grant_id": "ig_abc123", "closed": True}
+        out = mgmt.close_install_grant_on_server(root="/tmp/none", grant_id="ig_abc123")
+        self.assertTrue(out["closed"])
+        self.assertEqual(self.calls, [(
+            "POST", self.base + "/v1/install-grant/close", {"grant_id": "ig_abc123"})])
+
+    def test_close_without_grant_id_makes_no_request(self):
+        with self.assertRaises(mgmt.MgmtSyncError):
+            mgmt.close_install_grant_on_server(root="/tmp/none", grant_id="  ")
+        self.assertEqual(self.calls, [])
+
+
+class AgentPayloadImport(unittest.TestCase):
+    """The Agent payload has no Egress engine; mgmt sync must still import."""
+
+    def test_mgmt_sync_imports_without_server_only_modules(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        payload = __import__("drlink_agent_payload")
+        names = set(getattr(payload, "AGENT_PAYLOAD_FILES", ()))
+        for attr in dir(payload):
+            value = getattr(payload, attr)
+            if isinstance(value, (list, tuple, set)) and "drlink_mgmt_sync.py" in value:
+                names.update(value)
+        names = {n for n in names if isinstance(n, str) and n.endswith(".py")}
+        self.assertIn("drlink_mgmt_sync.py", names)
+        with tempfile.TemporaryDirectory(prefix="agent-payload-") as tmp:
+            for name in names:
+                src = ROOT / "lib" / name
+                if src.is_file():
+                    shutil.copy2(src, Path(tmp) / name)
+            self.assertFalse((Path(tmp) / "frp_egress_control.py").exists())
+            proc = subprocess.run(
+                [sys.executable, "-c", "import drlink_mgmt_sync; print('ok')"],
+                cwd=tmp, capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+
+
+class InstallerProxyEnv(unittest.TestCase):
+    def test_env_covers_downloader_processes_only(self):
+        env = mgmt.installer_proxy_env(dict(GRANT, proxy_url="http://h.test:18080"))
+        self.assertEqual(sorted(env), ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy"])
+        self.assertEqual(set(env.values()), {"http://h.test:18080"})
+
+    def test_credentials_are_never_accepted_in_the_endpoint(self):
+        with self.assertRaises(mgmt.MgmtSyncError):
+            mgmt.installer_proxy_env({"proxy_url": "http://user:pw@h.test:18080"})
+
+    def test_missing_endpoint_is_refused(self):
+        for grant in ({}, {"proxy_url": ""}, {"proxy_url": "ftp://h.test:21"}):
+            with self.subTest(grant=grant):
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.installer_proxy_env(grant)
+
+
+if __name__ == "__main__":
+    unittest.main()

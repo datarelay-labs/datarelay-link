@@ -4215,6 +4215,8 @@ def make_handler(allocator):
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
                         '/v1/ai-jobs/complete',
+                        '/v1/install-grant',
+                        '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
                         plane = _open_control_plane(allocator.cfg)
                         if plane is None:
@@ -4234,6 +4236,8 @@ def make_handler(allocator):
                                 self.headers,
                                 body,
                                 verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                                peer_host=CREG.request_source_ip(
+                                    self.client_address[0], self.headers),
                             )
                             if handled is not None:
                                 self.send_json(handled[0], handled[1])

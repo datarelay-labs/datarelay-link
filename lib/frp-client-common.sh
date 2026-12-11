@@ -5557,6 +5557,97 @@ frp_client_persist_customer_proxy() {
   echo "Customer proxy recorded for this Agent only."
 }
 
+frp_client_install_grant_py() {
+  # The Agent-side grant client lives beside the other DRLink python modules.
+  local py lib_dir
+  py="$(frp_health_check_py)" || return 1
+  lib_dir="$(dirname "$py")"
+  if [[ ! -f "$lib_dir/drlink_mgmt_sync.py" ]]; then
+    echo "ERROR: drlink_mgmt_sync.py is missing; cannot request an installation grant." >&2
+    return 1
+  fi
+  printf '%s\n' "$lib_dir/drlink_mgmt_sync.py"
+}
+
+frp_client_install_grant_open() {
+  # IE-1/IE-2: ask the Server for a scoped, expiring download grant.
+  # Prints "<grant id><TAB><endpoint>"; the endpoint carries no credentials.
+  local module
+  module="$(frp_client_install_grant_py)" || return 1
+  python3 - "$module" "$@" <<'PY'
+import importlib.util
+import sys
+
+path = sys.argv[1]
+repositories = sys.argv[2:]
+spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
+spec.loader.exec_module(module)
+try:
+    grant = module.open_install_grant_on_server(repositories=repositories)
+    env = module.installer_proxy_env(grant)
+except Exception as exc:  # the Server refused, or the grant is unusable
+    sys.stderr.write("ERROR: %s\n" % exc)
+    raise SystemExit(1)
+sys.stdout.write("%s\t%s\n" % (grant.get("grant_id", ""), env["http_proxy"]))
+PY
+}
+
+frp_client_install_grant_close() {
+  local module grant_id="${1:-}"
+  [[ -n "$grant_id" ]] || return 0
+  module="$(frp_client_install_grant_py)" || return 1
+  python3 - "$module" "$grant_id" <<'PY'
+import importlib.util
+import sys
+
+path, grant_id = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
+spec.loader.exec_module(module)
+try:
+    module.close_install_grant_on_server(grant_id=grant_id)
+except Exception as exc:
+    sys.stderr.write("ERROR: %s\n" % exc)
+    raise SystemExit(1)
+PY
+}
+
+frp_client_install_grant_run() {
+  # Run installer-owned downloads under one grant: nothing OS-wide, no fallback.
+  # Usage: frp_client_install_grant_run <host:port>... -- <command> [args...]
+  local repositories=() line grant_id endpoint rc=0
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    repositories+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  if [[ ${#repositories[@]} -eq 0 ]]; then
+    echo "ERROR: at least one repository host:port is required. No download was attempted." >&2
+    return 2
+  fi
+  if [[ $# -eq 0 ]]; then
+    echo "ERROR: no download command was given. No download was attempted." >&2
+    return 2
+  fi
+  if ! line="$(frp_client_install_grant_open "${repositories[@]}")"; then
+    echo "ERROR: the Server did not grant this installation. No download was attempted." >&2
+    return 1
+  fi
+  grant_id="${line%%$'\t'*}"
+  endpoint="${line##*$'\t'}"
+  if [[ -z "$endpoint" || "$endpoint" == "$line" && -z "$grant_id" ]]; then
+    echo "ERROR: the installation grant carries no download endpoint. No download was attempted." >&2
+    return 1
+  fi
+  env http_proxy="$endpoint" https_proxy="$endpoint" \
+      HTTP_PROXY="$endpoint" HTTPS_PROXY="$endpoint" "$@" || rc=$?
+  frp_client_install_grant_close "$grant_id" || true
+  return "$rc"
+}
+
 frp_client_proxy_cmd() {
   local action="${1:-show}" py dir state token rc=0
   shift || true

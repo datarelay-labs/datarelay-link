@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""IE-2: Agent-identity-bound installation grants over the management API.
+
+The grant route reuses the existing authenticated management channel and the
+existing Controlled Egress engine; it adds no second proxy and no unsigned path.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from drlink_control_plane import ControlPlane  # noqa: E402
+import drlink_install_grant as IG  # noqa: E402
+import drlink_mgmt_sync as mgmt  # noqa: E402
+import frp_egress_control as EC  # noqa: E402
+import frp_mgmt_auth as MGMT  # noqa: E402
+
+MACHINE_A = "a" * 32
+OPEN_PATH = "/v1/install-grant"
+CLOSE_PATH = "/v1/install-grant/close"
+REPOS = ["archive.ubuntu.com:80", "security.ubuntu.com:443"]
+
+
+def _write_identity(root: Path, machine_id: str, hostname: str):
+    frp = root / "etc/frp"
+    frp.mkdir(parents=True, exist_ok=True)
+    (frp / "client-state.json").write_text(
+        json.dumps({"machine_id": machine_id, "hostname": hostname, "label": hostname}) + "\n",
+        encoding="utf-8")
+    (frp / "frpc.toml").write_text("[common]\n", encoding="utf-8")
+    key = frp / "client-identity.key"
+    pub = frp / "client-identity.pub"
+    MGMT.generate_keypair(key, pub)
+    os.chmod(key, 0o600)
+    mac = MGMT.new_mac_key()
+    (frp / "client-identity.mac").write_text(mac, encoding="utf-8")
+    os.chmod(frp / "client-identity.mac", 0o600)
+    return key, pub.read_text(encoding="utf-8"), mac
+
+
+def _signed_headers(key, machine_id, body, op, method, path):
+    ts = int(time.time())
+    nonce = MGMT.new_nonce()
+    message = MGMT.signed_message(machine_id, body, ts, nonce, op=op, method=method, path=path)
+    return {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Machine-Id": machine_id,
+        "X-Timestamp": str(ts),
+        "X-Mgmt-Nonce": nonce,
+        "X-Mgmt-Signature": MGMT.sign_message(key, message),
+        "X-Mgmt-Auth": "1",
+    }
+
+
+class InstallGrantApi(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "allocator_install_grant_test", ROOT / "server/frp-port-allocator.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.tmp = tempfile.TemporaryDirectory(prefix="install-grant-api-")
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.cfg = {
+            "control_plane_root": str(root),
+            "registry_file": str(root / "registry.json"),
+            "enrollments_dir": str(root / "enrollments"),
+            "token_file": str(root / "test-token"),
+            "egress_control_file": str(root / "egress-control.json"),
+            "egress_listen_addr": "0.0.0.0",
+            "egress_listen_port": 18080,
+            "allocator_public_url": "https://xyz.example.test:6099",
+        }
+        path = root / "config.json"
+        path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        self.allocator = self.mod.Allocator(str(path))
+        self.plane = ControlPlane(str(root))
+        self.addCleanup(self.plane.close)
+        self.plane.upsert_client(MACHINE_A, label="agent-a")
+        self.key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        self.verifier = mgmt.AllocatorMgmtVerifier(self.allocator)
+        self.store = IG.store_path_for(self.cfg)
+
+    def call(self, path, payload, *, op, headers=None, peer="203.0.113.77"):
+        body = json.dumps(payload).encode("utf-8")
+        head = headers if headers is not None else _signed_headers(
+            self.key, MACHINE_A, body, op, "POST", path)
+        return mgmt.handle_allocator_http(
+            self.plane, "POST", path, head, body, verifier=self.verifier, peer_host=peer)
+
+    def egress_state(self):
+        if not Path(self.cfg["egress_control_file"]).is_file():
+            return EC.empty_egress_state()
+        return EC.load_egress_state(cfg=self.cfg)
+
+    def profiles(self):
+        return list((self.egress_state().get("egress_profiles") or {}).values())
+
+    def test_signed_agent_request_opens_a_scoped_grant(self):
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
+                                  op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 200, payload)
+        self.assertTrue(payload.get("grant_id"))
+        self.assertEqual(payload.get("repositories"), REPOS)
+        self.assertGreater(int(payload["expires_at"]), int(time.time()))
+        self.assertEqual(int(payload["proxy"]["port"]), 18080)
+        self.assertEqual(payload["proxy"]["host"], "xyz.example.test")
+        profiles = self.profiles()
+        self.assertEqual(len(profiles), 1, profiles)
+        self.assertTrue(profiles[0]["enabled"])
+        source = profiles[0]["sources"][0]["cidr"]
+        self.assertEqual(source, "203.0.113.77/32")
+        state = self.egress_state()
+        allow = EC.authorize_request(state, source_ip=source.split("/")[0],
+                                     hostname="security.ubuntu.com", port=443,
+                                     protocol="https", method="CONNECT")
+        self.assertEqual(allow["decision"], EC.DECISION_ALLOW, allow)
+        deny = EC.authorize_request(state, source_ip=source.split("/")[0],
+                                    hostname="example.com", port=443,
+                                    protocol="https", method="CONNECT")
+        self.assertEqual(deny["decision"], EC.DECISION_DENY, deny)
+
+    def test_missing_observed_source_fails_closed(self):
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
+                                  op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN, peer="")
+        self.assertEqual(code, 400, payload)
+        self.assertEqual(self.profiles(), [])
+
+    def test_unsigned_request_is_refused_and_changes_nothing(self):
+        body = json.dumps({"repositories": REPOS}).encode("utf-8")
+        code, payload = mgmt.handle_allocator_http(
+            self.plane, "POST", OPEN_PATH,
+            {"Content-Type": "application/json", "X-Machine-Id": MACHINE_A},
+            body, verifier=self.verifier, peer_host="203.0.113.77")
+        self.assertEqual(code, 403, payload)
+        self.assertEqual(self.profiles(), [])
+
+    def test_replayed_signature_is_refused(self):
+        body = json.dumps({"repositories": REPOS}).encode("utf-8")
+        headers = _signed_headers(self.key, MACHINE_A, body,
+                                  MGMT.MGMT_OP_INSTALL_GRANT_OPEN, "POST", OPEN_PATH)
+        first = mgmt.handle_allocator_http(self.plane, "POST", OPEN_PATH, headers, body,
+                                           verifier=self.verifier, peer_host="203.0.113.77")
+        self.assertEqual(first[0], 200, first)
+        second = mgmt.handle_allocator_http(self.plane, "POST", OPEN_PATH, headers, body,
+                                            verifier=self.verifier, peer_host="203.0.113.77")
+        self.assertEqual(second[0], 403, second)
+        self.assertEqual(second[1].get("error_class"), "REPLAY_REJECTED")
+
+    def test_non_approved_repositories_are_refused(self):
+        for repos in (["archive.ubuntu.com:22"], ["*.ubuntu.com:443"], ["10.0.0.5:443"], []):
+            with self.subTest(repos=repos):
+                code, payload = self.call(OPEN_PATH, {"repositories": repos},
+                                          op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+                self.assertEqual(code, 400, payload)
+                self.assertEqual(self.profiles(), [])
+
+    def test_close_removes_the_grant_and_is_idempotent(self):
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
+                                  op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 200, payload)
+        grant_id = payload["grant_id"]
+        code, closed = self.call(CLOSE_PATH, {"grant_id": grant_id},
+                                 op=MGMT.MGMT_OP_INSTALL_GRANT_CLOSE)
+        self.assertEqual(code, 200, closed)
+        self.assertTrue(closed.get("closed"))
+        self.assertEqual(self.profiles(), [])
+        code, again = self.call(CLOSE_PATH, {"grant_id": grant_id},
+                                op=MGMT.MGMT_OP_INSTALL_GRANT_CLOSE)
+        self.assertEqual(code, 200, again)
+        self.assertFalse(again.get("closed"))
+
+    def test_another_agents_grant_cannot_be_closed(self):
+        code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
+                                  op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 200, payload)
+        machine_b = "b" * 32
+        self.plane.upsert_client(machine_b, label="agent-b")
+        key_b, pub_b, mac_b = _write_identity(Path(self.tmp.name) / "agent-b", machine_b, "agent-b")
+        state = json.loads(Path(self.cfg["registry_file"]).read_text(encoding="utf-8"))
+        state["clients"][machine_b] = {
+            "hostname": "agent-b", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub_b, "mgmt_mac_key": mac_b,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        body = json.dumps({"grant_id": payload["grant_id"]}).encode("utf-8")
+        headers = _signed_headers(key_b, machine_b, body,
+                                  MGMT.MGMT_OP_INSTALL_GRANT_CLOSE, "POST", CLOSE_PATH)
+        code, out = mgmt.handle_allocator_http(self.plane, "POST", CLOSE_PATH, headers, body,
+                                               verifier=self.verifier, peer_host="203.0.113.77")
+        self.assertEqual(code, 200, out)
+        self.assertFalse(out.get("closed"))
+        self.assertEqual(len(self.profiles()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
