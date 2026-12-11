@@ -812,7 +812,9 @@ Use disposable or explicitly designated test systems for destructive scenarios.
 
 Where the owner assigns **two distinct DRLink Server environments**, record their actual addresses in the **private per-RUN_ID lab host inventory** and follow this simple test routing rule:
 
-- **FUNCTION_PERFORMANCE_SERVER — functional and public hostname/DNS tests:** The owner-assigned SSH alias is `frp-e2e-server`. Use this Server for all non-MCP features, installation, native Agents, enrollment, CLI, Remote/Internet Access, security policy, recovery, concurrency, performance, warmup/steady state/Soak and F001/F007. Use the owner's real public FQDN for DNS resolution, public/bootstrap hostname propagation, IP/FQDN variants, hostname fallback and the non-MCP hostname criteria in U-009, A-018 and S-017. Resolve the public FQDN from the private owner host map, not the SSH HostName IP. Test actual DNS and appropriate public/private TLS behavior; SSH connectivity is not DNS or TLS evidence.
+- **FUNCTION_PERFORMANCE_SERVER — functional and public hostname/DNS tests:** The owner-assigned SSH alias is `frp-e2e-server`. Use this Server for normal non-MCP features, installation, native Agents, enrollment, CLI, Remote/Internet Access, security policy, recovery, concurrency, performance, warmup/steady state/Soak and F001/F007; the dedicated proxy lane below supplements these tests. Use the owner's real public FQDN for DNS resolution, public/bootstrap hostname propagation, IP/FQDN variants, hostname fallback and the non-MCP hostname criteria in U-009, A-018 and S-017. Resolve the public FQDN from the private owner host map, not the SSH HostName IP. Test actual DNS and appropriate public/private TLS behavior; SSH connectivity is not DNS or TLS evidence.
+- **EGRESS_PROXY_SERVER — owner assignment 2026-12-11:** canonical SSH alias `dev-drproxy` (alternate `frp-e2e-proxy`); existing native DRLink Server dedicated to Controlled Egress/customer HTTP CONNECT proxy tests, using its existing configured Egress listener. Resolve addresses/ports/credentials only from dev-drlink's SSH config and private inventory. It is not a replacement for the functional or MCP Server. Until independent SSH and Server role installation are verified, retain its existing Agent management path and mark this lane NOT_RUN/BLOCKED_ENVIRONMENT. The reserved inventory row prevents automatic destructive allocation; select the dedicated proxy lane explicitly after setup is verified. AT Secu KVM guests are the protected application/Agent hosts; the hypervisor is management-only. Do not change shared KVM NAT/firewall, default routes or other host settings.
+
 - **MCP_SERVER — MCP tests only:** The owner-designated candidate SSH alias is `mcp-link`; use its separate public FQDN and actual trusted HTTPS `/mcp`, OAuth and real ChatGPT consent, MCP-specific AI Identity/Access, authorization/denial, MCP concurrency/performance and applicable Plugin cases. This includes U-007, U-011, A-006, C-006, P-011 and applicable X criteria. Exercise exact installed candidate, public DNS, single443 HTTPS ingress, publicly trusted certificate with matching SAN/full chain, MCP diagnostics and actual OAuth/AI Access within their actual MCP scenarios, not as a separate connection preflight. The assignment is prospective, not a readiness PASS. Do not route functional or general hostname tests here; do not reset or reconfigure an existing service without confirmed test-only ownership and applicable authority.
 - **Mixed-scope scenarios:** Where one canonical scenario contains both kinds of checks (for example U-009, U-013, A-016, A-018, S-001 or S-017), route **each specific check** to its matching Server. Do not treat a mixed scenario as a requirement to repeat all its checks on both Servers, or as an automatic cross-Server integration prerequisite. Retain the original scenario ID and combine its actual evidence without changing coverage.
 - This assignment **does not create a new VM-detection, VM-provisioning, snapshot or snapshot-restore gate**. Use the already assigned existing test hosts. Continue to respect any pre-existing authorization/security restriction that is genuinely required for an individual destructive operation; do not apply a missing MCP certificate to unrelated functionality/Soak checks.
@@ -995,7 +997,7 @@ not part of that authorization.
    Test-host disposability alone cannot override a security-tool denial.
 
 No new VM certification, preparation backup, snapshot, snapshot-restore, old-state rollback or additional host is required. Clean disposable hosts and reuse them. Backup/restore and rollback are required only as product behavior under their own scenarios.
-The owner’s current two-Server split routes only MCP-specific criteria to MCP_SERVER; **all other** tests, including general DNS/public-hostname checks, normal installation and long Soak, use FUNCTION_PERFORMANCE_SERVER. Apply cleanup only after confirming the assigned host is authorized and disposable; MCP candidate assignment alone does not authorize destroying an existing service.
+The owner’s current two-Server split routes only MCP-specific criteria to MCP_SERVER; **all other normal** tests, including general DNS/public-hostname checks, normal installation and long Soak, use FUNCTION_PERFORMANCE_SERVER, with the explicitly assigned EGRESS_PROXY_SERVER supplement for proxy scenarios. Apply cleanup only after confirming the assigned host is authorized and disposable; MCP candidate assignment alone does not authorize destroying an existing service.
 
 Before a host begins its dependent FULL_USER_E2E product workflow, prepare that participating host so results cannot be contaminated by a previous run. **Historical product state, stale test services, cached endpoints, prior enrollment state, leftover load generators, or old temporary artifacts must never be accepted as the starting state of a new Full User E2E.**
 
@@ -1657,6 +1659,9 @@ Also prove the Fixed TCP pool is distinct from the normal Remote Service pool.
 
 ## U-006 — Internet Access real applications — MANDATORY
 
+**Dedicated native proxy lane (owner 2026-12-11):** use `dev-drproxy` as a real DRLink Server running existing Controlled Egress. From assigned AT Secu KVM guests, apply proxy configuration only to each test application/process and exercise allowed and denied HTTP/HTTPS, wget/git and native package-manager traffic. Use narrowly scoped observed-source IP/CIDR and exact destination/port policy, confirm default DENY and revocation, preserve existing SSRF/SNI restrictions. Shared KVM NAT source cannot prove per-host identity; do not claim individual source isolation from identical observed IPs. No open proxy or broad permanent Internet allowance; restore process/app configuration and remove run-owned rules. Keep management SSH independent.
+
+
 Create/reuse Network and Service Objects and an Internet Access WHITELIST rule.
 
 Typical administrative commands:
@@ -1856,6 +1861,9 @@ Target selection must be exercised through both a direct Network Object and a Ne
 
 ## U-012 — Internet Access protocol/application coverage — MANDATORY
 
+Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
+
+
 In addition to U-006, explicitly exercise every currently supported Internet Access data path claimed by the candidate:
 
 - approved HTTP;
@@ -1958,6 +1966,9 @@ Then use the discovered read-only commands to identify role, status, inventory, 
 Verify the user can reach the major product jobs from public discovery alone and that wrong-role mutation attempts return a clear role correction rather than an unexplained Unknown command.
 
 ## O-002 — Zero-Touch enrollment — MANDATORY
+
+**IE/AP proxy installation and remote-control extension (only once implemented, no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
+
 
 Server:
 

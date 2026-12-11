@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `0f816955cdd7877f56cca1c6ede1776706603067df87a72495ac6b731d061239`
+> **Canonical Full User E2E SHA256:** `b9b433c3dce813220255a03ee5938a52dc197b38a3dd4a885e34e86f2b191e47`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -30,7 +30,7 @@
 4. Dirty worktree: never build a falsely qualified candidate from uncommitted source. Continue public CLI observations against a truthfully pinned existing installation, with its actual `INSTALLED_HEAD`; only an exact installed HEAD or a cryptographically verified generated-only provenance commit whose first content parent matches the installed Source HEAD may qualify for candidate PASS. Never accept an older ancestor, another branch or product-file changes in that provenance commit.
 5. Missing prerequisite blocks only the dependent action. `ENVIRONMENT_BLOCKER` must mean demonstrated host/topology/required external resource unavailability, not a personal preference, stale report, absent release SLO or unstarted setup work.
 6. Historical platform/tool refusal is **evidence to re-check under present policy**, not a permanent ban. An actual current denial remains binding for that **exact operation**: do not bypass it by changing executor, sandbox, host, command, identity, permissions or route. Record tool, host, attempted command, literal error and impact, continue independent checks. High-risk production/credential/permission/release effects still need their own authority.
-7. Use the owner-assigned functional Server (`frp-e2e-server`) for all CLI-only tests, including real public DNS/FQDN, public/bootstrap hostname and fallback, enrollment, lifecycle, traffic, concurrency, performance and Soak. Resolve its real public FQDN from the owner-private host map; the SSH IP is not the FQDN. Missing DNS affects only the dependent hostname criteria. The separate MCP Server is excluded from this CLI-only profile.
+7. Use the owner-assigned functional Server (`frp-e2e-server`) for normal CLI-only tests; supplement with the dedicated `dev-drproxy` Egress/customer-proxy lane (AT Secu KVM guests; reserved until independent SSH and Server role are verified), including real public DNS/FQDN, public/bootstrap hostname and fallback, enrollment, lifecycle, traffic, concurrency, performance and Soak. Resolve its real public FQDN from the owner-private host map; the SSH IP is not the FQDN. Missing DNS affects only the dependent hostname criteria. The separate MCP Server is excluded from this CLI-only profile.
 8. All claims require **actual public CLI actions** through `drlink`; helper scripts can orchestrate/measure/record but cannot replace a user-role discovery path, a real confirmation or actual application traffic. Every per-host prerequisite and effect must be observed directly. Interactive PTY/TTY is required **only for an operation whose public CLI contract needs it**; a failed TTY tool blocks its interactive criterion alone. Do not turn CI, source inspection or scripted PASS into user E2E PASS.
 
 ## 3. Per-run state, ownership, lifecycle and evidence
@@ -370,6 +370,9 @@ Also prove the Fixed TCP pool is distinct from the normal Remote Service pool.
 
 ## U-006 — Internet Access real applications — MANDATORY
 
+**Dedicated native proxy lane (owner 2026-12-11):** use `dev-drproxy` as a real DRLink Server running existing Controlled Egress. From assigned AT Secu KVM guests, apply proxy configuration only to each test application/process and exercise allowed and denied HTTP/HTTPS, wget/git and native package-manager traffic. Use narrowly scoped observed-source IP/CIDR and exact destination/port policy, confirm default DENY and revocation, preserve existing SSRF/SNI restrictions. Shared KVM NAT source cannot prove per-host identity; do not claim individual source isolation from identical observed IPs. No open proxy or broad permanent Internet allowance; restore process/app configuration and remove run-owned rules. Keep management SSH independent.
+
+
 Create/reuse Network and Service Objects and an Internet Access WHITELIST rule.
 
 Typical administrative commands:
@@ -505,6 +508,9 @@ The guided flow must not require knowledge of hidden backend commands, must not 
 
 ## U-012 — Internet Access protocol/application coverage — MANDATORY
 
+Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
+
+
 In addition to U-006, explicitly exercise every currently supported Internet Access data path claimed by the candidate:
 
 - approved HTTP;
@@ -609,6 +615,9 @@ Verify the user can reach the major product jobs from public discovery alone and
 
 
 ## O-002 — Zero-Touch enrollment — MANDATORY
+
+**IE/AP proxy installation and remote-control extension (only once implemented, no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
+
 
 Server:
 
