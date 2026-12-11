@@ -421,14 +421,19 @@ def install_grant_rule_expires_at(name, description) -> Optional[int]:
     return int(value) if value.isascii() and value.isdigit() else None
 
 
-def install_grant_rule_is_live(name, description, now) -> bool:
-    """Whether a rule may still allow traffic at ``now`` (epoch seconds).
+def install_grant_rule_is_live(name, description, now, action="allow") -> bool:
+    """Whether a rule may still apply at ``now`` (epoch seconds).
 
-    Rules outside the grant namespace are not grant rules and stay live. A grant
-    rule is live strictly before its own expiry; the expiry instant is already
-    closed. A grant rule without a valid expiry is never live (fail closed).
+    Rules outside the grant namespace are not grant rules and stay live. Only an
+    allow rule can expire: a rule in the grant namespace whose action is not
+    allow is never skipped, because skipping a deny would widen access. A grant
+    allow rule is live strictly before its own expiry; the expiry instant is
+    already closed. A grant allow rule without a valid expiry is never live
+    (fail closed).
     """
     if not str(name or "").startswith(INSTALL_GRANT_RULE_PREFIX):
+        return True
+    if str(action or "").strip().lower() != "allow":
         return True
     expires_at = install_grant_rule_expires_at(name, description)
     return expires_at is not None and int(now) < expires_at
@@ -3670,7 +3675,8 @@ class ControlPlane:
             # expiry, here where access is decided. It never waits for a
             # cleanup pass, and a grant rule without a valid expiry is ignored.
             if not install_grant_rule_is_live(
-                    rule_row["name"], rule_row["description"], decided_at):
+                    rule_row["name"], rule_row["description"], decided_at,
+                    rule_row["action"]):
                 continue
             rule_rows.append(rule_row)
 

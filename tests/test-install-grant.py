@@ -153,6 +153,39 @@ class GrantLifecycle(PolicyCase):
             self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY", bad)
             self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "DENY", bad)
 
+    def test_only_an_allow_grant_rule_can_expire_a_deny_is_never_skipped(self):
+        """Skipping a deny rule would widen access, so only allow rules lapse."""
+        from drlink_control_plane import install_grant_rule_is_live as live
+
+        marker = IG.EXPIRY_MARKER
+        self.assertTrue(live("igrant-x", "%s%d" % (marker, NOW + 5), NOW))
+        self.assertFalse(live("igrant-x", "%s%d" % (marker, NOW), NOW))
+        self.assertFalse(live("igrant-x", "", NOW))
+        self.assertTrue(live("igrant-x", "", NOW, "deny"))
+        self.assertTrue(live("igrant-x", "%s%d" % (marker, NOW - 5), NOW, "DENY"))
+        self.assertTrue(live("ordinary-rule", "", NOW))
+        self.assertTrue(live("ordinary-rule", "%s%d" % (marker, NOW - 5), NOW))
+
+    def test_malformed_expiry_values_are_never_live(self):
+        from drlink_control_plane import install_grant_rule_is_live as live
+
+        marker = IG.EXPIRY_MARKER
+        for bad in ("\u00b2", "\u0663", " ", "-1", "0", "1e9", "%s%d" % (marker, 0),
+                    marker + "\u0661\u0662", marker + " %d" % (NOW + 99),
+                    marker + "-%d" % (NOW + 99), marker + "0x10"):
+            self.assertFalse(live("igrant-x", bad, NOW), repr(bad))
+
+    def test_the_direct_selector_path_applies_the_same_expiry(self):
+        self.open(lifetime_sec=60)
+        kw = dict(source_ip=SOURCE, destination="security.ubuntu.com",
+                  protocol="https", port=443)
+        with mock.patch.object(IG.time, "time", return_value=NOW + 30):
+            before = v24.evaluate_selector_policy(self.plane, "internet", **kw)
+        with mock.patch.object(IG.time, "time", return_value=NOW + 60):
+            after = v24.evaluate_selector_policy(self.plane, "internet", **kw)
+        self.assertTrue(before["matched_rules"], before)
+        self.assertFalse(after["matched_rules"], after)
+
     def test_the_gateway_reads_the_expiry_from_the_policy_not_a_private_file(self):
         self.open()
         self.store.unlink()
