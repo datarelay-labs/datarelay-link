@@ -40,6 +40,7 @@ pass "SET_PROXY_ARGV_CARRIES_THE_URL"
 # The argv the dispatcher now produces must be accepted by the backend's own
 # argument validation (usage errors return 2 before any host change).
 export FRP_CLIENT_SOURCED=1
+export FRP_HEALTH_CHECK_PY="$ROOT/lib/frp_health_check.py"
 # shellcheck source=../install-client.sh
 . "$ROOT/install-client.sh"
 export FRP_CLIENT_TEST_ROOT="$TREE"

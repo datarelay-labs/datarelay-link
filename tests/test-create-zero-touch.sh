@@ -174,6 +174,21 @@ for platform in linux windows macos; do
 done
 pass "F005_ZERO_TOUCH_INVALID_SELECTION_PRESERVES_DRAFT"
 
+# An owner-selected customer proxy is dispatched exactly once, credential-free.
+run_repl "$SERVER" "$WORKDIR/zt-proxy.out" \
+  "set enrollment zero-touch" 1 proxy-zt "" "http://proxy.example.net:3128" 1 22 exit \
+  || fail "zero-touch with customer proxy"
+python3 - "$WORKDIR/zt-proxy.out" <<'PYPROXY' || fail "customer proxy dispatch"
+import json, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+lines = [x for x in text.splitlines() if x.startswith("DISPATCH_ARGV\t")]
+assert lines, "missing dispatch"
+argv = json.loads(lines[-1].split("\t", 1)[1])
+assert argv.count("--proxy") == 1, argv
+assert argv[argv.index("--proxy") + 1] == "http://proxy.example.net:3128", argv
+PYPROXY
+pass "ZERO_TOUCH_CUSTOMER_PROXY_DISPATCHED"
+
 # --- Guided: SSH only ---
 # set enrollment zero-touch → platform(Linux) → identity → SSH only
 run_repl "$SERVER" "$WORKDIR/zt-ssh.out" \
