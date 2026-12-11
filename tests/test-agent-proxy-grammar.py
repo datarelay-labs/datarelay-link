@@ -69,7 +69,7 @@ class Catalog(unittest.TestCase):
             entry = BY_PATH[path]
             self.assertEqual(entry["roles"], "client", path)
             self.assertTrue(entry["summary"], path)
-            self.assertIn(path, entry["examples"], path)
+            self.assertTrue(any(x.startswith(path) for x in entry["examples"]), path)
             self.assertFalse(entry["hidden"], path)
         detail = BY_PATH["set proxy"]["detail"]
         self.assertIn("this Agent", detail)

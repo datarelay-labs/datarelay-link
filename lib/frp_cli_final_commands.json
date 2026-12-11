@@ -3671,7 +3671,6 @@
     "summary": "Set the customer proxy this Agent uses",
     "detail": "Route this Agent's Server connections through a customer HTTP CONNECT proxy, for example http://10.10.10.100:8080. The setting applies to this Agent only and changes no operating system proxy settings. Do not put credentials in the URL; if the proxy requires authentication the username and password are requested interactively and stored locally with owner-only permissions. The route is verified before the setting is applied; on failure the previous setting is restored. Agent identity and allocated public ports are preserved.",
     "examples": [
-      "set proxy",
       "set proxy http://10.10.10.100:8080"
     ],
     "args": [
