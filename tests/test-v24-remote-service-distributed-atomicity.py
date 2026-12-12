@@ -28,12 +28,32 @@ MACHINE = "aabbccddeeff00112233445566778899"
 HOST = "branch-gateway"
 
 
+def patched_opener(handler):
+    """Intercept the Agent's management HTTPS call.
+
+    _request_json carries every call through AGENT_PROXY.build_opener (the
+    customer-proxy-aware opener), not urllib.request.urlopen, so this is the
+    seam that decides what the "network" returns.  handler(req, real_open)
+    may raise or call real_open(req) to reach the real in-process Server.
+    """
+    real_build = mgmt.AGENT_PROXY.build_opener
+
+    def build(cfg, context=None):
+        real = real_build(cfg, context)
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return handler(req, lambda r: real.open(r, timeout=timeout))
+        return _Opener()
+    return mock.patch.object(mgmt.AGENT_PROXY, 'build_opener', side_effect=build)
+
+
 class RemoteServiceDistributedAtomicity(unittest.TestCase):
     def test_backend_unavailable_before_mutation_queues_create_and_delete(self):
-        def unavailable(req, **kwargs):
+        def unavailable(req, real_open):
             raise urllib.error.HTTPError(req.full_url, 502, 'Bad Gateway', {},
                                          io.BytesIO(b'<html>Bad Gateway</html>'))
-        with mock.patch.object(mgmt.urllib.request, 'urlopen', side_effect=unavailable), \
+        with patched_opener(unavailable), \
                 mock.patch.object(mgmt, 'upsert_remote_service_on_server', wraps=mgmt.upsert_remote_service_on_server) as upsert, \
                 mock.patch.object(mgmt, 'delete_remote_service_on_server', wraps=mgmt.delete_remote_service_on_server) as delete:
             v24.set_remote_service_agent(self.agent, 'queued-ssh', destination='this-host',
@@ -53,8 +73,10 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         errors = [urllib.error.HTTPError(self.base_url, 401, 'Unauthorized', {}, io.BytesIO(b'{}')),
                   urllib.error.URLError(ssl.SSLCertVerificationError('certificate verification failed'))]
         for error in errors:
+            def raising(req, real_open, error=error):
+                raise error
             with self.subTest(error=type(error).__name__), \
-                    mock.patch.object(mgmt.urllib.request, 'urlopen', side_effect=error):
+                    patched_opener(raising):
                 before = self.agent.current_revision()
                 with self.assertRaises(ControlPlaneError):
                     v24.set_remote_service_agent(self.agent, 'unsafe-ssh', destination='this-host',
@@ -64,13 +86,12 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
                 self.assertEqual(self.agent.current_revision(), before)
 
     def test_unavailable_mutating_response_is_not_reclassified_as_offline(self):
-        real_urlopen = mgmt.urllib.request.urlopen
-        def response_failure(req, **kwargs):
+        def response_failure(req, real_open):
             if req.get_method() == 'POST':
                 raise urllib.error.HTTPError(req.full_url, 503, 'Unavailable', {}, io.BytesIO(b'{}'))
-            return real_urlopen(req, **kwargs)
+            return real_open(req)
         before = self.agent.current_revision()
-        with mock.patch.object(mgmt.urllib.request, 'urlopen', side_effect=response_failure):
+        with patched_opener(response_failure):
             with self.assertRaises(ControlPlaneError):
                 v24.set_remote_service_agent(self.agent, 'ambiguous-ssh', destination='this-host',
                                              service='ssh', enabled=True, oneshot=True,
