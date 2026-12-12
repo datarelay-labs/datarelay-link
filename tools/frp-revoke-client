@@ -4,6 +4,8 @@
 Service port reservations are left in place. This is not the same as
 frp-release-service / frp-release-client.
 """
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import fcntl
 import importlib.util

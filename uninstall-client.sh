@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
-  export PYTHONDONTWRITEBYTECODE=1
-fi
+export PYTHONDONTWRITEBYTECODE=1
 
 # Resolve discovery/invalid arguments before privilege checks or host mutation.
 while [[ $# -gt 0 ]]; do

@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
-  export PYTHONDONTWRITEBYTECODE=1
-fi
+export PYTHONDONTWRITEBYTECODE=1
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${_SCRIPT_DIR}/../lib/frp-common.sh" ]]; then
