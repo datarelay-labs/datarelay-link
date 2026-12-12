@@ -7,6 +7,12 @@ trap 'if [[ -f "$WORK/block.pid" ]]; then kill "$(cat "$WORK/block.pid")" 2>/dev
 export FRP_CLIENT_SOURCED=1 FRP_CLIENT_TEST_ROOT="$WORK/tree"
 export PROXY_SIGNAL_LOG="$WORK/actions.log" PROXY_SIGNAL_BLOCK="$WORK/block"
 PROXY_SIGNAL_SOURCE="${PROXY_SIGNAL_SOURCE:-$ROOT/lib/frp-client-common.sh}"
+if grep -Eq "trap 'exit 130' INT TERM" "$ROOT/tools/frp-client" || \
+  [[ "$(grep -Fc "trap 'exit 130' INT" "$ROOT/tools/frp-client")" -lt 2 ]] || \
+  [[ "$(grep -Fc "trap 'exit 143' TERM" "$ROOT/tools/frp-client")" -lt 2 ]]; then
+  echo "FAIL frp-client signal traps do not preserve per-signal exit status" >&2
+  exit 1
+fi
 mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp"
 touch "$WORK/proxy.py" "$WORK/state.json"
 . "$ROOT/install-client.sh"

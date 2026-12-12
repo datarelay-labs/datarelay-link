@@ -161,13 +161,14 @@ frp_client_restart_runtime_cmd() {
   return 0
 }
 interrupt_set() {
-  # $1 = proxy URL to set. Starts the change, waits until it is blocked in the restart, TERMs it.
+  # $1 = proxy URL to set; $2 = signal (defaults to TERM). Wait until restart blocks.
+  local signal="${2:-TERM}"
   rm -f "$BLOCK_MARK"
   ( IE_BLOCK_RESTART=1 frp_client_proxy_cmd set "$1" ) >"$WORKDIR/int.out" 2>&1 &
   local pid=$! i
   for i in $(seq 1 100); do [[ -e "$BLOCK_MARK" ]] && break; sleep 0.1; done
   [[ -e "$BLOCK_MARK" ]] || { kill "$pid" 2>/dev/null || true; fail "set never reached the restart step"; }
-  kill -TERM "$pid"
+  kill -"$signal" "$pid"
   local rc=0
   wait "$pid" || rc=$?
   INT_RC="$rc"
@@ -175,7 +176,7 @@ interrupt_set() {
 
 # 12a. Interrupted first-time set returns to Direct.
 interrupt_set "http://127.0.0.1:$OK_PORT"
-[[ "$INT_RC" == 130 ]] || fail "interrupted set exit status $INT_RC (want 130)"
+[[ "$INT_RC" == 143 ]] || fail "interrupted set exit status $INT_RC (want 143)"
 [[ ! -e "$STORE" ]] || fail "interrupted first set left a store"
 grep -q proxyURL "$TOML" && fail "interrupted first set left proxyURL in frpc.toml"
 [[ ! -e "$TREE/etc/frp/agent-proxy.json.candidate" && ! -e "$TREE/etc/frp/agent-proxy.json.previous" ]] \
@@ -184,11 +185,17 @@ grep -q proxyURL "$TOML" && fail "interrupted first set left proxyURL in frpc.to
 frp_client_proxy_cmd show >/dev/null || fail "lock not reusable after interrupt"
 pass "interrupted first set returns to Direct and frees the lock"
 
+# INT retains the conventional 128+SIGINT status on an independent first set.
+interrupt_set "http://127.0.0.1:$OK_PORT" INT
+[[ "$INT_RC" == 130 ]] || fail "interrupted set exit status $INT_RC (want 130)"
+[[ ! -e "$STORE" ]] || fail "interrupted INT set left a store"
+pass "SIGINT interrupted first set returns to Direct"
+
 # 12b. Interrupted change over an existing proxy restores that proxy in store and frpc.toml.
 frp_client_proxy_cmd set "http://127.0.0.1:$OK_PORT" >/dev/null 2>&1 || fail "baseline set"
 cp "$STORE" "$WORKDIR/store.keep"
 interrupt_set "http://127.0.0.1:$OK2_PORT"
-[[ "$INT_RC" == 130 ]] || fail "interrupted change exit status $INT_RC (want 130)"
+[[ "$INT_RC" == 143 ]] || fail "interrupted change exit status $INT_RC (want 143)"
 cmp -s "$STORE" "$WORKDIR/store.keep" || fail "interrupted change did not restore the previous store"
 grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$TOML" || fail "frpc.toml disagrees with the store after interrupt"
 grep -q "$OK2_PORT" "$TOML" && fail "new proxy leaked into frpc.toml"

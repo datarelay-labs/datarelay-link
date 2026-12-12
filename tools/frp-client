@@ -918,7 +918,8 @@ frp_client_interactive() {
   frp_copy_state "$current" "$CANDIDATE_FILE"
   frp_acquire_client_lock || exit 1
   trap 'rm -f "$CANDIDATE_FILE"; unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-  trap 'exit 130' INT TERM
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   local choice
   while true; do
@@ -1404,7 +1405,8 @@ frp_client_cmd_main() {
       fi
       frp_acquire_client_lock || exit 1
       trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-      trap 'exit 130' INT TERM
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
       frp_apply_candidate
       ;;
     update)
