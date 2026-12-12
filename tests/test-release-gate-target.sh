@@ -143,20 +143,26 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B - "$ROOT" <<'PY'
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
-import yaml
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 source = Path(sys.argv[1])
-release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
-scenarios = yaml.safe_load((source / ".engineering/tests.yaml").read_text())["scenarios"]
-by_id = {scenario["id"]: scenario for scenario in scenarios}
-assert release["preflight_required"] is True
-assert release["preflight_command"] == "python3 scripts/check-pre-release-exhaustive-gates.py --gate all"
-assert by_id["DRLINK-CLI-FEATURE-SCENARIO-RELEASE"]["triggers"] == ["release"]
-assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
+if yaml is None:
+    print("SKIP YAML release/test contract parsing: PyYAML is unavailable")
+else:
+    release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
+    scenarios = yaml.safe_load((source / ".engineering/tests.yaml").read_text())["scenarios"]
+    by_id = {scenario["id"]: scenario for scenario in scenarios}
+    assert release["preflight_required"] is True
+    assert release["preflight_command"] == "python3 scripts/check-pre-release-exhaustive-gates.py --gate all"
+    assert by_id["DRLINK-CLI-FEATURE-SCENARIO-RELEASE"]["triggers"] == ["release"]
+    assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
 
 def fixture(root):
     (root / "tests/lib").mkdir(parents=True)
@@ -188,6 +194,10 @@ doc={"schema_version":1,"pass_name":pass_name,"git_head":head,
      "evidence_paths":{"summary.txt":True,"matrix.log":True}}
 open(path,"w").write(json.dumps(doc))
 PYDOC
+if [[ "${MOCK_CHANGE_HEAD:-0}" == 1 ]]; then
+  git -C "$root" -c user.name='Qualification Test' -c user.email='qualification@example.test' \
+    commit --allow-empty -qm 'simulate HEAD mutation during PASS1'
+fi
 ''')
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run(["git", "-C", str(root), "config", "user.name", "Qualification Test"], check=True)
@@ -216,6 +226,9 @@ with tempfile.TemporaryDirectory() as temporary:
     final = dict(line.split("=", 1) for line in
                  (root / "e2e-reports/release-qualification/state.env").read_text().splitlines())
     assert final["NEXT"] == "DONE" and (root / "e2e-reports/release-qualification/qualification-evidence.json").is_file()
+    rejected = run()
+    assert rejected.returncode != 0 and "already recorded" in rejected.stderr, rejected.stdout + rejected.stderr
+    assert not list((root / "e2e-reports/release-qualification").glob("state.env.tmp.*"))
     calls = (root / "preflight.log").read_text().splitlines()
     assert calls == ["cli-feature-scenario", "full-user-e2e-pass1",
                      "cli-feature-scenario", "full-user-e2e-pass2"], calls
@@ -230,18 +243,35 @@ with tempfile.TemporaryDirectory() as temporary:
     assert failed.returncode != 0
     assert not (root / "e2e-reports/release-qualification/state.env").exists()
 
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary) / "candidate"
+    root.mkdir()
+    fixture(root)
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_CHANGE_HEAD="1")
+    changed = subprocess.run(["bash", str(root / "tests/run-release-qualification-pass.sh")],
+                             env=env, capture_output=True, text=True, timeout=20)
+    assert changed.returncode != 0 and "PASS1 changed HEAD" in changed.stderr, changed.stdout + changed.stderr
+    assert not (root / "e2e-reports/release-qualification/state.env").exists()
+
 script = (source / "tests/run-production-realistic-qualification.sh").read_text().splitlines()
 logical = []
 pending = ""
 for line in script:
     part = line.rstrip()
+    if not pending and part.lstrip().startswith("#"):
+        continue
     pending += part[:-1] + " " if part.endswith("\\") else part
     if not part.endswith("\\"):
-        if pending.strip(): logical.append(pending.strip())
+        if pending.strip():
+            logical.append(pending.strip())
         pending = ""
 qualified = []
+import shlex
 for command in logical:
-    tokens = shlex.split(command)
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise AssertionError("invalid shell quoting in non-comment qualification command: %r: %s" % (command, exc))
     for index, token in enumerate(tokens[:-1]):
         if token == "bash" and tokens[index + 1].startswith("$ROOT/tests/run-real-e2e"):
             qualified.append({item.split("=", 1)[0] for item in tokens[:index] if "=" in item})
@@ -250,6 +280,21 @@ assert len(qualified) >= 3, qualified
 assert all(required <= assignments for assignments in qualified), qualified
 print("PASS RELEASE_QUALIFICATION_BEHAVIOR_AND_STRUCTURE")
 PY
+
+# Retain focused checks for release protections whose entire host scenario is
+# intentionally not run by this hermetic target test.
+assert_contains() { grep -Fq -- "$2" "$ROOT/$1" || fail "$1 lost required protection: $2"; }
+assert_contains tests/run-real-e2e.sh 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-}"'
+assert_contains tests/run-real-e2e.sh 'SSH target resolves to this E2E controller host'
+assert_contains tests/run-production-realistic-qualification.sh 'PHASE=DATA_RELAY_LINK_V2_4_0_FINAL_PRODUCTION_REALISTIC_QUALIFICATION'
+if grep -q 'V2_3_1' "$ROOT/tests/run-production-realistic-qualification.sh"; then fail 'retired V2_3_1 phase label returned'; fi
+assert_contains tests/run-production-realistic-qualification.sh 'UPGRADE_V230_TO_V240 BLOCKED'
+assert_contains tests/run-production-realistic-qualification.sh 'CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED'
+assert_contains tests/run-production-realistic-qualification.sh 'pq_failed_gates'
+assert_contains tests/lib/prod-qual-common.sh 'pq_precheck_hosts()'
+assert_contains tests/run-release-qualification-pass.sh 'PASS1 changed HEAD from'
+assert_contains tests/run-release-qualification-pass.sh 'qualification for $HEAD is already recorded'
+assert_contains tests/run-release-qualification-pass.sh 'mv "$state_tmp" "$STATE"'
 
 echo "PASS RELEASE_GATE_TARGET"
 echo "RELEASE_GATE_TARGET_TEST=PASS"
