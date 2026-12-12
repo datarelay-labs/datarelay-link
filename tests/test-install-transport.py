@@ -171,6 +171,108 @@ class InstallTransport(unittest.TestCase):
         self.assertIn(b"Upgrade: drlink-install/1", request)
         self.assertIn(b"Proxy-Authorization: Basic ", request)
 
+    def test_customer_connect_is_first_hop_with_basic_auth_and_no_direct_fallback(self):
+        class ProxySocket:
+            def __init__(self, status=b"HTTP/1.1 200 Connection Established\r\n\r\n"):
+                self.sent = []
+                self.response = bytearray(status)
+                self.closed = False
+            def sendall(self, data): self.sent.append(data)
+            def recv(self, size):
+                chunk = bytes(self.response[:size])
+                del self.response[:size]
+                return chunk
+            def close(self): self.closed = True
+
+        with tempfile.TemporaryDirectory() as temp:
+            ca = Path(temp) / "server-ca.crt"
+            ca.write_text("fixture CA")
+            config = {
+                "server_host": "management.example.test", "server_port": 443,
+                "server_ca": str(ca), "grant_id": "ig_0123456789abcdef",
+                "session_secret": "one-time-session-secret",
+                "customer_proxy": {"host": "proxy.example.test", "port": 8080,
+                                   "username": "agent-user", "password": "proxy-secret"},
+            }
+            proxy_sock = ProxySocket()
+            wrapped = object()
+            with mock.patch.object(transport.socket, "create_connection", return_value=proxy_sock) as connect, \
+                 mock.patch.object(transport.ssl, "create_default_context") as context_factory:
+                context_factory.return_value.wrap_socket.return_value = wrapped
+                self.assertIs(transport._connect_management(config), wrapped)
+            connect.assert_called_once_with(("proxy.example.test", 8080), timeout=transport.CONNECT_TIMEOUT)
+            context_factory.assert_called_once_with(cafile=str(ca))
+            context_factory.return_value.wrap_socket.assert_called_once_with(
+                proxy_sock, server_hostname="management.example.test")
+            request = b"".join(proxy_sock.sent)
+            self.assertIn(b"CONNECT management.example.test:443 HTTP/1.1", request)
+            self.assertIn(b"Proxy-Authorization: Basic ", request)
+            self.assertNotIn(b"proxy-secret", request)
+
+            denied = ProxySocket(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            with mock.patch.object(transport.socket, "create_connection", return_value=denied) as connect, \
+                 mock.patch.object(transport.ssl, "create_default_context") as context_factory:
+                with self.assertRaises(transport.TransportError):
+                    transport._connect_management(config)
+            connect.assert_called_once()
+            context_factory.assert_not_called()
+            self.assertTrue(denied.closed)
+
+    def test_management_artifact_tunnel_is_pinned_to_server_and_chains_customer_proxy(self):
+        class ProxySocket:
+            def __init__(self, status=b"HTTP/1.1 200 Connection Established\r\n\r\n"):
+                self.sent = []
+                self.response = bytearray(status)
+                self.closed = False
+            def sendall(self, data): self.sent.append(data)
+            def recv(self, size):
+                chunk = bytes(self.response[:size])
+                del self.response[:size]
+                return chunk
+            def close(self): self.closed = True
+
+        with tempfile.TemporaryDirectory() as temp:
+            ca = Path(temp) / "server-ca.crt"
+            ca.write_text("fixture CA")
+            config = {
+                "management_only": True, "server_host": "management.example.test",
+                "server_port": 443, "server_ca": str(ca),
+                "customer_proxy": {"host": "proxy.example.test", "port": 8080,
+                                   "username": "agent-user", "password": "proxy-secret"},
+            }
+            self.assertIs(transport.validate_config(config), config)
+            proxy_sock = ProxySocket()
+            with mock.patch.object(transport.socket, "create_connection", return_value=proxy_sock) as connect:
+                self.assertIs(transport._management_tunnel_connect(
+                    config, ("management.example.test", 443)), proxy_sock)
+            connect.assert_called_once_with(("proxy.example.test", 8080), timeout=transport.CONNECT_TIMEOUT)
+            request = b"".join(proxy_sock.sent)
+            self.assertIn(b"CONNECT management.example.test:443 HTTP/1.1", request)
+            self.assertIn(b"Proxy-Authorization: Basic ", request)
+            self.assertNotIn(b"proxy-secret", request)
+
+            with mock.patch.object(transport.socket, "create_connection") as connect:
+                with self.assertRaises(transport.TransportError):
+                    transport._management_tunnel_connect(
+                        config, ("updates.example.test", 443))
+            connect.assert_not_called()
+
+            direct = ProxySocket()
+            no_proxy = dict(config, customer_proxy=None)
+            with mock.patch.object(transport.socket, "create_connection", return_value=direct) as connect:
+                self.assertIs(transport._management_tunnel_connect(
+                    no_proxy, ("management.example.test", 443)), direct)
+            connect.assert_called_once_with(("management.example.test", 443),
+                                            timeout=transport.CONNECT_TIMEOUT)
+
+            denied = ProxySocket(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            with mock.patch.object(transport.socket, "create_connection", return_value=denied) as connect:
+                with self.assertRaises(transport.TransportError):
+                    transport._management_tunnel_connect(
+                        config, ("management.example.test", 443))
+            connect.assert_called_once()
+            self.assertTrue(denied.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

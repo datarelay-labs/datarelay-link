@@ -5745,6 +5745,67 @@ frp_client_install_grant_run() {
   return "$rc"
 }
 
+frp_client_server_artifact_curl() {
+  # Server-local qualified artifacts use a loopback CONNECT adapter that can
+  # reach only this pinned DRLink origin. The saved customer proxy remains the
+  # first hop when configured; repository grants are not widened for this path.
+  local local_info origin ca module python transport_py config rc=0
+  local_info="$(frp_client_server_local_update_origin)" || {
+    echo "ERROR: cannot resolve the configured DRLink artifact origin." >&2
+    return 1
+  }
+  IFS=$'\t' read -r origin ca <<<"$local_info"
+  module="$(frp_client_install_grant_py)" || return 1
+  python="$(frp_client_install_grant_python)" || return 1
+  transport_py="$(dirname "$module")/drlink_install_transport.py"
+  [[ -f "$transport_py" ]] || {
+    echo "ERROR: authenticated DRLink install transport is unavailable." >&2
+    return 1
+  }
+  config="$(mktemp "${TMPDIR:-/tmp}/drlink-management-transport.XXXXXX")" || return 1
+  chmod 600 "$config" || { rm -f "$config"; return 1; }
+  if ! "$python" - "$module" "$config" "$origin" "$ca" <<'PY'
+import importlib.util
+import json
+import os
+import sys
+from urllib.parse import urlparse
+
+module_path, config_path, origin, ca = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(os.path.abspath(module_path)))
+spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_artifact_proxy", module_path)
+module = importlib.util.module_from_spec(spec)
+sys.modules.setdefault("drlink_mgmt_sync_artifact_proxy", module)
+spec.loader.exec_module(module)
+parsed = urlparse(origin)
+if parsed.scheme != "https" or not parsed.hostname:
+    raise SystemExit("ERROR: DRLink artifact origin is not verified HTTPS")
+proxy = module.AGENT_PROXY.load_proxy()
+customer = None
+if proxy is not None:
+    customer = {"host": proxy.host, "port": proxy.port}
+    if proxy.authenticated:
+        customer.update({"username": proxy.username, "password": proxy.password})
+config = {
+    "management_only": True,
+    "server_host": parsed.hostname,
+    "server_port": parsed.port or 443,
+    "server_ca": ca,
+    "customer_proxy": customer,
+}
+with open(config_path, "w", encoding="utf-8") as stream:
+    json.dump(config, stream, separators=(",", ":"))
+os.chmod(config_path, 0o600)
+PY
+  then
+    rm -f "$config"
+    return 1
+  fi
+  "$python" "$transport_py" --config "$config" -- curl --max-redirs 0 "$@" || rc=$?
+  rm -f "$config"
+  return "$rc"
+}
+
 frp_client_proxy_cmd() {
   local action="${1:-show}" py dir state token rc=0
   shift || true
@@ -7366,8 +7427,10 @@ frp_client_verify_fresh_source_provenance() {
   }
   ca="${1:-$(frp_allocator_ca_path)}"
   work="$(mktemp -d)" || return 1
-  if ! curl -fsSL --proto '=https' --cacert "$ca" "$origin/artifacts/manifest.json" -o "$work/manifest.json" \
-      || ! curl -fsSL --proto '=https' --cacert "$ca" "$origin/artifacts/SHA256SUMS" -o "$work/SHA256SUMS"; then
+  if ! frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
+      "$origin/artifacts/manifest.json" -o "$work/manifest.json" \
+      || ! frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
+      "$origin/artifacts/SHA256SUMS" -o "$work/SHA256SUMS"; then
     rm -rf "$work"
     return 1
   fi
@@ -7448,7 +7511,7 @@ frp_client_fetch_and_upgrade() {
     IFS=$'\t' read -r origin ca <<<"$local_info"
 
     echo "Downloading qualified update metadata from DRLink Server..."
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    frp_client_server_artifact_curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$manifest" "${origin}/artifacts/manifest.json" || {
       echo "ERROR: failed to download Server-local qualified artifact manifest" >&2
       frp_emit_failure_class INTEGRITY_FAILED
@@ -7478,13 +7541,13 @@ frp_client_fetch_and_upgrade() {
       return 1
     fi
 
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    frp_client_server_artifact_curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$metadata" "${origin}/artifacts/SHA256SUMS" || {
       echo "ERROR: failed to download Server-local update integrity metadata" >&2
       frp_emit_failure_class INTEGRITY_FAILED
       return 1
     }
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
+    frp_client_server_artifact_curl -fL --retry 3 --connect-timeout 10 --max-time 120 --cacert "$ca" \
       -o "$archive" "${origin}/artifacts/agent/bootstrap-client.sh" || {
       echo "ERROR: failed to download Server-local Agent software update bundle" >&2
       frp_emit_failure_class DOWNLOAD_FAILED

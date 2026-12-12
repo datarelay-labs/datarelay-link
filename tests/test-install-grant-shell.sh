@@ -18,7 +18,12 @@ import argparse, json, os, subprocess, sys
 p = argparse.ArgumentParser(); p.add_argument('--config', required=True); p.add_argument('command', nargs=argparse.REMAINDER)
 a = p.parse_args(); cmd = a.command[1:] if a.command[:1] == ['--'] else a.command
 cfg = json.load(open(a.config, encoding='utf-8'))
-assert cfg['grant_id'] == 'ig_stub' and cfg['session_secret'] == 'one-time-session-secret'
+if cfg.get('management_only'):
+    assert cfg['server_host'] == 'server.example.test' and cfg['server_port'] == 443
+    assert cfg['server_ca'].endswith('/server-ca.crt')
+    assert 'grant_id' not in cfg and 'session_secret' not in cfg
+else:
+    assert cfg['grant_id'] == 'ig_stub' and cfg['session_secret'] == 'one-time-session-secret'
 env = dict(os.environ)
 for key in ('NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy'): env.pop(key, None)
 env.update({k: 'http://127.0.0.1:18080' for k in ('http_proxy','https_proxy','HTTP_PROXY','HTTPS_PROXY')})
@@ -165,5 +170,32 @@ grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu' "$CALLS" \
   || fail "pre-enrollment bootstrap grant path was not used"
 grep -qx 'close ig_stub' "$CALLS" || fail "bootstrap grant was not closed"
 pass "bootstrap install grant is bound to the existing one-time ticket"
+
+# 8. Server-local artifact fetches use a management-only tunnel, with no grant
+# credential and no redirect following; the only configured target is DRLink.
+frp_client_server_local_update_origin() {
+  printf 'https://server.example.test\t%s\n' "$STUBLIB/server-ca.crt"
+}
+MOCKBIN="$WORKDIR/mockbin"
+mkdir -p "$MOCKBIN"
+cat >"$MOCKBIN/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$HTTPS_PROXY|$*" >>"$IG_ARTIFACT_CALLS"
+SH
+chmod 0755 "$MOCKBIN/curl"
+export IG_ARTIFACT_CALLS="$WORKDIR/artifact-calls.log"
+export PATH="$MOCKBIN:$PATH"
+export TMPDIR="$WORKDIR"
+: >"$IG_ARTIFACT_CALLS"
+frp_client_server_artifact_curl -fL --cacert "$STUBLIB/server-ca.crt" \
+  https://server.example.test/artifacts/manifest.json -o "$WORKDIR/manifest.json" \
+  || fail "Server-local artifact transport failed"
+grep -q '^http://127.0.0.1:18080|--max-redirs 0 ' "$IG_ARTIFACT_CALLS" \
+  || fail "Server-local artifact curl did not use the process-scoped adapter"
+grep -q 'server.example.test/artifacts/manifest.json' "$IG_ARTIFACT_CALLS" \
+  || fail "Server-local artifact target was not preserved"
+[[ -z "$(find "$WORKDIR" -maxdepth 1 -name 'drlink-management-transport.*' -print -quit)" ]] \
+  || fail "management transport credential file was not removed"
+pass "Server-local artifacts use a pinned management-only process adapter"
 
 echo "INSTALL_GRANT_SHELL_TEST=PASS"

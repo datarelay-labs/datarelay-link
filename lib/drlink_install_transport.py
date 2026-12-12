@@ -32,7 +32,7 @@ class TransportError(Exception):
     pass
 
 
-def parse_authority(value):
+def parse_authority(value, allow_ip=False):
     match = _AUTHORITY_RE.match(str(value or ""))
     if not match:
         raise TransportError("package manager requested an invalid CONNECT target")
@@ -40,12 +40,13 @@ def parse_authority(value):
     port = int(match.group(2))
     if port < 1 or port > 65535 or ".." in host or host.endswith("."):
         raise TransportError("package manager requested an invalid CONNECT target")
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        raise TransportError("package manager CONNECT target must be an approved FQDN")
+    if not allow_ip:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise TransportError("package manager CONNECT target must be an approved FQDN")
     return host, port
 
 
@@ -61,7 +62,7 @@ def _read_headers(sock, limit=MAX_HEADER):
     return bytes(data)
 
 
-def _parse_proxy_request(data):
+def _parse_proxy_request(data, allow_ip=False):
     try:
         text = data.decode("iso-8859-1")
         lines = text[:-4].split("\r\n")
@@ -74,7 +75,7 @@ def _parse_proxy_request(data):
         raise TransportError("unsupported package manager request method")
     upstream_request = None
     if method == "CONNECT":
-        host, port = parse_authority(target)
+        host, port = parse_authority(target, allow_ip=allow_ip)
         upstream_request = None
     else:
         # apt and RPM clients use absolute-form requests for plain HTTP mirrors.
@@ -152,9 +153,10 @@ def validate_config(config):
     ca_file = str(config.get("server_ca") or "")
     if not ca_file or not os.path.isfile(ca_file):
         raise TransportError("pinned DRLink Server CA is unavailable")
+    management_only = config.get("management_only") is True
     grant_id = str(config.get("grant_id") or "")
     secret = str(config.get("session_secret") or "")
-    if not re.match(r"^ig_[0-9a-f]{16}$", grant_id) or not secret:
+    if not management_only and (not re.match(r"^ig_[0-9a-f]{16}$", grant_id) or not secret):
         raise TransportError("authenticated installation grant is incomplete")
     proxy = config.get("customer_proxy")
     if proxy is not None:
@@ -236,6 +238,38 @@ def _server_connect(config, target):
         raise
 
 
+def _management_tunnel_connect(config, target):
+    host, port = target
+    if host.lower().rstrip(".") != str(config["server_host"]).lower().rstrip(".") or \
+            int(port) != int(config["server_port"]):
+        raise TransportError("management-only transport refused a non-Server destination")
+    proxy = config.get("customer_proxy")
+    if not proxy:
+        return socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+    sock = socket.create_connection(
+        (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
+    )
+    authority = "%s:%d" % (host, port)
+    request = [
+        "CONNECT %s HTTP/1.1" % authority,
+        "Host: %s" % authority,
+        "Proxy-Connection: keep-alive",
+    ]
+    if "username" in proxy:
+        request.append("Proxy-Authorization: " + _basic_auth(
+            proxy["username"], proxy["password"]))
+    try:
+        sock.sendall(("\r\n".join(request) + "\r\n\r\n").encode("ascii"))
+        response = _read_headers(sock)
+        status = response.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"200":
+            raise TransportError("customer CONNECT proxy refused the DRLink Server")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
 def _relay(client, upstream):
     last_data = __import__("time").monotonic()
     client.settimeout(RELAY_IDLE_TIMEOUT)
@@ -272,9 +306,17 @@ def make_server(config):
             client.settimeout(CONNECT_TIMEOUT)
             upstream = None
             try:
-                target = _parse_proxy_request(_read_headers(client))
+                management_only = config.get("management_only") is True
+                target = _parse_proxy_request(
+                    _read_headers(client), allow_ip=management_only
+                )
                 host, port, is_connect, upstream_request = target
-                upstream = _server_connect(config, (host, port))
+                if management_only:
+                    if not is_connect:
+                        raise TransportError("management-only transport accepts CONNECT only")
+                    upstream = _management_tunnel_connect(config, (host, port))
+                else:
+                    upstream = _server_connect(config, (host, port))
                 if is_connect:
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 else:
