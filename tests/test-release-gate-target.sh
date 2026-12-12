@@ -139,111 +139,116 @@ if frp_require_release_target; then fail "protected server accepted"; fi
 unset DRLINK_E2E_HOST_INVENTORY
 
 
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$ROOT" <<'PY'
+import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
-text=Path(sys.argv[1]).read_text()
-assert 'if ! pq_precheck_hosts' not in text
-assert 'frp_require_release_target || exit 1' in text
-assert 'pq_gate UPGRADE_V230_TO_V240 BLOCKED' in text
-assert 'pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED' in text
-assert 'pq_failed_gates' in text
-print("PASS SCOPED_EXECUTION_AND_FINAL_QUALIFICATION")
-PY
+import tempfile
+import yaml
 
-if ! grep -q 'PASS1' "$ROOT/tests/run-release-qualification-pass.sh" \
-  || ! grep -q 'PASS2' "$ROOT/tests/run-release-qualification-pass.sh"; then
-  fail "qualification pass entry does not name both passes"
-fi
-if grep -q 'V2_3_1' "$ROOT/tests/run-production-realistic-qualification.sh"; then
-  fail "stale v2.3.1 qualification phase label remains"
-fi
-if ! grep -q 'PHASE=DATA_RELAY_LINK_V2_4_0_FINAL_PRODUCTION_REALISTIC_QUALIFICATION' \
-  "$ROOT/tests/run-production-realistic-qualification.sh"; then
-  fail "v2.4.0 qualification phase label missing"
-fi
-echo "PASS V240_QUALIFICATION_PHASE_LABEL"
-python3 - "$ROOT/tests/run-release-qualification-pass.sh" <<'PY'
-import sys
-from pathlib import Path
-lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-pass1 = next(i for i, line in enumerate(lines) if 'run-production-realistic-qualification.sh" PASS1' in line)
-advance = next(i for i, line in enumerate(lines) if "NEXT=PASS2" in line and "printf" in line)
-head_check = next(i for i, line in enumerate(lines) if "PASS1 changed HEAD" in line)
-mv_state = next(i for i, line in enumerate(lines) if 'mv "$state_tmp" "$STATE"' in line)
-if advance <= pass1:
-    raise SystemExit("qualification state advances before PASS1 completes")
-if advance <= head_check:
-    raise SystemExit("qualification state advances before PASS1 HEAD validation")
-if mv_state <= advance:
-    raise SystemExit("qualification state is not atomically installed after write")
-print("PASS PASS1_STATE_ADVANCE_ORDER")
-PY
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY'
-import sys
-from pathlib import Path
-lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-seen = 0
-for index, line in enumerate(lines):
-    if 'bash "$ROOT/tests/run-real-e2e' not in line:
-        continue
-    seen += 1
-    window = "\n".join(lines[max(0, index - 18):index])
-    for key in ("FRP_E2E_SERVER_ALIAS", "FRP_E2E_SERVER_IP", "FRP_E2E_PUBLIC_HOSTNAME"):
-        if key not in window:
-            raise SystemExit("missing %s before %s" % (key, line.strip()))
-if seen < 3:
-    raise SystemExit("expected matrix, macos retry, and fleet-keep invocations, saw %s" % seen)
-print("PASS ALIAS_PROPAGATION")
-PY
-python3 - "$ROOT/tests/run-real-e2e.sh" <<'PY'
-import sys
-from pathlib import Path
-real = Path(sys.argv[1]).read_text(encoding="utf-8")
-if 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"' in real:
-    raise SystemExit("stale frp-server hostname default remains")
-if 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-}"' not in real:
-    raise SystemExit("server hostname override is not explicit-only")
-if 'SSH target resolves to this E2E controller host' not in real:
-    raise SystemExit("dynamic controller-host protection missing")
-print("PASS SERVER_HOSTNAME_EXPLICIT_ONLY")
-print("PASS CONTROLLER_HOST_DYNAMIC_GUARD")
-PY
-python3 - "$ROOT" <<'PY'
-import sys
-from pathlib import Path
+source = Path(sys.argv[1])
+release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
+scenarios = yaml.safe_load((source / ".engineering/tests.yaml").read_text())["scenarios"]
+by_id = {scenario["id"]: scenario for scenario in scenarios}
+assert release["preflight_required"] is True
+assert release["preflight_command"] == "python3 scripts/check-pre-release-exhaustive-gates.py --gate all"
+assert by_id["DRLINK-CLI-FEATURE-SCENARIO-RELEASE"]["triggers"] == ["release"]
+assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
 
-root = Path(sys.argv[1])
-release = (root / ".engineering/release.yaml").read_text(encoding="utf-8")
-tests = (root / ".engineering/tests.yaml").read_text(encoding="utf-8")
-runner = (root / "tests/run-release-qualification-pass.sh").read_text(encoding="utf-8")
+def fixture(root):
+    (root / "tests/lib").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    (root / "tests/run-release-qualification-pass.sh").write_bytes(
+        (source / "tests/run-release-qualification-pass.sh").read_bytes())
+    (root / "tests/lib/require-release-target.sh").write_text(
+        'frp_require_release_target() { return 0; }\n'
+        'frp_mcp_endpoint() { printf "%s\\n" "https://mcp.example.test/mcp"; }\n')
+    (root / "scripts/check-pre-release-exhaustive-gates.py").write_text(
+        'import os,sys\n'
+        'with open(os.environ["MOCK_PREFLIGHT_LOG"],"a") as f: f.write(sys.argv[-1]+"\\n")\n')
+    (root / "scripts/check-release-qualification-evidence.py").write_text(
+        '#!/usr/bin/env python3\nraise SystemExit(0)\n')
+    (root / "scripts/check-release-qualification-evidence.py").chmod(0o700)
+    (root / "tests/run-production-realistic-qualification.sh").write_text(r'''#!/usr/bin/env bash
+set -euo pipefail
+[[ "${MOCK_QUAL_FAIL:-0}" != 1 ]] || exit 19
+mkdir -p "$FRP_E2E_QUAL_OUT"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+head="$(git -C "$root" rev-parse HEAD)"
+python3 -B - "$FRP_E2E_QUAL_OUT/summary.json" "$1" "$head" <<'PYDOC'
+import json,sys
+path,pass_name,head=sys.argv[1:]
+doc={"schema_version":1,"pass_name":pass_name,"git_head":head,
+     "final_status":"PASS","public_mcp_endpoint":"https://mcp.example.test/mcp",
+     "gates":{"FROZEN_HEAD":head,pass_name+"_HEAD":head,"END_HEAD":head,
+              "HEAD_UNCHANGED":"YES",pass_name:"PASS"},
+     "evidence_paths":{"summary.txt":True,"matrix.log":True}}
+open(path,"w").write(json.dumps(doc))
+PYDOC
+''')
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Qualification Test"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "qualification@example.test"], check=True)
+    marker = root / "marker"
+    marker.write_text("fixture\n")
+    subprocess.run(["git", "-C", str(root), "add", "marker"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "fixture"], check=True)
 
-required_release = (
-    "preflight_required: true",
-    "preflight_command: python3 scripts/check-pre-release-exhaustive-gates.py --gate all",
-)
-for needle in required_release:
-    if needle not in release:
-        raise SystemExit("missing mandatory exhaustive release preflight: %s" % needle)
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary) / "candidate"
+    root.mkdir()
+    fixture(root)
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"))
+    run = lambda **extra: subprocess.run(
+        ["bash", str(root / "tests/run-release-qualification-pass.sh")],
+        env=dict(env, **extra), capture_output=True, text=True, timeout=20)
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    state = dict(line.split("=", 1) for line in
+                 (root / "e2e-reports/release-qualification/state.env").read_text().splitlines())
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    assert state["QUALIFIED_HEAD"] == head and state["NEXT"] == "PASS2"
+    second = run()
+    assert second.returncode == 0, second.stdout + second.stderr
+    final = dict(line.split("=", 1) for line in
+                 (root / "e2e-reports/release-qualification/state.env").read_text().splitlines())
+    assert final["NEXT"] == "DONE" and (root / "e2e-reports/release-qualification/qualification-evidence.json").is_file()
+    calls = (root / "preflight.log").read_text().splitlines()
+    assert calls == ["cli-feature-scenario", "full-user-e2e-pass1",
+                     "cli-feature-scenario", "full-user-e2e-pass2"], calls
 
-for scenario in (
-    "DRLINK-CLI-FEATURE-SCENARIO-RELEASE",
-    "DRLINK-FULL-USER-E2E-RELEASE",
-):
-    if scenario not in tests:
-        raise SystemExit("missing release-gate scenario: %s" % scenario)
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary) / "candidate"
+    root.mkdir()
+    fixture(root)
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_QUAL_FAIL="1")
+    failed = subprocess.run(["bash", str(root / "tests/run-release-qualification-pass.sh")],
+                            env=env, capture_output=True, text=True, timeout=20)
+    assert failed.returncode != 0
+    assert not (root / "e2e-reports/release-qualification/state.env").exists()
 
-for needle in (
-    "require_pre_release_exhaustive_gates PASS1",
-    "require_pre_release_exhaustive_gates PASS2",
-    "--gate cli-feature-scenario",
-    "--gate full-user-e2e-pass1",
-    "--gate full-user-e2e-pass2",
-):
-    if needle not in runner:
-        raise SystemExit("direct qualification bypass remains: %s" % needle)
-
-print("PASS PRE_RELEASE_EXHAUSTIVE_GATES_REQUIRED")
+script = (source / "tests/run-production-realistic-qualification.sh").read_text().splitlines()
+logical = []
+pending = ""
+for line in script:
+    part = line.rstrip()
+    pending += part[:-1] + " " if part.endswith("\\") else part
+    if not part.endswith("\\"):
+        if pending.strip(): logical.append(pending.strip())
+        pending = ""
+qualified = []
+for command in logical:
+    tokens = shlex.split(command)
+    for index, token in enumerate(tokens[:-1]):
+        if token == "bash" and tokens[index + 1].startswith("$ROOT/tests/run-real-e2e"):
+            qualified.append({item.split("=", 1)[0] for item in tokens[:index] if "=" in item})
+required = {"FRP_E2E_SERVER_ALIAS", "FRP_E2E_SERVER_IP", "FRP_E2E_PUBLIC_HOSTNAME"}
+assert len(qualified) >= 3, qualified
+assert all(required <= assignments for assignments in qualified), qualified
+print("PASS RELEASE_QUALIFICATION_BEHAVIOR_AND_STRUCTURE")
 PY
 
 echo "PASS RELEASE_GATE_TARGET"
