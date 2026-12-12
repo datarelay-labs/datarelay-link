@@ -94,6 +94,7 @@ def test_backend_identity_ip_and_dns():
             'agent-lifecycle',
             'ai-jobs/claim',
             'ai-jobs/complete',
+            'install-grant(?:/close)?',
             'remote-services/[^/]+',
         ):
             if route not in conf:
