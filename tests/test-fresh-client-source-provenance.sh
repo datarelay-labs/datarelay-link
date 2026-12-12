@@ -3,8 +3,7 @@
 # embedded content-parent manifest. Exercise the real verifier and version writer.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-. "$ROOT/lib/frp-common.sh"
-. "$ROOT/lib/frp-client-common.sh"
+. "$ROOT/install-client.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export FRP_CLIENT_TEST_ROOT="$WORK/root"
@@ -45,10 +44,32 @@ curl() {
   done
   cp "$WORK/${url##*/}" "$output"
 }
+frp_client_server_local_update_origin() {
+  printf 'https://owned.test\t%s/ca.crt\n' "$WORK"
+}
+frp_client_server_artifact_curl() { curl "$@"; }
 frp_client_verify_fresh_source_provenance
 [[ "$FRP_EXPECTED_SOURCE_REF" == "$candidate" ]]
 [[ "$FRP_EXPECTED_SOURCE_HEAD" == "$candidate" ]]
 [[ "$FRP_BUNDLE_SHA256" == "$digest" ]]
+frp_client_validate_server_repair_bundle
+[[ "$ALLOCATOR_URL" == 'https://owned.test' ]]
+saved_installer="$FRP_INSTALLER_URL"
+FRP_INSTALLER_URL='https://other.test/artifacts/agent/bootstrap-client.sh'
+if frp_client_validate_server_repair_bundle; then
+  echo 'FAIL: partial repair accepted a non-Server-local installer' >&2; exit 1
+fi
+FRP_INSTALLER_URL="$saved_installer"
+FRP_INSTALLER_URL='https://outside.example.test/bootstrap-client.sh'
+if frp_client_verify_fresh_source_provenance; then
+  echo 'FAIL: fresh Agent accepted a non-Server installer URL' >&2; exit 1
+fi
+unset FRP_INSTALLER_URL FRP_CLIENT_TEST_ROOT
+if frp_client_verify_fresh_source_provenance; then
+  echo 'FAIL: fresh Agent accepted an installer without Server provenance' >&2; exit 1
+fi
+export FRP_CLIENT_TEST_ROOT="$WORK/root"
+FRP_INSTALLER_URL="$saved_installer"
 mkdir -p "$WORK/version"
 frp_write_version_file "$WORK/version/installed-version" client 2.4.0 0.71.0
 grep -q "SOURCE_HEAD=$candidate" "$WORK/version/installed-version"

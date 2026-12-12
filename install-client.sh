@@ -597,6 +597,30 @@ frp_client_repair_server_mismatch_guidance() {
   fi
 }
 
+frp_client_validate_server_repair_bundle() {
+  local local_info origin ca expected_installer previous_allocator
+  local_info="$(frp_client_server_local_update_origin)" || {
+    echo "ERROR: partial Agent repair requires the configured Server's qualified installer." >&2
+    return 1
+  }
+  IFS=$'\t' read -r origin ca <<<"$local_info"
+  expected_installer="${origin%/}/artifacts/agent/bootstrap-client.sh"
+  if [[ -z "${FRP_INSTALLER_URL:-}" || "$FRP_INSTALLER_URL" != "$expected_installer" \
+        || -z "${FRP_BUNDLE_FILE:-}" || ! -f "$FRP_BUNDLE_FILE" ]]; then
+    echo "ERROR: partial Agent repair must use the exact Server-local qualified installer bundle." >&2
+    return 1
+  fi
+  previous_allocator="${ALLOCATOR_URL:-}"
+  ALLOCATOR_URL="${origin%/}/enroll"
+  if ! frp_client_verify_fresh_source_provenance "$ca"; then
+    ALLOCATOR_URL="$previous_allocator"
+    echo "ERROR: partial Agent repair bundle failed Server qualification." >&2
+    return 1
+  fi
+  ALLOCATOR_URL="$previous_allocator"
+  return 0
+}
+
 frp_client_existing_install_message() {
   if frp_zero_touch_active; then
     echo "This Agent is already installed." >&2
@@ -681,6 +705,11 @@ frp_client_main() {
     if frp_client_partial_is_safe_to_repair; then
       if ! frp_client_repair_server_matches_input; then
         frp_client_repair_server_mismatch_guidance
+        frp_emit_failure_class RECOVERY_REQUIRED
+        return 1
+      fi
+      if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" ]] \
+          && ! frp_client_validate_server_repair_bundle; then
         frp_emit_failure_class RECOVERY_REQUIRED
         return 1
       fi

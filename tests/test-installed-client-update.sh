@@ -247,6 +247,18 @@ unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE |
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
 
+# The internal local-source option remains useful to isolated test fixtures,
+# but an enrolled real Agent must not bypass Server-qualified artifacts.
+if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  bash -c 'unset FRP_CLIENT_TEST_ROOT; . "$1"; frp_client_has_enrolled_local_state() { return 0; }; frp_client_fetch_and_upgrade "$2" 0' \
+  _ "$ROOT/lib/frp-client-common.sh" "$ROOT" \
+  >"$WORKDIR/local-source.out" 2>"$WORKDIR/local-source.err"; then
+  fail "enrolled Agent accepted a local-source update bypass"
+fi
+grep -q 'local source updates are refused' "$WORKDIR/local-source.err" \
+  || fail "local-source refusal did not explain Server-qualified updates"
+pass "ENROLLED_LOCAL_SOURCE_UPDATE_REFUSED"
+
 # Keep this suite socket-free: exercise update selection and integrity through
 # the curl fixture; proxy routing is covered by test-install-transport.py.
 install_mock_artifact_transport() {

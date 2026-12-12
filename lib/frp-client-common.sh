@@ -7426,9 +7426,18 @@ frp_client_verify_fresh_source_provenance() {
   # The embedded manifest identifies the content parent. A generated-only
   # candidate is identified by the pinned Server's qualified outer bundle.
   local origin installer="${FRP_INSTALLER_URL:-}" work metadata channel source_ref digest ca expected_channel
-  [[ -n "$installer" ]] || return 0
+  if [[ -z "$installer" ]]; then
+    if [[ -n "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
+      return 0
+    fi
+    echo "ERROR: fresh Agent installs require the configured DRLink Server's qualified installer URL." >&2
+    return 1
+  fi
   origin="$(frp_allocator_origin_url "$ALLOCATOR_URL")" || return 1
-  [[ "$installer" == "$origin/artifacts/agent/bootstrap-client.sh" ]] || return 0
+  if [[ "$installer" != "$origin/artifacts/agent/bootstrap-client.sh" ]]; then
+    echo "ERROR: fresh Agent installs must use the configured DRLink Server's local qualified installer." >&2
+    return 1
+  fi
   [[ -f "${FRP_BUNDLE_FILE:-}" ]] || {
     echo "ERROR: fresh Server-local install requires the downloaded bundle file" >&2
     return 1
@@ -7475,6 +7484,11 @@ frp_client_fetch_and_upgrade() {
   local tmp archive metadata manifest channel source_ref explicit_channel=""
   local server_local=0 origin="" ca="" manifest_expected="" manifest_info="" installed_channel="" local_info=""
   if [[ -n "$source" ]]; then
+    if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" ]] && frp_client_has_enrolled_local_state; then
+      echo "ERROR: enrolled Agent updates must use qualified artifacts from the configured DRLink Server; local source updates are refused." >&2
+      frp_emit_failure_class DOWNLOAD_FAILED
+      return 1
+    fi
     _FRP_CLIENT_UPDATE_KIND=source frp_client_apply_upgrade "$source" "$check_only"
     return $?
   fi
