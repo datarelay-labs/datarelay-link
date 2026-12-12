@@ -280,6 +280,7 @@ PY
 
 PYTHONDONTWRITEBYTECODE=1 python3 -B - "$ROOT" <<'PY'
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -304,6 +305,38 @@ assert "pq_precheck_hosts()" in qual_common
 for item in ("PASS1 changed HEAD from", "qualification for $HEAD is already recorded",
              'mv "$state_tmp" "$STATE"'):
     assert item in pass_script, item
+
+# Execute the actual identity guard in isolation: a controller-host match must
+# abort before qualification can accept the target.
+run_real_lines = (root / "tests/run-real-e2e.sh").read_text().splitlines()
+start = run_real_lines.index("assert_host_identity() {")
+end = run_real_lines.index("}", start)
+guard = "\n".join(run_real_lines[start:end + 1])
+probe = subprocess.run(["bash", "-c", guard + "\n" + r'''
+SSH_OPTS=(); OUT_DIR=/tmp; CONTROLLER_HOST=controller.example.test
+FORBIDDEN_HOST=forbidden.example.test; EXCLUDED_SERVER_HOST=
+note() { printf '%s\n' "$*"; }
+record() { :; }
+ssh() { printf '%s\n' controller.example.test; }
+assert_host_identity fixture controller.example.test server
+'''], capture_output=True, text=True)
+assert probe.returncode == 2, (probe.returncode, probe.stdout, probe.stderr)
+assert "ABORT: SSH target resolves to this E2E controller host" in probe.stdout
+controller_guard = '''  if [[ -n "$CONTROLLER_HOST" && "$got" == "$CONTROLLER_HOST" ]]; then
+    note "ABORT: SSH target resolves to this E2E controller host $CONTROLLER_HOST"
+    record "identity-$role" ABORT 2 0
+    return 2
+  fi'''
+assert controller_guard in guard, "controller guard must remain executable in assert_host_identity"
+unguarded = subprocess.run(["bash", "-c", guard.replace(controller_guard, "") + "\n" + r'''
+SSH_OPTS=(); OUT_DIR=/tmp; CONTROLLER_HOST=controller.example.test
+FORBIDDEN_HOST=forbidden.example.test; EXCLUDED_SERVER_HOST=
+note() { printf '%s\n' "$*"; }
+record() { :; }
+ssh() { printf '%s\n' controller.example.test; }
+assert_host_identity fixture controller.example.test server
+'''], capture_output=True, text=True)
+assert unguarded.returncode == 0, (unguarded.returncode, unguarded.stdout, unguarded.stderr)
 print("PASS RELEASE_QUALIFICATION_EXECUTABLE_STRUCTURE")
 PY
 
