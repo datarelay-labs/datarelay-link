@@ -67,7 +67,7 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                               if isinstance(node, (ast.Assign, ast.Expr))
                               for child in ast.walk(node)
                               if isinstance(child, ast.Call)), default=10**9)
-            self.assertLess(assignments[0].lineno, first_call,
+            self.assertLess(min(node.lineno for node in assignments), first_call,
                             path.name + " must suppress bytecode before module-level calls")
             self.assert_suppression_before_product_import(tree, path.name)
         self.assertTrue(set(PYTHON_ENTRYPOINTS) <= discovered,
