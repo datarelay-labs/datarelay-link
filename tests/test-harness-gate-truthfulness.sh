@@ -20,19 +20,32 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-# Overwrite semantics: last status wins; no FAIL+PASS dual lines.
+# Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
+# file still holds exactly one line per gate.
 pq_gate DEMO FAIL
 pq_gate DEMO PASS
 count="$(grep -c '^DEMO=' "$PROD_QUAL_GATES" || true)"
 [[ "$count" == "1" ]] || fail "expected single DEMO gate, got $count"
-grep -qx 'DEMO=PASS' "$PROD_QUAL_GATES"
-pass "gate overwrite single line"
+grep -qx 'DEMO=FAIL' "$PROD_QUAL_GATES" || fail "later PASS erased a recorded FAIL"
+grep -qx 'GATE DEMO later PASS ignored; retaining prior FAIL' "$PROD_QUAL_SUMMARY" \
+  || fail "ignored PASS was not recorded in the summary"
+[[ "$PROD_QUAL_FAILS" == "1" ]] || fail "retained FAIL counted twice: $PROD_QUAL_FAILS"
+pass "failed gate stays FAIL after later PASS"
 
-# FAIL increments counter; PASS overwrite does not clear historical PROD_QUAL_FAILS
-# (counter is diagnostic). Final verdict uses gates.env FAIL/BLOCKED lines.
+# Non-failing statuses still overwrite: last status wins, one line.
+pq_gate OVERWRITE NOT_RUN
+pq_gate OVERWRITE PASS
+count="$(grep -c '^OVERWRITE=' "$PROD_QUAL_GATES" || true)"
+[[ "$count" == "1" ]] || fail "expected single OVERWRITE gate, got $count"
+grep -qx 'OVERWRITE=PASS' "$PROD_QUAL_GATES" || fail "NOT_RUN to PASS did not overwrite"
+pass "non-failing gate overwrite single line"
+
+# A new FAIL increments the counter; the final verdict uses gates.env
+# FAIL/BLOCKED lines.
 pq_gate OTHER FAIL
 fail_lines="$(grep -E '=(FAIL|BLOCKED)$' "$PROD_QUAL_GATES" | wc -l | tr -d ' ')"
-[[ "$fail_lines" == "1" ]] || fail "expected 1 fail line"
+[[ "$fail_lines" == "2" ]] || fail "expected 2 fail lines, got $fail_lines"
+[[ "$PROD_QUAL_FAILS" == "2" ]] || fail "expected PROD_QUAL_FAILS=2, got $PROD_QUAL_FAILS"
 pass "fail line count"
 
 # --- Missing gate must not be inferred as PASS ---
