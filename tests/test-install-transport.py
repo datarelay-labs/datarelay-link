@@ -77,6 +77,7 @@ class InstallTransport(unittest.TestCase):
         env = transport.process_environment({
             "PATH": "/usr/bin", "NO_PROXY": "*", "no_proxy": "repo.example",
             "ALL_PROXY": "http://direct.example:8080", "KEEP": "yes",
+            "APT_CONFIG": "/tmp/untrusted-apt.conf",
         })
         self.assertEqual(env, {"PATH": "/usr/bin", "KEEP": "yes"})
 

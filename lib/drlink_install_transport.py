@@ -302,7 +302,10 @@ def make_server(config):
 
 def process_environment(base=None):
     env = dict(os.environ if base is None else base)
-    for key in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+    # APT_CONFIG can inject a separately selected apt configuration before
+    # command-line options are applied. The installer owns its proxy path, so
+    # do not inherit that external configuration into the package manager.
+    for key in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "APT_CONFIG"):
         env.pop(key, None)
     return env
 
