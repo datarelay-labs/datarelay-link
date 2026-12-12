@@ -280,6 +280,44 @@ def unit_test_strict_content_length_headers():
     pass_('ALLOCATOR_STRICT_CONTENT_LENGTH_HEADERS')
 
 
+def unit_test_get_rejects_ambiguous_zero_content_lengths():
+    """GET must reach strict parsing even when legacy body detection sees zero."""
+    from email.message import Message
+
+    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+    for values in (('0', '0'), ('',)):
+        handler = handler_type.__new__(handler_type)
+        handler.request = FakeRequest()
+        handler.rfile = io.BytesIO(b'')
+        handler.headers = Message()
+        for value in values:
+            handler.headers.add_header('Content-Length', value)
+        handler._with_slot = lambda fn: fn()
+        handler._request_path = lambda: '/healthz'
+        handler._handle_entry_get = lambda path: True
+        sent = []
+        handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+        handler.do_GET()
+        if sent != [(400, sent[0][1] if sent else None, True)]:
+            fail('GET did not reject ambiguous Content-Length through strict helper', (values, sent))
+
+        # Negative control: without _content_length, legacy has_body detection
+        # treats duplicate zero or empty as no body and proceeds to the route.
+        handler._content_length = lambda required=False: 0
+        sent.clear()
+        handler.do_GET()
+        if sent:
+            fail('GET negative control did not bypass the strict Content-Length helper', values)
+
+    # Leading zeroes are decimal zero and remain accepted by the strict helper.
+    handler = handler_type.__new__(handler_type)
+    handler.headers = Message()
+    handler.headers.add_header('Content-Length', '00')
+    if handler._content_length() != 0:
+        fail('strict helper no longer accepts a leading-zero decimal zero')
+    pass_('ALLOCATOR_GET_AMBIGUOUS_ZERO_CONTENT_LENGTH_UNIT')
+
+
 def unit_test_remote_service_delete_rejection():
     from email.message import Message
 
@@ -461,6 +499,7 @@ def main():
     unit_test_chunked_rejection()
     unit_test_content_length_rejection()
     unit_test_strict_content_length_headers()
+    unit_test_get_rejects_ambiguous_zero_content_lengths()
     unit_test_remote_service_delete_rejection()
     unit_test_get_delete_transfer_encoding_rejection()
     test_delete_remote_service_unavailable_closes_socket()
@@ -588,6 +627,7 @@ if __name__ == '__main__':
         unit_test_chunked_rejection()
         unit_test_content_length_rejection()
         unit_test_strict_content_length_headers()
+        unit_test_get_rejects_ambiguous_zero_content_lengths()
         unit_test_remote_service_delete_rejection()
         unit_test_get_delete_transfer_encoding_rejection()
     else:
