@@ -149,7 +149,7 @@ if not tail or tail[0].strip() != "if: github.event_name != 'pull_request'":
 import re
 for workflow in Path(".github/workflows").glob("*.y*ml"):
     workflow_text = workflow.read_text(encoding="utf-8")
-    if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-distro-matrix\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
+    if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-(?:distro-matrix|portability-container)\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
         raise SystemExit(f"{workflow} contains a forbidden test environment")
 
 # Explicit v2.4 integration PRs and qualification/ heads targeting main
