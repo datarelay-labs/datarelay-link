@@ -879,6 +879,7 @@ def handle_install_connect(
     session_secret: str,
     grant_module,
     grant_store,
+    response_upgrade: bool = False,
 ) -> bool:
     """Serve one grant-authenticated CONNECT on the management TLS ingress.
 
@@ -927,7 +928,7 @@ def handle_install_connect(
             "decision": EG.DECISION_ALLOW,
             "reason": "INSTALL_GRANT_ALLOW",
             "method": "CONNECT",
-            "protocol": EG.PROTOCOL_HTTPS,
+            "protocol": EG.PROTOCOL_HTTPS if target_port != 80 else EG.PROTOCOL_HTTP,
             "source_ip": "<install-grant>",
             "hostname": canonical,
             "port": target_port,
@@ -943,13 +944,19 @@ def handle_install_connect(
         if upstream is None:
             _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
             return True
+        # Repository mirrors commonly publish package indexes and packages on
+        # port 80.  The authenticated grant and server-owned exact host:port
+        # scope are the authority for those requests; TLS SNI is available
+        # only on HTTPS tunnels.  HTTPS retains the existing post-CONNECT SNI
+        # identity check below.
+        is_https = target_port != 80
         session = {
             "session_id": session_id,
             "connection_id": session_id,
             "source_ip": "<install-grant>",
             "hostname": canonical,
             "port": target_port,
-            "protocol": EG.PROTOCOL_HTTPS,
+            "protocol": EG.PROTOCOL_HTTPS if is_https else EG.PROTOCOL_HTTP,
             "method": "CONNECT",
             "candidate_ips": list(candidates),
             "authorized_candidates": list(candidates),
@@ -961,21 +968,28 @@ def handle_install_connect(
             _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant expired\n")
             return True
         registered = True
-        request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        raw_hello, observed, error = _read_and_validate_client_hello(
-            request, expected_hostname=canonical
-        )
-        if error is not None or raw_hello is None:
-            _deny_sni(
-                gw, source_ip="<install-grant>", hostname=canonical,
-                port=target_port, reason=EG.REASON_POST_CONNECT_TLS_IDENTITY_DENY,
-                observed_sni=observed, client=request, upstream=upstream,
+        if response_upgrade:
+            request.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
             )
-            upstream = None
-            return True
-        upstream.sendall(raw_hello)
+        else:
+            request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        if is_https:
+            raw_hello, observed, error = _read_and_validate_client_hello(
+                request, expected_hostname=canonical
+            )
+            if error is not None or raw_hello is None:
+                _deny_sni(
+                    gw, source_ip="<install-grant>", hostname=canonical,
+                    port=target_port, reason=EG.REASON_POST_CONNECT_TLS_IDENTITY_DENY,
+                    observed_sni=observed, client=request, upstream=upstream,
+                )
+                upstream = None
+                return True
+            upstream.sendall(raw_hello)
         RT.relay_bidirectional(
-            request, upstream, cfg=cfg, session=session,
+            request, upstream, cache=gw.cache, cfg=cfg, session=session,
             revalidate_interval=SESSION_REVALIDATE_INTERVAL,
             idle_timeout=IDLE_TIMEOUT,
             authorize_fn=lambda: grant_module.relay_session_active(
@@ -1000,7 +1014,7 @@ def handle_install_connect(
 
 
 def serve_install_connect(gw, request, *, hostname, port, authorization,
-                          grant_module, grant_store):
+                          grant_module, grant_store, response_upgrade=False):
     """Validate an Authorization header and dispatch an installer CONNECT."""
     parsed = grant_module.parse_relay_authorization(authorization)
     if parsed is None:
@@ -1010,7 +1024,7 @@ def serve_install_connect(gw, request, *, hostname, port, authorization,
     handle_install_connect(
         gw, request, hostname=hostname, port=port, grant_id=grant_id,
         session_secret=session_secret, grant_module=grant_module,
-        grant_store=grant_store,
+        grant_store=grant_store, response_upgrade=response_upgrade,
     )
 
 

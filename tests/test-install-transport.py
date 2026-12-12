@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -72,6 +73,36 @@ class InstallTransport(unittest.TestCase):
         ):
             with self.subTest(proxy=proxy), self.assertRaises(transport.TransportError):
                 transport.validate_config(dict(base, customer_proxy=proxy))
+
+    def test_management_connect_uses_grant_authenticated_upgrade_tunnel(self):
+        class FakeTLS:
+            def __init__(self):
+                self.sent = []
+                self.response = bytearray(
+                    b"HTTP/1.1 101 Switching Protocols\r\n"
+                    b"Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
+                )
+            def sendall(self, data): self.sent.append(data)
+            def recv(self, size):
+                chunk = bytes(self.response[:size])
+                del self.response[:size]
+                return chunk
+            def close(self): pass
+
+        config = {
+            "server_host": "management.example.test", "server_port": 443,
+            "server_ca": "/unused", "grant_id": "ig_0123456789abcdef",
+            "session_secret": "one-time-session-secret",
+        }
+        tls = FakeTLS()
+        with mock.patch.object(transport, "_connect_management", return_value=tls):
+            self.assertIs(transport._server_connect(
+                config, ("archive.ubuntu.com", 80)), tls)
+        request = b"".join(tls.sent)
+        self.assertIn(b"CONNECT archive.ubuntu.com:80 HTTP/1.1", request)
+        self.assertIn(b"Connection: Upgrade", request)
+        self.assertIn(b"Upgrade: drlink-install/1", request)
+        self.assertIn(b"Proxy-Authorization: Basic ", request)
 
 
 if __name__ == "__main__":

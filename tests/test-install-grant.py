@@ -62,6 +62,49 @@ class PolicyCase(unittest.TestCase):
 
 
 class GrantLifecycle(PolicyCase):
+    def test_allocator_installer_relay_limiter_preserves_management_capacity(self):
+        import importlib.util
+        path = ROOT / "server" / "frp-port-allocator.py"
+        spec = importlib.util.spec_from_file_location("install_grant_allocator_limiter_test", path)
+        allocator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(allocator)
+        limiter = allocator.InstallRelayLimiter(maximum=3, per_grant=2)
+
+        self.assertTrue(limiter.acquire("grant-a"))
+        self.assertTrue(limiter.acquire("grant-a"))
+        self.assertFalse(limiter.acquire("grant-a"), "one grant must not occupy all relays")
+        self.assertTrue(limiter.acquire("grant-b"))
+        self.assertFalse(limiter.acquire("grant-c"), "global installer relay cap must be enforced")
+        limiter.release("grant-a")
+        self.assertTrue(limiter.acquire("grant-c"), "released tunnel capacity must be reusable")
+
+    def test_grant_relay_reauthorizes_without_an_internet_access_generation(self):
+        import importlib.util
+        gw_path = ROOT / "server" / "frp-egress-gateway.py"
+        spec = importlib.util.spec_from_file_location("install_reauth_gateway_test", gw_path)
+        gateway = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gateway)
+        runtime = gateway.RT
+
+        class FakeSocket:
+            closed = False
+            def setblocking(self, _value): pass
+            def close(self): self.closed = True
+
+        client, upstream = FakeSocket(), FakeSocket()
+        authorize = mock.Mock(return_value=False)
+        with mock.patch.object(runtime, "_native_relay", return_value=None), \
+             mock.patch.object(runtime.time, "monotonic", side_effect=[0.0, 0.0, 1.0]), \
+             mock.patch.dict(os.environ, {"DRLINK_EGRESS_RUNTIME": "python"}):
+            outcome = runtime.relay_bidirectional(
+                client, upstream, authorize_fn=authorize,
+                revalidate_interval=0.5, idle_timeout=10,
+            )
+        self.assertEqual(outcome, runtime.EG.AUDIT_POLICY_REVOKED)
+        authorize.assert_called_once_with()
+        self.assertTrue(client.closed)
+        self.assertTrue(upstream.closed)
+
     def test_controlled_egress_relay_uses_grant_identity_and_exact_scope(self):
         import importlib.util
         import threading
@@ -118,6 +161,8 @@ class GrantLifecycle(PolicyCase):
         self.assertEqual(client.sent, [b"HTTP/1.1 200 Connection Established\r\n\r\n"])
         self.assertEqual(gw.acquired, 1)
         self.assertEqual(gw.released, 1)
+        self.assertIs(relay.call_args.kwargs["cache"], gw.cache)
+        self.assertEqual(relay.call_args.kwargs["session"]["source_ip"], "<install-grant>")
         self.assertTrue(relay.call_args.kwargs["authorize_fn"]())
 
         fake_grant.record = {"repositories": ["archive.ubuntu.com:80"]}
@@ -140,6 +185,58 @@ class GrantLifecycle(PolicyCase):
             grant_module=fake_grant, grant_store=self.store)
         self.assertIn(b"407 Proxy Authentication Required", unauthenticated.sent[0])
         self.assertEqual(unauthenticated_gateway.acquired, 0)
+
+    def test_http_repository_tunnel_uses_scoped_grant_without_tls_sni_probe(self):
+        import importlib.util
+        import threading
+        gw_path = ROOT / "server" / "frp-egress-gateway.py"
+        spec = importlib.util.spec_from_file_location("install_http_relay_gateway_test", gw_path)
+        gateway = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gateway)
+
+        class FakeSocket:
+            def __init__(self): self.sent = []
+            def sendall(self, data): self.sent.append(data)
+            def close(self): pass
+            def shutdown(self, _how): pass
+            def settimeout(self, _timeout): pass
+            def setblocking(self, _value): pass
+
+        class Grant:
+            def authenticate_relay(self, *_args, **_kwargs):
+                return {"repositories": ["archive.ubuntu.com:80"]}
+            def register_relay_session(self, *_args, **_kwargs): return True
+            def relay_session_active(self, *_args, **_kwargs): return True
+            def unregister_relay_session(self, *_args): pass
+
+        class Cache:
+            lock = threading.RLock()
+            cfg = {}
+
+        class GW:
+            cache = Cache()
+            dns = type("DNS", (), {"resolve_validated": lambda _self, _host: ["93.184.216.34"]})()
+            def try_acquire(self): return True
+            def try_acquire_source(self, _source): return True
+            def bump_active(self, _delta): pass
+            def release_source(self, _source): pass
+            def release(self): pass
+
+        request, upstream = FakeSocket(), FakeSocket()
+        with mock.patch.object(gateway, "_connect_authorized",
+                               return_value=(upstream, {"decision": "ALLOW"})), \
+             mock.patch.object(gateway, "_read_and_validate_client_hello",
+                               side_effect=AssertionError("HTTP mirror must not require TLS SNI")), \
+             mock.patch.object(gateway.RT, "relay_bidirectional") as relay:
+            gateway.handle_install_connect(
+                GW(), request, hostname="archive.ubuntu.com", port=80,
+                grant_id="ig_0123456789abcdef", session_secret="secret",
+                grant_module=Grant(), grant_store=self.store, response_upgrade=True)
+        self.assertEqual(request.sent, [
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
+        ])
+        self.assertEqual(relay.call_args.kwargs["session"]["protocol"], gateway.EG.PROTOCOL_HTTP)
 
     def test_relay_authorization_accepts_only_strict_basic_grant_credentials(self):
         secret = "A" * 43

@@ -6,8 +6,6 @@ the configured DRLink management origin, optionally through the Agent's saved
 customer CONNECT proxy, then authenticates the inner CONNECT with the grant
 credential. It does not resolve or connect to package repositories locally.
 """
-from __future__ import print_function
-
 import argparse
 import base64
 import ipaddress
@@ -171,14 +169,19 @@ def _server_connect(config, target):
     ).decode("ascii")
     request = (
         "CONNECT %s HTTP/1.1\r\nHost: %s\r\n"
-        "Proxy-Authorization: Basic %s\r\nConnection: keep-alive\r\n\r\n"
+        "Proxy-Authorization: Basic %s\r\n"
+        "Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
         % (authority, config["server_host"], credential)
     )
     try:
         tls.sendall(request.encode("ascii"))
         response = _read_headers(tls)
         status = response.split(b"\r\n", 1)[0].split()
-        if len(status) < 2 or status[1] != b"200":
+        # The existing single-443 Nginx HTTP frontend can safely splice an
+        # upgraded HTTP/1.1 connection (101) but does not tunnel CONNECT's 200.
+        # The allocator accepts this private upgrade token only after grant
+        # authentication; the resulting bytes still enter Controlled Egress.
+        if len(status) < 2 or status[1] != b"101":
             raise TransportError("DRLink Server refused the installation grant or repository")
         return tls
     except Exception:

@@ -81,6 +81,48 @@ ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
 )
 ALLOCATOR_MAX_CONCURRENT = 32
 _REQUEST_SLOTS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT)
+# Installer relays are long-lived and share the allocator worker pool with
+# enrollment and management APIs. Keep a fixed part of that pool available to
+# ordinary requests, and prevent one grant from occupying every relay slot.
+INSTALL_RELAY_MAX_CONCURRENT = 8
+INSTALL_RELAY_MAX_PER_GRANT = 2
+
+
+class InstallRelayLimiter:
+    """Bound long-lived installer tunnels globally and for each grant."""
+
+    def __init__(self, maximum=INSTALL_RELAY_MAX_CONCURRENT,
+                 per_grant=INSTALL_RELAY_MAX_PER_GRANT):
+        self.maximum = int(maximum)
+        self.per_grant = int(per_grant)
+        self._lock = threading.Lock()
+        self._active = 0
+        self._by_grant = {}
+
+    def acquire(self, grant_id):
+        key = str(grant_id)
+        with self._lock:
+            count = self._by_grant.get(key, 0)
+            if self._active >= self.maximum or count >= self.per_grant:
+                return False
+            self._active += 1
+            self._by_grant[key] = count + 1
+            return True
+
+    def release(self, grant_id):
+        key = str(grant_id)
+        with self._lock:
+            count = self._by_grant.get(key, 0)
+            if count <= 0:
+                return
+            if count <= 1:
+                self._by_grant.pop(key, None)
+            else:
+                self._by_grant[key] = count - 1
+            self._active -= 1
+
+
+_INSTALL_RELAY_LIMITER = InstallRelayLimiter()
 
 
 def _load_mgmt_auth():
@@ -2841,6 +2883,127 @@ class Allocator:
             return None
         return script
 
+    def open_bootstrap_install_grant(self, body, *, peer_host, plane):
+        """Issue pre-Python installer authority from one live Zero-Touch ticket.
+
+        The ticket is checked and bound to this machine but not consumed. The
+        grant scope comes only from Server configuration for the selected OS
+        family; caller-provided repositories are deliberately ignored.
+        """
+        if INSTALL_GRANT is None or MGMT_SYNC is None:
+            return 503, api_error('installation grants are unavailable', 'SERVER_MUTATION_FAILED')
+        try:
+            payload = json.loads(body.decode('utf-8'))
+            if not isinstance(payload, dict):
+                raise ValueError('invalid JSON')
+            presented = str(payload.get('ticket') or '')
+            parsed = parse_bootstrap_ticket(presented)
+            if not parsed:
+                return self._invalid_ticket_response()
+            raw_machine_id = str(payload.get('machine_id') or '').strip()
+            if MID is not None:
+                machine_id = MID.validate_machine_id(raw_machine_id, required=True)
+            else:
+                machine_id = raw_machine_id
+                if (not machine_id or len(machine_id) > MACHINE_ID_MAX_LEN or
+                        any(c in machine_id for c in '\r\n/\\')):
+                    raise ValueError('invalid machine_id')
+            family = str(payload.get('os_family') or '').strip().lower()
+            configured = self.cfg.get('install_repository_allowlist')
+            allowlist = (configured if isinstance(configured, dict)
+                         else MGMT_SYNC.DEFAULT_INSTALL_REPOSITORIES)
+            repositories = allowlist.get(family) if family else None
+            if not isinstance(repositories, (list, tuple)) or not repositories:
+                return 400, api_error('Server has no repository scope for this OS family',
+                                      'AUTH_FAILED')
+            repositories = [
+                '%s:%d' % item for item in INSTALL_GRANT._validate_repositories(repositories)
+            ]
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return 400, api_error(str(exc) or 'invalid installation grant request', 'AUTH_FAILED')
+
+        ticket_id, ticket_secret = parsed
+        now = int(time.time())
+        holder_id = 'bootstrap:' + hashlib.sha256(
+            (ticket_id + ':' + machine_id).encode('utf-8')
+        ).hexdigest()
+        try:
+            with LOCK:
+                with self.registry_lock():
+                    self.cleanup_expired_bootstrap_tickets(
+                        keep_id=ticket_id, force=True, already_locked=True
+                    )
+                    record, path = self.load_bootstrap(ticket_id)
+                    if not bootstrap_wrap_matches_record(
+                            'bt1.%s.%s' % (ticket_id, ticket_secret), record):
+                        return self._invalid_ticket_response()
+                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
+                        return self._invalid_ticket_response()
+                    if record.get('revoked_at'):
+                        return 403, api_error('bootstrap ticket has been revoked',
+                                              'BOOTSTRAP_TICKET_REVOKED')
+                    if record.get('completed_at'):
+                        return 409, api_error('bootstrap ticket has already completed enrollment',
+                                              'BOOTSTRAP_TICKET_USED')
+                    try:
+                        ticket_expires = int(record.get('expires_at') or 0)
+                    except (TypeError, ValueError):
+                        ticket_expires = 0
+                    if now > ticket_expires:
+                        return 410, api_error('bootstrap ticket has expired',
+                                              'BOOTSTRAP_TICKET_EXPIRED')
+                    bound = str(record.get('bound_machine_id') or '')
+                    if bound and bound != machine_id:
+                        return 409, api_error('bootstrap ticket is bound to another machine',
+                                              'BOOTSTRAP_TICKET_BOUND')
+                    enrollment_id = str(record.get('enrollment_id') or '')
+                    enrollment, _enrollment_path = self.load_enrollment(enrollment_id)
+                    if not isinstance(enrollment, dict):
+                        return self._invalid_ticket_response()
+                    try:
+                        enrollment_expires = int(enrollment.get('expires_at') or 0)
+                    except (TypeError, ValueError):
+                        enrollment_expires = 0
+                    if (enrollment.get('revoked_at') or enrollment.get('used_at') or
+                            now > enrollment_expires):
+                        return 410, api_error('enrollment authority has expired or been revoked',
+                                              'BOOTSTRAP_TICKET_EXPIRED')
+                    enrollment_bound = str(enrollment.get('bound_machine_id') or '')
+                    if enrollment_bound and enrollment_bound != machine_id:
+                        return 409, api_error('enrollment authority is bound to another machine',
+                                              'BOOTSTRAP_TICKET_BOUND')
+                    if not bound:
+                        record['bound_machine_id'] = machine_id
+                        self.save_bootstrap(path, record)
+                    store = INSTALL_GRANT.store_path_for(plane)
+                    INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store, now=now)
+                    grant = INSTALL_GRANT.open_grant(
+                        holder_kind='enrollment', holder_id=holder_id,
+                        source_ip=str(peer_host or ''), repositories=repositories,
+                        lifetime_sec=900, plane=plane, store_path=store, now=now,
+                    )
+                    record['install_grant_holder_id'] = holder_id
+                    try:
+                        self.save_bootstrap(path, record)
+                    except OSError:
+                        INSTALL_GRANT.close_grant(
+                            grant['id'], plane=plane, store_path=store, now=now,
+                        )
+                        raise
+                    return 200, {
+                        'grant_id': grant['id'],
+                        'session_secret': grant['session_secret'],
+                        'expires_at': int(grant['expires_at']),
+                        'lifetime_sec': int(grant['lifetime_sec']),
+                        'repositories': list(grant['repositories']),
+                        'proxy': MGMT_SYNC._install_grant_proxy_endpoint(self.cfg),
+                    }
+        except INSTALL_GRANT.GrantBusyError:
+            return 503, api_error('installation grant store is temporarily busy', 'SERVER_BUSY')
+        except (INSTALL_GRANT.GrantError, OSError, RegistrySchemaError, ValueError) as exc:
+            return 500, api_error(str(exc) or 'installation grant could not be opened',
+                                  'SERVER_MUTATION_FAILED')
+
     def redeem_bootstrap(self, body):
         """Bind a bootstrap ticket to the first machine and return enrollment data."""
         try:
@@ -3012,6 +3175,23 @@ class Allocator:
                 continue
             if record.get('completed_at'):
                 return True
+            holder_id = str(record.get('install_grant_holder_id') or '')
+            if holder_id and INSTALL_GRANT is not None:
+                plane = _open_control_plane(self.cfg)
+                if plane is None:
+                    return False
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                    INSTALL_GRANT.revoke_grants_for_holder(
+                        'enrollment', holder_id, plane=plane, store_path=store,
+                    )
+                except Exception:
+                    return False
+                finally:
+                    try:
+                        plane.close()
+                    except Exception:
+                        pass
             record['completed_at'] = now_iso
             if not bound:
                 record['bound_machine_id'] = machine_id
@@ -3946,6 +4126,12 @@ def make_handler(allocator):
                 pass
 
         def log_message(self, fmt, *args):
+            # BaseHTTPRequestHandler includes the CONNECT request target in
+            # its default request log. Keep tunnel authorities and credentials
+            # out of allocator access/error logs; Controlled Egress retains its
+            # structured destination decision records.
+            if getattr(self, 'command', '') == 'CONNECT':
+                return
             try:
                 message = fmt % args
             except Exception:
@@ -4344,6 +4530,28 @@ def make_handler(allocator):
                         (self.headers.get_all('Content-Length') or []))):
                 self.send_error(400, 'CONNECT request body is not supported')
                 return
+            relay_auth = self.headers.get_all('Proxy-Authorization') or []
+            if len(relay_auth) != 1:
+                self.send_error(407, 'one grant credential is required')
+                return
+            upgrades = self.headers.get_all('Upgrade') or []
+            connections = self.headers.get_all('Connection') or []
+            connection_tokens = [
+                token.strip().lower()
+                for value in connections for token in value.split(',')
+            ]
+            if (len(upgrades) != 1 or upgrades[0].strip().lower() != 'drlink-install/1'
+                    or 'upgrade' not in connection_tokens):
+                self.send_error(426, 'installation CONNECT upgrade is required')
+                return
+            parsed_auth = INSTALL_GRANT.parse_relay_authorization(relay_auth[0])
+            if parsed_auth is None:
+                self.send_error(407, 'one grant credential is required')
+                return
+            grant_id, _session_secret = parsed_auth
+            if not _INSTALL_RELAY_LIMITER.acquire(grant_id):
+                self.send_error(503, 'installer relay capacity reached')
+                return
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(self.path)
@@ -4357,8 +4565,9 @@ def make_handler(allocator):
                     plane.close()
                 module.serve_install_connect(
                     gateway, self.request, hostname=hostname, port=port,
-                    authorization=self.headers.get('Proxy-Authorization'),
+                    authorization=relay_auth[0],
                     grant_module=INSTALL_GRANT, grant_store=store,
+                    response_upgrade=True,
                 )
             except Exception:
                 # Do not log request headers, CONNECT authority, or credential.
@@ -4367,6 +4576,8 @@ def make_handler(allocator):
                     self.send_error(503, 'Installation transport unavailable')
                 except OSError:
                     pass
+            finally:
+                _INSTALL_RELAY_LIMITER.release(grant_id)
 
         def do_POST(self):
             def _handle():
@@ -4436,6 +4647,31 @@ def make_handler(allocator):
                     if path == '/bootstrap/redeem':
                         code, result = allocator.redeem_bootstrap(body)
                         self.send_json(code, result)
+                        return
+                    if path == '/bootstrap/install-grant':
+                        source = CREG.request_source_ip(self.client_address[0], self.headers)
+                        if self.path != path or allocator.entry_rate_limited(source):
+                            self._send_bootstrap_headers(
+                                429, 'application/json',
+                                json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),
+                            )
+                            return
+                        plane = _open_control_plane(allocator.cfg)
+                        if plane is None:
+                            self.send_json(503, api_error(
+                                'control plane unavailable', 'SERVER_MUTATION_FAILED'))
+                            return
+                        try:
+                            peer_host = CREG.request_source_ip(
+                                self.client_address[0], self.headers)
+                            code, result = allocator.open_bootstrap_install_grant(
+                                body, peer_host=peer_host, plane=plane)
+                            self.send_json(code, result)
+                        finally:
+                            try:
+                                plane.close()
+                            except Exception:
+                                pass
                         return
                     if path in (
                         '/v1/remote-services',

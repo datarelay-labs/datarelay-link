@@ -768,7 +768,36 @@ def relay_bidirectional(
 
     try:
         while True:
-            if cache is not None and session is not None:
+            if authorize_fn is not None:
+                now = time.monotonic()
+                if now - last_revalidate >= float(revalidate_interval):
+                    last_revalidate = now
+                    if not _still_ok():
+                        outcome = EG.AUDIT_POLICY_REVOKED
+                        if cfg is not None and session is not None:
+                            snap = cache.engine.snapshot() if cache is not None else None
+                            cur_gen = int(snap.generation) if snap is not None else -1
+                            EG.emit_conn_log(
+                                {
+                                    "timestamp": EG.utc_now_iso(),
+                                    "connection_id": session.get("connection_id"),
+                                    "session_id": session.get("session_id"),
+                                    "source_ip": session.get("source_ip"),
+                                    "hostname": session.get("hostname"),
+                                    "port": session.get("port"),
+                                    "protocol": session.get("protocol"),
+                                    "method": session.get("method"),
+                                    "profile_id": session.get("profile_id"),
+                                    "relay_id": session.get("relay_id"),
+                                    "decision": EG.DECISION_DENY,
+                                    "reason": EG.REASON_POLICY_REVOKED,
+                                    "outcome": EG.AUDIT_POLICY_REVOKED,
+                                    "policy_generation": cur_gen,
+                                },
+                                cfg=cfg,
+                            )
+                        return outcome
+            elif cache is not None and session is not None:
                 now = time.monotonic()
                 if now - last_revalidate >= float(revalidate_interval):
                     last_revalidate = now

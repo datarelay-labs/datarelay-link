@@ -401,7 +401,8 @@ http {
     )
 
 
-def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *, redact_access=False):
+def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *,
+                                   redact_access=False, tunnel=False):
     """Loopback HTTPS proxy with the same TLS and trusted-source headers.
 
     directive is a full nginx location matcher, for example
@@ -409,11 +410,17 @@ def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *
     replacement, so method, path, body, and management-auth headers reach
     the allocator unchanged.
     """
+    tunnel_headers = '''
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_set_header Proxy-Authorization $http_proxy_authorization;
+''' if tunnel else ''
     return '''
         %s {
             %s
             proxy_pass https://127.0.0.1:%s;
             proxy_http_version 1.1;
+%s
             proxy_ssl_trusted_certificate %s;
             proxy_ssl_verify on;
             proxy_ssl_verify_depth 2;
@@ -434,6 +441,7 @@ def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *
         directive,
         'access_log off;' if redact_access else '',
         allocator_listen_port,
+        tunnel_headers,
         ca_cert,
         ALLOCATOR_BACKEND_TLS_NAME,
     )
@@ -448,8 +456,17 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
         'ai-jobs/claim|ai-jobs/complete|remote-services/[^/]+)$'
     )
     return (
+        # Nginx's HTTP proxy module tunnels a 101 Upgrade response. Route the
+        # authority-form CONNECT request to the allocator and use its private
+        # grant-authenticated upgrade so the same 443 frontend can splice the
+        # existing Controlled Egress stream without an extra listener.
         _allocator_https_proxy_location(
-            'location ~ "^/(?:[A-Za-z0-9_-]{8}|bootstrap/entry/(?:request|redeem))$"',
+            'location ~ ^[A-Za-z0-9.-]+:[0-9]+$',
+            allocator_listen_port, ca_cert, tunnel=True,
+        )
+        +
+        _allocator_https_proxy_location(
+            'location ~ "^/(?:[A-Za-z0-9_-]{8}|bootstrap/(?:entry/(?:request|redeem)|install-grant))$"',
             allocator_listen_port, ca_cert, redact_access=True,
         )
         + _allocator_https_proxy_location(
