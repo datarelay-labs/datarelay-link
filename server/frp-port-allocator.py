@@ -4382,6 +4382,13 @@ def make_handler(allocator):
             return int(value)
 
         def do_GET(self):
+            # Installer relay uses an ordinary management-path GET Upgrade so
+            # stock Nginx can route it on Single-443 (CONNECT is rejected by
+            # nginx's parser before location selection).
+            if self._request_path() == '/bootstrap/install-relay':
+                self._handle_install_relay_upgrade()
+                return
+
             def _handle():
                 allocator.reload_cfg_if_changed()
                 transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
@@ -4518,6 +4525,69 @@ def make_handler(allocator):
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
+
+        def _handle_install_relay_upgrade(self):
+            """Authenticate the installer session before handing off the socket."""
+            self.close_connection = True
+            if INSTALL_GRANT is None:
+                self.send_error(503, 'Controlled Egress unavailable')
+                return
+            if (self.headers.get_all('Transfer-Encoding') or
+                    any(value.strip() not in ('', '0') for value in
+                        (self.headers.get_all('Content-Length') or []))):
+                self.send_error(400, 'installation relay body is not supported')
+                return
+            upgrades = self.headers.get_all('Upgrade') or []
+            connections = self.headers.get_all('Connection') or []
+            connection_tokens = [
+                token.strip().lower()
+                for value in connections for token in value.split(',')
+            ]
+            if (len(upgrades) != 1 or upgrades[0].strip().lower() != 'drlink-install/1'
+                    or 'upgrade' not in connection_tokens):
+                self.send_error(426, 'installation relay upgrade is required')
+                return
+            relay_auth = self.headers.get_all('Proxy-Authorization') or []
+            targets = self.headers.get_all('X-DRLink-Install-Target') or []
+            if len(relay_auth) != 1:
+                self.send_error(407, 'one grant credential is required')
+                return
+            if len(targets) != 1:
+                self.send_error(400, 'one installation target is required')
+                return
+            parsed_auth = INSTALL_GRANT.parse_relay_authorization(relay_auth[0])
+            if parsed_auth is None:
+                self.send_error(407, 'one grant credential is required')
+                return
+            grant_id, _session_secret = parsed_auth
+            if not _INSTALL_RELAY_LIMITER.acquire(grant_id):
+                self.send_error(503, 'installer relay capacity reached')
+                return
+            try:
+                module, gateway = _install_egress_gateway(allocator)
+                hostname, port = module.EG.parse_authority_host_port(targets[0])
+                plane = _open_control_plane(allocator.cfg)
+                if plane is None:
+                    self.send_error(503, 'Controlled Egress unavailable')
+                    return
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                finally:
+                    plane.close()
+                module.serve_install_connect(
+                    gateway, self.request, hostname=hostname, port=port,
+                    authorization=relay_auth[0], grant_module=INSTALL_GRANT,
+                    grant_store=store, response_upgrade=True,
+                )
+            except Exception:
+                # Never include target, request headers, or grant credentials.
+                print('allocator installation relay failed closed', flush=True)
+                try:
+                    self.send_error(503, 'Installation transport unavailable')
+                except OSError:
+                    pass
+            finally:
+                _INSTALL_RELAY_LIMITER.release(grant_id)
 
         def do_CONNECT(self):
             """Installer CONNECT over the already established management TLS."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -51,6 +52,32 @@ class ClientGrantCalls(unittest.TestCase):
             "POST", self.base + "/v1/install-grant",
             {"repositories": ["archive.ubuntu.com:80"], "os_family": "ubuntu"})])
         self.assertEqual(grant["grant_id"], "ig_abc123")
+        self.assertEqual(grant["session_secret"], "one-time-session-secret")
+        self.assertEqual(grant["management_url"], "https://xyz.example.test:6099")
+
+    def test_bootstrap_open_uses_ticket_endpoint_and_server_scope(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self):
+                import json
+                return json.dumps(GRANT).encode("utf-8")
+
+        class Opener:
+            def open(self, request, timeout):
+                self.request = request
+                self.timeout = timeout
+                return Response()
+
+        opener = Opener()
+        with mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
+             mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener), \
+             mock.patch.object(mgmt, "_tls_context", return_value=object()):
+            grant = mgmt.open_bootstrap_install_grant_on_server(
+                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
+                os_family="ubuntu")
+        self.assertEqual(opener.request.full_url, self.base + "/bootstrap/install-grant")
+        self.assertEqual(opener.request.get_method(), "POST")
         self.assertEqual(grant["session_secret"], "one-time-session-secret")
         self.assertEqual(grant["management_url"], "https://xyz.example.test:6099")
 

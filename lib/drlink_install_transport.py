@@ -168,10 +168,11 @@ def _server_connect(config, target):
         (config["grant_id"] + ":" + config["session_secret"]).encode("ascii")
     ).decode("ascii")
     request = (
-        "CONNECT %s HTTP/1.1\r\nHost: %s\r\n"
+        "GET /bootstrap/install-relay HTTP/1.1\r\nHost: %s\r\n"
+        "X-DRLink-Install-Target: %s\r\n"
         "Proxy-Authorization: Basic %s\r\n"
         "Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
-        % (authority, config["server_host"], credential)
+        % (config["server_host"], authority, credential)
     )
     try:
         tls.sendall(request.encode("ascii"))

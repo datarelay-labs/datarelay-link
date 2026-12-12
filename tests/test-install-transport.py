@@ -99,7 +99,8 @@ class InstallTransport(unittest.TestCase):
             self.assertIs(transport._server_connect(
                 config, ("archive.ubuntu.com", 80)), tls)
         request = b"".join(tls.sent)
-        self.assertIn(b"CONNECT archive.ubuntu.com:80 HTTP/1.1", request)
+        self.assertIn(b"GET /bootstrap/install-relay HTTP/1.1", request)
+        self.assertIn(b"X-DRLink-Install-Target: archive.ubuntu.com:80", request)
         self.assertIn(b"Connection: Upgrade", request)
         self.assertIn(b"Upgrade: drlink-install/1", request)
         self.assertIn(b"Proxy-Authorization: Basic ", request)

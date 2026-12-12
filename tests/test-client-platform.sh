@@ -754,6 +754,19 @@ pass "deps: optional AUTO_ACME soft-fail"
 
 # Host isolation: tests must not have invoked real apt-get/dnf/yum via the helpers
 # with an unset FRP_TEST_PM_PATH during install. Detection-only tests always set it.
+fallback_marker="$WORKDIR/direct-package-manager-was-run"
+printf '#!/bin/sh\ntouch %s\n' "$fallback_marker" >"$WORKDIR/direct-package-manager"
+chmod +x "$WORKDIR/direct-package-manager"
+unset -f frp_client_install_grant_run
+if FRP_DEPENDENCY_ROLE=client frp_install_package_manager_command "$WORKDIR/direct-package-manager" >/dev/null 2>&1; then
+  fail "package install proceeded without the grant wrapper"
+fi
+[[ ! -e "$fallback_marker" ]] || fail "package install fell back to a direct command"
+pass "missing install grant transport refuses package-manager fallback"
+FRP_DEPENDENCY_ROLE=server frp_install_package_manager_command "$WORKDIR/direct-package-manager"
+[[ -e "$fallback_marker" ]] || fail "server package install behavior changed"
+rm -f "$fallback_marker"
+pass "server package-manager install path remains unchanged"
 pass "host package manager not used"
 
 echo

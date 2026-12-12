@@ -935,6 +935,55 @@ def open_install_grant_on_server(
     return resolved
 
 
+def open_bootstrap_install_grant_on_server(
+    *, root: Optional[str] = None, ticket: str, machine_id: str,
+    os_family: Optional[str] = None,
+) -> dict:
+    """Open the one-time pre-enrollment grant using the bootstrap ticket."""
+    presented = str(ticket or "").strip()
+    machine = str(machine_id or "").strip()
+    if not presented or not machine:
+        raise MgmtSyncError("A bootstrap ticket and machine identity are required")
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+    family = str(os_family or _install_os_family(root)).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise MgmtSyncError("Invalid OS family for the bootstrap installation grant")
+    url = base + "/bootstrap/install-grant"
+    body = json.dumps({
+        "ticket": presented,
+        "machine_id": machine,
+        "os_family": family,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        proxy = AGENT_PROXY.load_proxy(root)
+        with AGENT_PROXY.build_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
+            raw = response.read()
+        grant = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        raise MgmtSyncError("Bootstrap installation grant request failed (%s): %s" %
+                            (exc.code, detail[:512])) from exc
+    except Exception as exc:
+        raise MgmtSyncError("Bootstrap installation grant request failed: %s" % exc) from exc
+    if not isinstance(grant, dict) or not grant.get("grant_id") or not grant.get("session_secret"):
+        raise MgmtSyncError("The Server did not return an authenticated bootstrap grant")
+    parsed = urlparse(base)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise MgmtSyncError("Bootstrap installation transport requires management HTTPS")
+    grant["management_url"] = "https://%s:%d" % (parsed.hostname, parsed.port or 443)
+    return grant
+
+
 def close_install_grant_on_server(*, root: Optional[str] = None, grant_id) -> dict:
     """Close one of this Agent's installation grants as soon as installing ends."""
     identifier = str(grant_id or "").strip()

@@ -109,20 +109,21 @@ def test_backend_identity_ip_and_dns():
             fail('management trusted X-Forwarded-For')
         if 'proxy_set_header X-Real-IP $remote_addr;' not in mgmt_block:
             fail('management trusted X-Real-IP')
-        connect_marker = 'location ~ ^[A-Za-z0-9.-]+:[0-9]+$'
+        connect_marker = 'location = /bootstrap/install-relay'
         connect_at = conf.find(connect_marker)
         if connect_at < 0:
-            fail('management CONNECT authority route missing')
+            fail('management install relay upgrade route missing')
         connect_block = conf[connect_at:conf.find('\n        }', connect_at)]
         for directive in (
             'proxy_pass https://127.0.0.1:6099;',
             'proxy_set_header Upgrade $http_upgrade;',
             'proxy_set_header Connection $connection_upgrade;',
             'proxy_set_header Proxy-Authorization $http_proxy_authorization;',
+            'proxy_set_header X-DRLink-Install-Target $http_x_drlink_install_target;',
             'proxy_ssl_verify on;',
         ):
             if directive not in connect_block:
-                fail('management CONNECT tunnel directive missing', directive)
+                fail('management install relay tunnel directive missing', directive)
         pass_('NGINX_MGMT_ROUTE_ALLOWLIST')
         if 'location = /mcp {' not in conf:
             fail('exact /mcp location')
@@ -527,16 +528,15 @@ def test_live_management_routes_through_frontend():
             if not ready:
                 fail('management frontend did not become ready')
             ctx = ssl.create_default_context(cafile=pki['ca_crt'])
-            # A malformed grant is expected to reach the existing allocator
-            # CONNECT handler through TLS frontend routing and fail there.
-            # This checks method/authority routing; the socket relay test
-            # separately verifies the authenticated byte splice.
+            # Invalid grant credentials must reach allocator authentication
+            # through the fixed-path GET Upgrade route.
             connect_sock = socket.create_connection(('127.0.0.1', frontend_port), timeout=5)
             connect_tls = ctx.wrap_socket(connect_sock, server_hostname=public_host)
             try:
                 connect_request = (
-                    'CONNECT repo.example.test:443 HTTP/1.1\r\n'
+                    'GET /bootstrap/install-relay HTTP/1.1\r\n'
                     'Host: %s\r\n'
+                    'X-DRLink-Install-Target: repo.example.test:443\r\n'
                     'Proxy-Authorization: Basic invalid\r\n'
                     'Connection: Upgrade\r\n'
                     'Upgrade: drlink-install/1\r\n\r\n'
@@ -548,9 +548,9 @@ def test_live_management_routes_through_frontend():
             finally:
                 connect_tls.close()
             if b'407 ' not in connect_response:
-                fail('single-443 CONNECT did not reach allocator grant authentication',
+                fail('single-443 install relay did not reach allocator grant authentication',
                      bytes(connect_response[:300]))
-            pass_('SINGLE443_CONNECT_ROUTE_REACHES_ALLOCATOR')
+            pass_('SINGLE443_INSTALL_UPGRADE_ROUTE_REACHES_ALLOCATOR')
             closed = urllib.request.Request(
                 'https://127.0.0.1:%s/v1/profiles' % frontend_port, method='GET'
             )

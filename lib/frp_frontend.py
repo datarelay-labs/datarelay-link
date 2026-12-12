@@ -414,6 +414,7 @@ def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
             proxy_set_header Proxy-Authorization $http_proxy_authorization;
+            proxy_set_header X-DRLink-Install-Target $http_x_drlink_install_target;
 ''' if tunnel else ''
     return '''
         %s {
@@ -456,12 +457,10 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
         'ai-jobs/claim|ai-jobs/complete|remote-services/[^/]+)$'
     )
     return (
-        # Nginx's HTTP proxy module tunnels a 101 Upgrade response. Route the
-        # authority-form CONNECT request to the allocator and use its private
-        # grant-authenticated upgrade so the same 443 frontend can splice the
-        # existing Controlled Egress stream without an extra listener.
+        # Stock Nginx rejects authority-form CONNECT before location routing.
+        # Use an ordinary fixed-path GET Upgrade and preserve the grant headers.
         _allocator_https_proxy_location(
-            'location ~ ^[A-Za-z0-9.-]+:[0-9]+$',
+            'location = /bootstrap/install-relay',
             allocator_listen_port, ca_cert, tunnel=True,
         )
         +

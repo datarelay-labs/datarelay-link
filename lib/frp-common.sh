@@ -2211,10 +2211,15 @@ install_dependencies_yum() {
 }
 
 frp_install_package_manager_command() {
+  if [[ "${FRP_DEPENDENCY_ROLE:-client}" == "server" ]]; then
+    "$@"
+    return $?
+  fi
   if declare -F frp_client_install_grant_run >/dev/null 2>&1; then
     frp_client_install_grant_run __SERVER_DEFAULTS__ -- "$@"
   else
-    "$@"
+    echo "ERROR: the DRLink installation grant transport is unavailable; no package download was attempted." >&2
+    return 1
   fi
 }
 

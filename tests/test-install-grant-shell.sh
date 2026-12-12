@@ -54,6 +54,14 @@ def open_install_grant_on_server(*, root=None, repositories, lifetime_sec=None):
             "repositories": list(repositories),
             "proxy_url": "http://127.0.0.1:%s" % os.environ.get("IG_PORT", "18080")}
 
+def open_bootstrap_install_grant_on_server(*, root=None, ticket, machine_id, os_family=None):
+    _log("bootstrap " + machine_id + " " + str(os_family))
+    if ticket != "fixture-ticket-secret":
+        raise MgmtSyncError("invalid test bootstrap ticket")
+    return {"grant_id": "ig_stub", "session_secret": "one-time-session-secret",
+            "management_url": "https://server.example.test:443",
+            "repositories": ["archive.ubuntu.com:80"]}
+
 
 def close_install_grant_on_server(*, root=None, grant_id):
     _log("close " + str(grant_id))
@@ -147,5 +155,15 @@ grep -qx 'open archive.ubuntu.com:80,security.ubuntu.com:443' "$CALLS" \
   || fail "dependency package path did not request the Server OS scope"
 grep -qx 'close ig_stub' "$CALLS" || fail "dependency package grant was not closed"
 pass "dependency package command uses the server-selected OS repository scope"
+
+# 7. Zero-Touch bootstrap uses the one-time ticket authority before enrollment.
+: >"$CALLS"
+MACHINE_ID="aabbccddeeff00112233445566778899" \
+FRP_BOOTSTRAP_TICKET="fixture-ticket-secret" \
+  frp_client_install_grant_run __SERVER_DEFAULTS__ -- /bin/true
+grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu' "$CALLS" \
+  || fail "pre-enrollment bootstrap grant path was not used"
+grep -qx 'close ig_stub' "$CALLS" || fail "bootstrap grant was not closed"
+pass "bootstrap install grant is bound to the existing one-time ticket"
 
 echo "INSTALL_GRANT_SHELL_TEST=PASS"

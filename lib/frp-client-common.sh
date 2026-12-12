@@ -5578,15 +5578,28 @@ frp_client_install_grant_py() {
   printf '%s\n' "$lib_dir/drlink_mgmt_sync.py"
 }
 
+frp_client_install_grant_python() {
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  elif [[ -x /usr/libexec/platform-python ]]; then
+    printf '%s\n' /usr/libexec/platform-python
+  else
+    echo "ERROR: Python is unavailable for authenticated installation transport; no package download was attempted." >&2
+    return 1
+  fi
+}
+
 frp_client_install_grant_open() {
   # IE-1/IE-2: ask the Server for a scoped, expiring download grant and persist
   # its one-time relay credential in a mode-0600 temporary config file.
   # Prints only "<grant id><TAB><private config path>"; never print the secret.
-  local module config
+  local module config python
   module="$(frp_client_install_grant_py)" || return 1
+  python="$(frp_client_install_grant_python)" || return 1
   config="$(mktemp "${TMPDIR:-/tmp}/drlink-install-grant.XXXXXX")" || return 1
   chmod 600 "$config" || { rm -f "$config"; return 1; }
-  if ! python3 - "$module" "$config" "$@" <<'PY'
+  if ! MACHINE_ID="${MACHINE_ID:-}" FRP_BOOTSTRAP_TICKET="${FRP_BOOTSTRAP_TICKET:-}" \
+      "$python" - "$module" "$config" "$@" <<'PY'
 import importlib.util
 import json
 import os
@@ -5607,7 +5620,15 @@ try:
         repositories = list(module.DEFAULT_INSTALL_REPOSITORIES.get(family) or ())
         if not repositories:
             raise module.MgmtSyncError("The Server has no default install repository scope for this OS")
-    grant = module.open_install_grant_on_server(repositories=repositories)
+    if os.environ.get("FRP_BOOTSTRAP_TICKET"):
+        grant = module.open_bootstrap_install_grant_on_server(
+            ticket=os.environ["FRP_BOOTSTRAP_TICKET"],
+            machine_id=os.environ.get("MACHINE_ID") or
+                       open("/etc/frp/client-id", encoding="utf-8").read().strip(),
+            os_family=module._install_os_family(),
+        )
+    else:
+        grant = module.open_install_grant_on_server(repositories=repositories)
     management = str(grant.get("management_url") or "")
     if not management.startswith("https://"):
         raise module.MgmtSyncError("The grant has no verified management HTTPS origin")
@@ -5659,7 +5680,9 @@ frp_client_install_grant_close() {
   local module grant_id="${1:-}"
   [[ -n "$grant_id" ]] || return 0
   module="$(frp_client_install_grant_py)" || return 1
-  python3 - "$module" "$grant_id" <<'PY'
+  local python
+  python="$(frp_client_install_grant_python)" || return 1
+  "$python" - "$module" "$grant_id" <<'PY'
 import importlib.util
 import os
 import sys
@@ -5682,7 +5705,7 @@ frp_client_install_grant_run() {
   # Run installer-owned downloads under one grant: nothing OS-wide, no fallback.
   # Usage: frp_client_install_grant_run <host:port>... -- <command> [args...]
   # Package-manager lifecycle uses __SERVER_DEFAULTS__ from the server-owned OS scope.
-  local repositories=() line grant_id config rc=0 transport_py
+  local repositories=() line grant_id config rc=0 transport_py python
   while [[ $# -gt 0 && "$1" != "--" ]]; do
     repositories+=("$1")
     shift
@@ -5709,9 +5732,10 @@ frp_client_install_grant_run() {
     return 1
   fi
   transport_py="$(dirname "$(frp_client_install_grant_py)")/drlink_install_transport.py" || rc=1
+  python="$(frp_client_install_grant_python)" || rc=1
   if [[ $rc -eq 0 && -f "$transport_py" ]]; then
     ( trap 'exit 130' INT TERM HUP
-      python3 "$transport_py" --config "$config" -- "$@" ) || rc=$?
+      "$python" "$transport_py" --config "$config" -- "$@" ) || rc=$?
   else
     echo "ERROR: authenticated DRLink install transport is unavailable. No download was attempted." >&2
     rc=1
