@@ -5696,7 +5696,9 @@ frp_client_proxy_cmd() {
   _FRP_PROXY_PHASE=""
   # An interrupt between "setting stored" and "frpc.toml regenerated" would
   # leave the two disagreeing: restore the previous setting and re-render.
-  trap 'frp_client_proxy_abort "$py" "$dir" "$state" "$token"; exit 130' INT TERM HUP
+  trap 'frp_client_proxy_signal_exit 130 "$py" "$dir" "$state" "$token"' INT
+  trap 'frp_client_proxy_signal_exit 143 "$py" "$dir" "$state" "$token"' TERM
+  trap 'frp_client_proxy_signal_exit 129 "$py" "$dir" "$state" "$token"' HUP
   frp_client_proxy_change "$action" "$py" "$dir" "$state" "$token" "$@" || rc=$?
   trap - INT TERM HUP
   _FRP_PROXY_PHASE=""
@@ -5719,6 +5721,13 @@ frp_client_proxy_abort() {
   fi
   python3 "$py" finish --dir "$dir" || true
   frp_release_client_lock || true
+}
+
+frp_client_proxy_signal_exit() {
+  local status="$1"; shift
+  frp_client_proxy_abort "$@"
+  trap - INT TERM HUP
+  exit "$status"
 }
 
 frp_client_proxy_change() {
@@ -5756,7 +5765,9 @@ frp_client_proxy_change() {
   python3 "$py" rollback --dir "$dir" || true
   # The setting is back on disk; only frpc.toml and the runtime still follow.
   _FRP_PROXY_PHASE="resync"
-  trap 'frp_client_proxy_abort "$py" "$dir" "$state" "$token"; exit 130' INT TERM HUP
+  trap 'frp_client_proxy_signal_exit 130 "$py" "$dir" "$state" "$token"' INT
+  trap 'frp_client_proxy_signal_exit 143 "$py" "$dir" "$state" "$token"' TERM
+  trap 'frp_client_proxy_signal_exit 129 "$py" "$dir" "$state" "$token"' HUP
   if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
     echo "Previous proxy setting restored." >&2
   else

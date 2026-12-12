@@ -119,6 +119,7 @@ python3 tests/test-agent-proxy-mgmt.py
 python3 tests/test-agent-proxy-cli.py
 python3 tests/test-agent-proxy-grammar.py
 ./tests/test-agent-proxy-cli.sh
+./tests/test-agent-proxy-signals.sh
 python3 tests/test-install-grant.py
 python3 tests/test-install-grant-api.py
 python3 tests/test-install-grant-client.py
