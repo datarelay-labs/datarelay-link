@@ -998,7 +998,7 @@ frp_client_main() {
     while IFS= read -r proxy_name; do
       [[ -n "$proxy_name" ]] && PROXY_NAMES+=("$proxy_name")
     done < <(proxy_names_from_services "$HOST_ID")
-    if ! frp_client_note_enrolled_proxies_verified "${PROXY_NAMES[@]}"; then
+    if ! frp_client_note_enrolled_proxies_verified ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; then
       echo "ERROR: Relay Engine (FRP) did not register every requested proxy successfully" >&2
       frp_client_recent_runtime_logs 80 >&2 || true
       echo "Recovery: sudo drlink system diagnostics" >&2

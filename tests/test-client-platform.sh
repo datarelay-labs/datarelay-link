@@ -578,7 +578,7 @@ frp_prefer_newer_python || fail "clean EL8 frp_prefer_newer_python"
 frp_invoke python3 -c 'import yaml' || fail "active python3 after prefer_newer_python cannot import yaml"
 pass "clean EL8 python39 yaml abi"
 
-# Amazon Linux 2 is container/CI portability only, not a ConfigurationBundle
+# Amazon Linux 2 is a package-manager portability check only, not a ConfigurationBundle
 # target. Required YAML is not collected for client or server. Optional
 # server ACME packages may still be attempted.
 reset_pm_isolation

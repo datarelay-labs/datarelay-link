@@ -16,6 +16,9 @@ Access policy is already in WHITELIST mode.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
 import hashlib
 import ipaddress
 import json
@@ -23,6 +26,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -167,6 +171,40 @@ def read_store(store_path) -> dict:
     return {"version": STORE_VERSION, "grants": grants}
 
 
+_STORE_THREAD_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _store_lock(store_path):
+    """Serialise every read-modify-write of the grant record file.
+
+    Two Server workers (or a purge racing an open) would otherwise both read
+    the same records, then the later write would silently drop the earlier
+    change, leaving a policy rule with no record to expire it.
+    """
+    path = Path(store_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with _STORE_THREAD_LOCK:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _locked(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _store_lock(kwargs["store_path"]):
+            return func(*args, **kwargs)
+    return wrapper
+
+
 def _write_store(store_path, data: dict) -> None:
     path = Path(store_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,6 +283,7 @@ def _build_policy(plane, token: str, source: str, repos, expires_at: int) -> dic
     return record
 
 
+@_locked
 def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
                store_path, lifetime_sec=None, now=None) -> dict:
     """Open one scoped, expiring grant for this holder; replaces an earlier one."""
@@ -312,6 +351,7 @@ def active_grant(grant_id, *, store_path, now=None) -> Optional[dict]:
     return dict(record)
 
 
+@_locked
 def close_grant(grant_id, *, plane, store_path, now=None, reason="closed") -> bool:
     ident = str(grant_id or "").strip()
     store = read_store(store_path)
@@ -324,6 +364,7 @@ def close_grant(grant_id, *, plane, store_path, now=None, reason="closed") -> bo
     return True
 
 
+@_locked
 def purge_expired_grants(*, plane, store_path, now=None) -> list:
     store = read_store(store_path)
     moment = _now(now)
@@ -339,6 +380,7 @@ def purge_expired_grants(*, plane, store_path, now=None) -> list:
     return closed
 
 
+@_locked
 def revoke_grants_for_holder(holder_kind, holder_id, *, plane, store_path, now=None) -> list:
     kind, ident = _validate_holder(holder_kind, holder_id)
     digest = _holder_digest(ident)

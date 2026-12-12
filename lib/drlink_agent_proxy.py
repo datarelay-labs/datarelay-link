@@ -56,9 +56,9 @@ class ProxyConfig:
         """Full URL including percent-encoded credentials (secret; local use only)."""
         if not self.authenticated:
             return self.endpoint
-        user = quote(self.username, safe="")
-        if self.password:
-            user += ":" + quote(self.password, safe="")
+        # Always "user:password" (password may be empty): a bare "user@" would
+        # make Python and Go clients drop Proxy-Authorization entirely.
+        user = quote(self.username, safe="") + ":" + quote(self.password, safe="")
         return self.endpoint.replace("http://", f"http://{user}@", 1)
 
     __str__ = display
@@ -197,18 +197,25 @@ def _always_proxy_handler(mapping):
     class _Handler(urllib.request.ProxyHandler):
         def proxy_open(self, req, proxy, type):  # noqa: A002 - stdlib signature
             parts = urllib.parse.urlsplit(proxy)
-            if parts.username is not None and parts.password is not None:
+            orig_type = req.type
+            proxy_type = parts.scheme or orig_type
+            if parts.username is not None:
+                # An empty password is still credentials ("user:").
                 raw = "%s:%s" % (
                     urllib.parse.unquote(parts.username),
-                    urllib.parse.unquote(parts.password),
+                    urllib.parse.unquote(parts.password or ""),
                 )
                 token = base64.b64encode(raw.encode()).decode("ascii")
                 req.add_header("Proxy-authorization", "Basic " + token)
             hostport = urllib.parse.unquote(parts.netloc.rpartition("@")[2])
-            req.set_proxy(hostport, parts.scheme or req.type)
+            req.set_proxy(hostport, proxy_type)
             # Same scheme (http proxy) or an https target: let the stdlib
             # handlers continue, now routed through the proxy.
-            return None
+            if orig_type == proxy_type or orig_type == "https":
+                return None
+            # Different scheme: restart through the opener so the handler for
+            # the proxy scheme performs the request (stdlib behaviour).
+            return self.parent.open(req, timeout=req.timeout)
 
     return _Handler(mapping)
 
@@ -401,6 +408,26 @@ def rollback_previous(config_dir) -> None:
         store.unlink()
 
 
+def recover_interrupted(config_dir, mode: str) -> None:
+    """Undo a proxy change that was interrupted (SIGINT/SIGTERM/SIGHUP).
+
+    mode "set":   a candidate was being activated over the previous setting.
+    mode "unset": the active setting was being moved aside.
+    The previous setting is restored when it was already moved aside; a
+    candidate that was never activated leaves the active setting untouched; a
+    set over "Direct" that already completed is removed again. Never deletes
+    an active setting that was not changed.
+    """
+    if mode not in ("set", "unset"):
+        raise ProxyConfigError("Unknown recovery mode.")
+    d = Path(config_dir)
+    store, prev, cand = _dir_store(d), d / PREVIOUS_NAME, d / CANDIDATE_NAME
+    if prev.is_file():
+        os.replace(prev, store)
+    elif mode == "set" and not cand.exists() and store.exists():
+        store.unlink()
+
+
 def finish(config_dir) -> None:
     for name in (CANDIDATE_NAME, PREVIOUS_NAME):
         p = Path(config_dir) / name
@@ -420,9 +447,12 @@ def main(argv=None) -> int:
 
     ap = argparse.ArgumentParser(prog="drlink_agent_proxy")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("show", "candidate", "probe", "activate", "clear", "rollback", "finish", "names"):
+    for name in ("show", "candidate", "probe", "activate", "clear", "rollback", "recover",
+                 "finish", "names"):
         p = sub.add_parser(name)
         p.add_argument("--dir", required=True)
+        if name == "recover":
+            p.add_argument("--mode", required=True, choices=("set", "unset"))
         if name == "candidate":
             p.add_argument("url")
         if name in ("probe", "names"):
@@ -457,6 +487,8 @@ def main(argv=None) -> int:
             print("changed" if clear_active(args.dir) else "unchanged")
         elif args.cmd == "rollback":
             rollback_previous(args.dir)
+        elif args.cmd == "recover":
+            recover_interrupted(args.dir, args.mode)
         elif args.cmd == "finish":
             finish(args.dir)
         elif args.cmd == "names":

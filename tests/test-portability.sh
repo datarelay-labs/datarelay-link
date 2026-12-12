@@ -369,5 +369,5 @@ pass "LIVE_DISTRO_SMOKE_STATIC"
 echo
 echo "PORTABILITY_TEST=PASS"
 echo "Note: this file does not start systemd or install packages on a live distro."
-echo "Container/CI jobs report per-distro package installs separately."
+echo "Native per-distro package installs are reported separately by the real-host qualification."
 echo "SYSTEMD_SMOKE is not claimed here."

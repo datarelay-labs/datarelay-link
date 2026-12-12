@@ -65,6 +65,15 @@ ZERO_TOUCH_MAX_TTL_SEC = 24 * 3600
 HOSTNAME_MAX_LEN = 253
 # Request body already caps at 64KiB; also bound idle reads and fan-out.
 ALLOCATOR_REQUEST_TIMEOUT_SEC = 30
+# A request whose body is refused is still answered only after its declared
+# body (up to this bound) has been consumed. Replying and closing while the
+# peer is still streaming resets the connection, which a streaming reverse
+# proxy (nginx proxy_request_buffering off) reports as 502 instead of the
+# real 4xx. Matches the frontend client_max_body_size.
+ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT = 1024 * 1024
+# Wall-clock cap for reading a refused body; a slow sender must not hold a
+# handler slot for the per-read socket timeout times the number of reads.
+ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC = 5.0
 # TLS handshake runs in a worker after accept(); keep this short so stalled
 # ClientHello cannot monopolize the accept loop or hold slots for long.
 ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
@@ -3901,13 +3910,48 @@ def make_handler(allocator):
             message = redact_allocator_log_path(message)
             print('%s - %s' % (self.address_string(), message), flush=True)
 
-        def send_json(self, code, data):
+        def send_json(self, code, data, close=False):
             body = json.dumps(data).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
+            if close:
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(body)
+
+        def _reject_request_body(self, code, data, declared_length):
+            """Refuse a request body without leaving it unread on the socket.
+
+            A bounded body is consumed first so the sender finishes writing and
+            then reads this answer; an unbounded or unparseable one is not read,
+            and the connection is closed so its bytes can never be parsed as the
+            next request.
+            """
+            if isinstance(declared_length, int) and \
+                    0 < declared_length <= ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT:
+                remaining = declared_length
+                deadline = time.monotonic() + \
+                    ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+                previous_timeout = self.request.gettimeout()
+                try:
+                    while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        self.request.settimeout(left)
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        self.request.settimeout(previous_timeout)
+                    except OSError:
+                        pass
+            self.send_json(code, data, close=True)
 
         def _send_bootstrap_headers(self, code, content_type, body):
             if isinstance(body, str):
@@ -4152,19 +4196,23 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                length = None
                 try:
                     length = int(self.headers.get('Content-Length', '0'))
-                    # AI job completion may carry bounded file payloads (content_b64).
-                    max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
-                    if length <= 0 or length > max_len:
-                        self.send_json(
-                            400, {'error': 'invalid request body length'}
-                        )
-                        return
+                except (TypeError, ValueError):
+                    length = None
+                # AI job completion may carry bounded file payloads (content_b64).
+                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                if length is None or length <= 0 or length > max_len:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, length
+                    )
+                    return
+                try:
                     body = self.rfile.read(length)
                 except Exception:
                     self.send_json(
-                        400, {'error': 'invalid request body length'}
+                        400, {'error': 'invalid request body length'}, close=True
                     )
                     return
                 try:

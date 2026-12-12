@@ -238,6 +238,66 @@ for rel in (
 
 print("OK")
 PYCI
+
+# Owner policy (2026-12-12): native Server/Agent installs and actual VMs only. No container
+# runtime, image, orchestrator or container-based test environment anywhere in tracked source,
+# docs, tests, scripts or CI. Derived output (dist/), vendored third-party code and the
+# public-suffix data are not source. Every allowance below is a reviewed exception.
+python3 -B - <<'PYNC' || fail "tracked files reintroduce a container runtime/test environment"
+import re
+import subprocess
+import sys
+
+files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout.decode().split("\0")
+skip_prefix = ("dist/", "third_party/")
+skip_name = ("SHA256SUMS", "release-manifest.json")
+# An underscore is a separator here (DOCKER_HOST, run_in_docker), digits and letters are not.
+forbidden = re.compile(
+    r"(?<![A-Za-z0-9])(?:docker|dockerd|dockerfile|docker-compose|podman|buildah|nerdctl|runc|"
+    r"kubernetes|kubectl|k8s|minikube|containerd|containerfile|devcontainer|systemd-nspawn|"
+    r"lxc|lxd|containers?|containeri[sz]ed)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# PowerShell folder type, the only accepted use of the word in Windows scripts.
+ps_folder_type = re.compile(r"-PathType\s+Container\b")
+# path -> reason. Only these files may mention the words.
+allow = {
+    "AGENTS.md": "owner native-only policy statement",
+    "docs/FULL_USER_E2E_SCENARIOS.md": "owner native-only policy statement",
+    "lib/drlink_mcp_server_executor.py": "deny-list of root-equivalent groups (docker, lxd)",
+    "tests/test-mcp-server-local-executor.py": "tests that deny-list",
+    "tests/test-version-governance.sh": "this guard",
+}
+bad = []
+for path in files:
+    if not path or path.startswith(skip_prefix) or path.rsplit("/", 1)[-1] in skip_name:
+        continue
+    if path.endswith("public_suffix_list.dat") or path in allow:
+        continue
+    try:
+        raw = open(path, "rb").read()
+    except OSError as exc:
+        bad.append("%s: unreadable (%s)" % (path, exc.__class__.__name__))
+        continue
+    if b"\0" in raw:
+        continue  # compiled artefact (native libraries), not source text
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        bad.append("%s: text file is not UTF-8 (%s)" % (path, exc.__class__.__name__))
+        continue
+    is_ps = path.endswith((".ps1", ".psm1", ".psd1"))
+    for no, line in enumerate(text.splitlines(), 1):
+        if is_ps and ps_folder_type.search(line) and not forbidden.search(ps_folder_type.sub("", line)):
+            continue
+        if forbidden.search(line):
+            bad.append("%s:%d: %s" % (path, no, line.strip()[:100]))
+if bad:
+    sys.stderr.write("\n".join(bad[:40]) + "\n")
+    sys.exit(1)
+PYNC
+pass "no container runtime or container-based test environment is tracked"
+
 pass "CI_DEDUP_EXPENSIVE_GATE_POLICY"
 
 python3 tests/test-release-manifest-schema.py >"$VG_RESULT_DIR/schema.out" 2>&1 || {

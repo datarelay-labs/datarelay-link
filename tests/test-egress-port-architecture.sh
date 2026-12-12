@@ -115,7 +115,7 @@ unset FRP_PUBLIC_IP FRP_PUBLIC_HOST FRP_INTERNAL_IP FRP_CONTROL_PORT \
 export FRP_PUBLIC_HOST=203.0.113.10
 # Ensure this negative preflight reaches egress-range validation even when a
 # runner's inherited controlling TTY would otherwise prompt for fresh-setup
-# fields (or in a noninteractive distro CI container).
+# fields (or in a noninteractive CI shell).
 export FRP_PUBLIC_HOSTNAME=""
 export FRP_INTERNAL_IP="192.0.2.10"
 export FRP_DEPLOYMENT_MODE="direct"

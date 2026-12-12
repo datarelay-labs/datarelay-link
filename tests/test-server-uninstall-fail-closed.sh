@@ -317,7 +317,7 @@ fi
 [[ -f "$TREE/etc/frp/client-state.json" ]] || fail "second uninstall removed client"
 pass "SECOND_UNINSTALL_SAFE"
 
-# 13. util-linux flock CLI must not be required (Amazon Linux containers)
+# 13. util-linux flock CLI must not be required (minimal Amazon Linux hosts)
 TREE="$WORKDIR/noflock"
 seed "$TREE"
 UNIT="$WORKDIR/units-noflock"

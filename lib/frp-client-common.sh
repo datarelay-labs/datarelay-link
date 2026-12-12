@@ -233,14 +233,14 @@ frp_client_orphan_residue_linux() {
     /lib/systemd/system/drlink-client.service /usr/lib/systemd/system/drlink-client.service; do
     args+=("$(frp_client_path "$path")")
   done
-  plan="$(PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" plan "$sandbox" "${args[@]}")" || return 1
+  plan="$(PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" plan "$sandbox" ${args[@]+"${args[@]}"})" || return 1
   [[ -n "$plan" ]] || return 0
   source="$FRP_ALLOCATOR_CA_FILE"
   expected="$(frp_normalize_ca_fingerprint "$FRP_ALLOCATOR_CA_SHA256")" || return 1
   actual="$(frp_ca_fingerprint_file "$source")" || return 1
   [[ "$actual" == "$expected" ]] || { echo "ERROR: incoming allocator CA fingerprint mismatch" >&2; return 1; }
   frp_client_verify_fresh_source_provenance "$source" || return 1
-  printf '%s' "$plan" | PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" apply "$sandbox" "${args[@]}" || return 1
+  printf '%s' "$plan" | PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" apply "$sandbox" ${args[@]+"${args[@]}"} || return 1
   frp_atomic_install_allocator_ca "$source" "$expected" || return 1
   echo "Removed unclaimed Agent installation residue; continuing fresh enrollment."
 }
@@ -2682,7 +2682,7 @@ wait_for_proxies() {
   local max_log_lines=$(( 500 + ${#names[@]} * 12 ))
   (( max_log_lines > 4096 )) && max_log_lines=4096
   local wanted
-  wanted="$(printf '%s\n' "${names[@]}")"
+  wanted="$(printf '%s\n' ${names[@]+"${names[@]}"})"
   while (( attempt < max_attempts )); do
     attempt=$((attempt + 1))
     if (( sleep_s > 0 )); then
@@ -3995,7 +3995,7 @@ PYPROOF
   if ! response="$(frp_allocator_curl \
     -X POST \
     -H 'Content-Type: application/json' \
-    "${entry_proof[@]}" \
+    ${entry_proof[@]+"${entry_proof[@]}"} \
     -H "X-Enrollment-ID: ${enroll_id}" \
     -H "X-Timestamp: ${timestamp}" \
     -H "X-Signature: ${signature}" \
@@ -4356,9 +4356,10 @@ frp_lock_pid_alive() {
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
-# flock-based locking needs brace-variable descriptor redirection, which macOS system Bash 3.2
-# cannot parse; macOS (even with a Homebrew flock on PATH) uses the portable
-# mkdir lock below.
+# flock-based locking allocates its descriptor with the Bash 4.1+ {var} redirection, which
+# macOS system Bash 3.2 does not support (the exec fails at run time). Darwin therefore always
+# uses the portable mkdir lock below, even with a Homebrew flock on PATH; other systems use
+# flock when it is installed and the same mkdir lock when it is not.
 frp_client_flock_usable() {
   [[ "$(uname -s 2>/dev/null)" != Darwin ]] && command -v flock >/dev/null 2>&1
 }
@@ -5645,7 +5646,7 @@ frp_client_install_grant_run() {
     echo "ERROR: no download command was given. No download was attempted." >&2
     return 2
   fi
-  if ! line="$(frp_client_install_grant_open "${repositories[@]}")"; then
+  if ! line="$(frp_client_install_grant_open ${repositories[@]+"${repositories[@]}"})"; then
     echo "ERROR: the Server did not grant this installation. No download was attempted." >&2
     return 1
   fi
@@ -5692,9 +5693,32 @@ frp_client_proxy_cmd() {
   frp_load_client_state "$state" || return 1
   token="$(frp_read_existing_token)" || return 1
   frp_acquire_client_lock || return 1
+  _FRP_PROXY_PHASE=""
+  # An interrupt between "setting stored" and "frpc.toml regenerated" would
+  # leave the two disagreeing: restore the previous setting and re-render.
+  trap 'frp_client_proxy_abort "$py" "$dir" "$state" "$token"; exit 130' INT TERM HUP
   frp_client_proxy_change "$action" "$py" "$dir" "$state" "$token" "$@" || rc=$?
+  trap - INT TERM HUP
+  _FRP_PROXY_PHASE=""
   frp_release_client_lock
   return "$rc"
+}
+
+frp_client_proxy_abort() {
+  local py="$1" dir="$2" state="$3" token="$4"
+  trap '' INT TERM HUP
+  echo "Interrupted: restoring the previous proxy setting." >&2
+  case "${_FRP_PROXY_PHASE:-}" in
+    set|unset)
+      python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE" || true
+      ;;
+  esac
+  if [[ -n "${_FRP_PROXY_PHASE:-}" ]]; then
+    frp_regenerate_toml_from_state "$token" || true
+    frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
+  fi
+  python3 "$py" finish --dir "$dir" || true
+  frp_release_client_lock || true
 }
 
 frp_client_proxy_change() {
@@ -5707,21 +5731,32 @@ frp_client_proxy_change() {
       echo "No changes were applied." >&2
       return 1
     fi
-    python3 "$py" activate --dir "$dir" || return 1
+    _FRP_PROXY_PHASE="set"
+    python3 "$py" activate --dir "$dir" || { _FRP_PROXY_PHASE=""; return 1; }
   else
+    _FRP_PROXY_PHASE="unset"
     if [[ "$(python3 "$py" clear --dir "$dir")" != "changed" ]]; then
+      _FRP_PROXY_PHASE=""
       echo "Customer proxy is already not set (Direct). No changes were applied."
       return 0
     fi
   fi
   if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
+    _FRP_PROXY_PHASE=""
     python3 "$py" finish --dir "$dir" || true
     echo "Customer proxy updated for this Agent only."
     python3 "$py" show --dir "$dir"
     return 0
   fi
   echo "ERROR: Agent did not become healthy with the new proxy setting; restoring the previous setting." >&2
+  # The rollback is one atomic step and must not be split from the phase
+  # change below: a "set" recovery after it finished would treat the restored
+  # setting as an unconfirmed one and delete it. Ignore signals across both.
+  trap '' INT TERM HUP
   python3 "$py" rollback --dir "$dir" || true
+  # The setting is back on disk; only frpc.toml and the runtime still follow.
+  _FRP_PROXY_PHASE="resync"
+  trap 'frp_client_proxy_abort "$py" "$dir" "$state" "$token"; exit 130' INT TERM HUP
   if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
     echo "Previous proxy setting restored." >&2
   else

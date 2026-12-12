@@ -45,7 +45,7 @@ if [[ "$EUID" -ne 0 ]]; then
     else
       _BACKEND_DIRS=(/usr/local/lib/drlink '/Library/Application Support/drlink' '/Library/Application Support/drlink/lib')
     fi
-    for _DIR in "${_BACKEND_DIRS[@]}"; do
+    for _DIR in ${_BACKEND_DIRS[@]+"${_BACKEND_DIRS[@]}"}; do
       if [[ -d "${_DIR}" && ! -x "${_DIR}" ]]; then _PROTECTED_BACKEND=1; fi
     done
   fi

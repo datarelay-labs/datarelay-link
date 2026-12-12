@@ -846,7 +846,7 @@ PY
     while IFS= read -r _frp_proxy_name; do
       [[ -n "$_frp_proxy_name" ]] && PROXY_NAMES+=("$_frp_proxy_name")
     done < <(SERVICES_FILE="$enabled_list" proxy_names_from_services "$host_id")
-    if ! frp_client_wait_proxies "${PROXY_NAMES[@]}"; then
+    if ! frp_client_wait_proxies ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; then
       restore_needed=1
     fi
   fi

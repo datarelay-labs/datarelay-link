@@ -485,7 +485,7 @@ frp_doctor_main() {
   fi
 
   set +e
-  python3 "$py" "${extra[@]}"
+  python3 "$py" ${extra[@]+"${extra[@]}"}
   rc=$?
   set -e
   rm -f "$facts_file"

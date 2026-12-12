@@ -143,3 +143,80 @@ D3="$WORKDIR/install-direct"; mkdir -p "$D3"
 ( unset DRLINK_CUSTOMER_PROXY; frp_client_persist_customer_proxy "$D3" ) || fail "direct install persist"
 [[ ! -e "$D3/agent-proxy.json" ]] || fail "direct install wrote a store"
 pass "no carried proxy stays Direct"
+
+# 12. An interrupt between "setting stored" and "restart finished" restores the previous
+#     setting, re-renders frpc.toml to match and releases the management lock.
+OK2_PORT="$(free_port)"
+python3 "$ROOT/tests/connect_proxy_fixture.py" --listen "127.0.0.1:$OK2_PORT" --log "$WORKDIR/ok2.log" &
+PIDS+=("$!")
+sleep 1
+BLOCK_MARK="$WORKDIR/restart.blocking"
+frp_client_restart_runtime_cmd() {
+  # Block once (interruptibly) when asked; every later call (the abort path) returns at once.
+  if [[ -n "${IE_BLOCK_RESTART:-}" && ! -e "$BLOCK_MARK" ]]; then
+    : >"$BLOCK_MARK"
+    sleep 30 &
+    wait $!
+  fi
+  return 0
+}
+interrupt_set() {
+  # $1 = proxy URL to set. Starts the change, waits until it is blocked in the restart, TERMs it.
+  rm -f "$BLOCK_MARK"
+  ( IE_BLOCK_RESTART=1 frp_client_proxy_cmd set "$1" ) >"$WORKDIR/int.out" 2>&1 &
+  local pid=$! i
+  for i in $(seq 1 100); do [[ -e "$BLOCK_MARK" ]] && break; sleep 0.1; done
+  [[ -e "$BLOCK_MARK" ]] || { kill "$pid" 2>/dev/null || true; fail "set never reached the restart step"; }
+  kill -TERM "$pid"
+  local rc=0
+  wait "$pid" || rc=$?
+  INT_RC="$rc"
+}
+
+# 12a. Interrupted first-time set returns to Direct.
+interrupt_set "http://127.0.0.1:$OK_PORT"
+[[ "$INT_RC" == 130 ]] || fail "interrupted set exit status $INT_RC (want 130)"
+[[ ! -e "$STORE" ]] || fail "interrupted first set left a store"
+grep -q proxyURL "$TOML" && fail "interrupted first set left proxyURL in frpc.toml"
+[[ ! -e "$TREE/etc/frp/agent-proxy.json.candidate" && ! -e "$TREE/etc/frp/agent-proxy.json.previous" ]] \
+  || fail "interrupt left candidate/previous files"
+[[ ! -e "$TREE/etc/frp/client-manage.lock" ]] || fail "interrupt left the management lock"
+frp_client_proxy_cmd show >/dev/null || fail "lock not reusable after interrupt"
+pass "interrupted first set returns to Direct and frees the lock"
+
+# 12b. Interrupted change over an existing proxy restores that proxy in store and frpc.toml.
+frp_client_proxy_cmd set "http://127.0.0.1:$OK_PORT" >/dev/null 2>&1 || fail "baseline set"
+cp "$STORE" "$WORKDIR/store.keep"
+interrupt_set "http://127.0.0.1:$OK2_PORT"
+[[ "$INT_RC" == 130 ]] || fail "interrupted change exit status $INT_RC (want 130)"
+cmp -s "$STORE" "$WORKDIR/store.keep" || fail "interrupted change did not restore the previous store"
+grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$TOML" || fail "frpc.toml disagrees with the store after interrupt"
+grep -q "$OK2_PORT" "$TOML" && fail "new proxy leaked into frpc.toml"
+pass "interrupted change restores store and frpc.toml together"
+
+# 12c. Interrupted unset restores the proxy as well.
+rm -f "$BLOCK_MARK"
+( IE_BLOCK_RESTART=1 frp_client_proxy_cmd unset ) >"$WORKDIR/int.out" 2>&1 &
+UP=$!
+for i in $(seq 1 100); do [[ -e "$BLOCK_MARK" ]] && break; sleep 0.1; done
+[[ -e "$BLOCK_MARK" ]] || { kill "$UP" 2>/dev/null || true; fail "unset never reached the restart step"; }
+kill -TERM "$UP"; wait "$UP" || true
+cmp -s "$STORE" "$WORKDIR/store.keep" || fail "interrupted unset did not restore the store"
+grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$TOML" || fail "frpc.toml not restored after interrupted unset"
+pass "interrupted unset restores the proxy"
+
+# 12d. The failed-activation rollback must not be interruptible between the
+# rollback itself and the phase change that follows it: a "set" recovery run
+# after the previous setting is back would delete it as an unconfirmed one.
+python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "rollback is not shielded from interruption"
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+body = src[src.index("frp_client_proxy_change() {"):]
+body = body[:body.index("\nfrp_print_state_services()")]
+roll = body.index('python3 "$py" rollback --dir "$dir"')
+shield = body.rindex("trap '' INT TERM HUP", 0, roll)
+phase = body.index('_FRP_PROXY_PHASE="resync"')
+rearm = body.index("trap 'frp_client_proxy_abort", phase)
+assert shield < roll < phase < rearm, (shield, roll, phase, rearm)
+PY
+pass "rollback is shielded from interruption until the phase is resync"

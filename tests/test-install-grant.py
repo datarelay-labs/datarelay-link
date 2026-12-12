@@ -323,5 +323,46 @@ class GrantValidation(PolicyCase):
         self.assertIsNone(IG.active_grant("", store_path=self.store, now=NOW))
 
 
+class StoreWriteIsSerialised(PolicyCase):
+    """Read-modify-write of the grant records must not interleave."""
+
+    def test_mutators_wait_for_the_store_lock(self):
+        import threading
+
+        done = threading.Event()
+
+        def purge():
+            IG.purge_expired_grants(plane=self.plane, store_path=self.store, now=NOW)
+            done.set()
+
+        with IG._store_lock(self.store):
+            t = threading.Thread(target=purge, daemon=True)
+            t.start()
+            self.assertFalse(done.wait(0.5), "mutator ran while the store lock was held")
+        self.assertTrue(done.wait(5), "mutator never ran after the lock was released")
+        t.join(5)
+
+    def test_lock_file_is_private_and_separate_from_the_records(self):
+        self.open()
+        lock = self.store.with_name(self.store.name + ".lock")
+        self.assertTrue(lock.is_file())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.assertEqual(sorted(IG.read_store(self.store)["grants"]),
+                         sorted(g["id"] for g in IG.list_grants(store_path=self.store)))
+
+    def test_other_process_cannot_write_while_lock_is_held(self):
+        import subprocess
+
+        code = ("import sys; sys.path.insert(0, %r);"
+                "import drlink_install_grant as IG;"
+                "IG.purge_expired_grants(plane=None, store_path=sys.argv[1], now=1)"
+                % str(ROOT / "lib"))
+        with IG._store_lock(self.store):
+            proc = subprocess.Popen([sys.executable, "-c", code, str(self.store)])
+            with self.assertRaises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.7)
+        self.assertEqual(proc.wait(timeout=10), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
