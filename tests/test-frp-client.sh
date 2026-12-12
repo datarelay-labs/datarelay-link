@@ -758,6 +758,11 @@ fi
 grep -q 'already has a Data Relay Link Agent installed' "$WORKDIR/reinstall.err" || fail "existing-install refusal message"
 grep -qE 'drlink (system )?update( product)?' "$WORKDIR/reinstall.err" \
   || fail "existing-install should point at upgrade"
+grep -q 'configured DRLink Server' "$WORKDIR/reinstall.err" \
+  || fail "existing-install should require the configured Server"
+if grep -qE 'curl .*bootstrap-client\.sh|https?://[^[:space:]]+/bootstrap-client\.sh' "$WORKDIR/reinstall.err"; then
+  fail "existing-install guidance exposed an external installer download"
+fi
 fp_after="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"
 [[ "$fp_before" == "$fp_after" ]] || fail "refused reinstall rotated identity"
 cmp -s "$TREE/etc/frp/client-identity.key" "$WORKDIR/key.before" || fail "refused reinstall replaced key"

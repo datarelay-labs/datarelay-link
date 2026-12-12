@@ -611,21 +611,7 @@ frp_client_existing_install_message() {
   echo "Upgrade in place with:" >&2
   echo "  sudo drlink system update product" >&2
   echo >&2
-  local upgrade_ref upgrade_url
-  upgrade_ref="$(frp_client_installed_source_ref 2>/dev/null || true)"
-  if [[ -z "$upgrade_ref" || "$upgrade_ref" == "unknown" ]]; then
-    upgrade_ref="$(frp_release_git_ref 2>/dev/null || true)"
-  fi
-  if [[ -z "$upgrade_ref" || "$upgrade_ref" == "unknown" ]]; then
-    upgrade_ref="$(frp_read_kv_file "$(frp_version_state_file)" SOURCE_REF 2>/dev/null || true)"
-  fi
-  if [[ -n "$upgrade_ref" && "$upgrade_ref" != "unknown" ]]; then
-    upgrade_url="https://${FRP_GITHUB_RAW_HOST}/${FRP_GITHUB_OWNER}/${FRP_GITHUB_REPO}/${upgrade_ref}/dist/bootstrap-client.sh"
-    echo "or, from the bootstrap bundle for this install's source ref (${upgrade_ref}):" >&2
-    echo "  curl -fsSL ${upgrade_url} | sudo bash -s -- --upgrade" >&2
-  else
-    echo "or re-run the same bootstrap-client.sh --upgrade command used for this install." >&2
-  fi
+  echo "Agent updates and repairs must use the configured DRLink Server; do not download an installer from an external URL." >&2
   echo >&2
   echo "Use sudo drlink to change Remote Services." >&2
   echo "An Enrollment Code is only for first install or trust recovery." >&2
