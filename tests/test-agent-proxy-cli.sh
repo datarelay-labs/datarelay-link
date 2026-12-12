@@ -220,10 +220,28 @@ import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 body = src[src.index("frp_client_proxy_change() {"):]
 body = body[:body.index("\nfrp_print_state_services()")]
-roll = body.index('python3 "$py" rollback --dir "$dir"')
-shield = body.rindex("trap '' INT TERM HUP", 0, roll)
-phase = body.index('_FRP_PROXY_PHASE="resync"')
-rearm = body.index("trap 'frp_client_proxy_abort", phase)
-assert shield < roll < phase < rearm, (shield, roll, phase, rearm)
+def validate(text):
+    executable = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    roll = executable.index('python3 "$py" rollback --dir "$dir"')
+    shield = executable.rindex("trap '' INT TERM HUP", 0, roll)
+    phase = executable.index('_FRP_PROXY_PHASE="resync"')
+    rearms = {
+        signal: re.search(r"^\s*trap 'frp_client_proxy_signal_exit " + status +
+                          r" \"\$py\" \"\$dir\" \"\$state\" \"\$token\"' " + signal +
+                          r"\s*$", executable, re.M)
+        for signal, status in (("INT", "130"), ("TERM", "143"), ("HUP", "129"))
+    }
+    assert shield < roll < phase, (shield, roll, phase)
+    assert all(match and match.start() > phase for match in rearms.values()), rearms
+
+validate(body)
+for signal in ("INT", "TERM", "HUP"):
+    mutated = re.sub(r"^\s*trap 'frp_client_proxy_signal_exit .*' " + signal + r"\s*$\n?",
+                     "", body, count=1, flags=re.M)
+    try:
+        validate(mutated)
+    except (AssertionError, ValueError):
+        continue
+    raise AssertionError("guard accepted missing %s re-arm" % signal)
 PY
 pass "rollback is shielded from interruption until the phase is resync"
