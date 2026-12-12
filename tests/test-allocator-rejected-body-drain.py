@@ -192,7 +192,8 @@ def unit_test_chunked_rejection():
 
 
 def unit_test_content_length_rejection():
-    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+    handler_type = allocator.make_handler(SimpleNamespace(
+        reload_cfg_if_changed=lambda: None, cfg={}))
 
     class SlowReader(io.BytesIO):
         def __init__(self, data, clock):
@@ -250,6 +251,63 @@ def unit_test_content_length_rejection():
         if method == 'do_DELETE' and length == '3' and handler.rfile.read() != b'':
             fail('DELETE Content-Length body was not drained before 404/desync')
     pass_('ALLOCATOR_CONTENT_LENGTH_REJECTION_UNIT')
+
+
+def unit_test_strict_content_length_headers():
+    from email.message import Message
+
+    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+    for values in (('+5',), ('1_0',), ('٥',), ('5', '5')):
+        for method in ('do_GET', 'do_POST', 'do_DELETE'):
+            handler = handler_type.__new__(handler_type)
+            handler.request = FakeRequest()
+            handler.rfile = io.BytesIO(b'body remains unread')
+            handler.headers = Message()
+            for value in values:
+                handler.headers.add_header('Content-Length', value)
+            handler._with_slot = lambda fn: fn()
+            handler._request_path = lambda: '/invalid-length'
+            sent = []
+            handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+            original_sync = allocator.MGMT_SYNC
+            allocator.MGMT_SYNC = None
+            try:
+                getattr(handler, method)()
+            finally:
+                allocator.MGMT_SYNC = original_sync
+            if not sent or sent[-1][0] != 400 or not sent[-1][2]:
+                fail('%s invalid Content-Length was not rejected with close' % method, values)
+    pass_('ALLOCATOR_STRICT_CONTENT_LENGTH_HEADERS')
+
+
+def unit_test_remote_service_delete_rejection():
+    from email.message import Message
+
+    handler_type = allocator.make_handler(SimpleNamespace(
+        reload_cfg_if_changed=lambda: None, cfg={}))
+    original_sync = allocator.MGMT_SYNC
+    try:
+        for length, plane, expected in (
+                ('3', None, 503), ('65537', object(), 413)):
+            allocator.MGMT_SYNC = SimpleNamespace()
+            handler = handler_type.__new__(handler_type)
+            handler.request = FakeRequest()
+            handler.rfile = io.BytesIO(b'x' * min(int(length), 65537))
+            handler.headers = Message()
+            handler.headers.add_header('Content-Length', length)
+            handler._with_slot = lambda fn: fn()
+            handler._request_path = lambda: '/v1/remote-services/item'
+            sent = []
+            handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+            with patch.object(allocator, '_open_control_plane', return_value=plane):
+                handler.do_DELETE()
+            if sent != [(expected, sent[0][1] if sent else None, True)]:
+                fail('remote-service DELETE body was not bounded and closed', (length, sent))
+            if plane is None and handler.rfile.read() != b'':
+                fail('unavailable control plane left DELETE body unread')
+    finally:
+        allocator.MGMT_SYNC = original_sync
+    pass_('ALLOCATOR_REMOTE_SERVICE_DELETE_REJECTION_UNIT')
 
 
 def unit_test_get_delete_transfer_encoding_rejection():
@@ -313,11 +371,55 @@ def test_delete_remote_service_unavailable_closes_socket():
     pass_('ALLOCATOR_DELETE_REMOTE_SERVICE_UNAVAILABLE_CLOSES')
 
 
+def test_delete_remote_service_control_plane_unavailable_closes_socket():
+    """A 503 after a body-bearing DELETE must close before keep-alive reuse."""
+    handler_type = allocator.make_handler(SimpleNamespace(
+        reload_cfg_if_changed=lambda: None, cfg={}))
+    original_sync = allocator.MGMT_SYNC
+    allocator.MGMT_SYNC = SimpleNamespace()
+    server = worker = None
+    client = None
+    try:
+        server = HTTPServer(('127.0.0.1', 0), handler_type)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        client = socket.create_connection(server.server_address, timeout=3)
+        with patch.object(allocator, '_open_control_plane', return_value=None):
+            client.sendall(
+                b'DELETE /v1/remote-services/item HTTP/1.1\r\n'
+                b'Host: localhost\r\nContent-Length: 3\r\n\r\nabc'
+                b'GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            response = b''
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        head = response.split(b'\r\n\r\n', 1)[0].lower()
+        if b' 503 ' not in head.split(b'\r\n', 1)[0] or b'connection: close' not in head:
+            fail('control-plane-unavailable DELETE did not reject and close', response[:500])
+        if response.count(b'HTTP/1.1 ') != 1:
+            fail('unread DELETE body was parsed as another HTTP request', response[:500])
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if worker is not None:
+            worker.join(timeout=2)
+        allocator.MGMT_SYNC = original_sync
+    pass_('ALLOCATOR_DELETE_CONTROL_PLANE_UNAVAILABLE_CLOSES')
+
+
 def main():
     unit_test_chunked_rejection()
     unit_test_content_length_rejection()
+    unit_test_strict_content_length_headers()
+    unit_test_remote_service_delete_rejection()
     unit_test_get_delete_transfer_encoding_rejection()
     test_delete_remote_service_unavailable_closes_socket()
+    test_delete_remote_service_control_plane_unavailable_closes_socket()
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
         port = helpers.free_port()
@@ -439,6 +541,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--unit-only']:
         unit_test_chunked_rejection()
         unit_test_content_length_rejection()
+        unit_test_strict_content_length_headers()
+        unit_test_remote_service_delete_rejection()
         unit_test_get_delete_transfer_encoding_rejection()
     else:
         main()

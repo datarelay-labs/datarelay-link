@@ -4140,23 +4140,36 @@ def make_handler(allocator):
                     _REQUEST_SLOTS.release()
             return fn()
 
+        def _content_length(self, required=False):
+            """Return one strict ASCII Content-Length, or None if invalid."""
+            values = self.headers.get_all('Content-Length') or []
+            if not values:
+                return 0 if not required else None
+            if len(values) != 1:
+                return None
+            value = values[0].strip()
+            if not value or not value.isascii() or not value.isdigit():
+                return None
+            return int(value)
+
         def do_GET(self):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
                 length_values = self.headers.get_all('Content-Length') or []
                 has_body = bool(transfer_encoding) or any(value.strip() not in ('', '0') for value in length_values)
+                length = self._content_length()
                 if has_body:
-                    length = None
-                    if not transfer_encoding and len(length_values) == 1:
-                        value = length_values[0].strip()
-                        if value.isascii() and value.isdigit():
-                            length = int(value)
                     self._reject_request_body(
                         400, {'error': 'request body not supported'}, length,
                         transfer_encoding=transfer_encoding if transfer_encoding else None,
                         has_content_length=bool(length_values),
                     )
+                    return
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
                     return
                 path = self._request_path()
                 if self._handle_entry_get(path):
@@ -4289,11 +4302,7 @@ def make_handler(allocator):
                         has_content_length='Content-Length' in self.headers,
                     )
                     return
-                length = None
-                try:
-                    length = int(self.headers.get('Content-Length', '0'))
-                except (TypeError, ValueError):
-                    length = None
+                length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
                 max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
                 if length is None or length <= 0 or length > max_len:
@@ -4433,15 +4442,14 @@ def make_handler(allocator):
                         has_content_length='Content-Length' in self.headers,
                     )
                     return
+                length = self._content_length()
                 length_values = self.headers.get_all('Content-Length') or []
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
+                    return
                 if length_values:
-                    value = length_values[0].strip() if len(length_values) == 1 else ''
-                    if not value.isascii() or not value.isdigit():
-                        self._reject_request_body(
-                            400, {'error': 'invalid request body length'}, None,
-                            has_content_length=True)
-                        return
-                    length = int(value)
                     if length > 0 and (
                             not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
                         self._reject_request_body(
@@ -4450,16 +4458,18 @@ def make_handler(allocator):
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:
-                        self.send_json(
+                        self._reject_request_body(
                             503,
-                            api_error(
-                                'control plane unavailable',
-                                'SERVER_MUTATION_FAILED',
-                            ),
+                            api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'),
+                            length,
                         )
                         return
                     try:
-                        length = int(self.headers.get('Content-Length', '0'))
+                        if length > 65536:
+                            self._reject_request_body(
+                                413, api_error('request body is too large', 'INVALID_REQUEST'),
+                                length)
+                            return
                         raw = self.rfile.read(length) if length else b''
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,
