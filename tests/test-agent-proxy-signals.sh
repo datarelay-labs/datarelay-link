@@ -70,6 +70,23 @@ check_signal INT 130 1
 check_signal TERM 143
 check_signal HUP 129
 
+# A preserved transaction marker blocks subsequent set/unset and names the
+# existing helper's exact recovery invocation before any candidate is made.
+mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp"
+PREVIOUS="$WORK/agent-proxy.json.previous"
+: >"$PREVIOUS"
+rm -f "$PROXY_SIGNAL_LOG"
+if frp_client_proxy_cmd set http://proxy.example.test:3128 >"$WORK/recovery-required.out" 2>&1; then
+  echo "FAIL proxy change accepted with a pending recovery marker" >&2; exit 1
+fi
+grep -Fq "python3 \"$WORK/proxy.py\" recover --dir \"$WORK\" --mode set" \
+  "$WORK/recovery-required.out" || { echo "FAIL recovery instruction missing exact helper command" >&2; exit 1; }
+if grep -q '^python3 .* candidate ' "$PROXY_SIGNAL_LOG" 2>/dev/null; then
+  echo "FAIL proxy candidate was created before recovery" >&2; exit 1
+fi
+grep -q '^release$' "$PROXY_SIGNAL_LOG" || { echo "FAIL recovery guard did not release client lock" >&2; exit 1; }
+rm -f "$PREVIOUS"
+
 # Deliver a second signal synchronously from the recovery callback. It lands
 # in the old pre-trap window and must not start a nested rollback.
 DOUBLE_LOG="$WORK/double-signal.log"
@@ -96,8 +113,8 @@ set -e
 # Only the runtime restart child resets the parent's ignored signals.
 bash -c 'source "$1"; trap "" INT TERM HUP; frp_client_proxy_recovery_child reset python3 -c '\''import signal; assert all(signal.getsignal(s) != signal.SIG_IGN for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))'\''' bash "$PROXY_SIGNAL_SOURCE"
 
-# If a second terminal signal arrives while recovery is running, it remains
-# ignored and a failed recover must leave .previous untouched (no finish call).
+# A second terminal signal while recover runs must be ignored. Successful
+# recovery completes and finishes; failed recovery preserves .previous.
 RECOVERY_MARK="$WORK/agent-proxy.json.previous"
 RECOVERY_LOG="$WORK/recovery.log"
 bash -c '
@@ -108,9 +125,8 @@ bash -c '
     if [[ "$*" == *" recover "* ]]; then
       : >"$mark"
       kill -INT "$BASHPID"
-      sleep 0.05
-      printf "recover-failed\\n" >>"$log"
-      return 1
+      printf "recover-done\\n" >>"$log"
+      return 0
     fi
     if [[ "$*" == *" finish "* ]]; then rm -f "$mark"; printf "finish\\n" >>"$log"; fi
   }
@@ -119,9 +135,63 @@ bash -c '
   frp_release_client_lock() { :; }
   : >"$mark"
   frp_client_proxy_abort py "$WORK" state token
-  [[ -f "$mark" ]] || exit 31
-  ! grep -q finish "$log"
+  [[ -f "$log" ]] || exit 32
+  grep -q '^recover-done$' "$log" || exit 33
+  grep -q '^finish$' "$log" || exit 34
 ' bash "$PROXY_SIGNAL_SOURCE" "$RECOVERY_MARK" "$RECOVERY_LOG"
-[[ -f "$RECOVERY_MARK" ]] || { echo "FAIL interrupted recover removed .previous" >&2; exit 1; }
-! grep -q finish "$RECOVERY_LOG" || { echo "FAIL finish ran after recover failure" >&2; exit 1; }
+[[ ! -f "$RECOVERY_MARK" ]] || { echo "FAIL successful recover did not finish .previous" >&2; exit 1; }
+
+RECOVERY_FAIL_MARK="$WORK/agent-proxy-fail.json.previous"
+RECOVERY_FAIL_LOG="$WORK/recovery-fail.log"
+bash -c '
+  source "$1"
+  mark="$2"; log="$3"
+  _FRP_PROXY_PHASE=set
+  python3() {
+    if [[ "$*" == *" recover "* ]]; then printf "recover-failed\\n" >>"$log"; return 1; fi
+    if [[ "$*" == *" finish "* ]]; then rm -f "$mark"; printf "finish\\n" >>"$log"; fi
+  }
+  frp_regenerate_toml_from_state() { :; }
+  frp_client_restart_runtime_cmd() { :; }
+  frp_release_client_lock() { :; }
+  : >"$mark"
+  frp_client_proxy_abort py "$WORK" state token
+  [[ -f "$mark" ]] || exit 41
+  [[ -f "$log" ]] || exit 42
+  ! grep -q finish "$log"
+' bash "$PROXY_SIGNAL_SOURCE" "$RECOVERY_FAIL_MARK" "$RECOVERY_FAIL_LOG"
+[[ -f "$RECOVERY_FAIL_MARK" ]] || { echo "FAIL failed recover removed .previous" >&2; exit 1; }
+[[ -f "$RECOVERY_FAIL_LOG" ]] || { echo "FAIL failed recover log is missing" >&2; exit 1; }
+! grep -q finish "$RECOVERY_FAIL_LOG" || { echo "FAIL finish ran after recover failure" >&2; exit 1; }
+
+REAL_RECOVERY_DIR="$WORK/real-recovery"
+mkdir -p "$REAL_RECOVERY_DIR"
+printf 'candidate-state\n' >"$REAL_RECOVERY_DIR/agent-proxy.json"
+printf 'previous-state\n' >"$REAL_RECOVERY_DIR/agent-proxy.json.previous"
+PYTHONDONTWRITEBYTECODE=1 command python3 -B "$ROOT/lib/drlink_agent_proxy.py" recover \
+  --dir "$REAL_RECOVERY_DIR" --mode set >/dev/null
+[[ "$(cat "$REAL_RECOVERY_DIR/agent-proxy.json")" == previous-state ]] || {
+  echo "FAIL real recover did not restore .previous contents" >&2; exit 1;
+}
+[[ ! -e "$REAL_RECOVERY_DIR/agent-proxy.json.previous" ]] || {
+  echo "FAIL real recover did not consume .previous" >&2; exit 1;
+}
+
+# Negative control: resetting signals in the recovery child makes the signal
+# terminate recovery before the completion marker is written.
+if sed 's/frp_client_proxy_recovery_child ignore python3 "$py" recover/frp_client_proxy_recovery_child reset python3 "$py" recover/' \
+    "$PROXY_SIGNAL_SOURCE" >"$WORK/reset-recover.sh"; then
+  RESET_MARK="$WORK/reset.json.previous" RESET_LOG="$WORK/reset.log" \
+    bash -c '
+      source "$1"
+      mark="$2"; log="$3"
+      _FRP_PROXY_PHASE=set
+      python3() { if [[ "$*" == *" recover "* ]]; then kill -INT "$BASHPID"; printf "recover-done\\n" >>"$log"; fi; }
+      frp_regenerate_toml_from_state() { :; }; frp_client_restart_runtime_cmd() { :; }
+      frp_release_client_lock() { :; }; : >"$mark"
+      frp_client_proxy_abort py "$WORK" state token
+      [[ -f "$log" ]] && grep -q recover-done "$log"
+    ' bash "$WORK/reset-recover.sh" "$WORK/reset.json.previous" "$WORK/reset.log" \
+      >/dev/null 2>&1 && { echo "FAIL reset-signal negative control unexpectedly survived" >&2; exit 1; }
+fi
 echo PASS_AGENT_PROXY_SIGNAL_RESTORE

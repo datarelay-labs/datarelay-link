@@ -437,6 +437,16 @@ Agent identity and allocated public ports are preserved. `show proxy` prints the
 endpoint and whether it authenticates, and `unset proxy` returns to direct
 connections.
 
+If an interrupted proxy change cannot restore its previous state, the Agent
+prints `RECOVERY_REQUIRED` and preserves `agent-proxy.json.previous`. Do not
+run another `set proxy` or `unset proxy`: those commands stop and print the
+exact `drlink_agent_proxy.py recover --dir ... --mode set` command to restore
+the saved state. After recovery, run `show proxy`, then apply that restored
+value again with `set proxy <URL>` (or `unset proxy` when it reports Direct) so
+the generated runtime configuration is rebuilt and restarted. Recovery failure
+can leave the running Agent on the candidate configuration until this repair
+finishes; the marker is retained if recovery itself fails.
+
 ```text
 show status
 show agent

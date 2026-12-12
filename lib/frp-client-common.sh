@@ -5693,6 +5693,13 @@ frp_client_proxy_cmd() {
   frp_load_client_state "$state" || return 1
   token="$(frp_read_existing_token)" || return 1
   frp_acquire_client_lock || return 1
+  if [[ ( "$action" == "set" || "$action" == "unset" ) \
+        && -f "$dir/agent-proxy.json.previous" ]]; then
+    printf 'RECOVERY_REQUIRED: run: python3 "%s" recover --dir "%s" --mode set; the saved proxy state must be repaired before another change.\n' \
+      "$py" "$dir" >&2
+    frp_release_client_lock || true
+    return 1
+  fi
   _FRP_PROXY_PHASE=""
   # An interrupt between "setting stored" and "frpc.toml regenerated" would
   # leave the two disagreeing: restore the previous setting and re-render.
@@ -5726,7 +5733,9 @@ frp_client_proxy_abort() {
   if [[ "$recovered" == 1 ]]; then
     frp_client_proxy_recovery_child ignore python3 "$py" finish --dir "$dir" || true
   else
-    echo "RECOVERY_REQUIRED: proxy recovery did not complete; preserving the previous setting for repair." >&2
+    # The runtime may still be using the candidate config. Keep .previous and
+    # block future set/unset until the operator runs the reported recover command.
+    echo "RECOVERY_REQUIRED: proxy recovery did not complete; the runtime may keep the candidate config until repaired. The previous setting is preserved." >&2
   fi
   frp_release_client_lock || true
 }
