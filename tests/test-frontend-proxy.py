@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Single-443 frontend backend identity, CA endpoint, and doctor e2e facts."""
 import base64
+import fcntl
 import json
 import os
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,40 @@ def free_port():
     port = sock.getsockname()[1]
     sock.close()
     return port
+
+
+def primary_ipv4():
+    """Return the default-route interface address, excluding unsafe sources."""
+    candidates = []
+    try:
+        with open('/proc/net/route', encoding='ascii') as routes:
+            next(routes, None)
+            for line in routes:
+                fields = line.split()
+                if len(fields) >= 4 and fields[1] == '00000000' and int(fields[3], 16) & 1:
+                    candidates.append(fields[0])
+    except (OSError, ValueError):
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    try:
+        for interface in candidates:
+            try:
+                request = struct.pack('256s', interface.encode('ascii')[:15])
+                raw = fcntl.ioctl(probe.fileno(), 0x8915, request)
+                address = socket.inet_ntoa(raw[20:24])
+                import ipaddress
+                parsed = ipaddress.ip_address(address)
+                if (parsed.is_global or parsed.is_private) and not (
+                        parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified):
+                    return address
+            except (OSError, UnicodeError):
+                continue
+    finally:
+        probe.close()
+    return None
 
 
 def nginx_bin():
@@ -441,7 +477,8 @@ def test_live_management_routes_through_frontend():
     machine = 'aabbccddeeff00112233445566778899'
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        public_host = '203.0.113.10'
+        grant_source = primary_ipv4()
+        public_host = grant_source or '203.0.113.10'
         alloc_port = free_port()
         frontend_port = free_port()
         server_root = tmp_path / 'server'
@@ -495,8 +532,9 @@ def test_live_management_routes_through_frontend():
         (agent_root / 'etc/drlink/allocator-ca.crt').write_text(
             Path(pki['ca_crt']).read_text(encoding='utf-8'), encoding='utf-8'
         )
+        management_host = public_host if grant_source else '127.0.0.1'
         (agent_root / 'etc/frp/server-endpoint.json').write_text(
-            json.dumps({'mgmt_url': 'https://127.0.0.1:%s' % frontend_port}) + '\n',
+            json.dumps({'mgmt_url': 'https://%s:%s' % (management_host, frontend_port)}) + '\n',
             encoding='utf-8',
         )
         env = os.environ.copy()
@@ -599,18 +637,20 @@ def test_live_management_routes_through_frontend():
             second = mgmt.report_agent_lifecycle_on_server(root=str(agent_root), state='connected')
             if second.get('reconcile_required'):
                 fail('fresh heartbeat still requests reconnect', second)
-            grant = mgmt.open_install_grant_on_server(
-                root=str(agent_root),
-                repositories=['repo.example.test:443'],
-                os_family='debian',
-            )
-            grant_id = grant['grant_id']
-            credential = base64.b64encode(
-                (grant_id + ':' + grant['session_secret']).encode('ascii')
-            ).decode('ascii')
+            if grant_source:
+                grant = mgmt.open_install_grant_on_server(
+                    root=str(agent_root),
+                    repositories=['repo.example.test:443'],
+                    os_family='debian',
+                )
+                grant_id = grant['grant_id']
+                credential = base64.b64encode(
+                    (grant_id + ':' + grant['session_secret']).encode('ascii')
+                ).decode('ascii')
 
             def install_relay_status(target, authorization):
-                relay_sock = socket.create_connection(('127.0.0.1', frontend_port), timeout=5)
+                relay_host = grant_source or '127.0.0.1'
+                relay_sock = socket.create_connection((relay_host, frontend_port), timeout=5)
                 relay_tls = ctx.wrap_socket(relay_sock, server_hostname=public_host)
                 try:
                     relay_tls.sendall((
@@ -628,19 +668,22 @@ def test_live_management_routes_through_frontend():
                 finally:
                     relay_tls.close()
 
-            try:
-                wrong_secret = base64.b64encode(
-                    (grant_id + ':incorrect-session-secret').encode('ascii')
-                ).decode('ascii')
-                if b'407 ' not in install_relay_status(
-                        'repo.example.test:443', wrong_secret):
-                    fail('Single-443 relay accepted a wrong grant session secret')
-                if b'403 ' not in install_relay_status(
-                        'other.example.test:443', credential):
-                    fail('Single-443 relay accepted a destination outside the grant scope')
-                pass_('SINGLE443_INSTALL_GRANT_SECRET_AND_SCOPE')
-            finally:
-                mgmt.close_install_grant_on_server(root=str(agent_root), grant_id=grant_id)
+            if grant_source:
+                try:
+                    wrong_secret = base64.b64encode(
+                        (grant_id + ':incorrect-session-secret').encode('ascii')
+                    ).decode('ascii')
+                    if b'407 ' not in install_relay_status(
+                            'repo.example.test:443', wrong_secret):
+                        fail('Single-443 relay accepted a wrong grant session secret')
+                    if b'403 ' not in install_relay_status(
+                            'other.example.test:443', credential):
+                        fail('Single-443 relay accepted a destination outside the grant scope')
+                    pass_('SINGLE443_INSTALL_GRANT_SECRET_AND_SCOPE')
+                finally:
+                    mgmt.close_install_grant_on_server(root=str(agent_root), grant_id=grant_id)
+            else:
+                print('NOT_RUN SINGLE443_INSTALL_GRANT_SECRET_AND_SCOPE: no usable non-loopback default-route IPv4 address')
             token = next(job['claim_token'] for job in claimed['jobs'] if job['id'] == job_id)
             attempt = next(job['attempt_id'] for job in claimed['jobs'] if job['id'] == job_id)
             completed = mgmt.complete_ai_job_on_server(
