@@ -1270,6 +1270,23 @@ frpctl_nav_workflow manage_host
                 text=True, capture_output=True,
             )
             self.assertEqual(proc.returncode, 0, name + ": " + proc.stderr)
+        for name in ("uninstall-server.sh", "uninstall-client.sh", "tools/frp-update",
+                     "scripts/update-sha256sums.sh"):
+            script = (ROOT / name).read_text()
+            if "python3" not in script:
+                continue
+            self.assertIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n  export PYTHONDONTWRITEBYTECODE=1\nfi',
+                          script, name + " must scope bytecode suppression to direct execution")
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+        for name in ("install-server.sh", "install-client.sh"):
+            script = (ROOT / name).read_text()
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+        for name in ("scripts/bootstrap-server-online.sh", "scripts/bootstrap-server-stream.sh"):
+            script = (ROOT / name).read_text()
+            if "python3" in script:
+                self.assertIn("PYTHONDONTWRITEBYTECODE=1", script, name)
 
     def test_remote_service_edit_keeps_disabled_default_until_review(self):
         import drlink_v24_wizard as wizard

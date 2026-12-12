@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Avoid root-owned __pycache__ files in the checked-out payload while keeping
+# this setting private to a directly executed installer process.
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  export PYTHONDONTWRITEBYTECODE=1
+fi
+
 PURGE=false
 PURGE_YES=false
 while [[ $# -gt 0 ]]; do
