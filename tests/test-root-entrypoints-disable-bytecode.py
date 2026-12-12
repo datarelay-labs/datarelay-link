@@ -39,7 +39,8 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
         loader_calls = [node.lineno for node in ast.walk(tree)
                         if isinstance(node, ast.Call)
                         and ((isinstance(node.func, ast.Attribute)
-                              and node.func.attr in ("spec_from_file_location", "exec_module"))
+                              and node.func.attr in ("spec_from_file_location", "exec_module",
+                                                     "SourceFileLoader"))
                              or (isinstance(node.func, ast.Name)
                                  and node.func.id == "SourceFileLoader"))]
         imports.extend(loader_calls)
@@ -75,6 +76,20 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
         late_import = ast.parse("import frp_client_registry\nimport sys\nsys.dont_write_bytecode = True\n")
         with self.assertRaisesRegex(AssertionError, "before bytecode suppression"):
             self.assert_suppression_before_product_import(late_import, "negative-control")
+        late_dotted_loader = ast.parse(
+            "import importlib.machinery\nimport sys\n"
+            "loader = importlib.machinery.SourceFileLoader('x', 'x.py')\n"
+            "sys.dont_write_bytecode = True\n")
+        with self.assertRaisesRegex(AssertionError, "before bytecode suppression"):
+            self.assert_suppression_before_product_import(late_dotted_loader,
+                                                          "dotted-loader-negative-control")
+        late_spec_loader = ast.parse(
+            "import importlib.util\nimport sys\n"
+            "spec = importlib.util.spec_from_file_location('x', 'x.py')\n"
+            "sys.dont_write_bytecode = True\n")
+        with self.assertRaisesRegex(AssertionError, "before bytecode suppression"):
+            self.assert_suppression_before_product_import(late_spec_loader,
+                                                          "spec-loader-negative-control")
         for name in ("tools/frp-server-status", "tools/frp-upstream"):
             source = (ROOT / name).read_text()
             self.assertIn("export PYTHONDONTWRITEBYTECODE=1", source, name)
