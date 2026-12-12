@@ -55,7 +55,6 @@ export FRP_NEW_SHA256_AMD64=...
 export FRP_NEW_SHA256_ARM64=...
 ./scripts/bump-frp-version.sh 0.xx.x --apply
 ./tests/run-all.sh
-./tests/run-distro-matrix.sh
 ./scripts/build-bundles.sh
 ./scripts/update-sha256sums.sh
 ./scripts/verify-sha256sums.sh

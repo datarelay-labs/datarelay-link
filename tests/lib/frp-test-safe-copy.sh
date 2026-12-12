@@ -43,11 +43,13 @@ frp_test_copy_repo_tree() {
   # local audit evidence (which may contain protected runtime files) are not
   # source inputs to an isolated update fixture.
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --exclude '.git' --exclude 'dist' --exclude '/e2e-reports' "$root_abs"/ "$dest_abs"/ || return 1
+    rsync -a --exclude '.git' --exclude 'dist' --exclude '/e2e-reports' \
+      --exclude '__pycache__/' --exclude '*.pyc' "$root_abs"/ "$dest_abs"/ || return 1
   else
     (
       set -o pipefail
-      tar -C "$root_abs" --exclude='./.git' --exclude='./dist' --exclude='./e2e-reports' -cf - . |
+      tar -C "$root_abs" --exclude='./.git' --exclude='./dist' --exclude='./e2e-reports' \
+        --exclude='__pycache__' --exclude='*.pyc' -cf - . |
         tar -C "$dest_abs" -xf -
     ) || return 1
   fi

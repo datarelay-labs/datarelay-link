@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 _FRP_INSTALL_CLIENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Bash 4.2 (Amazon Linux 2) may drop BASH_SOURCE[0] inside a
@@ -962,6 +963,7 @@ frp_client_main() {
   FRPC_TOML="$(frp_client_path /etc/frp/frpc.toml)"
   ACCESS_INFO="$(frp_client_path /etc/frp/access-info.txt)"
   mkdir -p "$(dirname "$FRPC_TOML")"
+  frp_client_persist_customer_proxy "$(dirname "$FRPC_TOML")" || exit 1
   echo "Validating configuration ..."
   render_frpc_toml "$FRPC_TOML" "$FRP_SERVER" "$FRP_SERVER_PORT" "$FRP_TOKEN" "$HOST_ID" "$SERVICES_FILE" "${FRP_TRANSPORT:-tcp}"
   frp_client_verify_config "$FRPC_TOML" || exit 1
@@ -997,7 +999,7 @@ frp_client_main() {
     while IFS= read -r proxy_name; do
       [[ -n "$proxy_name" ]] && PROXY_NAMES+=("$proxy_name")
     done < <(proxy_names_from_services "$HOST_ID")
-    if ! frp_client_note_enrolled_proxies_verified "${PROXY_NAMES[@]}"; then
+    if ! frp_client_note_enrolled_proxies_verified ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; then
       echo "ERROR: Relay Engine (FRP) did not register every requested proxy successfully" >&2
       frp_client_recent_runtime_logs 80 >&2 || true
       echo "Recovery: sudo drlink system diagnostics" >&2

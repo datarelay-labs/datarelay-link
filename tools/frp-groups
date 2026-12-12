@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """List and show server-owned Managed Host Groups."""
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import importlib.util
 import json

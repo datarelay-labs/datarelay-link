@@ -233,14 +233,14 @@ frp_client_orphan_residue_linux() {
     /lib/systemd/system/drlink-client.service /usr/lib/systemd/system/drlink-client.service; do
     args+=("$(frp_client_path "$path")")
   done
-  plan="$(PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" plan "$sandbox" "${args[@]}")" || return 1
+  plan="$(PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" plan "$sandbox" ${args[@]+"${args[@]}"})" || return 1
   [[ -n "$plan" ]] || return 0
   source="$FRP_ALLOCATOR_CA_FILE"
   expected="$(frp_normalize_ca_fingerprint "$FRP_ALLOCATOR_CA_SHA256")" || return 1
   actual="$(frp_ca_fingerprint_file "$source")" || return 1
   [[ "$actual" == "$expected" ]] || { echo "ERROR: incoming allocator CA fingerprint mismatch" >&2; return 1; }
   frp_client_verify_fresh_source_provenance "$source" || return 1
-  printf '%s' "$plan" | PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" apply "$sandbox" "${args[@]}" || return 1
+  printf '%s' "$plan" | PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" apply "$sandbox" ${args[@]+"${args[@]}"} || return 1
   frp_atomic_install_allocator_ca "$source" "$expected" || return 1
   echo "Removed unclaimed Agent installation residue; continuing fresh enrollment."
 }
@@ -2348,6 +2348,20 @@ render_frpc_toml() {
 import importlib.util, json, sys
 from pathlib import Path
 dest, server, server_port, token, host_id, svc_path, transport, ca_file = sys.argv[1:9]
+sys.path.insert(0, str(Path(sys.argv[9]).resolve().parent))
+try:
+    import drlink_agent_proxy as AP
+except ImportError:
+    # Mixed-version lib dir: only safe while no customer proxy was ever saved.
+    AP = None
+    if (Path(dest).parent / 'agent-proxy.json').exists():
+        raise SystemExit('ERROR: customer proxy support files are missing')
+customer_proxy = None
+if AP is not None:
+    try:
+        customer_proxy = AP.load_proxy_beside(dest)
+    except AP.ProxyConfigError as exc:
+        raise SystemExit('ERROR: %s' % exc)
 spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[9])
 HC = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(HC)
@@ -2374,6 +2388,8 @@ if transport == 'wss':
         'transport.protocol = "wss"',
         f'transport.tls.trustedCaFile = "{ca_file}"',
     ])
+if AP is not None:
+    lines.extend(AP.frpc_transport_lines(customer_proxy))
 for item in services:
     if item.get('enabled', True) is False:
         continue
@@ -2666,7 +2682,7 @@ wait_for_proxies() {
   local max_log_lines=$(( 500 + ${#names[@]} * 12 ))
   (( max_log_lines > 4096 )) && max_log_lines=4096
   local wanted
-  wanted="$(printf '%s\n' "${names[@]}")"
+  wanted="$(printf '%s\n' ${names[@]+"${names[@]}"})"
   while (( attempt < max_attempts )); do
     attempt=$((attempt + 1))
     if (( sleep_s > 0 )); then
@@ -3979,7 +3995,7 @@ PYPROOF
   if ! response="$(frp_allocator_curl \
     -X POST \
     -H 'Content-Type: application/json' \
-    "${entry_proof[@]}" \
+    ${entry_proof[@]+"${entry_proof[@]}"} \
     -H "X-Enrollment-ID: ${enroll_id}" \
     -H "X-Timestamp: ${timestamp}" \
     -H "X-Signature: ${signature}" \
@@ -4340,6 +4356,14 @@ frp_lock_pid_alive() {
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# flock-based locking allocates its descriptor with the Bash 4.1+ {var} redirection, which
+# macOS system Bash 3.2 does not support (the exec fails at run time). Darwin therefore always
+# uses the portable mkdir lock below, even with a Homebrew flock on PATH; other systems use
+# flock when it is installed and the same mkdir lock when it is not.
+frp_client_flock_usable() {
+  [[ "$(uname -s 2>/dev/null)" != Darwin ]] && command -v flock >/dev/null 2>&1
+}
+
 frp_acquire_client_lock() {
   local lock pid
   lock="$(frp_client_lock_dir)"
@@ -4357,17 +4381,17 @@ frp_acquire_client_lock() {
     if [[ -f "${lock}.pid" ]]; then
       pid="$(tr -d '\n' <"${lock}.pid")"
     fi
-    if frp_lock_pid_alive "$pid" && ! command -v flock >/dev/null 2>&1; then
+    if frp_lock_pid_alive "$pid" && ! frp_client_flock_usable; then
       echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
       return 1
     fi
-    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]] && ! command -v flock >/dev/null 2>&1; then
+    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]] && ! frp_client_flock_usable; then
       if ! frp_lock_pid_alive "$pid"; then
         rm -f "$lock" "${lock}.pid"
       fi
     fi
   fi
-  if command -v flock >/dev/null 2>&1; then
+  if frp_client_flock_usable; then
     if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]]; then
       exec {FRP_CLIENT_LOCK_FD}>>"$lock"
     fi
@@ -5505,6 +5529,281 @@ frp_client_wait_proxies() {
   wait_for_proxies "$@"
 }
 
+# Per-Agent customer proxy (AP-2): validate -> save -> regenerate frpc.toml ->
+# restart -> verify proxies; any failure restores the previous setting.
+frp_client_proxy_helper() {
+  local py
+  py="$(dirname "$(frp_health_check_py)")/drlink_agent_proxy.py"
+  if [[ ! -f "$py" ]]; then
+    echo "ERROR: Agent proxy support files are missing; update this Agent first." >&2
+    return 1
+  fi
+  printf '%s' "$py"
+}
+
+frp_client_proxy_activate() {
+  # $1 helper $2 config dir $3 state $4 token ; returns 0 only when the Agent
+  # is running with the new proxy setting and every proxy registered.
+  local py="$1" dir="$2" state="$3" token="$4" names=() name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && names+=("$name")
+  done < <(python3 "$py" names --dir "$dir" --state "$state")
+  frp_regenerate_toml_from_state "$token" || return 1
+  frp_client_restart_runtime_cmd >/dev/null || return 1
+  # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
+  frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1
+}
+
+frp_client_persist_customer_proxy() {
+  # Record an owner-approved customer proxy carried by Bootstrap/installer.
+  # The URL is credential-free; it applies to this Agent only.
+  local dir="$1" url="${DRLINK_CUSTOMER_PROXY:-}" py
+  [[ -n "$url" ]] || return 0
+  py="$(frp_client_proxy_helper)" || return 1
+  python3 "$py" candidate --dir "$dir" "$url" >/dev/null || return 1
+  python3 "$py" activate --dir "$dir" || return 1
+  python3 "$py" finish --dir "$dir" || true
+  echo "Customer proxy recorded for this Agent only."
+}
+
+frp_client_install_grant_py() {
+  # The Agent-side grant client lives beside the other DRLink python modules.
+  local py lib_dir
+  py="$(frp_health_check_py)" || return 1
+  lib_dir="$(dirname "$py")"
+  if [[ ! -f "$lib_dir/drlink_mgmt_sync.py" ]]; then
+    echo "ERROR: drlink_mgmt_sync.py is missing; cannot request an installation grant." >&2
+    return 1
+  fi
+  printf '%s\n' "$lib_dir/drlink_mgmt_sync.py"
+}
+
+frp_client_install_grant_open() {
+  # IE-1/IE-2: ask the Server for a scoped, expiring download grant.
+  # Prints "<grant id><TAB><endpoint>"; the endpoint carries no credentials.
+  local module
+  module="$(frp_client_install_grant_py)" || return 1
+  python3 - "$module" "$@" <<'PY'
+import importlib.util
+import os
+import sys
+
+path = sys.argv[1]
+repositories = sys.argv[2:]
+# The module imports its siblings from the DRLink library directory.
+sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
+spec.loader.exec_module(module)
+try:
+    grant = module.open_install_grant_on_server(repositories=repositories)
+    env = module.installer_proxy_env(grant)
+except Exception as exc:  # the Server refused, or the grant is unusable
+    sys.stderr.write("ERROR: %s\n" % exc)
+    raise SystemExit(1)
+sys.stdout.write("%s\t%s\n" % (grant.get("grant_id", ""), env["http_proxy"]))
+PY
+}
+
+frp_client_install_grant_close() {
+  local module grant_id="${1:-}"
+  [[ -n "$grant_id" ]] || return 0
+  module="$(frp_client_install_grant_py)" || return 1
+  python3 - "$module" "$grant_id" <<'PY'
+import importlib.util
+import os
+import sys
+
+path, grant_id = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
+spec.loader.exec_module(module)
+try:
+    module.close_install_grant_on_server(grant_id=grant_id)
+except Exception as exc:
+    sys.stderr.write("ERROR: %s\n" % exc)
+    raise SystemExit(1)
+PY
+}
+
+frp_client_install_grant_run() {
+  # Run installer-owned downloads under one grant: nothing OS-wide, no fallback.
+  # Usage: frp_client_install_grant_run <host:port>... -- <command> [args...]
+  local repositories=() line grant_id endpoint rc=0
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    repositories+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  if [[ ${#repositories[@]} -eq 0 ]]; then
+    echo "ERROR: at least one repository host:port is required. No download was attempted." >&2
+    return 2
+  fi
+  if [[ $# -eq 0 ]]; then
+    echo "ERROR: no download command was given. No download was attempted." >&2
+    return 2
+  fi
+  if ! line="$(frp_client_install_grant_open ${repositories[@]+"${repositories[@]}"})"; then
+    echo "ERROR: the Server did not grant this installation. No download was attempted." >&2
+    return 1
+  fi
+  grant_id="${line%%$'\t'*}"
+  endpoint="${line##*$'\t'}"
+  if [[ -z "$endpoint" || "$endpoint" == "$line" && -z "$grant_id" ]]; then
+    echo "ERROR: the installation grant carries no download endpoint. No download was attempted." >&2
+    return 1
+  fi
+  env http_proxy="$endpoint" https_proxy="$endpoint" \
+      HTTP_PROXY="$endpoint" HTTPS_PROXY="$endpoint" "$@" || rc=$?
+  frp_client_install_grant_close "$grant_id" || true
+  return "$rc"
+}
+
+frp_client_proxy_cmd() {
+  local action="${1:-show}" py dir state token rc=0
+  shift || true
+  py="$(frp_client_proxy_helper)" || return 1
+  dir="$(dirname "$(frp_client_toml_path)")"
+  state="$(frp_client_state_path)"
+  case "$action" in
+    show|status|'')
+      python3 "$py" show --dir "$dir"
+      return $?
+      ;;
+    set)
+      if [[ $# -ne 1 ]]; then
+        echo "Usage: set proxy <http://host:port>" >&2
+        return 2
+      fi
+      ;;
+    unset)
+      if [[ $# -ne 0 ]]; then
+        echo "Usage: unset proxy" >&2
+        return 2
+      fi
+      ;;
+    *)
+      echo "Unknown proxy operation. Use: set proxy <URL> | show proxy | unset proxy" >&2
+      return 2
+      ;;
+  esac
+  frp_load_client_state "$state" || return 1
+  token="$(frp_read_existing_token)" || return 1
+  frp_acquire_client_lock || return 1
+  if [[ ( "$action" == "set" || "$action" == "unset" ) \
+        && -f "$dir/agent-proxy.json.previous" ]]; then
+    printf 'RECOVERY_REQUIRED: run: python3 "%s" recover --dir "%s" --mode set; the saved proxy state must be repaired before another change.\n' \
+      "$py" "$dir" >&2
+    frp_release_client_lock || true
+    return 1
+  fi
+  _FRP_PROXY_PHASE=""
+  # An interrupt between "setting stored" and "frpc.toml regenerated" would
+  # leave the two disagreeing: restore the previous setting and re-render.
+  trap 'frp_client_proxy_signal_exit 130 "$py" "$dir" "$state" "$token"' INT
+  trap 'frp_client_proxy_signal_exit 143 "$py" "$dir" "$state" "$token"' TERM
+  trap 'frp_client_proxy_signal_exit 129 "$py" "$dir" "$state" "$token"' HUP
+  frp_client_proxy_change "$action" "$py" "$dir" "$state" "$token" "$@" || rc=$?
+  trap - INT TERM HUP
+  _FRP_PROXY_PHASE=""
+  frp_release_client_lock
+  return "$rc"
+}
+
+frp_client_proxy_abort() {
+  local py="$1" dir="$2" state="$3" token="$4" recovered=1
+  trap '' INT TERM HUP
+  echo "Interrupted: restoring the previous proxy setting." >&2
+  case "${_FRP_PROXY_PHASE:-}" in
+    set|unset)
+      if ! frp_client_proxy_recovery_child ignore python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE"; then
+        recovered=0
+      fi
+      ;;
+  esac
+  if [[ "$recovered" == 1 && -n "${_FRP_PROXY_PHASE:-}" ]]; then
+    frp_client_proxy_recovery_child ignore frp_regenerate_toml_from_state "$token" || recovered=0
+    if [[ "$recovered" == 1 ]]; then
+      frp_client_proxy_recovery_child reset frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "$recovered" == 1 ]]; then
+    frp_client_proxy_recovery_child ignore python3 "$py" finish --dir "$dir" || true
+  else
+    # The runtime may still be using the candidate config. Keep .previous and
+    # block future set/unset until the operator runs the reported recover command.
+    echo "RECOVERY_REQUIRED: proxy recovery did not complete; the runtime may keep the candidate config until repaired. The previous setting is preserved." >&2
+  fi
+  frp_release_client_lock || true
+}
+
+# Recovery must ignore terminal signals through recover and finish so a second
+# Ctrl-C cannot interrupt the atomic restore and then delete .previous. Only
+# restarting the runtime resets the signals so an operator can stop a stuck restart.
+frp_client_proxy_recovery_child() (
+  local signal_mode="$1"; shift
+  if [[ "$signal_mode" == ignore ]]; then trap '' INT TERM HUP; else trap - INT TERM HUP; fi
+  "$@"
+)
+
+frp_client_proxy_signal_exit() {
+  trap '' INT TERM HUP
+  local status="$1"; shift
+  frp_client_proxy_abort "$@"
+  trap - INT TERM HUP
+  exit "$status"
+}
+
+frp_client_proxy_change() {
+  local action="$1" py="$2" dir="$3" state="$4" token="$5"
+  shift 5
+  if [[ "$action" == "set" ]]; then
+    python3 "$py" candidate --dir "$dir" "$1" || return 1
+    if ! python3 "$py" probe --dir "$dir" --state "$state"; then
+      python3 "$py" finish --dir "$dir" || true
+      echo "No changes were applied." >&2
+      return 1
+    fi
+    _FRP_PROXY_PHASE="set"
+    python3 "$py" activate --dir "$dir" || { _FRP_PROXY_PHASE=""; return 1; }
+  else
+    _FRP_PROXY_PHASE="unset"
+    if [[ "$(python3 "$py" clear --dir "$dir")" != "changed" ]]; then
+      _FRP_PROXY_PHASE=""
+      echo "Customer proxy is already not set (Direct). No changes were applied."
+      return 0
+    fi
+  fi
+  if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
+    _FRP_PROXY_PHASE=""
+    python3 "$py" finish --dir "$dir" || true
+    echo "Customer proxy updated for this Agent only."
+    python3 "$py" show --dir "$dir"
+    return 0
+  fi
+  echo "ERROR: Agent did not become healthy with the new proxy setting; restoring the previous setting." >&2
+  # The rollback is one atomic step and must not be split from the phase
+  # change below: a "set" recovery after it finished would treat the restored
+  # setting as an unconfirmed one and delete it. Ignore signals across both.
+  trap '' INT TERM HUP
+  python3 "$py" rollback --dir "$dir" || true
+  # The setting is back on disk; only frpc.toml and the runtime still follow.
+  _FRP_PROXY_PHASE="resync"
+  trap 'frp_client_proxy_signal_exit 130 "$py" "$dir" "$state" "$token"' INT
+  trap 'frp_client_proxy_signal_exit 143 "$py" "$dir" "$state" "$token"' TERM
+  trap 'frp_client_proxy_signal_exit 129 "$py" "$dir" "$state" "$token"' HUP
+  if frp_client_proxy_activate "$py" "$dir" "$state" "$token"; then
+    echo "Previous proxy setting restored." >&2
+  else
+    echo "RECOVERY_REQUIRED: previous proxy setting restored on disk but the Agent did not restart cleanly." >&2
+  fi
+  python3 "$py" finish --dir "$dir" || true
+  return 1
+}
+
 frp_print_state_services() {
   local _hc_py client_active
   _hc_py="$(frp_health_check_py)" || return 1
@@ -5817,6 +6116,33 @@ PY
   return 0
 }
 
+frp_client_upgrade_reconcile_customer_proxy() {
+  # An Agent that recorded a customer proxy while the runtime renderer dropped
+  # it keeps an frpc.toml without transport.proxyURL, so frpc dials the FRP
+  # server Direct. Nothing re-renders that file after a software upgrade, so
+  # the upgrade re-applies a saved proxy that is missing from frpc.toml.
+  # A damaged proxy store counts as saved: it must reach the fail-closed
+  # renderer instead of being skipped as Direct.
+  local toml dir store py state token
+  toml="$(frp_client_toml_path)"
+  dir="$(dirname "$toml")"
+  store="${dir}/agent-proxy.json"
+  [[ -e "$store" || -L "$store" ]] || return 0
+  [[ -f "$toml" ]] || return 0
+  if grep -Eq '^[[:space:]]*transport\.proxyURL[[:space:]]*=' "$toml" 2>/dev/null; then
+    return 0
+  fi
+  echo "Customer proxy           : saved but missing from frpc.toml; re-applying"
+  py="$(frp_client_proxy_helper)" || return 1
+  state="$(frp_client_state_path)"
+  frp_load_client_state "$state" || return 1
+  token="$(frp_read_existing_token)" || return 1
+  frp_client_proxy_activate "$py" "$dir" "$state" "$token" || return 1
+  _frp_client_relay_restarted=1
+  echo "Customer proxy           : re-applied to the FRP control connection"
+  return 0
+}
+
 frp_client_upgrade_project_enrolled_catalog() {
   local libdir="${_FRP_CLIENT_CANDIDATE_PAYLOAD_LIBDIR:-${BASE_DIR:-}/lib}"
   python3 - "$libdir" "$(frp_client_mgmt_origin_root)" <<'PY'
@@ -5945,6 +6271,7 @@ frp_client_upgrade_validate_staged() {
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_service_profiles.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_ctl_repl.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_mgmt_sync.py" || return 1
+  python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_agent_proxy.py" || return 1
   python3 -m py_compile "${staged}/usr/local/bin/frp-support-bundle" || return 1
   rm -rf "${staged}/usr/local/lib/drlink/__pycache__" \
     "${staged}/usr/local/lib/drlink/"*.pyc 2>/dev/null || true
@@ -6339,7 +6666,8 @@ frp_client_apply_upgrade() {
   _frp_client_upgrade_release_lock() {
     frp_release_client_lock
     if [[ -n "${_FRP_CLIENT_UPGRADE_PRESERVATION_FD:-}" ]]; then
-      exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>&-
+      # Literal descriptor: Bash 3.2 (macOS) has no {var} redirection.
+      exec 8>&-
       unset _FRP_CLIENT_UPGRADE_PRESERVATION_FD
     fi
   }
@@ -6542,7 +6870,11 @@ frp_client_apply_upgrade() {
   # window. Keep this lock inode: client-manage.lock is removed on release.
   local preservation_lock
   preservation_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
-  exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>>"$preservation_lock"
+  # Bash 3.2 (macOS system Bash) cannot allocate descriptors with
+  # brace-variable redirection, so the barrier uses the literal descriptor 8; nothing else
+  # in the Agent management scripts opens descriptor 8.
+  _FRP_CLIENT_UPGRADE_PRESERVATION_FD=8
+  exec 8>>"$preservation_lock"
   chmod 0600 "$preservation_lock"
   if ! python3 - "$_FRP_CLIENT_UPGRADE_PRESERVATION_FD" <<'PY'
 import fcntl, os, sys, time
@@ -6738,6 +7070,12 @@ PY
 
   if ! frp_client_upgrade_project_enrolled_catalog; then
     echo "ERROR: enrolled services could not be projected into the Agent catalog." >&2
+    frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
+    return 1
+  fi
+  if ! frp_client_upgrade_reconcile_customer_proxy; then
+    echo "ERROR: the saved customer proxy could not be applied to the FRP control connection." >&2
+    echo "The Agent keeps the saved customer proxy and never falls back to Direct; restore the proxy route, then update again." >&2
     frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
     return 1
   fi

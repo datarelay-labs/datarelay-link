@@ -54,9 +54,9 @@ class WorkerSelectionTests(unittest.TestCase):
 
     def test_cpu_quota_v1_nonroot_mount(self):
         files = {
-            "/proc/self/cgroup": "9:cpu,cpuacct:/docker/abc/service\n",
+            "/proc/self/cgroup": "9:cpu,cpuacct:/system.slice/parent.slice/service\n",
             "/proc/self/mountinfo":
-                "39 29 0:32 /docker/abc /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n",
+                "39 29 0:32 /system.slice/parent.slice /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n",
             "/sys/fs/cgroup/cpu/service/cpu.cfs_quota_us": "100000\n",
             "/sys/fs/cgroup/cpu/service/cpu.cfs_period_us": "100000\n",
             "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "-1\n",
@@ -167,9 +167,9 @@ class WorkerSelectionTests(unittest.TestCase):
     def test_nested_v1_memory_mount_with_nonroot_mount_root(self):
         files = {
             "/proc/meminfo": "MemTotal: 8388608 kB\n",
-            "/proc/self/cgroup": "11:memory:/docker/abc/child\n",
+            "/proc/self/cgroup": "11:memory:/system.slice/parent.slice/child\n",
             "/proc/self/mountinfo":
-                "39 29 0:32 /docker/abc /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+                "39 29 0:32 /system.slice/parent.slice /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
             "/sys/fs/cgroup/memory/child/memory.limit_in_bytes": str(6 * 1024 ** 3),
             "/sys/fs/cgroup/memory/memory.limit_in_bytes": str(1024 ** 3),
         }

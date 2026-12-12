@@ -9,6 +9,8 @@ If step 2 fails after step 1 succeeds, the redeem-derived credential is already
 unusable; the CLI reports an error for the partial pair state rather than
 claiming a clean revoke while the Enrollment Code remains valid.
 """
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import fcntl
 import importlib.util

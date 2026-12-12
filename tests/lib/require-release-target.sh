@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fail closed unless the release-gate target was chosen explicitly and the
 # alias, public hostname, and IP identify that same host.
-# Historical lab addresses and the frp-e2e-server alias are never implicit
-# defaults. The current authorized address is not stored here.
+# Previously excluded functional lab targets may be explicitly reassigned in
+# the owner-private inventory. Retired hosts remain excluded; no implicit defaults.
 frp_release_target_name_ips() {
   local name="$1"
   if [[ "$name" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -30,7 +30,28 @@ frp_release_target_alias_hostname() {
   ssh -G "$alias" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }'
 }
 
+# Fill omitted inputs from the owner-private role, never override explicit
+# conflicting values. Legacy fixture tests can still supply their own tuple.
+frp_resolve_owner_target() {
+  local tool configured row alias ip host
+  tool="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/e2e_host_inventory.py"
+  configured="$(python3 "$tool" configured)" || return 1
+  [[ "$configured" == yes ]] || return 0
+  row="$(python3 "$tool" functional-target "${FRP_E2E_SERVER_ALIAS:-}")" || return 1
+  IFS=$'\t' read -r alias ip host <<<"$row"
+  export FRP_E2E_SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-$alias}"
+  export FRP_E2E_SERVER_IP="${FRP_E2E_SERVER_IP:-$ip}"
+  export FRP_E2E_PUBLIC_HOSTNAME="${FRP_E2E_PUBLIC_HOSTNAME:-$host}"
+}
+
+frp_mcp_endpoint() {
+  local tool
+  tool="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/e2e_host_inventory.py"
+  python3 "$tool" mcp-endpoint
+}
+
 frp_require_release_target() {
+  frp_resolve_owner_target || return 1
   local ip="${FRP_E2E_SERVER_IP:-}"
   local host="${FRP_E2E_PUBLIC_HOSTNAME:-}"
   local alias="${FRP_E2E_SERVER_ALIAS:-}"
@@ -39,20 +60,20 @@ frp_require_release_target() {
     echo "ERROR: set FRP_E2E_SERVER_IP, FRP_E2E_PUBLIC_HOSTNAME, and FRP_E2E_SERVER_ALIAS explicitly" >&2
     return 1
   fi
-  case "$ip" in
-    221.139.249.113|221.139.249.112)
-      echo "ERROR: $ip is a historical lab address and cannot be a release-gate target" >&2
-      return 1
-      ;;
-  esac
-  case "$host" in
-    *221.139.249.113*|*221.139.249.112*)
-      echo "ERROR: $host is a historical lab hostname and cannot be a release-gate target" >&2
-      return 1
-      ;;
-  esac
-  if [[ "$alias" == "frp-e2e-server" ]]; then
-    echo "ERROR: frp-e2e-server is the historical lab alias and cannot be a release-gate target" >&2
+  local inventory_tool inventory_configured
+  inventory_tool="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/e2e_host_inventory.py"
+  # The retired, non-test host remains prohibited even with a registry row.
+  if [[ "$ip" == 221.139.249.112 || "$host" == *221.139.249.112* ]]; then
+    echo "ERROR: retired lab address cannot be a release-gate target" >&2
+    return 1
+  fi
+  inventory_configured="$(python3 "$inventory_tool" configured)" || return 1
+  if [[ "$inventory_configured" == yes ]]; then
+    # Explicit registration is necessary, not sufficient: DNS and SSH
+    # resolution still have to agree below. Do not infer authorization.
+    python3 "$inventory_tool" server-target "$alias" --server-ip "$ip" --public-hostname "$host" || return 1
+  elif [[ "$ip" == 221.139.249.113 || "$host" == *221.139.249.113* || "$alias" == frp-e2e-server ]]; then
+    echo "ERROR: functional lab server requires explicit owner-private target assignment" >&2
     return 1
   fi
   host_ips="$(frp_release_target_name_ips "$host" || true)"

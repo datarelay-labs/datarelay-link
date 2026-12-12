@@ -65,6 +65,15 @@ ZERO_TOUCH_MAX_TTL_SEC = 24 * 3600
 HOSTNAME_MAX_LEN = 253
 # Request body already caps at 64KiB; also bound idle reads and fan-out.
 ALLOCATOR_REQUEST_TIMEOUT_SEC = 30
+# A request whose body is refused is still answered only after its declared
+# body (up to this bound) has been consumed. Replying and closing while the
+# peer is still streaming resets the connection, which a streaming reverse
+# proxy (nginx proxy_request_buffering off) reports as 502 instead of the
+# real 4xx. Matches the frontend client_max_body_size.
+ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT = 1024 * 1024
+# Wall-clock cap for reading a refused body; a slow sender must not hold a
+# handler slot for the per-read socket timeout times the number of reads.
+ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC = 5.0
 # TLS handshake runs in a worker after accept(); keep this short so stalled
 # ClientHello cannot monopolize the accept loop or hold slots for long.
 ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
@@ -1335,8 +1344,13 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     windows_inputs=None,
     wrap_secret='',
     entry_platform=None,
+    entry_proxy='',
 ):
     """Persist one pair, retrying when the ticket or handle path already exists."""
+    # Owner-approved, credential-free customer proxy for this enrollment only.
+    if entry_proxy and ZT is None:
+        raise ValueError('customer proxy requires the Zero-Touch module')
+    customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
         raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
@@ -1355,7 +1369,8 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
                                           entry_platform, ticket_record['expires_at'])
             locator_path = entry_locator_index_path(bootstrap_dir, locator)
-            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim', 'candidates': {}}
+            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
+                                               'candidates': {}, 'customer_proxy': customer_proxy}
             ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
             ticket_record['_entry_locator'] = locator
             enroll_record['entry_ticket_id'] = ticket_record['id']
@@ -1388,6 +1403,7 @@ def issue_bootstrap_ticket(
     batch_id='',
     requested_count=1,
     entry_platform=None,
+    entry_proxy='',
 ):
     """Create a hashed bootstrap ticket plus a normal enrollment record.
 
@@ -1448,6 +1464,7 @@ def issue_bootstrap_ticket(
             windows_inputs=windows_inputs,
             wrap_secret=wrap_secret,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
 
@@ -2396,7 +2413,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2409,6 +2426,7 @@ class Allocator:
             batch_id=batch_id,
             requested_count=requested_count,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
     def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
@@ -2680,10 +2698,12 @@ class Allocator:
         record, _path = self._entry_active_ticket(locator, allow_completed=True)
         if record is None:
             return None
-        return self._render_bootstrap_script(record['entry_approval']['platform'], None,
-                                             entry_locator=locator)
+        approval = record['entry_approval']
+        return self._render_bootstrap_script(
+            approval['platform'], None, entry_locator=locator,
+            customer_proxy=approval.get('customer_proxy') or '')
 
-    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None):
+    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
         self.reload_cfg_if_changed()
         allocator = str(self.cfg.get('allocator_public_url') or '').strip()
         try:
@@ -2711,7 +2731,8 @@ class Allocator:
                             if entry_locator is not None else {})
             if platform == 'windows':
                 return ZT.render_short_url_windows_bootstrap_script(
-                    allocator, ca_fp, credential, installer, **entry_kwargs
+                    allocator, ca_fp, credential, installer,
+                    customer_proxy=customer_proxy, **entry_kwargs
                 )
             provenance = None
             # Public DNS aliases can differ from the allocator's pinned-IP
@@ -2733,7 +2754,8 @@ class Allocator:
                     return None
             return ZT.render_short_url_bootstrap_script(
                 allocator, ca_fp, credential, installer,
-                qualified_provenance=provenance, **entry_kwargs,
+                qualified_provenance=provenance, customer_proxy=customer_proxy,
+                **entry_kwargs,
             )
         except (ValueError, OSError):
             return None
@@ -3888,13 +3910,118 @@ def make_handler(allocator):
             message = redact_allocator_log_path(message)
             print('%s - %s' % (self.address_string(), message), flush=True)
 
-        def send_json(self, code, data):
+        def send_json(self, code, data, close=False):
             body = json.dumps(data).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
+            if close:
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(body)
+
+        def _reject_request_body(self, code, data, declared_length,
+                                 transfer_encoding=None, has_content_length=False):
+            """Refuse a request body without leaving it unread on the socket.
+
+            A bounded body is consumed first so the sender finishes writing and
+            then reads this answer; an unbounded or unparseable one is not read,
+            and the connection is closed so its bytes can never be parsed as the
+            next request.
+            """
+            if transfer_encoding is not None:
+                if (not has_content_length and len(transfer_encoding) == 1 and
+                        transfer_encoding[0].strip().lower() == 'chunked'):
+                    self._drain_rejected_chunked_body()
+            elif isinstance(declared_length, int) and \
+                    0 < declared_length <= ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT:
+                remaining = declared_length
+                deadline = time.monotonic() + \
+                    ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+                previous_timeout = self.request.gettimeout()
+                try:
+                    while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        self.request.settimeout(left)
+                        read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                        chunk = read_once(min(4096, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        self.request.settimeout(previous_timeout)
+                    except OSError:
+                        pass
+            self.send_json(code, data, close=True)
+
+        def _drain_rejected_chunked_body(self):
+            """Consume one bounded chunked body under the shared drain deadline."""
+            deadline = time.monotonic() + ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+            previous_timeout = self.request.gettimeout()
+            drained = 0
+
+            def read_bytes(count):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return b''
+                self.request.settimeout(left)
+                read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                return read_once(count)
+
+            def read_line(limit):
+                line = bytearray()
+                while len(line) < limit:
+                    byte = read_bytes(1)
+                    if not byte:
+                        return bytes(line)
+                    line.extend(byte)
+                    if line.endswith(b'\r\n'):
+                        return bytes(line)
+                return bytes(line)
+
+            try:
+                while True:
+                    line = read_line(4097)
+                    if not line or len(line) > 4096 or not line.endswith(b'\r\n'):
+                        return
+                    size_text = line[:-2].split(b';', 1)[0].strip()
+                    if not size_text or any(c not in b'0123456789abcdefABCDEF' for c in size_text):
+                        return
+                    size = int(size_text, 16)
+                    if size == 0:
+                        trailer_bytes = 0
+                        while True:
+                            trailer = read_line(8193)
+                            if not trailer or len(trailer) > 8192 or not trailer.endswith(b'\r\n'):
+                                return
+                            trailer_bytes += len(trailer)
+                            if trailer_bytes > 8192:
+                                return
+                            if trailer == b'\r\n':
+                                return
+                    if size > ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT - drained:
+                        return
+                    remaining = size
+                    while remaining > 0:
+                        chunk = read_bytes(min(65536, remaining))
+                        if not chunk:
+                            return
+                        remaining -= len(chunk)
+                    if read_line(2) != b'\r\n':
+                        return
+                    drained += size
+            except OSError:
+                return
+            finally:
+                try:
+                    self.request.settimeout(previous_timeout)
+                except OSError:
+                    pass
 
         def _send_bootstrap_headers(self, code, content_type, body):
             if isinstance(body, str):
@@ -4013,9 +4140,37 @@ def make_handler(allocator):
                     _REQUEST_SLOTS.release()
             return fn()
 
+        def _content_length(self, required=False):
+            """Return one strict ASCII Content-Length, or None if invalid."""
+            values = self.headers.get_all('Content-Length') or []
+            if not values:
+                return 0 if not required else None
+            if len(values) != 1:
+                return None
+            value = values[0].strip()
+            if not value or not value.isascii() or not value.isdigit():
+                return None
+            return int(value)
+
         def do_GET(self):
             def _handle():
                 allocator.reload_cfg_if_changed()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                length_values = self.headers.get_all('Content-Length') or []
+                has_body = bool(transfer_encoding) or any(value.strip() not in ('', '0') for value in length_values)
+                length = self._content_length()
+                if has_body:
+                    self._reject_request_body(
+                        400, {'error': 'request body not supported'}, length,
+                        transfer_encoding=transfer_encoding if transfer_encoding else None,
+                        has_content_length=bool(length_values),
+                    )
+                    return
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
+                    return
                 path = self._request_path()
                 if self._handle_entry_get(path):
                     return
@@ -4139,19 +4294,27 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
+                length = self._content_length(required=True)
+                # AI job completion may carry bounded file payloads (content_b64).
+                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                if length is None or length <= 0 or length > max_len:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, length
+                    )
+                    return
                 try:
-                    length = int(self.headers.get('Content-Length', '0'))
-                    # AI job completion may carry bounded file payloads (content_b64).
-                    max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
-                    if length <= 0 or length > max_len:
-                        self.send_json(
-                            400, {'error': 'invalid request body length'}
-                        )
-                        return
                     body = self.rfile.read(length)
                 except Exception:
                     self.send_json(
-                        400, {'error': 'invalid request body length'}
+                        400, {'error': 'invalid request body length'}, close=True
                     )
                     return
                 try:
@@ -4202,6 +4365,8 @@ def make_handler(allocator):
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
                         '/v1/ai-jobs/complete',
+                        '/v1/install-grant',
+                        '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
                         plane = _open_control_plane(allocator.cfg)
                         if plane is None:
@@ -4221,6 +4386,8 @@ def make_handler(allocator):
                                 self.headers,
                                 body,
                                 verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                                peer_host=CREG.request_source_ip(
+                                    self.client_address[0], self.headers),
                             )
                             if handled is not None:
                                 self.send_json(handled[0], handled[1])
@@ -4267,19 +4434,42 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
+                length = self._content_length()
+                length_values = self.headers.get_all('Content-Length') or []
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
+                    return
+                if length_values:
+                    if length > 0 and (
+                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                        self._reject_request_body(
+                            400, {'error': 'request body not supported'}, length)
+                        return
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                    if length > 65536:
+                        self._reject_request_body(
+                            413, api_error('request body is too large', 'INVALID_REQUEST'),
+                            length)
+                        return
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:
-                        self.send_json(
+                        self._reject_request_body(
                             503,
-                            api_error(
-                                'control plane unavailable',
-                                'SERVER_MUTATION_FAILED',
-                            ),
+                            api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'),
+                            length,
                         )
                         return
                     try:
-                        length = int(self.headers.get('Content-Length', '0'))
                         raw = self.rfile.read(length) if length else b''
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,

@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""AP-1/AP-2: Agent-local customer proxy setting (parse, mask, store, FRP line)."""
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import drlink_agent_proxy as AP  # noqa: E402
+
+
+class ParseProxy(unittest.TestCase):
+    def test_plain_http_proxy(self):
+        cfg = AP.parse_proxy_url("http://10.10.10.100:8080")
+        self.assertEqual((cfg.host, cfg.port, cfg.username, cfg.password),
+                         ("10.10.10.100", 8080, "", ""))
+        self.assertFalse(cfg.authenticated)
+
+    def test_authenticated_proxy_decodes_userinfo(self):
+        cfg = AP.parse_proxy_url("http://alice:p%40ss@proxy.corp.example:3128")
+        self.assertEqual((cfg.username, cfg.password), ("alice", "p@ss"))
+        self.assertTrue(cfg.authenticated)
+
+    def test_rejects_unsupported_or_malformed(self):
+        for bad in ("", "10.10.10.100:8080", "socks5://h:1", "https://h:1",
+                    "http://", "http://h", "http://h:0", "http://h:70000",
+                    "http://h:1/path", "http://h:1?x=1", "http://h:1#f",
+                    "http://h:1 x", "http://h:1\n", "http://a b:1", "ftp://h:1"):
+            with self.assertRaises(AP.ProxyConfigError, msg=repr(bad)):
+                AP.parse_proxy_url(bad)
+
+    def test_ipv6_literal(self):
+        cfg = AP.parse_proxy_url("http://[2001:db8::1]:8080")
+        self.assertEqual(cfg.host, "2001:db8::1")
+        self.assertEqual(cfg.endpoint, "http://[2001:db8::1]:8080")
+
+
+class Masking(unittest.TestCase):
+    def test_display_never_contains_credentials(self):
+        cfg = AP.parse_proxy_url("http://alice:s3cret@proxy.example:3128")
+        for text in (cfg.display(), repr(cfg), str(cfg)):
+            self.assertNotIn("s3cret", text)
+            self.assertNotIn("alice", text)
+        self.assertIn("proxy.example:3128", cfg.display())
+        self.assertIn("authenticated", cfg.display())
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        (Path(self.root) / "etc/frp").mkdir(parents=True)
+
+    def test_absent_means_direct(self):
+        self.assertIsNone(AP.load_proxy(self.root))
+
+    def test_save_load_roundtrip_is_private(self):
+        cfg = AP.parse_proxy_url("http://alice:s3cret@proxy.example:3128")
+        path = AP.save_proxy(cfg, self.root)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(AP.load_proxy(self.root), cfg)
+
+    def test_clear_restores_direct_and_is_idempotent(self):
+        AP.save_proxy(AP.parse_proxy_url("http://h:1"), self.root)
+        self.assertTrue(AP.clear_proxy(self.root))
+        self.assertIsNone(AP.load_proxy(self.root))
+        self.assertFalse(AP.clear_proxy(self.root))
+
+    def test_corrupt_store_fails_closed_not_direct(self):
+        (Path(self.root) / "etc/frp/agent-proxy.json").write_text("{not json")
+        with self.assertRaises(AP.ProxyConfigError):
+            AP.load_proxy(self.root)
+
+
+class FrpLine(unittest.TestCase):
+    def test_no_proxy_emits_nothing(self):
+        self.assertEqual(AP.frpc_transport_lines(None), [])
+
+    def test_proxy_emits_transport_proxy_url_with_encoded_userinfo(self):
+        cfg = AP.parse_proxy_url("http://alice:p%40ss@proxy.example:3128")
+        self.assertEqual(AP.frpc_transport_lines(cfg),
+                         ['transport.proxyURL = "http://alice:p%40ss@proxy.example:3128"'])
+
+    def test_plain_proxy_line(self):
+        cfg = AP.parse_proxy_url("http://10.10.10.100:8080")
+        self.assertEqual(AP.frpc_transport_lines(cfg),
+                         ['transport.proxyURL = "http://10.10.10.100:8080"'])
+
+class DirectNeverUsesEnvProxy(unittest.TestCase):
+    def test_direct_opener_ignores_environment_proxy_variables(self):
+        import urllib.request
+        old = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTPS_PROXY", "HTTP_PROXY")}
+        os.environ.update({k: "http://127.0.0.1:9" for k in old})
+        try:
+            default = urllib.request.build_opener()
+            self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) for h in default.handlers),
+                            "precondition: the stdlib default consults the environment")
+            opener = AP.build_opener(None)
+            self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in opener.handlers))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class ProxyIgnoresNoProxyEnv(unittest.TestCase):
+    """no_proxy / OS exception lists must never turn a proxied call Direct."""
+
+    def _routed(self, url, target="https://mgmt.example.test/v1"):
+        import urllib.request
+        from unittest import mock
+
+        opener = AP.build_opener(AP.parse_proxy_url(url))
+        handler = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)][0]
+        req = urllib.request.Request(target)
+        env = {"NO_PROXY": "*", "no_proxy": "*"}
+        with mock.patch.dict(os.environ, env):
+            handler.https_open(req)
+        return req
+
+    def test_no_proxy_star_still_uses_proxy(self):
+        req = self._routed("http://10.0.0.1:8080")
+        self.assertEqual(req.host, "10.0.0.1:8080")
+        self.assertEqual(req.type, "https")
+        self.assertIsNone(req.get_header("Proxy-authorization"))
+
+    def test_basic_credentials_are_sent_to_proxy_only(self):
+        import base64
+
+        req = self._routed("http://user%40x:p%3Aw@10.0.0.1:8080")
+        self.assertEqual(req.host, "10.0.0.1:8080")
+        want = "Basic " + base64.b64encode(b"user@x:p:w").decode()
+        self.assertEqual(req.get_header("Proxy-authorization"), want)
+
+
+class ActivateCandidateKeepsStore(unittest.TestCase):
+    def test_second_replace_failure_restores_previous_store(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            AP._atomic_private_write(root / AP.STORE_NAME, json.dumps(
+                {"version": AP.STORE_VERSION, "url": "http://10.0.0.1:8080"}))
+            AP.candidate_from_url("http://10.0.0.2:8080", root)
+            real = os.replace
+            calls = {"n": 0}
+
+            def flaky(a, b):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated replace failure")
+                return real(a, b)
+
+            with mock.patch.object(AP.os, "replace", flaky):
+                with self.assertRaises(OSError):
+                    AP.activate_candidate(root)
+            self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
+
+class UsernameOnlyCredentials(unittest.TestCase):
+    """A proxy user with an empty password is still authenticated."""
+
+    def test_url_always_carries_a_colon(self):
+        cfg = AP.parse_proxy_url("http://alice@10.0.0.1:8080")
+        self.assertTrue(cfg.authenticated)
+        self.assertEqual((cfg.username, cfg.password), ("alice", ""))
+        self.assertEqual(cfg.url(), "http://alice:@10.0.0.1:8080")
+        again = AP.parse_proxy_url(cfg.url())
+        self.assertEqual((again.username, again.password), ("alice", ""))
+
+    def test_store_roundtrip_keeps_username_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            AP.save_proxy(AP.parse_proxy_url("http://alice@10.0.0.1:8080"), d)
+            cfg = AP.load_proxy(d)
+            self.assertEqual((cfg.username, cfg.password), ("alice", ""))
+
+    def test_handler_sends_user_colon_basic_header(self):
+        import base64
+        import urllib.request
+
+        opener = AP.build_opener(AP.parse_proxy_url("http://alice@10.0.0.1:8080"))
+        handler = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)][0]
+        req = urllib.request.Request("https://mgmt.example.test/v1")
+        handler.https_open(req)
+        want = "Basic " + base64.b64encode(b"alice:").decode()
+        self.assertEqual(req.get_header("Proxy-authorization"), want)
+        self.assertEqual(req.host, "10.0.0.1:8080")
+
+    def test_connect_tunnel_sends_user_colon_basic_header(self):
+        import base64
+
+        got = _FakeProxy.run_once(lambda cfg: AP.connect_tunnel(cfg, "frp.example.test", 443),
+                                  "http://alice@{host}:{port}")
+        self.assertEqual(got["status"], 200)
+        want = "Proxy-Authorization: Basic " + base64.b64encode(b"alice:").decode()
+        self.assertIn(want, got["request"])
+        self.assertTrue(got["request"].startswith("CONNECT frp.example.test:443 HTTP/1.1"))
+
+
+class HandlerSchemeBranches(unittest.TestCase):
+    def _handler(self, url="http://10.0.0.1:8080"):
+        import urllib.request
+
+        opener = AP.build_opener(AP.parse_proxy_url(url))
+        return [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)][0]
+
+    def test_http_target_is_routed_through_proxy_and_continues(self):
+        import urllib.request
+
+        handler = self._handler()
+        req = urllib.request.Request("http://mgmt.example.test/v1")
+        self.assertIsNone(handler.http_open(req))
+        self.assertEqual((req.type, req.host), ("http", "10.0.0.1:8080"))
+
+    def test_other_scheme_restarts_through_the_opener(self):
+        import urllib.request
+        from unittest import mock
+
+        handler = self._handler()
+        parent = mock.Mock()
+        parent.open.return_value = "restarted"
+        handler.parent = parent
+        req = urllib.request.Request("ftp://files.example.test/x")
+        req.timeout = 7  # OpenerDirector.open() sets this before any handler runs
+        self.assertEqual(handler.proxy_open(req, "http://10.0.0.1:8080", "ftp"), "restarted")
+        parent.open.assert_called_once_with(req, timeout=7)
+        self.assertEqual(req.type, "http")
+
+    def test_bypass_lists_never_make_a_proxied_call_direct(self):
+        """macOS SystemConfiguration / NO_PROXY exception lists are ignored."""
+        import urllib.request
+        from unittest import mock
+
+        handler = self._handler()
+        req = urllib.request.Request("https://mgmt.example.test/v1")
+        with mock.patch.object(urllib.request, "proxy_bypass", lambda host: True), \
+                mock.patch.object(urllib.request, "proxy_bypass_environment",
+                                  lambda host, proxies=None: True), \
+                mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            handler.https_open(req)
+        self.assertEqual(req.host, "10.0.0.1:8080")
+
+
+class RealConnectThroughFakeProxy(unittest.TestCase):
+    """The opener issues a real CONNECT to the proxy and never goes Direct."""
+
+    def test_opener_connects_via_proxy_with_credentials_and_no_direct_fallback(self):
+        import base64
+        import urllib.error
+
+        def attempt(cfg):
+            opener = AP.build_opener(cfg)
+            try:
+                opener.open("https://mgmt.invalid.example/v1", timeout=5)
+            except (urllib.error.URLError, OSError):
+                return "failed"
+            return "opened"
+
+        got = _FakeProxy.run_once(attempt, "http://alice:s3cret@{host}:{port}", status=403)
+        self.assertEqual(got["result"], "failed")
+        self.assertTrue(got["request"].startswith("CONNECT mgmt.invalid.example:443 HTTP/1.1"))
+        want = "Proxy-Authorization: Basic " + base64.b64encode(b"alice:s3cret").decode()
+        self.assertIn(want, got["request"])
+
+
+class _FakeProxy:
+    """One-shot local HTTP proxy that records the first request it receives."""
+
+    @staticmethod
+    def run_once(fn, url_template, status=200):
+        import socket
+        import threading
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        host, port = srv.getsockname()
+        seen = {}
+
+        def serve():
+            srv.settimeout(10)
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5)
+                data = b""
+                try:
+                    while b"\r\n\r\n" not in data and len(data) < 8192:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            break
+                        data += chunk
+                    seen["request"] = data.decode("latin-1")
+                    conn.sendall(("HTTP/1.1 %d X\r\nContent-Length: 0\r\n\r\n" % status).encode())
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            cfg = AP.parse_proxy_url(url_template.format(host=host, port=port))
+            seen["result"] = fn(cfg)
+            seen["status"] = seen["result"] if isinstance(seen["result"], int) else None
+        finally:
+            t.join(timeout=10)
+            srv.close()
+        return {"request": seen.get("request", ""), "result": seen.get("result"),
+                "status": seen.get("status")}
+
+
+class RecoverInterrupted(unittest.TestCase):
+    """SIGINT between 'store changed' and 'frpc.toml rewritten' is undone."""
+
+    def _store(self, root, url):
+        AP._atomic_private_write(root / AP.STORE_NAME,
+                                 json.dumps({"version": AP.STORE_VERSION, "url": url}))
+
+    def test_set_over_existing_restores_previous(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._store(root, "http://10.0.0.1:8080")
+            AP.candidate_from_url("http://10.0.0.2:8080", root)
+            AP.activate_candidate(root)
+            AP.recover_interrupted(root, "set")
+            self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
+    def test_set_over_direct_returns_to_direct(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            AP.candidate_from_url("http://10.0.0.2:8080", root)
+            AP.activate_candidate(root)
+            AP.recover_interrupted(root, "set")
+            self.assertIsNone(AP.load_proxy_beside(root / "frpc.toml"))
+
+    def test_unset_restores_previous(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._store(root, "http://10.0.0.1:8080")
+            self.assertTrue(AP.clear_active(root))
+            AP.recover_interrupted(root, "unset")
+            self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
+    def test_interrupt_before_activation_keeps_active_setting(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._store(root, "http://10.0.0.1:8080")
+            AP.candidate_from_url("http://10.0.0.2:8080", root)
+            AP.recover_interrupted(root, "set")
+            self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
+
+if __name__ == "__main__":
+    unittest.main()

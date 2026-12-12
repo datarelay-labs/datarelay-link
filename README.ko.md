@@ -107,7 +107,7 @@ flowchart LR
 
 외부 database 서비스는 필요하지 않습니다. Server는 Linux 기반입니다. macOS와 Windows는 검증된 platform matrix에 따라 Agent Host로 지원됩니다.
 
-Docker Server 배포는 v2.4 target에 포함되지 않으며 이후 release line roadmap 항목입니다.
+Server는 Linux/systemd에 네이티브 방식으로 설치합니다. Agent Host는 지원 운영체제에 네이티브 방식으로 설치합니다.
 
 ## 주요 기능
 
@@ -488,7 +488,6 @@ v2.4.0은 다음을 요구하지 않습니다:
 
 ```text
 Web UI
-Docker Server deployment
 external database server
 central SaaS control plane
 HA database cluster

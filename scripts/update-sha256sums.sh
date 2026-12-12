@@ -6,6 +6,9 @@
 # Keep RELEASE_METADATA_RE in sync with scripts/verify-sha256sums.sh and the
 # METADATA_PATHS set in scripts/generate-sbom.py.
 set -euo pipefail
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  export PYTHONDONTWRITEBYTECODE=1
+fi
 cd "$(dirname "$0")/.."
 RELEASE_METADATA_RE='^(SHA256SUMS|release-manifest\.json|dist/sbom\.spdx\.json)$'
 tmp="$(mktemp)"

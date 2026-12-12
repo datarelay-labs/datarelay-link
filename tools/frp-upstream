@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Informational upstream FRP version check. Never installs anything.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${_SCRIPT_DIR}/../lib/frp-common.sh" ]]; then

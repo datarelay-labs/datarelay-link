@@ -110,7 +110,7 @@ flowchart LR
 
 No external database service is required. The Server remains Linux-based. macOS and Windows are supported Agent Host platforms according to the validated platform matrix.
 
-Docker Server deployment is not part of the v2.4 target; it is roadmap work for a later release line.
+The Server is installed natively on Linux with systemd. Agent Hosts use native installation on supported operating systems.
 
 ## Key capabilities
 
@@ -345,7 +345,6 @@ v2.4.0 does not require:
 
 ```text
 Web UI
-Docker Server deployment
 external database server
 central SaaS control plane
 HA database cluster

@@ -927,6 +927,8 @@ pass "INTERRUPTED_INSTALL_RECOVERY"
 # Server uninstall / purge / reinstall
 # ---------------------------------------------------------------------------
 export FRP_UNINSTALL_TEST_ROOT="$SRV"
+mkdir -p "$SRV/var/lib/drlink"
+printf partial >"$SRV/var/lib/drlink/install-grants.json.interrupted.tmp"
 if ! run_test_uninstaller server >"$WORKDIR/suninst.out" 2>"$WORKDIR/suninst.err"; then
   cat "$WORKDIR/suninst.out" "$WORKDIR/suninst.err" >&2
   fail "default server uninstall"
@@ -939,6 +941,7 @@ fi
 [[ ! -e "$SRV/etc/frp" ]] || fail "/etc/frp preserved after default uninstall"
 [[ ! -e "$SRV/etc/drlink" ]] || fail "/etc/drlink preserved after default uninstall"
 [[ ! -e "$SRV/var/lib/drlink" ]] || fail "/var/lib/drlink preserved after default uninstall"
+[[ ! -e "$SRV/var/lib/drlink/install-grants.json.interrupted.tmp" ]] || fail "grant store temp file preserved after default uninstall"
 grep -q 'Data Relay Link server removed from this host' "$WORKDIR/suninst.out" || fail "complete-removal message"
 if grep -qi 'preserved' "$WORKDIR/suninst.out"; then
   fail "default uninstall claimed state was preserved"

@@ -25,7 +25,7 @@ The AI Adviser may continue its own separate context across scenarios, receiving
 
 ## Immediate evidence checkpoint, no extra approval workflow
 
-When an actor completes one real scenario, **write its scenario-results.tsv disposition promptly** with observed Direct/AI outcomes and the authentic event paths. Never leave the complete 116-row ledger at NOT_RUN while real independent scenarios finish; the absence of required adviser or user evidence makes that scenario incomplete, not PASS. Maintain just the existing private ledgers and transcripts—no extra files/forms per scenario—and **never use a checkpoint as final release PASS**. The auditor freezes and verifies the same evidence only once after all safe runnable work is exhausted.
+When an actor completes one real scenario, **write its scenario-results.tsv disposition promptly** with observed Direct/AI outcomes and the authentic event paths. Never leave the complete 116-row ledger at NOT_RUN while real independent scenarios finish; the absence of required adviser or user evidence makes that scenario IN_PROGRESS while runnable, not PASS or premature PARTIAL. Only demonstrated blockers may close unfinished dependency criteria; continue independent work and reuse clean assigned hosts. Maintain just the existing private ledgers and transcripts—no extra files/forms per scenario—and **never use a checkpoint as final release PASS**. The auditor freezes and verifies the same evidence only once after all safe runnable work is exhausted.
 
 ## What never changes
 

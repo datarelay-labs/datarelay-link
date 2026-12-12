@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 
 from e2e_candidate_identity import bound_installed_head
+import e2e_host_inventory as host_registry
+import e2e_scenario_lifecycle as lifecycle
 import re
 import tempfile
 
@@ -141,6 +143,12 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
         raise ValueError("unknown criterion or legacy run; initialize a new run")
     if result not in {"PASS", "FAIL", "PARTIAL", "FAIL_PRECONDITION", "MEASURED_NOT_QUALIFIED"} | BLOCKED:
         raise ValueError("invalid criterion disposition; unsupported subcases must be documented in the group")
+    if lifecycle_enabled(root):
+        lease=lifecycle.require_active(root,cid.split(".")[0],target.split(";"))
+        if lease.get("observe_only") and result=="PASS":
+            raise ValueError("observation-only lease cannot qualify product criterion")
+        if result == "PARTIAL":
+            raise ValueError("record concrete blocked criterion, not unfinished PARTIAL")
     if plan["results"][cid]["result"] == "PASS":
         raise ValueError("freeze passed criterion evidence; use a new RUN_ID to retest")
     parent = next(r for r in read_ledger(root) if r["SCENARIO_ID"] == cid.split(".")[0])
@@ -177,12 +185,10 @@ def utc_now():
 
 
 def default_targets(group: str) -> str:
-    if group in {"A"}:
-        return "frp-e2e-server"
-    return "frp-e2e-server;owner-assigned-applicable-native-hosts"
+    return host_registry.targets(None, group)
 
 
-def scopes(content: str) -> list[dict[str, str]]:
+def scopes(content: str, host_inventory=None) -> list[dict[str, str]]:
     result = []
     for match in SCENARIO_RE.finditer(content):
         sid, heading = match.groups()
@@ -200,7 +206,7 @@ def scopes(content: str) -> list[dict[str, str]]:
                 "Owner-explicit AI-support/MCP/Plugin exclusion" if sid in EXCLUDED
                 else MIXED.get(sid, "")
             ),
-            "TARGET_HOSTS": "excluded" if sid in EXCLUDED else default_targets(group),
+            "TARGET_HOSTS": "excluded" if sid in EXCLUDED else host_registry.targets(host_inventory, "C" if host_inventory and group=="A" else group),
         })
     identifiers = [x["SCENARIO_ID"] for x in result]
     actual_groups = collections.Counter(x["SCENARIO_ID"][0] for x in result)
@@ -247,7 +253,7 @@ def write_atomic(path: Path, rows: list[dict]):
 
 
 @serialized
-def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False):
+def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None):
     if not HEAD_RE.fullmatch(source_head):
         raise ValueError("source_head must be exact 40-hex Git SHA")
     root = safe_root(root)
@@ -255,7 +261,7 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
     meta = root / "ledger/contract-source.json"
     if dst.exists() or meta.exists() or criterion_path(root).exists():
         raise FileExistsError("current-run CLI-only inventory already initialized")
-    inventory = scopes(canonical_text)
+    inventory = scopes(canonical_text, host_inventory)
     catalog = criteria_catalog(canonical_text)
     run_id = root.name
     rows = []
@@ -272,6 +278,7 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
                 if scenario["SCENARIO_ID"] == "P-019" else "",
             "NOTES": "",
         })
+    frozen_hosts = host_registry.freeze(root, host_inventory)
     write_atomic(dst, rows)
     receipt = {
         "canonical_path": "docs/FULL_USER_E2E_SCENARIOS.md",
@@ -287,16 +294,31 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
         "not_a_full_user_e2e": True,
         "not_product_pass": True,
     }
+    if frozen_hosts is not None:
+        receipt["scenario_lifecycle_required"] = True
+        receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     meta.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with meta.open("x", encoding="utf-8") as fh:
         os.chmod(meta, 0o600)
         json.dump(receipt, fh, indent=2)
         fh.write("\n")
     write_json_atomic(criterion_path(root), {"source_head": source_head, "canonical_sha256": receipt["canonical_sha256"], "catalog": catalog, "results": {cid: {"result":"NOT_RUN"} for cid in catalog}})
+    lifecycle.initialize(root,[r["SCENARIO_ID"] for r in rows],host_inventory,"cli",catalog)
     return dst
 
 
+def lifecycle_enabled(root):
+    meta = safe_root(root) / "ledger/contract-source.json"
+    required = meta.is_file() and json.loads(meta.read_text(encoding="utf-8")).get("scenario_lifecycle_required",False)
+    if required and not lifecycle.path(root).is_file():
+        raise ValueError("required scenario lifecycle ledger missing")
+    return bool(required or lifecycle.path(root).is_file())
+
+
 def read_ledger(root: Path):
+    meta = safe_root(root) / "ledger/contract-source.json"
+    if meta.is_file():
+        host_registry.verify_frozen(root, json.loads(meta.read_text(encoding="utf-8")))
     with ledger_path(root).open(newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         if tuple(reader.fieldnames or ()) != FIELDS:
@@ -311,7 +333,7 @@ def read_ledger(root: Path):
 def record(
     root: Path, sid: str, *, result: str, target: str,
     installed_head: str, command: str, cleanup: str,
-    evidence: str, skip_reason: str, notes: str,
+    evidence: str, skip_reason: str, notes: str, cleanup_evidence: str = "",
 ):
     if result not in OUTCOMES - {"NOT_RUN", "EXCLUDED_AI_MCP"}:
         raise ValueError("cannot invent or erase a scenario disposition")
@@ -334,6 +356,26 @@ def record(
         raise ValueError("freeze passed evidence; use a new RUN_ID to retest")
     plan = read_criteria(root)
     groups = [item for key,item in plan["results"].items() if key.startswith(sid+".")] if plan else []
+    strict = lifecycle_enabled(root)
+    if strict:
+        lifecycle.require_active(root,sid,target.split(";") if target else None)
+        if result != "IN_PROGRESS":
+            if result != "NOT_APPLICABLE" and any(g["result"] in {"NOT_RUN","PARTIAL"} for g in groups):
+                raise ValueError("finish every runnable criterion; record concrete dependency blockers before leaving scenario")
+            failures=any(g["result"] in {"FAIL","FAIL_PRECONDITION"} for g in groups)
+            blocked=any(g["result"] in BLOCKED for g in groups)
+            if failures and result not in {"FAIL","FAIL_PRECONDITION"}:
+                raise ValueError("observed product failure cannot be hidden by PARTIAL or BLOCKED")
+            if result == "PARTIAL" and not (blocked and any(g["result"]=="PASS" for g in groups) and not failures):
+                raise ValueError("PARTIAL requires passed criteria and concrete blocked criteria; incomplete work stays IN_PROGRESS")
+            if result in BLOCKED and (not blocked or any(g["result"]=="PASS" for g in groups)):
+                raise ValueError("mixed PASS/blocked criteria require PARTIAL; pure BLOCKED requires concrete evidence")
+            if result in {"FAIL","FAIL_PRECONDITION"} and not failures and cleanup in lifecycle.CLEAN:
+                raise ValueError("failed scenario requires observed failed criterion or cleanup failure")
+            if result != "NOT_APPLICABLE" and not (target and command and evidence):
+                raise ValueError("terminal scenario requires actual evidence")
+            cleanup_evidence = cleanup_evidence or evidence
+            lifecycle.evidence(root,cleanup_evidence)
     if result == "NOT_APPLICABLE":
         if sid != "P-020" or not (skip_reason and target and command and evidence and evidence_file(root, evidence)):
             raise ValueError("N/A only for documented unsupported P-020 impairment, with actual evidence")
@@ -373,7 +415,10 @@ def record(
         "END_UTC": utc_now() if result != "IN_PROGRESS" else "",
         "NOTES": notes,
     })
-    write_atomic(ledger_path(root), rows)
+    if strict and result != "IN_PROGRESS":
+        lifecycle.close(root,sid,result,cleanup,cleanup_evidence,skip_reason,commit_parent=lambda:write_atomic(ledger_path(root), rows))
+    else:
+        write_atomic(ledger_path(root), rows)
     return current
 
 
@@ -399,7 +444,7 @@ def summary(rows: list[dict], plan=None):
     mandatory = [r for r in included if r["SCENARIO_ID"] != "P-019" or selected]
     def accepted_na(r):
         return r["SCENARIO_ID"] == "P-020" and r["RESULT"] == "NOT_APPLICABLE" and r.get("SKIP_REASON", "").startswith("INFRASTRUCTURE_UNSUPPORTED:") and bool(r.get("EVIDENCE"))
-    pending = any(r["RESULT"] in {"NOT_RUN", "IN_PROGRESS", "PARTIAL"} for r in mandatory)
+    pending = any(r["RESULT"] in {"NOT_RUN", "IN_PROGRESS"} or (r["RESULT"]=="PARTIAL" and not r.get("END_UTC")) for r in mandatory)
     all_dispositioned = not pending
     observed_failure = any(r["RESULT"] in {"FAIL", "FAIL_PRECONDITION"} for r in included)
     if plan is not None:
@@ -449,13 +494,14 @@ def main():
     p.add_argument("--actual-command", default="")
     p.add_argument("--evidence", default="")
     p.add_argument("--cleanup", default="")
+    p.add_argument("--cleanup-evidence", default="")
     p.add_argument("--skip-reason", default="")
     p.add_argument("--notes", default="")
     args = p.parse_args()
     if args.action == "init":
         if not args.source_head:
             p.error("init needs --source-head")
-        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak)
+        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak, host_inventory=host_registry.load())
     elif args.action == "record":
         if not args.scenario_id or not args.result:
             p.error("record requires --scenario-id and --result")
@@ -463,7 +509,7 @@ def main():
                target=args.target, installed_head=args.installed_head,
                command=args.actual_command, evidence=args.evidence,
                cleanup=args.cleanup, skip_reason=args.skip_reason,
-               notes=args.notes)
+               notes=args.notes, cleanup_evidence=args.cleanup_evidence)
     elif args.action == "record-criterion":
         if not args.criterion_id or not args.result:
             p.error("record-criterion requires --criterion-id and --result")
@@ -472,6 +518,13 @@ def main():
                          command=args.actual_command, evidence=args.evidence, reason=args.skip_reason)
     rows = read_ledger(args.run_root)
     report = summary(rows, read_criteria(args.run_root))
+    if lifecycle_enabled(args.run_root):
+        with lifecycle.transaction(args.run_root,audit=args.action=="summary") as (state,_):
+            report["ACTIVE_SCENARIOS"] = sorted(state["sessions"])
+            report["QUARANTINED_RESOURCES"] = sorted(state["quarantine"])
+            if state["sessions"] or state["quarantine"]:
+                for key in ("EXECUTABLE_SCOPE_COMPLETE","CLI_FUNCTIONAL_E2E_PASS","ALL_APPLICABLE_CLI_E2E_PASS"):
+                    report[key]=False
     if args.action == "remaining":
         pending = pending_criteria(args.run_root, rows)
         report["remaining_criteria"] = pending

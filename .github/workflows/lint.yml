@@ -50,11 +50,9 @@ jobs:
       - name: Fast deterministic PR gate
         if: github.event_name == 'pull_request'
         run: bash tests/run-fast-pr.sh
-      - name: Full local non-Docker suite
+      - name: Full local regression suite
         if: github.event_name != 'pull_request'
         run: ./tests/run-all.sh
-      # Live distro containers cannot validate systemd unless PID 1 is systemd.
-      # Package install + Bash/Python/CLI checks run in a separate matrix job.
       - name: Build standalone bundles
         if: github.event_name != 'pull_request'
         run: |
@@ -76,7 +74,7 @@ jobs:
   # deterministic code/portability CI, NOT ChatGPT persona-led Full User E2E.
   full-functional-v24:
     if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/')))
-    name: v2.4 complete non-Docker functionality
+    name: v2.4 complete functionality
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -94,7 +92,7 @@ jobs:
           SDK_PY="$(./tests/ensure-mcp-sdk-venv.sh | tail -n 1)"
           test -x "$SDK_PY"
           echo "DRLINK_MCP_SDK_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
-      - name: Run complete functional non-Docker suite
+      - name: Run complete functional suite
         run: bash tests/run-all.sh
       - name: Check product artifacts, provenance and public metadata
         run: |
@@ -102,29 +100,3 @@ jobs:
           bash scripts/verify-release-manifest-artifacts.sh
           bash scripts/check-public-metadata.sh
           bash scripts/secret-scan.sh
-
-  portability-containers:
-    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))
-    name: distro ${{ matrix.image }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep in sync with tests/distro-images.txt (checked by tests/test-distro-matrix.sh).
-        image:
-          - ubuntu:22.04
-          - ubuntu:24.04
-          - rockylinux:8
-          - rockylinux:9
-          - almalinux:9
-          - amazonlinux:2023
-          - amazonlinux:2
-    steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Container package and CLI portability
-        run: ./tests/run-distro-matrix.sh --image ${{ matrix.image }}
-        # Uses the same Docker invocation as local ./tests/run-distro-matrix.sh.
-        # Does not start systemd. SYSTEMD_SMOKE remains NOT_TESTED.

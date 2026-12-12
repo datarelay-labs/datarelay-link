@@ -156,7 +156,7 @@ for platform in linux windows macos; do
   esac
   run_repl "$SERVER" "$WORKDIR/zt-invalid-$platform.out" \
     "set enrollment zero-touch" "$platform_id" "draft-$platform" "keep-$platform" \
-    "ec2-user" "$option" 22 exit \
+    "" "ec2-user" "$option" 22 exit \
     || fail "F005 invalid configuration selector $platform"
   grep -q "ERROR: select 1-${platform_hi}" "$WORKDIR/zt-invalid-$platform.out" \
     || fail "F005 invalid selector feedback missing for $platform"
@@ -164,15 +164,35 @@ for platform in linux windows macos; do
     || fail "F005 draft name lost after invalid selector $platform"
   grep -qF -- "--note keep-$platform" "$WORKDIR/zt-invalid-$platform.out" \
     || fail "F005 draft description lost after invalid selector $platform"
+  # The third answer is the optional customer proxy (blank = Direct); it must
+  # not leak into the dispatched command as a proxy value.
+  if grep -qF -- "--proxy" "$WORKDIR/zt-invalid-$platform.out"; then
+    fail "F005 blank customer proxy answer was dispatched as --proxy for $platform"
+  fi
   ident_count="$(grep -c 'Managed Host details' "$WORKDIR/zt-invalid-$platform.out" || true)"
   [[ "$ident_count" == "1" ]] || fail "F005 details prompted $ident_count times for $platform"
 done
 pass "F005_ZERO_TOUCH_INVALID_SELECTION_PRESERVES_DRAFT"
 
+# An owner-selected customer proxy is dispatched exactly once, credential-free.
+run_repl "$SERVER" "$WORKDIR/zt-proxy.out" \
+  "set enrollment zero-touch" 1 proxy-zt "" "http://proxy.example.net:3128" 1 22 exit \
+  || fail "zero-touch with customer proxy"
+python3 - "$WORKDIR/zt-proxy.out" <<'PYPROXY' || fail "customer proxy dispatch"
+import json, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+lines = [x for x in text.splitlines() if x.startswith("DISPATCH_ARGV\t")]
+assert lines, "missing dispatch"
+argv = json.loads(lines[-1].split("\t", 1)[1])
+assert argv.count("--proxy") == 1, argv
+assert argv[argv.index("--proxy") + 1] == "http://proxy.example.net:3128", argv
+PYPROXY
+pass "ZERO_TOUCH_CUSTOMER_PROXY_DISPATCHED"
+
 # --- Guided: SSH only ---
 # set enrollment zero-touch → platform(Linux) → identity → SSH only
 run_repl "$SERVER" "$WORKDIR/zt-ssh.out" \
-  "set enrollment zero-touch" 1 office-ssh "Seoul office" 1 22 exit \
+  "set enrollment zero-touch" 1 office-ssh "Seoul office" "" 1 22 exit \
   || fail "zero-touch ssh guided"
 grep -qiE 'Connect a Managed Host|Managed Host details|zero-touch|Zero-Touch' "$WORKDIR/zt-ssh.out" || fail "zero-touch heading"
 grep -q '1) SSH only' "$WORKDIR/zt-ssh.out" || fail "ssh only option"
@@ -182,7 +202,7 @@ pass "ZERO_TOUCH_SSH_GUIDED"
 
 # --- Guided: macOS uses the real bash Zero-Touch path (same installer as Linux) ---
 run_repl "$SERVER" "$WORKDIR/zt-macos.out" \
-  "set enrollment zero-touch" 3 office-mac "Mac lab" 1 22 exit \
+  "set enrollment zero-touch" 3 office-mac "Mac lab" "" 1 22 exit \
   || fail "zero-touch macOS guided"
 grep -q '3) macOS' "$WORKDIR/zt-macos.out" || fail "macOS platform option missing"
 grep -q '4) Back' "$WORKDIR/zt-macos.out" || fail "platform Back must be option 4"
@@ -193,7 +213,7 @@ pass "MACOS_MENU_DEAD_END_NO"
 
 # --- Guided: Windows RDP custom TCP preset ---
 run_repl "$SERVER" "$WORKDIR/zt-rdp.out" \
-  "set enrollment zero-touch" 2 office-rdp "Windows desktop" 1 3389 exit \
+  "set enrollment zero-touch" 2 office-rdp "Windows desktop" "" 1 3389 exit \
   || fail "zero-touch Windows RDP guided"
 grep -qiE 'Windows|Connect a Managed Host|RDP|Managed Host details' "$WORKDIR/zt-rdp.out" \
   || fail "Windows platform menu"
@@ -203,7 +223,7 @@ pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
 
 # --- Guided menu: management-only initial onboarding removed ---
 run_repl "$SERVER" "$WORKDIR/zt-mgmt-menu.out" \
-  "set enrollment zero-touch" 1 zt-back "optional note" 3 exit \
+  "set enrollment zero-touch" 1 zt-back "optional note" "" 3 exit \
   || fail "zero-touch back option"
 grep -q '1) SSH only' "$WORKDIR/zt-mgmt-menu.out" || fail "ssh only option missing"
 grep -q '2) Choose Remote Services' "$WORKDIR/zt-mgmt-menu.out" || fail "choose services option missing"
@@ -217,7 +237,7 @@ if grep -q 'DISPATCH frp-create-client --one-line' "$WORKDIR/zt-mgmt-menu.out"; 
 fi
 # Blank description accepted without a second Managed Host details prompt.
 run_repl "$SERVER" "$WORKDIR/zt-blank-note.out" \
-  "set enrollment zero-touch" 1 blank-desc "" 1 22 exit \
+  "set enrollment zero-touch" 1 blank-desc "" "" 1 22 exit \
   || fail "blank description guided"
 ident_count="$(grep -c 'Managed Host details' "$WORKDIR/zt-blank-note.out" || true)"
 [[ "$ident_count" == "1" ]] || fail "CLIENT_IDENTIFICATION_PROMPT_COUNT expected 1 got $ident_count"
@@ -232,7 +252,7 @@ pass "ZERO_TOUCH_SINGLE_IDENTIFICATION_PROMPT"
 
 # SSH is host/port only; there must be no username step or backend option.
 run_repl "$SERVER" "$WORKDIR/zt-no-ssh-user.out" \
-  "set enrollment zero-touch" 1 no-ssh-user "" 1 22 exit \
+  "set enrollment zero-touch" 1 no-ssh-user "" "" 1 22 exit \
   || fail "SSH Zero-Touch without username"
 ! grep -qE 'SSH username|SSH user \[|--ssh-user' "$WORKDIR/zt-no-ssh-user.out" \
   || fail "obsolete SSH username input resurfaced"
@@ -250,7 +270,7 @@ pass "SSH_USERNAME_INPUT_REMOVED"
 
 # --- Guided: multi-service SSH+HTTP ---
 run_repl "$SERVER" "$WORKDIR/zt-multi-http.out" \
-  "set enrollment zero-touch" 1 multi-http "" \
+  "set enrollment zero-touch" 1 multi-http "" "" \
   2 \
   1 "" "" "" \
   2 "" "" "" \
@@ -285,7 +305,7 @@ pass "ZERO_TOUCH_MULTI_SERVICE_SSH_HTTP"
 
 # --- Guided: Choose Remote Services does not request SSH username ---
 run_repl "$SERVER" "$WORKDIR/zt-multi-ssh-blank-user.out" \
-  "set enrollment zero-touch" 1 multi-ssh-blank "" \
+  "set enrollment zero-touch" 1 multi-ssh-blank "" "" \
   2 \
   1 "" "" "" \
   2 "" "" "" \
@@ -317,7 +337,7 @@ pass "ZERO_TOUCH_MULTI_SERVICE_NO_SSH_USERNAME"
 
 # --- Guided: multi-service SSH+HTTPS ---
 run_repl "$SERVER" "$WORKDIR/zt-multi-https.out" \
-  "set enrollment zero-touch" 1 multi-https "" \
+  "set enrollment zero-touch" 1 multi-https "" "" \
   2 \
   1 "" "" "" \
   3 "" "" "" \
@@ -339,7 +359,7 @@ pass "ZERO_TOUCH_MULTI_SERVICE_SSH_HTTPS"
 
 # --- Remote LAN target hosts ---
 run_repl "$SERVER" "$WORKDIR/zt-lan.out" \
-  "set enrollment zero-touch" 1 lan-client "lan note" \
+  "set enrollment zero-touch" 1 lan-client "lan note" "" \
   2 \
   1 ssh 10.10.10.20 22 \
   2 web 10.10.10.30 80 \
@@ -627,7 +647,7 @@ for platform in 1 2 3; do
   back=3
   [[ "$platform" == 2 ]] && back=4
   run_repl "$VALID" "$WORKDIR/early-preflight-pass-$platform.out" \
-    'set enrollment zero-touch' "$platform" 'escare' '' "$back" exit \
+    'set enrollment zero-touch' "$platform" 'escare' '' '' "$back" exit \
     || fail "preflight prevented valid Private CA platform $platform"
   grep -q 'Zero-Touch prerequisites verified; no ticket was issued' \
     "$WORKDIR/early-preflight-pass-$platform.out" \

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -47,6 +48,8 @@ for f in \
   "$BASE_DIR/lib/drlink_control_plane.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
   "$BASE_DIR/lib/drlink_mgmt_sync.py" \
+  "$BASE_DIR/lib/drlink_agent_proxy.py" \
+  "$BASE_DIR/lib/drlink_install_grant.py" \
   "$BASE_DIR/lib/drlink_runtime_policy.py" \
   "$BASE_DIR/lib/drlink_ai_agent.py" \
   "$BASE_DIR/lib/drlink_mcp_runtime.py" \
@@ -2597,6 +2600,7 @@ frp_server_main() {
   local hash_unit_tcp_egress_before hash_tcp_egress_before hash_egress_runtime_before
   local hash_frontend_conf_before hash_unit_frontend_before
   local hash_alloc_helpers_before=() alloc_helper_rel
+  local policy_module_rel hash_policy_modules_before=()
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2610,6 +2614,13 @@ frp_server_main() {
   hash_unit_tcp_egress_before="$(frp_file_sha256 "$unit_tcp_egress")"
   hash_tcp_egress_before="$(frp_file_sha256 "${lib_dir}/drlink-tcp-egress.py")"
   hash_egress_runtime_before="$(frp_file_sha256 "${lib_dir}/frp_egress_runtime.py")"
+  # Policy modules imported by the access plugin and both egress gateways. A
+  # running service keeps the code it loaded at start, so a change here must
+  # restart them or an upgraded policy rule would not be enforced.
+
+  for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+    hash_policy_modules_before+=("$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")")
+  done
   # Any Python module imported by the allocator must be listed in FRP_ALLOCATOR_RUNTIME_HELPERS.
   for alloc_helper_rel in frp-port-allocator.py "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     hash_alloc_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${alloc_helper_rel}")")
@@ -2756,6 +2767,33 @@ PY
     return 1
   fi
 
+  # The control plane was just created (fresh install) or advanced. The Egress
+  # gateway runs as drlink-egress and reads drlink.db plus the Internet Access
+  # projection, but the files above are created root-only. Re-grant the same
+  # least-privilege read access the update path applies (named-user ACL or
+  # root:drlink-egress 0640); otherwise the gateway cannot open the DB and the
+  # effective Internet Access policy is reported unhealthy.
+  if [[ -f "$BASE_DIR/lib/frp_egress_control.py" ]]; then
+    if ! python3 - "$BASE_DIR/lib/frp_egress_control.py" "$var_lib/drlink.db" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = Path(sys.argv[2])
+mod.reapply_egress_runtime_permissions(
+    control_db_path=db if db.is_file() else None,
+    parents=True,
+)
+print("CONTROL_DB_PERMS_OK")
+PY
+    then
+      frp_server_fail_after_mutation FILE_COMMIT_FAILED "failed to grant drlink-egress read access to drlink.db"
+      return 1
+    fi
+  fi
+
   # Ensure Controlled Egress listen keys exist on upgrades without reintroducing
   # obsolete egress-control.json authority paths.
   if [[ -f "$(frp_server_fs /etc/drlink/config.json)" ]]; then
@@ -2899,6 +2937,15 @@ PY
       need_egress_restart=1
       need_tcp_egress_restart=1
     fi
+    local _policy_idx=0
+    for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")" != "${hash_policy_modules_before[_policy_idx]}" ]]; then
+        need_access_restart=1
+        need_egress_restart=1
+        need_tcp_egress_restart=1
+      fi
+      _policy_idx=$((_policy_idx + 1))
+    done
     if [[ "${PKI_ACTION:-}" == "reissued-server" || "${PKI_ACTION:-}" == "generated" ]]; then
       need_alloc_restart=1
       if frp_mode_is_single443; then

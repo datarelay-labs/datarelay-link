@@ -400,7 +400,7 @@ for a in json.loads(sys.argv[1]).get("passthrough") or []:
 # length-gated expansion matches frpctl_client_update and avoids AL2/macOS failures.
 frpctl_with_pt() {
   if ((${#_frpctl_pt[@]} > 0)); then
-    "$@" "${_frpctl_pt[@]}"
+    "$@" ${_frpctl_pt[@]+"${_frpctl_pt[@]}"}
   else
     "$@"
   fi
@@ -444,7 +444,7 @@ frpctl_lib_candidate() {
   [[ -n "$mapped" ]] && cands+=("$mapped")
   cands+=("/usr/local/lib/drlink/${name}")
   cands+=("/Library/Application Support/drlink/lib/${name}")
-  for cand in "${cands[@]}"; do
+  for cand in ${cands[@]+"${cands[@]}"}; do
     [[ -n "$cand" && -f "$cand" ]] || continue
     printf '%s' "$cand"
     return 0
@@ -1143,7 +1143,7 @@ frpctl_nav_dispatch_command() {
     esac
     toks+=("$path")
   fi
-  frpctl_dispatch "${toks[@]}" || true
+  frpctl_dispatch ${toks[@]+"${toks[@]}"} || true
 }
 
 frpctl_nav_prompt_id() {
@@ -1243,7 +1243,7 @@ PY
 )
   if ((${#_frpctl_inv_items[@]} > 0)); then
     local i=1
-    for item in "${_frpctl_inv_items[@]}"; do
+    for item in ${_frpctl_inv_items[@]+"${_frpctl_inv_items[@]}"}; do
       echo "$i) $item"
       i=$((i + 1))
     done
@@ -1290,7 +1290,7 @@ PY
 )
   if ((${#_frpctl_svc_items[@]} > 0)); then
     local i=1
-    for sid in "${_frpctl_svc_items[@]}"; do
+    for sid in ${_frpctl_svc_items[@]+"${_frpctl_svc_items[@]}"}; do
       echo "$i) $sid"
       i=$((i + 1))
     done
@@ -2107,7 +2107,7 @@ frpctl_zt_identify_then_run() {
 }
 
 frpctl_zt_prompt_client_identification() {
-  local name="" note=""
+  local name="" note="" proxy=""
   echo
   echo "Managed Host details"
   echo "===================="
@@ -2121,8 +2121,12 @@ frpctl_zt_prompt_client_identification() {
   note="$(frpctl_read_step "Description [optional]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
   note="${note#"${note%%[![:space:]]*}"}"
   note="${note%"${note##*[![:space:]]}"}"
+  proxy="$(frpctl_read_step "Customer proxy URL [optional, http://host:port]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
+  proxy="${proxy#"${proxy%%[![:space:]]*}"}"
+  proxy="${proxy%"${proxy##*[![:space:]]}"}"
   _FRP_ZT_CLIENT_NAME="$name"
   _FRP_ZT_NOTE="$note"
+  _FRP_ZT_PROXY="$proxy"
   return 0
 }
 
@@ -2168,7 +2172,10 @@ frpctl_zt_invoke_create_client() {
   if [[ -n "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
     args+=(--note "${_FRP_ZT_NOTE:-}")
   fi
-  frpctl_run frp-create-client "${args[@]}"
+  if [[ -n "${_FRP_ZT_PROXY:-}" ]]; then
+    args+=(--proxy "$_FRP_ZT_PROXY")
+  fi
+  frpctl_run frp-create-client ${args[@]+"${args[@]}"}
 }
 
 frpctl_zt_run_ssh() {
@@ -2386,7 +2393,7 @@ frpctl_zt_run_services() {
     rm -f "$services_file"
     return 1
   }
-  if ! frpctl_zt_write_services_file "$services_file" "${svc_jsons[@]}"; then
+  if ! frpctl_zt_write_services_file "$services_file" ${svc_jsons[@]+"${svc_jsons[@]}"}; then
     rm -f "$services_file"
     return 1
   fi
@@ -2488,18 +2495,21 @@ frpctl_guided_zero_touch() {
       frpctl_zt_preflight linux || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_linux
       ;;
     2)
       frpctl_zt_preflight windows || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_windows
       ;;
     3)
       frpctl_zt_preflight linux || return 1
       _FRP_ZT_CLIENT_NAME=""
       _FRP_ZT_NOTE=""
+      _FRP_ZT_PROXY=""
       frpctl_zt_identify_then_run frpctl_guided_zero_touch_macos
       ;;
     4|"") return 0 ;;
@@ -2569,7 +2579,7 @@ frpctl_guided_manual_enrollment() {
   local -a args=(--ttl "$lifetime")
   [[ -n "$client_name" ]] && args+=(--client-name "$client_name")
   [[ -n "$note" ]] && args+=(--note "$note")
-  frpctl_run frp-create-client "${args[@]}"
+  frpctl_run frp-create-client ${args[@]+"${args[@]}"}
 }
 
 frpctl_guided_bulk_enrollment() {
@@ -2639,7 +2649,7 @@ frpctl_guided_bulk_enrollment() {
   echo "Each row issues a separate one-time enrollment command. Protect the output."
   confirm="$(frpctl_read_step "Issue enrollments? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
   case "$confirm" in
-    y|Y|yes|YES) frpctl_run frp-enroll-bulk "${args[@]}" ;;
+    y|Y|yes|YES) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
     *) echo "Cancelled." ;;
   esac
 }
@@ -3322,7 +3332,7 @@ frpctl_client_update() {
   fi
   # Bash 4.2 + set -u treats "${empty[@]}" as unbound.
   if ((${#extra[@]} > 0)); then
-    frpctl_run frp-client update "${extra[@]}" "$@"
+    frpctl_run frp-client update ${extra[@]+"${extra[@]}"} "$@"
   else
     frpctl_run frp-client update "$@"
   fi
@@ -3711,7 +3721,7 @@ PY
 )
   fi
   if ((${#labels[@]} > 0)); then
-    for path in "${labels[@]}"; do
+    for path in ${labels[@]+"${labels[@]}"}; do
       idx=$((idx + 1))
       python3 - "$idx" "$path" <<'PY'
 import sys
@@ -4770,6 +4780,16 @@ frpctl_dispatch_canonical() {
       frpctl_require_client || return 1
       frpctl_invoke frp-client autostart "$(frpctl_json_get "$result" mode)"
       ;;
+    client_proxy)
+      frpctl_require_client || return 1
+      # Only `set` carries a URL. An empty trailing argument would make
+      # `unset proxy` fail its "no arguments" validation on every Agent.
+      if [[ "$(frpctl_json_get "$result" mode)" == "set" ]]; then
+        frpctl_invoke frp-client proxy set "$(frpctl_json_get "$result" url)"
+      else
+        frpctl_invoke frp-client proxy "$(frpctl_json_get "$result" mode)"
+      fi
+      ;;
     system_uninstall)
       frpctl_load_passthrough "$result"
       frpctl_system_uninstall
@@ -5006,7 +5026,7 @@ frpctl_dispatch_canonical() {
       if [[ "$_rel_yes" == "1" ]]; then
         _frpctl_pt=("--yes")
         if ((${#_rel_pt[@]} > 0)); then
-          _frpctl_pt+=("${_rel_pt[@]}")
+          _frpctl_pt+=(${_rel_pt[@]+"${_rel_pt[@]}"})
         fi
         frpctl_with_pt frpctl_invoke frp-release-client "$_rel_client"
       else
@@ -5186,7 +5206,7 @@ frpctl_find_uninstaller() {
       "${_FRPCTL_DIR}/uninstall-client.sh"
     )
   fi
-  for cand in "${cands[@]}"; do
+  for cand in ${cands[@]+"${cands[@]}"}; do
     if [[ -f "$cand" ]]; then
       printf '%s' "$cand"
       return 0
@@ -5902,7 +5922,7 @@ frpctl_repl() {
         ;;
     esac
     rc=0
-    frpctl_dispatch "${_FRP_CTL_TOKENS[@]}" || rc=$?
+    frpctl_dispatch ${_FRP_CTL_TOKENS[@]+"${_FRP_CTL_TOKENS[@]}"} || rc=$?
     if [[ "${_FRP_CTL_SHOULD_EXIT}" == "1" ]]; then
       break
     fi

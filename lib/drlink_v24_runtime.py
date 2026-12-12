@@ -137,6 +137,7 @@ def render_frpc_toml_text(
     transport: str = "tcp",
     ca_file: str = "",
     reload_admin: Optional[dict] = None,
+    customer_proxy=None,
 ) -> str:
     transport = (transport or "tcp").strip().lower() or "tcp"
     lines = [
@@ -155,6 +156,12 @@ def render_frpc_toml_text(
                 'transport.tls.trustedCaFile = "%s"' % ca_file,
             ]
         )
+    if customer_proxy is not None:
+        # The saved Agent customer proxy must survive every runtime render;
+        # dropping it silently sends the FRP control dial out Direct.
+        import drlink_agent_proxy as _agent_proxy
+
+        lines.extend(_agent_proxy.frpc_transport_lines(customer_proxy))
     if reload_admin:
         # Only preserve an already-provisioned, authenticated loopback admin
         # listener. The renderer itself never opens a new management port.
@@ -188,6 +195,30 @@ def render_frpc_toml_text(
             ]
         )
     return "\n".join(lines) + "\n"
+
+
+def _load_customer_proxy(root):
+    """Return (saved Agent customer proxy or None, error text).
+
+    A present but unreadable proxy setting is an error, never "no proxy":
+    falling back to Direct would bypass the customer's egress boundary.
+    """
+    try:
+        import drlink_agent_proxy as agent_proxy
+    except ImportError:
+        try:
+            present = os.path.lexists(_client_state_path(root).with_name("agent-proxy.json"))
+        except OSError:
+            present = True
+        if present:
+            return None, "customer proxy support files are missing"
+        return None, ""
+    try:
+        return agent_proxy.load_proxy(root), ""
+    except agent_proxy.ProxyConfigError as exc:
+        return None, "customer proxy configuration is invalid: %s" % exc
+    except OSError as exc:
+        return None, "customer proxy configuration is unreadable: %s" % exc.__class__.__name__
 
 
 def validate_frpc_toml_text(text: str) -> None:
@@ -791,6 +822,13 @@ def _apply_agent_runtime_serialized(
             "generation": 0,
         }
 
+    customer_proxy, proxy_error = _load_customer_proxy(root)
+    if proxy_error:
+        return {
+            "ok": False, "applied": [], "removed": [], "generation": 0,
+            "error": proxy_error,
+        }
+
     prev_toml = _frpc_toml_path(root)
     prev_state_path = _client_state_path(root)
     backup_toml = None
@@ -946,6 +984,7 @@ def _apply_agent_runtime_serialized(
             transport=transport,
             ca_file=ca_file,
             reload_admin=hot_reload_admin,
+            customer_proxy=customer_proxy,
         )
         validate_frpc_toml_text(toml_text)
         if _agent_runtime_intent_snapshot(plane_db) != intent_snapshot:

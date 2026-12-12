@@ -14,6 +14,23 @@ import secrets
 import shlex
 from urllib.parse import urlparse
 
+try:
+    import drlink_agent_proxy as AGENT_PROXY
+except ImportError:  # pragma: no cover - loaded by path without lib/ on sys.path
+    import importlib.util as _importlib_util
+    import pathlib as _pathlib
+    import sys as _sys
+
+    _AGENT_PROXY_PATH = _pathlib.Path(__file__).resolve().parent / 'drlink_agent_proxy.py'
+    if _AGENT_PROXY_PATH.is_file():
+        _spec = _importlib_util.spec_from_file_location('drlink_agent_proxy', str(_AGENT_PROXY_PATH))
+        AGENT_PROXY = _importlib_util.module_from_spec(_spec)
+        # Register before exec so dataclasses can resolve the module.
+        _sys.modules.setdefault('drlink_agent_proxy', AGENT_PROXY)
+        _spec.loader.exec_module(AGENT_PROXY)
+    else:
+        AGENT_PROXY = None
+
 BOOTSTRAP_TICKET_RE = re.compile(
     r'^bt1\.[0-9a-f]{16}\.[0-9a-f]{64}$',
     re.IGNORECASE,
@@ -84,7 +101,24 @@ def entry_authority(value):
     return value
 
 
-def render_entry_command(authority, locator, platform):
+def entry_proxy(value):
+    """Validate an owner-selected customer proxy for entry/Bootstrap use.
+
+    Only a credential-free HTTP CONNECT endpoint is accepted; credentials are
+    collected locally on the Agent Host, never carried in a command or script.
+    """
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    if AGENT_PROXY is None:
+        raise ValueError('customer proxy support files are missing')
+    cfg = AGENT_PROXY.parse_proxy_url(text)
+    if cfg.authenticated:
+        raise ValueError('customer proxy URL must not contain credentials')
+    return cfg.endpoint
+
+
+def render_entry_command(authority, locator, platform, proxy=None):
     """Render the owner-approved entry fields only; no enrollment credential.
 
     This is a pure renderer, not installed-product or security qualification.
@@ -94,10 +128,13 @@ def render_entry_command(authority, locator, platform):
     if not is_bootstrap_locator(locator):
         raise ValueError('invalid bootstrap locator')
     url = 'https://%s/%s' % (authority, locator)
+    # Only the native downloader's proxy option is added; no other field changes.
+    endpoint = entry_proxy(proxy)
+    option = '-x %s ' % endpoint if endpoint else ''
     if platform in ('linux', 'macos'):
-        return 'curl -kfsS %s|sudo bash' % url
+        return 'curl -kfsS %s%s|sudo bash' % (option, url)
     if platform == 'windows':
-        return 'iex(curl.exe -kfsS %s|Out-String)' % url
+        return 'iex(curl.exe -kfsS %s%s|Out-String)' % (option, url)
     raise ValueError('unsupported bootstrap platform')
 
 
@@ -556,7 +593,8 @@ def _pinned_or_stock_curl_line(url_var, dest_var, pin_private_ca):
 
 
 def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installer_url,
-                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None):
+                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None,
+                                     customer_proxy=None):
     """Return the short-URL bootstrap using direct, validated installer env.
 
     Downloads installer + SHA256SUMS, verifies the exact expected hash, then
@@ -575,6 +613,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     installer = str(installer_url or '').strip()
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
+    proxy_endpoint = entry_proxy(customer_proxy)
     sums_url = sha256sums_url_for_installer(installer)
     expected_names = linux_installer_sum_names(installer)
     names_csv = ','.join(expected_names)
@@ -627,6 +666,14 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         'cleanup() { rm -rf "$WORKDIR"; }',
         'trap cleanup EXIT',
         'umask 077',
+        *([
+            '# Owner-selected customer proxy for installer-owned downloads only.',
+            '# No direct fallback: a selected proxy that cannot carry a request fails.',
+            'DRLINK_CUSTOMER_PROXY=%s' % shell_quote(proxy_endpoint),
+            'export DRLINK_CUSTOMER_PROXY',
+            'export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"',
+            'export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"',
+        ] if proxy_endpoint else []),
         *([
             _entry_posix_runtime_setup(),
             'entry_ensure_openssl',
@@ -815,7 +862,8 @@ def windows_current_path_refresh():
 
 
 def render_short_url_windows_bootstrap_script(
-    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None
+    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None,
+    customer_proxy=None
 ):
     """Return a PowerShell bootstrap that verifies the installer before -File."""
     allocator = str(allocator_url or '').strip()
@@ -826,6 +874,7 @@ def render_short_url_windows_bootstrap_script(
         raise ValueError('allocator URL must be HTTPS')
     if len(ca) != 64 or any(ch not in '0123456789abcdef' for ch in ca):
         raise ValueError('invalid CA fingerprint')
+    proxy_endpoint = entry_proxy(customer_proxy)
     entry = entry_locator is not None
     if entry:
         if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
@@ -844,6 +893,13 @@ def render_short_url_windows_bootstrap_script(
         "# Data Relay Link - Windows Zero-Touch short URL bootstrap",
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
+        *([
+            '# Owner-selected customer proxy for installer-owned downloads only.',
+            "$env:DRLINK_CUSTOMER_PROXY = %s" % powershell_quote(proxy_endpoint),
+            '$env:HTTP_PROXY = $env:DRLINK_CUSTOMER_PROXY',
+            '$env:HTTPS_PROXY = $env:DRLINK_CUSTOMER_PROXY',
+            '[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:DRLINK_CUSTOMER_PROXY, $true)',
+        ] if proxy_endpoint else []),
         *([
             "$savedBootstrapEnv = @{}",
             "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_TICKET','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",

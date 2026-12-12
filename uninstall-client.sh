@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 # Resolve discovery/invalid arguments before privilege checks or host mutation.
 while [[ $# -gt 0 ]]; do
@@ -64,7 +65,7 @@ if [[ -n "${_frp_u_here:-}" ]]; then
   )
 fi
 _frp_u_macos_cands+=( '/Library/Application Support/drlink/lib/frp-macos.sh' )
-for _frp_u_macos in "${_frp_u_macos_cands[@]}"; do
+for _frp_u_macos in ${_frp_u_macos_cands[@]+"${_frp_u_macos_cands[@]}"}; do
   if [[ -f "$_frp_u_macos" ]]; then
     frp_is_darwin() { [[ "${FRP_TEST_UNAME_S:-$(uname -s)}" == Darwin ]]; }
     frp_command_exists() { command -v "$1" >/dev/null 2>&1; }

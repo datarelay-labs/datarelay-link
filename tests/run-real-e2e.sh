@@ -30,51 +30,14 @@ SKIP_SERVER_PURGE="${FRP_E2E_SKIP_SERVER_PURGE:-0}"
 RUN_ID="${FRP_E2E_RUN_ID:-${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}}"
 OUT_DIR="${FRP_E2E_OUT_DIR:-${OUT_DIR:-$ROOT/e2e-reports/real-e2e-$RUN_ID}}"
 HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-# Zero-touch enroll fetches bootstrap via GitHub raw. Unpushed HEADs 404 and
-# must not silently look like ENROLL=SKIP/product failure. Prefer HEAD when
-# published; otherwise fall back to origin tip / merge-base / explicit override.
-INSTALLER_SHA="${FRP_E2E_INSTALLER_SHA:-}"
-resolve_installer_sha() {
-  if [[ -n "${FRP_E2E_INSTALLER_SHA:-}" ]]; then
-    INSTALLER_SHA="$FRP_E2E_INSTALLER_SHA"
-    return 0
-  fi
-  local candidates=("$HEAD_SHA")
-  local origin_tip
-  origin_tip="$(git -C "$ROOT" rev-parse origin/HEAD 2>/dev/null || true)"
-  [[ -n "$origin_tip" ]] && candidates+=("$origin_tip")
-  local branch upstream mb
-  branch="$(git -C "$ROOT" branch --show-current 2>/dev/null || true)"
-  if [[ -n "$branch" ]]; then
-    upstream="$(git -C "$ROOT" rev-parse --abbrev-ref "$branch@{upstream}" 2>/dev/null || true)"
-    if [[ -n "$upstream" ]]; then
-      candidates+=("$(git -C "$ROOT" rev-parse "$upstream" 2>/dev/null || true)")
-      mb="$(git -C "$ROOT" merge-base HEAD "$upstream" 2>/dev/null || true)"
-      [[ -n "$mb" ]] && candidates+=("$mb")
-    fi
-  fi
-  local sha url code
-  for sha in "${candidates[@]}"; do
-    [[ -n "$sha" && "$sha" != "unknown" ]] || continue
-    url="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/${sha}/dist/bootstrap-client.sh"
-    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "$url" 2>/dev/null || echo 000)"
-    if [[ "$code" == "200" ]]; then
-      INSTALLER_SHA="$sha"
-      if [[ "$sha" != "$HEAD_SHA" ]]; then
-        note "INSTALLER_SHA_FALLBACK=$sha (HEAD=$HEAD_SHA not published on GitHub raw)"
-      else
-        note "INSTALLER_SHA=$sha"
-      fi
-      return 0
-    fi
-  done
-  INSTALLER_SHA="$HEAD_SHA"
-  note "INSTALLER_SHA_UNPUBLISHED=$HEAD_SHA (zero-touch curl may 404 until push)"
-  return 1
-}
-# Deferred until note()/SUMMARY exist (calling here printed "note: command not found").
+# Qualification uses the exact current candidate. No ancestor substitution.
+# Server-local installer URLs are verified by the actual scenario.
+INSTALLER_SHA="${FRP_E2E_INSTALLER_SHA:-$HEAD_SHA}"
+if [[ "$INSTALLER_SHA" != "$HEAD_SHA" ]]; then
+  echo "ERROR: installer override does not match current candidate" >&2
+  exit 2
+fi
 SCENARIO="${FRP_E2E_SCENARIO:-full}"
-STOP_ON_FAIL="${FRP_E2E_STOP_ON_FAIL:-1}"
 STEP_TIMEOUT="${FRP_E2E_STEP_TIMEOUT:-240}"
 REBOOT_TRIES="${FRP_E2E_REBOOT_TRIES:-36}"
 REBOOT_DELAY="${FRP_E2E_REBOOT_DELAY:-5}"
@@ -93,6 +56,23 @@ SSH_PUBLIC_PORT="6000"
 ACCESS_HOST="$SERVER_IP"
 
 apply_profile() {
+  local configured row inv_profile inv_alias inv_hostname inv_user inv_kind
+  configured="$(python3 "$ROOT/tools/e2e_host_inventory.py" configured)" || exit 2
+  if [[ "$configured" == yes ]]; then
+    row="$(python3 "$ROOT/tools/e2e_host_inventory.py" profile "$PROFILE")" || exit 2
+    IFS=$'\t' read -r inv_profile inv_alias inv_hostname inv_user inv_kind <<<"$row"
+    [[ "$inv_hostname" != "-" ]] || inv_hostname=""
+    # Explicit overrides cannot silently redirect an assigned disposable profile.
+    if [[ -n "$CLIENT_ALIAS" && "$CLIENT_ALIAS" != "$inv_alias" ]] ||
+       [[ -n "$EXPECTED_CLIENT_HOST" && "$EXPECTED_CLIENT_HOST" != "$inv_hostname" ]] ||
+       [[ -n "$TUNNEL_SSH_USER" && "$TUNNEL_SSH_USER" != "$inv_user" ]]; then
+      echo "ERROR: client override conflicts with owner-assigned inventory profile" >&2; exit 2
+    fi
+    PROFILE="$inv_profile"; CLIENT_ALIAS="$inv_alias"; EXPECTED_CLIENT_HOST="$inv_hostname"
+    TUNNEL_SSH_USER="$inv_user"; PLATFORM_KIND="$inv_kind"
+    CLIENT_LABEL="${CLIENT_LABEL:-real-e2e-$PROFILE}"
+    python3 "$ROOT/tools/e2e_host_inventory.py" allows-server "$SERVER_ALIAS" || exit 2
+  else
   case "$PROFILE" in
     baseline-linux|linux|ubuntu)
       PROFILE=baseline-linux
@@ -155,6 +135,7 @@ apply_profile() {
       exit 2
       ;;
   esac
+  fi
   if [[ -z "$TUNNEL_SSH_USER" ]]; then
     TUNNEL_SSH_USER="$SSH_USER"
   fi
@@ -185,8 +166,7 @@ MATRIX_DNS=SKIP
 
 note() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
 
-# Resolve published installer SHA only after note()/SUMMARY are ready.
-resolve_installer_sha || true
+note "INSTALLER_SHA=$INSTALLER_SHA"
 
 redact() {
   python3 - "$1" <<'PY' 2>/dev/null || true
@@ -247,10 +227,7 @@ run_timed() {
   fi
   record "$name" FAIL "$rc" "$elapsed"
   note "FAIL_CMD=$name"
-  if [[ "$STOP_ON_FAIL" == "1" ]]; then
-    return "$rc"
-  fi
-  return 0
+  return "$rc"
 }
 
 run_local() {
@@ -271,7 +248,7 @@ run_client() {
 run_client_confirm_yes() {
   local name="$1"; shift
   # Keep run_timed in the parent shell so PASS/FAIL counters remain authoritative
-  # when STOP_ON_FAIL=0. Feed confirmation through stdin rather than piping the
+  # across independent phases. Feed confirmation through stdin rather than piping the
   # stateful accounting function into a Bash subshell.
   run_timed "$name" "$OUT_DIR/${name}.log" ssh -tt "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "$@" <<< 'y'
 }
@@ -332,7 +309,13 @@ wait_external_ssh() {
 assert_host_identity() {
   local alias="$1" expected="$2" role="$3"
   local got
-  got="$(ssh "${SSH_OPTS[@]}" "$alias" 'hostname' 2>/dev/null || echo unreachable)"
+  if ! got="$(ssh "${SSH_OPTS[@]}" "$alias" 'hostname' 2>"$OUT_DIR/identity-$role.err")"; then
+    note "BLOCKED_MANAGEMENT_PATH: actual identity action failed on $alias"
+    record "identity-$role" SKIP 2 0
+    MATRIX_INSTALL=BLOCKED; MATRIX_ENROLL=BLOCKED; MATRIX_SERVICE=BLOCKED
+    MATRIX_REBOOT=BLOCKED; MATRIX_UNINSTALL=BLOCKED; MATRIX_DNS=BLOCKED
+    return 2
+  fi
   # Windows OpenSSH terminates output with CRLF; a CR must never reach the compare.
   got="${got//$'\r'/}"
   note "$role hostname=$got expected=${expected:-<explicit target only>}"
@@ -418,18 +401,52 @@ write_matrix_row() {
 }
 
 fail_stop() {
-  if [[ "$STOP_ON_FAIL" == "1" ]]; then
-    finish 1
+  if [[ "$PHASE_SCOPED" == 1 ]]; then
+    return 1
   fi
+  finish 1
+}
+
+# Stop only the actual dependent chain, not every independent phase.
+PHASE_SCOPED=0
+run_profile_phase() {
+  local label="$1" field="$2" fn="$3" rc
+  note "PHASE_START=$label"
+  PHASE_SCOPED=1
+  "$fn"; rc=$?
+  PHASE_SCOPED=0
+  if [[ "$rc" -ne 0 ]]; then
+    [[ -z "$field" ]] || printf -v "$field" '%s' FAIL
+    note "PHASE_FAIL=$label rc=$rc"
+    return 1
+  fi
+  note "PHASE_COMPLETE=$label"
+  return 0
+}
+
+cleanup_http_fixture() {
+  if [[ "${HTTP_FIXTURE_STARTED:-0}" == 1 ]]; then
+    # Only the PIDs and native fixture directory created by this scenario.
+    # A failed teardown remains a concrete failure, not a fabricated PASS.
+    run_client fixture-cleanup "set -e; d='$HTTP_FIXTURE_DIR'; for f in \"\$d\"/*.pid; do [ -f \"\$f\" ] || continue; p=\$(cat \"\$f\"); case \"\$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o args= | grep -F -- \"\$d/\" >/dev/null || exit 1; kill \"\$p\"; for i in 1 2 3 4 5; do kill -0 \"\$p\" 2>/dev/null || break; sleep 1; done; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o stat= | grep -q '^Z' || exit 1; fi; fi; done; rm -rf -- \"\$d\"; test ! -e \"\$d\"" || return 1
+    HTTP_FIXTURE_STARTED=0
+  fi
+  return 0
 }
 
 finish() {
   local rc="${1:-0}"
+  cleanup_http_fixture || rc=1
   write_matrix_row
   note "PASSED=$PASSED FAILED=$FAILED SKIPPED=$SKIPPED ABORTED=$ABORTED"
   if [[ "$FAILED" -gt 0 || "$ABORTED" -gt 0 ]]; then
     note "FINAL=FAIL"
     rc=1
+  elif [[ "$MATRIX_INSTALL" == BLOCKED || "$MATRIX_ENROLL" == BLOCKED || "$MATRIX_SERVICE" == BLOCKED || "$MATRIX_REBOOT" == BLOCKED || "$MATRIX_UNINSTALL" == BLOCKED || "$MATRIX_DNS" == BLOCKED ]]; then
+    note "FINAL=BLOCKED"
+    rc=2
+  elif [[ "$rc" -ne 0 ]]; then
+    note "FINAL=FAIL"
   else
     note "FINAL=PASS"
   fi
@@ -462,7 +479,7 @@ create_zero_touch() {
   start="$(date +%s)"
   set +e
   # Public guided Zero-Touch onboarding:
-  #   set enrollment zero-touch → platform → name → note → SSH only → port
+  #   set enrollment zero-touch → platform → name → note → customer proxy (blank = Direct) → SSH only → port
   # Platform: 1=Linux, 3=macOS (same bash installer path).
   case "$PLATFORM_KIND" in
     macos) platform_choice=3 ;;
@@ -470,7 +487,7 @@ create_zero_touch() {
   esac
   # Guided create under sudo use_pty cannot consume a pipe. Deliver answers via
   # FRP_CTL_TEST_INPUT using base64 so remote /bin/sh does not mangle newlines.
-  payload="$(printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '1' '22' | base64)"
+  payload="$(printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '1' '22' | base64)"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -504,8 +521,8 @@ create_zero_touch_windows() {
   local start rc=0 payload
   start="$(date +%s)"
   set +e
-  # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → SSH only → port
-  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '2' '22' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '2' '22' | base64)"
+  # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → SSH only → port
+  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64)"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -601,30 +618,30 @@ verify_qualified_installer_urls() {
 scenario_windows_full() {
   # Minimal Real E2E for Windows client: enroll + published SSH + uninstall.
   # Full Linux service/reboot/backup matrix is not portable to Windows OpenSSH/cmd.
-  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || fail_stop
-  run_client 02-client-before 'powershell.exe -NoProfile -Command "$env:COMPUTERNAME; $PSVersionTable.PSVersion.ToString(); ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"' || fail_stop
+  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || { fail_stop; return 1; }
+  run_client 02-client-before 'powershell.exe -NoProfile -Command "$env:COMPUTERNAME; $PSVersionTable.PSVersion.ToString(); ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"' || { fail_stop; return 1; }
 
-  verify_qualified_installer_urls || fail_stop
+  verify_qualified_installer_urls || { fail_stop; return 1; }
 
   local probe_enc
-  probe_enc="$(python3 "$ROOT/tests/lib/real_e2e_windows_command.py" --encode-file "$ROOT/tests/lib/real_e2e_windows_preinstall_probe.ps1")" || fail_stop
-  run_client 04-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $probe_enc" || fail_stop
+  probe_enc="$(python3 "$ROOT/tests/lib/real_e2e_windows_command.py" --encode-file "$ROOT/tests/lib/real_e2e_windows_preinstall_probe.ps1")" || { fail_stop; return 1; }
+  run_client 04-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $probe_enc" || { fail_stop; return 1; }
   record 03-server-purge SKIP 0 0
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
-  create_zero_touch_windows "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch.enc" 07-zero-touch-create "automated-real-e2e-$PROFILE" || fail_stop
+  create_zero_touch_windows "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch.enc" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   local enc
   enc="$(tr -d '\n\r' <"$OUT_DIR/07-zero-touch.enc")"
-  run_client 08-zero-touch-run "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" || fail_stop
+  run_client 08-zero-touch-run "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
-  discover_client_identity_windows || fail_stop
-  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
-  wait_external_ssh 09b-external-ssh || fail_stop
+  discover_client_identity_windows || { fail_stop; return 1; }
+  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  wait_external_ssh 09b-external-ssh || { fail_stop; return 1; }
   MATRIX_ENROLL=PASS
 
-  run_client 10-client-info "powershell.exe -NoProfile -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' info\"" || fail_stop
-  run_server 11-remote-service-inventory "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services | tee /tmp/windows-e2e-remote-services.txt; grep -qi 'ssh' /tmp/windows-e2e-remote-services.txt; grep -Eq 'ssh.*[0-9]+|[0-9]+.*(HEALTHY|DEGRADED|DISABLED)' /tmp/windows-e2e-remote-services.txt" || fail_stop
+  run_client 10-client-info "powershell.exe -NoProfile -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' info\"" || { fail_stop; return 1; }
+  run_server 11-remote-service-inventory "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services | tee /tmp/windows-e2e-remote-services.txt; grep -qi 'ssh' /tmp/windows-e2e-remote-services.txt; grep -Eq 'ssh.*[0-9]+|[0-9]+.*(HEALTHY|DEGRADED|DISABLED)' /tmp/windows-e2e-remote-services.txt" || { fail_stop; return 1; }
   MATRIX_SERVICE=PASS
   MATRIX_REBOOT=SKIP
   MATRIX_DNS=SKIP
@@ -635,51 +652,53 @@ scenario_windows_full() {
     MATRIX_UNINSTALL=SKIP
     return 0
   fi
-  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' uninstall; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || fail_stop
+  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' uninstall; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
   # Local uninstall preserves server reservations by design; release so matrix fleet
   # DNS does not probe a dead Windows proxy after the profile completes.
-  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || fail_stop
+  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   MATRIX_UNINSTALL=PASS
 }
 
 scenario_macos_full() {
   # Minimal Real E2E for macOS Apple Silicon: bash ZT enroll + SSH/HTTP + uninstall.
   local state_root='/Library/Application Support/drlink'
-  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || fail_stop
-  run_client 02-client-before 'sw_vers; uname -m; sudo -n true; sudo /usr/local/bin/drlink show status 2>/dev/null || true' || fail_stop
+  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || { fail_stop; return 1; }
+  run_client 02-client-before 'sw_vers; uname -m; sudo -n true; sudo /usr/local/bin/drlink show status 2>/dev/null || true' || { fail_stop; return 1; }
 
-  run_local 04-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || fail_stop
-  run_client 04b-client-clean "test ! -d '$state_root' && echo CLEAN" || fail_stop
+  run_local 04-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
+  run_client 04b-client-clean "test ! -d '$state_root' && echo CLEAN" || { fail_stop; return 1; }
   record 03-server-purge SKIP 0 0
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
-  create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || fail_stop
-  run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || fail_stop
+  create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
+  run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
-  discover_client_identity_macos || fail_stop
-  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
-  wait_external_ssh 09b-external-ssh || fail_stop
+  discover_client_identity_macos || { fail_stop; return 1; }
+  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  wait_external_ssh 09b-external-ssh || { fail_stop; return 1; }
   MATRIX_ENROLL=PASS
 
-  run_client 10-client-doctor "sudo /usr/local/bin/drlink system diagnostics" || fail_stop
+  run_client 10-client-doctor "sudo /usr/local/bin/drlink system diagnostics" || { fail_stop; return 1; }
   # Verify current Remote Access policy semantics through the public CLI.
-  run_server 11-remote-policy-probe "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object real-e2e-loopback >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set network-object real-e2e-loopback type ip value 127.0.0.1; sudo /usr/local/bin/drlink test remote-access source real-e2e-loopback destination '$CLIENT_LABEL' service ssh | tee /tmp/real-e2e-remote-policy.txt; grep -q 'Effective Result.*ALLOW' /tmp/real-e2e-remote-policy.txt; sudo /usr/local/bin/drlink unset network-object real-e2e-loopback" || fail_stop
+  run_server 11-remote-policy-probe "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object real-e2e-loopback >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set network-object real-e2e-loopback type ip value 127.0.0.1; sudo /usr/local/bin/drlink test remote-access source real-e2e-loopback destination '$CLIENT_LABEL' service ssh | tee /tmp/real-e2e-remote-policy.txt; grep -q 'Effective Result.*ALLOW' /tmp/real-e2e-remote-policy.txt; sudo /usr/local/bin/drlink unset network-object real-e2e-loopback" || { fail_stop; return 1; }
 
-  run_client 12-http-fixtures 'mkdir -p /tmp/frp-e2e-http && printf "macos-web\n" >/tmp/frp-e2e-http/index.html; nohup python3 -m http.server 18080 --bind 127.0.0.1 -d /tmp/frp-e2e-http >/tmp/frp-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:18080' || fail_stop
-  run_client_confirm_yes 12b-http-cleanup "sudo /usr/local/bin/drlink unset remote-service web >/dev/null 2>&1 || true" || fail_stop
-  run_server 12c-http-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object macos-e2e-http >/dev/null 2>&1 || true" || fail_stop
-  run_server 13-http-object-create "sudo /usr/local/bin/drlink set service-object macos-e2e-http type tcp port 18080" || fail_stop
-  run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || fail_stop
-  run_client 13c-http-add "sudo /usr/local/bin/drlink set remote-service web destination this-host service macos-e2e-http enabled && sudo /usr/local/bin/drlink show remote-service web" || fail_stop
+  HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
+  run_client 12-http-fixtures "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/web\"; printf 'macos-web\n' >\"\$d/web/index.html\"; nohup python3 -m http.server 18080 --bind 127.0.0.1 -d \"\$d/web\" >\"\$d/http.log\" 2>&1 </dev/null & echo \$! >\"\$d/http.pid\"; sleep 1; curl -fsS http://127.0.0.1:18080" || { fail_stop; return 1; }
+  run_client_confirm_yes 12b-http-cleanup "sudo /usr/local/bin/drlink unset remote-service web >/dev/null 2>&1 || true" || { fail_stop; return 1; }
+  run_server 12c-http-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object macos-e2e-http >/dev/null 2>&1 || true" || { fail_stop; return 1; }
+  run_server 13-http-object-create "sudo /usr/local/bin/drlink set service-object macos-e2e-http type tcp port 18080" || { fail_stop; return 1; }
+  run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || { fail_stop; return 1; }
+  run_client 13c-http-add "sudo /usr/local/bin/drlink set remote-service web destination this-host service macos-e2e-http enabled && sudo /usr/local/bin/drlink show remote-service web" || { fail_stop; return 1; }
   local http_port
   http_port="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" \
     "sudo /usr/local/bin/drlink show remote-service web | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-  [[ -n "$http_port" ]] || fail_stop
+  [[ -n "$http_port" ]] || { fail_stop; return 1; }
   note "HTTP_PUBLIC_PORT=$http_port"
-  run_server 14-http-external "curl -fsS 'http://127.0.0.1:$http_port' | grep -q macos-web" || fail_stop
-  run_client_confirm_yes 14b-http-delete "sudo /usr/local/bin/drlink unset remote-service web" || fail_stop
-  run_server 14c-http-object-delete "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object macos-e2e-http" || fail_stop
+  run_server 14-http-external "curl -fsS 'http://127.0.0.1:$http_port' | grep -q macos-web" || { fail_stop; return 1; }
+  run_client_confirm_yes 14b-http-delete "sudo /usr/local/bin/drlink unset remote-service web" || { fail_stop; return 1; }
+  run_server 14c-http-object-delete "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object macos-e2e-http" || { fail_stop; return 1; }
+  cleanup_http_fixture || { fail_stop; return 1; }
   MATRIX_SERVICE=PASS
   MATRIX_REBOOT=SKIP
   MATRIX_DNS=SKIP
@@ -690,9 +709,9 @@ scenario_macos_full() {
     MATRIX_UNINSTALL=SKIP
     return 0
   fi
-  run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || fail_stop
-  run_client 52b-client-gone "test ! -d '$state_root' && echo LOCAL_GONE" || fail_stop
-  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || fail_stop
+  run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
+  run_client 52b-client-gone "test ! -d '$state_root' && echo LOCAL_GONE" || { fail_stop; return 1; }
+  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   MATRIX_UNINSTALL=PASS
 }
 
@@ -715,51 +734,50 @@ scenario_dns_checks() {
     record dns-skipped SKIP 0 0
     return 0
   fi
-  run_server dns-01-doctor-hostname "sudo /usr/local/bin/drlink system diagnostics | tee /tmp/frp-dns-doctor.txt; grep -E 'public_hostname_dn' /tmp/frp-dns-doctor.txt | grep -E 'PASS|WARN'" || fail_stop
-  run_server dns-02-status "sudo /usr/local/bin/drlink show status | tee /tmp/frp-dns-status.txt; getent hosts '$PUBLIC_HOSTNAME' | tee /tmp/frp-dns-resolve.txt; grep -F '$SERVER_IP' /tmp/frp-dns-resolve.txt" || fail_stop
+  run_server dns-01-doctor-hostname "sudo /usr/local/bin/drlink system diagnostics | tee /tmp/frp-dns-doctor.txt; grep -E 'public_hostname_dn' /tmp/frp-dns-doctor.txt | grep -E 'PASS|WARN'" || { fail_stop; return 1; }
+  run_server dns-02-status "sudo /usr/local/bin/drlink show status | tee /tmp/frp-dns-status.txt; getent hosts '$PUBLIC_HOSTNAME' | tee /tmp/frp-dns-resolve.txt; grep -F '$SERVER_IP' /tmp/frp-dns-resolve.txt" || { fail_stop; return 1; }
   run_client dns-03-access-info "sudo /usr/local/bin/drlink show remote-services; echo ====; sudo python3 - <<'PY'
 from pathlib import Path
 text = Path('/etc/frp/access-info.txt').read_text(encoding='utf-8', errors='replace')
 print(text)
 assert '$PUBLIC_HOSTNAME' in text, text
 print('ACCESS_INFO_HOSTNAME_OK')
-PY" || fail_stop
-  wait_external_ssh dns-04-external-via-hostname "$EXT_TRIES" "$EXT_DELAY" "$PUBLIC_HOSTNAME" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || fail_stop
+PY" || { fail_stop; return 1; }
+  wait_external_ssh dns-04-external-via-hostname "$EXT_TRIES" "$EXT_DELAY" "$PUBLIC_HOSTNAME" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || { fail_stop; return 1; }
   # IP fallback must still work while hostname configured (additive alias).
-  wait_external_ssh dns-06-external-via-ip "$EXT_TRIES" "$EXT_DELAY" "$SERVER_IP" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || fail_stop
+  wait_external_ssh dns-06-external-via-ip "$EXT_TRIES" "$EXT_DELAY" "$SERVER_IP" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || { fail_stop; return 1; }
   MATRIX_DNS=PASS
 }
 
 scenario_install() {
-  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || fail_stop
-  run_client 02-client-before "hostname; cat /etc/os-release 2>/dev/null || true; uname -a; getenforce 2>/dev/null || true; sudo systemctl --no-pager --full status drlink-client 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || fail_stop
+  run_server 01-server-before "hostname; cat /etc/os-release; uname -a; sudo systemctl --no-pager --full status drlink-server 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || { fail_stop; return 1; }
+  run_client 02-client-before "hostname; cat /etc/os-release 2>/dev/null || true; uname -a; getenforce 2>/dev/null || true; sudo systemctl --no-pager --full status drlink-client 2>/dev/null || true; sudo /usr/local/bin/drlink show status 2>/dev/null || true" || { fail_stop; return 1; }
 
   if [[ "$SKIP_SERVER_PURGE" != "1" ]]; then
-    run_local 03-server-purge bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo bash -s -- --purge --yes' < '$ROOT/dist/uninstall-server.sh'" || fail_stop
+    run_local 03-server-purge bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo bash -s -- --purge --yes' < '$ROOT/dist/uninstall-server.sh'" || { fail_stop; return 1; }
   else
     record 03-server-purge SKIP 0 0
   fi
-  run_local 04-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || fail_stop
+  run_local 04-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
 
   if [[ "$SKIP_SERVER_INSTALL" != "1" ]]; then
     local env_prefix
     env_prefix="$(server_install_env)"
-    run_local 05-server-install bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo env $env_prefix bash -s --' < '$ROOT/dist/bootstrap-server.sh'" || fail_stop
-    MATRIX_INSTALL=PASS
+    run_local 05-server-install bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo env $env_prefix bash -s --' < '$ROOT/dist/bootstrap-server.sh'" || { fail_stop; return 1; }
   else
     record 05-server-install SKIP 0 0
-    MATRIX_INSTALL=PASS
   fi
-  run_server 06-server-doctor "sudo /usr/local/bin/drlink show status; echo ====; sudo /usr/local/bin/drlink system diagnostics" || fail_stop
+  run_server 06-server-doctor "sudo /usr/local/bin/drlink show status; echo ====; sudo /usr/local/bin/drlink system diagnostics" || { fail_stop; return 1; }
 
-  verify_qualified_installer_urls || fail_stop
+  verify_qualified_installer_urls || { fail_stop; return 1; }
+  MATRIX_INSTALL=PASS
 
-  create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || fail_stop
-  run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || fail_stop
+  create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
+  run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
-  discover_client_identity || fail_stop
-  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
-  wait_external_ssh 09b-external-ssh || fail_stop
+  discover_client_identity || { fail_stop; return 1; }
+  run_server 09-server-enrollment "sudo /usr/local/bin/drlink show managed-hosts; echo ====; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  wait_external_ssh 09b-external-ssh || { fail_stop; return 1; }
   MATRIX_ENROLL=PASS
 }
 
@@ -767,43 +785,45 @@ scenario_services() {
   local service_object="real-e2e-http"
   local remote_service="web"
 
-  run_client 10-http-fixtures "rm -rf /tmp/frp-e2e-http-a /tmp/frp-e2e-http-b; mkdir -p /tmp/frp-e2e-http-a /tmp/frp-e2e-http-b; printf 'web-a\\n' >/tmp/frp-e2e-http-a/index.html; printf 'web-b\\n' >/tmp/frp-e2e-http-b/index.html; nohup python3 -m http.server 18080 --bind 127.0.0.1 -d /tmp/frp-e2e-http-a >/tmp/frp-http-a.log 2>&1 </dev/null & nohup python3 -m http.server 18081 --bind 127.0.0.1 -d /tmp/frp-e2e-http-b >/tmp/frp-http-b.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:18080; echo ====; curl -fsS http://127.0.0.1:18081" || fail_stop
+  HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
+  run_client 10-http-fixtures "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/a\" \"\$d/b\"; printf 'web-a\n' >\"\$d/a/index.html\"; printf 'web-b\n' >\"\$d/b/index.html\"; nohup python3 -m http.server 18080 --bind 127.0.0.1 -d \"\$d/a\" >\"\$d/a.log\" 2>&1 </dev/null & echo \$! >\"\$d/a.pid\"; nohup python3 -m http.server 18081 --bind 127.0.0.1 -d \"\$d/b\" >\"\$d/b.log\" 2>&1 </dev/null & echo \$! >\"\$d/b.pid\"; sleep 1; curl -fsS http://127.0.0.1:18080; echo ====; curl -fsS http://127.0.0.1:18081" || { fail_stop; return 1; }
 
   # Canonical v2.4 model: the Server owns the Service Object definition and
   # the Agent owns the Remote Service that binds it to this-host.
-  run_client_confirm_yes 10b-http-cleanup "sudo /usr/local/bin/drlink unset remote-service '$remote_service' >/dev/null 2>&1 || true" || fail_stop
-  run_server 10c-http-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object '$service_object' >/dev/null 2>&1 || true" || fail_stop
-  run_server 11-http-object-create "sudo /usr/local/bin/drlink set service-object '$service_object' type tcp port 18080 && sudo /usr/local/bin/drlink show service-object '$service_object'" || fail_stop
-  run_client 11b-http-sync "sudo /usr/local/bin/drlink system synchronize" || fail_stop
-  run_client 11c-http-add "sudo /usr/local/bin/drlink set remote-service '$remote_service' destination this-host service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || fail_stop
+  run_client_confirm_yes 10b-http-cleanup "sudo /usr/local/bin/drlink unset remote-service '$remote_service' >/dev/null 2>&1 || true" || { fail_stop; return 1; }
+  run_server 10c-http-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object '$service_object' >/dev/null 2>&1 || true" || { fail_stop; return 1; }
+  run_server 11-http-object-create "sudo /usr/local/bin/drlink set service-object '$service_object' type tcp port 18080 && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
+  run_client 11b-http-sync "sudo /usr/local/bin/drlink system synchronize" || { fail_stop; return 1; }
+  run_client 11c-http-add "sudo /usr/local/bin/drlink set remote-service '$remote_service' destination this-host service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
 
   local http_port
   http_port="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS"     "sudo /usr/local/bin/drlink show remote-service '$remote_service' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-  [[ -n "$http_port" ]] || fail_stop
+  [[ -n "$http_port" ]] || { fail_stop; return 1; }
   note "HTTP_PUBLIC_PORT=$http_port"
 
-  run_server 12-http-external "curl -fsS 'http://127.0.0.1:$http_port'" || fail_stop
+  run_server 12-http-external "curl -fsS 'http://127.0.0.1:$http_port'" || { fail_stop; return 1; }
 
   # Edit the referenced Service Object, synchronize catalog, and re-apply the
   # same Remote Service. Endpoint allocation must stay coherent.
-  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 && sudo /usr/local/bin/drlink show service-object '$service_object'" || fail_stop
-  run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || fail_stop
-  run_client 13c-http-edit "sudo /usr/local/bin/drlink set remote-service '$remote_service' service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || fail_stop
-  run_server 14-http-external-edited "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || fail_stop
+  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
+  run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || { fail_stop; return 1; }
+  run_client 13c-http-edit "sudo /usr/local/bin/drlink set remote-service '$remote_service' service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
+  run_server 14-http-external-edited "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || { fail_stop; return 1; }
 
-  run_client 15-http-disable "sudo /usr/local/bin/drlink set remote-service '$remote_service' disabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || fail_stop
-  run_server 16-http-disabled "! curl -fsS --max-time 5 'http://127.0.0.1:$http_port'" || fail_stop
+  run_client 15-http-disable "sudo /usr/local/bin/drlink set remote-service '$remote_service' disabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
+  run_server 16-http-disabled "! curl -fsS --max-time 5 'http://127.0.0.1:$http_port'" || { fail_stop; return 1; }
 
-  run_client 17-http-enable "sudo /usr/local/bin/drlink set remote-service '$remote_service' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || fail_stop
-  run_server 18-http-reenabled "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || fail_stop
+  run_client 17-http-enable "sudo /usr/local/bin/drlink set remote-service '$remote_service' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
+  run_server 18-http-reenabled "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || { fail_stop; return 1; }
 
-  run_client_confirm_yes 19-http-delete "sudo /usr/local/bin/drlink unset remote-service '$remote_service' && sudo /usr/local/bin/drlink show remote-services" || fail_stop
-  run_server 20-http-released "! curl -fsS --max-time 5 'http://127.0.0.1:$http_port'" || fail_stop
-  run_server 21-server-remote-services "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services | tee /tmp/real-e2e-remote-services.txt; ! grep -q '$remote_service' /tmp/real-e2e-remote-services.txt" || fail_stop
-  run_server 22-http-object-delete "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object '$service_object'" || fail_stop
-  run_client 23-client-show-services "sudo /usr/local/bin/drlink show remote-services" || fail_stop
+  run_client_confirm_yes 19-http-delete "sudo /usr/local/bin/drlink unset remote-service '$remote_service' && sudo /usr/local/bin/drlink show remote-services" || { fail_stop; return 1; }
+  run_server 20-http-released "! curl -fsS --max-time 5 'http://127.0.0.1:$http_port'" || { fail_stop; return 1; }
+  run_server 21-server-remote-services "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services | tee /tmp/real-e2e-remote-services.txt; ! grep -q '$remote_service' /tmp/real-e2e-remote-services.txt" || { fail_stop; return 1; }
+  run_server 22-http-object-delete "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object '$service_object'" || { fail_stop; return 1; }
+  run_client 23-client-show-services "sudo /usr/local/bin/drlink show remote-services" || { fail_stop; return 1; }
 
-  wait_external_ssh 24b-ssh-unaffected || fail_stop
+  wait_external_ssh 24b-ssh-unaffected || { fail_stop; return 1; }
+  cleanup_http_fixture || { fail_stop; return 1; }
   MATRIX_SERVICE=PASS
 }
 
@@ -811,15 +831,15 @@ scenario_reboots() {
   local i
   for i in $(seq 1 "$CLIENT_REBOOT_REPEAT"); do
     run_local "30-client-reboot-$i" bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo reboot' || true"
-    wait_host "$CLIENT_ALIAS" "31-client-reconnect-$i" || fail_stop
-    wait_external_ssh "32-client-reboot-ssh-$i" || fail_stop
-    run_client "33-client-id-after-reboot-$i" "sudo python3 -c \"import json; d=json.load(open('/etc/frp/client-state.json')); print(d.get('machine_id')); print(list((d.get('services') or {}).keys()))\"" || fail_stop
+    wait_host "$CLIENT_ALIAS" "31-client-reconnect-$i" || { fail_stop; return 1; }
+    wait_external_ssh "32-client-reboot-ssh-$i" || { fail_stop; return 1; }
+    run_client "33-client-id-after-reboot-$i" "sudo python3 -c \"import json; d=json.load(open('/etc/frp/client-state.json')); print(d.get('machine_id')); print(list((d.get('services') or {}).keys()))\"" || { fail_stop; return 1; }
   done
   for i in $(seq 1 "$SERVER_REBOOT_REPEAT"); do
     run_local "34-server-reboot-$i" bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo reboot' || true"
-    wait_host "$SERVER_ALIAS" "35-server-reconnect-$i" || fail_stop
-    wait_external_ssh "36-server-reboot-ssh-$i" || fail_stop
-    run_server "37-server-registry-after-reboot-$i" "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics" || fail_stop
+    wait_host "$SERVER_ALIAS" "35-server-reconnect-$i" || { fail_stop; return 1; }
+    wait_external_ssh "36-server-reboot-ssh-$i" || { fail_stop; return 1; }
+    run_server "37-server-registry-after-reboot-$i" "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics" || { fail_stop; return 1; }
   done
   MATRIX_REBOOT=PASS
 }
@@ -828,32 +848,32 @@ scenario_backup_repeat() {
   local i
   local marker="real-e2e-restore-marker"
   for i in $(seq 1 "$BACKUP_REPEAT"); do
-    run_server "39-backup-clean-$i" "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object '$marker' >/dev/null 2>&1 || true" || fail_stop
-    run_server "40-backup-$i" "sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || fail_stop
+    run_server "39-backup-clean-$i" "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object '$marker' >/dev/null 2>&1 || true" || { fail_stop; return 1; }
+    run_server "40-backup-$i" "sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
 
     # Mutate canonical v2.4 control-plane state after the backup. A successful
     # restore must remove this post-backup marker while preserving the Managed Host.
-    run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || fail_stop
-    run_local "42-restore-$i" bash -lc "cat '$ROOT/tools/frp-restore' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'; cat '$ROOT/tools/frp-backup' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'; ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo python3 /tmp/frp-restore /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz'" || fail_stop
-    run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || fail_stop
-    wait_external_ssh "44-restore-ssh-$i" || fail_stop
+    run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || { fail_stop; return 1; }
+    run_local "42-restore-$i" bash -lc "cat '$ROOT/tools/frp-restore' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'; cat '$ROOT/tools/frp-backup' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'; ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo python3 /tmp/frp-restore /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz'" || { fail_stop; return 1; }
+    run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
+    wait_external_ssh "44-restore-ssh-$i" || { fail_stop; return 1; }
   done
 }
 
 scenario_uninstall_reinstall() {
-  run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
-  run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || fail_stop
-  run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || fail_stop
-  run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || fail_stop
-  run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
+  run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
+  run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
+  run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
+  run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
 
-  create_zero_touch "$OUT_DIR/55-zero-touch-create.log" "$OUT_DIR/55-zero-touch-command.sh" 55-zero-touch-create "uninstall-reinstall-$PROFILE" || fail_stop
-  run_local 56-reinstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/55-zero-touch-command.sh'" || fail_stop
+  create_zero_touch "$OUT_DIR/55-zero-touch-create.log" "$OUT_DIR/55-zero-touch-command.sh" 55-zero-touch-create "uninstall-reinstall-$PROFILE" || { fail_stop; return 1; }
+  run_local 56-reinstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/55-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/56-reinstall.log"
-  discover_client_identity || fail_stop
-  run_client 57-post-reinstall "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || fail_stop
-  run_server 58-post-reinstall-server "sudo /usr/local/bin/drlink show managed-hosts; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
-  wait_external_ssh 59-reinstall-ssh || fail_stop
+  discover_client_identity || { fail_stop; return 1; }
+  run_client 57-post-reinstall "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
+  run_server 58-post-reinstall-server "sudo /usr/local/bin/drlink show managed-hosts; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  wait_external_ssh 59-reinstall-ssh || { fail_stop; return 1; }
   MATRIX_UNINSTALL=PASS
 }
 
@@ -873,22 +893,23 @@ scenario_dns_only() {
     discover_client_identity || { scenario_install; }
   fi
   # Ensure hostname configured (install may have set it; also exercise runtime set).
-  run_server dns-set "sudo /usr/local/bin/drlink set server public-hostname '$PUBLIC_HOSTNAME'" || fail_stop
+  run_server dns-set "sudo /usr/local/bin/drlink set server public-hostname '$PUBLIC_HOSTNAME'" || { fail_stop; return 1; }
   ACCESS_HOST="$PUBLIC_HOSTNAME"
   scenario_dns_checks
   # Configuration change to a second hostname that also resolves (sslip alternate form not required).
-  run_server dns-change-unset "printf 'y\n' | sudo /usr/local/bin/drlink unset server public-hostname" || fail_stop
+  run_server dns-change-unset "printf 'y\n' | sudo /usr/local/bin/drlink unset server public-hostname" || { fail_stop; return 1; }
   ACCESS_HOST="$SERVER_IP"
-  wait_external_ssh dns-ip-fallback "$EXT_TRIES" "$EXT_DELAY" "$SERVER_IP" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || fail_stop
-  run_server dns-change-reset "sudo /usr/local/bin/drlink set server public-hostname '$PUBLIC_HOSTNAME'" || fail_stop
+  wait_external_ssh dns-ip-fallback "$EXT_TRIES" "$EXT_DELAY" "$SERVER_IP" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || { fail_stop; return 1; }
+  run_server dns-change-reset "sudo /usr/local/bin/drlink set server public-hostname '$PUBLIC_HOSTNAME'" || { fail_stop; return 1; }
   ACCESS_HOST="$PUBLIC_HOSTNAME"
-  wait_external_ssh dns-after-reset "$EXT_TRIES" "$EXT_DELAY" "$PUBLIC_HOSTNAME" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || fail_stop
-  run_server dns-ports-unchanged "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || fail_stop
+  wait_external_ssh dns-after-reset "$EXT_TRIES" "$EXT_DELAY" "$PUBLIC_HOSTNAME" "$SSH_PUBLIC_PORT" "$TUNNEL_SSH_USER" || { fail_stop; return 1; }
+  run_server dns-ports-unchanged "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   MATRIX_DNS=PASS
 }
 
 main() {
   apply_profile
+  [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "invalid RUN_ID" >&2; exit 2; }
   note "RUN_ID=$RUN_ID"
   note "PROFILE=$PROFILE"
   note "PLATFORM_KIND=$PLATFORM_KIND"
@@ -897,7 +918,7 @@ main() {
   note "PUBLIC_HOSTNAME=${PUBLIC_HOSTNAME:-<unset>}"
   note "CLIENT_ALIAS=$CLIENT_ALIAS"
   note "TUNNEL_SSH_USER=$TUNNEL_SSH_USER"
-  note "STOP_ON_FAIL=$STOP_ON_FAIL"
+  note "FAILURE_SCOPE=DEPENDENT_PHASE"
   note "OVERALL_TIMEOUT=$OVERALL_TIMEOUT"
   note "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -907,33 +928,8 @@ main() {
     finish 2
   fi
 
-  if [[ "$PLATFORM_KIND" == "macos" ]]; then
-    if ! ssh "${SSH_OPTS[@]}" -o ConnectTimeout=8 "$CLIENT_ALIAS" 'echo ok' >/dev/null 2>&1; then
-      note "ENVIRONMENT_BLOCKER: macOS SSH management path unreachable"
-      record macos-ssh-unreachable SKIP 0 0
-      MATRIX_INSTALL=BLOCKED
-      MATRIX_ENROLL=BLOCKED
-      MATRIX_SERVICE=BLOCKED
-      MATRIX_REBOOT=BLOCKED
-      MATRIX_UNINSTALL=BLOCKED
-      MATRIX_DNS=BLOCKED
-      finish 0
-    fi
-  fi
-  if [[ "$PLATFORM_KIND" == "windows" ]]; then
-    if ! ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "$CLIENT_ALIAS" 'echo ok' >/dev/null 2>&1; then
-      note "ENVIRONMENT_BLOCKER: Windows SSH management path unreachable (port 22 timed out; RDP 3389 open)"
-      record windows-ssh-unreachable SKIP 0 0
-      MATRIX_INSTALL=BLOCKED
-      MATRIX_ENROLL=BLOCKED
-      MATRIX_SERVICE=BLOCKED
-      MATRIX_REBOOT=BLOCKED
-      MATRIX_UNINSTALL=BLOCKED
-      MATRIX_DNS=BLOCKED
-      finish 0
-    fi
-  fi
-
+  # First actual scenario action observes the assigned identity. A transport
+  # failure is scoped to that host, never a separate lab-wide preflight.
   assert_host_identity "$SERVER_ALIAS" "$EXPECTED_SERVER_HOST" server || finish 2
   assert_host_identity "$CLIENT_ALIAS" "$EXPECTED_CLIENT_HOST" client || finish 2
 
@@ -967,13 +963,33 @@ main() {
 
   case "$SCENARIO" in
     full)
-      scenario_install
-      scenario_services
-      scenario_dns_checks
-      scenario_reboots
-      scenario_backup_repeat
-      scenario_uninstall_reinstall
-      scenario_groups_probe
+      local profile_failed=0
+      if ! run_profile_phase install "" scenario_install; then
+        if [[ "$MATRIX_INSTALL" == PASS ]]; then
+          MATRIX_ENROLL=FAIL
+          scenario_groups_probe || true
+        else
+          MATRIX_INSTALL=FAIL
+        fi
+        finish 1
+      fi
+      if ! run_profile_phase services MATRIX_SERVICE scenario_services; then
+        profile_failed=1
+        cleanup_http_fixture || finish 1
+      fi
+      # DNS and reboot are independent of a failed HTTP assertion.
+      run_profile_phase dns MATRIX_DNS scenario_dns_checks || profile_failed=1
+      if ! run_profile_phase reboot MATRIX_REBOOT scenario_reboots; then
+        profile_failed=1
+        note "DEPENDENT_BACKUP_REINSTALL=NOT_RUN reason=reboot-recovery"
+      elif ! run_profile_phase backup "" scenario_backup_repeat; then
+        profile_failed=1
+        note "DEPENDENT_REINSTALL=NOT_RUN reason=shared-restore-failure"
+      else
+        run_profile_phase uninstall MATRIX_UNINSTALL scenario_uninstall_reinstall || profile_failed=1
+      fi
+      scenario_groups_probe || profile_failed=1
+      finish "$profile_failed"
       ;;
     install) scenario_install; scenario_dns_checks ;;
     services) discover_client_identity || fail_stop; scenario_services ;;
@@ -1016,7 +1032,7 @@ export ROOT SERVER_ALIAS CLIENT_ALIAS SERVER_IP SSH_USER SSH_KEY TUNNEL_SSH_USER
 export EXPECTED_SERVER_HOST EXPECTED_CLIENT_HOST FORBIDDEN_HOST CLIENT_LABEL PLATFORM_KIND
 export EXCLUDED_SERVER_IP EXCLUDED_SERVER_HOST
 export PUBLIC_HOSTNAME ACCESS_HOST
-export RUN_ID OUT_DIR HEAD_SHA SCENARIO STOP_ON_FAIL STEP_TIMEOUT
+export RUN_ID OUT_DIR HEAD_SHA SCENARIO STEP_TIMEOUT
 export REBOOT_TRIES REBOOT_DELAY EXT_TRIES EXT_DELAY
 export BACKUP_REPEAT CLIENT_REBOOT_REPEAT SERVER_REBOOT_REPEAT OVERALL_TIMEOUT
 exec timeout "$OVERALL_TIMEOUT" bash "$0" "$@"

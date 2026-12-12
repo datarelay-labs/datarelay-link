@@ -3,6 +3,7 @@
 # Default mode never exits non-zero for missing binaries, config, or upstream lookup failures.
 # --check exits non-zero when the server is not ready for registry schema v2.
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 CHECK_ONLY=0
 if [[ "${1:-}" == "--check" ]]; then

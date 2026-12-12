@@ -21,6 +21,7 @@ path.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -39,6 +40,15 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+import drlink_agent_proxy as AGENT_PROXY
+try:  # Server-only: Agent payloads carry no Egress engine or grant store.
+    import drlink_install_grant as INSTALL_GRANT
+except Exception:  # pragma: no cover - exercised by the Agent payload test
+    INSTALL_GRANT = None
+try:
+    import frp_egress_control as EGRESS_CONTROL
+except Exception:  # pragma: no cover - exercised by the Agent payload test
+    EGRESS_CONTROL = None
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
 
@@ -541,6 +551,10 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_AI_JOB_CLAIM, parsed
     if method_u == "POST" and parsed == "/v1/ai-jobs/complete":
         return MGMT.MGMT_OP_AI_JOB_COMPLETE, parsed
+    if method_u == "POST" and parsed == "/v1/install-grant":
+        return MGMT.MGMT_OP_INSTALL_GRANT_OPEN, parsed
+    if method_u == "POST" and parsed == "/v1/install-grant/close":
+        return MGMT.MGMT_OP_INSTALL_GRANT_CLOSE, parsed
     return None
 
 
@@ -647,7 +661,16 @@ def _request_json(
     )
     ctx = _tls_context(url, root)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        # AP-1: this Agent's saved customer proxy (if any) carries the call;
+        # a failing proxy is an error, never a silent direct connection.
+        customer_proxy = AGENT_PROXY.load_proxy(root)
+    except AGENT_PROXY.ProxyConfigError as exc:
+        raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+    try:
+        # build_opener(None, ctx) is a pinned direct connection: environment
+        # proxy variables are never consulted, matching "not set (Direct)".
+        opened = AGENT_PROXY.build_opener(customer_proxy, ctx).open(req, timeout=timeout)
+        with opened as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -657,14 +680,22 @@ def _request_json(
             detail = str(exc)
         code = int(exc.code)
         parsed_error = ""
+        parsed_error_class = ""
         try:
             payload = json.loads(detail)
             if isinstance(payload, dict):
                 parsed_error = str(payload.get("error") or "")
+                parsed_error_class = str(payload.get("error_class") or "")
         except Exception:
             parsed_error = ""
+            parsed_error_class = ""
         if code in (401, 403):
             _raise_http_auth_error(code, parsed_error or detail)
+        if code == 503 and parsed_error_class == "SERVER_BUSY":
+            raise MgmtUnavailableError(
+                "ERROR:\nDRLink Server management is temporarily busy.\n\n"
+                "Retry the operation shortly. No changes were applied."
+            ) from exc
         if method.upper() == "GET" and code in (502, 503, 504):
             raise MgmtUnavailableError(
                 "ERROR:\nDRLink Server management is temporarily unavailable (%s).\n\n"
@@ -830,6 +861,83 @@ def report_agent_lifecycle_on_server(
     return _request_json(
         "POST", base + "/v1/agent-lifecycle", {"state": lifecycle}, root=root
     )
+
+
+INSTALL_GRANT_NO_URL = (
+    "ERROR:\nNo Server management URL is configured for an installation grant.\n\n"
+    "No changes were applied."
+)
+
+
+def open_install_grant_on_server(
+    *, root: Optional[str] = None, repositories, lifetime_sec: Optional[int] = None
+) -> dict:
+    """Open a scoped, expiring installation grant for this Agent's downloads.
+
+    The grant is authorized by the existing signed management channel and is
+    served by the Server's existing Controlled Egress listener; the Agent never
+    receives a general-purpose proxy and never falls back to a direct route.
+    """
+    repos = [str(item).strip() for item in (repositories or []) if str(item).strip()]
+    if not repos:
+        raise MgmtSyncError(
+            "At least one repository host:port is required for an installation grant"
+        )
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+    body: dict = {"repositories": repos}
+    if lifetime_sec is not None:
+        try:
+            body["lifetime_sec"] = int(lifetime_sec)
+        except (TypeError, ValueError):
+            raise MgmtSyncError("Installation grant lifetime must be a whole number of seconds") from None
+    grant = _request_json("POST", base + "/v1/install-grant", body, root=root)
+    if not isinstance(grant, dict):
+        raise MgmtSyncError("The Server did not return an installation grant")
+    proxy = grant.get("proxy") if isinstance(grant.get("proxy"), dict) else {}
+    host = str(proxy.get("host") or "").strip()
+    try:
+        port = int(proxy.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or port < 1 or port > 65535:
+        raise MgmtSyncError(
+            "The installation grant carries no usable Server download endpoint"
+        )
+    resolved = dict(grant)
+    resolved["proxy_url"] = "http://%s:%d" % (host, port)
+    return resolved
+
+
+def close_install_grant_on_server(*, root: Optional[str] = None, grant_id) -> dict:
+    """Close one of this Agent's installation grants as soon as installing ends."""
+    identifier = str(grant_id or "").strip()
+    if not identifier:
+        raise MgmtSyncError("An installation grant id is required to close a grant")
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+    return _request_json(
+        "POST", base + "/v1/install-grant/close", {"grant_id": identifier}, root=root
+    )
+
+
+def installer_proxy_env(grant) -> dict:
+    """Environment for installer-owned download processes only (no OS setting)."""
+    url = str((grant or {}).get("proxy_url") or "").strip()
+    if not url:
+        raise MgmtSyncError("The installation grant carries no download endpoint")
+    parsed = urlparse(url)
+    if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
+        raise MgmtSyncError("The installation grant endpoint must be http://host:port")
+    if parsed.username or parsed.password:
+        raise MgmtSyncError(
+            "Installation grant endpoints never carry credentials in the URL"
+        )
+    endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
+    return {name: endpoint for name in
+            ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
 
 
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
@@ -2229,6 +2337,125 @@ def stop_mgmt_server(server) -> None:
         pass
 
 
+def _require_install_grant_support():
+    if INSTALL_GRANT is None or EGRESS_CONTROL is None:
+        raise MgmtSyncError(
+            "This Server does not provide installation grants. No changes were applied."
+        )
+
+
+def _install_grant_cfg(auth):
+    allocator = getattr(auth, "allocator", None)
+    cfg = getattr(allocator, "cfg", None)
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _install_grant_proxy_endpoint(cfg: dict) -> dict:
+    """The existing Egress listener the installer must use; no new listener."""
+    _addr, port = EGRESS_CONTROL.listen_bind(cfg)
+    host = ""
+    base = str((cfg or {}).get("allocator_public_url") or "").strip()
+    if base:
+        host = urlparse(base).hostname or ""
+    if not host:
+        host = str((cfg or {}).get("public_hostname") or "").strip()
+    return {"host": host, "port": int(port)}
+
+
+def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dict:
+    """Open a time-limited installation grant bound to this Agent identity.
+
+    The grant lives in the canonical Internet Access policy the Egress gateway
+    enforces, scoped to the observed source and the exact repository endpoints.
+    """
+    _require_install_grant_support()
+    cfg = _install_grant_cfg(auth)
+    store = INSTALL_GRANT.store_path_for(plane)
+    try:
+        INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+        grant = INSTALL_GRANT.open_grant(
+            holder_kind="agent",
+            holder_id=str(auth.machine_id),
+            source_ip=str(peer_host or ""),
+            repositories=data.get("repositories"),
+            lifetime_sec=data.get("lifetime_sec"),
+            plane=plane,
+            store_path=store,
+        )
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    return {
+        "grant_id": grant["id"],
+        "expires_at": int(grant["expires_at"]),
+        "lifetime_sec": int(grant["lifetime_sec"]),
+        "repositories": list(grant["repositories"]),
+        "proxy": _install_grant_proxy_endpoint(cfg),
+    }
+
+
+def server_close_install_grant(plane, auth, data: dict) -> dict:
+    """Close one of this Agent's own grants; another holder's grant is untouched."""
+    _require_install_grant_support()
+    store = INSTALL_GRANT.store_path_for(plane)
+    grant_id = str((data or {}).get("grant_id") or "").strip()
+    try:
+        record = INSTALL_GRANT.active_grant(grant_id, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    if record is None:
+        return {"grant_id": grant_id, "closed": False}
+    holder = record.get("holder") or {}
+    expected = hashlib.sha256(str(auth.machine_id).encode("utf-8")).hexdigest()
+    if holder.get("kind") != "agent" or holder.get("id_sha256") != expected:
+        return {"grant_id": grant_id, "closed": False}
+    try:
+        closed = INSTALL_GRANT.close_grant(grant_id, plane=plane, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    return {"grant_id": grant_id, "closed": bool(closed)}
+
+
+_INSTALL_GRANT_PURGE = {"at": 0.0}
+_INSTALL_GRANT_PURGE_INTERVAL_SEC = 15.0
+
+
+def _purge_expired_install_grants(plane) -> None:
+    """Remove the leftovers of expired installation grants; at most every 15 s.
+
+    This is housekeeping only. A grant rule carries its own expiry and the
+    gateway stops honouring it at that instant (see
+    drlink_control_plane.install_grant_rule_is_live). The 15 s interval is a
+    cleanup throttle, not a period in which an expired grant still allows new
+    or existing connections. It runs after a management request is
+    authenticated, and a failure never affects that request.
+    """
+    if INSTALL_GRANT is None:
+        return
+    now = time.monotonic()
+    if now - _INSTALL_GRANT_PURGE["at"] < _INSTALL_GRANT_PURGE_INTERVAL_SEC:
+        return
+    _INSTALL_GRANT_PURGE["at"] = now
+    try:
+        store = INSTALL_GRANT.store_path_for(plane)
+        if store.is_file():
+            INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+    except Exception:  # pragma: no cover - grants must never break management
+        pass
+
+
 def handle_allocator_http(
     plane,
     method: str,
@@ -2236,6 +2463,7 @@ def handle_allocator_http(
     headers,
     body: bytes,
     verifier=None,
+    peer_host: str = "",
 ) -> Optional[tuple[int, dict]]:
     """Allocator integration hook.
 
@@ -2260,6 +2488,7 @@ def handle_allocator_http(
             )
             _require_managed_host(plane, auth.machine_id)
             _commit_auth_nonce(verifier, auth)
+        _purge_expired_install_grants(plane)
         # Public Agent connectivity is owned exclusively by the dedicated
         # signed lifecycle operation. Catalog, Remote Service, and other
         # management traffic must not revive or refresh lifecycle presence.
@@ -2304,6 +2533,20 @@ def handle_allocator_http(
                 return 400, {"error": "invalid JSON"}
             result = server_complete_ai_job(plane, auth, data)
             return 200, _with_response_mac(result, auth)
+        if method.upper() == "POST" and parsed == "/v1/install-grant":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            if not isinstance(data, dict):
+                return 400, {"error": "invalid JSON"}
+            result = server_open_install_grant(plane, auth, data, peer_host=peer_host)
+            return 200, _with_response_mac(result, auth)
+        if method.upper() == "POST" and parsed == "/v1/install-grant/close":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            if not isinstance(data, dict):
+                return 400, {"error": "invalid JSON"}
+            result = server_close_install_grant(plane, auth, data)
+            return 200, _with_response_mac(result, auth)
+    except MgmtUnavailableError as exc:
+        return 503, {"error": str(exc), "error_class": "SERVER_BUSY"}
     except MgmtAuthError as exc:
         return 403, _public_auth_error(str(exc))
     except MgmtSyncError as exc:

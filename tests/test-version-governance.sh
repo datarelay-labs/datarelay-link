@@ -41,8 +41,8 @@ python3 - <<'PY' || fail "lint.yml release-governance checkout must use fetch-de
 from pathlib import Path
 
 text = Path(".github/workflows/lint.yml").read_text(encoding="utf-8")
-# Isolate the lint job (before portability-containers) so other checkouts are untouched.
-marker = "portability-containers:"
+# Isolate the lint job so other checkouts are untouched.
+marker = "  full-functional-v24:"
 lint_job = text.split(marker, 1)[0]
 if "check-release-governance.sh" not in lint_job:
     raise SystemExit("lint job missing release governance step")
@@ -89,7 +89,7 @@ full_suite_only_steps = (
     "Release governance",
     "Install Full Suite OS Python deps",
     "Provision pinned official MCP SDK",
-    "Full local non-Docker suite",
+    "Full local regression suite",
 )
 for name in full_suite_only_steps:
     marker = f"      - name: {name}\n"
@@ -137,17 +137,20 @@ for required_gate in (
             "run-fast-pr.sh missing bounded change-closure gate: %s" % required_gate
         )
 
-full_marker = "      - name: Full local non-Docker suite\n"
+full_marker = "      - name: Full local regression suite\n"
 pos = lint.find(full_marker)
 if pos < 0:
-    raise SystemExit("lint.yml missing full local non-Docker suite")
+    raise SystemExit("lint.yml missing full local regression suite")
 tail = lint[pos + len(full_marker):].splitlines()
 if not tail or tail[0].strip() != "if: github.event_name != 'pull_request'":
     raise SystemExit("lint.yml full suite must be gated off ordinary PRs")
 
-portability = "  portability-containers:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n"
-if portability not in lint:
-    raise SystemExit("lint.yml portability-containers must be gated off PR")
+# Owner policy: CI must not reintroduce container-based qualification.
+import re
+for workflow in Path(".github/workflows").glob("*.y*ml"):
+    workflow_text = workflow.read_text(encoding="utf-8")
+    if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-(?:distro-matrix|portability-container)\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
+        raise SystemExit(f"{workflow} contains a forbidden test environment")
 
 # Explicit v2.4 integration PRs and qualification/ heads targeting main
 # are owner-requested full functional gates. Ordinary PRs remain bounded.
@@ -235,6 +238,66 @@ for rel in (
 
 print("OK")
 PYCI
+
+# Owner policy (2026-12-12): native Server/Agent installs and actual VMs only. No container
+# runtime, image, orchestrator or container-based test environment anywhere in tracked source,
+# docs, tests, scripts or CI. Derived output (dist/), vendored third-party code and the
+# public-suffix data are not source. Every allowance below is a reviewed exception.
+python3 -B - <<'PYNC' || fail "tracked files reintroduce a container runtime/test environment"
+import re
+import subprocess
+import sys
+
+files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout.decode().split("\0")
+skip_prefix = ("dist/", "third_party/")
+skip_name = ("SHA256SUMS", "release-manifest.json")
+# An underscore is a separator here (DOCKER_HOST, run_in_docker), digits and letters are not.
+forbidden = re.compile(
+    r"(?<![A-Za-z0-9])(?:docker|dockerd|dockerfile|docker-compose|podman|buildah|nerdctl|runc|"
+    r"kubernetes|kubectl|k8s|minikube|containerd|containerfile|devcontainer|systemd-nspawn|"
+    r"lxc|lxd|containers?|containeri[sz]ed)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# PowerShell folder type, the only accepted use of the word in Windows scripts.
+ps_folder_type = re.compile(r"-PathType\s+Container\b")
+# path -> reason. Only these files may mention the words.
+allow = {
+    "AGENTS.md": "owner native-only policy statement",
+    "docs/FULL_USER_E2E_SCENARIOS.md": "owner native-only policy statement",
+    "lib/drlink_mcp_server_executor.py": "deny-list of root-equivalent groups (docker, lxd)",
+    "tests/test-mcp-server-local-executor.py": "tests that deny-list",
+    "tests/test-version-governance.sh": "this guard",
+}
+bad = []
+for path in files:
+    if not path or path.startswith(skip_prefix) or path.rsplit("/", 1)[-1] in skip_name:
+        continue
+    if path.endswith("public_suffix_list.dat") or path in allow:
+        continue
+    try:
+        raw = open(path, "rb").read()
+    except OSError as exc:
+        bad.append("%s: unreadable (%s)" % (path, exc.__class__.__name__))
+        continue
+    if b"\0" in raw:
+        continue  # compiled artefact (native libraries), not source text
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        bad.append("%s: text file is not UTF-8 (%s)" % (path, exc.__class__.__name__))
+        continue
+    is_ps = path.endswith((".ps1", ".psm1", ".psd1"))
+    for no, line in enumerate(text.splitlines(), 1):
+        if is_ps and ps_folder_type.search(line) and not forbidden.search(ps_folder_type.sub("", line)):
+            continue
+        if forbidden.search(line):
+            bad.append("%s:%d: %s" % (path, no, line.strip()[:100]))
+if bad:
+    sys.stderr.write("\n".join(bad[:40]) + "\n")
+    sys.exit(1)
+PYNC
+pass "no container runtime or container-based test environment is tracked"
+
 pass "CI_DEDUP_EXPENSIVE_GATE_POLICY"
 
 python3 tests/test-release-manifest-schema.py >"$VG_RESULT_DIR/schema.out" 2>&1 || {

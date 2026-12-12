@@ -1239,6 +1239,10 @@ frpctl_nav_workflow manage_host
                 source.mkdir()
                 (source / "release-manifest.json").write_text("{}")
                 (source / "VERSION").write_text("VERSION=2.4.0\n")
+                bytecode = source / "lib/__pycache__/protected.pyc"
+                bytecode.parent.mkdir(parents=True)
+                bytecode.write_bytes(b"unreadable disposable bytecode")
+                bytecode.chmod(0)
                 for name in (".git", "dist", "e2e-reports"):
                     (source / name).mkdir()
                     leaf = source / name / "excluded"
@@ -1253,8 +1257,40 @@ frpctl_nav_workflow manage_host
                                       text=True, capture_output=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual((dest / "VERSION").read_text(), "VERSION=2.4.0\n")
+                self.assertFalse((dest / "lib/__pycache__").exists())
                 for name in (".git", "dist", "e2e-reports"):
                     self.assertFalse((dest / name).exists())
+
+    def test_installers_disable_bytecode_for_privileged_python_children(self):
+        for name in ("install-server.sh", "install-client.sh"):
+            proc = subprocess.run(
+                ["env", "-u", "PYTHONDONTWRITEBYTECODE", "bash", "-c",
+                 'source "$1"; [[ "$PYTHONDONTWRITEBYTECODE" == 1 ]]',
+                 "installer-env", str(ROOT / name)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, name + ": " + proc.stderr)
+        for name in ("uninstall-server.sh", "uninstall-client.sh", "tools/frp-update"):
+            script = (ROOT / name).read_text()
+            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", script, name)
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+            prefix = script[:script.index("export PYTHONDONTWRITEBYTECODE=1")]
+            self.assertNotIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]', prefix,
+                             name + " must also export when streamed to bash")
+        update_sums = (ROOT / "scripts/update-sha256sums.sh").read_text()
+        self.assertIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n  export PYTHONDONTWRITEBYTECODE=1\nfi',
+                      update_sums)
+        self.assertLess(update_sums.index("export PYTHONDONTWRITEBYTECODE=1"),
+                        update_sums.index("python3"))
+        for name in ("install-server.sh", "install-client.sh"):
+            script = (ROOT / name).read_text()
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+        for name in ("scripts/bootstrap-server-online.sh", "scripts/bootstrap-server-stream.sh"):
+            script = (ROOT / name).read_text()
+            if "python3" in script:
+                self.assertIn("PYTHONDONTWRITEBYTECODE=1", script, name)
 
     def test_remote_service_edit_keeps_disabled_default_until_review(self):
         import drlink_v24_wizard as wizard

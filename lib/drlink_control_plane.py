@@ -402,6 +402,43 @@ def coherent_read(function):
 LOG = logging.getLogger("drlink.control_plane")
 
 
+# Time-limited installation grants (drlink_install_grant) are ordinary Internet
+# Access allow rules in this namespace. Each carries its own expiry in its
+# description, so the gateway that decides access, a separate service user with
+# a restricted module set, needs no other data source to stop honouring it.
+INSTALL_GRANT_RULE_PREFIX = "igrant-"
+INSTALL_GRANT_EXPIRY_MARKER = "igrant-expires-at="
+
+
+def install_grant_rule_expires_at(name, description) -> Optional[int]:
+    """Expiry (epoch seconds) a grant rule carries, or None when it has none."""
+    if not str(name or "").startswith(INSTALL_GRANT_RULE_PREFIX):
+        return None
+    text = str(description or "").strip()
+    if not text.startswith(INSTALL_GRANT_EXPIRY_MARKER):
+        return None
+    value = text[len(INSTALL_GRANT_EXPIRY_MARKER):]
+    return int(value) if value.isascii() and value.isdigit() else None
+
+
+def install_grant_rule_is_live(name, description, now, action="allow") -> bool:
+    """Whether a rule may still apply at ``now`` (epoch seconds).
+
+    Rules outside the grant namespace are not grant rules and stay live. Only an
+    allow rule can expire: a rule in the grant namespace whose action is not
+    allow is never skipped, because skipping a deny would widen access. A grant
+    allow rule is live strictly before its own expiry; the expiry instant is
+    already closed. A grant allow rule without a valid expiry is never live
+    (fail closed).
+    """
+    if not str(name or "").startswith(INSTALL_GRANT_RULE_PREFIX):
+        return True
+    if str(action or "").strip().lower() != "allow":
+        return True
+    expires_at = install_grant_rule_expires_at(name, description)
+    return expires_at is not None and int(now) < expires_at
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -3628,10 +3665,18 @@ class ControlPlane:
 
         # Build rule views once.
         rule_rows = []
+        decided_at = time.time()
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'internet' ORDER BY name"
         ):
             if not rule_row["enabled"]:
+                continue
+            # A time-limited installation grant stops allowing at its own
+            # expiry, here where access is decided. It never waits for a
+            # cleanup pass, and a grant rule without a valid expiry is ignored.
+            if not install_grant_rule_is_live(
+                    rule_row["name"], rule_row["description"], decided_at,
+                    rule_row["action"]):
                 continue
             rule_rows.append(rule_row)
 

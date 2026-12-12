@@ -5,6 +5,8 @@ Shows both manual Enrollment Code records (enrollments_dir) and zero-touch
 bootstrap tickets (bootstrap_dir). Paired zero-touch enrollment+ticket rows
 are deduplicated to a single logical enrollment (the bootstrap ticket ID).
 """
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import json
 import os

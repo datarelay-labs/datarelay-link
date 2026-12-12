@@ -5,12 +5,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+# Deterministic fixture; never consume the operator live lab inventory.
+export HOME="$WORKDIR/home"
+mkdir -p "$HOME"
+unset DRLINK_E2E_HOST_INVENTORY
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
 
 GATES="$WORKDIR/gates.env"
 SUMMARY="$WORKDIR/summary.txt"
@@ -149,7 +153,82 @@ print("ok")
 PY
 pass "production reboot gate requires evidence files"
 
-# --- ChatGPT owner/UI evidence must gate destructive qualification ---
+# A successful macOS retry is separately visible and cannot erase the first
+# blocked platform result. Exercise the real retry recorder and matrix parser.
+: >"$GATES"
+printf '%s\n' $'PLATFORM\tINSTALL\tENROLL\tSERVICE\tREBOOT\tUNINSTALL\tDNS' \
+  $'macos-arm64\tBLOCKED\tSKIP\tSKIP\tSKIP\tSKIP\tSKIP' >"$TSV"
+pq_gate MACOS_REAL_E2E BLOCKED
+printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/macos-retry-row.tsv"
+pq_record_macos_retry "$WORKDIR/macos-retry-row.tsv"
+if pq_matrix_platform_gate "$TSV"; then
+  pq_gate FUNCTIONAL_FULL_MATRIX PASS
+else
+  pq_gate FUNCTIONAL_FULL_MATRIX FAIL
+fi
+grep -qx 'MACOS_REAL_E2E=BLOCKED' "$GATES" || fail "retry erased first macOS gate"
+grep -qx 'MACOS_REAL_E2E_RETRY=PASS' "$GATES" || fail "macOS retry result missing"
+grep -qx 'FUNCTIONAL_FULL_MATRIX=FAIL' "$GATES" || fail "matrix gate passed despite blocked macOS row"
+grep -q $'^macos-arm64\tBLOCKED\t' "$TSV" || fail "matrix lost first macOS result"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "macOS retry mutates the authoritative matrix or overwrites first gate"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+retry = text[text.index('pq_note "==== MACOS RETRY AFTER BLOCKED ===='):]
+retry = retry[:retry.index('\n  fi\n  if ! pq_matrix_platform_gate')]
+assert 'pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"' in retry
+assert 'pq_gate MACOS_REAL_E2E PASS' not in retry
+assert 'mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"' not in retry
+common = (Path(sys.argv[1]).parent / 'lib/prod-qual-common.sh').read_text()
+retry_fn = common[common.index('pq_record_macos_retry() {'):]
+assert 'pq_gate MACOS_REAL_E2E_RETRY PASS' in retry_fn
+assert 'pq_gate MACOS_REAL_E2E_RETRY FAIL' in retry_fn
+print('ok')
+PY
+pass "macOS retry preserves sticky gate and matrix"
+
+# Missing and empty retry receipts cannot be reported as PASS.
+: >"$GATES"
+missing_retry="$WORKDIR/missing-macos-retry-row.tsv"
+empty_retry="$WORKDIR/empty-macos-retry-row.tsv"
+: >"$empty_retry"
+pq_record_macos_retry "$missing_retry"
+grep -qx 'MACOS_REAL_E2E_RETRY=FAIL' "$GATES" || fail "missing retry row was not FAIL"
+: >"$GATES"
+pq_record_macos_retry "$empty_retry"
+grep -qx 'MACOS_REAL_E2E_RETRY=FAIL' "$GATES" || fail "empty retry row was not FAIL"
+pass "macOS retry requires a non-empty receipt"
+
+# Negative control: redirecting a successful retry into the original gate must
+# fail the same ledger assertions because the separate retry receipt disappears.
+mkdir -p "$WORKDIR/overwrite-control/tests/lib" "$WORKDIR/overwrite-control/tools"
+cp "$ROOT/tools/e2e_host_inventory.py" "$WORKDIR/overwrite-control/tools/"
+python3 -B - "$ROOT/tests/lib/prod-qual-common.sh" \
+  "$WORKDIR/overwrite-control/tests/lib/prod-qual-common.sh" <<'PY'
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text()
+needle = 'pq_gate MACOS_REAL_E2E_RETRY PASS'
+assert src.count(needle) == 1
+Path(sys.argv[2]).write_text(src.replace(needle, 'pq_gate MACOS_REAL_E2E PASS', 1))
+PY
+printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/mutated-retry-row.tsv"
+if bash -c '
+  source "$1"
+  PROD_QUAL_GATES="$2"; export PROD_QUAL_GATES
+  pq_gate MACOS_REAL_E2E BLOCKED
+  pq_record_macos_retry "$3"
+  grep -qx "MACOS_REAL_E2E=BLOCKED" "$2" && grep -qx "MACOS_REAL_E2E_RETRY=PASS" "$2"
+' bash "$WORKDIR/overwrite-control/tests/lib/prod-qual-common.sh" \
+  "$WORKDIR/mutated-gates.env" "$WORKDIR/mutated-retry-row.tsv" \
+  >"$WORKDIR/overwrite-control.log" 2>&1; then
+  fail "retry-overwrites-first-gate negative control unexpectedly passed"
+fi
+grep -q 'GATE MACOS_REAL_E2E later PASS ignored; retaining prior BLOCKED' \
+  "$WORKDIR/overwrite-control.log" || fail "retry overwrite negative control failed for an unrelated reason"
+pass "macOS retry overwrite negative control is discriminating"
+
+# --- ChatGPT owner/UI evidence affects final qualification, not independent tests ---
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
   || fail "ChatGPT owner/UI evidence gate ordering"
 from pathlib import Path
@@ -158,6 +237,9 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 owner = text.index("check-chatgpt-owner-acceptance.py")
 matrix = text.index('pq_note "==== REAL E2E MATRIX ===="')
 assert owner < matrix, (owner, matrix)
+assert "exit 1" not in text[owner:matrix]
+assert "independent functional tests continue" in text[owner:matrix]
+assert "pq_failed_gates" in text
 assert "CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED" in text
 assert '--expected-endpoint "$PUBLIC_MCP_ENDPOINT"' in text
 assert '"public_mcp_endpoint": public_mcp_endpoint' in text
@@ -171,7 +253,7 @@ for gate in (
     assert f"pq_gate {gate} BLOCKED" in text, gate
 print("ok")
 PY
-pass "ChatGPT owner/UI evidence blocks before destructive matrix and records detailed gates"
+pass "missing owner/UI evidence blocks final qualification without stopping independent matrix"
 
 # --- Finding E/F inventory ---
 python3 - "$ROOT" <<'PY' || fail "tcp egress missing from UNIT_NAMES"
@@ -202,10 +284,10 @@ pass "NOT_RUN and BLOCKED stay non-PASS"
 # Mandatory NOT_RUN must count as a final qualification failure.
 : >"$GATES"
 pq_gate LINT_CI NOT_RUN
-fail_count="$(grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$GATES" | wc -l | tr -d ' ')"
+fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
 [[ "$fail_count" -eq 1 ]] || fail "mandatory NOT_RUN did not count as failure"
-grep -q "FAIL|BLOCKED|NOT_RUN" "$ROOT/tests/run-production-realistic-qualification.sh" \
-  || fail "production final gate does not count NOT_RUN"
+grep -Fq 'FAIL_COUNT="$(pq_failed_gates | wc -l' "$ROOT/tests/run-production-realistic-qualification.sh" \
+  || fail "production final gate does not consume mandatory failure helper"
 pass "mandatory NOT_RUN prevents qualification PASS"
 
 # Simulate orchestrator HEAD check semantics
@@ -248,6 +330,9 @@ else
   pq_gate DENY_POLICY FAIL
 fi
 grep -qx 'DENY_POLICY=FAIL' "$GATES" || fail "000 accepted as deny success"
+# The 403 assertion is an independent probe, not a retry of the failed one.
+# Use a fresh ledger so this test does not require a FAIL-to-PASS upgrade.
+: >"$GATES"
 deny_code="403"
 pq_gate DENY_POLICY PASS
 grep -qx 'DENY_POLICY=PASS' "$GATES" || fail "403 not accepted"
@@ -287,7 +372,8 @@ assert '"A019_DISPOSABLE_TARGET_PRECHECK"' in text
 assert 'approved release target' in text
 assert 'UPGRADE_V230_TO_V240 PASS' in text
 assert 'UPGRADE_V230_TO_V240 BLOCKED' in text
-assert 'clean exact-HEAD A-019 evidence is required' in text
+assert 'BLOCKED A-019 qualification evidence; independent functional tests continue' in text
+assert 'exit 1' not in text[text.index('pq_gate UPGRADE_V230_TO_V240 BLOCKED'):text.index('CHATGPT_OWNER_EVIDENCE=')]
 print("ok")
 PY
 : >"$GATES"

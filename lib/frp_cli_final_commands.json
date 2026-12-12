@@ -3660,5 +3660,80 @@
     "risk": "outage",
     "confirmation": "none",
     "surface": ""
+  },
+  {
+    "path": [
+      "set",
+      "proxy"
+    ],
+    "roles": "client",
+    "category": "Agent Proxy",
+    "summary": "Set the customer proxy this Agent uses",
+    "detail": "Route this Agent's Server connections through a customer HTTP CONNECT proxy, for example http://10.10.10.100:8080. The setting applies to this Agent only and changes no operating system proxy settings. Do not put credentials in the URL; if the proxy requires authentication the username and password are requested interactively and stored locally with owner-only permissions. The route is verified before the setting is applied; on failure the previous setting is restored. Agent identity and allocated public ports are preserved.",
+    "examples": [
+      "set proxy http://10.10.10.100:8080"
+    ],
+    "args": [
+      {
+        "name": "<URL>",
+        "complete": [],
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "proxy"
+    ],
+    "roles": "client",
+    "category": "Agent Proxy",
+    "summary": "Show the customer proxy this Agent uses",
+    "detail": "Print this Agent's customer proxy endpoint and whether it authenticates. Credentials are never printed. Not set means this Agent connects directly.",
+    "examples": [
+      "show proxy"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "proxy"
+    ],
+    "roles": "client",
+    "category": "Agent Proxy",
+    "summary": "Stop using a customer proxy on this Agent",
+    "detail": "Remove this Agent's customer proxy setting and return to direct connections. The route is re-verified; on failure the previous setting is restored. Agent identity and allocated public ports are preserved.",
+    "examples": [
+      "unset proxy"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
   }
 ]

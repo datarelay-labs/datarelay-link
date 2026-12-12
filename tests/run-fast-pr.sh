@@ -69,9 +69,9 @@ python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
 # exercised on unprivileged CI runners, without mocking product privilege.
 if [[ "$(id -u)" == 0 ]]; then
-  python3 tests/test-zero-touch-entry-approval.py
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/test-zero-touch-entry-approval.py
 else
-  sudo -n "$(command -v python3)" tests/test-zero-touch-entry-approval.py
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -B tests/test-zero-touch-entry-approval.py
 fi
 python3 tests/test-zero-touch-operator-command-bound.py
 python3 tests/test-zero-touch-public-fqdn-trust.py
@@ -88,6 +88,8 @@ python3 tests/test-cli-only-e2e-delta-triage.py
 python3 tests/test-e2e-candidate-identity.py
 python3 tests/test-cli-only-e2e-contract.py
 python3 tests/test-e2e-lab-readiness.py
+python3 tests/test-e2e-host-inventory.py
+python3 tests/test-e2e-scenario-lifecycle.py
 python3 tests/test-guided-configuration-input.py
 python3 tests/test-human-ux-cli-session-timeout.py
 python3 tests/test-access-plugin-newuserconn-burst.py
@@ -110,6 +112,21 @@ python3 tests/test-native-public-consent.py
 python3 tests/test-client-uninstall-arguments.py
 python3 tests/test-v24-agent-bundle-synchronization-lock.py
 python3 tests/test-frpc-proxy-isolation.py
+python3 tests/test-agent-proxy.py
+python3 tests/test-agent-proxy-transport.py
+python3 tests/test-agent-proxy-mgmt.py
+./tests/test-agent-proxy-frpc.sh
+python3 tests/test-agent-proxy-cli.py
+python3 tests/test-agent-proxy-grammar.py
+./tests/test-agent-proxy-cli.sh
+./tests/test-agent-proxy-signals.sh
+python3 tests/test-root-entrypoints-disable-bytecode.py
+python3 tests/test-install-grant.py
+./tests/test-uninstall-install-grant-temps.sh
+python3 tests/test-install-grant-api.py
+python3 tests/test-install-grant-client.py
+./tests/test-install-grant-shell.sh
+python3 tests/test-zero-touch-customer-proxy.py
 bash tests/test-agent-candidate-payload.sh
 bash tests/test-status-surface-parity.sh
 bash tests/test-cli-protected-backend-guidance.sh

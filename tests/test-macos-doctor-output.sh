@@ -9,7 +9,7 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 pass() { echo "PASS $1"; }
 
 # ---------------------------------------------------------------------------
-# Python: Darwin must not emit the Linux container-matrix warning.
+# Python: Darwin must not emit the Linux distro-support warning.
 # ---------------------------------------------------------------------------
 python3 - "$ROOT/lib/frp_doctor.py" <<'PY' || fail "darwin unknown os_id still warned"
 import importlib.util, os, sys
@@ -40,10 +40,8 @@ mod.check_host_facts(report, facts)
 ids = {c['id']: c for c in report.checks}
 assert 'distro_support' not in ids, ids.get('distro_support')
 assert ids['macos_support']['status'] == mod.PASS
-assert 'container matrix' not in (ids['macos_support'].get('message') or '')
 assert 'systemd Linux' not in (ids['macos_support'].get('recommendation') or '')
 text = ' '.join(c['message'] + ' ' + (c.get('recommendation') or '') for c in report.checks)
-assert 'container matrix' not in text
 assert 'uncertified rather than broken' not in text
 print('darwin_unknown_os_id_ok')
 PY
@@ -117,7 +115,7 @@ print('old_macos_fail_ok')
 PY
 pass "DARWIN_OLD_RELEASE_MACOS_SUPPORT_FAIL"
 
-# Linux path must keep the container-matrix check even when this file runs on Darwin CI.
+# Linux path must keep the distro-support check even when this file runs on Darwin CI.
 python3 - "$ROOT/lib/frp_doctor.py" <<'PY' || fail "linux distro_support regression"
 import importlib.util, os, sys
 os.environ['FRP_TEST_UNAME_S'] = 'Linux'
@@ -131,7 +129,7 @@ mod.check_host_facts(report, {
 })
 ids = {c['id']: c for c in report.checks}
 assert ids['distro_support']['status'] == mod.WARN
-assert 'container matrix' in ids['distro_support']['message']
+assert 'native-host distribution set' in ids['distro_support']['message']
 assert 'macos_support' not in ids
 
 report2 = mod.Report()
@@ -141,7 +139,7 @@ mod.check_host_facts(report2, {
 })
 ids2 = {c['id']: c for c in report2.checks}
 assert ids2['distro_support']['status'] == mod.INFO
-assert 'container matrix' in ids2['distro_support']['message']
+assert 'native-host distribution set' in ids2['distro_support']['message']
 print('linux_distro_support_ok')
 PY
 pass "LINUX_DISTRO_SUPPORT_UNCHANGED"
@@ -224,7 +222,6 @@ mod.check_host_facts(human_report, {
 mod.check_unit(human_report, facts, 'frpc', 'frpc_service', 'drlink-client.service')
 text = mod.render_human(human_report)
 assert 'drlink-client.service' not in text
-assert 'container matrix' not in text
 assert 'uncertified rather than broken' not in text
 assert 'launchd job com.datarelay.drlink.frpc' in text
 assert 'macos_support' in text
@@ -419,7 +416,6 @@ rc = int(sys.argv[3])
 text = json.dumps(data) + '\n' + err
 ids = {c.get('id'): c for c in data.get('checks') or []}
 assert 'distro_support' not in ids, ids.get('distro_support')
-assert 'container matrix' not in text
 assert 'uncertified rather than broken' not in text
 assert 'supported systemd Linux' not in text
 assert ids.get('macos_support', {}).get('status') == 'PASS', ids.get('macos_support')
@@ -443,7 +439,6 @@ print('json_ok overall=%s frpc=%s' % (data.get('overall'), frpc.get('status')))
 PY
 
 grep -F 'drlink-client.service' "$WORKDIR/darwin.human" && fail "human doctor mentioned drlink-client.service"
-grep -F 'container matrix' "$WORKDIR/darwin.human" && fail "human doctor mentioned Linux container matrix"
 grep -F 'uncertified rather than broken' "$WORKDIR/darwin.human" && fail "human doctor used Linux uncertified wording"
 grep -F 'launchd job com.datarelay.drlink.frpc' "$WORKDIR/darwin.human" || fail "human doctor missing launchd job"
 grep -F 'launchd job com.datarelay.drlink.lifecycle' "$WORKDIR/darwin.human" || fail "human doctor missing lifecycle launchd job"

@@ -1257,6 +1257,12 @@ def to_internal(tokens):
         return ["resume"] + rest
     if path == ("system", "restart"):
         return ["restart"] + rest
+    if path == ("set", "proxy"):
+        return ["proxy", "set"] + rest
+    if path == ("show", "proxy"):
+        return ["proxy", "show"] + rest
+    if path == ("unset", "proxy"):
+        return ["proxy", "unset"] + rest
     if path == ("system", "autostart"):
         return ["autostart"] + rest
     if path == ("system", "autostart", "enable"):

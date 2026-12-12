@@ -20,11 +20,10 @@ import sys
 
 from e2e_candidate_identity import bound_installed_head
 
-ALLOWED_ALIASES = frozenset({
-    "frp-e2e-server", "frp-e2e-client", "frp-e2e-aws",
-    "frp-e2e-rocky8", "frp-e2e-rocky9-rescue", "frp-e2e-windows",
-})
-EXCLUDED_ALIASES = frozenset({"frp-e2e-linux114", "frp-e2e-macos"})
+import e2e_host_inventory as host_registry
+
+ALLOWED_ALIASES = host_registry.LEGACY_READINESS
+EXCLUDED_ALIASES = host_registry.LEGACY_EXCLUDED
 SOURCE_RE = re.compile(r"^[0-9a-f]{40}$")
 MCP_SERVER_ALIAS = "mcp-link"
 # Historical private inventories remain readable; new runs use mcp-link.
@@ -120,21 +119,27 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def verify_manifest(manifest: dict) -> list[dict]:
+def verify_manifest(manifest: dict, inventory=None) -> list[dict]:
     errors = []
     hosts = manifest.get("hosts")
     if not isinstance(hosts, list) or not hosts:
         return [{"id": "HOST_CONFIG", "status": "NOT_READY", "reason": "Missing assigned host list"}]
     names = set()
+    assigned = {h["ssh_alias"]:h["role"] for h in host_registry.assigned(inventory)} if inventory else None
     for host in hosts:
+        if not isinstance(host,dict):
+            errors.append({"id":"HOST_CONFIG", "status":"NOT_READY", "reason":"Invalid host row"})
+            continue
         alias = str(host.get("ssh_alias", ""))
-        if alias not in ALLOWED_ALIASES or alias in EXCLUDED_ALIASES or alias in names:
+        if ((assigned is not None and assigned.get(alias) != host.get("role"))
+                or (assigned is None and (alias not in ALLOWED_ALIASES or alias in EXCLUDED_ALIASES))
+                or alias in names):
             errors.append({"id": "HOST_CONFIG", "status": "NOT_READY",
                            "reason": "Alias not in assigned allowlist or duplicated: " + alias})
         names.add(alias)
         if host.get("role") not in ("server", "agent", "native-agent"):
             errors.append({"id": "HOST_CONFIG", "status": "NOT_READY", "reason": "Invalid role for " + alias})
-    if "frp-e2e-server" not in names:
+    if not (any(isinstance(h,dict) and h.get("role")=="server" and assigned.get(h.get("ssh_alias"))=="server" for h in hosts) if assigned is not None else "frp-e2e-server" in names):
         errors.append({"id": "HOST_CONFIG", "status": "NOT_READY", "reason": "Missing assigned E2E Server"})
     # Optional for historical 6-host preflight manifests; mandatory when present
     # for the owner's new distinct MCP + function test topology.
@@ -201,7 +206,7 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
         elif line.startswith("UNIT_") and "=" in line:
             k, v = line.split("=", 1)
             summary["service_units"][k] = v
-    if alias == "frp-e2e-windows" and summary["os_id"] != "windows":
+    if (alias == "frp-e2e-windows" or host.get("platform_kind") == "windows") and summary["os_id"] != "windows":
         summary["status"] = "NOT_READY"
         summary["reason"] = "Windows native OS identity unverified by read-only probe"
     elif summary["probe_failed"]:
@@ -236,13 +241,21 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
     if expected_os_id and summary["os_id"] != expected_os_id:
         summary["status"] = "NOT_READY"
         summary["reason"] = "Unexpected assigned native OS identity"
+    expected_version = str(host.get("expected_version_id") or "")
+    if expected_version and summary["os_version"] != expected_version:
+        summary["status"] = "NOT_READY"
+        summary["reason"] = "Unexpected assigned native OS version"
+    expected_hostname = str(host.get("expected_hostname") or "")
+    if expected_hostname and summary["host"] != expected_hostname:
+        summary["status"] = "NOT_READY"
+        summary["reason"] = "Unexpected assigned hostname"
     return summary
 
 
 def collect_host(host: dict, expected_source: str,
                  phase: str = "PREINSTALL_CLEANROOM", timeout: int = 15) -> dict:
     alias = host["ssh_alias"]
-    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" else UNIX_READ_ONLY
+    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" or host.get("platform_kind") == "windows" else UNIX_READ_ONLY
     # Use only the explicitly allowlisted owner's configured SSH alias.
     # Never override its host-key verification policy: disposable lab aliases
     # may have owner-approved ephemeral-host handling in ~/.ssh/config.
@@ -481,7 +494,14 @@ def main() -> int:
         parser.error("E2E readiness evidence must live in a persistent path, never /tmp")
     data = opts.manifest.read_bytes()
     manifest = json.loads(data)
-    errors = verify_manifest(manifest)
+    try:
+        inventory = host_registry.load()
+    except (OSError, ValueError, TypeError) as exc:
+        print("Invalid owner-private host inventory: " + str(exc), file=sys.stderr)
+        return 2
+    if inventory is not None and "hosts" not in manifest:
+        manifest["hosts"] = [{**h, "required": True} for h in host_registry.assigned(inventory)]
+    errors = verify_manifest(manifest, inventory)
     if errors:
         print(json.dumps({"status": "NOT_READY", "config_errors": errors}, indent=2))
         return 2
@@ -504,7 +524,8 @@ def main() -> int:
     except ValueError as exc:
         print("Candidate/install source binding invalid: " + str(exc), file=sys.stderr)
         return 2
-    hosts = [collect_host(h, effective_installed_source, phase) for h in manifest["hosts"]]
+    assigned_metadata = {h["ssh_alias"]:h for h in host_registry.assigned(inventory)}
+    hosts = [collect_host({**h, **assigned_metadata.get(h["ssh_alias"], {})}, effective_installed_source, phase) for h in manifest["hosts"]]
     # The owner's independent MCP/DNS test Server must be checked separately
     # from the six functional/native E2E hosts. Historical manifests remain valid.
     if "mcp_server" in manifest:
@@ -518,7 +539,7 @@ def main() -> int:
                    "effective_installed_source_head": effective_installed_source,
                    "manifest_sha256": hashlib.sha256(data).hexdigest(),
                    "hosts": hosts,
-                   "excluded_hosts": sorted(EXCLUDED_ALIASES),
+                   "excluded_hosts": sorted(h["ssh_alias"] for h in inventory["hosts"] if h["role"] in host_registry.PROTECTED) if inventory else sorted(EXCLUDED_ALIASES),
                    "security_denials_are_binding": True})
     run_dir = write_run_evidence(root, report, hosts)
     print(json.dumps({"status": report["status"], "run_id": report["run_id"],

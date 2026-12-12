@@ -4499,12 +4499,21 @@ def evaluate_selector_policy(
         return out
 
     # Direct IP/protocol/port path (internal / legacy callers).
+    import time
+    from drlink_control_plane import install_grant_rule_is_live
+
     pol = get_access_policy(plane_db, plane)
     matched_rules = []
+    decided_at = time.time()
     for rule_row in plane_db.conn.execute(
         "SELECT * FROM policy_rules WHERE plane = ? ORDER BY name", (plane,)
     ):
         if not rule_row["enabled"]:
+            continue
+        # Same expiry rule as the primary decision path (drlink_control_plane).
+        if plane == "internet" and not install_grant_rule_is_live(
+                rule_row["name"], rule_row["description"], decided_at,
+                rule_row["action"]):
             continue
         view = plane_db._rule_view(rule_row)
         src_ok = False

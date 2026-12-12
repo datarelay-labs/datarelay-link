@@ -51,6 +51,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_control_plane.py",
     "drlink_control_cli.py",
     "drlink_mgmt_sync.py",
+    "drlink_agent_proxy.py",
     "drlink_v24.py",
     "drlink_v24_cli.py",
     "drlink_v24_bundle.py",
@@ -80,6 +81,7 @@ AGENT_CRITICAL_LINEAGE_FILES: tuple[str, ...] = (
     "drlink_frpc_supervisor.py",
     "drlink_configuration_bundle.py",
     "drlink_mgmt_sync.py",
+    "drlink_agent_proxy.py",
     "frp_ctl_grammar.py",
     "frp_cli_catalog.py",
 )

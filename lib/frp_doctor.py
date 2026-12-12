@@ -1382,13 +1382,13 @@ def check_host_facts(report, facts):
     elif os_id and os_id not in SUPPORTED_DISTRO_IDS:
         report.add(
             'distro_support', WARN,
-            'this distribution is not part of the automated container matrix',
+            'this distribution is not part of the qualified native-host distribution set',
             'os_id=%s' % os_id,
             'supported systemd Linux can still work; treat this as uncertified rather than broken',
             'host',
         )
     elif os_id:
-        report.add('distro_support', INFO, 'distribution is in the automated container matrix', 'os_id=%s' % os_id, '', 'host')
+        report.add('distro_support', INFO, 'distribution is in the qualified native-host distribution set', 'os_id=%s' % os_id, '', 'host')
 
     disk = facts.get('disk') or {}
     avail = disk.get('avail_mb')

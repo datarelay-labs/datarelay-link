@@ -1809,7 +1809,7 @@ frp_el8_family() {
   esac
 }
 
-# Amazon Linux 2 is container/CI portability only. It is not a supported
+# Amazon Linux 2 is a package-manager portability check only (yum, Bash 4.2). It is not a supported
 # ConfigurationBundle target, so required PyYAML is not collected there.
 frp_amazon_linux_2() {
   local id ver
@@ -2277,11 +2277,11 @@ ensure_dependencies() {
   fi
   # Required OS tools first so a missing EPEL ACME package cannot abort install.
   if ((${#REQUIRED_PACKAGES[@]} > 0)); then
-    if ! frp_install_package_list "$PACKAGE_MANAGER" "${REQUIRED_PACKAGES[@]}"; then
+    if ! frp_install_package_list "$PACKAGE_MANAGER" ${REQUIRED_PACKAGES[@]+"${REQUIRED_PACKAGES[@]}"}; then
       # The package manager's own stderr is already visible. Name the required
       # Python dependency as well so a bare install failure is not the only signal.
       echo "ERROR: package manager failed to install required packages." >&2
-      if frp_required_python_package_missing || frp_transaction_has_required_python_package "${REQUIRED_PACKAGES[@]}"; then
+      if frp_required_python_package_missing || frp_transaction_has_required_python_package ${REQUIRED_PACKAGES[@]+"${REQUIRED_PACKAGES[@]}"}; then
         frp_print_missing_required_python_error
       fi
       return 1
@@ -2289,7 +2289,7 @@ ensure_dependencies() {
   fi
   if ((${#OPTIONAL_ACME_PACKAGES[@]} > 0)); then
     # Best-effort: EL needs EPEL; Amazon Linux 2 may have no python3-acme at all.
-    if ! frp_install_package_list "$PACKAGE_MANAGER" "${OPTIONAL_ACME_PACKAGES[@]}" >/dev/null 2>&1; then
+    if ! frp_install_package_list "$PACKAGE_MANAGER" ${OPTIONAL_ACME_PACKAGES[@]+"${OPTIONAL_ACME_PACKAGES[@]}"} >/dev/null 2>&1; then
       # Retry one-by-one so cryptography can still land when acme is absent.
       for pkg in "${OPTIONAL_ACME_PACKAGES[@]:-}"; do
         [[ -n "$pkg" ]] || continue
