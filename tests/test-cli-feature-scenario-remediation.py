@@ -1270,15 +1270,19 @@ frpctl_nav_workflow manage_host
                 text=True, capture_output=True,
             )
             self.assertEqual(proc.returncode, 0, name + ": " + proc.stderr)
-        for name in ("uninstall-server.sh", "uninstall-client.sh", "tools/frp-update",
-                     "scripts/update-sha256sums.sh"):
+        for name in ("uninstall-server.sh", "uninstall-client.sh", "tools/frp-update"):
             script = (ROOT / name).read_text()
-            if "python3" not in script:
-                continue
-            self.assertIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n  export PYTHONDONTWRITEBYTECODE=1\nfi',
-                          script, name + " must scope bytecode suppression to direct execution")
+            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", script, name)
             self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
                             name + " must suppress bytecode before Python children")
+            prefix = script[:script.index("export PYTHONDONTWRITEBYTECODE=1")]
+            self.assertNotIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]', prefix,
+                             name + " must also export when streamed to bash")
+        update_sums = (ROOT / "scripts/update-sha256sums.sh").read_text()
+        self.assertIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n  export PYTHONDONTWRITEBYTECODE=1\nfi',
+                      update_sums)
+        self.assertLess(update_sums.index("export PYTHONDONTWRITEBYTECODE=1"),
+                        update_sums.index("python3"))
         for name in ("install-server.sh", "install-client.sh"):
             script = (ROOT / name).read_text()
             self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),

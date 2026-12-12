@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Root-facing CLI imports must not leave bytecode in writable payloads."""
+import ast
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_ENTRYPOINTS = (
+    "frp-backup", "frp-clients", "frp-restore", "frp-create-client",
+    "frp-client-info", "frp-client-set", "frp-enroll-bulk",
+    "frp-enrollment-purge", "frp-enrollment-revoke", "frp-enrollments",
+    "frp-group-set", "frp-groups", "frp-release-client",
+    "frp-release-service", "frp-revoke-client", "frp-server-set",
+    "frp-services", "frp-set-client-installer-url", "frp-support-bundle",
+)
+
+
+class RootEntrypointBytecodeTest(unittest.TestCase):
+    def test_every_tools_frp_python_entrypoint_has_early_suppression(self):
+        discovered = set()
+        for path in (ROOT / "tools").glob("frp-*"):
+            if path.read_text(errors="replace").splitlines()[0:1] != ["#!/usr/bin/env python3"]:
+                continue
+            discovered.add(path.name)
+            tree = ast.parse(path.read_text(), filename=str(path))
+            assignments = [node for node in ast.walk(tree)
+                           if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Attribute)
+                                   and isinstance(target.value, ast.Name)
+                                   and target.value.id == "sys"
+                                   and target.attr == "dont_write_bytecode"
+                                   for target in node.targets)
+                           and isinstance(node.value, ast.Constant) and node.value.value is True]
+            self.assertTrue(assignments, path.name + " lacks sys.dont_write_bytecode = True")
+            first_call = min((node.lineno for node in tree.body
+                              if isinstance(node, (ast.Assign, ast.Expr))
+                              for child in ast.walk(node)
+                              if isinstance(child, ast.Call)), default=10**9)
+            self.assertLess(assignments[0].lineno, first_call,
+                            path.name + " must suppress bytecode before module-level calls")
+        self.assertTrue(set(PYTHON_ENTRYPOINTS) <= discovered,
+                        "expected entrypoints not discovered: " + repr(set(PYTHON_ENTRYPOINTS) - discovered))
+        for name in ("tools/frp-server-status", "tools/frp-upstream"):
+            source = (ROOT / name).read_text()
+            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", source, name)
+            self.assertLess(source.index("export PYTHONDONTWRITEBYTECODE=1"), source.index("python3"),
+                            name + " must suppress bytecode before Python children")
+
+    def test_cli_import_paths_create_no_lib_bytecode(self):
+        with tempfile.TemporaryDirectory(prefix="drlink-bytecode-") as temp:
+            root = Path(temp)
+            tools = root / "tools"
+            tools.mkdir()
+            lib = root / "lib"
+            shutil.copytree(ROOT / "lib", lib, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for path in [lib, *lib.rglob("*")]:
+                path.chmod((path.stat().st_mode & 0o777) | (0o700 if path.is_dir() else 0o600))
+            for name in PYTHON_ENTRYPOINTS:
+                shutil.copy2(ROOT / "tools" / name, tools / name)
+
+            deploy = root / "deploy"
+            (deploy / "etc/drlink").mkdir(parents=True)
+            (deploy / "etc/drlink/version").write_text(
+                "PROJECT_VERSION=2.4.0\nRELEASE_CHANNEL=development\n"
+                "SOURCE_REF=0123456789abcdef0123456789abcdef01234567\n"
+                "SOURCE_HEAD=0123456789abcdef0123456789abcdef01234567\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text("#!/bin/sh\nexit 7\n")
+            curl.chmod(0o700)
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env.pop("PYTHONPYCACHEPREFIX", None)
+            env.update({"HOME": str(root / "home"),
+                        "FRP_DEPLOY_TEST_ROOT": str(deploy),
+                        "FRP_SOURCE_ROOT": str(root),
+                        "FRP_UPDATE_HOOK_SKIP_SYSTEMD": "1",
+                        "PATH": str(bin_dir) + os.pathsep + env.get("PATH", "/usr/bin:/bin")})
+            (root / "home").mkdir()
+
+            no_args = {"frp-client-info", "frp-services"}
+            for name in PYTHON_ENTRYPOINTS:
+                args = [] if name in no_args else ["--help"]
+                with self.subTest(entrypoint=name):
+                    proc = subprocess.run([sys.executable, str(tools / name), *args],
+                                          cwd=root, env=env, capture_output=True,
+                                          text=True, timeout=15)
+                    self.assertIn(proc.returncode, (0, 1, 2),
+                                  name + ": " + proc.stdout + proc.stderr)
+                    bytecode = list(lib.rglob("*.pyc"))
+                    self.assertEqual(bytecode, [], name + " wrote bytecode: " + repr(bytecode))
+
+            # Prove the behavioral guard detects the original failure mode.
+            unprotected = tools / "frp-backup-unprotected"
+            original = (tools / "frp-backup").read_text()
+            self.assertIn("sys.dont_write_bytecode = True", original)
+            unprotected.write_text(original.replace("sys.dont_write_bytecode = True",
+                                                   "sys.dont_write_bytecode = False", 1))
+            regression = subprocess.run([sys.executable, str(unprotected), "--help"],
+                                        cwd=root, env=env, capture_output=True,
+                                        text=True, timeout=15)
+            self.assertEqual(regression.returncode, 0, regression.stdout + regression.stderr)
+            self.assertTrue(list(lib.rglob("*.pyc")),
+                            "unprotected control did not reproduce local bytecode writes")
+
+            # Exercise the multi-call shell entrypoint with a writable copy of
+            # the same lib payload and a stub curl; no host service is used.
+            shell_tree = root / "shell-tree"
+            (shell_tree / "tools").mkdir(parents=True)
+            shutil.copy2(ROOT / "tools/frp-server-status", shell_tree / "tools/frp-server-status")
+            shutil.copy2(ROOT / "tools/frp-upstream", shell_tree / "tools/frp-upstream")
+            shutil.copytree(ROOT / "lib", shell_tree / "lib",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for path in [shell_tree / "lib", *(shell_tree / "lib").rglob("*")]:
+                path.chmod((path.stat().st_mode & 0o777) | (0o700 if path.is_dir() else 0o600))
+            env["FRP_DEPLOY_TEST_ROOT"] = str(deploy)
+            status = subprocess.run(["bash", str(shell_tree / "tools/frp-server-status")],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=15)
+            self.assertIn(status.returncode, (0, 1), status.stdout + status.stderr)
+            upstream = subprocess.run(["bash", str(shell_tree / "tools/frp-upstream")],
+                                       cwd=root, env=env, capture_output=True, text=True, timeout=15)
+            self.assertIn(upstream.returncode, (0, 1), upstream.stdout + upstream.stderr)
+            bytecode = list((shell_tree / "lib").rglob("*.pyc"))
+            self.assertEqual(bytecode, [], "shell entrypoints wrote bytecode: " + repr(bytecode))
+
+
+if __name__ == "__main__":
+    unittest.main()
