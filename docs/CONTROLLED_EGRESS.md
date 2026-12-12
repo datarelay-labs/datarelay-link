@@ -84,6 +84,23 @@ This section describes the grant API and Agent helper only. The Server API and A
 
 The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
 
+#### Installation grant store lock
+
+Grant record reads and read-modify-write operations share one private lock across
+Server workers. Waiting to acquire it is bounded to 10 seconds; this is not a
+maximum hold duration. Once acquired, the lock covers local grant-store I/O and
+the corresponding Internet Access database changes or cleanup. Opening a grant
+accepts at most eight repository endpoints, and the critical section makes no
+network calls. SQLite busy waits are bounded to 5 seconds per database lock
+acquisition. There is no separate hard wall-clock hold deadline: releasing a
+lock while policy and grant records are being changed would be unsafe, and OS
+scheduling or storage stalls can extend the hold.
+
+A lock-file symlink or unsafe path is refused. Temporary resource pressure while
+opening the store lock maps to HTTP 503 with `error_class=SERVER_BUSY`, so
+callers can retry shortly. This does not relax Internet Access policy or leave a
+partial grant.
+
 ## 3. Policy authority
 
 The authoritative policy is not `egress-control.json`.
@@ -563,12 +580,3 @@ protected host configured with standard proxy settings pointing to Data Relay Li
 For APT specifically, qualify a real repository/update workflow using explicitly allowed repository FQDNs. Do not use broad wildcard authorization merely to obtain PASS. Use strict update failure semantics such as `apt-get -o APT::Update::Error-Mode=any update`; if that option is unavailable, explicitly detect any failed required index and count it as FAIL even when APT exits 0. Remove at least one destination actually required by that update path, correlate the failed required index with the Data Relay Link proxy DENY audit, then restore that destination and prove recovery.
 
 The distinct outbound Fixed TCP listener remains an unqualified architecture target for proxy-unaware applications (section 17); it is not an alternative to the mandatory HTTP/HTTPS proxy-aware application qualification above.
-
-### Installation grant store lock
-
-Installation grant record updates share one private store lock across Server
-workers. Each acquisition is bounded to 10 seconds, including the in-process
-thread lock and the cross-process file lock. A symlink or other unsafe lock
-file is refused. If a grant request reaches the bound, the management API
-returns HTTP 503 with `error_class=SERVER_BUSY`; callers can retry shortly.
-The timeout does not relax Internet Access policy or leave a partial grant.

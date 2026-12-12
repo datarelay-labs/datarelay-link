@@ -9,6 +9,7 @@ catalogue here, and the policy mode is never changed by a grant.
 from __future__ import annotations
 
 import json
+import errno
 import os
 import stat
 import sys
@@ -371,6 +372,27 @@ class StoreWriteIsSerialised(PolicyCase):
         with self.assertRaisesRegex(IG.GrantError, "lock file cannot be opened safely"):
             with IG._store_lock(self.store):
                 self.fail("symlink lock file unexpectedly opened")
+
+    def test_lock_open_errno_classifies_unsafe_and_retryable_failures(self):
+        unsafe = (errno.ELOOP, errno.EACCES, errno.ENOTDIR, errno.EPERM)
+        retryable = (errno.EMFILE, errno.ENFILE, errno.ENOSPC, errno.EAGAIN, errno.EINTR)
+        for code in unsafe:
+            with self.subTest(errno=code), mock.patch.object(IG.os, "open",
+                                                              side_effect=OSError(code, "injected")):
+                with self.assertRaises(IG.GrantError) as raised:
+                    with IG._store_lock(self.store):
+                        self.fail("unsafe lock open unexpectedly succeeded")
+                self.assertNotIsInstance(raised.exception, IG.GrantBusyError)
+                self.assertIn("lock file cannot be opened safely", str(raised.exception))
+                self.assertNotIn(str(self.store), str(raised.exception))
+        for code in retryable:
+            with self.subTest(errno=code), mock.patch.object(IG.os, "open",
+                                                              side_effect=OSError(code, "injected")):
+                with self.assertRaises(IG.GrantBusyError) as raised:
+                    with IG._store_lock(self.store):
+                        self.fail("temporarily unavailable lock open unexpectedly succeeded")
+                self.assertIn("temporarily unavailable", str(raised.exception))
+                self.assertNotIn(str(self.store), str(raised.exception))
 
     def test_lock_file_is_private_and_separate_from_the_records(self):
         self.open()

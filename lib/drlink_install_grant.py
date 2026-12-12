@@ -17,6 +17,7 @@ Access policy is already in WHITELIST mode.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -177,6 +178,12 @@ def read_store(store_path) -> dict:
 
 _STORE_THREAD_LOCK = threading.RLock()
 _STORE_THREAD_STATE = threading.local()
+# This is an acquisition wait bound, not a timer that forcibly drops a lock
+# during mutation. The critical section contains local store I/O and Internet
+# Access DB writes/cleanup (open is capped at 8 repositories); it makes no
+# network calls. SQLite busy waits are 5 seconds per DB lock acquisition. There
+# is no separate hard wall-clock hold deadline because unlocking mid-write is
+# unsafe; every caller must keep the protected work bounded and local.
 STORE_LOCK_TIMEOUT_SEC = 10.0
 
 
@@ -216,8 +223,14 @@ def _store_lock(store_path, timeout_sec=None):
             fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         except OSError as exc:
             code = getattr(exc, "errno", None)
-            reason = os.strerror(code) if code is not None else "OS error"
-            raise GrantError("installation grant lock file cannot be opened safely: %s" % reason) from None
+            retryable = {
+                errno.EMFILE, errno.ENFILE, errno.ENOSPC, errno.EAGAIN, errno.EINTR,
+            }
+            if code in retryable:
+                raise GrantBusyError("installation grant store is temporarily unavailable") from None
+            # Includes ELOOP/EACCES/ENOTDIR/EPERM: fail closed without revealing
+            # the private store path or platform-specific path details.
+            raise GrantError("installation grant lock file cannot be opened safely") from None
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
