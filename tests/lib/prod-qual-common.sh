@@ -136,29 +136,11 @@ pq_gate_token() {
   printf '%s' "${token//./_}"
 }
 
-# A later real E2E PASS for the same assigned profile can reconcile a
-# transient client SSH failure. Never exclude unresolved SSH failures.
+# A real E2E PASS cannot erase a prior SSH failure. A fresh SSH gate run must
+# produce the PASS explicitly; reconciliation is retained as a no-op for
+# callers that still invoke this compatibility hook.
 pq_reconcile_client_ssh_gates() {
-  local entry label profile key
-  for entry in "${PROD_QUAL_HOSTS[@]}"; do
-    profile="${entry%%:*}"
-    label="$(pq_gate_token "$profile")"
-    if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" != yes ]]; then
-      case "$profile" in
-        ubuntu) profile=baseline-linux ;;
-        ubuntu24) profile=ubuntu-24.04 ;;
-        rocky) profile=rocky-linux-8.10 ;;
-        aws_linux) profile=amazon-linux-2023 ;;
-        macos) profile=macos-arm64 ;;
-        windows) profile=windows-10 ;;
-      esac
-    fi
-    key="PLATFORM_$(pq_gate_token "$profile")_REAL_E2E"
-    if grep -Fxq "$key=PASS" "$PROD_QUAL_GATES" &&
-       grep -Fxq "${label}_SSH=FAIL" "$PROD_QUAL_GATES"; then
-      pq_gate "${label}_SSH" PASS
-    fi
-  done
+  return 0
 }
 
 pq_failed_gates() {

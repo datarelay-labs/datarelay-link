@@ -148,10 +148,9 @@ run_case
             proc=subprocess.run(['bash','-c','source tests/lib/prod-qual-common.sh; PROD_QUAL_GATES="$1"; pq_reconcile_client_ssh_gates; pq_failed_gates', '_',str(gates)],
                                 cwd=ROOT,env=env,capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
-            self.assertIn('UBUNTU_24_04_SSH=PASS',gates.read_text())
-            for x in ('WINDOWS_10_SSH=FAIL','DEBIAN_13_SSH=FAIL','SERVER_SSH=FAIL'):
+            self.assertIn('UBUNTU_24_04_SSH=FAIL',gates.read_text())
+            for x in ('UBUNTU_24_04_SSH=FAIL','WINDOWS_10_SSH=FAIL','DEBIAN_13_SSH=FAIL','SERVER_SSH=FAIL'):
                 self.assertIn(x,proc.stdout)
-            self.assertNotIn('UBUNTU_24_04_SSH=FAIL',proc.stdout)
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
