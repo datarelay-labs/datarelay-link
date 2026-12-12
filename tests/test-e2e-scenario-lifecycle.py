@@ -111,7 +111,7 @@ class LifecycleTest(unittest.TestCase):
         life.close(root,'U-001','PARTIAL','DONE','cleanup.txt','fixture',{'direct':'direct.json','ai':'ai.json'})
     def test_unconfigured_host_never_allocated(self):
         with self.assertRaisesRegex(ValueError,'canonical assigned candidates'):
-            life.begin(self.root,'U-001',['server','docker-fallback'],'forbidden')
+            life.begin(self.root,'U-001',['server','unassigned-substitute'],'forbidden')
         self.start()
         self.criteria('U-001',['PASS','PASS','PASS'])
         self.record('U-001','PASS')
@@ -120,7 +120,7 @@ class LifecycleTest(unittest.TestCase):
     def test_owner_estate_contract(self):
         for name in ('FULL_USER_E2E_SCENARIOS','CLI_ONLY_E2E_SCENARIOS','E2E_EXECUTION_PROCEDURE'):
             doc=(ROOT/'docs'/ (name+'.md')).read_text().lower()
-            for term in ('docker','podman','lxc/lxd','reuse','snapshot','backup'):
+            for term in ('native','reuse','snapshot','backup'):
                 self.assertIn(term,doc,name)
         for name in ('FULL_USER_E2E_SCENARIOS','CLI_ONLY_E2E_SCENARIOS'):
             doc=(ROOT/'docs'/(name+'.md')).read_text().lower()
