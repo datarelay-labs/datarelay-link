@@ -16,7 +16,9 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -272,10 +274,50 @@ def unit_test_get_delete_transfer_encoding_rejection():
     pass_('ALLOCATOR_GET_DELETE_TRANSFER_ENCODING_REJECTED')
 
 
+def test_delete_remote_service_unavailable_closes_socket():
+    """A rejected DELETE body must not become the next keep-alive request."""
+    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+    original_mgmt_sync = allocator.MGMT_SYNC
+    allocator.MGMT_SYNC = None
+    server = worker = None
+    client = None
+    try:
+        server = HTTPServer(('127.0.0.1', 0), handler_type)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        client = socket.create_connection(server.server_address, timeout=3)
+        client.sendall(
+            b'DELETE /v1/remote-services/item HTTP/1.1\r\n'
+            b'Host: localhost\r\nContent-Length: 3\r\n\r\nabc'
+            b'GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        response = b''
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            response += chunk
+        head = response.split(b'\r\n\r\n', 1)[0].lower()
+        if b' 400 ' not in head.split(b'\r\n', 1)[0] or b'connection: close' not in head:
+            fail('unavailable remote-service DELETE did not reject and close', response[:500])
+        if response.count(b'HTTP/1.1 ') != 1:
+            fail('unread DELETE body was parsed as another HTTP request', response[:500])
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if worker is not None:
+            worker.join(timeout=2)
+        allocator.MGMT_SYNC = original_mgmt_sync
+    pass_('ALLOCATOR_DELETE_REMOTE_SERVICE_UNAVAILABLE_CLOSES')
+
+
 def main():
     unit_test_chunked_rejection()
     unit_test_content_length_rejection()
     unit_test_get_delete_transfer_encoding_rejection()
+    test_delete_remote_service_unavailable_closes_socket()
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
         port = helpers.free_port()
