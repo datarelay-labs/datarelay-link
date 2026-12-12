@@ -136,13 +136,6 @@ pq_gate_token() {
   printf '%s' "${token//./_}"
 }
 
-# A real E2E PASS cannot erase a prior SSH failure. A fresh SSH gate run must
-# produce the PASS explicitly; reconciliation is retained as a no-op for
-# callers that still invoke this compatibility hook.
-pq_reconcile_client_ssh_gates() {
-  return 0
-}
-
 pq_failed_gates() {
   grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
 }

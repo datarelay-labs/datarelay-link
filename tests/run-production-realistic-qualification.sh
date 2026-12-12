@@ -474,8 +474,7 @@ else
   echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
 fi
 
-# Determine pass result. Reconcile only same-platform real evidence.
-pq_reconcile_client_ssh_gates
+# Determine pass result. Existing SSH failures remain independent blocking gates.
 # Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
 FAIL_COUNT="$(pq_failed_gates | wc -l | tr -d ' ')"
 FINAL_RC=0
