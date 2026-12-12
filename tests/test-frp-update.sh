@@ -562,6 +562,24 @@ FRP_FIXTURE="$ROOT/third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.g
 [[ -f "$FRP_FIXTURE" ]] || fail "Server-local FRP test artifact missing"
 L="$WORKDIR/client-missing-engine"
 setup_client_tree "$L"
+mkdir -p "$L/etc/frp"
+printf '%s\n' '{"version":1,"url":"http://proxy.example.test:3128"}' >"$L/etc/frp/agent-proxy.json"
+chmod 600 "$L/etc/frp/agent-proxy.json"
+mkdir -p "$L/usr/local/lib/drlink"
+cp "$ROOT/lib/drlink_install_transport.py" "$L/usr/local/lib/drlink/drlink_install_transport.py"
+cat >"$WORKDIR/assert-recovery-proxy.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "usr/local/lib/drlink"))
+import drlink_install_transport as transport
+proxy = transport.load_customer_proxy(sys.argv[2])
+assert (proxy.host, proxy.port) == ("proxy.example.test", 3128)
+PY
+# The update engine uses the same Server-local artifact transport as product
+# repair. Its proxy store reader must work when the optional CLI module is gone.
+rm -f "$L/usr/local/lib/drlink/drlink_agent_proxy.py"
+PYTHONDONTWRITEBYTECODE=1 python3 -B \
+  "$WORKDIR/assert-recovery-proxy.py" "$L" "$L"
+pass "engine repair can read saved proxy without Agent proxy CLI module"
 L_URL_LOG="$WORKDIR/client-missing-url.log"
 : >"$L_URL_LOG"
 L_OUT="$WORKDIR/client-missing.out"

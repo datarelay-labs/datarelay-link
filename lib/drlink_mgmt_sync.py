@@ -654,32 +654,16 @@ def _customer_proxy_for_management(root: Optional[str] = None):
     exports DRLINK_CUSTOMER_PROXY for installer-owned requests; generic proxy
     environment variables must not silently change Direct mode.
     """
-    global AGENT_PROXY
-    if AGENT_PROXY is None:
-        # The Server artifact transport is also the recovery path for this
-        # module. If the optional proxy module is absent, proceed Direct only
-        # when no saved proxy store exists; never bypass a configured proxy.
-        if str(os.environ.get("DRLINK_CUSTOMER_PROXY") or "").strip():
-            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
-        candidates = []
-        if root:
-            candidates.extend((
-                Path(root) / "etc/frp/agent-proxy.json",
-                Path(root) / "etc/drlink/agent-proxy.json",
-            ))
-        candidates.extend((Path("/etc/frp/agent-proxy.json"), Path("/etc/drlink/agent-proxy.json")))
-        if any(path.exists() or path.is_symlink() for path in candidates):
-            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
-        return None
-    proxy = AGENT_PROXY.load_proxy(root)
+    import drlink_install_transport as install_transport
+    proxy = install_transport.load_customer_proxy(root)
     if proxy is not None:
         return proxy
     explicit = str(os.environ.get("DRLINK_CUSTOMER_PROXY") or "").strip()
     if not explicit:
         return None
     try:
-        return AGENT_PROXY.parse_proxy_url(explicit)
-    except AGENT_PROXY.ProxyConfigError as exc:
+        return install_transport.parse_proxy_url(explicit)
+    except install_transport.ProxyConfigError as exc:
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
 
 
@@ -717,7 +701,10 @@ def _request_json(
         # AP-1: this Agent's saved customer proxy (if any) carries the call;
         # a failing proxy is an error, never a silent direct connection.
         customer_proxy = _customer_proxy_for_management(root)
-    except AGENT_PROXY.ProxyConfigError as exc:
+    except Exception as exc:
+        import drlink_install_transport as install_transport
+        if not isinstance(exc, install_transport.ProxyConfigError):
+            raise
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
     try:
         # build_opener(None, ctx) is a pinned direct connection: environment

@@ -511,7 +511,7 @@ show proxy
 unset proxy
 ```
 
-`set proxy` supports guided safe local authentication input when necessary; validate the route and apply to that Agent only, preserving identity/ports and recovering prior configuration on failed activation. `show proxy` and `show status` mask credentials; diagnostics report proxy failure without secrets. `unset proxy` explicitly restores direct connection. Existing restart, synchronize, update product/engine and remote-service commands retain their grammar. No OS-wide proxy or general Internet Access rule changes. Installation downloads use existing Egress engine with a short-lived enrollment/update grant automatically. See roadmap IE/AP.
+`set proxy` supports guided safe local authentication input when necessary; validate the route and apply to that Agent only, preserving identity/ports and recovering prior configuration on failed activation. `show proxy` and `show status` mask credentials; Agent status and reachability checks use the saved proxy when configured and fail closed if that setting is unreadable. Diagnostics report proxy failure without secrets. `unset proxy` explicitly restores direct connection. Existing restart, synchronize, update product/engine and remote-service commands retain their grammar. No OS-wide proxy or general Internet Access rule changes. Installation downloads use existing Egress engine with a short-lived enrollment/update grant automatically. See roadmap IE/AP.
 
 ## 11. Remote Service contract
 

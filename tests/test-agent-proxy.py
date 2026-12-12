@@ -75,6 +75,70 @@ class Store(unittest.TestCase):
         with self.assertRaises(AP.ProxyConfigError):
             AP.load_proxy(self.root)
 
+    def test_recovery_transport_is_single_source_for_store_format(self):
+        import drlink_install_transport as transport
+        cfg = AP.parse_proxy_url("http://alice:s3cret@proxy.example:3128")
+        AP.save_proxy(cfg, self.root)
+        self.assertEqual(transport.load_customer_proxy(self.root), cfg)
+        self.assertEqual(AP.parse_proxy_url, transport.parse_proxy_url)
+
+    def test_recovery_transport_rejects_invalid_store(self):
+        import drlink_install_transport as transport
+        (Path(self.root) / "etc/frp/agent-proxy.json").write_text('{"version":1,"url":"socks5://proxy:5"}')
+        with self.assertRaises(transport.ProxyConfigError):
+            transport.load_customer_proxy(self.root)
+
+
+class ReachabilityProxyRouting(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "etc/frp").mkdir(parents=True)
+        (self.root / "etc/frp/agent-proxy.json").write_text(
+            json.dumps({"version": 1, "url": "http://proxy.example:3128"}))
+        import drlink_v24 as v24
+        self.v24 = v24
+
+    def test_saved_proxy_is_used_without_direct_probe(self):
+        from unittest import mock
+        import drlink_agent_proxy
+        with mock.patch.object(self.v24, "load_agent_server_endpoint", return_value=("server.example", 6099)), \
+             mock.patch.object(drlink_agent_proxy, "connect_tunnel", return_value=200) as tunnel, \
+             mock.patch.object(self.v24, "_probe_tcp", side_effect=AssertionError("direct fallback")):
+            self.assertTrue(self.v24.detect_server_reachable(root=str(self.root)))
+        self.assertEqual(tunnel.call_args.args[1:3], ("server.example", 6099))
+
+    def test_no_saved_proxy_keeps_direct_probe(self):
+        from unittest import mock
+        (self.root / "etc/frp/agent-proxy.json").unlink()
+        with mock.patch.object(self.v24, "load_agent_server_endpoint", return_value=("server.example", 6099)), \
+             mock.patch.object(self.v24, "_probe_tcp", return_value=True) as direct:
+            self.assertTrue(self.v24.detect_server_reachable(root=str(self.root)))
+        direct.assert_called_once_with("server.example", 6099, timeout=0.75)
+
+    def test_bad_proxy_store_fails_closed_without_direct_probe(self):
+        from unittest import mock
+        (self.root / "etc/frp/agent-proxy.json").write_text("invalid")
+        with mock.patch.object(self.v24, "load_agent_server_endpoint", return_value=("server.example", 6099)), \
+             mock.patch.object(self.v24, "_probe_tcp", side_effect=AssertionError("direct fallback")):
+            self.assertFalse(self.v24.detect_server_reachable(root=str(self.root)))
+
+    def test_management_recovery_reads_saved_proxy_without_agent_proxy_module(self):
+        from unittest import mock
+        import drlink_mgmt_sync as mgmt
+        with mock.patch.object(mgmt, "AGENT_PROXY", None):
+            cfg = mgmt._customer_proxy_for_management(str(self.root))
+        self.assertEqual((cfg.host, cfg.port), ("proxy.example", 3128))
+
+    def test_management_recovery_invalid_store_fails_closed_without_agent_proxy_module(self):
+        from unittest import mock
+        import drlink_mgmt_sync as mgmt
+        (self.root / "etc/frp/agent-proxy.json").write_text("invalid")
+        with mock.patch.object(mgmt, "AGENT_PROXY", None):
+            with self.assertRaises(Exception):
+                mgmt._customer_proxy_for_management(str(self.root))
+
 
 class FrpLine(unittest.TestCase):
     def test_no_proxy_emits_nothing(self):

@@ -5869,6 +5869,17 @@ def detect_server_reachable(plane_db=None, root: Optional[str] = None) -> bool:
     if endpoint is None:
         return False
     host, port = endpoint
+    # A configured customer proxy is mandatory for every Agent->Server probe.
+    # Read the store from the repair-path module so status remains available
+    # when the optional Agent proxy CLI module is damaged.
+    try:
+        import drlink_install_transport as install_transport
+        proxy = install_transport.load_customer_proxy(marker_root)
+        if proxy is not None:
+            import drlink_agent_proxy as agent_proxy
+            return agent_proxy.connect_tunnel(proxy, host, int(port), timeout=0.75) == 200
+    except Exception:
+        return False
     return _probe_tcp(host, port, timeout=0.75)
 
 

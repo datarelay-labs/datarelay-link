@@ -20,16 +20,112 @@ import stat
 import subprocess
 import sys
 import threading
-from urllib.parse import urlsplit
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
 RELAY_IDLE_TIMEOUT = 120.0
 _AUTHORITY_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$")
+_PROXY_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 
 
 class TransportError(Exception):
     pass
+
+
+class ProxyConfigError(ValueError):
+    """Invalid or unreadable saved customer proxy; callers must fail closed."""
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    host: str
+    port: int
+    username: str = field(default="", repr=False)
+    password: str = field(default="", repr=False)
+
+    @property
+    def authenticated(self):
+        return bool(self.username or self.password)
+
+    @property
+    def endpoint(self):
+        host = "[%s]" % self.host if ":" in self.host else self.host
+        return "http://%s:%d" % (host, self.port)
+
+    def url(self):
+        if not self.authenticated:
+            return self.endpoint
+        user = quote(self.username, safe="") + ":" + quote(self.password, safe="")
+        return self.endpoint.replace("http://", "http://%s@" % user, 1)
+
+    def display(self):
+        return "%s (%s)" % (self.endpoint, "authenticated" if self.authenticated else "no authentication")
+
+    __str__ = display
+    __repr__ = display
+
+
+def parse_proxy_url(text):
+    if not isinstance(text, str) or not text or any(c.isspace() or ord(c) < 32 for c in text):
+        raise ProxyConfigError("Proxy URL must be a single http://HOST:PORT value.")
+    try:
+        parts = urlsplit(text)
+        port, host = parts.port, parts.hostname
+    except ValueError:
+        raise ProxyConfigError("Proxy URL is malformed.") from None
+    if parts.scheme != "http" or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ProxyConfigError("Only a plain http:// CONNECT proxy URL is supported.")
+    if not host or port is None or not 1 <= port <= 65535:
+        raise ProxyConfigError("Proxy URL needs a host and a port from 1 to 65535.")
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ProxyConfigError("Proxy host is invalid.") from None
+    elif not _PROXY_HOST_RE.match(host):
+        raise ProxyConfigError("Proxy host is invalid.")
+    return ProxyConfig(host, port, unquote(parts.username or ""), unquote(parts.password or ""))
+
+
+def load_customer_proxy(root=None):
+    base = Path(root) if root else Path("/")
+    candidates = [base / "etc/frp/agent-proxy.json", base / "etc/drlink/agent-proxy.json"]
+    try:
+        for directory in (base / "Library/Application Support/DataRelayLink",):
+            candidates.append(directory / "agent-proxy.json")
+        path = next((p for p in candidates if os.path.lexists(str(p))), None)
+        if path is None:
+            return None
+        if not path.is_file():
+            raise ValueError("not a regular file")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("version") != 1:
+            raise ValueError("invalid store")
+        return parse_proxy_url(value["url"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ProxyConfigError("Customer proxy setting is unreadable. Run unset proxy, then set proxy again.") from None
+
+
+def read_customer_proxy_store(path):
+    path = Path(path)
+    try:
+        present = os.path.lexists(str(path))
+        if not present:
+            return None
+        if not path.is_file():
+            raise ValueError("not a regular file")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("version") != 1:
+            raise ValueError("invalid store")
+        return parse_proxy_url(value["url"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ProxyConfigError("Customer proxy setting is unreadable. Run unset proxy, then set proxy again.") from None
 
 
 def parse_authority(value, allow_ip=False):

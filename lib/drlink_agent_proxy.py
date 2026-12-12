@@ -8,7 +8,6 @@ own management HTTPS client.  No proxy engine lives here.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
@@ -16,83 +15,17 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
+
+import drlink_install_transport as _install_transport
 
 STORE_NAME = "agent-proxy.json"
 CANDIDATE_NAME = "agent-proxy.json.candidate"
 PREVIOUS_NAME = "agent-proxy.json.previous"
 STORE_VERSION = 1
-_HOST_RE = re.compile(
-    r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
-    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
-)
-
-
-class ProxyConfigError(ValueError):
-    """Invalid or unreadable customer proxy setting (never falls back to direct)."""
-
-
-@dataclass(frozen=True)
-class ProxyConfig:
-    host: str
-    port: int
-    username: str = field(default="", repr=False)
-    password: str = field(default="", repr=False)
-
-    @property
-    def authenticated(self) -> bool:
-        return bool(self.username or self.password)
-
-    @property
-    def endpoint(self) -> str:
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host}:{self.port}"
-
-    def display(self) -> str:
-        auth = "authenticated" if self.authenticated else "no authentication"
-        return f"{self.endpoint} ({auth})"
-
-    def url(self) -> str:
-        """Full URL including percent-encoded credentials (secret; local use only)."""
-        if not self.authenticated:
-            return self.endpoint
-        # Always "user:password" (password may be empty): a bare "user@" would
-        # make Python and Go clients drop Proxy-Authorization entirely.
-        user = quote(self.username, safe="") + ":" + quote(self.password, safe="")
-        return self.endpoint.replace("http://", f"http://{user}@", 1)
-
-    __str__ = display
-    __repr__ = display
-
-
-def parse_proxy_url(text: str) -> ProxyConfig:
-    if not isinstance(text, str) or not text or any(c.isspace() or ord(c) < 32 for c in text):
-        raise ProxyConfigError("Proxy URL must be a single http://HOST:PORT value.")
-    try:
-        parts = urlsplit(text)
-        port = parts.port
-        host = parts.hostname
-    except ValueError:
-        raise ProxyConfigError("Proxy URL is malformed.") from None
-    if parts.scheme != "http":
-        raise ProxyConfigError("Only http:// CONNECT proxies are supported.")
-    if parts.path not in ("", "/") or parts.query or parts.fragment:
-        raise ProxyConfigError("Proxy URL must not contain a path, query or fragment.")
-    if not host or port is None or not (1 <= port <= 65535):
-        raise ProxyConfigError("Proxy URL needs a host and a port from 1 to 65535.")
-    if ":" in host:
-        try:
-            ipaddress.IPv6Address(host)
-        except ValueError:
-            raise ProxyConfigError("Proxy host is not a valid IPv6 address.") from None
-    elif not _HOST_RE.match(host):
-        raise ProxyConfigError("Proxy host is not a valid host name or address.")
-    return ProxyConfig(
-        host=host,
-        port=port,
-        username=unquote(parts.username or ""),
-        password=unquote(parts.password or ""),
-    )
+ProxyConfigError = _install_transport.ProxyConfigError
+ProxyConfig = _install_transport.ProxyConfig
+parse_proxy_url = _install_transport.parse_proxy_url
 
 
 def _store_candidates(root: Optional[str] = None) -> List[Path]:
@@ -130,31 +63,7 @@ def load_proxy_beside(config_path) -> Optional[ProxyConfig]:
 
 
 def _read_store(path: Path) -> Optional[ProxyConfig]:
-    try:
-        present = os.path.lexists(path)
-        regular = present and path.is_file()
-    except OSError:
-        raise ProxyConfigError(
-            "Customer proxy setting is unreadable. Run unset proxy, then set proxy again."
-        ) from None
-    if not present:
-        return None
-    if not regular:
-        # A directory or dangling link where the setting should be is damage,
-        # not "no proxy": treating it as Direct would bypass the proxy.
-        raise ProxyConfigError(
-            "Customer proxy setting is not a regular file. Remove it, then set proxy again."
-        )
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if raw.get("version") != STORE_VERSION:
-            raise ValueError("version")
-        return parse_proxy_url(raw["url"])
-    except (OSError, ValueError, KeyError, AttributeError, TypeError):
-        # Fail closed: a damaged setting must never silently become Direct.
-        raise ProxyConfigError(
-            "Customer proxy setting is unreadable. Run unset proxy, then set proxy again."
-        ) from None
+    return _install_transport.read_customer_proxy_store(path)
 
 
 def save_proxy(cfg: ProxyConfig, root: Optional[str] = None) -> Path:

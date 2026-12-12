@@ -248,6 +248,7 @@ export MOCK_REMOTE_DIR="$REMOTE"
 export MOCK_CURL_LOG="$WORKDIR/curl.log"
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/client-hooks.log"
 export FRP_ARTIFACT_CURL_LOG="$WORKDIR/artifact-curl.log"
+export FRP_CUSTOMER_PROXY_LOG="$WORKDIR/customer-proxy.log"
 unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE || true
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
@@ -270,6 +271,14 @@ install_mock_artifact_transport() {
   cat >>"$FRP_CLIENT_LIB" <<'EOF'
 frp_client_server_artifact_curl() {
   printf '%s\n' "$*" >>"$FRP_ARTIFACT_CURL_LOG"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$FRP_CLIENT_TEST_ROOT" "$FRP_CUSTOMER_PROXY_LOG" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "usr/local/lib/drlink"))
+import drlink_install_transport as transport
+proxy = transport.load_customer_proxy(sys.argv[1])
+with open(sys.argv[2], "a", encoding="utf-8") as stream:
+    stream.write("direct\n" if proxy is None else "%s:%d\n" % (proxy.host, proxy.port))
+PY
   curl --max-redirs 0 "$@"
 }
 EOF
@@ -283,6 +292,7 @@ PY
 install_mock_artifact_transport
 
 snapshot_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
+cp "$CLIENT/etc/frp/frpc.toml" "$WORKDIR/frpc.initial"
 CHECK_TOOL_SHA="$(sha "$CLIENT/usr/local/bin/drlink")"
 if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"; then
   fail "missing Server-local update artifact was accepted"
@@ -490,6 +500,9 @@ pass "SAME_VERSION_SAME_BUILD"
 
 # The artifact fetch path must survive damage to the module being repaired.
 : >"$MOCK_CURL_LOG"
+printf '%s\n' '{"version":1,"url":"http://proxy.example.test:3128"}' >"$CLIENT/etc/frp/agent-proxy.json"
+chmod 0600 "$CLIENT/etc/frp/agent-proxy.json"
+: >"$FRP_CUSTOMER_PROXY_LOG"
 rm -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py"
 FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
@@ -497,11 +510,24 @@ FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
 [[ -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py" ]] || fail "missing Agent proxy module was not repaired"
 grep -q 'Installed Agent files are missing or damaged' "$WORKDIR/missing-agent-proxy-repair.err" \
   || fail "missing Agent module was not classified as damaged"
-assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+grep -qx 'proxy.example.test:3128' "$FRP_CUSTOMER_PROXY_LOG" \
+  || fail "product repair did not load the saved proxy after Agent proxy module removal"
+python3 - "$CLIENT/etc/frp/client-state.json" "$WORKDIR/server-local.before" "$CLIENT/etc/frp/agent-proxy.json" <<'PY'
+import json, sys
+from pathlib import Path
+state = json.loads(Path(sys.argv[1]).read_text())
+before = json.loads(Path(sys.argv[2]).read_text())
+proxy = json.loads(Path(sys.argv[3]).read_text())
+assert state["machine_id"] == before["machine_id"]
+assert proxy["version"] == 1 and "proxy.example.test:3128" in proxy["url"]
+PY
+[[ $? -eq 0 ]] || fail "product repair changed identity or lost the customer proxy setting"
 if grep -q 'updates.example.test\|raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "damaged Agent repair used an external update source"
 fi
 pass "SERVER_LOCAL_REPAIRS_MISSING_AGENT_MODULE"
+rm -f "$CLIENT/etc/frp/agent-proxy.json"
+cp "$WORKDIR/frpc.initial" "$CLIENT/etc/frp/frpc.toml"
 
 install_mock_artifact_transport
 printf '\n# damaged local copy\n' >>"$CLIENT/usr/local/lib/drlink/drlink_mgmt_sync.py"
