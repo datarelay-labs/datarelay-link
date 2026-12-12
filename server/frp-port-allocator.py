@@ -3964,12 +3964,24 @@ def make_handler(allocator):
             previous_timeout = self.request.gettimeout()
             drained = 0
 
-            def read_line(limit):
+            def read_bytes(count):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return b''
                 self.request.settimeout(left)
-                return self.rfile.readline(limit)
+                read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                return read_once(count)
+
+            def read_line(limit):
+                line = bytearray()
+                while len(line) < limit:
+                    byte = read_bytes(1)
+                    if not byte:
+                        return bytes(line)
+                    line.extend(byte)
+                    if line.endswith(b'\r\n'):
+                        return bytes(line)
+                return bytes(line)
 
             try:
                 while True:
@@ -3995,15 +4007,11 @@ def make_handler(allocator):
                         return
                     remaining = size
                     while remaining > 0:
-                        left = deadline - time.monotonic()
-                        if left <= 0:
-                            return
-                        self.request.settimeout(left)
-                        chunk = self.rfile.read(min(65536, remaining))
+                        chunk = read_bytes(min(65536, remaining))
                         if not chunk:
                             return
                         remaining -= len(chunk)
-                    if self.rfile.read(2) != b'\r\n':
+                    if read_bytes(2) != b'\r\n':
                         return
                     drained += size
             except OSError:
@@ -4134,6 +4142,16 @@ def make_handler(allocator):
         def do_GET(self):
             def _handle():
                 allocator.reload_cfg_if_changed()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                length_values = self.headers.get_all('Content-Length') or []
+                has_body = bool(transfer_encoding) or any(value.strip() not in ('', '0') for value in length_values)
+                if has_body:
+                    self._reject_request_body(
+                        400, {'error': 'request body not supported'}, None,
+                        transfer_encoding=transfer_encoding if transfer_encoding else None,
+                        has_content_length=bool(length_values),
+                    )
+                    return
                 path = self._request_path()
                 if self._handle_entry_get(path):
                     return
@@ -4401,6 +4419,14 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:

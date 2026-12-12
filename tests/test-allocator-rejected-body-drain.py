@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
@@ -117,10 +119,92 @@ def unit_test_chunked_rejection():
         fail('oversized chunked body was read beyond the drain bound')
     if sent != [(400, {'error': 'invalid request body length'}, True)]:
         fail('oversized chunked rejection did not close the connection', sent)
+
+    for size_line in (b'xyz', b'-1', b'0x10', b'+1'):
+        handler.rfile = io.BytesIO(size_line + b'\r\nbody remains unread')
+        handler._drain_rejected_chunked_body()
+        if handler.rfile.read() != b'body remains unread':
+            fail('invalid chunk size was not rejected without consuming the body', size_line)
+
+    handler.rfile = io.BytesIO(b'100001\r\nbody remains unread')
+    handler._drain_rejected_chunked_body()
+    if handler.rfile.read() != b'body remains unread':
+        fail('oversized chunk was read beyond the drain bound')
+
+    handler.rfile = io.BytesIO(b'0\r\n' + b'X' * 8193 + b'\r\n\r\n')
+    handler._drain_rejected_chunked_body()
+    if handler.rfile.read() != b'\r\n\r\n':
+        fail('oversized trailer was not rejected at its bound')
+
+    handler.rfile = io.BytesIO(b'0\r\n' + b'X' * 4094 + b'\r\n' +
+                               b'Y' * 4094 + b'\r\nZ: 1\r\n\r\n')
+    handler._drain_rejected_chunked_body()
+    if handler.rfile.read() != b'\r\n':
+        fail('aggregate trailer bytes exceeded the configured limit')
+
+    handler.rfile = io.BytesIO(b'4\r\nab')
+    handler._drain_rejected_chunked_body()
+    if handler.rfile.read() != b'':
+        fail('abruptly closed chunk body was not consumed to EOF')
+
+    class SlowReader(io.BytesIO):
+        def __init__(self, data, clock):
+            super().__init__(data)
+            self.clock = clock
+
+        def read1(self, size=-1):
+            self.clock[0] += 1.0
+            return super().read(size)
+
+    clock = [100.0]
+    handler.rfile = SlowReader(b'100\r\n' + b'x' * 256 + b'\r\n0\r\n\r\n', clock)
+    with patch.object(allocator.time, 'monotonic', side_effect=lambda: clock[0]):
+        handler._drain_rejected_chunked_body()
+    if handler.rfile.tell() >= len(handler.rfile.getvalue()):
+        fail('trickling chunked body exceeded the total drain deadline')
+    if handler.request.gettimeout() != 30:
+        fail('deadline expiry did not restore socket timeout')
+
+    for transfer_encoding, has_content_length in ((['chunked', 'chunked'], False),
+                                                    (['chunked'], True)):
+        handler.rfile = io.BytesIO(b'0\r\n\r\n')
+        sent.clear()
+        handler._reject_request_body(
+            400, {'error': 'invalid request body length'}, None,
+            transfer_encoding=transfer_encoding,
+            has_content_length=has_content_length)
+        if handler.rfile.read() != b'0\r\n\r\n':
+            fail('ambiguous transfer encoding was unexpectedly drained')
+        if sent != [(400, {'error': 'invalid request body length'}, True)]:
+            fail('ambiguous transfer encoding did not close the connection', sent)
     pass_('ALLOCATOR_CHUNKED_REJECTED_BODY_UNIT')
 
 
+def unit_test_get_delete_transfer_encoding_rejection():
+    from email.message import Message
+
+    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+    for method in ('do_GET', 'do_DELETE'):
+        handler = handler_type.__new__(handler_type)
+        handler.request = FakeRequest()
+        handler.rfile = io.BytesIO(b'0\r\n\r\n')
+        handler.headers = Message()
+        handler.headers.add_header('Transfer-Encoding', 'chunked')
+        sent = []
+        handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+        handler._with_slot = lambda fn: fn()
+        handler._request_path = lambda: '/healthz'
+        getattr(handler, method)()
+        if handler.rfile.read() != b'':
+            fail('%s did not consume the bounded chunked body before closing' % method)
+        if not sent or not sent[-1][2] or sent[-1][0] != 400:
+            fail('%s did not reject chunked body with Connection: close' % method, sent)
+    pass_('ALLOCATOR_GET_DELETE_TRANSFER_ENCODING_REJECTED')
+
+
 def main():
+    unit_test_chunked_rejection()
+    unit_test_get_delete_transfer_encoding_rejection()
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
         port = helpers.free_port()
@@ -241,5 +325,6 @@ def main():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--unit-only']:
         unit_test_chunked_rejection()
+        unit_test_get_delete_transfer_encoding_rejection()
     else:
         main()
