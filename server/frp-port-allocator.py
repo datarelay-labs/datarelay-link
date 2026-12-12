@@ -3920,7 +3920,8 @@ def make_handler(allocator):
             self.end_headers()
             self.wfile.write(body)
 
-        def _reject_request_body(self, code, data, declared_length):
+        def _reject_request_body(self, code, data, declared_length,
+                                 transfer_encoding=None, has_content_length=False):
             """Refuse a request body without leaving it unread on the socket.
 
             A bounded body is consumed first so the sender finishes writing and
@@ -3928,7 +3929,11 @@ def make_handler(allocator):
             and the connection is closed so its bytes can never be parsed as the
             next request.
             """
-            if isinstance(declared_length, int) and \
+            if transfer_encoding is not None:
+                if (not has_content_length and len(transfer_encoding) == 1 and
+                        transfer_encoding[0].strip().lower() == 'chunked'):
+                    self._drain_rejected_chunked_body()
+            elif isinstance(declared_length, int) and \
                     0 < declared_length <= ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT:
                 remaining = declared_length
                 deadline = time.monotonic() + \
@@ -3952,6 +3957,62 @@ def make_handler(allocator):
                     except OSError:
                         pass
             self.send_json(code, data, close=True)
+
+        def _drain_rejected_chunked_body(self):
+            """Consume one bounded chunked body under the shared drain deadline."""
+            deadline = time.monotonic() + ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+            previous_timeout = self.request.gettimeout()
+            drained = 0
+
+            def read_line(limit):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return b''
+                self.request.settimeout(left)
+                return self.rfile.readline(limit)
+
+            try:
+                while True:
+                    line = read_line(4097)
+                    if not line or len(line) > 4096 or not line.endswith(b'\r\n'):
+                        return
+                    size_text = line[:-2].split(b';', 1)[0].strip()
+                    if not size_text or any(c not in b'0123456789abcdefABCDEF' for c in size_text):
+                        return
+                    size = int(size_text, 16)
+                    if size == 0:
+                        trailer_bytes = 0
+                        while True:
+                            trailer = read_line(8193)
+                            if not trailer or len(trailer) > 8192 or not trailer.endswith(b'\r\n'):
+                                return
+                            trailer_bytes += len(trailer)
+                            if trailer_bytes > 8192:
+                                return
+                            if trailer == b'\r\n':
+                                return
+                    if size > ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT - drained:
+                        return
+                    remaining = size
+                    while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            return
+                        self.request.settimeout(left)
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            return
+                        remaining -= len(chunk)
+                    if self.rfile.read(2) != b'\r\n':
+                        return
+                    drained += size
+            except OSError:
+                return
+            finally:
+                try:
+                    self.request.settimeout(previous_timeout)
+                except OSError:
+                    pass
 
         def _send_bootstrap_headers(self, code, content_type, body):
             if isinstance(body, str):
@@ -4196,6 +4257,14 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
                 length = None
                 try:
                     length = int(self.headers.get('Content-Length', '0'))

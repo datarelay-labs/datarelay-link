@@ -9,6 +9,7 @@ answered 502. The test exercises the sender side deterministically: the
 sender starts the body only after the allocator would already have replied.
 """
 import importlib.util
+import io
 import os
 import socket
 import ssl
@@ -21,6 +22,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import frp_pki  # noqa: E402
+
+allocator_spec = importlib.util.spec_from_file_location(
+    'frp_port_allocator', str(ROOT / 'server' / 'frp-port-allocator.py'))
+allocator = importlib.util.module_from_spec(allocator_spec)
+allocator_spec.loader.exec_module(allocator)
 
 spec = importlib.util.spec_from_file_location(
     'frontend_proxy_helpers', str(ROOT / 'tests' / 'test-frontend-proxy.py'))
@@ -66,6 +72,54 @@ def request_head(length):
     ).encode()
 
 
+def chunked_request_head():
+    return (
+        b'POST /v1/remote-services-status HTTP/1.1\r\n'
+        b'Host: 127.0.0.1\r\n'
+        b'Transfer-Encoding: chunked\r\n\r\n'
+    )
+
+
+class FakeRequest:
+    def __init__(self):
+        self.timeout = 30
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeout = value
+
+
+def unit_test_chunked_rejection():
+    handler_type = allocator.make_handler(None)
+    handler = handler_type.__new__(handler_type)
+    handler.request = FakeRequest()
+    handler.rfile = io.BytesIO(b'3\r\nabc\r\n0\r\nX-Test: yes\r\n\r\n')
+    sent = []
+    handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+    handler._reject_request_body(
+        400, {'error': 'invalid request body length'}, None,
+        transfer_encoding=['chunked'], has_content_length=False)
+    if handler.rfile.read() != b'':
+        fail('bounded chunked body was not fully consumed')
+    if handler.request.gettimeout() != 30:
+        fail('chunked drain did not restore socket timeout')
+    if sent != [(400, {'error': 'invalid request body length'}, True)]:
+        fail('chunked rejection did not send a closing response', sent)
+
+    handler.rfile = io.BytesIO(b'100001\r\nbody remains unread')
+    sent.clear()
+    handler._reject_request_body(
+        400, {'error': 'invalid request body length'}, None,
+        transfer_encoding=['chunked'], has_content_length=False)
+    if handler.rfile.read() != b'body remains unread':
+        fail('oversized chunked body was read beyond the drain bound')
+    if sent != [(400, {'error': 'invalid request body length'}, True)]:
+        fail('oversized chunked rejection did not close the connection', sent)
+    pass_('ALLOCATOR_CHUNKED_REJECTED_BODY_UNIT')
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
@@ -107,6 +161,31 @@ def main():
             if 'connection: close' not in head.lower():
                 fail('refused body must close the connection', head)
             pass_('ALLOCATOR_REFUSED_BODY_CONSUMED_BEFORE_REPLY')
+
+            # 1b. Chunked bodies without Content-Length are also drained within
+            # the same bound before the refused response closes the connection.
+            body = b'x' * 70000
+            framed = ('%x\r\n' % len(body)).encode() + body + b'\r\n0\r\n\r\n'
+            sock = tls_connect(port, pki['ca_crt'])
+            try:
+                sock.sendall(chunked_request_head())
+                sock.settimeout(0.3)
+                try:
+                    early = sock.recv(1)
+                except socket.timeout:
+                    early = b''
+                if early:
+                    fail('chunked request was refused before its body was consumed', early)
+                sock.settimeout(10)
+                sock.sendall(framed)
+                head, body = read_response(sock)
+            finally:
+                sock.close()
+            if ' 400 ' not in head.split('\r\n')[0] or b'invalid request body length' not in body:
+                fail('chunked refused body answer', (head, body[:200]))
+            if 'connection: close' not in head.lower():
+                fail('chunked refused body must close the connection', head)
+            pass_('ALLOCATOR_CHUNKED_REFUSED_BODY_CONSUMED_BEFORE_REPLY')
 
             # 2. Declared length far beyond the drain bound: answered at once and
             # closed without reading, so the body cannot be parsed as a request.
@@ -160,4 +239,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--unit-only']:
+        unit_test_chunked_rejection()
+    else:
+        main()
