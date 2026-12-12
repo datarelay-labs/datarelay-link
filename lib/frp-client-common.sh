@@ -5707,26 +5707,36 @@ frp_client_proxy_cmd() {
 }
 
 frp_client_proxy_abort() {
-  local py="$1" dir="$2" state="$3" token="$4"
+  local py="$1" dir="$2" state="$3" token="$4" recovered=1
   trap '' INT TERM HUP
   echo "Interrupted: restoring the previous proxy setting." >&2
   case "${_FRP_PROXY_PHASE:-}" in
     set|unset)
-      frp_client_proxy_recovery_child python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE" || true
+      if ! frp_client_proxy_recovery_child ignore python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE"; then
+        recovered=0
+      fi
       ;;
   esac
-  if [[ -n "${_FRP_PROXY_PHASE:-}" ]]; then
-    frp_client_proxy_recovery_child frp_regenerate_toml_from_state "$token" || true
-    frp_client_proxy_recovery_child frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
+  if [[ "$recovered" == 1 && -n "${_FRP_PROXY_PHASE:-}" ]]; then
+    frp_client_proxy_recovery_child ignore frp_regenerate_toml_from_state "$token" || recovered=0
+    if [[ "$recovered" == 1 ]]; then
+      frp_client_proxy_recovery_child reset frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
+    fi
   fi
-  frp_client_proxy_recovery_child python3 "$py" finish --dir "$dir" || true
+  if [[ "$recovered" == 1 ]]; then
+    frp_client_proxy_recovery_child ignore python3 "$py" finish --dir "$dir" || true
+  else
+    echo "RECOVERY_REQUIRED: proxy recovery did not complete; preserving the previous setting for repair." >&2
+  fi
   frp_release_client_lock || true
 }
 
-# The parent ignores repeated signals until rollback finishes. Recovery children
-# must keep normal signal handling so a stuck child can still be interrupted.
+# Recovery must ignore terminal signals through recover and finish so a second
+# Ctrl-C cannot interrupt the atomic restore and then delete .previous. Only
+# restarting the runtime resets the signals so an operator can stop a stuck restart.
 frp_client_proxy_recovery_child() (
-  trap - INT TERM HUP
+  local signal_mode="$1"; shift
+  if [[ "$signal_mode" == ignore ]]; then trap '' INT TERM HUP; else trap - INT TERM HUP; fi
   "$@"
 )
 
