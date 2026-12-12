@@ -178,7 +178,10 @@ def freeze(root, data):
         with os.fdopen(fd,'w',encoding='utf-8') as f:
             json.dump(data,f,indent=2,sort_keys=True); f.write('\n')
             f.flush(); os.fsync(f.fileno())
-        os.replace(temp_path,path)
+        # A writer that does not honor this directory flock must not be able
+        # to win the exists-check race and have its frozen evidence replaced.
+        os.link(temp_path,path)
+        temp_path.unlink()
         temp_path=None
         os.fsync(dir_fd)
     finally:

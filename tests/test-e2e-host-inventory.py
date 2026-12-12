@@ -81,6 +81,11 @@ class HostInventoryTest(unittest.TestCase):
             path=inventory.freeze(root,registry())
             self.assertEqual(path.stat().st_mode & 0o777,0o600)
             self.assertEqual(json.loads(path.read_text()),registry())
+            first_content=path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                inventory.freeze(root,registry())
+            self.assertEqual(path.read_bytes(),first_content)
+            self.assertEqual(list(path.parent.iterdir()),[path])
             failed_root=Path(temp)/'failed'
             with patch.object(inventory.json,'dump',side_effect=OSError('injected write failure')):
                 with self.assertRaisesRegex(OSError,'injected write failure'):
@@ -184,7 +189,7 @@ run_case
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as temp:
             root=Path(temp)/'cli'; root.mkdir(mode=0o700)
             cli.initialize(root,text,'a'*40,host_inventory=data)
             rows=cli.read_ledger(root); self.assertEqual(len(rows),116)
