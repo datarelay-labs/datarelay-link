@@ -675,6 +675,10 @@ try_rm_file "${var_lib}/service-profiles.json"
 try_rm_file "${var_lib}/service-profiles.json.lock"
 try_rm_file "${var_lib}/install-grants.json"
 try_rm_file "${var_lib}/install-grants.json.lock"
+for grant_store_tmp in "${var_lib}"/install-grants.json.*.tmp; do
+  [[ -e "$grant_store_tmp" || -L "$grant_store_tmp" ]] || continue
+  try_rm_file "$grant_store_tmp"
+done
 try_rm_file "${var_lib}/drlink.db"
 try_rm_file "${var_lib}/drlink.db-wal"
 try_rm_file "${var_lib}/drlink.db-shm"
