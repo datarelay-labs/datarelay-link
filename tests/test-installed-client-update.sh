@@ -242,9 +242,22 @@ export FRP_CLIENT_UPDATE_METADATA_URL="https://updates.example.test/main/SHA256S
 export MOCK_REMOTE_DIR="$REMOTE"
 export MOCK_CURL_LOG="$WORKDIR/curl.log"
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/client-hooks.log"
+export FRP_ARTIFACT_CURL_LOG="$WORKDIR/artifact-curl.log"
 unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE || true
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
+
+# Keep this suite socket-free: exercise update selection and integrity through
+# the curl fixture; proxy routing is covered by test-install-transport.py.
+install_mock_artifact_transport() {
+  cat >>"$FRP_CLIENT_LIB" <<'EOF'
+frp_client_server_artifact_curl() {
+  printf '%s\n' "$*" >>"$FRP_ARTIFACT_CURL_LOG"
+  curl --max-redirs 0 "$@"
+}
+EOF
+}
+install_mock_artifact_transport
 
 snapshot_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
 CHECK_TOOL_SHA="$(sha "$CLIENT/usr/local/bin/drlink")"
@@ -255,6 +268,8 @@ grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/check.err" 
   || fail "explicit update URL ignore notice missing"
 grep -qx 'https://allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" \
   || fail "enrolled update did not use Server-local origin"
+grep -q 'artifacts/manifest.json' "$FRP_ARTIFACT_CURL_LOG" \
+  || fail "enrolled update skipped the Server artifact transport"
 if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then
   fail "explicit external update URL was downloaded"
 fi
@@ -407,17 +422,44 @@ fi
 pass "SERVER_LOCAL_CLIENT_UPDATE_CHECK"
 
 : >"$MOCK_CURL_LOG"
+: >"$FRP_CLIENT_HOOK_LOG"
+snapshot_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
 FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
   >"$WORKDIR/server-local-update.out" 2>"$WORKDIR/server-local-update.err"
 grep -q "SOURCE_REF=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source ref not persisted"
 grep -q "SOURCE_HEAD=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source head not persisted"
 grep -q "BUNDLE_SHA256=${LOCAL_SHA}" "$CLIENT/etc/drlink/version" || fail "server-local bundle sha not persisted"
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -Eq '^(enroll|bootstrap_redeem|restart|restart-runtime)$' "$FRP_CLIENT_HOOK_LOG"; then
+  fail "Server-local update re-enrolled the Agent or performed an unnecessary restart"
+fi
 if grep -q 'raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "server-local apply fell back to public GitHub"
 fi
+install_mock_artifact_transport
+pass "SERVER_LOCAL_STATE_AND_IDENTITY_PRESERVED"
+pass "SERVER_LOCAL_NO_ENROLLMENT_OR_UNNECESSARY_RESTART"
 pass "SERVER_LOCAL_CLIENT_UPDATE_APPLY"
 pass "SERVER_LOCAL_NO_PUBLIC_FALLBACK"
+
+# Applying the exact same qualified build again must be a no-op: no replacement,
+# enrollment, or runtime restart after provenance identity has been recorded.
+: >"$MOCK_CURL_LOG"
+: >"$FRP_CLIENT_HOOK_LOG"
+if ! FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/server-local-same-build.out" 2>"$WORKDIR/server-local-same-build.err"; then
+  cat "$WORKDIR/server-local-same-build.out" "$WORKDIR/server-local-same-build.err" >&2
+  fail "same-build Server-local apply failed"
+fi
+grep -q 'Update                    : not needed' "$WORKDIR/server-local-same-build.out" \
+  || fail "same-build Server-local apply did not report not needed"
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -Eq '^(enroll|bootstrap_redeem|restart|restart-runtime)$' "$FRP_CLIENT_HOOK_LOG"; then
+  fail "same-build Server-local apply caused enrollment or restart"
+fi
+pass "SAME_VERSION_SAME_BUILD"
 
 python3 - "$REMOTE/manifest.json" <<'PY'
 import json, sys
