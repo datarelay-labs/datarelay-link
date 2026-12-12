@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Single-443 frontend backend identity, CA endpoint, and doctor e2e facts."""
+import base64
 import json
 import os
 import shutil
@@ -451,6 +452,9 @@ def test_live_management_routes_through_frontend():
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
         cfg['listen_host'] = '127.0.0.1'
         cfg['control_plane_root'] = str(server_root)
+        cfg['install_repository_allowlist'] = {
+            'debian': ['repo.example.test:443'],
+        }
         cfg_path.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
         plane = ControlPlane(str(server_root))
         plane.upsert_client(machine, label='agent-a', hostname='agent-a')
@@ -594,6 +598,48 @@ def test_live_management_routes_through_frontend():
             second = mgmt.report_agent_lifecycle_on_server(root=str(agent_root), state='connected')
             if second.get('reconcile_required'):
                 fail('fresh heartbeat still requests reconnect', second)
+            grant = mgmt.open_install_grant_on_server(
+                root=str(agent_root),
+                repositories=['repo.example.test:443'],
+                os_family='debian',
+            )
+            grant_id = grant['grant_id']
+            credential = base64.b64encode(
+                (grant_id + ':' + grant['session_secret']).encode('ascii')
+            ).decode('ascii')
+
+            def install_relay_status(target, authorization):
+                relay_sock = socket.create_connection(('127.0.0.1', frontend_port), timeout=5)
+                relay_tls = ctx.wrap_socket(relay_sock, server_hostname=public_host)
+                try:
+                    relay_tls.sendall((
+                        'GET /bootstrap/install-relay HTTP/1.1\r\n'
+                        'Host: %s\r\n'
+                        'X-DRLink-Install-Target: %s\r\n'
+                        'Proxy-Authorization: Basic %s\r\n'
+                        'Connection: Upgrade\r\n'
+                        'Upgrade: drlink-install/1\r\n\r\n'
+                    ) % (public_host, target, authorization).encode('ascii'))
+                    response = bytearray()
+                    while b'\r\n\r\n' not in response:
+                        response.extend(relay_tls.recv(4096))
+                    return bytes(response)
+                finally:
+                    relay_tls.close()
+
+            try:
+                wrong_secret = base64.b64encode(
+                    (grant_id + ':incorrect-session-secret').encode('ascii')
+                ).decode('ascii')
+                if b'407 ' not in install_relay_status(
+                        'repo.example.test:443', wrong_secret):
+                    fail('Single-443 relay accepted a wrong grant session secret')
+                if b'403 ' not in install_relay_status(
+                        'other.example.test:443', credential):
+                    fail('Single-443 relay accepted a destination outside the grant scope')
+                pass_('SINGLE443_INSTALL_GRANT_SECRET_AND_SCOPE')
+            finally:
+                mgmt.close_install_grant_on_server(root=str(agent_root), grant_id=grant_id)
             token = next(job['claim_token'] for job in claimed['jobs'] if job['id'] == job_id)
             attempt = next(job['attempt_id'] for job in claimed['jobs'] if job['id'] == job_id)
             completed = mgmt.complete_ai_job_on_server(

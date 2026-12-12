@@ -28,7 +28,8 @@ class InstallTransport(unittest.TestCase):
     def test_only_bounded_bodyless_connect_requests_are_accepted(self):
         request = (b"CONNECT repo.example.test:443 HTTP/1.1\r\n"
                    b"Host: repo.example.test:443\r\n\r\n")
-        self.assertEqual(transport._parse_connect(request), ("repo.example.test", 443))
+        self.assertEqual(transport._parse_proxy_request(request),
+                         ("repo.example.test", 443, True, None))
         for bad in (
             request.replace(b"CONNECT", b"GET"),
             request[:-2] + b"Content-Length: 1\r\n\r\n",
@@ -37,7 +38,40 @@ class InstallTransport(unittest.TestCase):
             request[:-2] + b"Host: duplicate\r\n\r\n",
         ):
             with self.subTest(request=bad), self.assertRaises(transport.TransportError):
-                transport._parse_connect(bad)
+                transport._parse_proxy_request(bad)
+
+    def test_http_repository_request_is_tunneled_and_rewritten_to_origin_form(self):
+        request = (b"GET http://archive.ubuntu.com/ubuntu/dists/noble/InRelease?x=1 HTTP/1.1\r\n"
+                   b"Host: archive.ubuntu.com\r\n"
+                   b"User-Agent: apt/2.4\r\nProxy-Connection: Keep-Alive\r\n\r\n")
+        host, port, is_connect, forwarded = transport._parse_proxy_request(request)
+        self.assertEqual((host, port, is_connect), ("archive.ubuntu.com", 80, False))
+        self.assertEqual(forwarded, b"GET /ubuntu/dists/noble/InRelease?x=1 HTTP/1.1\r\n"
+                                    b"Host: archive.ubuntu.com\r\n"
+                                    b"User-Agent: apt/2.4\r\nConnection: close\r\n\r\n")
+
+    def test_http_repository_request_rejects_host_mismatch_and_non_http_authority(self):
+        requests = (
+            b"GET http://archive.ubuntu.com/p HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
+            b"GET http://user@archive.ubuntu.com/p HTTP/1.1\r\nHost: archive.ubuntu.com\r\n\r\n",
+            b"GET https://archive.ubuntu.com/p HTTP/1.1\r\nHost: archive.ubuntu.com\r\n\r\n",
+        )
+        for request in requests:
+            with self.subTest(request=request), self.assertRaises(transport.TransportError):
+                transport._parse_proxy_request(request)
+
+    def test_http_repository_host_must_match_nondefault_port_and_method_is_read_only(self):
+        valid = (b"GET http://repo.example.test:8080/pkg HTTP/1.1\r\n"
+                 b"Host: repo.example.test:8080\r\n\r\n")
+        self.assertEqual(transport._parse_proxy_request(valid)[:3],
+                         ("repo.example.test", 8080, False))
+        invalid = (
+            valid.replace(b"Host: repo.example.test:8080\r\n", b"Host: repo.example.test\r\n"),
+            valid.replace(b"GET ", b"POST "),
+        )
+        for request in invalid:
+            with self.subTest(request=request), self.assertRaises(transport.TransportError):
+                transport._parse_proxy_request(request)
 
     def test_scoped_process_environment_removes_proxy_bypass_variables(self):
         env = transport.process_environment({
@@ -45,6 +79,37 @@ class InstallTransport(unittest.TestCase):
             "ALL_PROXY": "http://direct.example:8080", "KEEP": "yes",
         })
         self.assertEqual(env, {"PATH": "/usr/bin", "KEEP": "yes"})
+
+    def test_supported_package_managers_receive_process_scoped_proxy_overrides(self):
+        endpoint = "http://127.0.0.1:43127"
+        self.assertEqual(
+            transport.scoped_command(["/usr/bin/apt-get", "install", "curl"], endpoint),
+            ["/usr/bin/apt-get", "-o", "Acquire::http::Proxy=" + endpoint,
+             "-o", "Acquire::https::Proxy=" + endpoint, "install", "curl"],
+        )
+        for manager in ("dnf", "yum"):
+            with self.subTest(manager=manager):
+                self.assertEqual(
+                    transport.scoped_command([manager, "install", "curl"], endpoint),
+                    [manager, "--setopt=*.proxy=" + endpoint, "install", "curl"],
+                )
+        self.assertEqual(transport.scoped_command(["/bin/true"], endpoint), ["/bin/true"])
+
+    def test_package_manager_arguments_cannot_override_the_grant_proxy(self):
+        endpoint = "http://127.0.0.1:43127"
+        commands = (
+            ["apt-get", "-o", "Acquire::http::Proxy=http://attacker.example"],
+            ["apt", "-oAcquire::https::Proxy=direct"],
+            ["apt-get", "-c", "/tmp/attacker.conf", "install", "curl"],
+            ["apt-get", "-o", "Dir::Etc::sourcelist=/tmp/attacker.list"],
+            ["dnf", "--setopt=*.proxy=http://attacker.example"],
+            ["yum", "--setopt", "repo.proxy=direct"],
+            ["dnf", "--config", "/tmp/attacker.conf", "install", "curl"],
+            ["yum", "--repofrompath=attacker,http://attacker.example/repo"],
+        )
+        for command in commands:
+            with self.subTest(command=command), self.assertRaises(transport.TransportError):
+                transport.scoped_command(command, endpoint)
 
     def test_config_requires_management_tls_identity_and_a_complete_grant(self):
         with tempfile.TemporaryDirectory() as tmp:

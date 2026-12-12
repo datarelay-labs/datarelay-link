@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import threading
+from urllib.parse import urlsplit
 
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
@@ -60,16 +61,39 @@ def _read_headers(sock, limit=MAX_HEADER):
     return bytes(data)
 
 
-def _parse_connect(data):
+def _parse_proxy_request(data):
     try:
         text = data.decode("iso-8859-1")
         lines = text[:-4].split("\r\n")
         method, target, version = lines[0].split(" ")
     except (UnicodeError, ValueError, IndexError):
         raise TransportError("malformed package manager CONNECT request")
-    if method != "CONNECT" or version not in ("HTTP/1.0", "HTTP/1.1"):
-        raise TransportError("only HTTP CONNECT is supported by install transport")
-    host, port = parse_authority(target)
+    if version not in ("HTTP/1.0", "HTTP/1.1"):
+        raise TransportError("unsupported HTTP version in install transport request")
+    if method not in ("CONNECT", "GET", "HEAD"):
+        raise TransportError("unsupported package manager request method")
+    upstream_request = None
+    if method == "CONNECT":
+        host, port = parse_authority(target)
+        upstream_request = None
+    else:
+        # apt and RPM clients use absolute-form requests for plain HTTP mirrors.
+        # Tunnel those requests through the same authenticated Server grant,
+        # then send origin-form to the approved repository over that tunnel.
+        try:
+            parsed = urlsplit(target)
+            if (parsed.scheme.lower() != "http" or not parsed.hostname or
+                    parsed.username is not None or parsed.password is not None or
+                    parsed.fragment):
+                raise ValueError("unsupported absolute URI")
+            host, port = parse_authority("%s:%d" % (parsed.hostname, parsed.port or 80))
+        except (ValueError, UnicodeError):
+            raise TransportError("only absolute HTTP repository requests are supported")
+        if parsed.query:
+            path = (parsed.path or "/") + "?" + parsed.query
+        else:
+            path = parsed.path or "/"
+        upstream_lines = ["%s %s %s" % (method, path, version)]
     headers = {}
     for line in lines[1:]:
         if not line or line[:1] in (" ", "\t") or ":" not in line:
@@ -79,11 +103,33 @@ def _parse_connect(data):
         if not key or key in headers:
             raise TransportError("duplicate package manager CONNECT header")
         headers[key] = value.strip()
+    if method != "CONNECT":
+        expected_host = host if port == 80 else "%s:%d" % (host, port)
+        request_host = headers.get("host", "").lower().rstrip(".")
+        if request_host != expected_host:
+            raise TransportError("HTTP repository Host header does not match its target")
     if "proxy-authorization" in headers or "transfer-encoding" in headers:
-        raise TransportError("package manager CONNECT credentials or body are not accepted")
+        raise TransportError("package manager proxy credentials or body are not accepted")
     if headers.get("content-length", "0") not in ("", "0"):
         raise TransportError("package manager CONNECT body is not supported")
-    return host, port
+    if method != "CONNECT":
+        connection_tokens = set()
+        for value in (headers.get("connection", "") + "," +
+                      headers.get("proxy-connection", "")).split(","):
+            token = value.strip().lower()
+            if token:
+                connection_tokens.add(token)
+        for line in lines[1:]:
+            name = line.split(":", 1)[0].strip().lower()
+            if (name not in ("connection", "proxy-connection", "proxy-authorization",
+                             "proxy-authenticate") and name not in connection_tokens):
+                upstream_lines.append(line)
+        # One package-manager proxy request is relayed per grant tunnel. Ask
+        # the repository to close the origin connection so the manager opens a
+        # fresh authenticated tunnel for its next request.
+        upstream_lines.append("Connection: close")
+        upstream_request = ("\r\n".join(upstream_lines) + "\r\n\r\n").encode("iso-8859-1")
+    return host, port, method == "CONNECT", upstream_request
 
 
 def _basic_auth(username, password):
@@ -226,9 +272,13 @@ def make_server(config):
             client.settimeout(CONNECT_TIMEOUT)
             upstream = None
             try:
-                target = _parse_connect(_read_headers(client))
-                upstream = _server_connect(config, target)
-                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                target = _parse_proxy_request(_read_headers(client))
+                host, port, is_connect, upstream_request = target
+                upstream = _server_connect(config, (host, port))
+                if is_connect:
+                    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                else:
+                    upstream.sendall(upstream_request)
                 _relay(client, upstream)
             except Exception:
                 try:
@@ -257,6 +307,34 @@ def process_environment(base=None):
     return env
 
 
+def scoped_command(command, endpoint):
+    """Force supported package managers to use this process's loopback relay."""
+    args = list(command)
+    if not args:
+        raise TransportError("a package manager command is required")
+    name = os.path.basename(args[0]).lower()
+    if name in ("apt", "apt-get"):
+        for arg in args[1:]:
+            lowered = arg.lower().replace("_", "::")
+            if (lowered in ("-c", "--config-file", "-o", "--option") or
+                    lowered.startswith(("-c", "--config-file=", "-o", "--option=")) or
+                    "acquire::" in lowered):
+                raise TransportError("package-manager config and proxy overrides are not accepted")
+        return [args[0], "-o", "Acquire::http::Proxy=" + endpoint,
+                "-o", "Acquire::https::Proxy=" + endpoint] + args[1:]
+    if name in ("dnf", "yum"):
+        tail = args[1:]
+        for index, arg in enumerate(tail):
+            lowered = arg.lower()
+            if (lowered in ("--config", "--setopt", "--repofrompath") or
+                    lowered.startswith(("--config=", "--setopt=", "--repofrompath="))):
+                raise TransportError("package-manager config, repository, and proxy overrides are not accepted")
+        # Wildcard section applies the proxy to every configured repository,
+        # including repositories with their own proxy setting.
+        return [args[0], "--setopt=*.proxy=" + endpoint] + args[1:]
+    return args
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -281,7 +359,7 @@ def main(argv=None):
     env.update({"http_proxy": endpoint, "https_proxy": endpoint,
                 "HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint})
     try:
-        return subprocess.call(command, env=env)
+        return subprocess.call(scoped_command(command, endpoint), env=env)
     finally:
         server.shutdown()
         server.server_close()
