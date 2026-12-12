@@ -8,13 +8,16 @@ proxy and no unsigned path.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -140,6 +143,34 @@ class InstallGrantApi(unittest.TestCase):
                                   op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN, peer="")
         self.assertEqual(code, 400, payload)
         self.assertEqual(self.profiles(), [])
+
+    def test_store_lock_timeout_returns_retryable_server_busy(self):
+        with mock.patch.object(IG, "purge_expired_grants",
+                               side_effect=IG.GrantBusyError("installation grant store lock timed out")):
+            code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
+                                      op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 503, payload)
+        self.assertEqual(payload.get("error_class"), "SERVER_BUSY")
+        self.assertIn("Retry the operation shortly", payload.get("error", ""))
+        self.assertEqual(self.profiles(), [])
+
+    def test_agent_classifies_explicit_server_busy_response_as_retryable(self):
+        response = urllib.error.HTTPError(
+            "https://xyz.example.test/v1/install-grant", 503, "busy", {},
+            io.BytesIO(json.dumps({"error": "temporarily busy",
+                                   "error_class": "SERVER_BUSY"}).encode()))
+
+        class Opener:
+            def open(self, *args, **kwargs):
+                raise response
+
+        with mock.patch.object(mgmt, "_sign_request_headers", return_value={}), \
+             mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
+             mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=Opener()), \
+             mock.patch.object(mgmt, "_tls_context", return_value=None):
+            with self.assertRaises(mgmt.MgmtUnavailableError):
+                mgmt._request_json("POST", "https://xyz.example.test/v1/install-grant",
+                                   {"repositories": REPOS}, root=self.tmp.name)
 
     def test_unsigned_request_is_refused_and_changes_nothing(self):
         body = json.dumps({"repositories": REPOS}).encode("utf-8")

@@ -555,3 +555,12 @@ protected host configured with standard proxy settings pointing to Data Relay Li
 For APT specifically, qualify a real repository/update workflow using explicitly allowed repository FQDNs. Do not use broad wildcard authorization merely to obtain PASS. Use strict update failure semantics such as `apt-get -o APT::Update::Error-Mode=any update`; if that option is unavailable, explicitly detect any failed required index and count it as FAIL even when APT exits 0. Remove at least one destination actually required by that update path, correlate the failed required index with the Data Relay Link proxy DENY audit, then restore that destination and prove recovery.
 
 The distinct outbound Fixed TCP listener remains an unqualified architecture target for proxy-unaware applications (section 17); it is not an alternative to the mandatory HTTP/HTTPS proxy-aware application qualification above.
+
+### Installation grant store lock
+
+Installation grant record updates share one private store lock across Server
+workers. Each acquisition is bounded to 10 seconds, including the in-process
+thread lock and the cross-process file lock. A symlink or other unsafe lock
+file is refused. If a grant request reaches the bound, the management API
+returns HTTP 503 with `error_class=SERVER_BUSY`; callers can retry shortly.
+The timeout does not relax Internet Access policy or leave a partial grant.

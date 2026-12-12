@@ -355,11 +355,22 @@ class StoreWriteIsSerialised(PolicyCase):
                 % str(ROOT / "lib"))
         try:
             proc = subprocess.run([sys.executable, "-B", "-c", code, str(self.store)],
-                                  capture_output=True, text=True, timeout=1)
+                                  capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired:
             self.fail("nested store lock deadlocked on its second flock")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("REENTRANT=PASS", proc.stdout)
+
+    def test_symlinked_lock_file_oserror_is_a_clear_grant_error(self):
+        if not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("O_NOFOLLOW is unavailable on this platform")
+        lock = self.store.with_name(self.store.name + ".lock")
+        target = self.root / "lock-target"
+        target.write_text("", encoding="utf-8")
+        lock.symlink_to(target)
+        with self.assertRaisesRegex(IG.GrantError, "lock file cannot be opened safely"):
+            with IG._store_lock(self.store):
+                self.fail("symlink lock file unexpectedly opened")
 
     def test_lock_file_is_private_and_separate_from_the_records(self):
         self.open()

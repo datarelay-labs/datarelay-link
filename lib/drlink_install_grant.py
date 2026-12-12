@@ -58,6 +58,10 @@ class GrantError(ValueError):
     """An installation grant was refused; nothing was changed."""
 
 
+class GrantBusyError(GrantError):
+    """The bounded installation-grant store lock could not be acquired."""
+
+
 def store_path_for(plane) -> Path:
     """Private grant record file next to the control database."""
     return Path(plane.db_file).parent / STORE_NAME
@@ -190,7 +194,7 @@ def _store_lock(store_path, timeout_sec=None):
     timeout = STORE_LOCK_TIMEOUT_SEC if timeout_sec is None else max(0.0, float(timeout_sec))
     deadline = time.monotonic() + timeout
     if not _STORE_THREAD_LOCK.acquire(timeout=timeout):
-        raise GrantError("installation grant store lock timed out")
+        raise GrantBusyError("installation grant store lock timed out")
     held = getattr(_STORE_THREAD_STATE, "held", None)
     if held is None:
         held = {}
@@ -208,7 +212,12 @@ def _store_lock(store_path, timeout_sec=None):
     fd = None
     locked = False
     try:
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as exc:
+            code = getattr(exc, "errno", None)
+            reason = os.strerror(code) if code is not None else "OS error"
+            raise GrantError("installation grant lock file cannot be opened safely: %s" % reason) from None
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -217,7 +226,7 @@ def _store_lock(store_path, timeout_sec=None):
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise GrantError("installation grant store lock timed out") from None
+                    raise GrantBusyError("installation grant store lock timed out") from None
                 time.sleep(min(0.05, remaining))
         held[key] = [fd, 1]
         try:

@@ -680,14 +680,22 @@ def _request_json(
             detail = str(exc)
         code = int(exc.code)
         parsed_error = ""
+        parsed_error_class = ""
         try:
             payload = json.loads(detail)
             if isinstance(payload, dict):
                 parsed_error = str(payload.get("error") or "")
+                parsed_error_class = str(payload.get("error_class") or "")
         except Exception:
             parsed_error = ""
+            parsed_error_class = ""
         if code in (401, 403):
             _raise_http_auth_error(code, parsed_error or detail)
+        if code == 503 and parsed_error_class == "SERVER_BUSY":
+            raise MgmtUnavailableError(
+                "ERROR:\nDRLink Server management is temporarily busy.\n\n"
+                "Retry the operation shortly. No changes were applied."
+            ) from exc
         if method.upper() == "GET" and code in (502, 503, 504):
             raise MgmtUnavailableError(
                 "ERROR:\nDRLink Server management is temporarily unavailable (%s).\n\n"
@@ -2374,6 +2382,11 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
             plane=plane,
             store_path=store,
         )
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
     except INSTALL_GRANT.GrantError as exc:
         raise MgmtSyncError(str(exc)) from None
     return {
@@ -2390,7 +2403,13 @@ def server_close_install_grant(plane, auth, data: dict) -> dict:
     _require_install_grant_support()
     store = INSTALL_GRANT.store_path_for(plane)
     grant_id = str((data or {}).get("grant_id") or "").strip()
-    record = INSTALL_GRANT.active_grant(grant_id, store_path=store)
+    try:
+        record = INSTALL_GRANT.active_grant(grant_id, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
     if record is None:
         return {"grant_id": grant_id, "closed": False}
     holder = record.get("holder") or {}
@@ -2399,6 +2418,11 @@ def server_close_install_grant(plane, auth, data: dict) -> dict:
         return {"grant_id": grant_id, "closed": False}
     try:
         closed = INSTALL_GRANT.close_grant(grant_id, plane=plane, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
     except INSTALL_GRANT.GrantError as exc:
         raise MgmtSyncError(str(exc)) from None
     return {"grant_id": grant_id, "closed": bool(closed)}
@@ -2521,6 +2545,8 @@ def handle_allocator_http(
                 return 400, {"error": "invalid JSON"}
             result = server_close_install_grant(plane, auth, data)
             return 200, _with_response_mac(result, auth)
+    except MgmtUnavailableError as exc:
+        return 503, {"error": str(exc), "error_class": "SERVER_BUSY"}
     except MgmtAuthError as exc:
         return 403, _public_auth_error(str(exc))
     except MgmtSyncError as exc:
