@@ -158,8 +158,9 @@ assert_management_unchanged() {
 # management-tool identity but the same PROJECT_VERSION.
 BUILD_SRC="$WORKDIR/build-src"
 frp_test_copy_repo_tree "$ROOT" "$BUILD_SRC"
-# This harness exercises the explicit-dev remote update path; rewrite candidate
-# metadata to channel=dev / main even when the repository tree is a stable RC.
+# Rewrite candidate metadata to channel=dev / main even when the repository
+# tree is a stable RC; the installed update path below uses only Server-local
+# qualified artifacts.
 python3 - "$BUILD_SRC/release-manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -247,53 +248,24 @@ unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE |
 
 snapshot_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
 CHECK_TOOL_SHA="$(sha "$CLIENT/usr/local/bin/drlink")"
-"$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"
-grep -q 'Update                    : available' "$WORKDIR/check.out" || fail "same-version build not available"
-grep -q 'Installed project version :' "$WORKDIR/check.out" || fail "check missing installed version"
-grep -q 'Target project version    :' "$WORKDIR/check.out" || fail "check missing target version"
-grep -q 'Installed release channel :' "$WORKDIR/check.out" || fail "check missing installed channel"
-grep -q 'Target release channel    :' "$WORKDIR/check.out" || fail "check missing target channel"
-grep -q 'Installed source ref      :' "$WORKDIR/check.out" || fail "check missing installed ref"
-grep -q 'Target source ref         :' "$WORKDIR/check.out" || fail "check missing target ref"
-grep -q 'Installed bundle SHA256   :' "$WORKDIR/check.out" || fail "check missing installed sha"
-grep -q 'Target bundle SHA256      :' "$WORKDIR/check.out" || fail "check missing target sha"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"; then
+  fail "missing Server-local update artifact was accepted"
+fi
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/check.err" \
+  || fail "explicit update URL ignore notice missing"
+grep -qx 'https://allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" \
+  || fail "enrolled update did not use Server-local origin"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then
+  fail "explicit external update URL was downloaded"
+fi
 assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
 assert_management_unchanged "$CLIENT" "$CHECK_TOOL_SHA"
 if grep -Eq '^(enroll|bootstrap_redeem|restart)$' "$FRP_CLIENT_HOOK_LOG"; then
   fail "check-only contacted allocator or restarted"
 fi
-pass "SAME_VERSION_DIFFERENT_BUILD"
-pass "CHECK_ONLY_READONLY"
-
-"$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/update.out" 2>"$WORKDIR/update.err"
-assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
-grep -q 'RELEASE_CHANNEL=development' "$CLIENT/etc/drlink/version" || fail "dev channel changed"
-grep -q 'SOURCE_REF=main' "$CLIENT/etc/drlink/version" || fail "dev source ref changed"
-grep -q "BUNDLE_SHA256=$B_SHA" "$CLIENT/etc/drlink/version" || fail "verified build identity not persisted"
-grep -q 'P2.20 same-version remote build marker' "$CLIENT/usr/local/lib/drlink/frpctl" || fail "remote management tool not applied"
-grep -q '/main/SHA256SUMS' "$MOCK_CURL_LOG" || fail "remote metadata not fetched"
-grep -q '/main/dist/bootstrap-client.sh' "$MOCK_CURL_LOG" || fail "remote artifact not fetched"
-if grep -Eq '^(enroll|bootstrap_redeem|restart)$' "$FRP_CLIENT_HOOK_LOG"; then
-  fail "update contacted allocator or restarted"
-fi
-pass "REMOTE_INSTALLED_CLIENT_UPDATE"
-pass "DEV_MAIN_UPDATE"
-pass "SHA256_VALID"
-"$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/same-build-check.out" 2>"$WORKDIR/same-build-check.err"
-grep -q "Installed bundle SHA256   : ${B_SHA}" "$WORKDIR/same-build-check.out" || fail "same-build installed sha"
-grep -q "Target bundle SHA256      : ${B_SHA}" "$WORKDIR/same-build-check.out" || fail "same-build target sha"
-grep -q 'Update                    : not needed' "$WORKDIR/same-build-check.out" || fail "same verified build should be not needed"
-assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
-pass "SAME_VERSION_SAME_BUILD"
-pass "STATE_PRESERVED"
-pass "FRPC_CONFIG_PRESERVED"
-pass "PORTS_PRESERVED"
-pass "IDENTITY_PRESERVED"
-pass "CA_PRESERVED"
-pass "NO_ENROLLMENT"
-pass "NO_ALLOCATOR_MUTATION"
-pass "NO_UNNECESSARY_RESTART"
-pass "BUILD_INFO_PERSISTENCE"
+pass "EXPLICIT_UPDATE_URL_IGNORED"
+pass "NO_EXTERNAL_UPDATE_DOWNLOAD"
+pass "SERVER_LOCAL_ORIGIN_REQUIRED"
 
 # Stable enrolled Agents still use the Server-local qualified artifact path.
 # A development artifact served to a stable install must fail closed before the
@@ -503,7 +475,9 @@ printf '%s  dist/bootstrap-client.sh\n' "$A_SHA" >"$REMOTE/SHA256SUMS"
 if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/wrong-metadata.out" 2>"$WORKDIR/wrong-metadata.err"; then
   fail "wrong metadata accepted"
 fi
-grep -q 'SHA256 checksum mismatch' "$WORKDIR/wrong-metadata.err" || fail "wrong metadata mismatch message"
+grep -q 'INTEGRITY_FAILED' \
+  "$WORKDIR/wrong-metadata.out" "$WORKDIR/wrong-metadata.err" \
+  || fail "wrong metadata failure class missing"
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "SHA256_MISMATCH"
 pass "WRONG_METADATA_REJECTED"
@@ -512,7 +486,8 @@ printf '%s  dist/bootstrap-client.sh\n' 'not-a-sha256' >"$REMOTE/SHA256SUMS"
 if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/malformed-sha.out" 2>"$WORKDIR/malformed-sha.err"; then
   fail "malformed SHA256 accepted"
 fi
-grep -q 'malformed SHA256' "$WORKDIR/malformed-sha.err" || fail "malformed SHA256 message"
+grep -q 'INTEGRITY_FAILED' "$WORKDIR/malformed-sha.out" "$WORKDIR/malformed-sha.err" \
+  || fail "malformed SHA256 failure class"
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "MALFORMED_SHA256_REJECTED"
 
@@ -525,20 +500,26 @@ assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "MISSING_METADATA_REJECTED"
 
 export FRP_CLIENT_UPDATE_URL="http://updates.example.test/main/dist/bootstrap-client.sh"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
-  fail "HTTP artifact URL accepted"
+ : >"$MOCK_CURL_LOG"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
+  fail "missing Server-local metadata accepted with HTTP override"
 fi
-grep -qi 'valid HTTPS URL' "$WORKDIR/http.err" || fail "HTTP rejection message"
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/http.err" || fail "HTTP override ignore notice"
+grep -q 'allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" || fail "HTTP override bypassed Server-local origin"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then fail "HTTP override was downloaded"; fi
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
-pass "HTTP_REJECTED"
+pass "HTTP_OVERRIDE_IGNORED_NO_EXTERNAL_DOWNLOAD"
 
 export FRP_CLIENT_UPDATE_URL="https:///main/dist/bootstrap-client.sh"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/malformed-url.out" 2>"$WORKDIR/malformed-url.err"; then
-  fail "malformed artifact URL accepted"
+ : >"$MOCK_CURL_LOG"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/malformed-url.out" 2>"$WORKDIR/malformed-url.err"; then
+  fail "missing Server-local metadata accepted with malformed override"
 fi
-grep -qi 'valid HTTPS URL' "$WORKDIR/malformed-url.err" || fail "malformed URL rejection message"
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/malformed-url.err" || fail "malformed override ignore notice"
+grep -q 'allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" || fail "malformed override bypassed Server-local origin"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then fail "malformed override was downloaded"; fi
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
-pass "MALFORMED_URL_REJECTED"
+pass "MALFORMED_OVERRIDE_IGNORED_NO_EXTERNAL_DOWNLOAD"
 
 export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-client.sh"
 printf '%s  dist/bootstrap-client.sh\n' "$B_SHA" >"$REMOTE/SHA256SUMS"

@@ -53,15 +53,27 @@ STABLE_URL="$(frp_default_client_installer_url)"
 [[ "$STABLE_URL" != "$MAIN_URL" ]] || fail "stable default still main"
 [[ "$STABLE_URL" == *"v${PROJECT_VERSION}"* ]] || fail "stable default missing tag"
 
-# HTTPS transport must remain mandatory for updates.
+# A non-enrolled install cannot use caller-selected update URLs. It fails closed
+# before invoking curl, regardless of URL scheme.
 export FRP_CLIENT_TEST_ROOT="$WORKDIR/client"
 mkdir -p "$FRP_CLIENT_TEST_ROOT"
+MOCKBIN="$WORKDIR/mockbin"
+mkdir -p "$MOCKBIN"
+cat >"$MOCKBIN/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_CURL_LOG"
+exit 99
+EOF
+chmod 0755 "$MOCKBIN/curl"
+export PATH="$MOCKBIN:$PATH" MOCK_CURL_LOG="$WORKDIR/curl.log"
+: >"$MOCK_CURL_LOG"
 export FRP_CLIENT_UPDATE_URL="http://example.invalid/bootstrap-client.sh"
 if frp_client_fetch_and_upgrade >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
-  fail "HTTP update URL should be rejected"
+  fail "non-enrolled external update should be refused"
 fi
-grep -qi 'HTTPS' "$WORKDIR/http.err" || fail "HTTPS requirement message missing"
-pass "UPDATE_HTTPS_REQUIRED"
+grep -qi 'no external download' "$WORKDIR/http.err" || fail "external download refusal missing"
+[[ ! -s "$MOCK_CURL_LOG" ]] || fail "non-enrolled update invoked curl"
+pass "NON_ENROLLED_EXTERNAL_UPDATE_REFUSED"
 
 # A stable client also rejects mutable refs even when transport is HTTPS.
 export FRP_CLIENT_UPDATE_URL="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh"
@@ -69,8 +81,9 @@ export FRP_CLIENT_UPDATE_METADATA_URL="https://raw.githubusercontent.com/datarel
 if frp_client_fetch_and_upgrade >"$WORKDIR/main.out" 2>"$WORKDIR/main.err"; then
   fail "stable update should reject mutable main"
 fi
-grep -q "source ref v${PROJECT_VERSION}" "$WORKDIR/main.err" || fail "stable ref rejection message missing"
-pass "STABLE_MUTABLE_REF_REJECTED"
+grep -qi 'no external download' "$WORKDIR/main.err" || fail "external download refusal missing"
+[[ ! -s "$MOCK_CURL_LOG" ]] || fail "non-enrolled mutable-ref update invoked curl"
+pass "STABLE_MUTABLE_EXTERNAL_UPDATE_REFUSED"
 
 # Artifact SHA verification rejects a tampered payload when expected hash is set.
 GOOD="$FRP_CLIENT_TEST_ROOT/good.sh"

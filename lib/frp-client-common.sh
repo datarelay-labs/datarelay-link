@@ -7407,6 +7407,10 @@ frp_client_fetch_and_upgrade() {
     _FRP_CLIENT_UPDATE_KIND=source frp_client_apply_upgrade "$source" "$check_only"
     return $?
   fi
+  if [[ "${_FRP_CLIENT_UPDATE_URL_EXPLICIT:-0}" == "1" \
+        || "${_FRP_CLIENT_UPDATE_METADATA_URL_EXPLICIT:-0}" == "1" ]]; then
+    echo "NOTICE: explicit external Agent update URLs are ignored; updates come from the DRLink Server." >&2
+  fi
   if [[ "${FRP_CLIENT_UPGRADE_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
     echo "ERROR: failed to download the Agent software update bundle" >&2
     return 1
@@ -7435,9 +7439,7 @@ frp_client_fetch_and_upgrade() {
   manifest="${tmp}/manifest.json"
   trap 'rm -rf "'"$tmp"'"' RETURN
 
-  if [[ "${_FRP_CLIENT_UPDATE_URL_EXPLICIT:-0}" == "0" \
-        && "${_FRP_CLIENT_UPDATE_METADATA_URL_EXPLICIT:-0}" == "0" ]] \
-      && frp_client_has_enrolled_local_state; then
+  if frp_client_has_enrolled_local_state; then
     local_info="$(frp_client_server_local_update_origin)" || {
       echo "ERROR: enrolled Agent cannot resolve its Server-local qualified artifact origin" >&2
       frp_emit_failure_class INTEGRITY_FAILED
@@ -7494,50 +7496,9 @@ frp_client_fetch_and_upgrade() {
     fi
     server_local=1
   else
-    if ! frp_validate_https_url "$FRP_CLIENT_UPDATE_URL"; then
-      echo "ERROR: Agent software update URL must be a valid HTTPS URL" >&2
-      return 1
-    fi
-    if ! frp_validate_https_url "$FRP_CLIENT_UPDATE_METADATA_URL"; then
-      echo "ERROR: Agent software update metadata URL must be a valid HTTPS URL" >&2
-      return 1
-    fi
-    if [[ -n "$explicit_channel" ]]; then
-      channel="$explicit_channel"
-    elif frp_client_has_trustworthy_release_line; then
-      channel="$(frp_client_known_release_channel "$(frp_client_installed_release_channel)")"
-    else
-      channel="$(frp_release_channel)"
-    fi
-    if [[ -n "${FRP_EXPECTED_SOURCE_REF:-}" ]]; then
-      source_ref="$FRP_EXPECTED_SOURCE_REF"
-    elif [[ "$channel" == "development" || "$channel" == "dev" ]]; then
-      source_ref="main"
-    elif [[ "$channel" == "preview" ]]; then
-      source_ref="v${PROJECT_VERSION}-rc.1"
-    else
-      source_ref="v${PROJECT_VERSION}"
-    fi
-    if ! frp_url_has_source_ref "$FRP_CLIENT_UPDATE_URL" "$source_ref" \
-      || ! frp_url_has_source_ref "$FRP_CLIENT_UPDATE_METADATA_URL" "$source_ref"; then
-      echo "ERROR: Agent software update artifact and metadata URLs must use source ref ${source_ref}" >&2
-      return 1
-    fi
-
-    echo "Downloading Data Relay Link Agent update bundle..."
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$metadata" "$FRP_CLIENT_UPDATE_METADATA_URL" || {
-      echo "ERROR: failed to download Agent software update integrity metadata" >&2
-      frp_emit_failure_class INTEGRITY_FAILED
-      return 1
-    }
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$FRP_CLIENT_UPDATE_URL" || {
-      echo "ERROR: failed to download the Agent software update bundle" >&2
-      frp_emit_failure_class DOWNLOAD_FAILED
-      return 1
-    }
-    if ! frp_verify_client_update_artifact "$archive" "$metadata"; then
-      return 1
-    fi
+    echo "ERROR: Agent updates require enrolled Server-local qualified artifacts; no external download was attempted." >&2
+    frp_emit_failure_class DOWNLOAD_FAILED
+    return 1
   fi
 
   chmod 0755 "$archive"
