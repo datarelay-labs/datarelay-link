@@ -109,6 +109,36 @@ class DirectNeverUsesEnvProxy(unittest.TestCase):
                     os.environ[k] = v
 
 
+class ProxyIgnoresNoProxyEnv(unittest.TestCase):
+    """no_proxy / OS exception lists must never turn a proxied call Direct."""
+
+    def _routed(self, url, target="https://mgmt.example.test/v1"):
+        import urllib.request
+        from unittest import mock
+
+        opener = AP.build_opener(AP.parse_proxy_url(url))
+        handler = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)][0]
+        req = urllib.request.Request(target)
+        env = {"NO_PROXY": "*", "no_proxy": "*"}
+        with mock.patch.dict(os.environ, env):
+            handler.https_open(req)
+        return req
+
+    def test_no_proxy_star_still_uses_proxy(self):
+        req = self._routed("http://10.0.0.1:8080")
+        self.assertEqual(req.host, "10.0.0.1:8080")
+        self.assertEqual(req.type, "https")
+        self.assertIsNone(req.get_header("Proxy-authorization"))
+
+    def test_basic_credentials_are_sent_to_proxy_only(self):
+        import base64
+
+        req = self._routed("http://user%40x:p%3Aw@10.0.0.1:8080")
+        self.assertEqual(req.host, "10.0.0.1:8080")
+        want = "Basic " + base64.b64encode(b"user@x:p:w").decode()
+        self.assertEqual(req.get_header("Proxy-authorization"), want)
+
+
 class ActivateCandidateKeepsStore(unittest.TestCase):
     def test_second_replace_failure_restores_previous_store(self):
         from unittest import mock

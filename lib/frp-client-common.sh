@@ -4356,6 +4356,13 @@ frp_lock_pid_alive() {
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# flock-based locking needs brace-variable descriptor redirection, which macOS system Bash 3.2
+# cannot parse; macOS (even with a Homebrew flock on PATH) uses the portable
+# mkdir lock below.
+frp_client_flock_usable() {
+  [[ "$(uname -s 2>/dev/null)" != Darwin ]] && command -v flock >/dev/null 2>&1
+}
+
 frp_acquire_client_lock() {
   local lock pid
   lock="$(frp_client_lock_dir)"
@@ -4373,17 +4380,17 @@ frp_acquire_client_lock() {
     if [[ -f "${lock}.pid" ]]; then
       pid="$(tr -d '\n' <"${lock}.pid")"
     fi
-    if frp_lock_pid_alive "$pid" && ! command -v flock >/dev/null 2>&1; then
+    if frp_lock_pid_alive "$pid" && ! frp_client_flock_usable; then
       echo "ERROR: another Data Relay Link Agent management operation is already running." >&2
       return 1
     fi
-    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]] && ! command -v flock >/dev/null 2>&1; then
+    if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]] && ! frp_client_flock_usable; then
       if ! frp_lock_pid_alive "$pid"; then
         rm -f "$lock" "${lock}.pid"
       fi
     fi
   fi
-  if command -v flock >/dev/null 2>&1; then
+  if frp_client_flock_usable; then
     if [[ -z "${FRP_CLIENT_LOCK_FD:-}" ]]; then
       exec {FRP_CLIENT_LOCK_FD}>>"$lock"
     fi
@@ -5542,7 +5549,8 @@ frp_client_proxy_activate() {
   done < <(python3 "$py" names --dir "$dir" --state "$state")
   frp_regenerate_toml_from_state "$token" || return 1
   frp_client_restart_runtime_cmd >/dev/null || return 1
-  frp_client_wait_proxies "${names[@]}" || return 1
+  # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
+  frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1
 }
 
 frp_client_persist_customer_proxy() {

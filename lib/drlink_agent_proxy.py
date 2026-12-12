@@ -183,6 +183,36 @@ def clear_proxy(root: Optional[str] = None) -> bool:
     return removed
 
 
+def _always_proxy_handler(mapping):
+    """ProxyHandler that never consults no_proxy or the OS exception list.
+
+    The stdlib ProxyHandler.proxy_open() returns early when proxy_bypass()
+    matches (NO_PROXY/no_proxy, and the macOS SystemConfiguration exception
+    list), which would send a request Direct although a customer proxy is set.
+    """
+    import base64
+    import urllib.parse
+    import urllib.request
+
+    class _Handler(urllib.request.ProxyHandler):
+        def proxy_open(self, req, proxy, type):  # noqa: A002 - stdlib signature
+            parts = urllib.parse.urlsplit(proxy)
+            if parts.username is not None and parts.password is not None:
+                raw = "%s:%s" % (
+                    urllib.parse.unquote(parts.username),
+                    urllib.parse.unquote(parts.password),
+                )
+                token = base64.b64encode(raw.encode()).decode("ascii")
+                req.add_header("Proxy-authorization", "Basic " + token)
+            hostport = urllib.parse.unquote(parts.netloc.rpartition("@")[2])
+            req.set_proxy(hostport, parts.scheme or req.type)
+            # Same scheme (http proxy) or an https target: let the stdlib
+            # handlers continue, now routed through the proxy.
+            return None
+
+    return _Handler(mapping)
+
+
 def build_opener(cfg: Optional[ProxyConfig], context=None):
     """urllib opener for the Agent's own HTTPS calls.
 
@@ -193,7 +223,7 @@ def build_opener(cfg: Optional[ProxyConfig], context=None):
     import urllib.request
 
     mapping = {"http": cfg.url(), "https": cfg.url()} if cfg else {}
-    handlers = [urllib.request.ProxyHandler(mapping)]
+    handlers = [_always_proxy_handler(mapping)]
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     return urllib.request.build_opener(*handlers)
