@@ -653,14 +653,14 @@ def test_live_management_routes_through_frontend():
                 relay_sock = socket.create_connection((relay_host, frontend_port), timeout=5)
                 relay_tls = ctx.wrap_socket(relay_sock, server_hostname=public_host)
                 try:
-                    relay_tls.sendall((
+                    relay_tls.sendall(((
                         'GET /bootstrap/install-relay HTTP/1.1\r\n'
                         'Host: %s\r\n'
                         'X-DRLink-Install-Target: %s\r\n'
                         'Proxy-Authorization: Basic %s\r\n'
                         'Connection: Upgrade\r\n'
                         'Upgrade: drlink-install/1\r\n\r\n'
-                    ) % (public_host, target, authorization).encode('ascii'))
+                    ) % (public_host, target, authorization)).encode("ascii"))
                     response = bytearray()
                     while b'\r\n\r\n' not in response:
                         response.extend(relay_tls.recv(4096))
