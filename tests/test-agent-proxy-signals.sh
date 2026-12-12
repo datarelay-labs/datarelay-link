@@ -6,6 +6,7 @@ WORK="$(mktemp -d)"
 trap 'if [[ -f "$WORK/block.pid" ]]; then kill "$(cat "$WORK/block.pid")" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
 export FRP_CLIENT_SOURCED=1 FRP_CLIENT_TEST_ROOT="$WORK/tree"
 export PROXY_SIGNAL_LOG="$WORK/actions.log" PROXY_SIGNAL_BLOCK="$WORK/block"
+PROXY_SIGNAL_SOURCE="${PROXY_SIGNAL_SOURCE:-$ROOT/lib/frp-client-common.sh}"
 mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp"
 touch "$WORK/proxy.py" "$WORK/state.json"
 . "$ROOT/install-client.sh"
@@ -55,4 +56,30 @@ check_signal() {
 check_signal INT 130 1
 check_signal TERM 143
 check_signal HUP 129
+
+# Deliver a second signal synchronously from the recovery callback. It lands
+# in the old pre-trap window and must not start a nested rollback.
+DOUBLE_LOG="$WORK/double-signal.log"
+set +e
+bash -c '
+  source "$1"
+  log="$2"
+  trap '\''frp_client_proxy_signal_exit 130 py dir state token'\'' INT
+  frp_client_proxy_abort() {
+    printf "abort\\n" >>"$log"
+    if [[ ! -e "$log.once" ]]; then
+      : >"$log.once"
+      kill -INT "$BASHPID"
+      sleep 0.05
+    fi
+  }
+  frp_client_proxy_signal_exit 130 py dir state token
+' bash "$PROXY_SIGNAL_SOURCE" "$DOUBLE_LOG"
+double_rc=$?
+set -e
+[[ "$double_rc" == 130 ]] || { echo "FAIL deterministic double signal exit=$double_rc" >&2; exit 1; }
+[[ "$(wc -l <"$DOUBLE_LOG")" == 1 ]] || { echo "FAIL second signal entered rollback twice" >&2; exit 1; }
+
+# Signals ignored by the parent during rollback are reset for its children.
+bash -c 'source "$1"; trap "" INT TERM HUP; frp_client_proxy_recovery_child python3 -c '\''import signal; assert all(signal.getsignal(s) != signal.SIG_IGN for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))'\''' bash "$PROXY_SIGNAL_SOURCE"
 echo PASS_AGENT_PROXY_SIGNAL_RESTORE

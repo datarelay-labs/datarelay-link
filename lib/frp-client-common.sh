@@ -5712,16 +5712,23 @@ frp_client_proxy_abort() {
   echo "Interrupted: restoring the previous proxy setting." >&2
   case "${_FRP_PROXY_PHASE:-}" in
     set|unset)
-      python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE" || true
+      frp_client_proxy_recovery_child python3 "$py" recover --dir "$dir" --mode "$_FRP_PROXY_PHASE" || true
       ;;
   esac
   if [[ -n "${_FRP_PROXY_PHASE:-}" ]]; then
-    frp_regenerate_toml_from_state "$token" || true
-    frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
+    frp_client_proxy_recovery_child frp_regenerate_toml_from_state "$token" || true
+    frp_client_proxy_recovery_child frp_client_restart_runtime_cmd >/dev/null 2>&1 || true
   fi
-  python3 "$py" finish --dir "$dir" || true
+  frp_client_proxy_recovery_child python3 "$py" finish --dir "$dir" || true
   frp_release_client_lock || true
 }
+
+# The parent ignores repeated signals until rollback finishes. Recovery children
+# must keep normal signal handling so a stuck child can still be interrupted.
+frp_client_proxy_recovery_child() (
+  trap - INT TERM HUP
+  "$@"
+)
 
 frp_client_proxy_signal_exit() {
   trap '' INT TERM HUP
