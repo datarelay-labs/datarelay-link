@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
-"""IE-1/IE-2: time-limited installation grants over the canonical Internet Access policy.
-
-A grant is nothing but narrowly scoped, expiring allow rules in the existing v2.4
-Internet Access policy (the authority the live Egress gateway enforces) plus a
-private grant record. There is no second proxy engine, cache, mirror or package
-catalogue here, and the policy mode is never changed by a grant.
-"""
+"""IE-1/IE-2: authenticated, scoped installation grant regressions."""
 from __future__ import annotations
 
 import json
+import base64
 import errno
 import os
 import stat
@@ -67,6 +62,97 @@ class PolicyCase(unittest.TestCase):
 
 
 class GrantLifecycle(PolicyCase):
+    def test_controlled_egress_relay_uses_grant_identity_and_exact_scope(self):
+        import importlib.util
+        import threading
+        gw_path = ROOT / "server" / "frp-egress-gateway.py"
+        spec = importlib.util.spec_from_file_location("install_relay_gateway_test", gw_path)
+        gateway = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gateway)
+
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+            def sendall(self, data): self.sent.append(data)
+            def close(self): self.closed = True
+            def shutdown(self, _how): pass
+            def settimeout(self, _timeout): pass
+            def setblocking(self, _value): pass
+
+        class FakeGrant:
+            record = {"repositories": ["security.ubuntu.com:443"]}
+            def authenticate_relay(self, _gid, _secret, **_kw): return self.record
+            def register_relay_session(self, *_args, **_kw): return True
+            def relay_session_active(self, *_args, **_kw): return True
+            def unregister_relay_session(self, *_args): pass
+
+        class FakeCache:
+            lock = threading.RLock()
+            cfg = {}
+            def authorize(self, **_kw): raise AssertionError("ordinary IA must not authorize grants")
+
+        class FakeGateway:
+            cache = FakeCache()
+            dns = type("DNS", (), {"resolve_validated": lambda self, _host: ["203.0.113.9"]})()
+            def __init__(self): self.acquired = 0; self.released = 0
+            def try_acquire(self): self.acquired += 1; return True
+            def release(self): self.released += 1
+            def try_acquire_source(self, _source): return True
+            def release_source(self, _source): pass
+            def bump_active(self, _delta): pass
+
+        fake_grant = FakeGrant()
+        gw = FakeGateway()
+        client = FakeSocket()
+        upstream = FakeSocket()
+        with mock.patch.object(gateway, "_connect_authorized",
+                               return_value=(upstream, {"decision": "ALLOW"})), \
+             mock.patch.object(gateway, "_read_and_validate_client_hello",
+                               return_value=(b"hello", "security.ubuntu.com", None)), \
+             mock.patch.object(gateway.RT, "relay_bidirectional") as relay:
+            gateway.handle_install_connect(
+                gw, client, hostname="security.ubuntu.com", port=443,
+                grant_id="ig_0123456789abcdef", session_secret="session-secret",
+                grant_module=fake_grant, grant_store=self.store)
+        self.assertEqual(client.sent, [b"HTTP/1.1 200 Connection Established\r\n\r\n"])
+        self.assertEqual(gw.acquired, 1)
+        self.assertEqual(gw.released, 1)
+        self.assertTrue(relay.call_args.kwargs["authorize_fn"]())
+
+        fake_grant.record = {"repositories": ["archive.ubuntu.com:80"]}
+        denied_gateway = FakeGateway()
+        denied = FakeSocket()
+        gateway.handle_install_connect(
+            denied_gateway, denied, hostname="security.ubuntu.com", port=443,
+            grant_id="ig_0123456789abcdef", session_secret="session-secret",
+            grant_module=fake_grant, grant_store=self.store)
+        self.assertIn(b"403 Forbidden", denied.sent[0])
+        self.assertEqual(denied_gateway.acquired, 0)
+
+        fake_grant.authenticate_relay = lambda *_args, **_kw: None
+        unauthenticated_gateway = FakeGateway()
+        unauthenticated = FakeSocket()
+        gateway.handle_install_connect(
+            unauthenticated_gateway, unauthenticated,
+            hostname="security.ubuntu.com", port=443,
+            grant_id="ig_0123456789abcdef", session_secret="wrong-session",
+            grant_module=fake_grant, grant_store=self.store)
+        self.assertIn(b"407 Proxy Authentication Required", unauthenticated.sent[0])
+        self.assertEqual(unauthenticated_gateway.acquired, 0)
+
+    def test_relay_authorization_accepts_only_strict_basic_grant_credentials(self):
+        secret = "A" * 43
+        token = base64.b64encode(("ig_0123456789abcdef:" + secret).encode()).decode()
+        self.assertEqual(IG.parse_relay_authorization("Basic " + token),
+                         ("ig_0123456789abcdef", secret))
+        for bad in ("", "Bearer " + token, "Basic " + token + " extra",
+                    "Basic !!!", "Basic " + base64.b64encode(b"wrong").decode(),
+                    "Basic " + base64.b64encode(b"ig_BAD:secret").decode(),
+                    "Basic " + base64.b64encode(b"ig_0123456789abcdef:").decode()):
+            with self.subTest(value=bad):
+                self.assertIsNone(IG.parse_relay_authorization(bad))
+
     def test_session_secret_is_hashed_and_bound_to_one_grant_at_shared_nat(self):
         first = self.open()
         second = self.open(holder_id="enr-0987654321")
@@ -135,29 +221,35 @@ class GrantLifecycle(PolicyCase):
         grant = self.open()
         self.assertTrue(grant["id"])
         self.assertEqual(grant["expires_at"], NOW + IG.DEFAULT_LIFETIME_SEC)
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
-        self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "ALLOW")
+        self.assertEqual(grant["repositories"], REPOS)
+        # The grant is usable only through its authenticated relay credential;
+        # ordinary Internet Access stays default-deny, including at this NAT IP.
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
+        self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "DENY")
         for host, port in (("evil.example", 443), ("security.ubuntu.com", 8443),
                            ("archive.ubuntu.com", 443), ("security.ubuntu.com", 80)):
             self.assertEqual(decide(self.plane, host, port), "DENY", (host, port))
         self.assertEqual(
             decide(self.plane, "security.ubuntu.com", 443, source="198.51.100.9"), "DENY")
 
-    def test_each_repository_is_its_own_rule_so_hosts_and_ports_never_cross(self):
-        self.open()
-        grant_rules = [r for r in self.rules() if r.startswith(IG.RULE_PREFIX)]
-        self.assertEqual(len(grant_rules), len(REPOS))
+    def test_grant_scope_is_not_materialized_as_shared_source_ip_rules(self):
+        grant = self.open()
+        self.assertEqual(grant["rules"], [])
+        stored = IG.read_store(self.store)["grants"][grant["id"]]
+        self.assertEqual(stored["objects"], [])
+        self.assertEqual(self.rules(), [])
+        self.assertEqual(self.objects(), [])
 
-    def test_policy_mode_is_never_changed_and_must_be_whitelist(self):
+    def test_policy_mode_is_never_changed_and_is_not_a_grant_prerequisite(self):
         before = v24.get_access_policy(self.plane, "internet")
         self.open()
         self.assertEqual(v24.get_access_policy(self.plane, "internet"), before)
         other = ControlPlane(tempfile.mkdtemp(prefix="ig-nomode-"))
         self.addCleanup(other.close)
-        with self.assertRaises(IG.GrantError):
-            IG.open_grant(holder_kind="enrollment", holder_id="enr-1234567890",
-                          source_ip=SOURCE, repositories=REPOS, now=NOW, plane=other,
-                          store_path=self.root / "other-grants.json")
+        grant = IG.open_grant(holder_kind="enrollment", holder_id="enr-1234567890",
+                              source_ip=SOURCE, repositories=REPOS, now=NOW, plane=other,
+                              store_path=self.root / "other-grants.json")
+        self.assertTrue(grant["id"])
         self.assertEqual([r for r in other.conn.execute("SELECT name FROM policy_rules")], [])
 
     def test_close_removes_the_rules_and_is_idempotent(self):
@@ -185,12 +277,10 @@ class GrantLifecycle(PolicyCase):
         """Expiry is enforced where access is decided, not by a later cleanup."""
         grant = self.open(lifetime_sec=60)
         self.assertEqual(grant["expires_at"], NOW + 60)
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=NOW + 59), "ALLOW")
+        self.assertTrue(IG.active_grant(grant["id"], store_path=self.store, now=NOW + 59))
         for at in (NOW + 60, NOW + 61, NOW + 75):
-            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=at), "DENY", at)
-            self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80, at=at), "DENY", at)
-        # Nothing purged the grant, so this is the decision path itself.
-        self.assertTrue([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)])
+            self.assertIsNone(IG.active_grant(grant["id"], store_path=self.store, now=at), at)
+            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=at), "DENY")
 
     def test_expired_grant_rule_never_hides_another_allow_rule(self):
         """An expired grant is ignored, not turned into a blanket deny."""
@@ -211,12 +301,8 @@ class GrantLifecycle(PolicyCase):
 
     def test_a_grant_rule_without_a_valid_expiry_is_never_honoured(self):
         grant = self.open()
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
-        for bad in ("", "igrant-expires-at=", "igrant-expires-at=soon", "expires 1900000000"):
-            for rule in grant["rules"]:
-                self.plane.set_rule_description("internet", rule, bad)
-            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY", bad)
-            self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "DENY", bad)
+        self.assertEqual(grant["rules"], [])
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
 
     def test_only_an_allow_grant_rule_can_expire_a_deny_is_never_skipped(self):
         """Skipping a deny rule would widen access, so only allow rules lapse."""
@@ -248,59 +334,47 @@ class GrantLifecycle(PolicyCase):
             before = v24.evaluate_selector_policy(self.plane, "internet", **kw)
         with mock.patch.object(IG.time, "time", return_value=NOW + 60):
             after = v24.evaluate_selector_policy(self.plane, "internet", **kw)
-        self.assertTrue(before["matched_rules"], before)
+        self.assertFalse(before["matched_rules"], before)
         self.assertFalse(after["matched_rules"], after)
 
     def test_the_gateway_reads_the_expiry_from_the_policy_not_a_private_file(self):
-        self.open()
+        grant = self.open()
         self.store.unlink()
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
-        self.assertEqual(
-            decide(self.plane, "security.ubuntu.com", 443, at=NOW + IG.DEFAULT_LIFETIME_SEC),
-            "DENY")
+        self.assertIsNone(IG.authenticate_relay(
+            grant["id"], grant["session_secret"], store_path=self.store, now=NOW))
 
     def test_an_established_session_is_cut_at_its_next_revalidation_after_expiry(self):
         """The gateway re-authorizes live sessions; expiry must reach them too."""
-        import frp_egress_runtime as ER
-
-        self.open(lifetime_sec=60)
-        clock = {"now": NOW + 10}
-
-        class LiveCache:
-            def __init__(cache, plane):
-                cache.plane = plane
-
-            def authorize(cache, **kwargs):
-                with mock.patch.object(IG.time, "time", return_value=clock["now"]):
-                    return RP.authorize_internet(
-                        cache.plane, source_ip=kwargs["source_ip"],
-                        hostname=kwargs["hostname"], port=kwargs["port"],
-                        protocol=kwargs["protocol"])
-
-        session = {"source_ip": SOURCE, "hostname": "security.ubuntu.com", "port": 443,
-                   "protocol": "https", "session_id": "s-1"}
-        cache = LiveCache(self.plane)
-        self.assertTrue(ER.session_still_authorized(cache=cache, session=dict(session)))
-        clock["now"] = NOW + 59
-        self.assertTrue(ER.session_still_authorized(cache=cache, session=dict(session)))
-        clock["now"] = NOW + 60
-        self.assertFalse(ER.session_still_authorized(cache=cache, session=dict(session)))
+        grant = self.open(lifetime_sec=60)
+        class FakeSocket:
+            def shutdown(self, _how): pass
+            def close(self): pass
+        sock = FakeSocket()
+        self.assertTrue(IG.register_relay_session(
+            grant["id"], grant["session_secret"], "expire-session", sock,
+            store_path=self.store, now=NOW + 10))
+        self.assertTrue(IG.relay_session_active(
+            grant["id"], "expire-session", store_path=self.store, now=NOW + 59))
+        self.assertFalse(IG.relay_session_active(
+            grant["id"], "expire-session", store_path=self.store, now=NOW + 60))
 
     def test_a_closed_or_replaced_grant_stops_allowing_at_once(self):
         first = self.open()
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
+        self.assertTrue(IG.authenticate_relay(
+            first["id"], first["session_secret"], store_path=self.store, now=NOW))
         second = self.open(repositories=["archive.ubuntu.com:80"])
         self.assertNotEqual(first["id"], second["id"])
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
-        self.assertEqual(decide(self.plane, "archive.ubuntu.com", 80), "ALLOW")
+        self.assertIsNone(IG.authenticate_relay(
+            first["id"], first["session_secret"], store_path=self.store, now=NOW))
+        self.assertTrue(IG.authenticate_relay(
+            second["id"], second["session_secret"], store_path=self.store, now=NOW))
 
     def test_one_active_grant_per_holder(self):
         first = self.open()
         second = self.open(now=NOW + 5)
         self.assertNotEqual(first["id"], second["id"])
         self.assertIsNone(IG.active_grant(first["id"], store_path=self.store, now=NOW + 5))
-        self.assertEqual(len([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)]),
-                         len(REPOS))
+        self.assertEqual(self.rules(), [])
 
     def test_revoking_a_holder_closes_its_grants(self):
         grant = self.open()

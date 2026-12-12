@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import socketserver
@@ -866,6 +867,151 @@ def _authorize_and_connect(
     decision["candidate_ips"] = list(validated)
     decision["authorized_candidates"] = connect_ips
     return _connect_authorized(gw, decision, hostname=host_token, port=port, connect_ips=connect_ips, cfg=cfg)
+
+
+def handle_install_connect(
+    gw: GatewayState,
+    request: socket.socket,
+    *,
+    hostname: str,
+    port: int,
+    grant_id: str,
+    session_secret: str,
+    grant_module,
+    grant_store,
+) -> bool:
+    """Serve one grant-authenticated CONNECT on the management TLS ingress.
+
+    The grant, rather than the observed source address/Internet Access policy,
+    is the authorization identity. Resolution, unsafe-address filtering,
+    pinned-candidate dialing, TLS SNI validation and relay remain in the
+    Controlled Egress implementation.
+    """
+    record = grant_module.authenticate_relay(
+        grant_id, session_secret, store_path=grant_store
+    )
+    if record is None:
+        _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant denied\n")
+        return True
+    try:
+        canonical, _ = EG.canonicalize_hostname(hostname, allow_wildcard=False)
+        target_port = int(port)
+        allowed = {str(item).lower() for item in (record.get("repositories") or [])}
+    except (EG.EgressError, TypeError, ValueError):
+        _send_simple_sock(request, 403, "Forbidden", b"destination denied\n")
+        return True
+    if "%s:%d" % (canonical, target_port) not in allowed:
+        _send_simple_sock(request, 403, "Forbidden", b"destination denied\n")
+        return True
+    if not gw.try_acquire():
+        _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
+        return True
+    source_key = "install-grant:%s" % grant_id
+    if not gw.try_acquire_source(source_key):
+        gw.release()
+        _send_simple_sock(request, 503, "Service Unavailable", b"grant connection limit\n")
+        return True
+    gw.bump_active(1)
+    upstream = None
+    session_id = secrets.token_hex(16)
+    registered = False
+    try:
+        try:
+            candidates = gw.dns.resolve_validated(canonical)
+        except (EG.EgressError, OSError):
+            _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
+            return True
+        with gw.cache.lock:
+            cfg = dict(gw.cache.cfg)
+        decision = {
+            "decision": EG.DECISION_ALLOW,
+            "reason": "INSTALL_GRANT_ALLOW",
+            "method": "CONNECT",
+            "protocol": EG.PROTOCOL_HTTPS,
+            "source_ip": "<install-grant>",
+            "hostname": canonical,
+            "port": target_port,
+            "candidate_ips": list(candidates),
+            "authorized_candidates": list(candidates),
+            "timestamp": EG.utc_now_iso(),
+            "connection_id": session_id,
+        }
+        upstream, decision = _connect_authorized(
+            gw, decision, hostname=canonical, port=target_port,
+            connect_ips=candidates, cfg=cfg,
+        )
+        if upstream is None:
+            _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
+            return True
+        session = {
+            "session_id": session_id,
+            "connection_id": session_id,
+            "source_ip": "<install-grant>",
+            "hostname": canonical,
+            "port": target_port,
+            "protocol": EG.PROTOCOL_HTTPS,
+            "method": "CONNECT",
+            "candidate_ips": list(candidates),
+            "authorized_candidates": list(candidates),
+            "start_time": time.time(),
+        }
+        if not grant_module.register_relay_session(
+            grant_id, session_secret, session_id, request, store_path=grant_store
+        ):
+            _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant expired\n")
+            return True
+        registered = True
+        request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        raw_hello, observed, error = _read_and_validate_client_hello(
+            request, expected_hostname=canonical
+        )
+        if error is not None or raw_hello is None:
+            _deny_sni(
+                gw, source_ip="<install-grant>", hostname=canonical,
+                port=target_port, reason=EG.REASON_POST_CONNECT_TLS_IDENTITY_DENY,
+                observed_sni=observed, client=request, upstream=upstream,
+            )
+            upstream = None
+            return True
+        upstream.sendall(raw_hello)
+        RT.relay_bidirectional(
+            request, upstream, cfg=cfg, session=session,
+            revalidate_interval=SESSION_REVALIDATE_INTERVAL,
+            idle_timeout=IDLE_TIMEOUT,
+            authorize_fn=lambda: grant_module.relay_session_active(
+                grant_id, session_id, store_path=grant_store
+            ),
+        )
+        upstream = None
+        return True
+    except OSError:
+        return True
+    finally:
+        if registered:
+            grant_module.unregister_relay_session(grant_id, session_id)
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+        gw.bump_active(-1)
+        gw.release_source(source_key)
+        gw.release()
+
+
+def serve_install_connect(gw, request, *, hostname, port, authorization,
+                          grant_module, grant_store):
+    """Validate an Authorization header and dispatch an installer CONNECT."""
+    parsed = grant_module.parse_relay_authorization(authorization)
+    if parsed is None:
+        _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant denied\n")
+        return
+    grant_id, session_secret = parsed
+    handle_install_connect(
+        gw, request, hostname=hostname, port=port, grant_id=grant_id,
+        session_secret=session_secret, grant_module=grant_module,
+        grant_store=grant_store,
+    )
 
 
 def _connect_authorized(

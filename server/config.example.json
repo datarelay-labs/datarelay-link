@@ -23,5 +23,14 @@
   "enrollment_retention_days": 30,
   "token_file": "/etc/frp/server_token",
   "client_installer_url": "",
-  "windows_client_installer_url": ""
+  "windows_client_installer_url": "",
+  "install_repository_allowlist": {
+    "ubuntu": ["archive.ubuntu.com:80", "archive.ubuntu.com:443", "security.ubuntu.com:80", "security.ubuntu.com:443", "ports.ubuntu.com:80", "ports.ubuntu.com:443"],
+    "debian": ["deb.debian.org:80", "deb.debian.org:443", "security.debian.org:80", "security.debian.org:443"],
+    "rocky": ["dl.rockylinux.org:80", "dl.rockylinux.org:443"],
+    "almalinux": ["repo.almalinux.org:80", "repo.almalinux.org:443"],
+    "fedora": ["download.fedoraproject.org:80", "download.fedoraproject.org:443"],
+    "amzn": ["cdn.amazonlinux.com:80", "cdn.amazonlinux.com:443"],
+    "rhel": ["cdn.redhat.com:443"]
+  }
 }

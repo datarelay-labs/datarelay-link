@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """IE-2: Agent-identity-bound installation grants over the management API.
 
-The grant route reuses the existing authenticated management channel and the
-canonical Internet Access policy the Egress gateway enforces; it adds no second
-proxy and no unsigned path.
+The grant route reuses the existing authenticated management channel. It does
+not mutate ordinary Internet Access rules or add an unsigned path.
 """
 from __future__ import annotations
 
@@ -93,7 +92,6 @@ class InstallGrantApi(unittest.TestCase):
         self.addCleanup(self.plane.close)
         os.environ["FRP_DEPLOY_TEST_ROOT"] = str(root)
         self.addCleanup(os.environ.pop, "FRP_DEPLOY_TEST_ROOT", None)
-        v24.ensure_policy_mode(self.plane, "internet", "whitelist", oneshot=True)
         self.plane.upsert_client(MACHINE_A, label="agent-a")
         self.key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
         state = self.mod.empty_registry()
@@ -106,6 +104,8 @@ class InstallGrantApi(unittest.TestCase):
         self.store = IG.store_path_for(self.plane)
 
     def call(self, path, payload, *, op, headers=None, peer="203.0.113.77"):
+        if path == OPEN_PATH and "os_family" not in payload:
+            payload = dict(payload, os_family="ubuntu")
         body = json.dumps(payload).encode("utf-8")
         head = headers if headers is not None else _signed_headers(
             self.key, MACHINE_A, body, op, "POST", path)
@@ -113,7 +113,7 @@ class InstallGrantApi(unittest.TestCase):
             self.plane, "POST", path, head, body, verifier=self.verifier, peer_host=peer)
 
     def profiles(self):
-        """The grant's own rules in the canonical Internet Access policy."""
+        """No installer-grant rules enter ordinary Internet Access policy."""
         return [r["name"] for r in self.plane.conn.execute(
             "SELECT name FROM policy_rules WHERE plane = 'internet' AND name LIKE ?",
             (IG.RULE_PREFIX + "%",))]
@@ -133,13 +133,18 @@ class InstallGrantApi(unittest.TestCase):
         self.assertNotIn(payload["session_secret"], stored)
         self.assertEqual(payload.get("repositories"), REPOS)
         self.assertGreater(int(payload["expires_at"]), int(time.time()))
-        self.assertEqual(int(payload["proxy"]["port"]), 18080)
+        self.assertEqual(int(payload["proxy"]["port"]), 6099)
         self.assertEqual(payload["proxy"]["host"], "xyz.example.test")
-        self.assertEqual(len(self.profiles()), len(REPOS), self.profiles())
-        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
-        self.assertEqual(self.decide("archive.ubuntu.com", 80), "ALLOW")
+        self.assertEqual(self.profiles(), [])
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
+        self.assertEqual(self.decide("archive.ubuntu.com", 80), "DENY")
         self.assertEqual(self.decide("example.com", 443), "DENY")
         self.assertEqual(self.decide("security.ubuntu.com", 443, source="198.51.100.9"), "DENY")
+
+    def test_existing_management_tls_handler_exposes_connect_method(self):
+        handler = self.mod.make_handler(self.allocator)
+        self.assertTrue(callable(getattr(handler, "do_CONNECT", None)))
+        self.assertIs(self.mod.INSTALL_GRANT, self.mod.MGMT_SYNC.INSTALL_GRANT)
 
     def test_missing_observed_source_fails_closed(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
@@ -176,7 +181,7 @@ class InstallGrantApi(unittest.TestCase):
                                    {"repositories": REPOS}, root=self.tmp.name)
 
     def test_unsigned_request_is_refused_and_changes_nothing(self):
-        body = json.dumps({"repositories": REPOS}).encode("utf-8")
+        body = json.dumps({"repositories": REPOS, "os_family": "ubuntu"}).encode("utf-8")
         code, payload = mgmt.handle_allocator_http(
             self.plane, "POST", OPEN_PATH,
             {"Content-Type": "application/json", "X-Machine-Id": MACHINE_A},
@@ -185,7 +190,7 @@ class InstallGrantApi(unittest.TestCase):
         self.assertEqual(self.profiles(), [])
 
     def test_replayed_signature_is_refused(self):
-        body = json.dumps({"repositories": REPOS}).encode("utf-8")
+        body = json.dumps({"repositories": REPOS, "os_family": "ubuntu"}).encode("utf-8")
         headers = _signed_headers(self.key, MACHINE_A, body,
                                   MGMT.MGMT_OP_INSTALL_GRANT_OPEN, "POST", OPEN_PATH)
         first = mgmt.handle_allocator_http(self.plane, "POST", OPEN_PATH, headers, body,
@@ -203,6 +208,20 @@ class InstallGrantApi(unittest.TestCase):
                                           op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
                 self.assertEqual(code, 400, payload)
                 self.assertEqual(self.profiles(), [])
+
+    def test_server_repository_scope_is_required_and_cannot_be_widened_by_agent(self):
+        code, payload = self.call(
+            OPEN_PATH, {"repositories": REPOS, "os_family": "unknown-linux"},
+            op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 400, payload)
+        self.allocator.cfg["install_repository_allowlist"] = {
+            "ubuntu": ["mirror.example.test:443"]
+        }
+        code, payload = self.call(
+            OPEN_PATH, {"repositories": REPOS, "os_family": "ubuntu"},
+            op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual(code, 400, payload)
+        self.assertEqual(self.profiles(), [])
 
     def test_close_removes_the_grant_and_is_idempotent(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
@@ -240,8 +259,8 @@ class InstallGrantApi(unittest.TestCase):
                                                verifier=self.verifier, peer_host="203.0.113.77")
         self.assertEqual(code, 200, out)
         self.assertFalse(out.get("closed"))
-        self.assertEqual(len(self.profiles()), len(REPOS))
-        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
+        self.assertEqual(self.profiles(), [])
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
 
     def test_expired_grant_is_purged_by_the_next_signed_management_request(self):
         # The gateway honours a grant only until its own expiry, so the grant
@@ -249,7 +268,7 @@ class InstallGrantApi(unittest.TestCase):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS, "lifetime_sec": 60},
                                   op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
         self.assertEqual(code, 200, payload)
-        self.assertEqual(self.decide("security.ubuntu.com", 443), "ALLOW")
+        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
         record = json.loads(self.store.read_text(encoding="utf-8"))
         for grant in record["grants"].values():
             grant["expires_at"] = int(time.time()) - 5

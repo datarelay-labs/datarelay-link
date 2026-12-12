@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Time-limited installation grants (IE-1/IE-2) over the canonical Internet Access policy.
+"""Time-limited installation grants for the authenticated installer relay.
 
-A grant is a set of narrowly scoped, expiring allow rules in the existing v2.4
-Internet Access policy -- the authority the live Egress gateway enforces -- plus
-a private grant record. There is no second proxy engine, package catalogue,
-cache or repository mirror here: the existing engine keeps enforcing default
-DENY, SSRF/SNI checks and its own logging, and a grant only adds run-owned
-objects and rules that are removed again on close, expiry or revocation.
+Grants are private, expiring records used by the management-HTTPS relay. They
+do not modify or depend on ordinary Internet Access mode, rules or objects.
+The existing Controlled Egress engine still supplies DNS/SSRF validation,
+SNI checks, connection accounting and byte relay.
 
 A grant is always bound to a holder: a valid Bootstrap/Enrollment credential
 before an Agent exists, or the Agent identity for a later update. Holder ids are
 stored only as a SHA-256 digest so the record never carries a credential in
-clear. Grants never change the policy mode and are refused unless the Internet
-Access policy is already in WHITELIST mode.
+clear. Grants never change or require the Internet Access policy.
 """
 from __future__ import annotations
 
@@ -50,7 +47,7 @@ HOLDER_KINDS = ("enrollment", "agent")
 ALLOWED_REPOSITORY_PORTS = (80, 443)
 HOLDER_ID_MAX_LEN = 128
 STATUS_ACTIVE = "active"
-REQUIRED_POLICY_MODE = "whitelist"
+REQUIRED_POLICY_MODE = "whitelist"  # retained for legacy grant cleanup
 
 # Relay sockets are process-local by design. The durable grant record contains
 # only the credential digest; restart therefore invalidates any in-flight
@@ -85,6 +82,25 @@ def _holder_digest(holder_id: str) -> str:
 
 def _session_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def parse_relay_authorization(value):
+    """Parse the sole accepted relay credential form without logging secrets."""
+    import base64
+    raw = str(value or "")
+    scheme, sep, token = raw.partition(" ")
+    if not sep or scheme.lower() != "basic" or not token or any(c.isspace() for c in token):
+        return None
+    try:
+        decoded = base64.b64decode(token.encode("ascii"), validate=True).decode("utf-8")
+    except (ValueError, UnicodeError):
+        return None
+    grant_id, colon, secret = decoded.partition(":")
+    if not colon or not re.fullmatch(r"ig_[0-9a-f]{16}", grant_id):
+        return None
+    if not secret or len(secret) > 256 or any(ord(ch) < 33 or ord(ch) > 126 for ch in secret):
+        return None
+    return grant_id, secret
 
 
 def _terminate_relay_sessions(grant_id: str) -> None:
@@ -424,15 +440,16 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
     source = _validate_source_ip(source_ip)
     lifetime = _validate_lifetime(lifetime_sec)
     repos = _validate_repositories(repositories)
-    if _policy_mode(plane) != REQUIRED_POLICY_MODE:
-        raise GrantError("Internet Access policy must be in WHITELIST mode to grant installation access")
     moment = _now(now)
     store = read_store(store_path)
     digest = _holder_digest(ident)
     token = secrets.token_hex(8)
     grant_id = GRANT_ID_PREFIX + token
     session_secret = secrets.token_urlsafe(32)
-    built = _build_policy(plane, token, source, repos, moment + lifetime)
+    # Do not create ordinary Internet Access rules: source-IP rules would
+    # authorize unrelated users behind the same NAT. The management relay
+    # checks this grant credential on each CONNECT instead.
+    built = {"objects": [], "rules": []}
     for old_id, old in list(store["grants"].items()):
         holder = old.get("holder") or {}
         if (old.get("status") == STATUS_ACTIVE and holder.get("kind") == kind
@@ -457,7 +474,6 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
     try:
         _write_store(store_path, store)
     except Exception:
-        _drop_policy(plane, record)
         raise
     return {
         "id": grant_id,

@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import socketserver
 import ssl
 import sys
@@ -869,8 +870,32 @@ INSTALL_GRANT_NO_URL = (
 )
 
 
+def _install_os_family(root=None):
+    """Return the normalized native package family without executing probes."""
+    path = Path(root or "/") / "etc" / "os-release"
+    values = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in ("ID", "ID_LIKE", "VERSION_ID"):
+                values[key] = value.strip().strip('"').strip("'").lower()
+    except OSError:
+        pass
+    aliases = {
+        "ubuntu": "ubuntu", "debian": "debian", "rocky": "rocky",
+        "almalinux": "almalinux", "amzn": "amzn", "rhel": "rhel",
+        "fedora": "fedora",
+    }
+    candidates = [values.get("ID", "")] + values.get("ID_LIKE", "").split()
+    for item in candidates:
+        if item in aliases:
+            return aliases[item]
+    raise MgmtSyncError("Cannot determine a supported OS family for the installation grant")
+
+
 def open_install_grant_on_server(
-    *, root: Optional[str] = None, repositories, lifetime_sec: Optional[int] = None
+    *, root: Optional[str] = None, repositories, lifetime_sec: Optional[int] = None,
+    os_family: Optional[str] = None,
 ) -> dict:
     """Open a scoped, expiring installation grant for this Agent's downloads.
 
@@ -886,7 +911,10 @@ def open_install_grant_on_server(
     base = resolve_mgmt_base_url(root)
     if not base:
         raise MgmtSyncError(INSTALL_GRANT_NO_URL)
-    body: dict = {"repositories": repos}
+    family = str(os_family or _install_os_family(root)).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise MgmtSyncError("Invalid OS family for installation grant")
+    body: dict = {"repositories": repos, "os_family": family}
     if lifetime_sec is not None:
         try:
             body["lifetime_sec"] = int(lifetime_sec)
@@ -897,18 +925,13 @@ def open_install_grant_on_server(
         raise MgmtSyncError("The Server did not return an installation grant")
     if not str(grant.get("session_secret") or ""):
         raise MgmtSyncError("The Server returned no authenticated installation session credential")
-    proxy = grant.get("proxy") if isinstance(grant.get("proxy"), dict) else {}
-    host = str(proxy.get("host") or "").strip()
-    try:
-        port = int(proxy.get("port") or 0)
-    except (TypeError, ValueError):
-        port = 0
-    if not host or port < 1 or port > 65535:
-        raise MgmtSyncError(
-            "The installation grant carries no usable Server download endpoint"
-        )
+    parsed_base = urlparse(base)
+    host = str(parsed_base.hostname or "").strip()
+    port = int(parsed_base.port or (443 if parsed_base.scheme == "https" else 80))
+    if parsed_base.scheme != "https" or not host or not 1 <= port <= 65535:
+        raise MgmtSyncError("Installation transport requires the configured HTTPS management origin")
     resolved = dict(grant)
-    resolved["proxy_url"] = "http://%s:%d" % (host, port)
+    resolved["management_url"] = "https://%s:%d" % (host, port)
     return resolved
 
 
@@ -2353,15 +2376,36 @@ def _install_grant_cfg(auth):
 
 
 def _install_grant_proxy_endpoint(cfg: dict) -> dict:
-    """The existing Egress listener the installer must use; no new listener."""
-    _addr, port = EGRESS_CONTROL.listen_bind(cfg)
+    """Existing management HTTPS origin; Egress's private listener is not public."""
     host = ""
     base = str((cfg or {}).get("allocator_public_url") or "").strip()
+    port = 0
     if base:
-        host = urlparse(base).hostname or ""
+        parsed = urlparse(base)
+        host = parsed.hostname or ""
+        port = int(parsed.port or (443 if parsed.scheme == "https" else 0))
     if not host:
         host = str((cfg or {}).get("public_hostname") or "").strip()
-    return {"host": host, "port": int(port)}
+    if not port:
+        try:
+            port = int((cfg or {}).get("allocator_port") or (cfg or {}).get("mgmt_port") or 443)
+        except (TypeError, ValueError):
+            port = 443
+    return {"host": host, "port": port}
+
+
+DEFAULT_INSTALL_REPOSITORIES = {
+    "ubuntu": ("archive.ubuntu.com:80", "archive.ubuntu.com:443",
+               "security.ubuntu.com:80", "security.ubuntu.com:443",
+               "ports.ubuntu.com:80", "ports.ubuntu.com:443"),
+    "debian": ("deb.debian.org:80", "deb.debian.org:443",
+               "security.debian.org:80", "security.debian.org:443"),
+    "rocky": ("dl.rockylinux.org:80", "dl.rockylinux.org:443"),
+    "almalinux": ("repo.almalinux.org:80", "repo.almalinux.org:443"),
+    "fedora": ("download.fedoraproject.org:80", "download.fedoraproject.org:443"),
+    "amzn": ("cdn.amazonlinux.com:80", "cdn.amazonlinux.com:443"),
+    "rhel": ("cdn.redhat.com:443",),
+}
 
 
 def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dict:
@@ -2372,6 +2416,21 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
     """
     _require_install_grant_support()
     cfg = _install_grant_cfg(auth)
+    family = str((data or {}).get("os_family") or "").strip().lower()
+    configured = cfg.get("install_repository_allowlist")
+    allowlist = (configured if isinstance(configured, dict)
+                 else DEFAULT_INSTALL_REPOSITORIES)
+    allowed = allowlist.get(family) if family else None
+    if not isinstance(allowed, (list, tuple)) or not allowed:
+        raise MgmtSyncError("The Server has no installation repository scope for this OS family")
+    try:
+        requested = INSTALL_GRANT._validate_repositories(data.get("repositories"))
+        authorized = INSTALL_GRANT._validate_repositories(allowed)
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    if not requested or not set(requested).issubset(set(authorized)):
+        raise MgmtSyncError("Requested repositories exceed the Server-authorized OS scope")
+    requested_text = ["%s:%d" % (host, port) for host, port in requested]
     store = INSTALL_GRANT.store_path_for(plane)
     try:
         INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
@@ -2379,7 +2438,7 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
             holder_kind="agent",
             holder_id=str(auth.machine_id),
             source_ip=str(peer_host or ""),
-            repositories=data.get("repositories"),
+            repositories=requested_text,
             lifetime_sec=data.get("lifetime_sec"),
             plane=plane,
             store_path=store,

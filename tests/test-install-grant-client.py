@@ -44,43 +44,52 @@ class ClientGrantCalls(unittest.TestCase):
         self.calls.append((method, url, body))
         return self.response
 
-    def test_open_posts_signed_request_and_returns_proxy_endpoint(self):
+    def test_open_posts_signed_request_and_uses_management_origin(self):
         grant = mgmt.open_install_grant_on_server(
-            root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+            root="/tmp/none", repositories=["archive.ubuntu.com:80"], os_family="ubuntu")
         self.assertEqual(self.calls, [(
             "POST", self.base + "/v1/install-grant",
-            {"repositories": ["archive.ubuntu.com:80"]})])
+            {"repositories": ["archive.ubuntu.com:80"], "os_family": "ubuntu"})])
         self.assertEqual(grant["grant_id"], "ig_abc123")
         self.assertEqual(grant["session_secret"], "one-time-session-secret")
-        self.assertEqual(grant["proxy_url"], "http://xyz.example.test:18080")
+        self.assertEqual(grant["management_url"], "https://xyz.example.test:6099")
 
     def test_open_without_repositories_makes_no_request(self):
         with self.assertRaises(mgmt.MgmtSyncError):
-            mgmt.open_install_grant_on_server(root="/tmp/none", repositories=[])
+            mgmt.open_install_grant_on_server(root="/tmp/none", repositories=[], os_family="ubuntu")
         self.assertEqual(self.calls, [])
+
+    def test_native_os_release_family_is_normalized_and_unknown_fails_closed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            os_release = Path(tmp) / "etc" / "os-release"
+            os_release.parent.mkdir()
+            os_release.write_text('ID=rocky\nID_LIKE="rhel fedora"\n', encoding="utf-8")
+            self.assertEqual(mgmt._install_os_family(tmp), "rocky")
+            os_release.write_text('ID=unknownos\nID_LIKE=""\n', encoding="utf-8")
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._install_os_family(tmp)
 
     def test_open_without_management_url_makes_no_request(self):
         mgmt.resolve_mgmt_base_url = lambda root=None: ""
         with self.assertRaises(mgmt.MgmtSyncError) as ctx:
             mgmt.open_install_grant_on_server(
-                root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+                root="/tmp/none", repositories=["archive.ubuntu.com:80"], os_family="ubuntu")
         self.assertIn("No changes were applied.", str(ctx.exception))
         self.assertEqual(self.calls, [])
 
-    def test_grant_without_usable_endpoint_fails_closed(self):
-        for proxy in ({}, {"host": "", "port": 18080}, {"host": "h", "port": 0}):
-            with self.subTest(proxy=proxy):
-                self.response = dict(GRANT, proxy=proxy)
-                with self.assertRaises(mgmt.MgmtSyncError):
-                    mgmt.open_install_grant_on_server(
-                        root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+    def test_open_rejects_non_https_management_origin(self):
+        mgmt.resolve_mgmt_base_url = lambda root=None: "http://xyz.example.test:6099"
+        with self.assertRaises(mgmt.MgmtSyncError):
+            mgmt.open_install_grant_on_server(
+                root="/tmp/none", repositories=["archive.ubuntu.com:80"], os_family="ubuntu")
 
     def test_grant_without_session_credential_fails_closed(self):
         self.response = dict(GRANT)
         self.response.pop("session_secret")
         with self.assertRaises(mgmt.MgmtSyncError):
             mgmt.open_install_grant_on_server(
-                root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+                root="/tmp/none", repositories=["archive.ubuntu.com:80"], os_family="ubuntu")
 
     def test_close_posts_grant_id(self):
         self.response = {"grant_id": "ig_abc123", "closed": True}

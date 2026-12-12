@@ -176,6 +176,49 @@ def _load_mgmt_sync():
 MGMT_SYNC = _load_mgmt_sync()
 
 
+def _load_install_grant_module():
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT') or ''
+    candidates = [
+        Path(__file__).resolve().parent.parent / 'lib' / 'drlink_install_grant.py',
+        Path('/usr/local/lib/drlink/drlink_install_grant.py'),
+    ]
+    if root:
+        candidates.insert(0, Path(root) / 'usr/local/lib/drlink/drlink_install_grant.py')
+        candidates.insert(0, Path(root) / 'lib/drlink_install_grant.py')
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('drlink_install_grant', path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules['drlink_install_grant'] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+INSTALL_GRANT = (getattr(MGMT_SYNC, 'INSTALL_GRANT', None)
+                 or _load_install_grant_module())
+INSTALL_EGRESS_LOCK = threading.Lock()
+
+
+def _install_egress_gateway(allocator):
+    """Lazily bind installer tunnels to the allocator's existing Egress engine."""
+    with INSTALL_EGRESS_LOCK:
+        existing = getattr(allocator, '_install_egress_gateway', None)
+        if existing is not None:
+            return existing
+        path = Path(__file__).resolve().parent / 'frp-egress-gateway.py'
+        spec = importlib.util.spec_from_file_location('frp_egress_gateway_install', path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError('Controlled Egress gateway is unavailable')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        cache = module.PolicyCache(Path(allocator.config_path))
+        gateway = module.GatewayState(cache)
+        allocator._install_egress_gateway = (module, gateway)
+        return allocator._install_egress_gateway
+
+
 def _open_control_plane(cfg):
     if RP is None:
         return None
@@ -4289,6 +4332,41 @@ def make_handler(allocator):
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
+
+        def do_CONNECT(self):
+            """Installer CONNECT over the already established management TLS."""
+            self.close_connection = True
+            if INSTALL_GRANT is None:
+                self.send_error(503, 'Controlled Egress unavailable')
+                return
+            if (self.headers.get_all('Transfer-Encoding') or
+                    any(value.strip() not in ('', '0') for value in
+                        (self.headers.get_all('Content-Length') or []))):
+                self.send_error(400, 'CONNECT request body is not supported')
+                return
+            try:
+                module, gateway = _install_egress_gateway(allocator)
+                hostname, port = module.EG.parse_authority_host_port(self.path)
+                plane = _open_control_plane(allocator.cfg)
+                if plane is None:
+                    self.send_error(503, 'Controlled Egress unavailable')
+                    return
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                finally:
+                    plane.close()
+                module.serve_install_connect(
+                    gateway, self.request, hostname=hostname, port=port,
+                    authorization=self.headers.get('Proxy-Authorization'),
+                    grant_module=INSTALL_GRANT, grant_store=store,
+                )
+            except Exception:
+                # Do not log request headers, CONNECT authority, or credential.
+                print('allocator installation CONNECT failed closed', flush=True)
+                try:
+                    self.send_error(503, 'Installation transport unavailable')
+                except OSError:
+                    pass
 
         def do_POST(self):
             def _handle():

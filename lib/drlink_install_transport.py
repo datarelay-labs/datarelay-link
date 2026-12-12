@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Process-scoped CONNECT adapter for installation downloads.
+
+The package manager talks to a loopback HTTP proxy. This adapter opens TLS to
+the configured DRLink management origin, optionally through the Agent's saved
+customer CONNECT proxy, then authenticates the inner CONNECT with the grant
+credential. It does not resolve or connect to package repositories locally.
+"""
+from __future__ import print_function
+
+import argparse
+import base64
+import ipaddress
+import json
+import os
+import re
+import select
+import socket
+import socketserver
+import ssl
+import stat
+import subprocess
+import sys
+import threading
+
+MAX_HEADER = 16 * 1024
+CONNECT_TIMEOUT = 10.0
+RELAY_IDLE_TIMEOUT = 120.0
+_AUTHORITY_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$")
+
+
+class TransportError(Exception):
+    pass
+
+
+def parse_authority(value):
+    match = _AUTHORITY_RE.match(str(value or ""))
+    if not match:
+        raise TransportError("package manager requested an invalid CONNECT target")
+    host = match.group(1).lower()
+    port = int(match.group(2))
+    if port < 1 or port > 65535 or ".." in host or host.endswith("."):
+        raise TransportError("package manager requested an invalid CONNECT target")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise TransportError("package manager CONNECT target must be an approved FQDN")
+    return host, port
+
+
+def _read_headers(sock, limit=MAX_HEADER):
+    data = bytearray()
+    while not data.endswith(b"\r\n\r\n"):
+        if len(data) >= limit:
+            raise TransportError("HTTP CONNECT headers exceed the size limit")
+        chunk = sock.recv(1)
+        if not chunk:
+            raise TransportError("peer closed during HTTP CONNECT headers")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _parse_connect(data):
+    try:
+        text = data.decode("iso-8859-1")
+        lines = text[:-4].split("\r\n")
+        method, target, version = lines[0].split(" ")
+    except (UnicodeError, ValueError, IndexError):
+        raise TransportError("malformed package manager CONNECT request")
+    if method != "CONNECT" or version not in ("HTTP/1.0", "HTTP/1.1"):
+        raise TransportError("only HTTP CONNECT is supported by install transport")
+    host, port = parse_authority(target)
+    headers = {}
+    for line in lines[1:]:
+        if not line or line[:1] in (" ", "\t") or ":" not in line:
+            raise TransportError("malformed package manager CONNECT headers")
+        name, value = line.split(":", 1)
+        key = name.strip().lower()
+        if not key or key in headers:
+            raise TransportError("duplicate package manager CONNECT header")
+        headers[key] = value.strip()
+    if "proxy-authorization" in headers or "transfer-encoding" in headers:
+        raise TransportError("package manager CONNECT credentials or body are not accepted")
+    if headers.get("content-length", "0") not in ("", "0"):
+        raise TransportError("package manager CONNECT body is not supported")
+    return host, port
+
+
+def _basic_auth(username, password):
+    raw = (str(username) + ":" + str(password)).encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def validate_config(config):
+    if not isinstance(config, dict):
+        raise TransportError("install transport configuration is invalid")
+    host = str(config.get("server_host") or "").strip().lower()
+    if not host or any(c in host for c in "/:@?# \t\r\n"):
+        raise TransportError("DRLink management host is invalid")
+    try:
+        port = int(config.get("server_port"))
+    except (TypeError, ValueError):
+        port = 0
+    if port < 1 or port > 65535:
+        raise TransportError("DRLink management port is invalid")
+    ca_file = str(config.get("server_ca") or "")
+    if not ca_file or not os.path.isfile(ca_file):
+        raise TransportError("pinned DRLink Server CA is unavailable")
+    grant_id = str(config.get("grant_id") or "")
+    secret = str(config.get("session_secret") or "")
+    if not re.match(r"^ig_[0-9a-f]{16}$", grant_id) or not secret:
+        raise TransportError("authenticated installation grant is incomplete")
+    proxy = config.get("customer_proxy")
+    if proxy is not None:
+        if not isinstance(proxy, dict):
+            raise TransportError("customer proxy configuration is invalid")
+        proxy_host = str(proxy.get("host") or "").strip()
+        try:
+            proxy_port = int(proxy.get("port"))
+        except (TypeError, ValueError):
+            proxy_port = 0
+        if not proxy_host or any(c in proxy_host for c in "/:@?# \t\r\n") or not 1 <= proxy_port <= 65535:
+            raise TransportError("customer proxy endpoint is invalid")
+        if ("username" in proxy) != ("password" in proxy):
+            raise TransportError("customer proxy credentials are incomplete")
+    return config
+
+
+def _connect_management(config):
+    proxy = config.get("customer_proxy")
+    if proxy:
+        sock = socket.create_connection(
+            (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
+        )
+        authority = "%s:%d" % (config["server_host"], int(config["server_port"]))
+        request = [
+            "CONNECT %s HTTP/1.1" % authority,
+            "Host: %s" % authority,
+            "Proxy-Connection: keep-alive",
+        ]
+        if "username" in proxy:
+            request.append("Proxy-Authorization: " + _basic_auth(
+                proxy["username"], proxy["password"]))
+        sock.sendall(("\r\n".join(request) + "\r\n\r\n").encode("ascii"))
+        response = _read_headers(sock)
+        status = response.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"200":
+            sock.close()
+            raise TransportError("customer CONNECT proxy refused the DRLink Server")
+    else:
+        sock = socket.create_connection(
+            (config["server_host"], int(config["server_port"])), timeout=CONNECT_TIMEOUT
+        )
+    try:
+        context = ssl.create_default_context(cafile=config["server_ca"])
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        return context.wrap_socket(sock, server_hostname=config["server_host"])
+    except Exception:
+        sock.close()
+        raise
+
+
+def _server_connect(config, target):
+    tls = _connect_management(config)
+    authority = "%s:%d" % target
+    credential = base64.b64encode(
+        (config["grant_id"] + ":" + config["session_secret"]).encode("ascii")
+    ).decode("ascii")
+    request = (
+        "CONNECT %s HTTP/1.1\r\nHost: %s\r\n"
+        "Proxy-Authorization: Basic %s\r\nConnection: keep-alive\r\n\r\n"
+        % (authority, config["server_host"], credential)
+    )
+    try:
+        tls.sendall(request.encode("ascii"))
+        response = _read_headers(tls)
+        status = response.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"200":
+            raise TransportError("DRLink Server refused the installation grant or repository")
+        return tls
+    except Exception:
+        tls.close()
+        raise
+
+
+def _relay(client, upstream):
+    last_data = __import__("time").monotonic()
+    client.settimeout(RELAY_IDLE_TIMEOUT)
+    upstream.settimeout(RELAY_IDLE_TIMEOUT)
+    while True:
+        try:
+            readable, _, errored = select.select([client, upstream], [], [client, upstream], 1.0)
+        except (OSError, ValueError):
+            return
+        if errored:
+            return
+        if not readable:
+            if __import__("time").monotonic() - last_data >= RELAY_IDLE_TIMEOUT:
+                return
+            continue
+        for source in readable:
+            destination = upstream if source is client else client
+            try:
+                data = source.recv(65536)
+                if not data:
+                    return
+                destination.sendall(data)
+                last_data = __import__("time").monotonic()
+            except OSError:
+                return
+
+
+def make_server(config):
+    validate_config(config)
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            client = self.request
+            client.settimeout(CONNECT_TIMEOUT)
+            upstream = None
+            try:
+                target = _parse_connect(_read_headers(client))
+                upstream = _server_connect(config, target)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                _relay(client, upstream)
+            except Exception:
+                try:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+            finally:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except OSError:
+                        pass
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = False
+        daemon_threads = True
+        block_on_close = False
+
+    return Server(("127.0.0.1", 0), Handler)
+
+
+def process_environment(base=None):
+    env = dict(os.environ if base is None else base)
+    for key in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    return env
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    command = list(args.command)
+    if command and command[0] == "--":
+        command.pop(0)
+    if not command:
+        parser.error("a package manager command is required after --")
+    path = os.path.abspath(args.config)
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise SystemExit("ERROR: install transport credentials file must be a private regular file")
+    with open(path, "r") as stream:
+        config = validate_config(json.load(stream))
+    server = make_server(config)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    endpoint = "http://127.0.0.1:%d" % server.server_address[1]
+    env = process_environment()
+    env.update({"http_proxy": endpoint, "https_proxy": endpoint,
+                "HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint})
+    try:
+        return subprocess.call(command, env=env)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
