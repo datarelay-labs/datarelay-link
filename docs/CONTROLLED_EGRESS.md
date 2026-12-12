@@ -225,6 +225,14 @@ Where the implementation can observe TLS SNI for CONNECT validation, the request
 
 If the implementation cannot safely bind the request to the expected destination identity, fail closed.
 
+The Agent's proxy route probe opens and closes an FRP `CONNECT` tunnel without
+sending a TLS ClientHello. The gateway therefore records a
+`POST_CONNECT_TLS_IDENTITY_DENY` for that probe and closes it, as required by
+the fail-closed identity check. A later real FRP connection sends its TLS
+ClientHello and is evaluated against the expected SNI. Operators can see this
+probe DENY beside a successful route check; it is expected probe traffic and
+does not indicate that the TLS identity policy was relaxed or bypassed.
+
 ## 9. ECH
 
 If Encrypted ClientHello prevents required destination/SNI validation in a security path that depends on it, the connection must not silently bypass the check. The implementation may deny the affected connection unless another verified binding mechanism is available.
