@@ -295,16 +295,47 @@ run_real = executable("tests/run-real-e2e.sh")
 pass_script = executable("tests/run-release-qualification-pass.sh")
 assert not re.search(r"\bif\s+!\s+pq_precheck_hosts\b", qual), "qualification must not preflight hosts"
 assert re.search(r"^frp_require_release_target\s+\|\|\s+exit 1\s*$", qual, re.M)
-assert 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-}"' in run_real
-assert 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"' not in run_real
-assert re.search(r"pq_note .*PHASE=DATA_RELAY_LINK_V2_4_0_", qual)
+run_real_preamble = run_real[:run_real.index("apply_profile() {")]
+assert re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-\}"$', run_real_preamble, re.M)
+bad_default = run_real_preamble + '\nEXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"\n'
+assert not re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-frp-server\}"$',
+                     run_real_preamble, re.M)
+assert re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-frp-server\}"$',
+                 bad_default, re.M), "default-host negative control did not trigger"
+assert re.search(r"^pq_note \"PHASE=DATA_RELAY_LINK_V2_4_0_FINAL_PRODUCTION_REALISTIC_QUALIFICATION\"$", qual, re.M)
 assert "V2_3_1" not in qual
-for item in ("UPGRADE_V230_TO_V240 BLOCKED", "CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED", "pq_failed_gates"):
-    assert item in qual, item
+def command_line(source, expression):
+    return re.search(expression, source, re.M)
+
+def assert_comment_disables(source, expression):
+    match = command_line(source, expression)
+    assert match, expression
+    line = match.group(0)
+    assert not command_line(source.replace(line, "#" + line, 1), expression), line
+
+upgrade_block = qual[qual.index("A019_EVIDENCE="):qual.index("CHATGPT_OWNER_EVIDENCE=")]
+owner_block = qual[qual.index("CHATGPT_OWNER_EVIDENCE="):qual.index('pq_note "==== REAL E2E MATRIX ====')]
+final_gate_block = qual[qual.index('FAIL_COUNT='):]
+assert command_line(upgrade_block, r"^\s*pq_gate UPGRADE_V230_TO_V240 BLOCKED$")
+assert command_line(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
+assert command_line(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
+assert_comment_disables(upgrade_block, r"^\s*pq_gate UPGRADE_V230_TO_V240 BLOCKED$")
+assert_comment_disables(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
+assert_comment_disables(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
 assert "pq_precheck_hosts()" in qual_common
-for item in ("PASS1 changed HEAD from", "qualification for $HEAD is already recorded",
-             'mv "$state_tmp" "$STATE"'):
-    assert item in pass_script, item
+pass1_block = pass_script[pass_script.index('if [[ ! -f "$STATE" ]]'):pass_script.index('source "$STATE"')]
+pass2_block = pass_script[pass_script.index('if [[ "${QUALIFIED_HEAD:-}"') :]
+assert command_line(pass1_block, r"^\s*echo \"ERROR: PASS1 changed HEAD from \$HEAD to \$now\" >&2$")
+assert command_line(pass2_block, r"^\s*echo \"ERROR: qualification for \$HEAD is already recorded; do not add a commit and reuse it\" >&2$")
+assert command_line(pass1_block, r'^\s*mv "\$state_tmp" "\$STATE"$')
+assert_comment_disables(pass1_block, r"^\s*echo \"ERROR: PASS1 changed HEAD from \$HEAD to \$now\" >&2$")
+assert_comment_disables(pass2_block, r"^\s*echo \"ERROR: qualification for \$HEAD is already recorded; do not add a commit and reuse it\" >&2$")
+assert_comment_disables(pass1_block, r'^\s*mv "\$state_tmp" "\$STATE"$')
+for original, mutated, expression in (
+        (pass1_block, pass1_block.replace('  mv "$state_tmp" "$STATE"', '  # mv "$state_tmp" "$STATE"', 1), r'^\s*mv "\$state_tmp" "\$STATE"$'),
+        (pass2_block, pass2_block.replace('  echo "ERROR: qualification for $HEAD is already recorded; do not add a commit and reuse it" >&2', '  # echo "ERROR: qualification for $HEAD is already recorded; do not add a commit and reuse it" >&2', 1), r'^\s*echo "ERROR: qualification for \$HEAD is already recorded; do not add a commit and reuse it" >&2$')):
+    assert command_line(original, expression)
+    assert not command_line(mutated, expression), "commented-out guard still satisfied its assertion"
 
 # Execute the actual identity guard in isolation: a controller-host match must
 # abort before qualification can accept the target.
