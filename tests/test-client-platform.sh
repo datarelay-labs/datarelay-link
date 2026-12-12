@@ -15,6 +15,16 @@ export FRP_CLIENT_SOURCED=1
 . "$ROOT/install-client.sh"
 eval "$(declare -f frp_python_module_importable | sed '1s/frp_python_module_importable/frp_python_module_importable_real/')"
 
+# Package-manager unit fixtures must not request a live management grant.
+# Keep the production call shape and assert its server-selected scope marker.
+frp_client_install_grant_run() {
+  [[ "${1:-}" == "__SERVER_DEFAULTS__" ]] || fail "unexpected install repository scope"
+  shift
+  [[ "${1:-}" == "--" ]] || fail "install grant command separator missing"
+  shift
+  "$@"
+}
+
 FIXTURES="$ROOT/tests/fixtures/os-release"
 
 make_cmd() {

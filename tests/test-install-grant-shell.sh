@@ -12,6 +12,18 @@ STUBLIB="$WORKDIR/lib"
 mkdir -p "$STUBLIB"
 : >"$STUBLIB/frp_health_check.py"
 : >"$STUBLIB/ig_sibling_module.py"
+printf 'test CA\n' >"$STUBLIB/server-ca.crt"
+cat >"$STUBLIB/drlink_install_transport.py" <<'PY'
+import argparse, json, os, subprocess, sys
+p = argparse.ArgumentParser(); p.add_argument('--config', required=True); p.add_argument('command', nargs=argparse.REMAINDER)
+a = p.parse_args(); cmd = a.command[1:] if a.command[:1] == ['--'] else a.command
+cfg = json.load(open(a.config, encoding='utf-8'))
+assert cfg['grant_id'] == 'ig_stub' and cfg['session_secret'] == 'one-time-session-secret'
+env = dict(os.environ)
+for key in ('NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy'): env.pop(key, None)
+env.update({k: 'http://127.0.0.1:18080' for k in ('http_proxy','https_proxy','HTTP_PROXY','HTTPS_PROXY')})
+raise SystemExit(subprocess.call(cmd, env=env))
+PY
 CALLS="$WORKDIR/calls.log"
 cat >"$STUBLIB/drlink_mgmt_sync.py" <<'PY'
 """Stub of the Agent-side grant client: records calls, no network."""
@@ -36,7 +48,9 @@ def open_install_grant_on_server(*, root=None, repositories, lifetime_sec=None):
     _log("open " + ",".join(repositories))
     if os.environ.get("IG_OPEN_FAILS"):
         raise MgmtSyncError("Server refused the installation grant")
-    return {"grant_id": "ig_stub", "expires_at": 1 << 31, "lifetime_sec": 900,
+    return {"grant_id": "ig_stub", "session_secret": "one-time-session-secret",
+            "management_url": "https://server.example.test:443",
+            "expires_at": 1 << 31, "lifetime_sec": 900,
             "repositories": list(repositories),
             "proxy_url": "http://127.0.0.1:%s" % os.environ.get("IG_PORT", "18080")}
 
@@ -53,6 +67,19 @@ def installer_proxy_env(grant):
         raise MgmtSyncError("bad endpoint")
     endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
     return {n: endpoint for n in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
+
+def allocator_ca_path(root=None):
+    return os.path.join(os.path.dirname(__file__), "server-ca.crt")
+
+class AGENT_PROXY:
+    @staticmethod
+    def load_proxy(root=None):
+        return None
+
+def _install_os_family(root=None):
+    return "ubuntu"
+
+DEFAULT_INSTALL_REPOSITORIES = {"ubuntu": ("archive.ubuntu.com:80", "security.ubuntu.com:443")}
 PY
 
 export IG_CALLS="$CALLS"
@@ -112,5 +139,13 @@ set -e
 [[ "$rc" -ne 0 ]] || fail "missing command accepted"
 [[ ! -s "$CALLS" ]] || fail "grant requested for a missing command"
 pass "missing command is refused before a grant is requested"
+
+# 6. Native dependency package commands are also inside the scoped grant.
+: >"$CALLS"
+frp_install_package_manager_command /bin/true update || fail "granted package command failed"
+grep -qx 'open archive.ubuntu.com:80,security.ubuntu.com:443' "$CALLS" \
+  || fail "dependency package path did not request the Server OS scope"
+grep -qx 'close ig_stub' "$CALLS" || fail "dependency package grant was not closed"
+pass "dependency package command uses the server-selected OS repository scope"
 
 echo "INSTALL_GRANT_SHELL_TEST=PASS"

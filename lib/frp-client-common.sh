@@ -5579,17 +5579,21 @@ frp_client_install_grant_py() {
 }
 
 frp_client_install_grant_open() {
-  # IE-1/IE-2: ask the Server for a scoped, expiring download grant.
-  # Prints "<grant id><TAB><endpoint>"; the endpoint carries no credentials.
-  local module
+  # IE-1/IE-2: ask the Server for a scoped, expiring download grant and persist
+  # its one-time relay credential in a mode-0600 temporary config file.
+  # Prints only "<grant id><TAB><private config path>"; never print the secret.
+  local module config
   module="$(frp_client_install_grant_py)" || return 1
-  python3 - "$module" "$@" <<'PY'
+  config="$(mktemp "${TMPDIR:-/tmp}/drlink-install-grant.XXXXXX")" || return 1
+  chmod 600 "$config" || { rm -f "$config"; return 1; }
+  if ! python3 - "$module" "$config" "$@" <<'PY'
 import importlib.util
+import json
 import os
 import sys
 
-path = sys.argv[1]
-repositories = sys.argv[2:]
+path, config_path = sys.argv[1:3]
+repositories = sys.argv[3:]
 # The module imports its siblings from the DRLink library directory.
 sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
 spec = importlib.util.spec_from_file_location("drlink_mgmt_sync_install_grant", path)
@@ -5597,13 +5601,58 @@ module = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("drlink_mgmt_sync_install_grant", module)
 spec.loader.exec_module(module)
 try:
+    grant = None
+    if repositories == ["__SERVER_DEFAULTS__"]:
+        family = module._install_os_family()
+        repositories = list(module.DEFAULT_INSTALL_REPOSITORIES.get(family) or ())
+        if not repositories:
+            raise module.MgmtSyncError("The Server has no default install repository scope for this OS")
     grant = module.open_install_grant_on_server(repositories=repositories)
-    env = module.installer_proxy_env(grant)
+    management = str(grant.get("management_url") or "")
+    if not management.startswith("https://"):
+        raise module.MgmtSyncError("The grant has no verified management HTTPS origin")
+    ca = module.allocator_ca_path()
+    if ca is None:
+        raise module.MgmtSyncError("Pinned DRLink Server CA is unavailable")
+    customer = module.AGENT_PROXY.load_proxy()
+    proxy = None
+    if customer is not None:
+        proxy = {"host": customer.host, "port": customer.port}
+        if customer.authenticated:
+            proxy.update({"username": customer.username, "password": customer.password})
+    from urllib.parse import urlparse
+    parsed = urlparse(management)
+    config = {
+        "server_host": parsed.hostname,
+        "server_port": parsed.port or 443,
+        "server_ca": str(ca),
+        "grant_id": grant.get("grant_id"),
+        "session_secret": grant.get("session_secret"),
+        "customer_proxy": proxy,
+    }
+    if not config["session_secret"]:
+        raise module.MgmtSyncError("The Server returned no authenticated install session")
+    with open(config_path, "w", encoding="utf-8") as stream:
+        json.dump(config, stream, separators=(",", ":"))
+    os.chmod(config_path, 0o600)
 except Exception as exc:  # the Server refused, or the grant is unusable
+    if isinstance(locals().get("grant"), dict) and grant.get("grant_id"):
+        try:
+            module.close_install_grant_on_server(grant_id=grant["grant_id"])
+        except Exception:
+            pass
+    try:
+        os.unlink(config_path)
+    except OSError:
+        pass
     sys.stderr.write("ERROR: %s\n" % exc)
     raise SystemExit(1)
-sys.stdout.write("%s\t%s\n" % (grant.get("grant_id", ""), env["http_proxy"]))
+sys.stdout.write("%s\t%s\n" % (grant.get("grant_id", ""), config_path))
 PY
+  then
+    rm -f "$config"
+    return 1
+  fi
 }
 
 frp_client_install_grant_close() {
@@ -5632,7 +5681,8 @@ PY
 frp_client_install_grant_run() {
   # Run installer-owned downloads under one grant: nothing OS-wide, no fallback.
   # Usage: frp_client_install_grant_run <host:port>... -- <command> [args...]
-  local repositories=() line grant_id endpoint rc=0
+  # Package-manager lifecycle uses __SERVER_DEFAULTS__ from the server-owned OS scope.
+  local repositories=() line grant_id config rc=0 transport_py
   while [[ $# -gt 0 && "$1" != "--" ]]; do
     repositories+=("$1")
     shift
@@ -5651,14 +5701,23 @@ frp_client_install_grant_run() {
     return 1
   fi
   grant_id="${line%%$'\t'*}"
-  endpoint="${line##*$'\t'}"
-  if [[ -z "$endpoint" || "$endpoint" == "$line" && -z "$grant_id" ]]; then
-    echo "ERROR: the installation grant carries no download endpoint. No download was attempted." >&2
+  config="${line##*$'\t'}"
+  if [[ -z "$config" || "$config" == "$line" || ! -f "$config" ]]; then
+    echo "ERROR: the installation grant carries no private relay configuration. No download was attempted." >&2
+    frp_client_install_grant_close "$grant_id" || true
+    [[ -n "$config" && "$config" != "$line" ]] && rm -f "$config"
     return 1
   fi
-  env http_proxy="$endpoint" https_proxy="$endpoint" \
-      HTTP_PROXY="$endpoint" HTTPS_PROXY="$endpoint" "$@" || rc=$?
+  transport_py="$(dirname "$(frp_client_install_grant_py)")/drlink_install_transport.py" || rc=1
+  if [[ $rc -eq 0 && -f "$transport_py" ]]; then
+    ( trap 'exit 130' INT TERM HUP
+      python3 "$transport_py" --config "$config" -- "$@" ) || rc=$?
+  else
+    echo "ERROR: authenticated DRLink install transport is unavailable. No download was attempted." >&2
+    rc=1
+  fi
   frp_client_install_grant_close "$grant_id" || true
+  rm -f "$config"
   return "$rc"
 }
 

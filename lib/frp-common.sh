@@ -2194,20 +2194,28 @@ install_dependencies_apt() {
   local bin
   bin="$(frp_package_manager_bin apt-get)"
   export DEBIAN_FRONTEND=noninteractive
-  "$bin" update
-  "$bin" install -y --no-install-recommends "$@"
+  frp_install_package_manager_command "$bin" update
+  frp_install_package_manager_command "$bin" install -y --no-install-recommends "$@"
 }
 
 install_dependencies_dnf() {
   local bin
   bin="$(frp_package_manager_bin dnf)"
-  "$bin" install -y "$@"
+  frp_install_package_manager_command "$bin" install -y "$@"
 }
 
 install_dependencies_yum() {
   local bin
   bin="$(frp_package_manager_bin yum)"
-  "$bin" install -y "$@"
+  frp_install_package_manager_command "$bin" install -y "$@"
+}
+
+frp_install_package_manager_command() {
+  if declare -F frp_client_install_grant_run >/dev/null 2>&1; then
+    frp_client_install_grant_run __SERVER_DEFAULTS__ -- "$@"
+  else
+    "$@"
+  fi
 }
 
 frp_install_package_list() {
