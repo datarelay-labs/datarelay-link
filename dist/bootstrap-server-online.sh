@@ -47,7 +47,7 @@ drlink_online_install() (
     "third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip|9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f|13933256"
   )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
-  fetch 'dist/bootstrap-server-core.tar' '13a77da436e98c107b899f5beb93ec0fe1bc5a960fd82c408fe2533248cc49f5' '19691520' "$work/core.tar"
+  fetch 'dist/bootstrap-server-core.tar' '7b33c40d26029da1f95ade6285c7bcacd974efe18fed2e719f17e65c655cddb9' '19763200' "$work/core.tar"
   mkdir "$work/core"
   tar -xf "$work/core.tar" -C "$work/core" || fail 'Core extraction failed.'
   # Native FRP first. The other three archives are required by the existing
@@ -75,11 +75,11 @@ drlink_online_install() (
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' 'aa6fb99d56325d3a3af83490b1f78b8d15c5e604ea5be3b082eb69ccfe5406b1' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' '149afa86ffcaa4cd8eed74cb6ee53574d4ca16ff046c630fa317821717ec89a0' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='aa6fb99d56325d3a3af83490b1f78b8d15c5e604ea5be3b082eb69ccfe5406b1'
+  export FRP_BUNDLE_SHA256='149afa86ffcaa4cd8eed74cb6ee53574d4ca16ff046c630fa317821717ec89a0'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"
