@@ -6585,7 +6585,8 @@ frp_client_apply_upgrade() {
   _frp_client_upgrade_release_lock() {
     frp_release_client_lock
     if [[ -n "${_FRP_CLIENT_UPGRADE_PRESERVATION_FD:-}" ]]; then
-      exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>&-
+      # Literal descriptor: Bash 3.2 (macOS) has no {var} redirection.
+      exec 8>&-
       unset _FRP_CLIENT_UPGRADE_PRESERVATION_FD
     fi
   }
@@ -6788,7 +6789,11 @@ frp_client_apply_upgrade() {
   # window. Keep this lock inode: client-manage.lock is removed on release.
   local preservation_lock
   preservation_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
-  exec {_FRP_CLIENT_UPGRADE_PRESERVATION_FD}>>"$preservation_lock"
+  # Bash 3.2 (macOS system Bash) cannot allocate descriptors with
+  # brace-variable redirection, so the barrier uses the literal descriptor 8; nothing else
+  # in the Agent management scripts opens descriptor 8.
+  _FRP_CLIENT_UPGRADE_PRESERVATION_FD=8
+  exec 8>>"$preservation_lock"
   chmod 0600 "$preservation_lock"
   if ! python3 - "$_FRP_CLIENT_UPGRADE_PRESERVATION_FD" <<'PY'
 import fcntl, os, sys, time

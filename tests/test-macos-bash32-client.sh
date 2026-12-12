@@ -40,5 +40,19 @@ if [[ -n "$hits" ]]; then
   fail "client-side scripts contain Bash 4+-only features (nameref/mapfile/assoc/casefold)"
 fi
 
+# Bash 4.1+ {var} descriptor allocation (exec {fd}>file) is a syntax error on
+# Bash 3.2. The only permitted client-side use is the flock-guarded
+# FRP_CLIENT_LOCK_FD path, which never runs on Darwin (no flock there).
+fd_hits="$(
+  grep -nE 'exec[[:space:]]+\{[A-Za-z_][A-Za-z0-9_]*\}' "${files[@]}" \
+    | grep -v 'FRP_CLIENT_LOCK_FD' \
+    || true
+)"
+if [[ -n "$fd_hits" ]]; then
+  printf '%s\n' "$fd_hits" >&2
+  fail "client-side scripts contain Bash 4.1+ {var} descriptor allocation"
+fi
+echo "MACOS_BASH32_NO_VAR_FD=PASS"
+
 echo "MACOS_BASH32_CLIENT_TEST=PASS"
 echo "MACOS_BASH32_STATIC_COMPAT=PASS"
