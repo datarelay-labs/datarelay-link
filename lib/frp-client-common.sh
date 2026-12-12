@@ -5757,12 +5757,19 @@ frp_client_server_artifact_curl() {
   # Server-local qualified artifacts use a loopback CONNECT adapter that can
   # reach only this pinned DRLink origin. The saved customer proxy remains the
   # first hop when configured; repository grants are not widened for this path.
+  # A fresh install has no saved Agent state yet; its caller passes the
+  # origin it already pinned from the allocator URL and the verified CA.
   local local_info origin ca module python transport_py config rc=0
-  local_info="$(frp_client_server_local_update_origin)" || {
-    echo "ERROR: cannot resolve the configured DRLink artifact origin." >&2
-    return 1
-  }
-  IFS=$'\t' read -r origin ca <<<"$local_info"
+  if [[ -n "${_FRP_SERVER_ARTIFACT_ORIGIN:-}" && -n "${_FRP_SERVER_ARTIFACT_CA:-}" ]]; then
+    origin="$_FRP_SERVER_ARTIFACT_ORIGIN"
+    ca="$_FRP_SERVER_ARTIFACT_CA"
+  else
+    local_info="$(frp_client_server_local_update_origin)" || {
+      echo "ERROR: cannot resolve the configured DRLink artifact origin." >&2
+      return 1
+    }
+    IFS=$'\t' read -r origin ca <<<"$local_info"
+  fi
   module="$(frp_client_install_grant_py)" || return 1
   python="$(frp_client_install_grant_python)" || return 1
   transport_py="$(dirname "$module")/drlink_install_transport.py"
@@ -5788,7 +5795,7 @@ spec.loader.exec_module(module)
 parsed = urlparse(origin)
 if parsed.scheme != "https" or not parsed.hostname:
     raise SystemExit("ERROR: DRLink artifact origin is not verified HTTPS")
-proxy = module._customer_proxy_for_management()
+proxy = module._customer_proxy_for_management(os.environ.get("FRP_CLIENT_TEST_ROOT") or None)
 customer = None
 if proxy is not None:
     customer = {"host": proxy.host, "port": proxy.port}
@@ -7444,9 +7451,11 @@ frp_client_verify_fresh_source_provenance() {
   }
   ca="${1:-$(frp_allocator_ca_path)}"
   work="$(mktemp -d)" || return 1
-  if ! frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
+  if ! _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
+      frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
       "$origin/artifacts/manifest.json" -o "$work/manifest.json" \
-      || ! frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
+      || ! _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
+      frp_client_server_artifact_curl -fsSL --proto '=https' --cacert "$ca" \
       "$origin/artifacts/SHA256SUMS" -o "$work/SHA256SUMS"; then
     rm -rf "$work"
     return 1
