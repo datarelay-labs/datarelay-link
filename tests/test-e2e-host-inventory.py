@@ -93,6 +93,23 @@ class HostInventoryTest(unittest.TestCase):
             self.assertFalse((failed_root/'ledger/host-inventory.json').exists())
             self.assertEqual(list((failed_root/'ledger').iterdir()),[])
 
+    def test_freeze_never_overwrites_concurrent_creator(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/'race'
+            target=root/'ledger/host-inventory.json'
+            real_link=inventory.os.link
+            raced_content=b'{"writer":"outside directory lock"}\n'
+            def competing_create(src,dst):
+                Path(dst).write_bytes(raced_content)
+                Path(dst).chmod(0o600)
+                return real_link(src,dst)
+            with patch.object(inventory.os,'link',side_effect=competing_create):
+                with self.assertRaises(FileExistsError):
+                    inventory.freeze(root,registry())
+            self.assertEqual(target.read_bytes(),raced_content)
+            self.assertEqual(target.stat().st_mode & 0o777,0o600)
+            self.assertEqual([p.name for p in target.parent.iterdir()],[target.name])
+
     def test_release_helper_cannot_pass_omitted_platforms(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'registry.json'; path.write_text(json.dumps(registry())); path.chmod(0o600)
