@@ -167,8 +167,10 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
             probe_bin = shell_tree / "probe-bin"
             probe_bin.mkdir()
             python_probe = probe_bin / "python3"
-            python_probe.write_text("#!/bin/sh\nexec " + sys.executable +
-                                   " -c 'import frp_version_identity'\n")
+            # The probe forwards the entrypoint's own python3 arguments and
+            # heredoc unchanged, so the real Python steps run against the
+            # writable lib copy; it only pins the interpreter under test.
+            python_probe.write_text("#!/bin/sh\nexec " + sys.executable + ' "$@"\n')
             python_probe.chmod(0o700)
             shell_env = dict(env, PYTHONPATH=str(shell_tree / "lib"),
                              PATH=str(probe_bin) + os.pathsep + env["PATH"])
@@ -182,8 +184,14 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
             bytecode = list((shell_tree / "lib").rglob("*.pyc"))
             self.assertEqual(bytecode, [], "shell entrypoints wrote bytecode: " + repr(bytecode))
 
-            for name, command in (("frp-server-status", ["bash", "{script}"]),
-                                  ("frp-upstream", ["bash", "{script}"])):
+            # Only frp-server-status imports product modules from lib (its
+            # version-identity step). frp-upstream's only Python step parses
+            # JSON with the standard library, so removing its export cannot
+            # write lib bytecode and there is no failure mode to reproduce;
+            # its export stays covered by the static check below.
+            upstream_text = (shell_tree / "tools" / "frp-upstream").read_text()
+            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", upstream_text)
+            for name, command in (("frp-server-status", ["bash", "{script}"]),):
                 script = shell_tree / "tools" / (name + "-unprotected")
                 original = (shell_tree / "tools" / name).read_text()
                 self.assertIn("export PYTHONDONTWRITEBYTECODE=1", original)

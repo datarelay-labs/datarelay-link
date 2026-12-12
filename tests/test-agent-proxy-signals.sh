@@ -195,15 +195,21 @@ if sed 's/frp_client_proxy_recovery_child ignore python3 "$py" recover/frp_clien
       frp_client_proxy_abort py "$WORK" state token
       [[ -f "$log" ]] && grep -q recover-done "$log"
     ' bash "$WORK/reset-recover.sh" "$WORK/reset.json.previous" "$WORK/reset.log" \
-      ; then
+      2>"$WORK/reset.err"; then
     reset_rc=0
   else
     reset_rc=$?
   fi
-  if [[ "$reset_rc" -eq 0 ]]; then
-    echo "FAIL reset-signal negative control unexpectedly survived" >&2
+  # With signals reset, INT kills only the recovery subshell. The abort path
+  # then reports RECOVERY_REQUIRED, and the control exits 1 because the
+  # completion line was never written. Any other status is a different failure.
+  if [[ "$reset_rc" -ne 1 ]]; then
+    echo "FAIL reset-signal negative control exited $reset_rc, expected 1" >&2
     exit 1
   fi
+  grep -q '^RECOVERY_REQUIRED:' "$WORK/reset.err" || {
+    echo "FAIL reset-signal negative control did not report RECOVERY_REQUIRED" >&2; exit 1;
+  }
   [[ -f "$WORK/reset.json.previous" ]] || {
     echo "FAIL reset-signal control did not preserve the recovery marker" >&2; exit 1;
   }
