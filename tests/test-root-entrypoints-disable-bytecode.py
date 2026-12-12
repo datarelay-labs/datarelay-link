@@ -21,6 +21,25 @@ PYTHON_ENTRYPOINTS = (
 
 
 class RootEntrypointBytecodeTest(unittest.TestCase):
+    @staticmethod
+    def assert_suppression_before_product_import(tree, filename):
+        assignments = [node.lineno for node in ast.walk(tree)
+                       if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Attribute)
+                               and isinstance(target.value, ast.Name)
+                               and target.value.id == "sys"
+                               and target.attr == "dont_write_bytecode"
+                               for target in node.targets)
+                       and isinstance(node.value, ast.Constant) and node.value.value is True]
+        imports = [node.lineno for node in ast.walk(tree)
+                   if isinstance(node, (ast.Import, ast.ImportFrom))
+                   and any((alias.name if isinstance(node, ast.Import) else node.module or "")
+                           .startswith(("frp_", "drlink_", "lib.")) for alias in
+                           (node.names if isinstance(node, ast.Import) else [None]))]
+        if imports:
+            if not assignments or assignments[0] >= min(imports):
+                raise AssertionError(filename + " imports product lib before bytecode suppression")
+
     def test_every_tools_frp_python_entrypoint_has_early_suppression(self):
         discovered = set()
         for path in (ROOT / "tools").glob("frp-*"):
@@ -43,8 +62,12 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                               if isinstance(child, ast.Call)), default=10**9)
             self.assertLess(assignments[0].lineno, first_call,
                             path.name + " must suppress bytecode before module-level calls")
+            self.assert_suppression_before_product_import(tree, path.name)
         self.assertTrue(set(PYTHON_ENTRYPOINTS) <= discovered,
                         "expected entrypoints not discovered: " + repr(set(PYTHON_ENTRYPOINTS) - discovered))
+        late_import = ast.parse("import frp_client_registry\nimport sys\nsys.dont_write_bytecode = True\n")
+        with self.assertRaisesRegex(AssertionError, "before bytecode suppression"):
+            self.assert_suppression_before_product_import(late_import, "negative-control")
         for name in ("tools/frp-server-status", "tools/frp-upstream"):
             source = (ROOT / name).read_text()
             self.assertIn("export PYTHONDONTWRITEBYTECODE=1", source, name)
@@ -119,15 +142,38 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             for path in [shell_tree / "lib", *(shell_tree / "lib").rglob("*")]:
                 path.chmod((path.stat().st_mode & 0o777) | (0o700 if path.is_dir() else 0o600))
+            probe_bin = shell_tree / "probe-bin"
+            probe_bin.mkdir()
+            python_probe = probe_bin / "python3"
+            python_probe.write_text("#!/bin/sh\nexec " + sys.executable +
+                                   " -c 'import frp_version_identity'\n")
+            python_probe.chmod(0o700)
+            shell_env = dict(env, PYTHONPATH=str(shell_tree / "lib"),
+                             PATH=str(probe_bin) + os.pathsep + env["PATH"])
             env["FRP_DEPLOY_TEST_ROOT"] = str(deploy)
             status = subprocess.run(["bash", str(shell_tree / "tools/frp-server-status")],
-                                    cwd=root, env=env, capture_output=True, text=True, timeout=15)
+                                    cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
             self.assertIn(status.returncode, (0, 1), status.stdout + status.stderr)
             upstream = subprocess.run(["bash", str(shell_tree / "tools/frp-upstream")],
-                                       cwd=root, env=env, capture_output=True, text=True, timeout=15)
+                                       cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
             self.assertIn(upstream.returncode, (0, 1), upstream.stdout + upstream.stderr)
             bytecode = list((shell_tree / "lib").rglob("*.pyc"))
             self.assertEqual(bytecode, [], "shell entrypoints wrote bytecode: " + repr(bytecode))
+
+            for name, command in (("frp-server-status", ["bash", "{script}"]),
+                                  ("frp-upstream", ["bash", "{script}"])):
+                script = shell_tree / "tools" / (name + "-unprotected")
+                original = (shell_tree / "tools" / name).read_text()
+                self.assertIn("export PYTHONDONTWRITEBYTECODE=1", original)
+                script.write_text(original.replace("export PYTHONDONTWRITEBYTECODE=1\n", "", 1))
+                (shell_tree / "lib").rglob("*.pyc")
+                proc = subprocess.run([part.format(script=str(script)) for part in command],
+                                      cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
+                self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
+                self.assertTrue(list((shell_tree / "lib").rglob("*.pyc")),
+                                name + " negative control did not reproduce bytecode writes")
+                for pyc in (shell_tree / "lib").rglob("*.pyc"):
+                    pyc.unlink()
 
 
 if __name__ == "__main__":
