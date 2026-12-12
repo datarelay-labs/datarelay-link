@@ -181,8 +181,11 @@ PYTHONDONTWRITEBYTECODE=1 command python3 -B "$ROOT/lib/drlink_agent_proxy.py" r
 # terminate recovery before the completion marker is written.
 if sed 's/frp_client_proxy_recovery_child ignore python3 "$py" recover/frp_client_proxy_recovery_child reset python3 "$py" recover/' \
     "$PROXY_SIGNAL_SOURCE" >"$WORK/reset-recover.sh"; then
-  RESET_MARK="$WORK/reset.json.previous" RESET_LOG="$WORK/reset.log" \
-    bash -c '
+  if cmp -s "$PROXY_SIGNAL_SOURCE" "$WORK/reset-recover.sh"; then
+    echo "FAIL reset-signal negative control did not mutate recovery mode" >&2; exit 1
+  fi
+  reset_rc=0
+  if bash -c '
       source "$1"
       mark="$2"; log="$3"
       _FRP_PROXY_PHASE=set
@@ -192,6 +195,20 @@ if sed 's/frp_client_proxy_recovery_child ignore python3 "$py" recover/frp_clien
       frp_client_proxy_abort py "$WORK" state token
       [[ -f "$log" ]] && grep -q recover-done "$log"
     ' bash "$WORK/reset-recover.sh" "$WORK/reset.json.previous" "$WORK/reset.log" \
-      >/dev/null 2>&1 && { echo "FAIL reset-signal negative control unexpectedly survived" >&2; exit 1; }
+      ; then
+    reset_rc=0
+  else
+    reset_rc=$?
+  fi
+  if [[ "$reset_rc" -eq 0 ]]; then
+    echo "FAIL reset-signal negative control unexpectedly survived" >&2
+    exit 1
+  fi
+  [[ -f "$WORK/reset.json.previous" ]] || {
+    echo "FAIL reset-signal control did not preserve the recovery marker" >&2; exit 1;
+  }
+  if [[ -f "$WORK/reset.log" ]] && grep -q '^recover-done$' "$WORK/reset.log"; then
+    echo "FAIL reset-signal control unexpectedly wrote recover-done" >&2; exit 1
+  fi
 fi
 echo PASS_AGENT_PROXY_SIGNAL_RESTORE
