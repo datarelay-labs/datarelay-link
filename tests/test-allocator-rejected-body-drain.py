@@ -221,6 +221,9 @@ def unit_test_content_length_rejection():
         ('do_GET', '/healthz', '3', b'abc', 400),
         ('do_DELETE', '/not-remote-services', '3', b'abc', 400),
         ('do_DELETE', '/not-remote-services', '-1', b'', 400),
+        ('do_GET', '/healthz', '²', b'', 400),
+        ('do_DELETE', '/not-remote-services', '²', b'', 400),
+        ('do_DELETE', '/v1/remote-services/item', '3', b'abc', 400),
     )
     for method, path, length, payload, expected in cases:
         handler = handler_type.__new__(handler_type)
@@ -232,7 +235,12 @@ def unit_test_content_length_rejection():
         handler._request_path = lambda: path
         sent = []
         handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
-        getattr(handler, method)()
+        original_mgmt_sync = allocator.MGMT_SYNC
+        allocator.MGMT_SYNC = None
+        try:
+            getattr(handler, method)()
+        finally:
+            allocator.MGMT_SYNC = original_mgmt_sync
         if not sent or sent[-1][0] != expected or not sent[-1][2]:
             fail('%s Content-Length request was not rejected with close' % method, sent)
         if method == 'do_GET' and handler.rfile.read() != b'':

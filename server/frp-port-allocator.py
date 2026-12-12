@@ -4150,7 +4150,7 @@ def make_handler(allocator):
                     length = None
                     if not transfer_encoding and len(length_values) == 1:
                         value = length_values[0].strip()
-                        if value.isdigit():
+                        if value.isascii() and value.isdigit():
                             length = int(value)
                     self._reject_request_body(
                         400, {'error': 'request body not supported'}, length,
@@ -4436,13 +4436,14 @@ def make_handler(allocator):
                 length_values = self.headers.get_all('Content-Length') or []
                 if length_values:
                     value = length_values[0].strip() if len(length_values) == 1 else ''
-                    if not value.isdigit():
+                    if not value.isascii() or not value.isdigit():
                         self._reject_request_body(
                             400, {'error': 'invalid request body length'}, None,
                             has_content_length=True)
                         return
                     length = int(value)
-                    if not path.startswith('/v1/remote-services/') and length > 0:
+                    if length > 0 and (
+                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
                         self._reject_request_body(
                             400, {'error': 'request body not supported'}, length)
                         return
