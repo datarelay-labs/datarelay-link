@@ -182,13 +182,9 @@ else
         FRP_E2E_SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS" \
         bash "$ROOT/tests/run-real-e2e.sh" | tee "$OUT/macos-retry.log"
       set -uo pipefail
-      if [[ -f "$OUT/macos-retry/matrix-row.tsv" ]] && awk -F'\t' 'NR==1{exit !($2=="PASS" && $3=="PASS" && $4=="PASS")}' "$OUT/macos-retry/matrix-row.tsv"; then
-        # Gate history is sticky: retain the first attempt and record recovery
-        # separately. The authoritative matrix also keeps its original BLOCKED row.
-        pq_gate MACOS_REAL_E2E_RETRY PASS
-      else
-        pq_gate MACOS_REAL_E2E_RETRY FAIL
-      fi
+      # Gate history is sticky: retain the first attempt and record recovery
+      # separately. The authoritative matrix also keeps its original BLOCKED row.
+      pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"
   fi
   if ! pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
     pq_gate FUNCTIONAL_FULL_MATRIX FAIL

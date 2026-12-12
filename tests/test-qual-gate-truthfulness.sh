@@ -154,15 +154,21 @@ PY
 pass "production reboot gate requires evidence files"
 
 # A successful macOS retry is separately visible and cannot erase the first
-# blocked platform result from either the sticky gate ledger or matrix.tsv.
+# blocked platform result. Exercise the real retry recorder and matrix parser.
 : >"$GATES"
-: >"$TSV"
 printf '%s\n' $'PLATFORM\tINSTALL\tENROLL\tSERVICE\tREBOOT\tUNINSTALL\tDNS' \
   $'macos-arm64\tBLOCKED\tSKIP\tSKIP\tSKIP\tSKIP\tSKIP' >"$TSV"
 pq_gate MACOS_REAL_E2E BLOCKED
-pq_gate MACOS_REAL_E2E_RETRY PASS
+printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/macos-retry-row.tsv"
+pq_record_macos_retry "$WORKDIR/macos-retry-row.tsv"
+if pq_matrix_platform_gate "$TSV"; then
+  pq_gate FUNCTIONAL_FULL_MATRIX PASS
+else
+  pq_gate FUNCTIONAL_FULL_MATRIX FAIL
+fi
 grep -qx 'MACOS_REAL_E2E=BLOCKED' "$GATES" || fail "retry erased first macOS gate"
 grep -qx 'MACOS_REAL_E2E_RETRY=PASS' "$GATES" || fail "macOS retry result missing"
+grep -qx 'FUNCTIONAL_FULL_MATRIX=FAIL' "$GATES" || fail "matrix gate passed despite blocked macOS row"
 grep -q $'^macos-arm64\tBLOCKED\t' "$TSV" || fail "matrix lost first macOS result"
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "macOS retry mutates the authoritative matrix or overwrites first gate"
 from pathlib import Path
@@ -170,13 +176,45 @@ import sys
 text = Path(sys.argv[1]).read_text()
 retry = text[text.index('pq_note "==== MACOS RETRY AFTER BLOCKED ===='):]
 retry = retry[:retry.index('\n  fi\n  if ! pq_matrix_platform_gate')]
-assert 'pq_gate MACOS_REAL_E2E_RETRY PASS' in retry
-assert 'pq_gate MACOS_REAL_E2E_RETRY FAIL' in retry
+assert 'pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"' in retry
 assert 'pq_gate MACOS_REAL_E2E PASS' not in retry
 assert 'mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"' not in retry
+common = (Path(sys.argv[1]).parent / 'lib/prod-qual-common.sh').read_text()
+retry_fn = common[common.index('pq_record_macos_retry() {'):]
+assert 'pq_gate MACOS_REAL_E2E_RETRY PASS' in retry_fn
+assert 'pq_gate MACOS_REAL_E2E_RETRY FAIL' in retry_fn
 print('ok')
 PY
 pass "macOS retry preserves sticky gate and matrix"
+
+# Negative control: redirecting a successful retry into the original gate must
+# fail the same ledger assertions because the separate retry receipt disappears.
+mkdir -p "$WORKDIR/overwrite-control/tests/lib" "$WORKDIR/overwrite-control/tools"
+cp "$ROOT/tools/e2e_host_inventory.py" "$WORKDIR/overwrite-control/tools/"
+python3 -B - "$ROOT/tests/lib/prod-qual-common.sh" \
+  "$WORKDIR/overwrite-control/tests/lib/prod-qual-common.sh" <<'PY'
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text()
+needle = 'pq_gate MACOS_REAL_E2E_RETRY PASS'
+assert src.count(needle) == 1
+Path(sys.argv[2]).write_text(src.replace(needle, 'pq_gate MACOS_REAL_E2E PASS', 1))
+PY
+printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/mutated-retry-row.tsv"
+if bash -c '
+  source "$1"
+  PROD_QUAL_GATES="$2"; export PROD_QUAL_GATES
+  pq_gate MACOS_REAL_E2E BLOCKED
+  pq_record_macos_retry "$3"
+  grep -qx "MACOS_REAL_E2E=BLOCKED" "$2" && grep -qx "MACOS_REAL_E2E_RETRY=PASS" "$2"
+' bash "$WORKDIR/overwrite-control/tests/lib/prod-qual-common.sh" \
+  "$WORKDIR/mutated-gates.env" "$WORKDIR/mutated-retry-row.tsv" \
+  >"$WORKDIR/overwrite-control.log" 2>&1; then
+  fail "retry-overwrites-first-gate negative control unexpectedly passed"
+fi
+grep -q 'GATE MACOS_REAL_E2E later PASS ignored; retaining prior BLOCKED' \
+  "$WORKDIR/overwrite-control.log" || fail "retry overwrite negative control failed for an unrelated reason"
+pass "macOS retry overwrite negative control is discriminating"
 
 # --- ChatGPT owner/UI evidence affects final qualification, not independent tests ---
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
