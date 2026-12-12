@@ -82,16 +82,22 @@ pq_ssh_confirm_yes() {
 }
 
 pq_gate() {
-  local name="$1" status="$2"
+  local name="$1" status="$2" requested_status="$2" prior_status=""
   local gates="${PROD_QUAL_GATES:-}"
-  # Replace prior value for the same key so retries cannot leave FAIL+PASS.
+  # Qualification findings are monotonic: later attempts may add information,
+  # but cannot erase a recorded FAIL or BLOCKED with PASS/NOT_RUN.
   if [[ -n "$gates" && -f "$gates" ]]; then
-    grep -Ev "^${name}=" "$gates" >"${gates}.tmp" 2>/dev/null || true
+    prior_status="$(awk -F= -v key="$name" '$1 == key { value=$2 } END { print value }' "$gates")"
+    awk -F= -v key="$name" '$1 != key' "$gates" >"${gates}.tmp"
     mv "${gates}.tmp" "$gates"
+  fi
+  if [[ "$prior_status" == "FAIL" || "$prior_status" == "BLOCKED" ]]; then
+    status="$prior_status"
+    pq_note "GATE $name later $requested_status ignored; retaining prior $prior_status"
   fi
   printf '%s=%s\n' "$name" "$status" | tee -a "${gates:-/dev/null}"
   pq_note "GATE $name=$status"
-  if [[ "$status" == "FAIL" || "$status" == "BLOCKED" ]]; then
+  if [[ ( "$status" == "FAIL" || "$status" == "BLOCKED" ) && "$prior_status" != "$status" ]]; then
     PROD_QUAL_FAILS=$((${PROD_QUAL_FAILS:-0} + 1))
   fi
 }

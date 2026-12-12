@@ -188,7 +188,7 @@ run_case
                 self.assertIn('FAILS='+str(fails),result.stdout)
                 self.assertEqual((root/'trace').read_text(),('CALLED='+alias+'\n') if alias else '')
 
-    def test_existing_ssh_failures_are_not_upgraded_by_later_gates(self):
+    def test_ssh_gate_failures_are_sticky_across_later_gates(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); data=registry()
             data['hosts'].append(dict(ssh_alias='custom-windows',role='native-agent',disposable=True,
@@ -197,12 +197,27 @@ run_case
             gates=root/'gates.env'
             gates.write_text('UBUNTU_24_04_SSH=FAIL\nPLATFORM_UBUNTU_24_04_REAL_E2E=PASS\nWINDOWS_10_SSH=FAIL\nPLATFORM_WINDOWS_10_REAL_E2E=BLOCKED\nDEBIAN_13_SSH=FAIL\nSERVER_SSH=FAIL\n')
             env=dict(os.environ,DRLINK_E2E_HOST_INVENTORY=str(inv))
-            proc=subprocess.run(['bash','-c','source tests/lib/prod-qual-common.sh; PROD_QUAL_GATES="$1"; pq_gate PLATFORM_UBUNTU_24_04_REAL_E2E PASS; pq_failed_gates', '_',str(gates)],
+            common=env.get('PROD_QUAL_COMMON',str(ROOT/'tests/lib/prod-qual-common.sh'))
+            proc=subprocess.run(['bash','-c','source "$1"; PROD_QUAL_GATES="$2"; pq_gate PLATFORM_UBUNTU_24_04_REAL_E2E PASS; pq_failed_gates', '_',common,str(gates)],
                                 cwd=ROOT,env=env,capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
-            self.assertIn('UBUNTU_24_04_SSH=FAIL',gates.read_text())
+            current=gates.read_text()
             for x in ('UBUNTU_24_04_SSH=FAIL','WINDOWS_10_SSH=FAIL','DEBIAN_13_SSH=FAIL','SERVER_SSH=FAIL'):
+                self.assertIn(x,current)
                 self.assertIn(x,proc.stdout)
+            same_key=subprocess.run(['bash','-c',
+                'source "$1"; PROD_QUAL_GATES="$2"; '
+                'pq_gate TEST_RETRY FAIL; pq_gate TEST_RETRY PASS; '
+                'pq_gate TEST_BLOCKED BLOCKED; pq_gate TEST_BLOCKED PASS',
+                '_',common,str(gates)],
+                cwd=ROOT,env=env,capture_output=True,text=True)
+            self.assertEqual(same_key.returncode,0,same_key.stderr)
+            current=gates.read_text()
+            self.assertEqual([line for line in current.splitlines() if line.startswith('TEST_RETRY=')],
+                             ['TEST_RETRY=FAIL'])
+            self.assertEqual([line for line in current.splitlines() if line.startswith('TEST_BLOCKED=')],
+                             ['TEST_BLOCKED=BLOCKED'])
+            self.assertIn('later PASS ignored; retaining prior FAIL',same_key.stdout)
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()

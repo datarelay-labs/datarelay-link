@@ -255,6 +255,9 @@ else
   pq_gate DENY_POLICY FAIL
 fi
 grep -qx 'DENY_POLICY=FAIL' "$GATES" || fail "000 accepted as deny success"
+# The 403 assertion is an independent probe, not a retry of the failed one.
+# Use a fresh ledger so this test does not require a FAIL-to-PASS upgrade.
+: >"$GATES"
 deny_code="403"
 pq_gate DENY_POLICY PASS
 grep -qx 'DENY_POLICY=PASS' "$GATES" || fail "403 not accepted"
