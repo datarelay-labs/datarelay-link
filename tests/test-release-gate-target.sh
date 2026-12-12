@@ -282,6 +282,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B - "$ROOT" <<'PY'
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -297,11 +298,17 @@ assert not re.search(r"\bif\s+!\s+pq_precheck_hosts\b", qual), "qualification mu
 assert re.search(r"^frp_require_release_target\s+\|\|\s+exit 1\s*$", qual, re.M)
 run_real_preamble = run_real[:run_real.index("apply_profile() {")]
 assert re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-\}"$', run_real_preamble, re.M)
-bad_default = run_real_preamble + '\nEXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"\n'
-assert not re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-frp-server\}"$',
-                     run_real_preamble, re.M)
-assert re.search(r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-frp-server\}"$',
-                 bad_default, re.M), "default-host negative control did not trigger"
+bad_default_pattern = r'^EXPECTED_SERVER_HOST="\$\{FRP_E2E_SERVER_HOSTNAME:-frp-server\}"$'
+assert not re.search(bad_default_pattern, run_real, re.M), "run-real-e2e must not default the target host"
+with tempfile.TemporaryDirectory(prefix="release-target-default-") as tmp:
+    real_copy = Path(tmp) / "run-real-e2e.sh"
+    real_source = (root / "tests/run-real-e2e.sh").read_text(encoding="utf-8")
+    real_copy.write_text(real_source + '\nEXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"\n',
+                         encoding="utf-8")
+    mutated_exec = "\n".join(line for line in real_copy.read_text().splitlines()
+                               if not line.lstrip().startswith("#"))
+    assert re.search(bad_default_pattern, mutated_exec, re.M), \
+        "whole-file executable check missed the mutated real-script negative control"
 assert re.search(r"^pq_note \"PHASE=DATA_RELAY_LINK_V2_4_0_FINAL_PRODUCTION_REALISTIC_QUALIFICATION\"$", qual, re.M)
 assert "V2_3_1" not in qual
 def command_line(source, expression):
