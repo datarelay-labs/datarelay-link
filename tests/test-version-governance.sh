@@ -41,8 +41,8 @@ python3 - <<'PY' || fail "lint.yml release-governance checkout must use fetch-de
 from pathlib import Path
 
 text = Path(".github/workflows/lint.yml").read_text(encoding="utf-8")
-# Isolate the lint job (before portability-containers) so other checkouts are untouched.
-marker = "portability-containers:"
+# Isolate the lint job so other checkouts are untouched.
+marker = "  full-functional-v24:"
 lint_job = text.split(marker, 1)[0]
 if "check-release-governance.sh" not in lint_job:
     raise SystemExit("lint job missing release governance step")
@@ -89,7 +89,7 @@ full_suite_only_steps = (
     "Release governance",
     "Install Full Suite OS Python deps",
     "Provision pinned official MCP SDK",
-    "Full local non-Docker suite",
+    "Full local regression suite",
 )
 for name in full_suite_only_steps:
     marker = f"      - name: {name}\n"
@@ -137,17 +137,20 @@ for required_gate in (
             "run-fast-pr.sh missing bounded change-closure gate: %s" % required_gate
         )
 
-full_marker = "      - name: Full local non-Docker suite\n"
+full_marker = "      - name: Full local regression suite\n"
 pos = lint.find(full_marker)
 if pos < 0:
-    raise SystemExit("lint.yml missing full local non-Docker suite")
+    raise SystemExit("lint.yml missing full local regression suite")
 tail = lint[pos + len(full_marker):].splitlines()
 if not tail or tail[0].strip() != "if: github.event_name != 'pull_request'":
     raise SystemExit("lint.yml full suite must be gated off ordinary PRs")
 
-portability = "  portability-containers:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n"
-if portability not in lint:
-    raise SystemExit("lint.yml portability-containers must be gated off PR")
+# Owner policy: CI must not reintroduce container-based qualification.
+import re
+for workflow in Path(".github/workflows").glob("*.y*ml"):
+    workflow_text = workflow.read_text(encoding="utf-8")
+    if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-distro-matrix\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
+        raise SystemExit(f"{workflow} contains a forbidden test environment")
 
 # Explicit v2.4 integration PRs and qualification/ heads targeting main
 # are owner-requested full functional gates. Ordinary PRs remain bounded.

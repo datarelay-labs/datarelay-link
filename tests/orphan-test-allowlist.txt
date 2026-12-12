@@ -8,7 +8,6 @@ run-short-url-e2e.sh
 run-v230-to-v240-upgrade-e2e.sh
 run-production-realistic-qualification.sh
 run-prod-qual-extended.sh
-run-distro-matrix.sh
 # Deferred CLI UX parity (known product drift; not version-governance blockers):
 # - navigation: system pause/resume/restart/autostart role=both mismatch
 # - workflow: public set surface includes enrollment ahead of freeze
