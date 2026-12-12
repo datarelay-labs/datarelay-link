@@ -131,7 +131,7 @@ mod.check_host_facts(report, {
 })
 ids = {c['id']: c for c in report.checks}
 assert ids['distro_support']['status'] == mod.WARN
-assert 'container matrix' in ids['distro_support']['message']
+assert 'native-host distribution set' in ids['distro_support']['message']
 assert 'macos_support' not in ids
 
 report2 = mod.Report()
@@ -141,7 +141,7 @@ mod.check_host_facts(report2, {
 })
 ids2 = {c['id']: c for c in report2.checks}
 assert ids2['distro_support']['status'] == mod.INFO
-assert 'container matrix' in ids2['distro_support']['message']
+assert 'native-host distribution set' in ids2['distro_support']['message']
 print('linux_distro_support_ok')
 PY
 pass "LINUX_DISTRO_SUPPORT_UNCHANGED"

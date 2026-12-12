@@ -90,6 +90,47 @@ class FrpLine(unittest.TestCase):
         self.assertEqual(AP.frpc_transport_lines(cfg),
                          ['transport.proxyURL = "http://10.10.10.100:8080"'])
 
+class DirectNeverUsesEnvProxy(unittest.TestCase):
+    def test_direct_opener_ignores_environment_proxy_variables(self):
+        import urllib.request
+        old = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTPS_PROXY", "HTTP_PROXY")}
+        os.environ.update({k: "http://127.0.0.1:9" for k in old})
+        try:
+            default = urllib.request.build_opener()
+            self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) for h in default.handlers),
+                            "precondition: the stdlib default consults the environment")
+            opener = AP.build_opener(None)
+            self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in opener.handlers))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class ActivateCandidateKeepsStore(unittest.TestCase):
+    def test_second_replace_failure_restores_previous_store(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            AP._atomic_private_write(root / AP.STORE_NAME, json.dumps(
+                {"version": AP.STORE_VERSION, "url": "http://10.0.0.1:8080"}))
+            AP.candidate_from_url("http://10.0.0.2:8080", root)
+            real = os.replace
+            calls = {"n": 0}
+
+            def flaky(a, b):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated replace failure")
+                return real(a, b)
+
+            with mock.patch.object(AP.os, "replace", flaky):
+                with self.assertRaises(OSError):
+                    AP.activate_candidate(root)
+            self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
 
 if __name__ == "__main__":
     unittest.main()

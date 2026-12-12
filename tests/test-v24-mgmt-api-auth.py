@@ -1415,12 +1415,12 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
         self.assertNotIn("management identity has been revoked", msg.lower())
 
     def test_mutating_transport_failure_is_ambiguous(self):
-        original = urllib.request.urlopen
+        original = mgmt.AGENT_PROXY.build_opener
 
         def timed_out(*args, **kwargs):
             raise TimeoutError("simulated lost write response")
 
-        urllib.request.urlopen = timed_out
+        mgmt.AGENT_PROXY.build_opener = lambda *a, **k: __import__('types').SimpleNamespace(open=timed_out)
         try:
             with self.assertRaises(mgmt.MgmtAmbiguousWriteError) as raised:
                 mgmt._request_json(
@@ -1430,18 +1430,18 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
                     root=self.agent_tmp,
                 )
         finally:
-            urllib.request.urlopen = original
+            mgmt.AGENT_PROXY.build_opener = original
         msg = str(raised.exception)
         self.assertIn("may have applied", msg)
         self.assertNotIn("No changes were applied", msg)
 
     def test_read_transport_failure_remains_no_change(self):
-        original = urllib.request.urlopen
+        original = mgmt.AGENT_PROXY.build_opener
 
         def timed_out(*args, **kwargs):
             raise TimeoutError("simulated read timeout")
 
-        urllib.request.urlopen = timed_out
+        mgmt.AGENT_PROXY.build_opener = lambda *a, **k: __import__('types').SimpleNamespace(open=timed_out)
         try:
             with self.assertRaises(mgmt.MgmtSyncError) as raised:
                 mgmt._request_json(
@@ -1450,12 +1450,12 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
                     root=self.agent_tmp,
                 )
         finally:
-            urllib.request.urlopen = original
+            mgmt.AGENT_PROXY.build_opener = original
         self.assertNotIsInstance(raised.exception, mgmt.MgmtAmbiguousWriteError)
         self.assertIn("No changes were applied", str(raised.exception))
 
     def test_mutating_response_integrity_failure_is_ambiguous(self):
-        original = urllib.request.urlopen
+        original = mgmt.AGENT_PROXY.build_opener
 
         class MissingMacResponse:
             def __enter__(self):
@@ -1467,7 +1467,7 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
             def read(self):
                 return b'{"name":"ambiguous"}'
 
-        urllib.request.urlopen = lambda *args, **kwargs: MissingMacResponse()
+        mgmt.AGENT_PROXY.build_opener = lambda *a, **k: __import__('types').SimpleNamespace(open=lambda *a2, **k2: MissingMacResponse())
         try:
             with self.assertRaises(mgmt.MgmtAmbiguousWriteError) as raised:
                 mgmt._request_json(
@@ -1477,7 +1477,7 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
                     root=self.agent_tmp,
                 )
         finally:
-            urllib.request.urlopen = original
+            mgmt.AGENT_PROXY.build_opener = original
         msg = str(raised.exception)
         self.assertIn("may have applied", msg)
         self.assertNotIn("No changes were applied", msg)

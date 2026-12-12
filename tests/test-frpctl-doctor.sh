@@ -487,7 +487,7 @@ assert 'launchd job' not in text
 assert 'com.datarelay.drlink.frpc' not in text
 ids = {c.get('id'): c for c in data.get('checks') or []}
 assert 'distro_support' in ids
-assert 'automated container matrix' in (ids['distro_support'].get('message') or '')
+assert 'qualified native-host distribution set' in (ids['distro_support'].get('message') or '')
 assert 'macos_support' not in ids
 frpc = ids.get('frpc_service') or {}
 assert 'drlink-client.service' in (frpc.get('message') or '')

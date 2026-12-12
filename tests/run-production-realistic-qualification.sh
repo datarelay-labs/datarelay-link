@@ -434,12 +434,10 @@ if [[ "${FRP_E2E_QUAL_SKIP_LOCAL:-0}" != "1" ]]; then
     [[ "${LINT_CI:-}" == "PASS" ]] && pq_gate LINT_CI PASS || pq_gate LINT_CI FAIL
     [[ "${WINDOWS_CI:-}" == "PASS" ]] && pq_gate WINDOWS_CI PASS || pq_gate WINDOWS_CI FAIL
     [[ "${MACOS_CI:-}" == "PASS" ]] && pq_gate MACOS_CI PASS || pq_gate MACOS_CI FAIL
-    [[ "${DISTRO_MATRIX:-}" == "PASS" ]] && pq_gate DISTRO_MATRIX PASS || pq_gate DISTRO_MATRIX FAIL
   else
     pq_gate LINT_CI NOT_RUN
     pq_gate WINDOWS_CI NOT_RUN
     pq_gate MACOS_CI NOT_RUN
-    pq_gate DISTRO_MATRIX NOT_RUN
   fi
 else
   pq_note "SKIP local automated gates (FRP_E2E_QUAL_SKIP_LOCAL=1); marking NOT_RUN (not PASS)"
@@ -455,7 +453,6 @@ else
   pq_gate LINT_CI NOT_RUN
   pq_gate WINDOWS_CI NOT_RUN
   pq_gate MACOS_CI NOT_RUN
-  pq_gate DISTRO_MATRIX NOT_RUN
 fi
 
 # Write machine-readable summary only after the terminal PASS/FAIL gate exists.

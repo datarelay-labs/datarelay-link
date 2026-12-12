@@ -339,9 +339,16 @@ def activate_candidate(config_dir) -> None:
         raise ProxyConfigError("No staged proxy candidate.")
     if prev.exists():
         prev.unlink()
-    if store.is_file():
+    had_store = store.is_file()
+    if had_store:
         os.replace(store, prev)
-    os.replace(cand, store)
+    try:
+        os.replace(cand, store)
+    except OSError:
+        # Never leave the active store missing (that would silently become Direct).
+        if had_store and prev.is_file() and not store.exists():
+            os.replace(prev, store)
+        raise
 
 
 def clear_active(config_dir) -> bool:

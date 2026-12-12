@@ -667,10 +667,9 @@ def _request_json(
     except AGENT_PROXY.ProxyConfigError as exc:
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
     try:
-        if customer_proxy is None:
-            opened = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-        else:
-            opened = AGENT_PROXY.build_opener(customer_proxy, ctx).open(req, timeout=timeout)
+        # build_opener(None, ctx) is a pinned direct connection: environment
+        # proxy variables are never consulted, matching "not set (Direct)".
+        opened = AGENT_PROXY.build_opener(customer_proxy, ctx).open(req, timeout=timeout)
         with opened as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
