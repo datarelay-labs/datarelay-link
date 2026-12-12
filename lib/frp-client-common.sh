@@ -6328,7 +6328,7 @@ PY
 }
 
 frp_client_upgrade_validate_existing() {
-  local state toml ident
+  local state toml ident frpc
   state="$(frp_client_state_path)"
   toml="$(frp_client_toml_path)"
   [[ -f "$state" ]] || {
@@ -6337,6 +6337,12 @@ frp_client_upgrade_validate_existing() {
     return 1
   }
   frp_load_client_state "$state" || return 1
+  frpc="$(frp_client_path /usr/local/bin/frpc)"
+  if [[ ! -x "$frpc" ]] || ! "$frpc" --version >/dev/null 2>&1; then
+    frp_emit_failure_class ENGINE_MISSING
+    echo "The Relay Engine binary is missing. Run: sudo drlink system update engine" >&2
+    return 1
+  fi
   if [[ -f "$toml" ]]; then
     frp_client_verify_config "$toml" || return 1
   fi
@@ -6786,6 +6792,13 @@ frp_client_upgrade_verify() {
   [[ -x "$(frp_client_path /usr/local/bin/frp-client)" ]] || return 1
   [[ -x "$(frp_client_path /usr/local/bin/drlink)" ]] || return 1
   [[ -x "$(frp_client_path /usr/local/lib/drlink/frpctl)" ]] || return 1
+  local frpc
+  frpc="$(frp_client_path /usr/local/bin/frpc)"
+  if [[ ! -x "$frpc" ]] || ! "$frpc" --version >/dev/null 2>&1; then
+    frp_emit_failure_class ENGINE_MISSING
+    echo "The Relay Engine binary is missing. Run: sudo drlink system update engine" >&2
+    return 1
+  fi
   # The prior CLI remains usable through every failure point. Successful
   # upgrade retires it only after version/state/catalog verification commits.
   frp_load_client_state "$(frp_client_state_path)" || return 1
@@ -6804,11 +6817,43 @@ frp_client_upgrade_verify() {
   return 0
 }
 
+frp_client_installed_agent_payload_damaged() {
+  local libdir
+  libdir="$(frp_client_lib_dir)"
+  python3 - "$libdir" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+manifest = root / "runtime-sha256.json"
+try:
+    sys.path.insert(0, str(root))
+    from drlink_agent_payload import agent_lib_files
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    expected = payload["files"]
+    if payload.get("schema") != 1 or not isinstance(expected, dict):
+        raise ValueError("invalid manifest")
+    if set(expected) != set(agent_lib_files()):
+        raise ValueError("invalid manifest")
+    for rel, digest in expected.items():
+        if not isinstance(rel, str) or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise ValueError("invalid path")
+        path = root / rel
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise SystemExit(0)
+except Exception:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 frp_client_apply_upgrade() {
   local source="${1:-}"
   local check_only="${2:-0}"
   local previous target staged backup ident_before ident_after
-  local installed_bundle target_bundle update_needed=1
+  local installed_bundle target_bundle update_needed=1 agent_files_damaged=0
   local state_before toml_before access_before key_before pub_before mac_before
   local frp_before frp_after
 
@@ -6980,6 +7025,15 @@ frp_client_apply_upgrade() {
         update_needed=1
       fi
     fi
+  fi
+
+  if frp_client_installed_agent_payload_damaged; then
+    agent_files_damaged=1
+    frp_emit_failure_class AGENT_FILES_DAMAGED
+    echo "Installed Agent files are missing or damaged; repairing from the qualified DRLink Server bundle." >&2
+  fi
+  if [[ "$agent_files_damaged" == "1" ]]; then
+    update_needed=1
   fi
 
   if ! { declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; }; then
@@ -7492,7 +7546,7 @@ frp_client_fetch_and_upgrade() {
   local source="${1:-}"
   local check_only="${2:-0}"
   local tmp archive metadata manifest channel source_ref explicit_channel=""
-  local server_local=0 origin="" ca="" manifest_expected="" manifest_info="" installed_channel="" local_info=""
+  local server_local=0 origin="" ca="" manifest_expected="" manifest_info="" installed_channel="" local_info="" rc=0
   if [[ -n "$source" ]]; then
     if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" ]] && frp_client_has_enrolled_local_state; then
       echo "ERROR: enrolled Agent updates must use qualified artifacts from the configured DRLink Server; local source updates are refused." >&2
@@ -7603,18 +7657,30 @@ frp_client_fetch_and_upgrade() {
     echo "Applying update from downloaded bundle..."
   fi
   if [[ "$check_only" == "1" ]]; then
-    FRP_BUNDLE_SHA256="$FRP_VERIFIED_CLIENT_UPDATE_SHA256" \
+    if TMPDIR="$tmp" FRP_BUNDLE_SHA256="$FRP_VERIFIED_CLIENT_UPDATE_SHA256" \
       FRP_BUNDLE_FILE="$archive" FRP_RELEASE_CHANNEL="$channel" \
       FRP_EXPECTED_RELEASE_CHANNEL="$channel" \
       FRP_EXPECTED_SOURCE_REF="$source_ref" \
       _FRP_CLIENT_UPDATE_KIND=bundle \
-      bash "$archive" --upgrade --check
+      bash "$archive" --upgrade --check; then
+      rc=0
+    else
+      rc=$?
+    fi
   else
-    FRP_BUNDLE_SHA256="$FRP_VERIFIED_CLIENT_UPDATE_SHA256" \
+    if TMPDIR="$tmp" FRP_BUNDLE_SHA256="$FRP_VERIFIED_CLIENT_UPDATE_SHA256" \
       FRP_BUNDLE_FILE="$archive" FRP_RELEASE_CHANNEL="$channel" \
       FRP_EXPECTED_RELEASE_CHANNEL="$channel" \
       FRP_EXPECTED_SOURCE_REF="$source_ref" \
       _FRP_CLIENT_UPDATE_KIND=bundle \
-      bash "$archive" --upgrade
+      bash "$archive" --upgrade; then
+      rc=0
+    else
+      rc=$?
+    fi
   fi
+  # The nested installer may install a RETURN trap while applying the bundle;
+  # clean the outer downloaded bundle explicitly on both success and failure.
+  rm -rf "$tmp"
+  return "$rc"
 }

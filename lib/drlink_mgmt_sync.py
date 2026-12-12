@@ -41,7 +41,12 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
-import drlink_agent_proxy as AGENT_PROXY
+try:
+    import drlink_agent_proxy as AGENT_PROXY
+except ModuleNotFoundError as exc:  # Artifact transport must survive damaged Agent files.
+    if exc.name != "drlink_agent_proxy":
+        raise
+    AGENT_PROXY = None
 try:  # Server-only: Agent payloads carry no Egress engine or grant store.
     import drlink_install_grant as INSTALL_GRANT
 except Exception:  # pragma: no cover - exercised by the Agent payload test
@@ -649,6 +654,23 @@ def _customer_proxy_for_management(root: Optional[str] = None):
     exports DRLINK_CUSTOMER_PROXY for installer-owned requests; generic proxy
     environment variables must not silently change Direct mode.
     """
+    global AGENT_PROXY
+    if AGENT_PROXY is None:
+        # The Server artifact transport is also the recovery path for this
+        # module. If the optional proxy module is absent, proceed Direct only
+        # when no saved proxy store exists; never bypass a configured proxy.
+        if str(os.environ.get("DRLINK_CUSTOMER_PROXY") or "").strip():
+            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
+        candidates = []
+        if root:
+            candidates.extend((
+                Path(root) / "etc/frp/agent-proxy.json",
+                Path(root) / "etc/drlink/agent-proxy.json",
+            ))
+        candidates.extend((Path("/etc/frp/agent-proxy.json"), Path("/etc/drlink/agent-proxy.json")))
+        if any(path.exists() or path.is_symlink() for path in candidates):
+            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
+        return None
     proxy = AGENT_PROXY.load_proxy(root)
     if proxy is not None:
         return proxy
@@ -659,6 +681,17 @@ def _customer_proxy_for_management(root: Optional[str] = None):
         return AGENT_PROXY.parse_proxy_url(explicit)
     except AGENT_PROXY.ProxyConfigError as exc:
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+
+
+def _management_opener(proxy, context):
+    if AGENT_PROXY is None:
+        if proxy is not None:
+            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=context),
+        )
+    return AGENT_PROXY.build_opener(proxy, context)
 
 
 def _request_json(
@@ -689,7 +722,7 @@ def _request_json(
     try:
         # build_opener(None, ctx) is a pinned direct connection: environment
         # proxy variables are never consulted, matching "not set (Direct)".
-        opened = AGENT_PROXY.build_opener(customer_proxy, ctx).open(req, timeout=timeout)
+        opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
         with opened as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
@@ -982,7 +1015,7 @@ def open_bootstrap_install_grant_on_server(
     )
     try:
         proxy = _customer_proxy_for_management(root)
-        with AGENT_PROXY.build_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
+        with _management_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
             raw = response.read()
         grant = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:

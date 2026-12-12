@@ -93,6 +93,7 @@ TMPDIR=""
 EXTRACTED_FRPC=""
 HAS_SERVER=0
 HAS_CLIENT=0
+CLIENT_REPAIR=0
 PREVIOUS_FRPC_VERSION="unknown"
 
 cleanup() {
@@ -244,8 +245,10 @@ create_backup() {
   case "${UPDATE_ROLE:-server}" in
     client)
       bin="$FRPC_BIN"; name=frpc; cfg="$FRPC_CONFIG"
-      cp "$bin" "${BACKUP_DIR}/${name}"
-      chmod 0755 "${BACKUP_DIR}/${name}"
+      if [[ -f "$bin" ]]; then
+        cp "$bin" "${BACKUP_DIR}/${name}"
+        chmod 0755 "${BACKUP_DIR}/${name}"
+      fi
       if [[ -f "$cfg" ]]; then
         cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")"
         chmod 600 "${BACKUP_DIR}/$(basename "$cfg")"
@@ -381,7 +384,9 @@ precheck() {
   HAS_SERVER=0
   HAS_CLIENT=0
   [[ -x "$FRPS_BIN" && -f "$FRPS_CONFIG" ]] && HAS_SERVER=1
-  [[ -x "$FRPC_BIN" && -f "$CLIENT_STATE" ]] && HAS_CLIENT=1
+  # Enrollment state and config identify the Agent even when its engine is
+  # missing or broken; that is the recovery case this command must handle.
+  [[ -f "$CLIENT_STATE" && -f "$FRPC_CONFIG" ]] && HAS_CLIENT=1
   if [[ -n "$ROLE_OVERRIDE" ]]; then
     UPDATE_ROLE="$ROLE_OVERRIDE"
   elif [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]]; then
@@ -412,6 +417,9 @@ precheck() {
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
+      if [[ ! -x "$FRPC_BIN" ]] || ! "$FRPC_BIN" --version >/dev/null 2>&1; then
+        CLIENT_REPAIR=1
+      fi
       ;;
     both)
       [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]] || {
@@ -496,13 +504,54 @@ prepare_new_binary() {
   fi
 
   archive="${TMPDIR}/frp.tar.gz"
-  url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
   expected="$(frp_checksum_for "$TARGET_VERSION" "$FRP_ARCH")"
-  curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
-    echo "ERROR: failed to download FRP archive" >&2
-    UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
-    return 1
-  }
+  if [[ "${UPDATE_ROLE:-server}" == client ]]; then
+    local allocator_url server_url ca
+    allocator_url="$(python3 - "$CLIENT_STATE" <<'PY'
+import json,sys
+try:
+    print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("allocator_url") or ""))
+except Exception:
+    raise SystemExit(1)
+PY
+    )" || allocator_url=""
+    if [[ -z "$allocator_url" ]] || { ! declare -F frp_client_server_artifact_curl >/dev/null 2>&1 && \
+       !(frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_SERVER_ARTIFACT:-}" ]]); }; then
+      echo "ERROR: enrolled Agent cannot resolve authenticated Server-local FRP artifacts; no external download was attempted." >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    fi
+    server_url="$(frp_server_local_frp_url "$allocator_url" "$(frp_os)" "$FRP_ARCH")" || {
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+    ca="$(frp_allocator_ca_path)"
+    [[ -f "$ca" ]] || ca="$(frp_client_path /etc/frp/allocator-ca.crt)"
+    [[ -f "$ca" ]] || {
+      echo "ERROR: pinned DRLink Server CA is unavailable; no external download was attempted." >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+    if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_SERVER_ARTIFACT:-}" ]]; then
+      printf '%s\n' "$server_url" >>"${FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG:?}"
+      cp "$FRP_UPDATE_HOOK_SERVER_ARTIFACT" "$archive"
+    elif frp_client_server_artifact_curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+      --cacert "$ca" -o "$archive" "$server_url"; then
+      :
+    else
+      echo "ERROR: failed to download qualified FRP artifact from the DRLink Server" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    fi
+  else
+    local upstream_url
+    upstream_url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
+    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$upstream_url" || {
+      echo "ERROR: failed to download FRP archive" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+  fi
   frp_verify_sha256 "$expected" "$archive" || {
     UPDATE_FAIL_CLASS=INTEGRITY_FAILED
     return 1
@@ -678,6 +727,7 @@ PREVIOUS_VERSION="$(frp_parse_binary_version "$FRPS_BIN")"
 PREVIOUS_FRPC_VERSION="$(frp_parse_binary_version "$FRPC_BIN")"
 if [[ "$UPDATE_ROLE" == "client" ]]; then
   PREVIOUS_VERSION="$PREVIOUS_FRPC_VERSION"
+  [[ "$CLIENT_REPAIR" == "1" ]] && PREVIOUS_VERSION="unknown"
 fi
 snapshot_preservation
 
@@ -689,6 +739,9 @@ else
   echo "Current FRP : ${PREVIOUS_VERSION}"
 fi
 echo "Target FRP  : ${TARGET_VERSION}"
+if [[ "$UPDATE_ROLE" == client && "$CLIENT_REPAIR" == 1 ]]; then
+  echo "Repair mode : enrolled Agent Relay Engine"
+fi
 
 update_needed=0
 case "$UPDATE_ROLE" in
@@ -696,7 +749,7 @@ case "$UPDATE_ROLE" in
     [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" || "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
     ;;
   client)
-    [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
+    [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" || "$CLIENT_REPAIR" == "1" ]] && update_needed=1
     ;;
   *)
     [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
@@ -771,6 +824,9 @@ health_check || fail_update HEALTH_CHECK_FAILED
 frp_audit_emit frp_update.completed
 echo
 echo "FRP update completed successfully."
+if [[ "$UPDATE_ROLE" == client && "$CLIENT_REPAIR" == 1 ]]; then
+  echo "Relay Engine repaired from DRLink Server"
+fi
 echo
 if [[ "$UPDATE_ROLE" == "both" ]]; then
   echo "Previous frps: ${PREVIOUS_VERSION}"

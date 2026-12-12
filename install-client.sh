@@ -692,6 +692,18 @@ frp_client_main() {
   fi
 
   if frp_client_has_existing_install; then
+    if frp_zero_touch_active && frp_client_installed_agent_payload_damaged; then
+      echo "Installed Agent files are missing or damaged; repairing from the qualified DRLink Server bundle." >&2
+      frp_client_verify_fresh_source_provenance || {
+        echo "ERROR: damaged Agent repair requires the freshly qualified DRLink Server bundle." >&2
+        frp_emit_failure_class AGENT_FILES_DAMAGED
+        return 1
+      }
+      # The short Zero-Touch command already fetched this exact Server bundle.
+      # Apply it in place; do not redeem or consume another enrollment grant.
+      frp_client_upgrade_from_this_tree || return $?
+      return 0
+    fi
     frp_client_existing_install_message
     return 1
   fi

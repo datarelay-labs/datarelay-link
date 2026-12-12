@@ -870,6 +870,42 @@ if grep -q bootstrap_redeem "$WORKDIR/again.out.hook"; then
 fi
 pass "EXISTING_CLIENT_REENROLL_PROTECTION"
 
+# A damaged but otherwise complete Agent must route the unchanged Zero-Touch
+# invocation into the in-place update path without redeeming the ticket.
+CLIENT_DAMAGED="$WORKDIR/client-damaged-rerun"
+mkdir -p "$CLIENT_DAMAGED"
+cp -a "$CLIENT/." "$CLIENT_DAMAGED/"
+printf '\n# damaged test copy\n' >>"$CLIENT_DAMAGED/usr/local/lib/drlink/frp_ctl_grammar.py"
+IDENTITY_BEFORE="$(sha256sum "$CLIENT_DAMAGED/etc/frp/client-identity.key" | awk '{print $1}')"
+if ! (
+  export FRP_CLIENT_TEST_ROOT="$CLIENT_DAMAGED"
+  export FRP_CLIENT_LIB="$ROOT/lib/frp-client-common.sh"
+  export FRP_ZERO_TOUCH=1
+  export FRP_BOOTSTRAP_LOCATOR="$LIVE_TICKET"
+  export FRP_ALLOCATOR_URL="https://127.0.0.1:${ALLOC_PORT}/enroll"
+  export FRP_TEST_MACHINE_ID='aabbccddeeff00112233445566778899'
+  export FRP_TEST_HOSTNAME='zt-host'
+  export FRP_CLIENT_HOOK_LOG="$WORKDIR/damaged-rerun.hook"
+  : >"$FRP_CLIENT_HOOK_LOG"
+  . "$ROOT/install-client.sh"
+  frp_client_verify_fresh_source_provenance() { return 0; }
+  frp_client_upgrade_from_this_tree() { echo ZERO_TOUCH_DAMAGE_ROUTED_TO_SERVER_BUNDLE; return 0; }
+  frp_client_main
+) >"$WORKDIR/damaged-rerun.out" 2>"$WORKDIR/damaged-rerun.err"; then
+  cat "$WORKDIR/damaged-rerun.out" "$WORKDIR/damaged-rerun.err" >&2
+  fail "damaged Zero-Touch rerun did not enter repair path"
+fi
+grep -q 'ZERO_TOUCH_DAMAGE_ROUTED_TO_SERVER_BUNDLE' "$WORKDIR/damaged-rerun.out" \
+  || fail "damaged Zero-Touch rerun did not invoke the update path"
+grep -q 'Installed Agent files are missing or damaged' "$WORKDIR/damaged-rerun.err" \
+  || fail "damaged Zero-Touch rerun did not report damaged files"
+if grep -q bootstrap_redeem "$WORKDIR/damaged-rerun.hook"; then
+  fail "damaged Zero-Touch rerun redeemed the ticket"
+fi
+[[ "$(sha256sum "$CLIENT_DAMAGED/etc/frp/client-identity.key" | awk '{print $1}')" == "$IDENTITY_BEFORE" ]] \
+  || fail "damaged Zero-Touch rerun changed Agent identity"
+pass "DAMAGED_ZERO_TOUCH_RERUN_REPAIRS_IN_PLACE"
+
 # Same-machine retry before enrollment completion is covered by Python tests
 # (REDEEM_RETRY_BEFORE_ENROLL). After enrollment succeeds the ticket is consumed.
 RETRY="$WORKDIR/client-retry"

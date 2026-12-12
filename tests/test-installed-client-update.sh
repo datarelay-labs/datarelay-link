@@ -158,6 +158,11 @@ assert_management_unchanged() {
 # management-tool identity but the same PROJECT_VERSION.
 BUILD_SRC="$WORKDIR/build-src"
 frp_test_copy_repo_tree "$ROOT" "$BUILD_SRC"
+# Keep this test effective against the current checkout even before a local
+# implementation commit; git-archive based fixture copies omit worktree edits.
+cp "$ROOT/lib/frp-client-common.sh" "$BUILD_SRC/lib/frp-client-common.sh"
+cp "$ROOT/lib/drlink_mgmt_sync.py" "$BUILD_SRC/lib/drlink_mgmt_sync.py"
+cp "$ROOT/install-client.sh" "$BUILD_SRC/install-client.sh"
 # Rewrite candidate metadata to channel=dev / main even when the repository
 # tree is a stable RC; the installed update path below uses only Server-local
 # qualified artifacts.
@@ -268,6 +273,12 @@ frp_client_server_artifact_curl() {
   curl --max-redirs 0 "$@"
 }
 EOF
+  PYTHONPATH="$ROOT/lib" python3 -B - "$CLIENT/usr/local/lib/drlink" <<'PY'
+import sys
+from pathlib import Path
+from drlink_agent_payload import write_installed_manifest
+write_installed_manifest(Path(sys.argv[1]))
+PY
 }
 install_mock_artifact_transport
 
@@ -436,9 +447,13 @@ pass "SERVER_LOCAL_CLIENT_UPDATE_CHECK"
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
 snapshot_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
-FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+UPDATE_TMP_ROOT="$WORKDIR/update-tmp-success"
+mkdir -p "$UPDATE_TMP_ROOT"
+TMPDIR="$UPDATE_TMP_ROOT" FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
   >"$WORKDIR/server-local-update.out" 2>"$WORKDIR/server-local-update.err"
+UPDATE_TMP_LEFT="$(find "$UPDATE_TMP_ROOT" -mindepth 1 -print -quit)"
+[[ -z "$UPDATE_TMP_LEFT" ]] || { find "$UPDATE_TMP_ROOT" -mindepth 1 -maxdepth 3 -print >&2; fail "successful update left staging files behind"; }
 grep -q "SOURCE_REF=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source ref not persisted"
 grep -q "SOURCE_HEAD=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source head not persisted"
 grep -q "BUNDLE_SHA256=${LOCAL_SHA}" "$CLIENT/etc/drlink/version" || fail "server-local bundle sha not persisted"
@@ -473,6 +488,40 @@ if grep -Eq '^(enroll|bootstrap_redeem|restart|restart-runtime)$' "$FRP_CLIENT_H
 fi
 pass "SAME_VERSION_SAME_BUILD"
 
+# The artifact fetch path must survive damage to the module being repaired.
+: >"$MOCK_CURL_LOG"
+rm -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py"
+FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/missing-agent-proxy-repair.out" 2>"$WORKDIR/missing-agent-proxy-repair.err"
+[[ -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py" ]] || fail "missing Agent proxy module was not repaired"
+grep -q 'Installed Agent files are missing or damaged' "$WORKDIR/missing-agent-proxy-repair.err" \
+  || fail "missing Agent module was not classified as damaged"
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -q 'updates.example.test\|raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
+  fail "damaged Agent repair used an external update source"
+fi
+pass "SERVER_LOCAL_REPAIRS_MISSING_AGENT_MODULE"
+
+install_mock_artifact_transport
+printf '\n# damaged local copy\n' >>"$CLIENT/usr/local/lib/drlink/drlink_mgmt_sync.py"
+: >"$MOCK_CURL_LOG"
+if ! FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/corrupt-mgmt-sync-repair.out" 2>"$WORKDIR/corrupt-mgmt-sync-repair.err"; then
+  cat "$WORKDIR/corrupt-mgmt-sync-repair.out" "$WORKDIR/corrupt-mgmt-sync-repair.err" >&2
+  fail "corrupt management module repair failed"
+fi
+if grep -q 'damaged local copy' "$CLIENT/usr/local/lib/drlink/drlink_mgmt_sync.py"; then
+  fail "corrupt management module was not repaired"
+fi
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -q 'updates.example.test\|raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
+  fail "corrupt Agent repair used an external update source"
+fi
+pass "SERVER_LOCAL_REPAIRS_CORRUPT_MANAGEMENT_MODULE"
+
+install_mock_artifact_transport
 python3 - "$REMOTE/manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -488,7 +537,10 @@ if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   fail "server-local manifest/SHA mismatch accepted"
 fi
 grep -q 'qualified artifact manifest and SHA256SUMS disagree' \
-  "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" || fail "server-local mismatch error"
+  "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" || {
+  cat "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" >&2
+  fail "server-local mismatch error"
+}
 if grep -q 'raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "server-local mismatch fell back to public GitHub"
 fi
@@ -496,11 +548,15 @@ pass "SERVER_LOCAL_MANIFEST_SUMS_BINDING"
 
 export MOCK_CURL_FAIL_MANIFEST=1
 : >"$MOCK_CURL_LOG"
-if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+UPDATE_TMP_ROOT="$WORKDIR/update-tmp-failure"
+mkdir -p "$UPDATE_TMP_ROOT"
+if TMPDIR="$UPDATE_TMP_ROOT" FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
   >"$WORKDIR/server-local-missing.out" 2>"$WORKDIR/server-local-missing.err"; then
   fail "missing Server-local manifest accepted"
 fi
+UPDATE_TMP_LEFT="$(find "$UPDATE_TMP_ROOT" -mindepth 1 -print -quit)"
+[[ -z "$UPDATE_TMP_LEFT" ]] || { find "$UPDATE_TMP_ROOT" -mindepth 1 -maxdepth 3 -print >&2; fail "failed update left staging files behind"; }
 unset MOCK_CURL_FAIL_MANIFEST
 grep -q "INTEGRITY_FAILED" "$WORKDIR/server-local-missing.out" "$WORKDIR/server-local-missing.err" || fail "missing Server-local manifest failure class"
 if grep -q "raw.githubusercontent.com" "$MOCK_CURL_LOG"; then

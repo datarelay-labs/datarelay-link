@@ -539,6 +539,86 @@ if "frps" not in found or "frpc" not in found:
 PY
 pass "CASE K dual-role update"
 
+# Enrolled Agent repair uses only qualified Server-local FRP artifacts.
+setup_client_tree() {
+  local tree="$1"
+  rm -rf "$tree"
+  mkdir -p "$tree/usr/local/bin" "$tree/etc/frp" "$tree/etc/drlink" "$tree/var/lib/drlink"
+  cat >"$tree/etc/frp/client-state.json" <<'EOF'
+{"allocator_url":"https://allocator.example.test/enroll","frp_server":"203.0.113.10","frp_server_port":443,"machine_id":"machine-repair","hostname":"repair-host","schema_version":1,"services":{},"transport":"wss"}
+EOF
+  cat >"$tree/etc/frp/frpc.toml" <<'EOF'
+serverAddr = "203.0.113.10"
+serverPort = 443
+auth.method = "token"
+auth.token = "test-update-token-do-not-use"
+transport.protocol = "websocket"
+EOF
+  printf 'test CA\n' >"$tree/etc/drlink/allocator-ca.crt"
+  chmod 600 "$tree/etc/frp/client-state.json" "$tree/etc/frp/frpc.toml"
+}
+
+FRP_FIXTURE="$ROOT/third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz"
+[[ -f "$FRP_FIXTURE" ]] || fail "Server-local FRP test artifact missing"
+L="$WORKDIR/client-missing-engine"
+setup_client_tree "$L"
+L_URL_LOG="$WORKDIR/client-missing-url.log"
+: >"$L_URL_LOG"
+L_OUT="$WORKDIR/client-missing.out"
+env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$L" FRP_CLIENT_TEST_ROOT="$L" FRP_UPDATE_ROOT="$L" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_UPDATE_HOOK_SERVER_ARTIFACT="$FRP_FIXTURE" \
+  FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG="$L_URL_LOG" "$UPDATE" --role client >"$L_OUT"
+grep -q 'Relay Engine repaired from DRLink Server' "$L_OUT" || fail "missing-engine repair message"
+[[ "$(frp_parse_binary_version "$L/usr/local/bin/frpc")" == "$FRP_VERSION" ]] || fail "missing frpc not repaired"
+grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$L_URL_LOG" || fail "repair did not use Server-local URL"
+if grep -Eq 'github.com|fatedier' "$L_URL_LOG"; then fail "repair attempted an external URL"; fi
+python3 - "$L/var/lib/drlink/backups" <<'PY' || fail "missing frpc should not be backed up"
+from pathlib import Path
+import sys
+if any(p.name == "frpc" for p in Path(sys.argv[1]).rglob("*")):
+    raise SystemExit(1)
+PY
+pass "missing Relay Engine repaired from Server"
+
+M="$WORKDIR/client-corrupt-engine"
+setup_client_tree "$M"
+printf '#!/bin/sh\nexit 9\n' >"$M/usr/local/bin/frpc"
+chmod 0755 "$M/usr/local/bin/frpc"
+M_URL_LOG="$WORKDIR/client-corrupt-url.log"
+: >"$M_URL_LOG"
+env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$M" FRP_CLIENT_TEST_ROOT="$M" FRP_UPDATE_ROOT="$M" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_UPDATE_HOOK_SERVER_ARTIFACT="$FRP_FIXTURE" \
+  FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG="$M_URL_LOG" "$UPDATE" --role client >"$WORKDIR/client-corrupt.out"
+[[ "$(frp_parse_binary_version "$M/usr/local/bin/frpc")" == "$FRP_VERSION" ]] || fail "corrupt frpc not repaired"
+python3 - "$M/var/lib/drlink/backups" <<'PY' || fail "corrupt frpc backup missing"
+from pathlib import Path
+import sys
+if not any(p.name == "frpc" for p in Path(sys.argv[1]).rglob("*")):
+    raise SystemExit(1)
+PY
+grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$M_URL_LOG" || fail "corrupt repair URL was not Server-local"
+pass "corrupt Relay Engine repaired with rollback copy"
+
+# Product update fails closed before state/config mutation if frpc is missing.
+N="$WORKDIR/client-product-update-engine-missing"
+setup_client_tree "$N"
+printf '#!/bin/sh\nif [ "${1:-}" = --version ]; then echo frpc version 0.71.0; exit 0; fi\nif [ "${1:-}" = verify ]; then exit 0; fi\n' >"$N/usr/local/bin/frpc"
+chmod 0755 "$N/usr/local/bin/frpc"
+cp "$N/etc/frp/client-state.json" "$WORKDIR/product-state.before"
+cp "$N/etc/frp/frpc.toml" "$WORKDIR/product-config.before"
+rm "$N/usr/local/bin/frpc"
+if FRP_CLIENT_TEST_ROOT="$N" bash -c 'source "$1/lib/frp-client-common.sh"; frp_client_upgrade_validate_existing' _ "$ROOT" >"$WORKDIR/product-missing.out" 2>&1; then
+  fail "product update accepted missing engine"
+fi
+grep -q '^FAILURE_CLASS=ENGINE_MISSING$' "$WORKDIR/product-missing.out" || fail "product update failure class"
+grep -q '^The Relay Engine binary is missing. Run: sudo drlink system update engine$' "$WORKDIR/product-missing.out" || fail "product update guidance"
+bytes_equal "$WORKDIR/product-state.before" "$N/etc/frp/client-state.json" || fail "product update mutated state"
+bytes_equal "$WORKDIR/product-config.before" "$N/etc/frp/frpc.toml" || fail "product update mutated Agent config"
+[[ ! -e "$N/usr/local/bin/frpc" ]] || fail "product update unexpectedly changed engine"
+pass "product update fails closed before mutation"
+
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"
 echo "TOKEN_PRESERVED=PASS"
