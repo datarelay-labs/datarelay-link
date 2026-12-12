@@ -147,6 +147,15 @@ def unit_test_chunked_rejection():
     if handler.rfile.read() != b'':
         fail('abruptly closed chunk body was not consumed to EOF')
 
+    class SplitReader(io.BytesIO):
+        def read1(self, size=-1):
+            return super().read(1 if size > 0 else size)
+
+    handler.rfile = SplitReader(b'1\r\nx\r\n0\r\n\r\n')
+    handler._drain_rejected_chunked_body()
+    if handler.rfile.read() != b'':
+        fail('split chunk-data CRLF was not consumed exactly')
+
     class SlowReader(io.BytesIO):
         def __init__(self, data, clock):
             super().__init__(data)
@@ -180,6 +189,59 @@ def unit_test_chunked_rejection():
     pass_('ALLOCATOR_CHUNKED_REJECTED_BODY_UNIT')
 
 
+def unit_test_content_length_rejection():
+    handler_type = allocator.make_handler(SimpleNamespace(reload_cfg_if_changed=lambda: None))
+
+    class SlowReader(io.BytesIO):
+        def __init__(self, data, clock):
+            super().__init__(data)
+            self.clock = clock
+
+        def read1(self, size=-1):
+            self.clock[0] += 1.0
+            return super().read(min(size, 1))
+
+    clock = [100.0]
+    handler = handler_type.__new__(handler_type)
+    handler.request = FakeRequest()
+    handler.rfile = SlowReader(b'x' * 100, clock)
+    drained_responses = []
+    handler.send_json = lambda code, data, close=False: drained_responses.append((code, data, close))
+    with patch.object(allocator.time, 'monotonic', side_effect=lambda: clock[0]):
+        handler._reject_request_body(400, {}, 100)
+    if handler.rfile.tell() >= 100:
+        fail('Content-Length trickle exceeded the total drain deadline')
+    if handler.request.gettimeout() != 30:
+        fail('Content-Length drain did not restore socket timeout')
+    if drained_responses != [(400, {}, True)]:
+        fail('Content-Length rejection did not close the connection', drained_responses)
+
+    from email.message import Message
+    cases = (
+        ('do_GET', '/healthz', '3', b'abc', 400),
+        ('do_DELETE', '/not-remote-services', '3', b'abc', 400),
+        ('do_DELETE', '/not-remote-services', '-1', b'', 400),
+    )
+    for method, path, length, payload, expected in cases:
+        handler = handler_type.__new__(handler_type)
+        handler.request = FakeRequest()
+        handler.rfile = io.BytesIO(payload)
+        handler.headers = Message()
+        handler.headers.add_header('Content-Length', length)
+        handler._with_slot = lambda fn: fn()
+        handler._request_path = lambda: path
+        sent = []
+        handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
+        getattr(handler, method)()
+        if not sent or sent[-1][0] != expected or not sent[-1][2]:
+            fail('%s Content-Length request was not rejected with close' % method, sent)
+        if method == 'do_GET' and handler.rfile.read() != b'':
+            fail('GET Content-Length body was not drained')
+        if method == 'do_DELETE' and length == '3' and handler.rfile.read() != b'':
+            fail('DELETE Content-Length body was not drained before 404/desync')
+    pass_('ALLOCATOR_CONTENT_LENGTH_REJECTION_UNIT')
+
+
 def unit_test_get_delete_transfer_encoding_rejection():
     from email.message import Message
 
@@ -204,6 +266,7 @@ def unit_test_get_delete_transfer_encoding_rejection():
 
 def main():
     unit_test_chunked_rejection()
+    unit_test_content_length_rejection()
     unit_test_get_delete_transfer_encoding_rejection()
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
@@ -325,6 +388,7 @@ def main():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--unit-only']:
         unit_test_chunked_rejection()
+        unit_test_content_length_rejection()
         unit_test_get_delete_transfer_encoding_rejection()
     else:
         main()

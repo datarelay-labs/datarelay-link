@@ -3945,7 +3945,8 @@ def make_handler(allocator):
                         if left <= 0:
                             break
                         self.request.settimeout(left)
-                        chunk = self.rfile.read(min(65536, remaining))
+                        read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                        chunk = read_once(min(4096, remaining))
                         if not chunk:
                             break
                         remaining -= len(chunk)
@@ -4011,7 +4012,7 @@ def make_handler(allocator):
                         if not chunk:
                             return
                         remaining -= len(chunk)
-                    if read_bytes(2) != b'\r\n':
+                    if read_line(2) != b'\r\n':
                         return
                     drained += size
             except OSError:
@@ -4146,8 +4147,13 @@ def make_handler(allocator):
                 length_values = self.headers.get_all('Content-Length') or []
                 has_body = bool(transfer_encoding) or any(value.strip() not in ('', '0') for value in length_values)
                 if has_body:
+                    length = None
+                    if not transfer_encoding and len(length_values) == 1:
+                        value = length_values[0].strip()
+                        if value.isdigit():
+                            length = int(value)
                     self._reject_request_body(
-                        400, {'error': 'request body not supported'}, None,
+                        400, {'error': 'request body not supported'}, length,
                         transfer_encoding=transfer_encoding if transfer_encoding else None,
                         has_content_length=bool(length_values),
                     )
@@ -4427,6 +4433,19 @@ def make_handler(allocator):
                         has_content_length='Content-Length' in self.headers,
                     )
                     return
+                length_values = self.headers.get_all('Content-Length') or []
+                if length_values:
+                    value = length_values[0].strip() if len(length_values) == 1 else ''
+                    if not value.isdigit():
+                        self._reject_request_body(
+                            400, {'error': 'invalid request body length'}, None,
+                            has_content_length=True)
+                        return
+                    length = int(value)
+                    if not path.startswith('/v1/remote-services/') and length > 0:
+                        self._reject_request_body(
+                            400, {'error': 'request body not supported'}, length)
+                        return
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:
