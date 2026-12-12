@@ -330,17 +330,36 @@ class StoreWriteIsSerialised(PolicyCase):
         import threading
 
         done = threading.Event()
+        started = threading.Event()
 
         def purge():
+            started.set()
             IG.purge_expired_grants(plane=self.plane, store_path=self.store, now=NOW)
             done.set()
 
         with IG._store_lock(self.store):
             t = threading.Thread(target=purge, daemon=True)
             t.start()
+            self.assertTrue(started.wait(5), "mutator thread never started")
             self.assertFalse(done.wait(0.5), "mutator ran while the store lock was held")
         self.assertTrue(done.wait(5), "mutator never ran after the lock was released")
         t.join(5)
+
+    def test_store_lock_is_reentrant_in_one_thread(self):
+        import subprocess
+
+        code = ("import sys; sys.path.insert(0, %r);"
+                "import drlink_install_grant as IG;"
+                "p=sys.argv[1];"
+                "\nwith IG._store_lock(p):\n with IG._store_lock(p): print('REENTRANT=PASS')\n"
+                % str(ROOT / "lib"))
+        try:
+            proc = subprocess.run([sys.executable, "-B", "-c", code, str(self.store)],
+                                  capture_output=True, text=True, timeout=1)
+        except subprocess.TimeoutExpired:
+            self.fail("nested store lock deadlocked on its second flock")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("REENTRANT=PASS", proc.stdout)
 
     def test_lock_file_is_private_and_separate_from_the_records(self):
         self.open()
@@ -355,13 +374,16 @@ class StoreWriteIsSerialised(PolicyCase):
 
         code = ("import sys; sys.path.insert(0, %r);"
                 "import drlink_install_grant as IG;"
-                "IG.purge_expired_grants(plane=None, store_path=sys.argv[1], now=1)"
+                "IG.STORE_LOCK_TIMEOUT_SEC=0.25\n"
+                "try: IG.purge_expired_grants(plane=None, store_path=sys.argv[1], now=1)\n"
+                "except IG.GrantError as exc: print(str(exc)); raise SystemExit(23)"
                 % str(ROOT / "lib"))
         with IG._store_lock(self.store):
-            proc = subprocess.Popen([sys.executable, "-c", code, str(self.store)])
-            with self.assertRaises(subprocess.TimeoutExpired):
-                proc.wait(timeout=0.7)
-        self.assertEqual(proc.wait(timeout=10), 0)
+            proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(self.store)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out, err = proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 23, out + err)
+            self.assertIn("installation grant store lock timed out", out)
 
 
 if __name__ == "__main__":

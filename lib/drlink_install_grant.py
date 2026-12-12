@@ -172,10 +172,12 @@ def read_store(store_path) -> dict:
 
 
 _STORE_THREAD_LOCK = threading.RLock()
+_STORE_THREAD_STATE = threading.local()
+STORE_LOCK_TIMEOUT_SEC = 10.0
 
 
 @contextlib.contextmanager
-def _store_lock(store_path):
+def _store_lock(store_path, timeout_sec=None):
     """Serialise every read-modify-write of the grant record file.
 
     Two Server workers (or a purge racing an open) would otherwise both read
@@ -185,16 +187,53 @@ def _store_lock(store_path):
     path = Path(store_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
-    with _STORE_THREAD_LOCK:
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    timeout = STORE_LOCK_TIMEOUT_SEC if timeout_sec is None else max(0.0, float(timeout_sec))
+    deadline = time.monotonic() + timeout
+    if not _STORE_THREAD_LOCK.acquire(timeout=timeout):
+        raise GrantError("installation grant store lock timed out")
+    held = getattr(_STORE_THREAD_STATE, "held", None)
+    if held is None:
+        held = {}
+        _STORE_THREAD_STATE.held = held
+    key = str(path.resolve())
+    if key in held:
+        held[key][1] += 1
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
+            held[key][1] -= 1
+            _STORE_THREAD_LOCK.release()
+        return
+
+    fd = None
+    locked = False
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GrantError("installation grant store lock timed out") from None
+                time.sleep(min(0.05, remaining))
+        held[key] = [fd, 1]
+        try:
+            yield
+        finally:
+            del held[key]
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            else:
                 os.close(fd)
+        _STORE_THREAD_LOCK.release()
 
 
 def _locked(func):
