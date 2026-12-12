@@ -2166,12 +2166,12 @@ frp_ensure_rpm_acme_package_repos() {
   bin="$(frp_package_manager_bin "$pm")" || return 0
   if [[ "$id" == amzn || "$id" == amazon || "$id" == amazonlinux || "$id" == amazonlinux2 ]]; then
     if frp_command_exists amazon-linux-extras; then
-      frp_invoke amazon-linux-extras enable epel >/dev/null 2>&1 || true
-      frp_invoke amazon-linux-extras install -y epel >/dev/null 2>&1 || true
+      frp_install_package_manager_command amazon-linux-extras enable epel >/dev/null 2>&1 || true
+      frp_install_package_manager_command amazon-linux-extras install -y epel >/dev/null 2>&1 || true
     fi
   fi
   if ! rpm -q epel-release >/dev/null 2>&1; then
-    "$bin" install -y epel-release >/dev/null 2>&1 || true
+    frp_install_package_manager_command "$bin" install -y epel-release >/dev/null 2>&1 || true
   fi
 }
 

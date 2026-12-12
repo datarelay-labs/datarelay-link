@@ -497,7 +497,15 @@ frp_allocator_curl() {
     echo "ERROR: unknown CA; re-run enrollment with FRP_ALLOCATOR_CA_SHA256" >&2
     return 1
   fi
-  curl --silent --show-error --cacert "$dest" "$@"
+  if [[ -n "${DRLINK_CUSTOMER_PROXY:-}" ]]; then
+    # Zero-Touch supplies this explicit first hop before the protected Agent
+    # proxy store exists. Override generic bypass lists so installer traffic
+    # cannot silently dial the management origin directly.
+    curl --silent --show-error --cacert "$dest" \
+      --proxy "$DRLINK_CUSTOMER_PROXY" --noproxy "" "$@"
+  else
+    curl --silent --show-error --cacert "$dest" "$@"
+  fi
 }
 
 frp_mgmt_auth_py() {
@@ -5635,7 +5643,7 @@ try:
     ca = module.allocator_ca_path()
     if ca is None:
         raise module.MgmtSyncError("Pinned DRLink Server CA is unavailable")
-    customer = module.AGENT_PROXY.load_proxy()
+    customer = module._customer_proxy_for_management()
     proxy = None
     if customer is not None:
         proxy = {"host": customer.host, "port": customer.port}
@@ -5780,7 +5788,7 @@ spec.loader.exec_module(module)
 parsed = urlparse(origin)
 if parsed.scheme != "https" or not parsed.hostname:
     raise SystemExit("ERROR: DRLink artifact origin is not verified HTTPS")
-proxy = module.AGENT_PROXY.load_proxy()
+proxy = module._customer_proxy_for_management()
 customer = None
 if proxy is not None:
     customer = {"host": proxy.host, "port": proxy.port}

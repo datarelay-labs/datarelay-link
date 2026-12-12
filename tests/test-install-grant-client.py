@@ -81,6 +81,78 @@ class ClientGrantCalls(unittest.TestCase):
         self.assertEqual(grant["session_secret"], "one-time-session-secret")
         self.assertEqual(grant["management_url"], "https://xyz.example.test:6099")
 
+    def test_bootstrap_open_uses_explicit_zero_touch_customer_proxy(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self):
+                import json
+                return json.dumps(GRANT).encode("utf-8")
+
+        class Opener:
+            def open(self, request, timeout):
+                self.request = request
+                return Response()
+
+        opener = Opener()
+        with mock.patch.dict("os.environ", {
+                 "DRLINK_CUSTOMER_PROXY": "http://zt-proxy.example.test:8080"}), \
+             mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
+             mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener) as build, \
+             mock.patch.object(mgmt, "_tls_context", return_value=object()):
+            mgmt.open_bootstrap_install_grant_on_server(
+                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
+                os_family="ubuntu")
+        proxy = build.call_args.args[0]
+        self.assertEqual((proxy.host, proxy.port), ("zt-proxy.example.test", 8080))
+
+    def test_invalid_explicit_zero_touch_proxy_fails_closed(self):
+        with mock.patch.dict("os.environ", {"DRLINK_CUSTOMER_PROXY": "https://proxy.example.test"}), \
+             mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._customer_proxy_for_management("/tmp/none")
+
+    def test_signed_management_request_uses_explicit_zero_touch_proxy(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b"{}"
+
+        class Opener:
+            def open(self, request, timeout):
+                self.request = request
+                return Response()
+
+        opener = Opener()
+        with mock.patch.dict("os.environ", {
+                 "DRLINK_CUSTOMER_PROXY": "http://zt-proxy.example.test:8080",
+                 "HTTPS_PROXY": "http://unrelated.example.test:8888"}), \
+             mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
+             mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener) as build, \
+             mock.patch.object(mgmt, "_tls_context", return_value=object()), \
+             mock.patch.object(mgmt, "_sign_request_headers", return_value={}):
+            self._request("GET", self.base + "/v1/health", root="/tmp/none")
+        proxy = build.call_args.args[0]
+        self.assertEqual((proxy.host, proxy.port), ("zt-proxy.example.test", 8080))
+
+    def test_generic_proxy_environment_does_not_change_direct_management(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b"{}"
+
+        class Opener:
+            def open(self, request, timeout): return Response()
+
+        with mock.patch.dict("os.environ", {
+                 "HTTPS_PROXY": "http://unrelated.example.test:8888"}, clear=True), \
+             mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
+             mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=Opener()) as build, \
+             mock.patch.object(mgmt, "_tls_context", return_value=object()), \
+             mock.patch.object(mgmt, "_sign_request_headers", return_value={}):
+            self._request("GET", self.base + "/v1/health", root="/tmp/none")
+        self.assertIsNone(build.call_args.args[0])
+
     def test_open_without_repositories_makes_no_request(self):
         with self.assertRaises(mgmt.MgmtSyncError):
             mgmt.open_install_grant_on_server(root="/tmp/none", repositories=[], os_family="ubuntu")

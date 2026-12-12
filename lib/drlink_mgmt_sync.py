@@ -642,6 +642,25 @@ def _raise_http_auth_error(code: int, detail: str) -> None:
     )
 
 
+def _customer_proxy_for_management(root: Optional[str] = None):
+    """Use saved Agent proxy or the explicit Zero-Touch first-hop setting.
+
+    Zero-Touch runs before an Agent proxy store exists. Its generated installer
+    exports DRLINK_CUSTOMER_PROXY for installer-owned requests; generic proxy
+    environment variables must not silently change Direct mode.
+    """
+    proxy = AGENT_PROXY.load_proxy(root)
+    if proxy is not None:
+        return proxy
+    explicit = str(os.environ.get("DRLINK_CUSTOMER_PROXY") or "").strip()
+    if not explicit:
+        return None
+    try:
+        return AGENT_PROXY.parse_proxy_url(explicit)
+    except AGENT_PROXY.ProxyConfigError as exc:
+        raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+
+
 def _request_json(
     method: str,
     url: str,
@@ -664,7 +683,7 @@ def _request_json(
     try:
         # AP-1: this Agent's saved customer proxy (if any) carries the call;
         # a failing proxy is an error, never a silent direct connection.
-        customer_proxy = AGENT_PROXY.load_proxy(root)
+        customer_proxy = _customer_proxy_for_management(root)
     except AGENT_PROXY.ProxyConfigError as exc:
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
     try:
@@ -962,7 +981,7 @@ def open_bootstrap_install_grant_on_server(
         method="POST",
     )
     try:
-        proxy = AGENT_PROXY.load_proxy(root)
+        proxy = _customer_proxy_for_management(root)
         with AGENT_PROXY.build_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
             raw = response.read()
         grant = json.loads(raw.decode("utf-8"))

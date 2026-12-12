@@ -15,6 +15,8 @@ mkdir -p "$STUBLIB"
 printf 'test CA\n' >"$STUBLIB/server-ca.crt"
 cat >"$STUBLIB/drlink_install_transport.py" <<'PY'
 import argparse, json, os, subprocess, sys
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 p = argparse.ArgumentParser(); p.add_argument('--config', required=True); p.add_argument('command', nargs=argparse.REMAINDER)
 a = p.parse_args(); cmd = a.command[1:] if a.command[:1] == ['--'] else a.command
 cfg = json.load(open(a.config, encoding='utf-8'))
@@ -22,8 +24,13 @@ if cfg.get('management_only'):
     assert cfg['server_host'] == 'server.example.test' and cfg['server_port'] == 443
     assert cfg['server_ca'].endswith('/server-ca.crt')
     assert 'grant_id' not in cfg and 'session_secret' not in cfg
+    assert cfg['customer_proxy']['host'] == 'zt-proxy.example.test'
 else:
     assert cfg['grant_id'] == 'ig_stub' and cfg['session_secret'] == 'one-time-session-secret'
+    if os.environ.get('DRLINK_CUSTOMER_PROXY'):
+        assert cfg['customer_proxy']['host'] == 'zt-proxy.example.test'
+    else:
+        assert cfg.get('customer_proxy') is None
 env = dict(os.environ)
 for key in ('NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy'): env.pop(key, None)
 env.update({k: 'http://127.0.0.1:18080' for k in ('http_proxy','https_proxy','HTTP_PROXY','HTTPS_PROXY')})
@@ -33,7 +40,8 @@ CALLS="$WORKDIR/calls.log"
 cat >"$STUBLIB/drlink_mgmt_sync.py" <<'PY'
 """Stub of the Agent-side grant client: records calls, no network."""
 import os
-from urllib.parse import urlparse
+from types import SimpleNamespace
+from urllib.parse import urlparse, urlsplit
 
 import ig_sibling_module  # the real module imports its siblings from its own directory
 
@@ -88,6 +96,14 @@ class AGENT_PROXY:
     @staticmethod
     def load_proxy(root=None):
         return None
+
+def _customer_proxy_for_management(root=None):
+    raw = os.environ.get('DRLINK_CUSTOMER_PROXY', '')
+    if not raw:
+        return AGENT_PROXY.load_proxy(root)
+    parsed = urlsplit(raw)
+    return SimpleNamespace(host=parsed.hostname, port=parsed.port, authenticated=False,
+                           username='', password='')
 
 def _install_os_family(root=None):
     return "ubuntu"
@@ -161,8 +177,46 @@ grep -qx 'open archive.ubuntu.com:80,security.ubuntu.com:443' "$CALLS" \
 grep -qx 'close ig_stub' "$CALLS" || fail "dependency package grant was not closed"
 pass "dependency package command uses the server-selected OS repository scope"
 
+# Optional EPEL setup is also a package download. Client setup must route it
+# through the grant wrapper; Server installation retains its native behavior.
+EPEL_DIRECT_LOG="$WORKDIR/epel-direct.log"
+EPEL_GRANT_LOG="$WORKDIR/epel-grant.log"
+ORIGINAL_INSTALL_GRANT_RUN="$(declare -f frp_client_install_grant_run)"
+cat >"$WORKDIR/fake-dnf" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$EPEL_DIRECT_LOG"
+SH
+chmod 0755 "$WORKDIR/fake-dnf"
+frp_package_manager_bin() { printf '%s\n' "$WORKDIR/fake-dnf"; }
+frp_command_exists() { return 1; }
+rpm() { return 1; }
+frp_client_install_grant_run() {
+  printf '%s\n' "$*" >>"$EPEL_GRANT_LOG"
+}
+: >"$EPEL_DIRECT_LOG"; : >"$EPEL_GRANT_LOG"
+FRP_DEPENDENCY_ROLE=client DISTRO_ID=rocky PACKAGE_MANAGER=dnf \
+  frp_ensure_rpm_acme_package_repos || fail "client EPEL setup wrapper failed"
+grep -qx "__SERVER_DEFAULTS__ -- $WORKDIR/fake-dnf install -y epel-release" "$EPEL_GRANT_LOG" \
+  || { cat "$EPEL_GRANT_LOG" >&2; fail "client EPEL package was not routed through the installation grant"; }
+[[ ! -s "$EPEL_DIRECT_LOG" ]] || fail "client EPEL setup invoked package manager directly"
+pass "client EPEL repository package uses the Server grant"
+frp_command_exists() { [[ "$1" == amazon-linux-extras ]]; }
+: >"$EPEL_GRANT_LOG"; : >"$EPEL_DIRECT_LOG"
+FRP_DEPENDENCY_ROLE=client DISTRO_ID=amzn PACKAGE_MANAGER=dnf \
+  frp_ensure_rpm_acme_package_repos || fail "Amazon Linux EPEL setup wrapper failed"
+grep -qx '__SERVER_DEFAULTS__ -- amazon-linux-extras enable epel' "$EPEL_GRANT_LOG" \
+  || fail "Amazon Linux extras enable bypassed the grant"
+grep -qx '__SERVER_DEFAULTS__ -- amazon-linux-extras install -y epel' "$EPEL_GRANT_LOG" \
+  || fail "Amazon Linux extras install bypassed the grant"
+grep -qx "__SERVER_DEFAULTS__ -- $WORKDIR/fake-dnf install -y epel-release" "$EPEL_GRANT_LOG" \
+  || fail "Amazon Linux EPEL package bypassed the grant"
+[[ ! -s "$EPEL_DIRECT_LOG" ]] || fail "Amazon Linux EPEL setup invoked package manager directly"
+pass "Amazon Linux extras and EPEL packages use the Server grant"
+eval "$ORIGINAL_INSTALL_GRANT_RUN"
+
 # 7. Zero-Touch bootstrap uses the one-time ticket authority before enrollment.
 : >"$CALLS"
+DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 MACHINE_ID="aabbccddeeff00112233445566778899" \
 FRP_BOOTSTRAP_TICKET="fixture-ticket-secret" \
   frp_client_install_grant_run __SERVER_DEFAULTS__ -- /bin/true
@@ -180,22 +234,38 @@ MOCKBIN="$WORKDIR/mockbin"
 mkdir -p "$MOCKBIN"
 cat >"$MOCKBIN/curl" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' "$HTTPS_PROXY|$*" >>"$IG_ARTIFACT_CALLS"
+printf 'proxy=%s\n' "${HTTPS_PROXY:-}" >>"$IG_ARTIFACT_CALLS"
+printf 'arg=<%s>\n' "$@" >>"$IG_ARTIFACT_CALLS"
 SH
 chmod 0755 "$MOCKBIN/curl"
 export IG_ARTIFACT_CALLS="$WORKDIR/artifact-calls.log"
 export PATH="$MOCKBIN:$PATH"
 export TMPDIR="$WORKDIR"
 : >"$IG_ARTIFACT_CALLS"
-frp_client_server_artifact_curl -fL --cacert "$STUBLIB/server-ca.crt" \
+DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
+  frp_client_server_artifact_curl -fL --cacert "$STUBLIB/server-ca.crt" \
   https://server.example.test/artifacts/manifest.json -o "$WORKDIR/manifest.json" \
   || fail "Server-local artifact transport failed"
-grep -q '^http://127.0.0.1:18080|--max-redirs 0 ' "$IG_ARTIFACT_CALLS" \
+grep -qx 'proxy=http://127.0.0.1:18080' "$IG_ARTIFACT_CALLS" \
   || fail "Server-local artifact curl did not use the process-scoped adapter"
 grep -q 'server.example.test/artifacts/manifest.json' "$IG_ARTIFACT_CALLS" \
   || fail "Server-local artifact target was not preserved"
 [[ -z "$(find "$WORKDIR" -maxdepth 1 -name 'drlink-management-transport.*' -print -quit)" ]] \
   || fail "management transport credential file was not removed"
 pass "Server-local artifacts use a pinned management-only process adapter"
+
+# The initial Zero-Touch curl path must force the explicit proxy and clear
+# NO_PROXY, including when the allocator hostname appears in that bypass list.
+: >"$IG_ARTIFACT_CALLS"
+frp_allocator_ca_path() { printf '%s\n' "$STUBLIB/server-ca.crt"; }
+DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
+NO_PROXY="server.example.test" no_proxy="server.example.test" \
+  frp_allocator_curl https://server.example.test/enroll || fail "explicit Zero-Touch curl failed"
+grep -qx 'arg=<--proxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl omitted the explicit customer proxy"
+grep -qx 'arg=<http://zt-proxy.example.test:8080>' "$IG_ARTIFACT_CALLS" \
+  || fail "allocator curl selected the wrong customer proxy"
+grep -qx 'arg=<--noproxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not override no_proxy"
+grep -qx 'arg=<>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not clear no_proxy"
+pass "Zero-Touch management curl honors explicit proxy without no_proxy bypass"
 
 echo "INSTALL_GRANT_SHELL_TEST=PASS"
