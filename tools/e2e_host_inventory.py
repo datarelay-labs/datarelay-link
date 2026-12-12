@@ -177,6 +177,9 @@ def verify_frozen(root, receipt):
         raise ValueError('frozen host inventory changed or missing')
 
 
+PROTECTED_ALIAS_RE = re.compile(r'^(frp-e2e-(proxmox.*|linux114|rocky9-rescue|client|aws|windows)|drl-a019-.*)$')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('action',choices=['configured','profiles','profile','agents','linux-agents','report','allows','allows-server','entries','plan','external-source','server-target','coverage','functional-target','mcp-endpoint'])
@@ -197,6 +200,8 @@ def main():
             for h in assigned(data,{'agent','native-agent'}): print(':'.join(h[k] for k in ('profile','ssh_alias','tunnel_user')))
         elif args.action in ('allows','allows-server'):
             roles={'server'} if args.action=='allows-server' else ACTIVE
+            if PROTECTED_ALIAS_RE.match(str(args.value)):
+                raise ValueError('protected host is never a product mutation target: '+str(args.value))
             if not data or any(h['ssh_alias']==args.value for h in assigned(data,roles)): return 0
             raise ValueError('host not assigned for product mutation: '+str(args.value))
         elif args.action=='functional-target':
