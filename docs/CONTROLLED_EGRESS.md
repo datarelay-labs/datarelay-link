@@ -65,7 +65,7 @@ Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. T
 
 Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. See roadmap IE-1/2 and deployment modes; this is planned, not yet supported.
 
-### 2.3 Implemented installation grant surface (IE-1/IE-2)
+### 2.3 Implemented grant API and Agent helper (IE-1/IE-2)
 
 Installation and update downloads reuse the existing Egress engine through a short-lived, scoped grant. There is no second proxy, no package mirror or cache, and no new public port.
 
@@ -80,7 +80,7 @@ Both operations carry the standard management signature, timestamp and nonce, so
 
 A grant is stored in the authoritative Internet Access policy (section 3), not in `egress-control.json`: for each requested repository endpoint the Server creates one run-owned Host object for the observed `/32` source, one exact-FQDN object, and one enabled allow rule (`igrant-<id>-<n>`, tcp, port 80 or 443), plus a `0600` record in `install-grants.json` beside the control database. Rules are enabled last, so a partly built grant never allows traffic, and the policy mode is never changed: a grant is refused unless Internet Access is already in WHITELIST mode. Every other destination, port, protocol and source stays at the engine's default DENY. One holder has at most one active grant, grants expire (default 900 s, maximum 3600 s), and expiry, completion, cancellation or revocation removes the grant's own rules and objects; expired grants are closed by the next signed management request (at most every 15 s) and when a new grant is opened. Existing objects and rules are never modified.
 
-Status: the Server API and the Agent-side helper (`frp_client_install_grant_run`, which opens a grant, runs one command with the endpoint as its process environment and closes the grant) are implemented and tested. The installer and update flows do not call the helper yet; wiring it into the package-manager steps is the planned IE roadmap item in section 2.2 and has not been run on a real restricted network.
+This section describes the grant API and Agent helper only. The Server API and Agent-side helper (`frp_client_install_grant_run`, which opens a grant, runs one command with the endpoint as its process environment and closes the grant) are implemented and tested. The installer and update flows do not call the helper yet; wiring it into the package-manager steps is the planned IE roadmap item in section 2.2 and has not been run on a real restricted network.
 
 The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
 
