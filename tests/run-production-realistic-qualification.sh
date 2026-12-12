@@ -183,13 +183,11 @@ else
         bash "$ROOT/tests/run-real-e2e.sh" | tee "$OUT/macos-retry.log"
       set -uo pipefail
       if [[ -f "$OUT/macos-retry/matrix-row.tsv" ]] && awk -F'\t' 'NR==1{exit !($2=="PASS" && $3=="PASS" && $4=="PASS")}' "$OUT/macos-retry/matrix-row.tsv"; then
-        pq_gate MACOS_REAL_E2E PASS
-        # Rewrite matrix row for summary
-        grep -v $'macos-arm64\t' "$MATRIX_OUT/matrix.tsv" >"$MATRIX_OUT/matrix.tsv.tmp" || true
-        cat "$OUT/macos-retry/matrix-row.tsv" >>"$MATRIX_OUT/matrix.tsv.tmp"
-        mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"
+        # Gate history is sticky: retain the first attempt and record recovery
+        # separately. The authoritative matrix also keeps its original BLOCKED row.
+        pq_gate MACOS_REAL_E2E_RETRY PASS
       else
-        pq_gate MACOS_REAL_E2E FAIL
+        pq_gate MACOS_REAL_E2E_RETRY FAIL
       fi
   fi
   if ! pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
