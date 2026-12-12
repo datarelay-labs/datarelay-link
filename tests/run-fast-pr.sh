@@ -69,9 +69,9 @@ python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
 # exercised on unprivileged CI runners, without mocking product privilege.
 if [[ "$(id -u)" == 0 ]]; then
-  python3 tests/test-zero-touch-entry-approval.py
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/test-zero-touch-entry-approval.py
 else
-  sudo -n "$(command -v python3)" tests/test-zero-touch-entry-approval.py
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -B tests/test-zero-touch-entry-approval.py
 fi
 python3 tests/test-zero-touch-operator-command-bound.py
 python3 tests/test-zero-touch-public-fqdn-trust.py

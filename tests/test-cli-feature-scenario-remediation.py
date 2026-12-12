@@ -1239,6 +1239,10 @@ frpctl_nav_workflow manage_host
                 source.mkdir()
                 (source / "release-manifest.json").write_text("{}")
                 (source / "VERSION").write_text("VERSION=2.4.0\n")
+                bytecode = source / "lib/__pycache__/protected.pyc"
+                bytecode.parent.mkdir(parents=True)
+                bytecode.write_bytes(b"unreadable disposable bytecode")
+                bytecode.chmod(0)
                 for name in (".git", "dist", "e2e-reports"):
                     (source / name).mkdir()
                     leaf = source / name / "excluded"
@@ -1253,8 +1257,19 @@ frpctl_nav_workflow manage_host
                                       text=True, capture_output=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual((dest / "VERSION").read_text(), "VERSION=2.4.0\n")
+                self.assertFalse((dest / "lib/__pycache__").exists())
                 for name in (".git", "dist", "e2e-reports"):
                     self.assertFalse((dest / name).exists())
+
+    def test_installers_disable_bytecode_for_privileged_python_children(self):
+        for name in ("install-server.sh", "install-client.sh"):
+            proc = subprocess.run(
+                ["env", "-u", "PYTHONDONTWRITEBYTECODE", "bash", "-c",
+                 'source "$1"; [[ "$PYTHONDONTWRITEBYTECODE" == 1 ]]',
+                 "installer-env", str(ROOT / name)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, name + ": " + proc.stderr)
 
     def test_remote_service_edit_keeps_disabled_default_until_review(self):
         import drlink_v24_wizard as wizard
