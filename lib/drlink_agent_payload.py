@@ -52,6 +52,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_control_cli.py",
     "drlink_mgmt_sync.py",
     "drlink_agent_proxy.py",
+    "drlink_install_transport.py",
     "drlink_v24.py",
     "drlink_v24_cli.py",
     "drlink_v24_bundle.py",

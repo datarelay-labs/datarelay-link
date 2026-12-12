@@ -6431,6 +6431,7 @@ frp_client_upgrade_validate_staged() {
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_ctl_repl.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_mgmt_sync.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_agent_proxy.py" || return 1
+  python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_install_transport.py" || return 1
   python3 -m py_compile "${staged}/usr/local/bin/frp-support-bundle" || return 1
   rm -rf "${staged}/usr/local/lib/drlink/__pycache__" \
     "${staged}/usr/local/lib/drlink/"*.pyc 2>/dev/null || true

@@ -136,6 +136,7 @@ python3 tests/test-install-grant-api.py
 python3 tests/test-install-grant-client.py
 python3 tests/test-install-grant-relay-socket.py
 python3 tests/test-install-transport.py
+python3 tests/test-agent-payload-helper-closure.py
 ./tests/test-install-grant-shell.sh
 python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-allocator-url.sh
