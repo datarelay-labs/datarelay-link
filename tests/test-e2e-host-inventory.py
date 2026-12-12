@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
@@ -57,6 +58,35 @@ class HostInventoryTest(unittest.TestCase):
             self.assertNotEqual(command('profiles').returncode,0)
             p.unlink()
             self.assertNotEqual(command('profiles').returncode,0)
+
+    def test_report_does_not_disclose_inventory_mapping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'registry.json'; path.write_text(json.dumps(registry())); path.chmod(0o600)
+            env=dict(os.environ,DRLINK_E2E_HOST_INVENTORY=str(path))
+            proc=subprocess.run([sys.executable,'-B',str(ROOT/'tools/e2e_host_inventory.py'),'report'],
+                                env=env,capture_output=True,text=True)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            report=json.loads(proc.stdout)
+            self.assertEqual(report,{'configured':True,'host_count':len(registry()['hosts']),
+                'role_counts':{'agent':len(PROFILES),'management':1,'compatibility-readonly':1,
+                               'reserved':1,'server':1}})
+            for host in registry()['hosts']:
+                self.assertNotIn(host['ssh_alias'],proc.stdout)
+                if host.get('expected_hostname'):
+                    self.assertNotIn(host['expected_hostname'],proc.stdout)
+
+    def test_freeze_is_private_atomic_and_cleans_failed_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/'good'
+            path=inventory.freeze(root,registry())
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            self.assertEqual(json.loads(path.read_text()),registry())
+            failed_root=Path(temp)/'failed'
+            with patch.object(inventory.json,'dump',side_effect=OSError('injected write failure')):
+                with self.assertRaisesRegex(OSError,'injected write failure'):
+                    inventory.freeze(failed_root,registry())
+            self.assertFalse((failed_root/'ledger/host-inventory.json').exists())
+            self.assertEqual(list((failed_root/'ledger').iterdir()),[])
 
     def test_release_helper_cannot_pass_omitted_platforms(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -154,7 +184,7 @@ run_case
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
-        with tempfile.TemporaryDirectory(dir=Path.home()) as temp:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
             root=Path(temp)/'cli'; root.mkdir(mode=0o700)
             cli.initialize(root,text,'a'*40,host_inventory=data)
             rows=cli.read_ledger(root); self.assertEqual(len(rows),116)

@@ -6,6 +6,7 @@ not a grant of authority: select only owner-assigned disposable test fixtures.
 """
 from __future__ import annotations
 import argparse
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import re
 import shlex
 import stat
 import sys
+import tempfile
 
 DEFAULT_PATH = Path.home() / '.config/drlink/e2e-hosts.json'
 ACTIVE = {'server', 'agent', 'native-agent'}
@@ -162,9 +164,28 @@ def freeze(root, data):
     path=Path(root)/'ledger/host-inventory.json'
     if path.parent.is_symlink(): raise ValueError('unsafe ledger directory')
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'w',encoding='utf-8') as f:
-        json.dump(data,f,indent=2,sort_keys=True); f.write('\n')
+    dir_fd=os.open(path.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
+    temp_path=None
+    try:
+        # Serialize competing initializers while retaining the no-overwrite
+        # invariant for an already frozen run inventory.
+        fcntl.flock(dir_fd,fcntl.LOCK_EX)
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(path)
+        fd,name=tempfile.mkstemp(prefix='.'+path.name+'.',suffix='.tmp',dir=path.parent)
+        temp_path=Path(name)
+        os.fchmod(fd,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as f:
+            json.dump(data,f,indent=2,sort_keys=True); f.write('\n')
+            f.flush(); os.fsync(f.fileno())
+        os.replace(temp_path,path)
+        temp_path=None
+        os.fsync(dir_fd)
+    finally:
+        if temp_path is not None:
+            try: temp_path.unlink()
+            except FileNotFoundError: pass
+        os.close(dir_fd)
     return path
 
 
@@ -230,6 +251,12 @@ def main():
             if candidates: print(candidates[0]['ssh_alias'])
         elif args.action=='plan':
             print(json.dumps({'server_candidates':assigned(data,{'server'}), 'independent_agent_lanes':assigned(data,{'agent','native-agent'}), 'protected':[h for h in data['hosts'] if h['role'] in PROTECTED] if data else [], 'shared_server_mutations':'serialize', 'qualification':'not-executed'},indent=2))
+        elif args.action=='report':
+            hosts=data['hosts'] if data else []
+            roles={}
+            for host in hosts: roles[host['role']]=roles.get(host['role'],0)+1
+            print(json.dumps({'configured':data is not None,'host_count':len(hosts),
+                              'role_counts':dict(sorted(roles.items()))},sort_keys=True))
         else: print(json.dumps(data,indent=2,sort_keys=True))
     except (OSError,ValueError,KeyError,TypeError) as exc:
         print('E2E_HOST_INVENTORY_ERROR: '+str(exc),file=sys.stderr); return 2
