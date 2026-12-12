@@ -17,6 +17,7 @@ import drlink_mgmt_sync as mgmt  # noqa: E402
 
 GRANT = {
     "grant_id": "ig_abc123",
+    "session_secret": "one-time-session-secret",
     "expires_at": 1 << 31,
     "lifetime_sec": 900,
     "repositories": ["archive.ubuntu.com:80"],
@@ -50,6 +51,7 @@ class ClientGrantCalls(unittest.TestCase):
             "POST", self.base + "/v1/install-grant",
             {"repositories": ["archive.ubuntu.com:80"]})])
         self.assertEqual(grant["grant_id"], "ig_abc123")
+        self.assertEqual(grant["session_secret"], "one-time-session-secret")
         self.assertEqual(grant["proxy_url"], "http://xyz.example.test:18080")
 
     def test_open_without_repositories_makes_no_request(self):
@@ -72,6 +74,13 @@ class ClientGrantCalls(unittest.TestCase):
                 with self.assertRaises(mgmt.MgmtSyncError):
                     mgmt.open_install_grant_on_server(
                         root="/tmp/none", repositories=["archive.ubuntu.com:80"])
+
+    def test_grant_without_session_credential_fails_closed(self):
+        self.response = dict(GRANT)
+        self.response.pop("session_secret")
+        with self.assertRaises(mgmt.MgmtSyncError):
+            mgmt.open_install_grant_on_server(
+                root="/tmp/none", repositories=["archive.ubuntu.com:80"])
 
     def test_close_posts_grant_id(self):
         self.response = {"grant_id": "ig_abc123", "closed": True}

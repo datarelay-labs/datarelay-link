@@ -895,6 +895,8 @@ def open_install_grant_on_server(
     grant = _request_json("POST", base + "/v1/install-grant", body, root=root)
     if not isinstance(grant, dict):
         raise MgmtSyncError("The Server did not return an installation grant")
+    if not str(grant.get("session_secret") or ""):
+        raise MgmtSyncError("The Server returned no authenticated installation session credential")
     proxy = grant.get("proxy") if isinstance(grant.get("proxy"), dict) else {}
     host = str(proxy.get("host") or "").strip()
     try:
@@ -2391,6 +2393,9 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
         raise MgmtSyncError(str(exc)) from None
     return {
         "grant_id": grant["id"],
+        # One-time relay credential. The grant store persists only its digest;
+        # this response travels over the existing signed management channel.
+        "session_secret": grant["session_secret"],
         "expires_at": int(grant["expires_at"]),
         "lifetime_sec": int(grant["lifetime_sec"]),
         "repositories": list(grant["repositories"]),

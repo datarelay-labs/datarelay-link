@@ -67,6 +67,70 @@ class PolicyCase(unittest.TestCase):
 
 
 class GrantLifecycle(PolicyCase):
+    def test_session_secret_is_hashed_and_bound_to_one_grant_at_shared_nat(self):
+        first = self.open()
+        second = self.open(holder_id="enr-0987654321")
+        self.assertEqual(first["source_ip"], second["source_ip"])
+        self.assertIsNotNone(IG.authenticate_relay(
+            first["id"], first["session_secret"], store_path=self.store, now=NOW))
+        self.assertIsNone(IG.authenticate_relay(
+            first["id"], second["session_secret"], store_path=self.store, now=NOW))
+        self.assertIsNone(IG.authenticate_relay(
+            second["id"], first["session_secret"], store_path=self.store, now=NOW))
+        raw = self.store.read_text(encoding="utf-8")
+        self.assertNotIn(first["session_secret"], raw)
+        self.assertNotIn(second["session_secret"], raw)
+
+    def test_close_expiry_and_revoke_close_registered_relay_sockets(self):
+        class FakeSocket:
+            def __init__(self):
+                self.closed = False
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        for action in ("close", "expire", "revoke"):
+            with self.subTest(action=action):
+                grant = self.open(holder_id="enr-%s" % action, lifetime_sec=60)
+                sock = FakeSocket()
+                self.assertTrue(IG.register_relay_session(
+                    grant["id"], grant["session_secret"], "sess-%s" % action, sock,
+                    store_path=self.store, now=NOW + 1))
+                self.assertTrue(IG.relay_session_active(
+                    grant["id"], "sess-%s" % action, store_path=self.store, now=NOW + 2))
+                if action == "close":
+                    IG.close_grant(grant["id"], plane=self.plane, store_path=self.store,
+                                   now=NOW + 3)
+                elif action == "expire":
+                    IG.purge_expired_grants(plane=self.plane, store_path=self.store,
+                                            now=NOW + 60)
+                else:
+                    IG.revoke_grants_for_holder(
+                        "enrollment", "enr-%s" % action, plane=self.plane,
+                        store_path=self.store, now=NOW + 3)
+                self.assertTrue(sock.closed)
+                self.assertFalse(IG.relay_session_active(
+                    grant["id"], "sess-%s" % action, store_path=self.store,
+                    now=NOW + 61))
+
+    def test_wrong_or_expired_secret_cannot_register_a_relay_socket(self):
+        grant = self.open(lifetime_sec=30)
+
+        class FakeSocket:
+            closed = False
+
+        sock = FakeSocket()
+        self.assertFalse(IG.register_relay_session(
+            grant["id"], "wrong-secret", "wrong", sock, store_path=self.store, now=NOW))
+        self.assertFalse(IG.register_relay_session(
+            grant["id"], grant["session_secret"], "expired", sock,
+            store_path=self.store, now=NOW + 30))
+        self.assertFalse(IG.relay_session_active(
+            grant["id"], "wrong", store_path=self.store, now=NOW))
+
     def test_grant_allows_only_the_granted_repositories_from_the_observed_source(self):
         grant = self.open()
         self.assertTrue(grant["id"])

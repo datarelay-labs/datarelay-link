@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import hmac
 import tempfile
 import threading
 import time
@@ -51,6 +52,12 @@ HOLDER_ID_MAX_LEN = 128
 STATUS_ACTIVE = "active"
 REQUIRED_POLICY_MODE = "whitelist"
 
+# Relay sockets are process-local by design. The durable grant record contains
+# only the credential digest; restart therefore invalidates any in-flight
+# transport along with its worker process.
+_ACTIVE_RELAY_LOCK = threading.RLock()
+_ACTIVE_RELAY_SESSIONS = {}
+
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
                       r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 
@@ -74,6 +81,71 @@ def _now(now) -> int:
 
 def _holder_digest(holder_id: str) -> str:
     return hashlib.sha256(holder_id.encode("utf-8")).hexdigest()
+
+
+def _session_digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _terminate_relay_sessions(grant_id: str) -> None:
+    """Close sockets authenticated to a grant when that grant is withdrawn."""
+    with _ACTIVE_RELAY_LOCK:
+        sessions = _ACTIVE_RELAY_SESSIONS.pop(str(grant_id), {})
+    for sock in sessions.values():
+        try:
+            sock.shutdown(2)
+        except (OSError, AttributeError):
+            pass
+        try:
+            sock.close()
+        except (OSError, AttributeError):
+            pass
+
+
+def authenticate_relay(grant_id, session_secret, *, store_path, now=None) -> Optional[dict]:
+    """Authenticate a grant session without relying on its shared-NAT source IP."""
+    record = active_grant(grant_id, store_path=store_path, now=now)
+    if record is None:
+        return None
+    supplied = str(session_secret or "")
+    expected = str(record.get("session_secret_sha256") or "")
+    if not supplied or not expected or not hmac.compare_digest(_session_digest(supplied), expected):
+        return None
+    return record
+
+
+def register_relay_session(grant_id, session_secret, session_id, sock, *, store_path,
+                           now=None) -> bool:
+    """Attach a live tunnel to its grant; callers recheck before relaying bytes."""
+    if authenticate_relay(grant_id, session_secret, store_path=store_path, now=now) is None:
+        return False
+    ident = str(session_id or "")
+    if not ident:
+        return False
+    with _ACTIVE_RELAY_LOCK:
+        _ACTIVE_RELAY_SESSIONS.setdefault(str(grant_id), {})[ident] = sock
+    # Close a race with close/revoke between credential verification and insert.
+    if authenticate_relay(grant_id, session_secret, store_path=store_path, now=now) is None:
+        unregister_relay_session(grant_id, ident)
+        return False
+    return True
+
+
+def relay_session_active(grant_id, session_id, *, store_path, now=None) -> bool:
+    """Reauthorize a live session so expiry/revocation cuts established tunnels."""
+    with _ACTIVE_RELAY_LOCK:
+        present = str(session_id or "") in _ACTIVE_RELAY_SESSIONS.get(str(grant_id), {})
+    return present and active_grant(grant_id, store_path=store_path, now=now) is not None
+
+
+def unregister_relay_session(grant_id, session_id) -> None:
+    with _ACTIVE_RELAY_LOCK:
+        sessions = _ACTIVE_RELAY_SESSIONS.get(str(grant_id))
+        if sessions is None:
+            return
+        sessions.pop(str(session_id), None)
+        if not sessions:
+            _ACTIVE_RELAY_SESSIONS.pop(str(grant_id), None)
 
 
 def _validate_holder(holder_kind, holder_id) -> tuple[str, str]:
@@ -359,6 +431,7 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
     digest = _holder_digest(ident)
     token = secrets.token_hex(8)
     grant_id = GRANT_ID_PREFIX + token
+    session_secret = secrets.token_urlsafe(32)
     built = _build_policy(plane, token, source, repos, moment + lifetime)
     for old_id, old in list(store["grants"].items()):
         holder = old.get("holder") or {}
@@ -366,9 +439,11 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
                 and holder.get("id_sha256") == digest):
             _drop_policy(plane, old)
             _close_record(old, moment, "replaced")
+            _terminate_relay_sessions(old_id)
     record = {
         "id": grant_id,
         "holder": {"kind": kind, "id_sha256": digest},
+        "session_secret_sha256": _session_digest(session_secret),
         "source_ip": source,
         "repositories": ["%s:%d" % (host, port) for host, port in repos],
         "objects": built["objects"],
@@ -392,6 +467,8 @@ def open_grant(*, holder_kind, holder_id, source_ip, repositories, plane,
         "rules": list(record["rules"]),
         "expires_at": record["expires_at"],
         "lifetime_sec": lifetime,
+        # Returned only once. Never persist or log the clear credential.
+        "session_secret": session_secret,
     }
 
 
@@ -422,6 +499,7 @@ def close_grant(grant_id, *, plane, store_path, now=None, reason="closed") -> bo
     _drop_policy(plane, record)
     _close_record(record, _now(now), reason)
     _write_store(store_path, store)
+    _terminate_relay_sessions(ident)
     return True
 
 
@@ -438,6 +516,8 @@ def purge_expired_grants(*, plane, store_path, now=None) -> list:
             closed.append(grant_id)
     if closed:
         _write_store(store_path, store)
+        for grant_id in closed:
+            _terminate_relay_sessions(grant_id)
     return closed
 
 
@@ -457,6 +537,8 @@ def revoke_grants_for_holder(holder_kind, holder_id, *, plane, store_path, now=N
             revoked.append(grant_id)
     if revoked:
         _write_store(store_path, store)
+        for grant_id in revoked:
+            _terminate_relay_sessions(grant_id)
     return revoked
 
 
