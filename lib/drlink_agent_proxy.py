@@ -17,7 +17,20 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import quote
 
-import drlink_install_transport as _install_transport
+try:
+    import drlink_install_transport as _install_transport
+except ImportError:  # loaded by path without lib/ on sys.path
+    import importlib.util as _importlib_util
+    import sys as _sys
+
+    _TRANSPORT_PATH = Path(__file__).resolve().parent / "drlink_install_transport.py"
+    _spec = _importlib_util.spec_from_file_location("drlink_install_transport", str(_TRANSPORT_PATH))
+    if _spec is None or _spec.loader is None or not _TRANSPORT_PATH.is_file():
+        raise
+    _install_transport = _importlib_util.module_from_spec(_spec)
+    # Register before exec so dataclasses can resolve the module.
+    _sys.modules.setdefault("drlink_install_transport", _install_transport)
+    _spec.loader.exec_module(_install_transport)
 
 STORE_NAME = "agent-proxy.json"
 CANDIDATE_NAME = "agent-proxy.json.candidate"

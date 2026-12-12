@@ -2,11 +2,16 @@
 """AP-1/AP-2: Agent-local customer proxy setting (parse, mask, store, FRP line)."""
 import json
 import os
+import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import drlink_agent_proxy as AP  # noqa: E402
@@ -418,6 +423,50 @@ class RecoverInterrupted(unittest.TestCase):
             AP.candidate_from_url("http://10.0.0.2:8080", root)
             AP.recover_interrupted(root, "set")
             self.assertEqual(AP.load_proxy_beside(root / "frpc.toml").endpoint, "http://10.0.0.1:8080")
+
+
+class ServerInstalledModuleClosure(unittest.TestCase):
+    """Every module the Server installs must import with only the installed set.
+
+    Regression: drlink_agent_proxy imports drlink_install_transport, and the
+    Server allocator imports drlink_mgmt_sync -> drlink_agent_proxy. A Server
+    install list without drlink_install_transport.py broke the allocator on a
+    real in-place upgrade (rolled back).
+    """
+
+    def _server_install_list(self):
+        text = (ROOT / "install-server.sh").read_text(encoding="utf-8")
+        return sorted(set(re.findall(r'"\$BASE_DIR/lib/([A-Za-z0-9_]+\.py)"', text)))
+
+    def _upgrade_lists(self):
+        text = (ROOT / "lib/frp-server-upgrade.sh").read_text(encoding="utf-8")
+        return [set(re.findall(r"^\s+([A-Za-z0-9_]+\.py)$", block, re.M))
+                for block in re.findall(r"=\(\n(.*?)\n\)", text, re.S)]
+
+    def test_transport_shipped_wherever_agent_proxy_is(self):
+        names = self._server_install_list()
+        self.assertIn("drlink_agent_proxy.py", names)
+        self.assertIn("drlink_install_transport.py", names)
+        for block in self._upgrade_lists():
+            if "drlink_agent_proxy.py" in block:
+                self.assertIn("drlink_install_transport.py", block)
+        bundles = (ROOT / "scripts/build-bundles.py").read_text(encoding="utf-8")
+        self.assertIn("'lib/drlink_install_transport.py'", bundles)
+
+    def test_agent_proxy_loads_by_path_without_lib_on_sys_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("drlink_agent_proxy.py", "drlink_install_transport.py"):
+                shutil.copy2(ROOT / "lib" / name, Path(d) / name)
+            code = (
+                "import importlib.util as u, sys; p=sys.argv[1]+'/drlink_agent_proxy.py'; "
+                "s=u.spec_from_file_location('drlink_agent_proxy', p); m=u.module_from_spec(s); "
+                "sys.modules['drlink_agent_proxy']=m; s.loader.exec_module(m); "
+                "print(m.parse_proxy_url('http://10.0.0.1:8080').endpoint)"
+            )
+            run = subprocess.run([sys.executable, "-I", "-B", "-c", code, d],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+            self.assertIn("http://10.0.0.1:8080", run.stdout)
 
 
 if __name__ == "__main__":
