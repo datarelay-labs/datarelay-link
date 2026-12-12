@@ -127,6 +127,7 @@ python3 tests/test-agent-proxy-cli.py
 python3 tests/test-agent-proxy-grammar.py
 ./tests/test-agent-proxy-cli.sh
 ./tests/test-agent-proxy-signals.sh
+python3 tests/test-root-entrypoints-disable-bytecode.py
 ./tests/test-agent-proxy-dispatch.sh
 python3 tests/test-install-grant.py
 ./tests/test-uninstall-install-grant-temps.sh
