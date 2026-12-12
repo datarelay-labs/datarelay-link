@@ -4456,6 +4456,11 @@ def make_handler(allocator):
                             400, {'error': 'request body not supported'}, length)
                         return
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                    if length > 65536:
+                        self._reject_request_body(
+                            413, api_error('request body is too large', 'INVALID_REQUEST'),
+                            length)
+                        return
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:
                         self._reject_request_body(
@@ -4465,11 +4470,6 @@ def make_handler(allocator):
                         )
                         return
                     try:
-                        if length > 65536:
-                            self._reject_request_body(
-                                413, api_error('request body is too large', 'INVALID_REQUEST'),
-                                length)
-                            return
                         raw = self.rfile.read(length) if length else b''
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,

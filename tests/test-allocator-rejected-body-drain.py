@@ -288,7 +288,7 @@ def unit_test_remote_service_delete_rejection():
     original_sync = allocator.MGMT_SYNC
     try:
         for length, plane, expected in (
-                ('3', None, 503), ('65537', object(), 413)):
+                ('3', None, 503), ('65537', None, 413)):
             allocator.MGMT_SYNC = SimpleNamespace()
             handler = handler_type.__new__(handler_type)
             handler.request = FakeRequest()
@@ -299,8 +299,10 @@ def unit_test_remote_service_delete_rejection():
             handler._request_path = lambda: '/v1/remote-services/item'
             sent = []
             handler.send_json = lambda code, data, close=False: sent.append((code, data, close))
-            with patch.object(allocator, '_open_control_plane', return_value=plane):
+            with patch.object(allocator, '_open_control_plane', return_value=plane) as open_plane:
                 handler.do_DELETE()
+            if length == '65537' and open_plane.called:
+                fail('oversized DELETE opened the control plane before rejection')
             if sent != [(expected, sent[0][1] if sent else None, True)]:
                 fail('remote-service DELETE body was not bounded and closed', (length, sent))
             if plane is None and handler.rfile.read() != b'':
@@ -412,6 +414,49 @@ def test_delete_remote_service_control_plane_unavailable_closes_socket():
     pass_('ALLOCATOR_DELETE_CONTROL_PLANE_UNAVAILABLE_CLOSES')
 
 
+def test_oversized_remote_service_delete_rejected_before_opening_plane():
+    """An over-cap DELETE is rejected before any control-plane acquisition."""
+    handler_type = allocator.make_handler(SimpleNamespace(
+        reload_cfg_if_changed=lambda: None, cfg={}))
+    original_sync = allocator.MGMT_SYNC
+    allocator.MGMT_SYNC = SimpleNamespace()
+    server = worker = None
+    client = None
+    try:
+        server = HTTPServer(('127.0.0.1', 0), handler_type)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        client = socket.create_connection(server.server_address, timeout=3)
+        body_len = 65537
+        with patch.object(allocator, '_open_control_plane', side_effect=AssertionError(
+                'oversized DELETE must not open the control plane')):
+            client.sendall(
+                b'DELETE /v1/remote-services/item HTTP/1.1\r\n'
+                b'Host: localhost\r\nContent-Length: 65537\r\n\r\n' + b'x' * body_len +
+                b'GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            response = b''
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        head = response.split(b'\r\n\r\n', 1)[0].lower()
+        if b' 413 ' not in head.split(b'\r\n', 1)[0] or b'connection: close' not in head:
+            fail('oversized remote-service DELETE was not rejected and closed', response[:500])
+        if response.count(b'HTTP/1.1 ') != 1:
+            fail('oversized DELETE body was parsed as another HTTP request', response[:500])
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if worker is not None:
+            worker.join(timeout=2)
+        allocator.MGMT_SYNC = original_sync
+    pass_('ALLOCATOR_OVERSIZED_DELETE_REJECTED_BEFORE_CONTROL_PLANE')
+
+
 def main():
     unit_test_chunked_rejection()
     unit_test_content_length_rejection()
@@ -420,6 +465,7 @@ def main():
     unit_test_get_delete_transfer_encoding_rejection()
     test_delete_remote_service_unavailable_closes_socket()
     test_delete_remote_service_control_plane_unavailable_closes_socket()
+    test_oversized_remote_service_delete_rejected_before_opening_plane()
     with tempfile.TemporaryDirectory() as tmp:
         pki = frp_pki.ensure_pki(str(Path(tmp) / 'pki'), '203.0.113.10')
         port = helpers.free_port()
