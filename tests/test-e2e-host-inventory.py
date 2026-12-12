@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """No live hosts: inventory, contract and protected-host allocation regression."""
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -109,6 +110,16 @@ class HostInventoryTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(),raced_content)
             self.assertEqual(target.stat().st_mode & 0o777,0o600)
             self.assertEqual([p.name for p in target.parent.iterdir()],[target.name])
+
+    def test_freeze_reports_unsupported_hardlinks_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/'no-hardlinks'
+            with patch.object(inventory.os,'link',side_effect=OSError(errno.EPERM,'denied')):
+                with self.assertRaisesRegex(OSError,'no-overwrite inventory freeze requires hardlink support'):
+                    inventory.freeze(root,registry())
+            ledger=root/'ledger'
+            self.assertFalse((ledger/'host-inventory.json').exists())
+            self.assertEqual(list(ledger.iterdir()),[])
 
     def test_release_helper_cannot_pass_omitted_platforms(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -221,7 +232,9 @@ run_case
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
-        with tempfile.TemporaryDirectory(dir=Path.home()) as temp:
+        # The full-user writer rejects /tmp roots, while the sandbox's home is
+        # read-only. Keep this disposable fixture inside the writable repo.
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
             root=Path(temp)/'cli'; root.mkdir(mode=0o700)
             cli.initialize(root,text,'a'*40,host_inventory=data)
             rows=cli.read_ledger(root); self.assertEqual(len(rows),116)

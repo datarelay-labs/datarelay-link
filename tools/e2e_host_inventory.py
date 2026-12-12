@@ -6,6 +6,7 @@ not a grant of authority: select only owner-assigned disposable test fixtures.
 """
 from __future__ import annotations
 import argparse
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -180,7 +181,15 @@ def freeze(root, data):
             f.flush(); os.fsync(f.fileno())
         # A writer that does not honor this directory flock must not be able
         # to win the exists-check race and have its frozen evidence replaced.
-        os.link(temp_path,path)
+        try:
+            os.link(temp_path,path)
+        except OSError as exc:
+            unsupported = {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP}
+            if hasattr(errno, 'ENOTSUP'):
+                unsupported.add(errno.ENOTSUP)
+            if exc.errno in unsupported:
+                raise OSError('no-overwrite inventory freeze requires hardlink support') from exc
+            raise
         temp_path.unlink()
         temp_path=None
         os.fsync(dir_fd)
