@@ -29,13 +29,16 @@ frp_client_proxy_change() {
 }
 
 check_signal() {
-  local signal="$1" expected="$2" pid rc=0 i
+  local signal="$1" expected="$2" double_signal="${3:-0}" pid rc=0 i
   rm -f "$PROXY_SIGNAL_BLOCK" "$WORK/block.pid" "$PROXY_SIGNAL_LOG"
   ( frp_client_proxy_cmd set http://proxy.example.test:3128 ) >"$WORK/$signal.out" 2>&1 &
   pid=$!
   for i in $(seq 1 100); do [[ -e "$PROXY_SIGNAL_BLOCK" ]] && break; sleep 0.05; done
   [[ -e "$PROXY_SIGNAL_BLOCK" ]] || { kill "$pid" 2>/dev/null || true; echo "FAIL $signal did not reach restart" >&2; exit 1; }
   kill -"$signal" "$pid"
+  if [[ "$double_signal" == 1 ]]; then
+    kill -"$signal" "$pid" 2>/dev/null || true
+  fi
   wait "$pid" || rc=$?
   [[ "$rc" == "$expected" ]] || { echo "FAIL $signal exit=$rc expected=$expected" >&2; exit 1; }
   grep -q '^python3 .* recover .*--mode set$' "$PROXY_SIGNAL_LOG" || { echo "FAIL $signal did not restore stored state" >&2; exit 1; }
@@ -43,9 +46,13 @@ check_signal() {
   grep -q '^restart$' "$PROXY_SIGNAL_LOG" || { echo "FAIL $signal did not restart runtime" >&2; exit 1; }
   grep -q '^python3 .* finish ' "$PROXY_SIGNAL_LOG" || { echo "FAIL $signal did not finish transaction" >&2; exit 1; }
   grep -q '^release$' "$PROXY_SIGNAL_LOG" || { echo "FAIL $signal did not release lock" >&2; exit 1; }
+  if [[ "$double_signal" == 1 ]] && [[ "$(grep -c '^python3 .* recover .*--mode set$' "$PROXY_SIGNAL_LOG")" != 1 ]]; then
+    echo "FAIL $signal double delivery started nested recovery" >&2
+    exit 1
+  fi
 }
 
-check_signal INT 130
+check_signal INT 130 1
 check_signal TERM 143
 check_signal HUP 129
 echo PASS_AGENT_PROXY_SIGNAL_RESTORE

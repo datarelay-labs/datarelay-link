@@ -5724,6 +5724,7 @@ frp_client_proxy_abort() {
 }
 
 frp_client_proxy_signal_exit() {
+  trap '' INT TERM HUP
   local status="$1"; shift
   frp_client_proxy_abort "$@"
   trap - INT TERM HUP
