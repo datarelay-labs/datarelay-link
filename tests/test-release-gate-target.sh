@@ -150,19 +150,16 @@ import tempfile
 try:
     import yaml
 except ImportError:
-    yaml = None
+    raise SystemExit("FAIL YAML release/test contract parsing requires PyYAML")
 
 source = Path(sys.argv[1])
-if yaml is None:
-    print("SKIP YAML release/test contract parsing: PyYAML is unavailable")
-else:
-    release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
-    scenarios = yaml.safe_load((source / ".engineering/tests.yaml").read_text())["scenarios"]
-    by_id = {scenario["id"]: scenario for scenario in scenarios}
-    assert release["preflight_required"] is True
-    assert release["preflight_command"] == "python3 scripts/check-pre-release-exhaustive-gates.py --gate all"
-    assert by_id["DRLINK-CLI-FEATURE-SCENARIO-RELEASE"]["triggers"] == ["release"]
-    assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
+release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
+scenarios = yaml.safe_load((source / ".engineering/tests.yaml").read_text())["scenarios"]
+by_id = {scenario["id"]: scenario for scenario in scenarios}
+assert release["preflight_required"] is True
+assert release["preflight_command"] == "python3 scripts/check-pre-release-exhaustive-gates.py --gate all"
+assert by_id["DRLINK-CLI-FEATURE-SCENARIO-RELEASE"]["triggers"] == ["release"]
+assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
 
 def fixture(root):
     (root / "tests/lib").mkdir(parents=True)
@@ -281,20 +278,34 @@ assert all(required <= assignments for assignments in qualified), qualified
 print("PASS RELEASE_QUALIFICATION_BEHAVIOR_AND_STRUCTURE")
 PY
 
-# Retain focused checks for release protections whose entire host scenario is
-# intentionally not run by this hermetic target test.
-assert_contains() { grep -Fq -- "$2" "$ROOT/$1" || fail "$1 lost required protection: $2"; }
-assert_contains tests/run-real-e2e.sh 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-}"'
-assert_contains tests/run-real-e2e.sh 'SSH target resolves to this E2E controller host'
-assert_contains tests/run-production-realistic-qualification.sh 'PHASE=DATA_RELAY_LINK_V2_4_0_FINAL_PRODUCTION_REALISTIC_QUALIFICATION'
-if grep -q 'V2_3_1' "$ROOT/tests/run-production-realistic-qualification.sh"; then fail 'retired V2_3_1 phase label returned'; fi
-assert_contains tests/run-production-realistic-qualification.sh 'UPGRADE_V230_TO_V240 BLOCKED'
-assert_contains tests/run-production-realistic-qualification.sh 'CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED'
-assert_contains tests/run-production-realistic-qualification.sh 'pq_failed_gates'
-assert_contains tests/lib/prod-qual-common.sh 'pq_precheck_hosts()'
-assert_contains tests/run-release-qualification-pass.sh 'PASS1 changed HEAD from'
-assert_contains tests/run-release-qualification-pass.sh 'qualification for $HEAD is already recorded'
-assert_contains tests/run-release-qualification-pass.sh 'mv "$state_tmp" "$STATE"'
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$ROOT" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+def executable(path):
+    return "\n".join(line for line in (root / path).read_text().splitlines()
+                     if not line.lstrip().startswith("#"))
+
+qual = executable("tests/run-production-realistic-qualification.sh")
+qual_common = executable("tests/lib/prod-qual-common.sh")
+run_real = executable("tests/run-real-e2e.sh")
+pass_script = executable("tests/run-release-qualification-pass.sh")
+assert not re.search(r"\bif\s+!\s+pq_precheck_hosts\b", qual), "qualification must not preflight hosts"
+assert re.search(r"^frp_require_release_target\s+\|\|\s+exit 1\s*$", qual, re.M)
+assert 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-}"' in run_real
+assert 'EXPECTED_SERVER_HOST="${FRP_E2E_SERVER_HOSTNAME:-frp-server}"' not in run_real
+assert re.search(r"pq_note .*PHASE=DATA_RELAY_LINK_V2_4_0_", qual)
+assert "V2_3_1" not in qual
+for item in ("UPGRADE_V230_TO_V240 BLOCKED", "CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED", "pq_failed_gates"):
+    assert item in qual, item
+assert "pq_precheck_hosts()" in qual_common
+for item in ("PASS1 changed HEAD from", "qualification for $HEAD is already recorded",
+             'mv "$state_tmp" "$STATE"'):
+    assert item in pass_script, item
+print("PASS RELEASE_QUALIFICATION_EXECUTABLE_STRUCTURE")
+PY
 
 echo "PASS RELEASE_GATE_TARGET"
 echo "RELEASE_GATE_TARGET_TEST=PASS"
