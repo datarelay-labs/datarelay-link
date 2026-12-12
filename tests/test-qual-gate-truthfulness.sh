@@ -5,12 +5,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+# Deterministic fixture; never consume the operator live lab inventory.
+export HOME="$WORKDIR/home"
+mkdir -p "$HOME"
+unset DRLINK_E2E_HOST_INVENTORY
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
 
 GATES="$WORKDIR/gates.env"
 SUMMARY="$WORKDIR/summary.txt"
@@ -149,7 +153,7 @@ print("ok")
 PY
 pass "production reboot gate requires evidence files"
 
-# --- ChatGPT owner/UI evidence must gate destructive qualification ---
+# --- ChatGPT owner/UI evidence affects final qualification, not independent tests ---
 python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
   || fail "ChatGPT owner/UI evidence gate ordering"
 from pathlib import Path
@@ -158,6 +162,9 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 owner = text.index("check-chatgpt-owner-acceptance.py")
 matrix = text.index('pq_note "==== REAL E2E MATRIX ===="')
 assert owner < matrix, (owner, matrix)
+assert "exit 1" not in text[owner:matrix]
+assert "independent functional tests continue" in text[owner:matrix]
+assert "pq_failed_gates" in text
 assert "CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED" in text
 assert '--expected-endpoint "$PUBLIC_MCP_ENDPOINT"' in text
 assert '"public_mcp_endpoint": public_mcp_endpoint' in text
@@ -171,7 +178,7 @@ for gate in (
     assert f"pq_gate {gate} BLOCKED" in text, gate
 print("ok")
 PY
-pass "ChatGPT owner/UI evidence blocks before destructive matrix and records detailed gates"
+pass "missing owner/UI evidence blocks final qualification without stopping independent matrix"
 
 # --- Finding E/F inventory ---
 python3 - "$ROOT" <<'PY' || fail "tcp egress missing from UNIT_NAMES"
@@ -202,10 +209,10 @@ pass "NOT_RUN and BLOCKED stay non-PASS"
 # Mandatory NOT_RUN must count as a final qualification failure.
 : >"$GATES"
 pq_gate LINT_CI NOT_RUN
-fail_count="$(grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$GATES" | wc -l | tr -d ' ')"
+fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
 [[ "$fail_count" -eq 1 ]] || fail "mandatory NOT_RUN did not count as failure"
-grep -q "FAIL|BLOCKED|NOT_RUN" "$ROOT/tests/run-production-realistic-qualification.sh" \
-  || fail "production final gate does not count NOT_RUN"
+grep -Fq 'FAIL_COUNT="$(pq_failed_gates | wc -l' "$ROOT/tests/run-production-realistic-qualification.sh" \
+  || fail "production final gate does not consume mandatory failure helper"
 pass "mandatory NOT_RUN prevents qualification PASS"
 
 # Simulate orchestrator HEAD check semantics
@@ -287,7 +294,8 @@ assert '"A019_DISPOSABLE_TARGET_PRECHECK"' in text
 assert 'approved release target' in text
 assert 'UPGRADE_V230_TO_V240 PASS' in text
 assert 'UPGRADE_V230_TO_V240 BLOCKED' in text
-assert 'clean exact-HEAD A-019 evidence is required' in text
+assert 'BLOCKED A-019 qualification evidence; independent functional tests continue' in text
+assert 'exit 1' not in text[text.index('pq_gate UPGRADE_V230_TO_V240 BLOCKED'):text.index('CHATGPT_OWNER_EVIDENCE=')]
 print("ok")
 PY
 : >"$GATES"

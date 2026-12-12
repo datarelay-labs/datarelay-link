@@ -438,6 +438,8 @@ python3 tests/test-agent-catalog-progress.py
 # Direct bugfix workflow prerequisites: each newly introduced LAB-P0 /
 # Codex-finding regression must run in the full CI suite.
 python3 tests/test-e2e-lab-readiness.py
+python3 tests/test-e2e-host-inventory.py
+python3 tests/test-e2e-scenario-lifecycle.py
 python3 tests/test-e2e-owner-preflight-procedure.py
 # CLI-only E2E source/ledger policy and durable load runner contract.
 # These are deterministic non-live regressions; real CLI/soak runs keep

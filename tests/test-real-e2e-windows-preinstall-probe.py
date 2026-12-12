@@ -101,6 +101,7 @@ class HarnessWiringTests(unittest.TestCase):
         script = "\n".join([
             "set -uo pipefail",
             "SSH_OPTS=()",
+            "OUT_DIR=$(mktemp -d); trap 'rm -rf \"$OUT_DIR\"' EXIT",
             "CONTROLLER_HOST=''; FORBIDDEN_HOST='forbidden'; EXCLUDED_SERVER_HOST=''",
             "ssh() { printf 'DESKTOP-X\\r\\n'; }",
             "note() { :; }",

@@ -388,7 +388,12 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 Platform evidence:
 
 ```text
-Ubuntu 24=
+Ubuntu 22.04=
+Ubuntu 24.04=
+Ubuntu 26.04=
+Debian 12=
+Debian 13=
+Proxmox VE (compatibility, assigned scope)=
 Rocky Linux 8=
 Rocky Linux 9=
 Amazon Linux 2023=

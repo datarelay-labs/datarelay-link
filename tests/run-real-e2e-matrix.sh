@@ -8,13 +8,19 @@ RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${FRP_E2E_MATRIX_OUT:-$ROOT/e2e-reports/matrix-$RUN_ID}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+# Resolve once from the configured owner role before any actual operation.
+frp_resolve_owner_target || exit 2
+# Authorize the orchestrator itself, before any SSH or fleet operation.
+python3 "$ROOT/tools/e2e_host_inventory.py" allows-server "${FRP_E2E_SERVER_ALIAS:-}" || exit 2
 frp_require_release_target || exit 1
 PUBLIC_HOSTNAME="$FRP_E2E_PUBLIC_HOSTNAME"
 SERVER_IP="$FRP_E2E_SERVER_IP"
 SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 SSH_KEY="${FRP_E2E_SSH_KEY:-$HOME/.ssh/frp_e2e_ed25519}"
-TARGETS="${FRP_E2E_MATRIX_TARGETS:-ubuntu-24.04,amazon-linux-2023,rocky-linux-8.10,rocky-linux-9.4,macos-arm64,windows-10}"
+DEFAULT_TARGETS="$(python3 "$ROOT/tools/e2e_host_inventory.py" profiles)" || exit 2
+TARGETS="${FRP_E2E_MATRIX_TARGETS:-$DEFAULT_TARGETS}"
+[[ -n "$TARGETS" ]] || { echo "ERROR: no assigned agent profiles" >&2; exit 2; }
 INCLUDE_FLEET="${FRP_E2E_MATRIX_FLEET:-1}"
 INCLUDE_DNS_IP_FALLBACK="${FRP_E2E_MATRIX_IP_FALLBACK:-1}"
 
@@ -78,7 +84,6 @@ run_profile() {
     FRP_E2E_CLIENT_REBOOT_REPEAT=1 \
     FRP_E2E_SERVER_REBOOT_REPEAT=0 \
     FRP_E2E_BACKUP_REPEAT=1 \
-    FRP_E2E_STOP_ON_FAIL=1 \
     bash "$ROOT/tests/run-real-e2e.sh"
   local rc=$?
   set -uo pipefail
@@ -88,38 +93,36 @@ run_profile() {
     printf '%s\tFAIL\tFAIL\tFAIL\tFAIL\tFAIL\tFAIL\n' "$profile" >>"$TABLE"
   fi
   note "PROFILE_RC_$profile=$rc"
-  if [[ "$rc" -ne 0 ]]; then
-    # macOS/Windows environment flaps: do not treat unreachable mid-run as a product defect
-    # when the platform row never reached install/enroll PASS.
-    row="$out/matrix-row.tsv"
-    if [[ -f "$row" ]] && awk -F'\t' 'NR==1{ins=$2;enr=$3} END{exit !((ins=="SKIP"||ins=="BLOCKED") && (enr=="SKIP"||enr=="BLOCKED"))}' "$row"; then
-      note "PROFILE_ENV_BLOCKER_$profile=YES"
-    else
-      FAILED=$((FAILED + 1))
-    fi
+  # A scoped blocker does not stop independent profiles, but cannot qualify
+  # the aggregate. Never suppress a nonzero exit or a BLOCKED row.
+  if [[ "$rc" -ne 0 ]] || grep -Eq '(^|[[:space:]])(BLOCKED|FAIL)([[:space:]]|$)' "$out/matrix-row.tsv" 2>/dev/null; then
+    FAILED=$((FAILED + 1))
+    note "PROFILE_INCOMPLETE_$profile=YES"
   fi
   return "$rc"
 }
 
-# First supported Linux profile installs/purges server; subsequent share server.
+# Whole-profile adapters still use shared Server backup/restore and fixed
+# object names. Queue them; independent traffic checks below can run in parallel.
 first_linux=1
+native_profiles=()
 for profile in "${PROFILE_LIST[@]}"; do
   profile="$(echo "$profile" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   [[ -n "$profile" ]] || continue
   case "$profile" in
-    macos|macos-arm64|windows|windows-10)
-      run_profile "$profile" 1 1 || true
-      ;;
-    *)
-      if [[ "$first_linux" -eq 1 ]]; then
-        run_profile "$profile" 0 0 || true
-        first_linux=0
-      else
-        # Keep server; do not purge between Linux clients (fleet buildup).
-        run_profile "$profile" 1 1 || true
-      fi
-      ;;
+    macos|macos-arm64|windows|windows-10) native_profiles+=("$profile"); continue ;;
   esac
+  if [[ "$first_linux" -eq 1 ]]; then
+    run_profile "$profile" 0 0 || true
+    if [[ -f "$OUT_ROOT/$profile/matrix-row.tsv" ]] && awk -F '\t' 'NR==1 && $2=="PASS"{ok=1} END{exit !ok}' "$OUT_ROOT/$profile/matrix-row.tsv"; then
+      first_linux=0
+    fi
+  else
+    run_profile "$profile" 1 1 || true
+  fi
+done
+for profile in "${native_profiles[@]}"; do
+  run_profile "$profile" 1 1 || true
 done
 
 # Fleet simultaneous-state checks for profiles that completed enrollment.
@@ -194,10 +197,10 @@ if [[ "$INCLUDE_FLEET" == "1" && "$first_linux" -eq 0 ]]; then
     set +e
     python3 - "$OUT_ROOT" "$PUBLIC_HOSTNAME" "$SSH_KEY" "${fleet_profiles[@]}" <<'PY'
 import subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 out, host, key, *profiles = sys.argv[1:]
-fails = 0
-for profile in profiles:
+def check(profile):
     base = Path(out) / profile
     mid = (base / "client-mid.txt").read_text().strip()
     port = int((base / "ssh-public-port.txt").read_text().strip())
@@ -215,8 +218,10 @@ for profile in profiles:
         except Exception:
             time.sleep(5)
     print(("PASS" if ok else "FAIL"), "dns-ssh", profile, mid[:8], f"{user}@{host}:{port}")
-    if not ok: fails += 1
-raise SystemExit(fails)
+    return not ok
+with ThreadPoolExecutor(max_workers=max(1,min(8,len(profiles)))) as pool:
+    fails=sum(pool.map(check,profiles))
+raise SystemExit(int(fails != 0))
 PY
     fleet_dns_rc=$?
     set -uo pipefail

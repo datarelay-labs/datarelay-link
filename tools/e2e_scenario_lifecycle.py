@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Auditor-side scenario resource coordination; never executes product actions.
+
+A short controller-local lock coordinates cooperating RUN_IDs; it is not a
+lab readiness gate, an external executor lock or a product acceptance receipt.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+import e2e_host_inventory as registry
+
+# Explicit conservative shared-resource classification. A C/P scenario can
+# itself run all its required hosts/actors concurrently; shared Server/global
+# policy, outage, pool and load operations cannot overlap unrelated scenarios.
+ISOLATED = frozenset({
+    'U-001','U-002','U-004','U-005','U-013',
+    'O-001','O-004','O-007','O-008','O-010','O-011','O-012','O-015',
+    'A-002','A-003','S-002','S-006','S-008','S-012','S-014','S-022',
+})
+AI_ONLY = frozenset({'U-007','U-011','O-013','O-014','A-006','C-006','P-011',
+                     'X-001','X-002','X-003','X-004','X-005','X-007','X-008','X-009','X-010'})
+MCP_ONLY = AI_ONLY-{'O-013','O-014'}
+MIXED = frozenset({'U-009','U-013','A-004','A-007','A-009','A-011','A-012','A-016','S-017','S-024','C-015','P-023','P-024'})
+BLOCKED = frozenset({'BLOCKED_ENVIRONMENT','BLOCKED_TOOLING','BLOCKED_PLATFORM_DENIAL','BLOCKED_MANAGEMENT_PATH'})
+TERMINAL = BLOCKED | {'PASS','FAIL','PARTIAL','FAIL_PRECONDITION','MEASURED_NOT_QUALIFIED',
+                     'FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED','NOT_APPLICABLE'}
+CLEAN = {'DONE','NO_OWNED_RESOURCES'}
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+
+def atomic(path, data):
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            os.chmod(tmp,0o600); json.dump(data,f,indent=2); f.write('\n'); f.flush(); os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True); raise
+    os.replace(tmp,path)
+
+def safe_root(root):
+    root=Path(root)
+    if root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o077 or root.stat().st_uid != os.getuid():
+        raise ValueError('owner-private existing run directory required')
+    return root.resolve()
+
+def evidence(root, name):
+    if not name or Path(name).is_absolute() or '..' in Path(name).parts:
+        raise ValueError('relative in-run evidence required')
+    p=safe_root(root)
+    for part in Path(name).parts:
+        p/=part
+        if p.is_symlink(): raise ValueError('symlink evidence prohibited')
+    if not p.is_file() or not p.stat().st_size: raise ValueError('missing or empty receipt: '+name)
+    return {'path':name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
+
+def path(root):
+    return safe_root(root)/'ledger/scenario-lifecycle.json'
+
+def initialize(root, ids, data, mode, criteria=None):
+    if data is None: return None
+    root=safe_root(root)
+    if mode not in ('cli','full'): raise ValueError('unknown mode')
+    rows=registry.assigned(data)
+    func=[r['ssh_alias'] for r in rows if r['role']=='server']
+    agents=[r['ssh_alias'] for r in rows if r['role'] in ('agent','native-agent')]
+    mcp=[r['ssh_alias'] for r in data['hosts'] if r['role']=='mcp-server' or 'mcp-server-candidate' in r.get('test_roles',[]) or 'mcp-server' in r.get('test_roles',[])]
+    plan={}
+    for sid in ids:
+        if mode=='cli' and sid in AI_ONLY: continue
+        ai=mode=='full' and sid in MCP_ONLY
+        mixed=mode=='full' and sid in MIXED
+        candidates=(mcp+agents if ai else func+agents+(mcp if mixed else []))
+        # Discover existing fallback fixtures without granting new mutation rights.
+        special={'A-019':{'prior-stable-server-candidate','prior-stable-target'},
+                 'U-004':{'lan-target'},'S-008':{'lan-target','fault-recovery'},
+                 'P-001':{'external-source','wan-baseline'},'U-006':{'protected-source'},
+                 'U-012':{'protected-source'},'C-005':{'protected-source'}}
+        tags={'native-agent'} | special.get(sid,set())
+        if ai or mixed:tags.add('mcp-server-candidate')
+        role_candidates={tag:sorted(r['ssh_alias'] for r in data['hosts']
+                      if tag in r.get('test_roles',[]) and not r.get('alias_of')
+                      and r['role']!='management') for tag in sorted(tags)}
+        candidates+=list({a for aliases in role_candidates.values() for a in aliases})
+        if not (ai or mixed):candidates=[a for a in candidates if a not in mcp]
+        plan[sid]={'server_lane':'mcp' if ai else 'functional+mcp' if mixed else 'functional',
+                   'candidate_aliases':sorted(set(candidates)),
+                   'role_candidates':role_candidates,
+                   'criteria':sorted(k for k in (criteria or {}) if k.startswith(sid+'.')),
+                   'functional_servers':[] if ai else func,
+                   'mcp_servers':mcp if ai or mixed else [],
+                   'server_access':'shared' if sid in ISOLATED and not mixed else 'exclusive'}
+    state={'version':1,'mode':mode,'plan':plan,'plan_sha256':digest(plan),
+           'inventory_sha256':digest(data),'sessions':{},'history':[],'quarantine':{}}
+    p=path(root)
+    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as f: json.dump(state,f,indent=2);f.write('\n')
+    return p
+
+@contextlib.contextmanager
+def controller_index(register_root=None):
+    directory=Path(os.environ.get('DRLINK_E2E_COORDINATION_DIR') or Path.home()/'.config/drlink/e2e-coordination')
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077 or directory.stat().st_uid!=os.getuid():
+        raise ValueError('unsafe controller coordination directory')
+    fd=os.open(directory/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        p=directory/'runs.json'
+        if p.is_symlink():raise ValueError('unsafe controller run index')
+        index=json.loads(p.read_text()) if p.exists() else {}
+        # Discover the authoritative local ledger even if the process dies
+        # between committing a local claim and updating the index mirror.
+        if register_root is not None and str(register_root) not in index:
+            index[str(register_root)]={'sessions':{},'quarantine':{}}
+            atomic(p,index)
+        yield index
+        atomic(p,index)
+    finally:
+        os.close(fd)
+
+def conflicting_runs(index, root, resources):
+    for other, state in index.items():
+        if other==str(root):continue
+        try:
+            ledger=Path(other)/'ledger/scenario-lifecycle.json'
+            if ledger.is_file() and not ledger.is_symlink():
+                live=json.loads(ledger.read_text())
+                state={k:live[k] for k in ('sessions','quarantine')}
+        except (OSError,ValueError,KeyError,TypeError):
+            # Retain the last known ownership if its run ledger is unavailable.
+            pass
+        for alias in resources:
+            if alias in state.get('quarantine',{}):
+                yield alias,other,'cleanup required'
+        for entry in state.get('sessions',{}).values():
+            for alias in set(resources)&set(entry['resources']):
+                if resources[alias]=='exclusive' or entry['resources'][alias]=='exclusive':
+                    yield alias,other,entry['scenario_id']
+
+@contextlib.contextmanager
+def local_transaction(root,audit=False):
+    root=safe_root(root); p=path(root)
+    fd=os.open(root/'.scenario-lifecycle.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid!=os.getuid():raise ValueError('unsafe lifecycle lock')
+        if p.is_symlink() or not p.is_file() or p.stat().st_mode & 0o077 or p.stat().st_uid!=os.getuid():raise ValueError('unsafe lifecycle file')
+        data=json.loads(p.read_text())
+        frozen=registry.load(root/'ledger/host-inventory.json')
+        if digest(frozen)!=data['inventory_sha256'] or digest(data['plan'])!=data['plan_sha256']:
+            raise ValueError('frozen scenario plan/inventory changed')
+        if audit:
+            for entry in data['history']:
+                for receipt in [entry['cleanup_receipt'],*entry.get('role_receipts',{}).values()]:
+                    if evidence(root,receipt['path'])!=receipt:
+                        raise ValueError('frozen scenario receipt changed: '+entry['scenario_id'])
+        yield data,frozen
+        atomic(p,data)
+    finally:
+        os.close(fd)
+
+@contextlib.contextmanager
+def transaction(root,audit=False):
+    root=safe_root(root)
+    with controller_index(register_root=root) as index:
+        with local_transaction(root,audit=audit) as (data,frozen):
+            yield data,frozen
+            # A durable active claim is published only for active resources.
+            # Closed and clean runs disappear from the index.
+            if data['sessions'] or data['quarantine']:
+                index[str(root)]={'sessions':data['sessions'],'quarantine':data['quarantine']}
+            else:index.pop(str(root),None)
+
+def begin(root,sid,targets,namespace,observe_only=False):
+    if not namespace or not registry.SAFE.fullmatch(namespace):
+        raise ValueError('unique scenario namespace required')
+    root=safe_root(root)
+    with controller_index(register_root=root) as index, local_transaction(root) as (data,frozen):
+        rule=data['plan'].get(sid)
+        if not rule: raise ValueError('scenario not in current profile')
+        if any(x['scenario_id']==sid and x['result'] in {'PASS','FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED','NOT_APPLICABLE'} for x in data['history']):
+            raise ValueError('positive disposition frozen; use new RUN_ID')
+        if sid in data['sessions']:
+            entry=data['sessions'][sid]
+            if entry['namespace']==namespace and set(entry['targets'])==set(targets) and entry.get('observe_only')==bool(observe_only):return entry
+            raise ValueError('scenario already active; resume its existing lease')
+        if any(x['namespace']==namespace for x in data['history']+list(data['sessions'].values())):
+            raise ValueError('namespace already used; resume existing scenario or use fresh state')
+        if not targets or len(set(targets))!=len(targets) or not set(targets)<=set(rule['candidate_aliases']):
+            raise ValueError('targets must be actual canonical assigned candidates')
+        allowed={r['ssh_alias'] for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode']=='full' else set()))}
+        if not set(targets)<=allowed and not observe_only:
+            raise ValueError('candidate is mapped but not authorized for mutation; select explicit current-run assignment')
+        if rule['functional_servers'] and not set(targets)&set(rule['functional_servers']):
+            raise ValueError('select assigned functional Server for scenario resource coordination')
+        if rule['server_lane']=='mcp' and not set(targets)&set(rule['mcp_servers']):
+            raise ValueError('MCP-only scenario requires its assigned MCP Server')
+        resources={a:('shared' if a in rule['functional_servers'] and rule['server_access']=='shared' else 'exclusive') for a in targets}
+        for a in resources:
+            if a in data['quarantine']:raise ValueError('resource requires verified cleanup/recovery: '+a)
+        for active in data['sessions'].values():
+            for a in set(resources)&set(active['resources']):
+                if resources[a]=='exclusive' or active['resources'][a]=='exclusive':
+                    raise ValueError('resource owned by unfinished scenario '+active['scenario_id']+': '+a)
+        conflicts=list(conflicting_runs(index,root,resources))
+        if conflicts:
+            raise ValueError('RESOURCE_BUSY: '+repr(conflicts))
+        entry={'scenario_id':sid,'namespace':namespace,'targets':targets,'resources':resources,'observe_only':bool(observe_only),'started_utc':now()}
+        data['sessions'][sid]=entry
+        index[str(root)]={'sessions':data['sessions'],'quarantine':data['quarantine']}
+        return entry
+
+def available(root,sid):
+    root=safe_root(root)
+    with controller_index() as index, local_transaction(root) as (data,frozen):
+        rule=data['plan'][sid]
+        allowed={r['ssh_alias']:r for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode']=='full' else set()))}
+        free=[]; busy=[]; candidates=[]
+        for alias in rule['candidate_aliases']:
+            if alias not in allowed:
+                candidates.append(alias);continue
+            mode='shared' if alias in rule['functional_servers'] and rule['server_access']=='shared' else 'exclusive'
+            conflict=alias in data['quarantine'] or any(alias in x['resources'] and
+                (mode=='exclusive' or x['resources'][alias]=='exclusive') for x in data['sessions'].values())
+            if conflict or list(conflicting_runs(index,root,{alias:mode})):busy.append(alias)
+            else:free.append(alias)
+        return {'scenario_id':sid,'free':free,'busy_or_cleanup':busy,'mapped_not_assigned':candidates,
+                'disposition':'SELECT_FREE_OR_QUEUE','readiness':'not-probed'}
+
+def require_active(root,sid,targets=None):
+    if not path(root).exists():return None
+    with transaction(root) as (data,_):
+        entry=data['sessions'].get(sid)
+        if not entry:raise ValueError('begin scenario lease before recording actions')
+        if targets and not set(targets)<=set(entry['targets']):raise ValueError('action target outside scenario lease')
+        return entry.copy()
+
+def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None):
+    if result not in TERMINAL:raise ValueError('terminal disposition required')
+    if cleanup not in CLEAN|{'FAILED','BLOCKED_HOST'}:raise ValueError('explicit cleanup disposition required')
+    receipt=evidence(root,cleanup_evidence)
+    if result in {'PASS','FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED','NOT_APPLICABLE'} and cleanup not in CLEAN:
+        raise ValueError('positive verdict requires clean handoff')
+    if cleanup not in CLEAN and result not in BLOCKED|{'FAIL','FAIL_PRECONDITION','PARTIAL'}:
+        raise ValueError('failed cleanup requires non-positive disposition')
+    if result=='PARTIAL' and not reason:
+        raise ValueError('PARTIAL requires demonstrated environment/tool/product dependency')
+    with transaction(root) as (data,_):
+        entry=data['sessions'].get(sid)
+        if not entry:raise ValueError('no active scenario to close')
+        if entry.get('observe_only') and result not in BLOCKED|{'PARTIAL','FAIL','FAIL_PRECONDITION'}:
+            raise ValueError('observation-only lease cannot qualify product completion')
+        if data['mode']=='full':
+            # These are receipts for the separately evaluated personas, not a
+            # replacement for the authoritative Full User acceptance validator.
+            if not role_receipts or set(role_receipts)!={'direct','ai'}:
+                raise ValueError('Full User requires distinct Direct and AI disposition receipts')
+            entry['role_receipts']={k:evidence(root,v) for k,v in role_receipts.items()}
+            if entry['role_receipts']['direct']['path']==entry['role_receipts']['ai']['path']:
+                raise ValueError('distinct persona receipts required')
+            outcomes=[]
+            for k,v in role_receipts.items():
+                report=json.loads((safe_root(root)/v).read_text())
+                if report.get('scenario_id')!=sid or report.get('role')!=k or not report.get('criteria'):
+                    raise ValueError('role receipt must identify scenario, role and actual criteria')
+                expected=set(data['plan'][sid].get('criteria',[]))
+                actual=[c.get('id') for c in report['criteria']]
+                if len(actual)!=len(set(actual)) or (expected and set(actual)!=expected):
+                    raise ValueError('persona receipt missing or duplicates frozen criterion groups')
+                for c in report['criteria']:
+                    status=c.get('result')
+                    if not c.get('id') or status not in TERMINAL-{'PARTIAL'}:
+                        raise ValueError('unfinished or unidentified persona criterion')
+                    if status!='PASS' and not c.get('reason'):
+                        raise ValueError('non-PASS criterion requires reason')
+                    evidence(root,c.get('evidence'))
+                    outcomes.append(status)
+            if any(x in {'FAIL','FAIL_PRECONDITION'} for x in outcomes) and result not in {'FAIL','FAIL_PRECONDITION'}:
+                raise ValueError('observed persona failure cannot be hidden')
+            if result=='PASS' and ('PASS' not in outcomes or any(x not in {'PASS','NOT_APPLICABLE'} for x in outcomes)):
+                raise ValueError('all applicable Direct and AI criteria must pass')
+            if result in BLOCKED and ('PASS' in outcomes or not any(x in BLOCKED for x in outcomes)):
+                raise ValueError('pure BLOCKED requires demonstrated blocked criteria without completed PASS')
+            if result=='PARTIAL' and not ('PASS' in outcomes and any(x in BLOCKED for x in outcomes)):
+                raise ValueError('PARTIAL requires completed and concretely blocked criteria')
+        entry.update(result=result,cleanup=cleanup,cleanup_receipt=receipt,reason=reason,ended_utc=now())
+        data['history'].append(entry)
+        if cleanup not in CLEAN:
+            for a in entry['resources']:data['quarantine'][a]={'scenario_id':sid,'receipt':receipt}
+        if commit_parent is not None:commit_parent()
+        del data['sessions'][sid]
+        return entry
+
+def recover(root,target,receipt):
+    receipt=evidence(root,receipt)
+    with transaction(root) as (data,_):
+        if target not in data['quarantine']:raise ValueError('resource is not quarantined')
+        if any(target in e['resources'] for e in data['sessions'].values()):raise ValueError('active resource')
+        data['quarantine'].pop(target)
+        data.setdefault('recoveries',[]).append({'target':target,'receipt':receipt,'utc':now()})
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action',choices=['begin','status','finish-full','recover','available','audit'])
+    p.add_argument('--run-root',required=True,type=Path)
+    p.add_argument('--scenario-id');p.add_argument('--targets',default='');p.add_argument('--namespace');p.add_argument('--observe-only',action='store_true')
+    p.add_argument('--result');p.add_argument('--cleanup');p.add_argument('--cleanup-evidence')
+    p.add_argument('--reason',default='');p.add_argument('--direct-receipt');p.add_argument('--ai-receipt');p.add_argument('--target')
+    a=p.parse_args()
+    try:
+        if a.action=='begin': out=begin(a.run_root,a.scenario_id,a.targets.split(';') if a.targets else [],a.namespace,a.observe_only)
+        elif a.action=='available':out=available(a.run_root,a.scenario_id)
+        elif a.action=='recover':out=recover(a.run_root,a.target,a.cleanup_evidence)
+        elif a.action=='finish-full':
+            # CLI verdicts must close through the criterion-aware CLI ledger.
+            with transaction(a.run_root) as (data,_):
+                if data['mode']!='full':raise ValueError('use CLI inventory record for CLI closure')
+            out=close(a.run_root,a.scenario_id,a.result,a.cleanup,a.cleanup_evidence,a.reason,
+                      {'direct':a.direct_receipt,'ai':a.ai_receipt})
+        else:
+            with transaction(a.run_root,audit=a.action=='audit') as (data,_):out=data
+        print(json.dumps(out,indent=2))
+    except (ValueError,OSError,KeyError,TypeError) as exc:
+        p.exit(2,'SCENARIO_LIFECYCLE_ERROR: '+str(exc)+'\n')
+    return 0
+if __name__=='__main__':raise SystemExit(main())

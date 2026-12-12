@@ -714,15 +714,16 @@ Final supported upgrade claims are based on actual prior stable releases and exp
 
 ## 26. Multi-host matrix
 
-Final applicable matrix:
+Final applicable matrix (new OS compatibility rows are test targets, not product support claims; record the actual candidate result and scope):
 
 ```text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, assigned scope)
 ```
 
 Record qualification level honestly:
