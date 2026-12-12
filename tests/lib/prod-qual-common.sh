@@ -327,7 +327,9 @@ pq_matrix_platform_gate() {
 
 pq_record_macos_retry() {
   local retry_row="$1"
-  if [[ -f "$retry_row" ]] && awk -F'\t' 'NR==1{exit !($2=="PASS" && $3=="PASS" && $4=="PASS")}' "$retry_row"; then
+  if [[ -s "$retry_row" ]] && awk -F'\t' \
+    'NR==1 { valid=($2=="PASS" && $3=="PASS" && $4=="PASS"); exit } END { if (NR==0) exit 1; exit !valid }' \
+    "$retry_row"; then
     pq_gate MACOS_REAL_E2E_RETRY PASS
   else
     pq_gate MACOS_REAL_E2E_RETRY FAIL

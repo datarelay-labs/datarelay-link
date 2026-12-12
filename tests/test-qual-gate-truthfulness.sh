@@ -187,6 +187,18 @@ print('ok')
 PY
 pass "macOS retry preserves sticky gate and matrix"
 
+# Missing and empty retry receipts cannot be reported as PASS.
+: >"$GATES"
+missing_retry="$WORKDIR/missing-macos-retry-row.tsv"
+empty_retry="$WORKDIR/empty-macos-retry-row.tsv"
+: >"$empty_retry"
+pq_record_macos_retry "$missing_retry"
+grep -qx 'MACOS_REAL_E2E_RETRY=FAIL' "$GATES" || fail "missing retry row was not FAIL"
+: >"$GATES"
+pq_record_macos_retry "$empty_retry"
+grep -qx 'MACOS_REAL_E2E_RETRY=FAIL' "$GATES" || fail "empty retry row was not FAIL"
+pass "macOS retry requires a non-empty receipt"
+
 # Negative control: redirecting a successful retry into the original gate must
 # fail the same ledger assertions because the separate retry receipt disappears.
 mkdir -p "$WORKDIR/overwrite-control/tests/lib" "$WORKDIR/overwrite-control/tools"
