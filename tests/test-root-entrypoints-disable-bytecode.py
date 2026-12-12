@@ -36,8 +36,15 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                    and any((alias.name if isinstance(node, ast.Import) else node.module or "")
                            .startswith(("frp_", "drlink_", "lib.")) for alias in
                            (node.names if isinstance(node, ast.Import) else [None]))]
+        loader_calls = [node.lineno for node in ast.walk(tree)
+                        if isinstance(node, ast.Call)
+                        and ((isinstance(node.func, ast.Attribute)
+                              and node.func.attr in ("spec_from_file_location", "exec_module"))
+                             or (isinstance(node.func, ast.Name)
+                                 and node.func.id == "SourceFileLoader"))]
+        imports.extend(loader_calls)
         if imports:
-            if not assignments or assignments[0] >= min(imports):
+            if not assignments or min(assignments) >= min(imports):
                 raise AssertionError(filename + " imports product lib before bytecode suppression")
 
     def test_every_tools_frp_python_entrypoint_has_early_suppression(self):
@@ -166,7 +173,6 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                 original = (shell_tree / "tools" / name).read_text()
                 self.assertIn("export PYTHONDONTWRITEBYTECODE=1", original)
                 script.write_text(original.replace("export PYTHONDONTWRITEBYTECODE=1\n", "", 1))
-                (shell_tree / "lib").rglob("*.pyc")
                 proc = subprocess.run([part.format(script=str(script)) for part in command],
                                       cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
                 self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
