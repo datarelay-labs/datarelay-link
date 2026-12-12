@@ -232,9 +232,13 @@ run_case
 
     def test_same_registry_frozen_for_both_contracts(self):
         data=inventory.validate(registry()); text=cli.CANONICAL.read_text()
-        # The full-user writer rejects /tmp roots, while the sandbox's home is
-        # read-only. Keep this disposable fixture inside the writable repo.
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        # Full-user evidence requires a durable root, so keep this disposable
+        # fixture under the user's state directory, outside /tmp and the repo.
+        durable = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+        durable.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(durable == ROOT or ROOT in durable.parents)
+        self.assertFalse(durable == Path('/tmp') or Path('/tmp') in durable.parents)
+        with tempfile.TemporaryDirectory(prefix='drlink-inventory-contract-', dir=durable) as temp:
             root=Path(temp)/'cli'; root.mkdir(mode=0o700)
             cli.initialize(root,text,'a'*40,host_inventory=data)
             rows=cli.read_ledger(root); self.assertEqual(len(rows),116)
