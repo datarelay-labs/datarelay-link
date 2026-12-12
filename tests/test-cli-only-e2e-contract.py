@@ -3,6 +3,7 @@
 from __future__ import annotations
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import sys
 
@@ -26,6 +27,13 @@ def load():
 
 
 class CLIE2EContractTest(unittest.TestCase):
+    def test_dev_drproxy_lane_has_no_preflight_reservation_wording(self):
+        text = POLICY.read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"dev-drproxy[^\n]{0,240}reserved until", text, re.IGNORECASE),
+            "dev-drproxy must start from actual scenario actions, without a preflight reservation",
+        )
+
     def test_116_ids_and_exclusion_only_explicit_ai_mcp(self):
         m = load()
         items = m.scopes(CANONICAL.read_text())
