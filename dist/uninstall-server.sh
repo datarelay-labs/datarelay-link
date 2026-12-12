@@ -259,7 +259,7 @@ frp_u_acquire_control_locks() {
     exit 1
   fi
   # Hold canonical fcntl locks (same as backup/restore) without depending on
-  # the util-linux flock CLI, which Amazon Linux containers may omit.
+  # the util-linux flock CLI, which minimal Amazon Linux hosts may omit.
   FRP_UNINSTALL_LOCK_HOLD="$(mktemp "${TMPDIR:-/tmp}/frp-uninstall-hold.XXXXXX")"
   FRP_UNINSTALL_LOCK_STATUS="$(mktemp "${TMPDIR:-/tmp}/frp-uninstall-status.XXXXXX")"
   python3 - "$life_lock" "$ctrl_lock" "$reg_lock" "$timeout" "$FRP_UNINSTALL_LOCK_HOLD" "$FRP_UNINSTALL_LOCK_STATUS" <<'PY' &
@@ -530,7 +530,7 @@ fi
 # Remove managed project files from the canonical server manifest.
 if py="$(frp_u_project_files_py)"; then
   mapfile -t _managed_rels < <(python3 "$py" managed-rels --single443 2>/dev/null || python3 "$py" managed-rels)
-  for rel in "${_managed_rels[@]}"; do
+  for rel in ${_managed_rels[@]+"${_managed_rels[@]}"}; do
     [[ -n "$rel" ]] || continue
     base="$(basename "$rel")"
     if [[ "$CLIENT_PRESENT" == "1" ]] && frp_role_is_shared_lib "$base"; then
@@ -673,6 +673,8 @@ try_rm_file "${var_lib}/access-control.json"
 try_rm_file "${var_lib}/egress-control.json"
 try_rm_file "${var_lib}/service-profiles.json"
 try_rm_file "${var_lib}/service-profiles.json.lock"
+try_rm_file "${var_lib}/install-grants.json"
+try_rm_file "${var_lib}/install-grants.json.lock"
 try_rm_file "${var_lib}/drlink.db"
 try_rm_file "${var_lib}/drlink.db-wal"
 try_rm_file "${var_lib}/drlink.db-shm"
