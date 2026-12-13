@@ -79,6 +79,15 @@ for rel in (
     if rel in (".github/workflows/lint.yml", ".github/workflows/macos-client.yml"):
         # Both workflows retain their explicit manual qualification trigger.
         expected += "  workflow_dispatch:\n"
+    if rel == ".github/workflows/macos-client.yml":
+        # Artifact preparation is an explicit manual-only opt-in; it must
+        # never alter the normal PR, main, or tag qualification paths.
+        expected += """    inputs:
+      native_assets_only:
+        description: 'Build and test native target assets only (not release qualification)'
+        type: boolean
+        default: false
+"""
     if actual.strip() != expected.strip():
         raise SystemExit(f"{rel}: unexpected trigger block:\n{actual}")
 
@@ -158,6 +167,12 @@ if v24_job not in lint or "run: bash tests/run-all.sh" not in lint:
     raise SystemExit("lint.yml missing scoped full functional v2.4 PR gate")
 
 macos = Path(".github/workflows/macos-client.yml").read_text(encoding="utf-8")
+asset_gate = "if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only"
+for marker in ("  portable:\n", "      - name: Verify client port\n", "      - name: Verify pinned FRP binary\n"):
+    if marker not in macos or macos.split(marker, 1)[1].splitlines()[0].strip() != asset_gate:
+        raise SystemExit("native asset-only skip must be limited to explicit manual dispatch: " + marker.strip())
+if macos.count("inputs.native_assets_only") != 3:
+    raise SystemExit("unexpected native asset-only skip scope")
 if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n" not in macos:
     raise SystemExit("macOS Apple Silicon qualification must be gated off ordinary PRs")
 windows = Path(".github/workflows/windows-client.yml").read_text(encoding="utf-8")
