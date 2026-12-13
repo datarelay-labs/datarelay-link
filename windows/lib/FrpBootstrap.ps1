@@ -636,6 +636,24 @@ function New-FrpEntryClaim {
     return (Get-FrpCanonicalJson -Object $payload)
 }
 
+function Get-FrpEntryRejectionMessage {
+    # Operator-facing text for a rejected entry request; $null when the Server
+    # sent no error. Mirrors the Linux/macOS client: only a fixed set of error
+    # classes is shown and Server-provided text is never echoed.
+    param([Parameter(Mandatory)]$Response)
+    if (-not (Test-FrpObjectHasProperty -Object $Response -Name 'error') -or -not $Response.error) { return $null }
+    $cls = ''
+    if (Test-FrpObjectHasProperty -Object $Response -Name 'error_class') { $cls = [string]$Response.error_class }
+    if (@('BOOTSTRAP_TICKET_INVALID', 'BOOTSTRAP_RATE_LIMIT', 'SERVER_MUTATION_FAILED') -cnotcontains $cls) {
+        $cls = 'BOOTSTRAP_REDEEM_FAILED'
+    }
+    $msg = "ERROR: Bootstrap registration rejected ($cls). Check the active one-time command or request a new one."
+    if ($cls -ceq 'BOOTSTRAP_TICKET_INVALID') {
+        $msg += "`nIf this machine was enrolled before, ask the administrator to remove its previous Managed Host on the Server (unset managed-host) and issue a new one-time command."
+    }
+    return $msg
+}
+
 function Invoke-FrpEntryRegistration {
     param([string]$AllocatorUrl,[string]$Locator,[string]$MachineId,
       [string]$Hostname,[string]$PrivatePem,[string]$PublicPem)
@@ -646,6 +664,8 @@ function Invoke-FrpEntryRegistration {
     $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
     $body = New-FrpEntryClaim -Action request -Locator $Locator -MachineId $MachineId -Hostname $Hostname -PrivatePem $PrivatePem -PublicPem $PublicPem
     $data = ConvertFrom-FrpJson -Json (Invoke-FrpHttpsJson -Method POST -Url "$origin/bootstrap/entry/request" -Body $body)
+    $rejection = Get-FrpEntryRejectionMessage -Response $data
+    if ($rejection) { throw $rejection }
     if ($data.error -or $data.fingerprint -cne $fingerprint -or
         $data.status -cne 'approved' -or $data.challenge -cnotmatch '^[0-9a-f]{64}$') {
         throw 'ERROR: invalid registration response'
