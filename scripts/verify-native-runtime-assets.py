@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -51,13 +52,19 @@ def main() -> int:
         print("ERROR: packaged Rust runtime target(s) missing: " + ", ".join(sorted(missing)), file=sys.stderr)
         return 1
     for record_path in records:
+        if record_path.is_symlink() or record_path.parent.is_symlink():
+            raise SystemExit(f"ERROR: symbolic link in native runtime package: {record_path}")
         record = json.loads(record_path.read_text(encoding="utf-8"))
         target_dir = record_path.parent
         target = target_dir.name
+        if (not isinstance(record, dict) or type(record.get("schema")) is not int
+                or record["schema"] != 1 or record.get("rustc") != "1.75.0"):
+            raise SystemExit(f"ERROR: invalid native runtime schema/toolchain: {record_path}")
         if record.get("target") != target:
             raise SystemExit(f"ERROR: target mismatch in {record_path}")
         source_head = record.get("source_head", "")
-        if not source_head or git("cat-file", "-e", f"{source_head}^{{commit}}").returncode != 0:
+        if (not isinstance(source_head, str) or not re.fullmatch(r"[0-9a-f]{40}", source_head)
+                or git("cat-file", "-e", f"{source_head}^{{commit}}").returncode != 0):
             raise SystemExit(f"ERROR: source HEAD is unavailable in {record_path}")
         if git("merge-base", "--is-ancestor", source_head, "HEAD").returncode != 0:
             raise SystemExit(f"ERROR: runtime source HEAD is not an ancestor of repository HEAD: {target}")
@@ -79,11 +86,11 @@ def main() -> int:
         expected_ext = ".dylib" if target.endswith("apple-darwin") else ".so"
         required_names = {"libdrlink_egress" + expected_ext,
                           "libdrlink_mcp_runtime" + expected_ext}
-        if not required_names.issubset(libraries):
+        if not isinstance(libraries, dict) or set(libraries) != required_names:
             raise SystemExit(f"ERROR: native library inventory incomplete: {target}")
         executables = record.get("executables", {})
         expected_executables = {"drlink-egress-worker"} if target.endswith("-linux-gnu") else set()
-        if set(executables) != expected_executables:
+        if not isinstance(executables, dict) or set(executables) != expected_executables:
             raise SystemExit(f"ERROR: native executable inventory mismatch: {target}")
         for name, expected in executables.items():
             asset = target_dir / name
@@ -92,7 +99,7 @@ def main() -> int:
                 raise SystemExit(f"ERROR: native executable checksum or mode mismatch: {asset}")
         for name, expected in libraries.items():
             asset = target_dir / name
-            if not asset.is_file() or digest(asset) != expected:
+            if not asset.is_file() or asset.is_symlink() or digest(asset) != expected:
                 raise SystemExit(f"ERROR: native library checksum mismatch: {asset}")
     mode = "target" if args.target else "all"
     print("NATIVE_RUNTIME_ASSET_PROVENANCE=PASS mode=" + mode + " targets=" + ",".join(sorted(targets)))

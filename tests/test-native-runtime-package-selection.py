@@ -114,6 +114,8 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
         worker.write_bytes(b"worker fixture")
         worker.chmod(0o755)
         record = {
+            "schema": 1,
+            "rustc": "1.75.0",
             "executables": {worker.name: hashlib.sha256(worker.read_bytes()).hexdigest()},
             "target": target,
             "source_head": "a" * 40,
@@ -142,13 +144,18 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
         verifier, fixture, target = self._fresh_target_fixture()
         directory = fixture / "lib/native" / target
         record = directory / "runtime-build.json"
-        doc = json.loads(record.read_text())
-        doc["rustc"] = "1.75.0"
-        record.write_text(json.dumps(doc))
+        # Fixture permissions must not depend on the runner's umask.
+        for parent in (fixture / "lib", directory.parent, directory):
+            parent.chmod(0o755)
+        record.chmod(0o644)
         worker = directory / "drlink-egress-worker"
         with mock.patch("platform.machine", return_value="x86_64"), \
                 mock.patch.object(sys, "platform", "linux"):
             self.assertEqual(packaged_worker(fixture / "lib", expected_uid=os.geteuid()), worker)
+            directory.chmod(0o775)
+            with self.assertRaisesRegex(OSError, "untrusted"):
+                packaged_worker(fixture / "lib", expected_uid=os.geteuid())
+            directory.chmod(0o755)
             worker.chmod(0o777)
             with self.assertRaisesRegex(OSError, "untrusted"):
                 packaged_worker(fixture / "lib", expected_uid=os.geteuid())
@@ -248,6 +255,101 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["verify-native-runtime-assets.py", "--target", target]):
             with self.assertRaisesRegex(SystemExit, "executable checksum"):
                 verifier.main()
+
+    def test_runtime_provenance_rejects_invalid_record_and_library(self):
+        verifier, fixture, target = self._fresh_target_fixture()
+        directory = fixture / "lib/native" / target
+        record = directory / "runtime-build.json"
+        data = json.loads(record.read_text())
+        with mock.patch.object(verifier, "ROOT", fixture), \
+                mock.patch.object(verifier, "git", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                mock.patch.object(sys, "argv", ["verify-native-runtime-assets.py", "--target", target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verifier.main(), 0)
+            for key, value in (("schema", 2), ("rustc", "1.80.0"), ("source_head", "HEAD")):
+                with self.subTest(key=key):
+                    record.write_text(json.dumps(dict(data, **{key: value})))
+                    with self.assertRaises(SystemExit):
+                        verifier.main()
+            record.write_text(json.dumps(data))
+            library = directory / "libdrlink_egress.so"
+            alternate = library.with_name("alternate")
+            library.rename(alternate)
+            library.symlink_to(alternate)
+            with self.assertRaises(SystemExit):
+                verifier.main()
+
+    def _fresh_mcp_fixture(self):
+        verifier = load_runtime("mcp_server_verifier_fixture", "scripts/verify-native-mcp-server-assets.py")
+        temp = tempfile.TemporaryDirectory(prefix="native-mcp-provenance-")
+        self.addCleanup(temp.cleanup)
+        fixture = Path(temp.name)
+        target = "x86_64-unknown-linux-gnu"
+        directory = fixture / "lib/native" / target
+        directory.mkdir(parents=True)
+        for rel in (*verifier.SOURCES, "scripts/build-native-mcp-server.sh"):
+            path = fixture / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(rel)
+        binary = directory / "drlink-mcp-server"
+        binary.write_bytes(b"fixture executable")
+        binary.chmod(0o755)
+        record = directory / "mcp-server-build.json"
+        data = {"schema": 1, "rustc": "1.75.0", "target": target, "source_head": "a"*40,
+                "build_script": verifier.digest(fixture / "scripts/build-native-mcp-server.sh"),
+                "cargo_lock": verifier.digest(fixture / verifier.SOURCES[1]),
+                "sources": {rel: verifier.digest(fixture / rel) for rel in verifier.SOURCES},
+                "binary": verifier.digest(binary)}
+        record.write_text(json.dumps(data))
+        return verifier, fixture, target, record, data, binary
+
+    def test_mcp_provenance_required_by_all_packaging_gates(self):
+        for rel, marker in (
+            ("scripts/build-release-artifacts.sh", "./scripts/build-bundles.sh"),
+            (".github/workflows/release-attest.yml", "./scripts/build-bundles.sh"),
+            ("tests/run-fast-pr.sh", "python3 tests/test-umcp-rust-server.py"),
+        ):
+            with self.subTest(gate=rel):
+                text = (ROOT / rel).read_text()
+                verifier = next((line.strip() for line in text.splitlines()
+                                 if line.strip() in (
+                                     "python3 scripts/verify-native-mcp-server-assets.py",
+                                     "python3 ./scripts/verify-native-mcp-server-assets.py")), None)
+                self.assertIsNotNone(verifier)
+                self.assertLess(text.index(verifier), text.index(marker))
+
+    def test_mcp_provenance_rejects_invalid_record_and_binary(self):
+        verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
+        with mock.patch.object(verifier, "ROOT", fixture), \
+                mock.patch.object(verifier, "git", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                mock.patch.object(sys, "argv", ["verify-native-mcp-server-assets.py", "--target", target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verifier.main(), 0)
+            for key, value in (("schema", 2), ("rustc", "1.80.0"), ("source_head", "HEAD")):
+                with self.subTest(key=key):
+                    record.write_text(json.dumps(dict(data, **{key: value})))
+                    with self.assertRaises(SystemExit):
+                        verifier.main()
+            record.write_text(json.dumps(data))
+            binary.write_bytes(b"tampered executable")
+            with self.assertRaises(SystemExit):
+                verifier.main()
+
+    def test_mcp_provenance_rejects_symlink_and_failed_git_status(self):
+        verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
+        with mock.patch.object(verifier, "ROOT", fixture), \
+                mock.patch.object(sys, "argv", ["verify-native-mcp-server-assets.py", "--target", target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(verifier, "git", side_effect=lambda *args:
+                    subprocess.CompletedProcess([], 1 if args[0] == "status" else 0, "", "")):
+                with self.assertRaises(SystemExit):
+                    verifier.main()
+            other = binary.with_name("alternate")
+            binary.rename(other)
+            binary.symlink_to(other)
+            with mock.patch.object(verifier, "git", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                with self.assertRaises(SystemExit):
+                    verifier.main()
 
     def test_explicit_worker_selection_has_no_fallback(self):
         for rel in ("server/frp-egress-gateway.py", "server/drlink-tcp-egress.py"):
