@@ -96,6 +96,20 @@ class AgentCompletionTests(unittest.TestCase):
         self.assertEqual(summary["result"], "ALLOW")
         self.assertNotIn("content_b64", summary)
 
+    def test_verified_result_wait_does_not_need_unrelated_bridge_lock(self):
+        import concurrent.futures
+        job_id, job = self.claimed_job()
+        payload = {"result":"ALLOW","fixture":"durable-result"}
+        self.assertTrue(self.complete(self.owner, job_id, job, payload).get("ok"))
+        def wait():
+            with self.plane.request_scope():
+                return self.await_output(job_id)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            with self.bridge._lock:
+                pending = pool.submit(wait)
+                self.assertEqual(pending.result(timeout=2), payload)
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+
     def test_corrupt_spool_fails_closed(self):
         job_id, job = self.claimed_job()
         payload = {"result":"ALLOW","fixture":"verified"}

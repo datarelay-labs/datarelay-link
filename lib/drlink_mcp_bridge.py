@@ -676,6 +676,7 @@ class MCPBridge:
         self._agents = {}
         self._agent_stop = threading.Event()
         self._job_results = {}
+        self._job_results_lock = threading.Lock()
         self.listen_host = DEFAULT_LISTEN
         self.listen_port = DEFAULT_PORT
         # Production default is False: Managed Host workers claim jobs themselves.
@@ -1836,12 +1837,12 @@ class MCPBridge:
                 # Clear the signal BEFORE looking, so a completion that commits
                 # between the look and the wait is never missed (AUD-21 step 2, D3).
                 sub.clear()
-                with self._lock:
+                with self._job_results_lock:
                     if job_id in self._job_results:
                         return self._job_results.pop(job_id)
                 job = self.plane.get_ai_job(job_id)
                 if job and job.get("status") == "done":
-                    with self._lock:
+                    with self._job_results_lock:
                         if job_id in self._job_results:
                             return self._job_results.pop(job_id)
                     consumed = self.plane.consume_ai_job_result(job_id)
@@ -1868,7 +1869,7 @@ class MCPBridge:
                     time.sleep(min(0.05, max(0.0, remaining)))
         finally:
             sub.close()
-        with self._lock:
+        with self._job_results_lock:
             if job_id in self._job_results:
                 return self._job_results.pop(job_id)
         job = self.plane.get_ai_job(job_id)
@@ -1891,7 +1892,9 @@ class MCPBridge:
                 payload = execute_local(capability, arguments, patterns=patterns, timeout=timeout)
             except ControlPlaneError as exc:
                 payload = {"result": "DENY", "error": str(exc)}
-            with self._lock:
+            # Preserve the hermetic-only publication/complete critical section.
+            # The cache lock is never held while acquiring the bridge lock.
+            with self._lock, self._job_results_lock:
                 self._job_results[job_id] = payload
                 try:
                     self.plane.complete_ai_job(
