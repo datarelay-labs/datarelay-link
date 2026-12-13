@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest import mock
 
-from mcp_dispatch_fixture import HOST, DispatchFixture
+from mcp_dispatch_fixture import HOST, DispatchFixture, rpc_call
 
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_mcp_runtime import DispatchBudget  # noqa: E402
@@ -104,15 +104,12 @@ class CallBudgetTests(DispatchFixture):
     def test_calls_that_do_not_dispatch_are_not_counted(self):
         self._set_budget(1)
         results, threads = self._fill(1)
-        body = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {"name": "list_hosts", "arguments": {}}}
         with self.plane.request_scope():
-            status, response = self.bridge.handle_rpc(body, {}, self.principal)
+            status, response = rpc_call(self.bridge, self.principal, "list_hosts", {}, req_id=3)
         self.assertEqual(status, 200)
         self.assertNotIn("error", response)
-        body["params"] = {"name": "get_host", "arguments": {"endpoint": HOST}}
         with self.plane.request_scope():
-            status, response = self.bridge.handle_rpc(body, {}, self.principal)
+            status, response = rpc_call(self.bridge, self.principal, "get_host", {"endpoint": HOST}, req_id=3)
         self.assertNotIn("error", response)
         for thread in threads:
             thread.join(timeout=10)

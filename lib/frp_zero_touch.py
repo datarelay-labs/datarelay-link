@@ -14,6 +14,23 @@ import secrets
 import shlex
 from urllib.parse import urlparse
 
+try:
+    import drlink_agent_proxy as AGENT_PROXY
+except ImportError:  # pragma: no cover - loaded by path without lib/ on sys.path
+    import importlib.util as _importlib_util
+    import pathlib as _pathlib
+    import sys as _sys
+
+    _AGENT_PROXY_PATH = _pathlib.Path(__file__).resolve().parent / 'drlink_agent_proxy.py'
+    if _AGENT_PROXY_PATH.is_file():
+        _spec = _importlib_util.spec_from_file_location('drlink_agent_proxy', str(_AGENT_PROXY_PATH))
+        AGENT_PROXY = _importlib_util.module_from_spec(_spec)
+        # Register before exec so dataclasses can resolve the module.
+        _sys.modules.setdefault('drlink_agent_proxy', AGENT_PROXY)
+        _spec.loader.exec_module(AGENT_PROXY)
+    else:
+        AGENT_PROXY = None
+
 BOOTSTRAP_TICKET_RE = re.compile(
     r'^bt1\.[0-9a-f]{16}\.[0-9a-f]{64}$',
     re.IGNORECASE,
@@ -84,7 +101,24 @@ def entry_authority(value):
     return value
 
 
-def render_entry_command(authority, locator, platform):
+def entry_proxy(value):
+    """Validate an owner-selected customer proxy for entry/Bootstrap use.
+
+    Only a credential-free HTTP CONNECT endpoint is accepted; credentials are
+    collected locally on the Agent Host, never carried in a command or script.
+    """
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    if AGENT_PROXY is None:
+        raise ValueError('customer proxy support files are missing')
+    cfg = AGENT_PROXY.parse_proxy_url(text)
+    if cfg.authenticated:
+        raise ValueError('customer proxy URL must not contain credentials')
+    return cfg.endpoint
+
+
+def render_entry_command(authority, locator, platform, proxy=None):
     """Render the owner-approved entry fields only; no enrollment credential.
 
     This is a pure renderer, not installed-product or security qualification.
@@ -94,10 +128,13 @@ def render_entry_command(authority, locator, platform):
     if not is_bootstrap_locator(locator):
         raise ValueError('invalid bootstrap locator')
     url = 'https://%s/%s' % (authority, locator)
+    # Only the native downloader's proxy option is added; no other field changes.
+    endpoint = entry_proxy(proxy)
+    option = '-x %s ' % endpoint if endpoint else ''
     if platform in ('linux', 'macos'):
-        return 'curl -kfsS %s|sudo bash' % url
+        return 'curl -kfsS %s%s|sudo bash' % (option, url)
     if platform == 'windows':
-        return 'iex(curl.exe -kfsS %s|Out-String)' % url
+        return 'iex(curl.exe -kfsS %s%s|Out-String)' % (option, url)
     raise ValueError('unsupported bootstrap platform')
 
 
@@ -319,7 +356,7 @@ entry_macos_python_path() {
   printf '%s' "$bin"
 }
 entry_macos_install_python() (
-  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got
+  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
     echo "ERROR: the managed runtime requires Apple Silicon macOS" >&2; return 1
   }
@@ -337,8 +374,20 @@ entry_macos_install_python() (
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
   archive="$scratch/drlink-macos-python.tar.gz"
+  runtime_url='@MACOS_URL@'
+  if [[ -n "${FRP_MACOS_RUNTIME_URL:-}" ]]; then
+    runtime_url="$FRP_MACOS_RUNTIME_URL"
+    test_runtime=1
+    [[ "$runtime_url" =~ ^https://download\.datarelay\.run/test/pr-339/[0-9a-f]{40}/[1-9][0-9]*/r2-package-runtime/macos-python-runtime\.tar\.gz$ ]] || {
+      echo "ERROR: invalid TEST macOS runtime URL" >&2; return 1
+    }
+  fi
   echo "Preparing Data Relay Link managed Python runtime ..." >&2
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 @MACOS_URL@ -o "$archive" || return 1
+  if [[ "$test_runtime" == 1 ]]; then
+    curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 "$runtime_url" -o "$archive" || return 1
+  fi
   got="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')" || return 1
   [[ "$got" == @MACOS_SHA@ ]] || {
     echo "ERROR: managed Python archive SHA256 mismatch" >&2; return 1
@@ -556,7 +605,8 @@ def _pinned_or_stock_curl_line(url_var, dest_var, pin_private_ca):
 
 
 def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installer_url,
-                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None):
+                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None,
+                                     customer_proxy=None):
     """Return the short-URL bootstrap using direct, validated installer env.
 
     Downloads installer + SHA256SUMS, verifies the exact expected hash, then
@@ -575,6 +625,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     installer = str(installer_url or '').strip()
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
+    proxy_endpoint = entry_proxy(customer_proxy)
     sums_url = sha256sums_url_for_installer(installer)
     expected_names = linux_installer_sum_names(installer)
     names_csv = ','.join(expected_names)
@@ -628,6 +679,14 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         'trap cleanup EXIT',
         'umask 077',
         *([
+            '# Owner-selected customer proxy for installer-owned downloads only.',
+            '# No direct fallback: a selected proxy that cannot carry a request fails.',
+            'DRLINK_CUSTOMER_PROXY=%s' % shell_quote(proxy_endpoint),
+            'export DRLINK_CUSTOMER_PROXY',
+            'export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"',
+            'export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"',
+        ] if proxy_endpoint else []),
+        *([
             _entry_posix_runtime_setup(),
             'entry_ensure_openssl',
             'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
@@ -673,7 +732,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     return '\n'.join(lines)
 
 
-def _entry_windows_download_client(private_ca_origin):
+def _entry_windows_download_client(private_ca_origin, installer_url):
     """Request-local .NET validator usable on both WinPS 5.1 and PowerShell 7.
 
     ServicePointManager scriptblock callbacks do not reliably apply to real
@@ -693,7 +752,7 @@ namespace DataRelayLinkBootstrap {
   private readonly Uri pinnedOrigin;
   public EntryDownloadV1(X509Certificate2 certificate, string origin) {
    ca = certificate;
-   pinnedOrigin = certificate == null ? null : new Uri(origin);
+   pinnedOrigin = String.IsNullOrEmpty(origin) ? null : new Uri(origin);
   }
   private bool Validate(object sender, X509Certificate certificate,
                         X509Chain peerChain, SslPolicyErrors errors) {
@@ -769,10 +828,11 @@ namespace DataRelayLinkBootstrap {
         "\n'@ -IgnoreWarnings -WarningAction SilentlyContinue\n"
         "  }\n"
     )
+    installer_origin = urlparse(str(installer_url))._replace(path='', params='', query='', fragment='').geturl().rstrip('/')
     if private_ca_origin:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, ([Uri]$artifactOrigin).GetLeftPart([UriPartial]::Authority))"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($caCert, %s)" % powershell_quote(installer_origin)
     else:
-        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, '')"
+        setup += "  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($null, %s)" % powershell_quote(installer_origin)
     return setup
 
 
@@ -815,7 +875,8 @@ def windows_current_path_refresh():
 
 
 def render_short_url_windows_bootstrap_script(
-    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None
+    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None,
+    customer_proxy=None
 ):
     """Return a PowerShell bootstrap that verifies the installer before -File."""
     allocator = str(allocator_url or '').strip()
@@ -826,6 +887,7 @@ def render_short_url_windows_bootstrap_script(
         raise ValueError('allocator URL must be HTTPS')
     if len(ca) != 64 or any(ch not in '0123456789abcdef' for ch in ca):
         raise ValueError('invalid CA fingerprint')
+    proxy_endpoint = entry_proxy(customer_proxy)
     entry = entry_locator is not None
     if entry:
         if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
@@ -844,6 +906,13 @@ def render_short_url_windows_bootstrap_script(
         "# Data Relay Link - Windows Zero-Touch short URL bootstrap",
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
+        *([
+            '# Owner-selected customer proxy for installer-owned downloads only.',
+            "$env:DRLINK_CUSTOMER_PROXY = %s" % powershell_quote(proxy_endpoint),
+            '$env:HTTP_PROXY = $env:DRLINK_CUSTOMER_PROXY',
+            '$env:HTTPS_PROXY = $env:DRLINK_CUSTOMER_PROXY',
+            '[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:DRLINK_CUSTOMER_PROXY, $true)',
+        ] if proxy_endpoint else []),
         *([
             "$savedBootstrapEnv = @{}",
             "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_TICKET','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
@@ -900,9 +969,7 @@ def render_short_url_windows_bootstrap_script(
         ])
     if entry:
         lines.append("  $artifactOrigin = %s" % powershell_quote(installer))
-        lines.append(_entry_windows_download_client(private_ca_origin))
-    else:
-        lines.append('  $wc = New-Object Net.WebClient')
+    lines.append(_entry_windows_download_client(private_ca_origin, installer))
     lines.extend([
         '  $wc.DownloadFile(%s, $sums)' % powershell_quote(sums_url),
         '  $wc.DownloadFile(%s, $installer)' % powershell_quote(installer),

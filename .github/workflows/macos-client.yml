@@ -35,11 +35,18 @@ jobs:
           DRLINK_NATIVE_TARGET: ${{ matrix.target }}
           DRLINK_NATIVE_LINKER: cc
           DRLINK_NATIVE_STRIP: strip
+          DRLINK_MCP_SERVER_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
           cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Cargo.toml
           cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
           cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
+          cargo +1.75.0 test --locked --target "${{ matrix.target }}" --manifest-path native/drlink-mcp-server/Cargo.toml
+          cargo +1.75.0 build --release --locked --target "${{ matrix.target }}" --manifest-path native/drlink-mcp-server/Cargo.toml
+          DRLINK_MCP_SERVER_TARGET="${{ matrix.target }}" scripts/build-native-mcp-server.sh
+          python3 scripts/verify-native-mcp-server-assets.py --target "${{ matrix.target }}"
+          DRLINK_MCP_SERVER_BINARY="$PWD/native/drlink-mcp-server/target/${{ matrix.target }}/release/drlink-mcp-server" \
+            python3 tests/test-umcp-rust-server.py
           scripts/build-native-runtime-assets.sh
           python3 scripts/verify-native-runtime-assets.py --target "${{ matrix.target }}"
           python3 tests/test-native-runtime-package-selection.py
@@ -68,6 +75,20 @@ jobs:
           bash tests/test-frpctl-pty-completion.sh
           bash tests/test-frp-compat-gate.sh
           bash scripts/check-public-metadata.sh
+
+  macos-idna-repeat-sync:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Verify repeated hostname synchronization is a no-op on native macOS
+        run: python3 tests/test-remote-service-upsert-no-churn.py
+      - name: Verify Agent upgrade rollback on native macOS filesystem semantics
+        run: /bin/bash tests/test-macos-update-rollback.sh
 
   apple-silicon:
     if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))

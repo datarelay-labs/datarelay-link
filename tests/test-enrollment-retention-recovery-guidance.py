@@ -17,6 +17,29 @@ import frp_enrollment_lifecycle as lifecycle
 
 
 class RetentionRecoveryTests(unittest.TestCase):
+    def test_unreadable_server_config_does_not_report_a_default_retention(self):
+        with tempfile.TemporaryDirectory(prefix="drlink-retention-unreadable-") as tmp:
+            token = Path(tmp) / "etc/frp/server_token"
+            token.parent.mkdir(parents=True)
+            token.write_text("isolated-fixture\n")
+            text, _code, report = doctor.run_doctor(tmp, {}, skip_network=True)
+            policy = next(c for c in report.checks if c["id"] == "enrollment_retention")
+            self.assertIn("unknown", policy["message"])
+            self.assertNotIn("30 days", policy["message"])
+            self.assertIn("enrollment retention policy is unknown", text)
+
+    def test_public_diagnostics_reports_the_configured_non_default_retention(self):
+        with tempfile.TemporaryDirectory(prefix="drlink-retention-display-") as tmp:
+            config = Path(tmp) / "etc/drlink/config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({
+                "public_host": "203.0.113.10", "enrollment_retention_days": 45,
+            }))
+            text, _code, report = doctor.run_doctor(tmp, {}, skip_network=True)
+            check = next(c for c in report.checks if c["id"] == "enrollment_retention")
+            self.assertIn("45 days", check["message"])
+            self.assertIn("45 days", text)
+
     def test_public_diagnostics_invalid_config_is_read_only_and_names_supported_recovery(self):
         with tempfile.TemporaryDirectory(prefix="drlink-retention-guidance-") as tmp:
             root = Path(tmp)
@@ -30,6 +53,9 @@ class RetentionRecoveryTests(unittest.TestCase):
             self.assertEqual(after, before)
             issue = next(c for c in report.checks if c["id"] == "enrollment_retention_config")
             self.assertEqual(issue["status"], doctor.WARN)
+            policy = next(c for c in report.checks if c["id"] == "enrollment_retention")
+            self.assertIn("unknown", policy["message"])
+            self.assertNotIn("30 days", policy["message"])
             self.assertEqual(issue["section"], "state")
             self.assertIn("enrollment_retention_config", text)
             self.assertIn("installer-owned", text)

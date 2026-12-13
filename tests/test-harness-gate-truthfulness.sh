@@ -2,11 +2,15 @@
 # Negative + positive regression for qualification gate truthfulness helpers.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+# Deterministic fixture; never consume the operator live lab inventory.
+export HOME="$WORKDIR/home"
+mkdir -p "$HOME"
+unset DRLINK_E2E_HOST_INVENTORY
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 PROD_QUAL_SUMMARY="$WORKDIR/summary.txt"
 PROD_QUAL_GATES="$WORKDIR/gates.env"
 PROD_QUAL_FAILS=0
@@ -16,19 +20,32 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-# Overwrite semantics: last status wins; no FAIL+PASS dual lines.
+# Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
+# file still holds exactly one line per gate.
 pq_gate DEMO FAIL
 pq_gate DEMO PASS
 count="$(grep -c '^DEMO=' "$PROD_QUAL_GATES" || true)"
 [[ "$count" == "1" ]] || fail "expected single DEMO gate, got $count"
-grep -qx 'DEMO=PASS' "$PROD_QUAL_GATES"
-pass "gate overwrite single line"
+grep -qx 'DEMO=FAIL' "$PROD_QUAL_GATES" || fail "later PASS erased a recorded FAIL"
+grep -qx 'GATE DEMO later PASS ignored; retaining prior FAIL' "$PROD_QUAL_SUMMARY" \
+  || fail "ignored PASS was not recorded in the summary"
+[[ "$PROD_QUAL_FAILS" == "1" ]] || fail "retained FAIL counted twice: $PROD_QUAL_FAILS"
+pass "failed gate stays FAIL after later PASS"
 
-# FAIL increments counter; PASS overwrite does not clear historical PROD_QUAL_FAILS
-# (counter is diagnostic). Final verdict uses gates.env FAIL/BLOCKED lines.
+# Non-failing statuses still overwrite: last status wins, one line.
+pq_gate OVERWRITE NOT_RUN
+pq_gate OVERWRITE PASS
+count="$(grep -c '^OVERWRITE=' "$PROD_QUAL_GATES" || true)"
+[[ "$count" == "1" ]] || fail "expected single OVERWRITE gate, got $count"
+grep -qx 'OVERWRITE=PASS' "$PROD_QUAL_GATES" || fail "NOT_RUN to PASS did not overwrite"
+pass "non-failing gate overwrite single line"
+
+# A new FAIL increments the counter; the final verdict uses gates.env
+# FAIL/BLOCKED lines.
 pq_gate OTHER FAIL
 fail_lines="$(grep -E '=(FAIL|BLOCKED)$' "$PROD_QUAL_GATES" | wc -l | tr -d ' ')"
-[[ "$fail_lines" == "1" ]] || fail "expected 1 fail line"
+[[ "$fail_lines" == "2" ]] || fail "expected 2 fail lines, got $fail_lines"
+[[ "$PROD_QUAL_FAILS" == "2" ]] || fail "expected PROD_QUAL_FAILS=2, got $PROD_QUAL_FAILS"
 pass "fail line count"
 
 # --- Missing gate must not be inferred as PASS ---
@@ -314,30 +331,29 @@ print("ok")
 PY
 pass "A-019 prior-stable/backup/exact-head truthfulness"
 
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "A-019 release evidence binding"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" "$ROOT/scripts/check-release-qualification-evidence.py" <<'PYTEST' || fail "A-019 current-line evidence binding"
 from pathlib import Path
 import sys
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert 'doc.get("provenance_head")' in text
-assert 'doc.get("source_head")' in text
-assert 'release-manifest.json' in text
-assert '"A019_RELEASE_TARGET_PREFLIGHT"' in text
-assert '"A019_SOURCE_PROVENANCE_BINDING"' in text
-assert '"A019_DISPOSABLE_TARGET_PRECHECK"' in text
-print("ok")
-PY
-pass "A-019 qualification evidence binds source/provenance and target safety"
+runner, validator = (Path(p).read_text(encoding="utf-8") for p in sys.argv[1:])
+assert "a019-v230-to-v240.json" not in runner
+assert "--native-upgrade-evidence" in runner
+assert '"candidate_head": head' in validator
+assert '"source_head": source' in validator
+assert '"release_target_qualified"' in validator
+assert '"installed_before_source_head": prior["source_head"]' in validator
+assert 'NATIVE_UPGRADE_BASELINE_HEAD' in validator
+PYTEST
+pass "A-019 current-line evidence binds source and target safety"
 
-python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "A-019 golden ownership"
+python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PYTEST' || fail "A-019 historical harness isolation"
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
 main = text[text.find("\nmain()"):]
 assert "phase_golden_baseline" not in main
-assert "A019_GOLDEN_OWNER=tests/run-v230-to-v240-upgrade-e2e.sh" in main
-print("ok")
-PY
-pass "A-019 golden owned by dedicated harness"
+assert "LEGACY_V230_UPGRADE_SCOPE=NOT_APPLICABLE" in main
+PYTEST
+pass "A-019 historical harness is not part of current qualification"
 
 # --- Docs-free / wrong-ops: every invalid RC asserted ---
 python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "invalid RC asserts incomplete"

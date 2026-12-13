@@ -127,6 +127,12 @@ re-enroll to repair a software update: the first-time installer rejects an
 already enrolled Agent Host, and uninstall removes local identity/configuration.
 The Relay Engine remains a separate `system update engine` operation.
 
+### Mandatory Agent update and repair egress (target)
+
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+
+Existing Agent `system update product` and `system update engine` retain their grammar, source pinning and verification. Use existing Agent identity for a short-lived installation/update Egress grant when dependencies require external downloads, and the Agent-local customer proxy for all DRLink management/artifact/control traffic. Existing Server-local artifact delivery remains authoritative; no new package verification/cache/mirror or direct upstream fallback. Persist proxy selection through upgrade/rollback and service regeneration, with no re-enrollment or endpoint changes; older Agent state defaults to direct. Grant and temporary package-manager settings are cleaned up on success/failure/expiry. Apply the same rule to repair, partial installation recovery and reinstall, including legacy recovery guidance and normal explicit external download overrides. Keep verified local/offline operator-supplied artifacts as a separate no-network recovery path, not a public-download fallback. Preserve rollback and identity, do not silently change trust/endpoint. Server self-update behavior unchanged. Pending IE/AP qualification.
+
 ## 4. Development and pre-release updates
 
 Before an immutable stable tag exists, candidate validation must use an exact immutable SHA or qualified candidate artifact.
@@ -151,6 +157,8 @@ release provenance
 ```
 
 A normal update must not require re-enrollment unless the release explicitly documents an incompatible migration.
+
+The planned [Rust Native Universal MCP migration](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) additionally preserves current AI identities, credentials and revocations, pending approvals, permissions, durable job records, audit and the public MCP issuer/resource, TLS certificates and unrelated Nginx virtual hosts. Verify actual previous-artifact upgrade, restart and rollback on compatible current state; do not restore stale token or policy snapshots over new activity. Remove the obsolete Python public MCP server and selectors only after qualified parity; rollback uses the verified prior artifact, not a parallel live legacy server. Keep required data migrations and unrelated Agent/egress fallback behavior. Drain or explicitly cancel transient Server-local running jobs before service cutover; preserve the existing restart/ownership semantics (old transient job IDs are not portable). Do not replay interrupted commands or report fabricated success; record incomplete output and reconcile durable Managed Host jobs using the existing recovery contract.
 
 ## 6. Control-plane migration
 

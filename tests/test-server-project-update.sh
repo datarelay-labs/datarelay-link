@@ -369,6 +369,9 @@ cat >"$MOCKBIN/curl" <<'EOF'
 set -euo pipefail
 out=""
 url=""
+if [[ -n "${FRP_TEST_CURL_LOG:-}" ]]; then
+  printf '%s\n' "$*" >>"$FRP_TEST_CURL_LOG"
+fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -387,7 +390,9 @@ chmod 0755 "$MOCKBIN/curl"
 REMOTE="$WORKDIR/remote"
 setup_tree "$REMOTE"
 REMOTE_BEFORE="$(state_digest "$REMOTE")"
-env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_SERVER_TEST_ROOT="$REMOTE" \
+CURL_LOG="$WORKDIR/curl-args.log"
+: >"$CURL_LOG"
+env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_TEST_CURL_LOG="$CURL_LOG" FRP_SERVER_TEST_ROOT="$REMOTE" \
   FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \
   FRP_SERVER_PROJECT_SHA256SUMS_URL=https://fixture.invalid/SHA256SUMS \
   FRP_SERVER_PROJECT_UPDATE_URL=https://fixture.invalid/bootstrap-server.sh \
@@ -396,6 +401,15 @@ env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_SERVER_TEST_ROOT="$REMOTE"
 grep -q 'Server project update completed successfully' "$WORKDIR/remote.out" ||
   fail "remote simulated HTTPS update"
 pass "REMOTE_SIMULATED_HTTPS_SHA256"
+
+# Both downloads must refuse non-HTTPS protocols and HTTPS->HTTP redirects: the
+# HTTPS-only URL gate is meaningless if curl -L follows a downgrade redirect.
+[[ "$(wc -l <"$CURL_LOG")" -eq 2 ]] || fail "expected exactly two curl invocations"
+while IFS= read -r curl_line; do
+  [[ "$curl_line" == *"--proto =https"* ]] || fail "curl missing --proto =https: $curl_line"
+  [[ "$curl_line" == *"--proto-redir =https"* ]] || fail "curl missing --proto-redir =https: $curl_line"
+done <"$CURL_LOG"
+pass "CURL_PROTOCOL_PINNED_HTTPS"
 
 # Tamper, HTTP, and missing checksum metadata are rejected before execution.
 printf '\n# tampered\n' >>"$FIX/bootstrap-server.sh"
@@ -995,6 +1009,51 @@ assert_runtime_matches_disk "$OAUTH" drlink-frontend \
 grep -q "PROJECT_VERSION=${PROJECT_VERSION}" "$OAUTH/etc/drlink/version" ||
   fail "version written before runtime convergence"
 pass "PROJECT_UPDATE_MCP_FRONTEND_RUNTIME_CONVERGENCE"
+
+# Operator extensions remain independent of generated nginx configuration.
+EXT="$WORKDIR/external-vhost"
+setup_tree "$EXT"
+cat >"$EXT/etc/drlink/frontend-external-vhosts.json" <<'JSON'
+{"schema_version":1,"vhosts":[{"hostname":"external.example.test","certificate":"/etc/letsencrypt/live/external.example.test/fullchain.pem","private_key":"/etc/letsencrypt/live/external.example.test/privkey.pem","backend_port":18544}]}
+JSON
+chmod 600 "$EXT/etc/drlink/frontend-external-vhosts.json"
+EXT_MANIFEST_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+for attempt in 1 2; do
+  port=18544
+  if [[ "$attempt" == 2 ]]; then
+    # Same source/bundle but changed independent operator intent must converge.
+    port=18545
+    sed -i 's/18544/18545/' "$EXT/etc/drlink/frontend-external-vhosts.json"
+    EXT_MANIFEST_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+    run_local "$EXT" --check >"$WORKDIR/ext-check.out" || fail "external drift check"
+    grep -q 'Update *: available' "$WORKDIR/ext-check.out" || fail "external drift not detected"
+    grep -q 'proxy_pass http://127.0.0.1:18544;' "$EXT/etc/drlink/frontend.conf" || fail "check changed config"
+  fi
+  run_local "$EXT" >"$WORKDIR/ext-$attempt.out" || fail "external vhost update $attempt"
+  grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf" || fail "external vhost lost"
+  grep -q "proxy_pass http://127.0.0.1:$port;" "$EXT/etc/drlink/frontend.conf" || fail "external backend lost"
+  [[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$EXT_MANIFEST_HASH" ]] || fail "operator extension changed"
+done
+EXT_CONF_HASH="$(sha "$EXT/etc/drlink/frontend.conf")"
+# An invalid extension cannot replace the last known good generated config.
+python3 - "$EXT/etc/drlink/frontend-external-vhosts.json" <<'PYTEST'
+import json, sys
+from pathlib import Path
+p=Path(sys.argv[1]); doc=json.loads(p.read_text()); doc['vhosts'][0]['hostname']='server.example'; p.write_text(json.dumps(doc))
+PYTEST
+BAD_EXT_HASH="$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")"
+if run_local "$EXT" >"$WORKDIR/ext-invalid.out" 2>&1; then
+  fail "invalid external extension accepted"
+fi
+[[ "$(sha "$EXT/etc/drlink/frontend.conf")" == "$EXT_CONF_HASH" ]] || fail "last good external config not preserved"
+[[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$BAD_EXT_HASH" ]] || fail "operator intent overwritten"
+# Explicit empty manifest removes the independent extension; no stale block.
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$EXT/etc/drlink/frontend-external-vhosts.json"
+run_local "$EXT" >"$WORKDIR/ext-remove.out" || fail "external vhost removal"
+if grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf"; then
+  fail "removed external vhost remains"
+fi
+pass "PROJECT_UPDATE_EXTERNAL_VHOST_TWO_UPGRADES_AND_INVALID_ROLLBACK"
 
 RB_OAUTH="$WORKDIR/oauth-runtime-rollback"
 setup_tree "$RB_OAUTH"

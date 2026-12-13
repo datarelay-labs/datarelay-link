@@ -99,10 +99,13 @@ try {
     Assert-FrpTrue $m.Success 'found Invoke-FrpClientUpdate'
     Invoke-Expression $m.Value
     function Install-FrpWindowsBinary {
-        param($DownloadUrl, $ExpectedSha256)
-        Set-Content -LiteralPath (Get-FrpFrpcPath) -Value 'NEW_BINARY'
-        return (Get-FrpFrpcPath)
+        param($DownloadUrl, $ExpectedSha256, $StageDirectory)
+        $path=Join-Path $StageDirectory 'frpc.exe'
+        Set-Content -LiteralPath $path -Value 'NEW_BINARY'
+        Restrict-FrpFileAcl -Path $path
+        return $path
     }
+    function Assert-FrpEngineExecutable { param($Path) }
     New-Item -ItemType Directory -Path (Get-FrpBinDir) -Force | Out-Null
     Set-Content -LiteralPath (Get-FrpFrpcPath) -Value 'ORIGINAL_BINARY'
     $DownloadUrl = 'https://example.test/frp.zip'

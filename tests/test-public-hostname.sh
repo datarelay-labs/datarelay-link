@@ -194,6 +194,22 @@ print('set ok')
 PY
 pass 'set server public-hostname behavior'
 
+# An operator-managed HTTPS hostname must not become a DRLink alias.
+EXT="$TREE/etc/drlink/frontend-external-vhosts.json"
+chmod go-w "$TREE" "$TREE/etc" "$TREE/etc/drlink"
+printf '%s\n' '{"schema_version":1,"vhosts":[{"hostname":"external.example.test","certificate":"/etc/external/cert.pem","private_key":"/etc/external/key.pem","backend_port":18544}]}' >"$EXT"
+chmod 600 "$EXT"
+BEFORE_EXT_CONFLICT="$(sha256sum "$TREE/etc/drlink/config.json")"
+for role in hostname bootstrap-hostname; do
+  if "$ROOT/tools/frp-server-set" "$role" external.example.test >"$TMP/external-conflict.out" 2>&1; then
+    fail "accepted external vhost as $role"
+  fi
+  grep -q 'external vhost hostname' "$TMP/external-conflict.out" || fail "missing external conflict diagnostic"
+  [[ "$(sha256sum "$TREE/etc/drlink/config.json")" == "$BEFORE_EXT_CONFLICT" ]] || fail "conflict changed server config"
+done
+rm "$EXT"
+pass 'external vhost alias conflict rejected before config write'
+
 # Invalid hostnames rejected
 for bad in 'https://x.com' 'x.com:443' 'x.com/path' 'user@x.com' 'foo;bar' '203.0.113.10'; do
   if "$ROOT/tools/frp-server-set" hostname "$bad" >/dev/null 2>&1; then

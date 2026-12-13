@@ -72,6 +72,19 @@ class AgentCompletionDeliveryTests(unittest.TestCase):
             self._wrapped_error(network_error)
         ))
 
+    def test_missing_management_sync_module_is_not_assumed_transient(self):
+        original_import = __import__
+
+        def without_management_sync(name, *args, **kwargs):
+            if name == "drlink_mgmt_sync":
+                raise ImportError("injected missing optional classifier dependency")
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=without_management_sync):
+            self.assertFalse(self.worker._transient_completion_failure(
+                ControlPlaneError("completion could not be classified")
+            ))
+
     @staticmethod
     def _wrapped_error(f):
         try:

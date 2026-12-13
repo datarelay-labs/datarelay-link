@@ -223,7 +223,7 @@ def main() -> int:
 
     catalog = load_mod("frp_cli_catalog", "lib/frp_cli_catalog.py")
     grammar = load_mod("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
-    for role in ("server", "client", "both"):
+    for role in ("server", "client"):
         for label, text in (
             ("root_help:%s" % role, catalog.root_help(role)),
             ("concise_root:%s" % role, catalog.concise_root(role)),

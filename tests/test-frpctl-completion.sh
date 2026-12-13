@@ -84,11 +84,11 @@ has_line() {
 
 CLIENT="$WORKDIR/client"
 SERVER="$WORKDIR/server"
-BOTH="$WORKDIR/both"
+CONFLICT="$WORKDIR/conflict"
 write_client_tree "$CLIENT"
 write_server_tree "$SERVER"
-write_client_tree "$BOTH"
-write_server_tree "$BOTH"
+write_client_tree "$CONFLICT"
+write_server_tree "$CONFLICT"
 
 # --- Single match
 export FRP_CTL_TEST_ROOT="$SERVER"
@@ -172,17 +172,14 @@ if echo "$all_server" | has_line egress; then fail "server offered egress root";
 pass "FRPCTL_TAB_SERVER_ROLE_COMMANDS"
 pass "FRPCTL_TAB_CLIENT_COMMAND_NOT_ON_SERVER"
 
-# --- Dual-role union
-export FRP_CTL_TEST_ROOT="$BOTH"
-all_both="$(cands "")"
-echo "$all_both" | has_line show || fail "dual missing show"
-echo "$all_both" | has_line set || fail "dual missing set"
-echo "$all_both" | has_line system || fail "dual missing system"
-! echo "$all_both" | has_line doctor || fail "dual leaked doctor"
-! echo "$all_both" | has_line create || fail "dual leaked create"
-if echo "$all_both" | has_line client-status; then fail "legacy client-status in tab"; fi
-if echo "$all_both" | has_line enrollment; then fail "dual offered enrollment root"; fi
-pass "FRPCTL_TAB_DUAL_ROLE_COMMANDS"
+# --- Conflicting installed roles are not a combined completion scope.
+export FRP_CTL_TEST_ROOT="$CONFLICT"
+all_conflict="$(cands "")"
+! echo "$all_conflict" | has_line set || fail "conflicting roles exposed Server/Agent set commands"
+! echo "$all_conflict" | has_line unset || fail "conflicting roles exposed Server/Agent unset commands"
+! echo "$all_conflict" | has_line enrollment || fail "conflicting roles exposed Server enrollment"
+! echo "$all_conflict" | has_line remote-service || fail "conflicting roles exposed Agent Remote Services"
+pass "FRPCTL_TAB_CONFLICT_ROLE_NO_COMMANDS"
 
 # --- doctor / create flags must NOT be publicly completed
 export FRP_CTL_TEST_ROOT="$CLIENT"

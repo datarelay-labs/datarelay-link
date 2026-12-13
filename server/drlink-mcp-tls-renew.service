@@ -5,6 +5,7 @@ After=network-online.target drlink-frontend.service
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
 Type=oneshot
 # Renew when due; failures retain the current valid certificate.
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_mcp_tls_renew.py

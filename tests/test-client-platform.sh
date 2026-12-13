@@ -15,6 +15,16 @@ export FRP_CLIENT_SOURCED=1
 . "$ROOT/install-client.sh"
 eval "$(declare -f frp_python_module_importable | sed '1s/frp_python_module_importable/frp_python_module_importable_real/')"
 
+# Package-manager unit fixtures must not request a live management grant.
+# Keep the production call shape and assert its server-selected scope marker.
+frp_client_install_grant_run() {
+  [[ "${1:-}" == "__SERVER_DEFAULTS__" ]] || fail "unexpected install repository scope"
+  shift
+  [[ "${1:-}" == "--" ]] || fail "install grant command separator missing"
+  shift
+  "$@"
+}
+
 FIXTURES="$ROOT/tests/fixtures/os-release"
 
 make_cmd() {
@@ -350,6 +360,8 @@ reset_pm_isolation
 [[ "$(frp_package_for_command python3 apt)" == python3 ]] || fail "python3 package"
 [[ "$(frp_package_for_command sha256sum apt)" == coreutils ]] || fail "sha256sum -> coreutils"
 [[ "$(frp_package_for_command timeout dnf)" == coreutils ]] || fail "timeout -> coreutils"
+[[ "$(frp_package_for_command flock apt)" == util-linux ]] || fail "flock apt -> util-linux"
+[[ "$(frp_package_for_command flock dnf)" == util-linux ]] || fail "flock dnf -> util-linux"
 [[ "$(frp_package_for_command ss apt)" == iproute2 ]] || fail "ss apt -> iproute2"
 [[ "$(frp_package_for_command ss dnf)" == iproute ]] || fail "ss dnf -> iproute"
 [[ "$(frp_package_for_command ip yum)" == iproute ]] || fail "ip yum -> iproute"
@@ -578,7 +590,7 @@ frp_prefer_newer_python || fail "clean EL8 frp_prefer_newer_python"
 frp_invoke python3 -c 'import yaml' || fail "active python3 after prefer_newer_python cannot import yaml"
 pass "clean EL8 python39 yaml abi"
 
-# Amazon Linux 2 is container/CI portability only, not a ConfigurationBundle
+# Amazon Linux 2 is a package-manager portability check only, not a ConfigurationBundle
 # target. Required YAML is not collected for client or server. Optional
 # server ACME packages may still be attempted.
 reset_pm_isolation
@@ -744,6 +756,19 @@ pass "deps: optional AUTO_ACME soft-fail"
 
 # Host isolation: tests must not have invoked real apt-get/dnf/yum via the helpers
 # with an unset FRP_TEST_PM_PATH during install. Detection-only tests always set it.
+fallback_marker="$WORKDIR/direct-package-manager-was-run"
+printf '#!/bin/sh\ntouch %s\n' "$fallback_marker" >"$WORKDIR/direct-package-manager"
+chmod +x "$WORKDIR/direct-package-manager"
+unset -f frp_client_install_grant_run
+if FRP_DEPENDENCY_ROLE=client frp_install_package_manager_command "$WORKDIR/direct-package-manager" >/dev/null 2>&1; then
+  fail "package install proceeded without the grant wrapper"
+fi
+[[ ! -e "$fallback_marker" ]] || fail "package install fell back to a direct command"
+pass "missing install grant transport refuses package-manager fallback"
+FRP_DEPENDENCY_ROLE=server frp_install_package_manager_command "$WORKDIR/direct-package-manager"
+[[ -e "$fallback_marker" ]] || fail "server package install behavior changed"
+rm -f "$fallback_marker"
+pass "server package-manager install path remains unchanged"
 pass "host package manager not used"
 
 echo

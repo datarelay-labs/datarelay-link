@@ -358,7 +358,10 @@ exit $rc
             proc=subprocess.Popen(["pwsh","-NoProfile","-NonInteractive","-Command",ps],cwd=ROOT,
                                   env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log)
             try:
-                proc.wait(timeout=40)
+                # pwsh startup plus module load and the real allocator round
+                # trip takes about 60 s on the dev host; origin/main already
+                # timed out at 40 s there. This bound only catches a hang.
+                proc.wait(timeout=240)
                 log.seek(0); output=log.read()
                 self.assertNotIn("Waiting for the Server operator", output)
                 self.assertEqual(proc.returncode,0,output)

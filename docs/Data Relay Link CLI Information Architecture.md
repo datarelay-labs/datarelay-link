@@ -3,15 +3,17 @@
 > **Document role:** Derived CLI UX / navigation specification
 > **Status:** v2.4 active
 > **Primary CLI:** `drlink`
-> **Authoritative CLI/AI SSOT:** `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Authoritative CLI SSOT:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Authority
 
-This document is derived from the v2.4 CLI/AI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.
+This document is derived from the v2.4 CLI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.
 
 **Snapshot warning:** older external/project/chat copies with the same or similar title are not authoritative. Pre-v2.4 copies using the retired Clients/Services root model or retired direct-command families must not be used for current behavior.
 
 The previous intermediate model based on `Clients / Objects / Published Services / Service Presets / ordered ALLOW-DENY rulebases / AI Principals` is superseded and is not the v2.4 public CLI contract.
+
+The planned [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) retains the same MCP Server Settings, AI Identity and AI Access navigation. ChatGPT Web, Claude Web, Claude Code and Codex are the only target clients; use one common connection workflow rather than separate client-specific menu trees. Automation authentication remains separately scoped. This does not change the current CLI grammar or assert installed client support.
 
 ## 2. Core mental model
 
@@ -195,6 +197,10 @@ The root and `show status` must identify the role as `Agent Host`.
 Diagnostics, support-bundle human output, menus, help, and errors use the same
 `Agent Host` label. `show agent` is a required read-only Agent Host command.
 
+### Planned minimal proxy UX (2026-12-11)
+
+Existing Enrollment guided menu: optional customer Proxy (default No), URL if Yes; generated command adds downloader proxy option only for selected Agent. Existing deployment mode is read, not changed. Agent Host only: `set proxy <URL>`, `show proxy`, `unset proxy`; use existing verbs, completion, guided authentication, status/diagnostics and lifecycle paths. Mask credentials. No new Server-wide Proxy menu, Internet Access policy wizard, download management menu, or additional proxy product. Preserve default Zero-Touch form. This is a pending roadmap contract; update actual command catalog/help/menu/test oracles only with implementing source.
+
 ## 7. Canonical terminology
 
 | Term | Meaning |
@@ -241,6 +247,13 @@ name absent  → Create Wizard
 name exists  → Edit Wizard
 ```
 
+On an Agent Host, `set remote-service <NAME>` follows the same rule: a new
+name creates a Remote Service and an existing name opens its edit Wizard.
+The destination must be `this-host` or a registered Network Object / supported
+Managed Host name from the synchronized Server catalog. A literal IP or FQDN
+must first be registered as a Server-owned Network Object and synchronized to
+the Agent; the Agent never creates that object implicitly.
+
 Wizard rules:
 
 - invalid input stays on the current step;
@@ -251,7 +264,7 @@ Wizard rules:
 - Cancel produces `No changes were applied.`;
 - no inline draft may survive parent-Wizard cancellation.
 
-Human Wizard, AI one-shot CLI, and ConfigurationBundle converge on the same Change Plan semantics.
+Guided CLI workflows and ConfigurationBundle converge on the same Change Plan semantics.
 
 ## 9. Access Policy UX
 
@@ -355,7 +368,7 @@ Automation / Custom AI uses OAuth Client Credentials verification.
 
 A display name alone is never trusted identity. AI Access authorization is separate from authentication.
 
-## 13. AI one-shot UX
+## 13. Complete command UX
 
 One resource is one complete command.
 
@@ -417,7 +430,7 @@ BUNDLE_ATOMICITY=CURRENT_CLI_CONTEXT
 Regression tests must protect:
 
 - role-aware Server/Agent roots;
-- canonical nouns and help/menu discovery: `mcp-server` / `MCP Server Settings`, `ai-identity`, and `ai-access` must agree with the CLI/AI Master. No obsolete setup terms in current docs or discovery, no duplicate guided TLS/identity paths, and retired commands must point to the canonical workflow. Preserve authentication and authorization behavior.
+- canonical nouns and help/menu discovery: `mcp-server` / `MCP Server Settings`, `ai-identity`, and `ai-access` must agree with the CLI Master. No obsolete setup terms in current docs or discovery, no duplicate guided TLS/identity paths, and retired commands must point to the canonical workflow. Preserve authentication and authorization behavior.
 - Guided Create/Edit and Cancel atomicity;
 - plane-specific policy semantics: Remote BLACKLIST/WHITELIST; Internet/AI WHITELIST-only;
 - policy disable/enable/reset;

@@ -14,31 +14,171 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_runtime_policy.py
   drlink_control_db.py
   drlink_control_plane.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_rule_expiry.py
+  drlink_expiry_relay.py
   drlink_mgmt_sync.py
+  drlink_agent_proxy.py
+  drlink_install_transport.py
+  drlink_install_grant.py
+  drlink_v24.py
   drlink_upgrade_reconcile.py
   drlink_qualified_artifacts.py
+  drlink_agent_lifecycle.py
+  drlink_agent_jobs.py
+  drlink_ai_agent.py
+  drlink_configuration_bundle.py
+  drlink_db_watch.py
+  drlink_frpc_supervisor.py
+  drlink_mcp_full_control.py
+  drlink_mcp_runtime.py
+  drlink_mcp_tls.py
+  drlink_v24_bundle.py
+  drlink_v24_runtime.py
+  frp_access_control.py
+  frp_bounded_server.py
+  frp_control_locks.py
+  frp_doctor.py
+  frp_egress_control.py
+  frp_frontend.py
+  frp_infrastructure_ports.py
+  frp_public_suffix.py
+  frp_server_config.py
+  frp_version_identity.py
+  frp_hostname.py
 )
-# Long-running drlink-mcp-bridge import closure. A project update must restart
-# the bridge when any of these files change; the process keeps them in memory.
-# Launcher server/drlink-mcp-bridge.py loads lib/drlink_mcp_bridge.py, which
-# imports drlink_ai_agent, drlink_control_db, drlink_control_plane,
-# frp_client_registry, and drlink_v24. OAuth/MCP request paths in those modules
-# also import drlink_mcp_tls, frp_server_config, drlink_mgmt_sync, and
-# drlink_upgrade_reconcile.
+# Long-running Access plugin import closure (server/frp-access-plugin.py loads
+# its helpers by path, and they import each other, including lazily). The
+# process keeps every imported module in memory, so any change restarts it.
+FRP_ACCESS_RUNTIME_HELPERS=(
+  drlink_agent_lifecycle.py
+  drlink_agent_jobs.py
+  drlink_ai_agent.py
+  drlink_configuration_bundle.py
+  drlink_control_db.py
+  drlink_control_plane.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_db_watch.py
+  drlink_expiry_relay.py
+  drlink_frpc_supervisor.py
+  drlink_mcp_full_control.py
+  drlink_mcp_runtime.py
+  drlink_mcp_tls.py
+  drlink_mgmt_sync.py
+  drlink_rule_expiry.py
+  drlink_runtime_policy.py
+  drlink_upgrade_reconcile.py
+  drlink_v24.py
+  drlink_v24_bundle.py
+  drlink_v24_runtime.py
+  frp_access_control.py
+  frp_bounded_server.py
+  frp_client_registry.py
+  frp_control_locks.py
+  frp_doctor.py
+  frp_egress_control.py
+  frp_frontend.py
+  frp_infrastructure_ports.py
+  frp_mgmt_auth.py
+  frp_public_suffix.py
+  frp_server_config.py
+  frp_version_identity.py
+  frp_hostname.py
+)
+# Long-running Egress gateway and TCP egress import closure (shared: both
+# processes load frp_egress_control/frp_egress_runtime and the policy modules).
+FRP_EGRESS_RUNTIME_HELPERS=(
+  drlink_agent_lifecycle.py
+  drlink_agent_jobs.py
+  drlink_ai_agent.py
+  drlink_configuration_bundle.py
+  drlink_control_db.py
+  drlink_control_plane.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_db_watch.py
+  drlink_expiry_relay.py
+  drlink_frpc_supervisor.py
+  drlink_mcp_full_control.py
+  drlink_mcp_runtime.py
+  drlink_mcp_tls.py
+  drlink_mgmt_sync.py
+  drlink_rule_expiry.py
+  drlink_runtime_policy.py
+  drlink_upgrade_reconcile.py
+  drlink_v24.py
+  drlink_v24_bundle.py
+  drlink_v24_runtime.py
+  frp_access_control.py
+  frp_bounded_server.py
+  frp_client_registry.py
+  frp_control_locks.py
+  frp_doctor.py
+  frp_egress_control.py
+  frp_egress_runtime.py
+  frp_frontend.py
+  frp_infrastructure_ports.py
+  frp_mgmt_auth.py
+  frp_policy_fingerprint.py
+  frp_public_suffix.py
+  frp_server_config.py
+  frp_version_identity.py
+  frp_hostname.py
+)
+# Policy modules imported by the access plugin and both egress gateways. These
+# services keep the code they loaded at start, so a change to any file listed
+# here must restart all three or the new policy logic is not enforced.
+FRP_POLICY_RUNTIME_MODULES=(
+  drlink_runtime_policy.py
+  drlink_control_db.py
+  drlink_control_plane.py
+  drlink_v24.py
+  frp_policy_fingerprint.py
+)
+# Rust native MCP is the only public listener; these modules are retained for
+# the authenticated local Control Plane adapter import closure it invokes.
 FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_mcp_bridge.py
   drlink_mcp_server_executor.py
   drlink_mcp_full_control.py
-  drlink-mcp-bridge.py
+    drlink_agent_jobs.py
   drlink_ai_agent.py
   drlink_control_db.py
   drlink_control_plane.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_rule_expiry.py
+  drlink_expiry_relay.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
   frp_server_config.py
   drlink_mgmt_sync.py
+  drlink_agent_proxy.py
+  drlink_install_transport.py
+  drlink_install_grant.py
   drlink_upgrade_reconcile.py
+  drlink_agent_lifecycle.py
+  drlink_configuration_bundle.py
+  drlink_db_watch.py
+  drlink_frpc_supervisor.py
+  drlink_mcp_runtime.py
+  drlink_runtime_policy.py
+  drlink_v24_bundle.py
+  drlink_v24_runtime.py
+  frp_access_control.py
+  frp_bounded_server.py
+  frp_control_locks.py
+  frp_doctor.py
+  frp_egress_control.py
+  frp_frontend.py
+  frp_infrastructure_ports.py
+  frp_mgmt_auth.py
+  frp_public_suffix.py
+  frp_version_identity.py
+  frp_hostname.py
 )
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0
@@ -514,6 +654,16 @@ frp_server_upgrade_validate_staged() {
     echo "ERROR: simulated staged update validation failure" >&2
     return 1
   fi
+}
+
+# True when any listed runtime helper under usr/local/lib/drlink changed.
+frp_server_upgrade_any_helper_changed() {
+  local staged="$1" rel
+  shift
+  for rel in "$@"; do
+    frp_server_upgrade_changed "$staged" "usr/local/lib/drlink/${rel}" && return 0
+  done
+  return 1
 }
 
 frp_server_upgrade_changed() {
@@ -1456,6 +1606,8 @@ frp_server_apply_project_upgrade() {
   # Server project-update owns the server transaction marker only.
   FRP_TXN_ROLE=server
   export FRP_TXN_ROLE
+  frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
 
   [[ -d "$source" ]] || { echo "ERROR: update source directory is required" >&2; return 1; }
   # Local git checkouts persist exact HEAD as SOURCE_REF (pretags-safe Zero-Touch).
@@ -1464,6 +1616,16 @@ frp_server_apply_project_upgrade() {
   if [[ ${EUID} -ne 0 && -z "${FRP_SERVER_TEST_ROOT:-}" ]]; then
     echo "ERROR: run with sudo" >&2
     return 1
+  fi
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
+  if [[ -f "$source/tools/frp_hostname_preflight.py" ]]; then
+    if ! python3 "$source/tools/frp_hostname_preflight.py" \
+      --db "$(frp_server_fs /var/lib/drlink/drlink.db)"; then
+      echo "HOSTNAME_POLICY_PREFLIGHT=WARNING preflight failed; existing rows preserved" >&2
+    fi
   fi
   # Read-only update checks must not migrate live paths or make symlinks.
   if [[ "$check_only" == "1" ]] &&
@@ -1488,6 +1650,12 @@ frp_server_apply_project_upgrade() {
   }
 
   frp_load_installed_server_runtime || return 1
+  if declare -F frp_server_check_endpoint_tls_roles >/dev/null 2>&1 &&
+      ! frp_server_check_endpoint_tls_roles; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
+    return 1
+  fi
   if ! frp_resolve_project_update_identity; then
     return 1
   fi
@@ -1554,6 +1722,30 @@ frp_server_apply_project_upgrade() {
     update_needed=1
   fi
 
+  # Operator intent is not part of the product bundle hash. Validate it
+  # read-only even for a same-source update; changed or removed intent
+  # requires frontend convergence through the normal snapshot transaction.
+  if frp_server_upgrade_is_single443; then
+    local external_path external_live external_digest rendered_digest
+    external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
+    external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
+    if [[ -e "$external_path" || -L "$external_path" ]] ||
+        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+      if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+          --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
+        echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
+        echo "State mutation             : NO"
+        frp_emit_failure_class STAGING_FAILED
+        return 1
+      fi
+      rendered_digest="$(sed -n 's/^[[:space:]]*# DRLINK_EXTERNAL_VHOST_SHA256=//p' "$external_live" 2>/dev/null || true)"
+      rendered_digest="${rendered_digest:-ABSENT}"
+      if [[ "$external_digest" != "$rendered_digest" ]]; then
+        update_needed=1
+      fi
+    fi
+  fi
+
   if [[ "$check_only" == "1" ]]; then
     if [[ "$update_needed" == "0" ]]; then
       echo "Update                    : not needed"
@@ -1587,7 +1779,7 @@ frp_server_apply_project_upgrade() {
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
   frp_server_create_snapshot "$snapshot" || return 1
-  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP"
+  frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP" "$snapshot"
 
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-server.service && restart_frps=1
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-allocator.service && restart_alloc=1
@@ -1599,23 +1791,24 @@ frp_server_apply_project_upgrade() {
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-access.service && restart_access=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp-access-plugin.py && restart_access=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp_access_control.py && restart_access=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_access=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_access=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_access=1
+  # Any Python module imported by the Access plugin must be listed in FRP_ACCESS_RUNTIME_HELPERS.
+  frp_server_upgrade_any_helper_changed "$staged" "${FRP_ACCESS_RUNTIME_HELPERS[@]}" && restart_access=1
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-egress.service && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp-egress-gateway.py && restart_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp_egress_control.py && restart_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp_egress_control.py && restart_tcp_egress=1
+  # Egress and TCP egress share one import closure (FRP_EGRESS_RUNTIME_HELPERS).
+  frp_server_upgrade_any_helper_changed "$staged" "${FRP_EGRESS_RUNTIME_HELPERS[@]}" && restart_egress=1
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-tcp-egress.service && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink-tcp-egress.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp_egress_runtime.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/frp_egress_runtime.py && restart_tcp_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_tcp_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_tcp_egress=1
-  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_tcp_egress=1
+  for rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+    if frp_server_upgrade_changed "$staged" "usr/local/lib/drlink/${rel}"; then
+      restart_access=1
+      restart_egress=1
+      restart_tcp_egress=1
+    fi
+  done
+  frp_server_upgrade_any_helper_changed "$staged" "${FRP_EGRESS_RUNTIME_HELPERS[@]}" && restart_tcp_egress=1
   if frp_server_upgrade_is_single443; then
     frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-frontend.service && restart_frontend=1
   fi
@@ -1641,7 +1834,7 @@ frp_server_apply_project_upgrade() {
   FRP_TXN_BUNDLE_SHA256="${target_bundle:-}" \
   FRP_TXN_SNAPSHOT_PATH="$snapshot" \
   FRP_TXN_MUTATION_STARTED=true \
-    frp_txn_write project-update commit "$previous" "$target"
+    frp_txn_write project-update commit "$previous" "$target" || return 1
   _FRP_UPGRADE_MUTATION_STARTED=1
 
   if ! frp_server_upgrade_install_staged "$staged"; then
@@ -1760,8 +1953,8 @@ frp_server_apply_project_upgrade() {
   fi
 
   # Prior-stable v2.3 supervisors keep allocator/access ports open until
-  # cutover. Retire server units only; do not touch a dual-role legacy frpc
-  # here. Client-unit migration remains a post-success compatibility cleanup.
+  # cutover. Retire legacy Server units only after the replacement units are
+  # healthy; Agent lifecycle is managed by the separate Agent installer.
   if frp_server_upgrade_has_legacy_server_units; then
     if ! frp_server_upgrade_retire_legacy_server_units; then
       frp_server_upgrade_rollback "$snapshot"

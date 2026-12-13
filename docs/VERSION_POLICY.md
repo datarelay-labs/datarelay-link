@@ -40,7 +40,7 @@ Stable v2.4.0 tag exists               NO
 
 Historical tags remain immutable regardless of whether they represented stable, RC, or historical release-line milestones.
 
-The v2.4 prior-stable upgrade lane is immutable `v2.3.0` to `v2.4.0`. `v2.2.1` stays available for historical and rollback evidence. It is not the supported prior-stable baseline. `v2.3.1` was not manufactured.
+Owner scope (2026-11-30): v2.3.0 to v2.4.0 upgrade qualification is retired because v2.3.0 is unused. The current upgrade regression baseline is the deployed 2.4.0 development artifact commit c97f35eb62d75c2269a18754402a90af0ca0eb97. Historical tags remain immutable; this is a qualification-scope change, not a release or tag change.
 
 Do not manufacture missing numbers, move old tags, or recreate them merely to make a sequence look continuous.
 
@@ -290,7 +290,9 @@ CHATGPT_OWNER_UI_USER_AUTH_STATUS=BLOCKED_PENDING_OWNER_UI_AUTH
 features.mcp_included=true   # on the development candidate once MCP Bridge/AI Access are present
 ```
 
-The final v2.4.0 target includes the Control Plane/Object/Policy/MCP behavior frozen by `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`; `CONTROL_PLANE_ARCHITECTURE.md` defines current internal architecture without alternate historical public policy examples.
+The final v2.4.0 target includes the Control Plane/Object/Policy/MCP behavior frozen by `PRODUCT_MASTER.md` and `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`; `CONTROL_PLANE_ARCHITECTURE.md` defines current internal architecture without alternate historical public policy examples.
+
+The approved Rust-native Universal MCP follow-on targets only ChatGPT Web, Claude Web, Claude Code and Codex; see the [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). This does not assign a new version or weaken existing v2.4.0 gates. A candidate claiming the new implementation must satisfy UMCP-1–7 and contain no retired Python public MCP server path.
 
 MCP inclusion is the current product requirement. Feature presence and release qualification are independent; every checklist, test, manifest, generated artifact and support statement must reflect actual candidate bytes.
 

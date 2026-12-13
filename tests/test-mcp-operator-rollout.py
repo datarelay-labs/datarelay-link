@@ -23,12 +23,17 @@ spec.loader.exec_module(rollout)
 class NativePreviewRolloutTests(unittest.TestCase):
     def test_systemd_preview_does_not_replace_existing_units(self):
         text = rollout.unit_content(Path("/opt/drlink-native-mcp-preview/releases/example"))
-        self.assertIn("127.0.0.1 --port 16106", text)
+        self.assertIn("DRLINK_MCP_PORT=16106", text)
+        self.assertIn("DRLINK_MCP_RUNTIME=rust", text)
+        self.assertIn("ExecStart=/opt/drlink-native-mcp-preview/releases/example/lib/native/" +
+                      rollout.NATIVE_TARGET + "/drlink-mcp-server", text)
+        self.assertIn("RuntimeDirectory=drlink-mcp-native-preview", text)
         self.assertIn("DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0", text)
         self.assertIn("DRLINK_MCP_SERVER_SELF_ENABLED=1", text)
-        self.assertIn("DRLINK_MCP_PUBLIC_URL=https://access.xdr.ooo/mcp", text)
+        self.assertIn("DRLINK_MCP_NATIVE_PUBLIC_URL=https://access.xdr.ooo/mcp", text)
         self.assertIn("NoNewPrivileges=true", text)
         self.assertNotIn("ExecStart=/usr/local/lib/drlink/", text)
+        self.assertNotIn("ExecStart=/usr/bin/python3", text)
         self.assertNotIn("Environment=DRLINK_MCP_SERVER_EXEC_USER=", text)
 
     def test_candidate_snapshot_is_tracked_and_readable(self):
@@ -37,9 +42,12 @@ class NativePreviewRolloutTests(unittest.TestCase):
                 candidate = rollout.immutable_snapshot(rollout.source_head())
                 self.assertTrue((candidate / "lib/drlink_mcp_bridge.py").is_file())
                 self.assertTrue((candidate / "lib/drlink_mcp_server_executor.py").is_file())
+                self.assertTrue((candidate / rollout.SERVER_RELATIVE).is_file())
+                self.assertTrue((candidate / rollout.RUNTIME_RELATIVE).is_file())
                 self.assertFalse((candidate / ".git").exists())
                 self.assertFalse((candidate / ".ssh").exists())
                 self.assertEqual((candidate / "lib/drlink_mcp_bridge.py").stat().st_mode & 0o777, 0o644)
+                self.assertEqual((candidate / rollout.SERVER_RELATIVE).stat().st_mode & 0o777, 0o755)
 
     def test_apply_requires_operator_root(self):
         with patch.object(rollout.os, "geteuid", return_value=1000):

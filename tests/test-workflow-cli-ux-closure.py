@@ -153,13 +153,9 @@ class WorkflowGrammarTests(unittest.TestCase):
             ("server.system","server.system.certificates"),
             ("client.agent","client.agent.autostart"),
             ("client.agent","system synchronize"),
-            ("both.system","client.agent.autostart"),
-            ("both.system","server.system.configuration"),
-            ("both.system","server.system.revisions"),
-            ("both.system","server.system.certificates"),
-            ("both.system","system synchronize"),
         ):
             self.assertIn(target,[row[4] for row in tree[key]])
+        self.assertNotIn("both.system", tree)
 
     def test_w3_group_mapping(self):
         r = GRAMMAR.match(["set", "managed-host-group", "production"], "server")

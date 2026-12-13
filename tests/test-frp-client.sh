@@ -734,18 +734,35 @@ flock -u "$LOCKFD"
 exec {LOCKFD}>&-
 pass "draft mutation lock; read-only status unlocked"
 
-# flock-based release must remove the lock file; doctor treats leftovers as stale.
+# flock-based release keeps the lock inode (peers may already hold it open) but
+# leaves no owner marker and no held lock; doctor judges the lock by flock.
 rm -f "$TREE/etc/frp/client-manage.lock" "$TREE/etc/frp/client-manage.lock.pid"
 rm -rf "$TREE/etc/frp/client-manage.lock"
 unset FRP_CLIENT_LOCK_FD || true
 frp_acquire_client_lock
 lock_path="$(frp_client_lock_dir)"
-[[ -e "$lock_path" || -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
+[[ -e "$lock_path" && -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
+lock_inode="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")"
 frp_release_client_lock
-if [[ -e "$lock_path" || -f "${lock_path}.pid" ]]; then
-  fail "lock release left $lock_path"
+[[ ! -e "${lock_path}.pid" ]] || fail "lock release left the owner marker"
+[[ -f "$lock_path" ]] || fail "lock release removed the stable lock inode"
+python3 - "$lock_path" <<'PY' || fail "released lock is still held"
+import fcntl, sys
+with open(sys.argv[1], 'a') as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+pass "lock release keeps the inode without holding it"
+frp_acquire_client_lock
+[[ "$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")" == "$lock_inode" ]] || fail "management lock inode changed"
+frp_release_client_lock
+pass "lock release retains stable inode without stale PID"
+# Reconcile the retained transaction from the deliberate compensation-failure
+# scenario before reconfiguring this fixture as a separate legacy client.
+if [[ -f "$TREE/etc/frp/apply-pending.json" ]]; then
+  "$ROOT/tools/frp-client" apply-pending >"$WORKDIR/comp-recovery.out" 2>"$WORKDIR/comp-recovery.err" \
+    || { cat "$WORKDIR/comp-recovery.out" "$WORKDIR/comp-recovery.err"; fail "recover pending compensation before legacy case"; }
 fi
-pass "lock release leaves no stale lock file"
+[[ ! -e "$TREE/etc/frp/apply-pending.json" ]] || fail "fixture retained unrelated Apply journal"
 
 # Existing install refuses re-enrollment via the installer
 fp_before="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"
@@ -758,6 +775,11 @@ fi
 grep -q 'already has a Data Relay Link Agent installed' "$WORKDIR/reinstall.err" || fail "existing-install refusal message"
 grep -qE 'drlink (system )?update( product)?' "$WORKDIR/reinstall.err" \
   || fail "existing-install should point at upgrade"
+grep -q 'configured DRLink Server' "$WORKDIR/reinstall.err" \
+  || fail "existing-install should require the configured Server"
+if grep -qE 'curl .*bootstrap-client\.sh|https?://[^[:space:]]+/bootstrap-client\.sh' "$WORKDIR/reinstall.err"; then
+  fail "existing-install guidance exposed an external installer download"
+fi
 fp_after="$(python3 "$ROOT/lib/frp_mgmt_auth.py" fingerprint "$TREE/etc/frp/client-identity.pub")"
 [[ "$fp_before" == "$fp_after" ]] || fail "refused reinstall rotated identity"
 cmp -s "$TREE/etc/frp/client-identity.key" "$WORKDIR/key.before" || fail "refused reinstall replaced key"
@@ -792,7 +814,7 @@ secret_legacy='enroll-secret-1122334455667788aabbccddeeff0011'
 write_enrollment "$ALLOC_ROOT/enrollments" "$eid_legacy" "$secret_legacy"
 export FRP_CLIENT_CANDIDATE="$CAND"
 export FRP_ENROLLMENT_CODE="${eid_legacy}.${secret_legacy}"
-"$ROOT/tools/frp-client" apply >"$WORKDIR/legacy.out"
+"$ROOT/tools/frp-client" apply >"$WORKDIR/legacy.out" 2>"$WORKDIR/legacy.err" || { echo "legacy diagnostic files in $WORKDIR"; cat "$WORKDIR/legacy.out" "$WORKDIR/legacy.err"; fail "legacy first apply"; }
 grep -q 'one-time Enrollment Code' "$WORKDIR/legacy.out" || fail "legacy should explain one-time code"
 [[ -f "$TREE/etc/frp/client-identity.key" ]] || fail "legacy did not establish identity"
 python3 - "$STATE" <<'PY' || fail "legacy mutation"
@@ -872,7 +894,7 @@ eid_rev='bb22cc33dd44ee55'
 secret_rev='enroll-secret-bb22cc33dd44ee55bb22cc33dd44ee55'
 write_enrollment "$ALLOC_ROOT/enrollments" "$eid_rev" "$secret_rev"
 export FRP_ENROLLMENT_CODE="${eid_rev}.${secret_rev}"
-"$ROOT/tools/frp-client" apply >"$WORKDIR/recovered.out" 2>"$WORKDIR/recovered.err"
+"$ROOT/tools/frp-client" apply >"$WORKDIR/recovered.out" 2>"$WORKDIR/recovered.err" || { cat "$WORKDIR/recovered.err" >&2; fail "re-enrollment Apply failed"; }
 python3 - "$STATE" <<'PY' || fail "re-enroll after revoke"
 import json,sys
 from pathlib import Path

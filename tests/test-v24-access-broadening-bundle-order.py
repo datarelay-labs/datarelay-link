@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ConfirmationRequired, ControlPlane, ControlPlaneError
+from drlink_configuration_bundle import _network_values_broaden
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
@@ -39,6 +40,11 @@ def _verify(plane: ControlPlane, name: str) -> None:
 
 
 class AccessBroadeningBundleOrder(unittest.TestCase):
+    def test_malformed_network_values_are_conservatively_classified_as_broadening(self):
+        self.assertTrue(_network_values_broaden(["not-a-network"], ["10.0.0.0/8"]))
+        self.assertTrue(_network_values_broaden(["10.0.0.0/8"], ["not-a-network"]))
+        self.assertFalse(_network_values_broaden(["10.0.0.0/8"], ["10.1.0.0/16"]))
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-p3-")
         _server_root(self.tmp)

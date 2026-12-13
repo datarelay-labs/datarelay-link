@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -42,7 +43,19 @@ class AgentStaleAckTests(unittest.TestCase):
             "INSERT INTO agent_remote_services VALUES ("
             "'owned-service','DEGRADED','Runtime activation pending.',0,1,NULL,0,1,'before',0)"
         )
-        self.plane = SimpleNamespace(conn=self.db, root="/invalid-fixture", _batch_mode=False)
+        @contextmanager
+        def batch():
+            self.db.execute("BEGIN")
+            try:
+                yield
+            except Exception:
+                self.db.rollback()
+                raise
+            else:
+                self.db.commit()
+
+        self.plane = SimpleNamespace(conn=self.db, root="/invalid-fixture",
+                                     _batch_mode=False, batch=batch)
 
     def tearDown(self):
         self.db.close()

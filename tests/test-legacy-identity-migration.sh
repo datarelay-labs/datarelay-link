@@ -59,10 +59,10 @@ FRP_SERVER_TEST_ROOT="$TREE" frp_migrate_legacy_systemd_units || fail "unit migr
 [[ -x "$TREE/usr/local/bin/drlink" ]] || fail "drlink missing"
 pass "LEGACY_UNIT_AND_CLI_RETIRE"
 
-# Dual-role: frpc.service migrates to drlink-client when client-state exists.
-DUAL="$WORK/dual"
-mkdir -p "$DUAL/etc/systemd/system" "$DUAL/etc/frp" "$DUAL/usr/local/bin"
-cat >"$DUAL/etc/systemd/system/frpc.service" <<'EOF'
+# Server migration leaves Agent-owned legacy state untouched.
+AGENT="$WORK/agent-state"
+mkdir -p "$AGENT/etc/systemd/system" "$AGENT/etc/frp" "$AGENT/usr/local/bin"
+cat >"$AGENT/etc/systemd/system/frpc.service" <<'EOF'
 [Unit]
 Description=FRP Client
 After=network-online.target
@@ -77,13 +77,14 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
-printf '{}\n' >"$DUAL/etc/frp/client-state.json"
-printf '#!/bin/bash\necho drlink\n' >"$DUAL/usr/local/bin/drlink"
-chmod 0755 "$DUAL/usr/local/bin/drlink"
-FRP_SERVER_SOURCE="$ROOT" FRP_SERVER_TEST_ROOT="$DUAL" frp_migrate_legacy_systemd_units || fail "dual migrate"
-[[ -f "$DUAL/etc/systemd/system/drlink-client.service" ]] || fail "drlink-client not created"
-[[ ! -f "$DUAL/etc/systemd/system/frpc.service" ]] || fail "frpc remains"
-pass "LEGACY_DUAL_ROLE_CLIENT_UNIT"
+printf '{}\n' >"$AGENT/etc/frp/client-state.json"
+printf '#!/bin/bash\necho drlink\n' >"$AGENT/usr/local/bin/drlink"
+chmod 0755 "$AGENT/usr/local/bin/drlink"
+cp "$AGENT/etc/systemd/system/frpc.service" "$WORK/expected-frpc.service"
+FRP_SERVER_TEST_ROOT="$AGENT" frp_migrate_legacy_systemd_units || fail "agent state preservation"
+cmp -s "$WORK/expected-frpc.service" "$AGENT/etc/systemd/system/frpc.service" || fail "server migration changed agent unit"
+[[ ! -e "$AGENT/etc/systemd/system/drlink-client.service" ]] || fail "server migration created agent unit"
+pass "SERVER_MIGRATION_LEAVES_AGENT_STATE"
 
 # Unrelated administrator frpc.service must be preserved.
 ADMIN="$WORK/admin"
@@ -209,7 +210,7 @@ install -m 0755 "$ROOT/tools/frpctl" "$PREFIX/bin/../tools/frpctl" 2>/dev/null |
 mkdir -p "$PREFIX/tools"
 install -m 0755 "$ROOT/tools/frpctl" "$PREFIX/tools/frpctl"
 install -m 0755 "$ROOT/tools/drlink" "$PREFIX/tools/drlink"
-out="$("$PREFIX/tools/drlink" --help)"
+out="$(FRP_CTL_TEST_ROOT="$WORK/empty-host" "$PREFIX/tools/drlink" --help)"
 grep -q 'Usage: drlink' <<<"$out" || fail "drlink help"
 grep -q 'Data Relay Link' <<<"$out" || fail "product name"
 pass "CLEAN_INSTALL_DRLINK_ONLY"

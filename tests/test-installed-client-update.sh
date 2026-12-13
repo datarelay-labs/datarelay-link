@@ -158,8 +158,14 @@ assert_management_unchanged() {
 # management-tool identity but the same PROJECT_VERSION.
 BUILD_SRC="$WORKDIR/build-src"
 frp_test_copy_repo_tree "$ROOT" "$BUILD_SRC"
-# This harness exercises the explicit-dev remote update path; rewrite candidate
-# metadata to channel=dev / main even when the repository tree is a stable RC.
+# Keep this test effective against the current checkout even before a local
+# implementation commit; git-archive based fixture copies omit worktree edits.
+cp "$ROOT/lib/frp-client-common.sh" "$BUILD_SRC/lib/frp-client-common.sh"
+cp "$ROOT/lib/drlink_mgmt_sync.py" "$BUILD_SRC/lib/drlink_mgmt_sync.py"
+cp "$ROOT/install-client.sh" "$BUILD_SRC/install-client.sh"
+# Rewrite candidate metadata to channel=dev / main even when the repository
+# tree is a stable RC; the installed update path below uses only Server-local
+# qualified artifacts.
 python3 - "$BUILD_SRC/release-manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -203,6 +209,7 @@ cat >"$MOCKBIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 out="" url=""
+printf '%s\n' "$*" >>"${MOCK_CURL_ARGS_LOG:-/dev/null}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -240,60 +247,76 @@ export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-c
 export FRP_CLIENT_UPDATE_METADATA_URL="https://updates.example.test/main/SHA256SUMS"
 export MOCK_REMOTE_DIR="$REMOTE"
 export MOCK_CURL_LOG="$WORKDIR/curl.log"
+export MOCK_CURL_ARGS_LOG="$WORKDIR/curl-args.log"
+: >"$MOCK_CURL_ARGS_LOG"
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/client-hooks.log"
+export FRP_ARTIFACT_CURL_LOG="$WORKDIR/artifact-curl.log"
+export FRP_CUSTOMER_PROXY_LOG="$WORKDIR/customer-proxy.log"
 unset FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 FRP_RELEASE_SHA256SUMS_FILE || true
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
 
+# The internal local-source option remains useful to isolated test fixtures,
+# but an enrolled real Agent must not bypass Server-qualified artifacts.
+if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  bash -c 'unset FRP_CLIENT_TEST_ROOT; . "$1"; frp_client_has_enrolled_local_state() { return 0; }; frp_client_fetch_and_upgrade "$2" 0' \
+  _ "$ROOT/lib/frp-client-common.sh" "$ROOT" \
+  >"$WORKDIR/local-source.out" 2>"$WORKDIR/local-source.err"; then
+  fail "enrolled Agent accepted a local-source update bypass"
+fi
+grep -q 'local source updates are refused' "$WORKDIR/local-source.err" \
+  || fail "local-source refusal did not explain Server-qualified updates"
+pass "ENROLLED_LOCAL_SOURCE_UPDATE_REFUSED"
+
+# Keep this suite socket-free: exercise update selection and integrity through
+# the curl fixture; proxy routing is covered by test-install-transport.py.
+install_mock_artifact_transport() {
+  cat >>"$FRP_CLIENT_LIB" <<'EOF'
+frp_client_server_artifact_curl() {
+  printf '%s\n' "$*" >>"$FRP_ARTIFACT_CURL_LOG"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$FRP_CLIENT_TEST_ROOT" "$FRP_CUSTOMER_PROXY_LOG" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "usr/local/lib/drlink"))
+import drlink_install_transport as transport
+proxy = transport.load_customer_proxy(sys.argv[1])
+with open(sys.argv[2], "a", encoding="utf-8") as stream:
+    stream.write("direct\n" if proxy is None else "%s:%d\n" % (proxy.host, proxy.port))
+PY
+  curl --max-redirs 0 "$@"
+}
+EOF
+  PYTHONPATH="$ROOT/lib" python3 -B - "$CLIENT/usr/local/lib/drlink" <<'PY'
+import sys
+from pathlib import Path
+from drlink_agent_payload import write_installed_manifest
+write_installed_manifest(Path(sys.argv[1]))
+PY
+}
+install_mock_artifact_transport
+
 snapshot_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
+cp "$CLIENT/etc/frp/frpc.toml" "$WORKDIR/frpc.initial"
 CHECK_TOOL_SHA="$(sha "$CLIENT/usr/local/bin/drlink")"
-"$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"
-grep -q 'Update                    : available' "$WORKDIR/check.out" || fail "same-version build not available"
-grep -q 'Installed project version :' "$WORKDIR/check.out" || fail "check missing installed version"
-grep -q 'Target project version    :' "$WORKDIR/check.out" || fail "check missing target version"
-grep -q 'Installed release channel :' "$WORKDIR/check.out" || fail "check missing installed channel"
-grep -q 'Target release channel    :' "$WORKDIR/check.out" || fail "check missing target channel"
-grep -q 'Installed source ref      :' "$WORKDIR/check.out" || fail "check missing installed ref"
-grep -q 'Target source ref         :' "$WORKDIR/check.out" || fail "check missing target ref"
-grep -q 'Installed bundle SHA256   :' "$WORKDIR/check.out" || fail "check missing installed sha"
-grep -q 'Target bundle SHA256      :' "$WORKDIR/check.out" || fail "check missing target sha"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"; then
+  fail "missing Server-local update artifact was accepted"
+fi
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/check.err" \
+  || fail "explicit update URL ignore notice missing"
+grep -qx 'https://allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" \
+  || fail "enrolled update did not use Server-local origin"
+grep -q 'artifacts/manifest.json' "$FRP_ARTIFACT_CURL_LOG" \
+  || fail "enrolled update skipped the Server artifact transport"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then
+  fail "explicit external update URL was downloaded"
+fi
 assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
 assert_management_unchanged "$CLIENT" "$CHECK_TOOL_SHA"
 if grep -Eq '^(enroll|bootstrap_redeem|restart)$' "$FRP_CLIENT_HOOK_LOG"; then
   fail "check-only contacted allocator or restarted"
 fi
-pass "SAME_VERSION_DIFFERENT_BUILD"
-pass "CHECK_ONLY_READONLY"
-
-"$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/update.out" 2>"$WORKDIR/update.err"
-assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
-grep -q 'RELEASE_CHANNEL=development' "$CLIENT/etc/drlink/version" || fail "dev channel changed"
-grep -q 'SOURCE_REF=main' "$CLIENT/etc/drlink/version" || fail "dev source ref changed"
-grep -q "BUNDLE_SHA256=$B_SHA" "$CLIENT/etc/drlink/version" || fail "verified build identity not persisted"
-grep -q 'P2.20 same-version remote build marker' "$CLIENT/usr/local/lib/drlink/frpctl" || fail "remote management tool not applied"
-grep -q '/main/SHA256SUMS' "$MOCK_CURL_LOG" || fail "remote metadata not fetched"
-grep -q '/main/dist/bootstrap-client.sh' "$MOCK_CURL_LOG" || fail "remote artifact not fetched"
-if grep -Eq '^(enroll|bootstrap_redeem|restart)$' "$FRP_CLIENT_HOOK_LOG"; then
-  fail "update contacted allocator or restarted"
-fi
-pass "REMOTE_INSTALLED_CLIENT_UPDATE"
-pass "DEV_MAIN_UPDATE"
-pass "SHA256_VALID"
-"$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/same-build-check.out" 2>"$WORKDIR/same-build-check.err"
-grep -q "Installed bundle SHA256   : ${B_SHA}" "$WORKDIR/same-build-check.out" || fail "same-build installed sha"
-grep -q "Target bundle SHA256      : ${B_SHA}" "$WORKDIR/same-build-check.out" || fail "same-build target sha"
-grep -q 'Update                    : not needed' "$WORKDIR/same-build-check.out" || fail "same verified build should be not needed"
-assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
-pass "SAME_VERSION_SAME_BUILD"
-pass "STATE_PRESERVED"
-pass "FRPC_CONFIG_PRESERVED"
-pass "PORTS_PRESERVED"
-pass "IDENTITY_PRESERVED"
-pass "CA_PRESERVED"
-pass "NO_ENROLLMENT"
-pass "NO_ALLOCATOR_MUTATION"
-pass "NO_UNNECESSARY_RESTART"
-pass "BUILD_INFO_PERSISTENCE"
+pass "EXPLICIT_UPDATE_URL_IGNORED"
+pass "NO_EXTERNAL_UPDATE_DOWNLOAD"
+pass "SERVER_LOCAL_ORIGIN_REQUIRED"
 
 # Stable enrolled Agents still use the Server-local qualified artifact path.
 # A development artifact served to a stable install must fail closed before the
@@ -435,18 +458,99 @@ fi
 pass "SERVER_LOCAL_CLIENT_UPDATE_CHECK"
 
 : >"$MOCK_CURL_LOG"
-FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+: >"$FRP_CLIENT_HOOK_LOG"
+snapshot_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+UPDATE_TMP_ROOT="$WORKDIR/update-tmp-success"
+mkdir -p "$UPDATE_TMP_ROOT"
+TMPDIR="$UPDATE_TMP_ROOT" FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
   >"$WORKDIR/server-local-update.out" 2>"$WORKDIR/server-local-update.err"
+UPDATE_TMP_LEFT="$(find "$UPDATE_TMP_ROOT" -mindepth 1 -print -quit)"
+[[ -z "$UPDATE_TMP_LEFT" ]] || { find "$UPDATE_TMP_ROOT" -mindepth 1 -maxdepth 3 -print >&2; fail "successful update left staging files behind"; }
 grep -q "SOURCE_REF=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source ref not persisted"
 grep -q "SOURCE_HEAD=${LOCAL_REF}" "$CLIENT/etc/drlink/version" || fail "server-local source head not persisted"
 grep -q "BUNDLE_SHA256=${LOCAL_SHA}" "$CLIENT/etc/drlink/version" || fail "server-local bundle sha not persisted"
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -Eq '^(enroll|bootstrap_redeem|restart|restart-runtime)$' "$FRP_CLIENT_HOOK_LOG"; then
+  fail "Server-local update re-enrolled the Agent or performed an unnecessary restart"
+fi
 if grep -q 'raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "server-local apply fell back to public GitHub"
 fi
+install_mock_artifact_transport
+pass "SERVER_LOCAL_STATE_AND_IDENTITY_PRESERVED"
+pass "SERVER_LOCAL_NO_ENROLLMENT_OR_UNNECESSARY_RESTART"
 pass "SERVER_LOCAL_CLIENT_UPDATE_APPLY"
 pass "SERVER_LOCAL_NO_PUBLIC_FALLBACK"
 
+# Applying the exact same qualified build again must be a no-op: no replacement,
+# enrollment, or runtime restart after provenance identity has been recorded.
+: >"$MOCK_CURL_LOG"
+: >"$FRP_CLIENT_HOOK_LOG"
+if ! FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/server-local-same-build.out" 2>"$WORKDIR/server-local-same-build.err"; then
+  cat "$WORKDIR/server-local-same-build.out" "$WORKDIR/server-local-same-build.err" >&2
+  fail "same-build Server-local apply failed"
+fi
+grep -q 'Update                    : not needed' "$WORKDIR/server-local-same-build.out" \
+  || fail "same-build Server-local apply did not report not needed"
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -Eq '^(enroll|bootstrap_redeem|restart|restart-runtime)$' "$FRP_CLIENT_HOOK_LOG"; then
+  fail "same-build Server-local apply caused enrollment or restart"
+fi
+pass "SAME_VERSION_SAME_BUILD"
+
+# The artifact fetch path must survive damage to the module being repaired.
+: >"$MOCK_CURL_LOG"
+printf '%s\n' '{"version":1,"url":"http://proxy.example.test:3128"}' >"$CLIENT/etc/frp/agent-proxy.json"
+chmod 0600 "$CLIENT/etc/frp/agent-proxy.json"
+: >"$FRP_CUSTOMER_PROXY_LOG"
+rm -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py"
+FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/missing-agent-proxy-repair.out" 2>"$WORKDIR/missing-agent-proxy-repair.err"
+[[ -f "$CLIENT/usr/local/lib/drlink/drlink_agent_proxy.py" ]] || fail "missing Agent proxy module was not repaired"
+grep -q 'Installed Agent files are missing or damaged' "$WORKDIR/missing-agent-proxy-repair.err" \
+  || fail "missing Agent module was not classified as damaged"
+grep -qx 'proxy.example.test:3128' "$FRP_CUSTOMER_PROXY_LOG" \
+  || fail "product repair did not load the saved proxy after Agent proxy module removal"
+python3 - "$CLIENT/etc/frp/client-state.json" "$WORKDIR/server-local.before" "$CLIENT/etc/frp/agent-proxy.json" <<'PY'
+import json, sys
+from pathlib import Path
+state = json.loads(Path(sys.argv[1]).read_text())
+before = json.loads(Path(sys.argv[2]).read_text())
+proxy = json.loads(Path(sys.argv[3]).read_text())
+assert state["machine_id"] == before["machine_id"]
+assert proxy["version"] == 1 and "proxy.example.test:3128" in proxy["url"]
+PY
+[[ $? -eq 0 ]] || fail "product repair changed identity or lost the customer proxy setting"
+if grep -q 'updates.example.test\|raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
+  fail "damaged Agent repair used an external update source"
+fi
+pass "SERVER_LOCAL_REPAIRS_MISSING_AGENT_MODULE"
+rm -f "$CLIENT/etc/frp/agent-proxy.json"
+cp "$WORKDIR/frpc.initial" "$CLIENT/etc/frp/frpc.toml"
+
+install_mock_artifact_transport
+printf '\n# damaged local copy\n' >>"$CLIENT/usr/local/lib/drlink/drlink_mgmt_sync.py"
+: >"$MOCK_CURL_LOG"
+if ! FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/drlink" system update product \
+  >"$WORKDIR/corrupt-mgmt-sync-repair.out" 2>"$WORKDIR/corrupt-mgmt-sync-repair.err"; then
+  cat "$WORKDIR/corrupt-mgmt-sync-repair.out" "$WORKDIR/corrupt-mgmt-sync-repair.err" >&2
+  fail "corrupt management module repair failed"
+fi
+if grep -q 'damaged local copy' "$CLIENT/usr/local/lib/drlink/drlink_mgmt_sync.py"; then
+  fail "corrupt management module was not repaired"
+fi
+assert_preserved_state "$CLIENT" "$WORKDIR/server-local.before"
+if grep -q 'updates.example.test\|raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
+  fail "corrupt Agent repair used an external update source"
+fi
+pass "SERVER_LOCAL_REPAIRS_CORRUPT_MANAGEMENT_MODULE"
+
+install_mock_artifact_transport
 python3 - "$REMOTE/manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -462,7 +566,10 @@ if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   fail "server-local manifest/SHA mismatch accepted"
 fi
 grep -q 'qualified artifact manifest and SHA256SUMS disagree' \
-  "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" || fail "server-local mismatch error"
+  "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" || {
+  cat "$WORKDIR/server-local-bad.out" "$WORKDIR/server-local-bad.err" >&2
+  fail "server-local mismatch error"
+}
 if grep -q 'raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "server-local mismatch fell back to public GitHub"
 fi
@@ -470,11 +577,15 @@ pass "SERVER_LOCAL_MANIFEST_SUMS_BINDING"
 
 export MOCK_CURL_FAIL_MANIFEST=1
 : >"$MOCK_CURL_LOG"
-if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+UPDATE_TMP_ROOT="$WORKDIR/update-tmp-failure"
+mkdir -p "$UPDATE_TMP_ROOT"
+if TMPDIR="$UPDATE_TMP_ROOT" FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
   "$CLIENT/usr/local/bin/drlink" system update product \
   >"$WORKDIR/server-local-missing.out" 2>"$WORKDIR/server-local-missing.err"; then
   fail "missing Server-local manifest accepted"
 fi
+UPDATE_TMP_LEFT="$(find "$UPDATE_TMP_ROOT" -mindepth 1 -print -quit)"
+[[ -z "$UPDATE_TMP_LEFT" ]] || { find "$UPDATE_TMP_ROOT" -mindepth 1 -maxdepth 3 -print >&2; fail "failed update left staging files behind"; }
 unset MOCK_CURL_FAIL_MANIFEST
 grep -q "INTEGRITY_FAILED" "$WORKDIR/server-local-missing.out" "$WORKDIR/server-local-missing.err" || fail "missing Server-local manifest failure class"
 if grep -q "raw.githubusercontent.com" "$MOCK_CURL_LOG"; then
@@ -503,7 +614,9 @@ printf '%s  dist/bootstrap-client.sh\n' "$A_SHA" >"$REMOTE/SHA256SUMS"
 if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/wrong-metadata.out" 2>"$WORKDIR/wrong-metadata.err"; then
   fail "wrong metadata accepted"
 fi
-grep -q 'SHA256 checksum mismatch' "$WORKDIR/wrong-metadata.err" || fail "wrong metadata mismatch message"
+grep -q 'INTEGRITY_FAILED' \
+  "$WORKDIR/wrong-metadata.out" "$WORKDIR/wrong-metadata.err" \
+  || fail "wrong metadata failure class missing"
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "SHA256_MISMATCH"
 pass "WRONG_METADATA_REJECTED"
@@ -512,7 +625,8 @@ printf '%s  dist/bootstrap-client.sh\n' 'not-a-sha256' >"$REMOTE/SHA256SUMS"
 if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/malformed-sha.out" 2>"$WORKDIR/malformed-sha.err"; then
   fail "malformed SHA256 accepted"
 fi
-grep -q 'malformed SHA256' "$WORKDIR/malformed-sha.err" || fail "malformed SHA256 message"
+grep -q 'INTEGRITY_FAILED' "$WORKDIR/malformed-sha.out" "$WORKDIR/malformed-sha.err" \
+  || fail "malformed SHA256 failure class"
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "MALFORMED_SHA256_REJECTED"
 
@@ -525,20 +639,26 @@ assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "MISSING_METADATA_REJECTED"
 
 export FRP_CLIENT_UPDATE_URL="http://updates.example.test/main/dist/bootstrap-client.sh"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
-  fail "HTTP artifact URL accepted"
+ : >"$MOCK_CURL_LOG"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
+  fail "missing Server-local metadata accepted with HTTP override"
 fi
-grep -qi 'valid HTTPS URL' "$WORKDIR/http.err" || fail "HTTP rejection message"
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/http.err" || fail "HTTP override ignore notice"
+grep -q 'allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" || fail "HTTP override bypassed Server-local origin"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then fail "HTTP override was downloaded"; fi
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
-pass "HTTP_REJECTED"
+pass "HTTP_OVERRIDE_IGNORED_NO_EXTERNAL_DOWNLOAD"
 
 export FRP_CLIENT_UPDATE_URL="https:///main/dist/bootstrap-client.sh"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/malformed-url.out" 2>"$WORKDIR/malformed-url.err"; then
-  fail "malformed artifact URL accepted"
+ : >"$MOCK_CURL_LOG"
+if "$CLIENT/usr/local/bin/frp-client" update --check >"$WORKDIR/malformed-url.out" 2>"$WORKDIR/malformed-url.err"; then
+  fail "missing Server-local metadata accepted with malformed override"
 fi
-grep -qi 'valid HTTPS URL' "$WORKDIR/malformed-url.err" || fail "malformed URL rejection message"
+grep -qi 'explicit external Agent update URLs are ignored' "$WORKDIR/malformed-url.err" || fail "malformed override ignore notice"
+grep -q 'allocator.example.test/artifacts/manifest.json' "$MOCK_CURL_LOG" || fail "malformed override bypassed Server-local origin"
+if grep -q 'updates.example.test' "$MOCK_CURL_LOG"; then fail "malformed override was downloaded"; fi
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
-pass "MALFORMED_URL_REJECTED"
+pass "MALFORMED_OVERRIDE_IGNORED_NO_EXTERNAL_DOWNLOAD"
 
 export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-client.sh"
 printf '%s  dist/bootstrap-client.sh\n' "$B_SHA" >"$REMOTE/SHA256SUMS"
@@ -555,6 +675,14 @@ if grep -E 'installed-update-token-secret|BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE
   "$WORKDIR"/*.out "$WORKDIR"/*.err >/dev/null 2>&1; then
   fail "secret leaked into update logs"
 fi
+# Every Agent update download (remote, Server-local manifest/metadata/bundle) must refuse
+# non-HTTPS protocols and HTTPS->HTTP redirects, matching the HTTPS-only URL gates.
+[[ -s "$MOCK_CURL_ARGS_LOG" ]] || fail "no curl invocations recorded"
+while IFS= read -r curl_line; do
+  [[ "$curl_line" == *"--proto =https"* ]] || fail "curl missing --proto =https: $curl_line"
+  [[ "$curl_line" == *"--proto-redir =https"* ]] || fail "curl missing --proto-redir =https: $curl_line"
+done <"$MOCK_CURL_ARGS_LOG"
+pass "CURL_PROTOCOL_PINNED_HTTPS"
 pass "NO_SECRET_LEAK"
 pass "NO_SELF_REFERENTIAL_CHECKSUM"
 echo "INSTALLED_CLIENT_UPDATE_TEST=PASS"

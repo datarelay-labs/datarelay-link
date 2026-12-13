@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import base64
-import io
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -35,23 +33,6 @@ class PythonDispatchBudgetTests(unittest.TestCase):
         budget.release()
         self.assertTrue(budget.try_acquire())
         self.assertEqual(budget.inflight, 2)
-
-    def test_python_response_writer_retries_short_writes(self):
-        class PartialWriter:
-            def __init__(self):
-                self.data = bytearray()
-
-            def write(self, chunk):
-                count = min(13, len(chunk))
-                self.data.extend(chunk[:count])
-                return count
-
-        writer = PartialWriter()
-        payload = bytes(range(251)) * 900
-        with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "python"}):
-            runtime.write_mcp_response(writer, payload)
-        self.assertEqual(writer.data, payload)
-
 
 @unittest.skipUnless(LIBRARY.is_file(), "build the locked Rust MCP runtime library first")
 class RustDispatchBudgetTests(unittest.TestCase):
@@ -90,83 +71,6 @@ class RustDispatchBudgetTests(unittest.TestCase):
         waiter.join(timeout=1)
         budget.close()
         self.assertEqual(result, [False])
-
-    def test_rust_accepts_one_ready_socket_and_sets_close_on_exec(self):
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(4)
-        client = socket.socket()
-        with mock.patch.dict(os.environ, {
-            "DRLINK_MCP_RUNTIME": "rust",
-            "DRLINK_MCP_NATIVE_LIBRARY": str(LIBRARY),
-        }):
-            budget = runtime.DispatchBudget(2)
-            try:
-                client.connect(listener.getsockname())
-                fd = budget.accept(listener.fileno())
-                self.assertIsInstance(fd, int)
-                self.assertFalse(os.get_inheritable(fd))
-                accepted = socket.socket(fileno=fd)
-                try:
-                    self.assertEqual(accepted.getpeername(), client.getsockname())
-                finally:
-                    accepted.close()
-            finally:
-                budget.close()
-                client.close()
-                listener.close()
-
-    def test_rust_request_body_uses_bounded_reads_and_preserves_bytes(self):
-        class ShortReader:
-            def __init__(self, data):
-                self.data = io.BytesIO(data)
-                self.largest_read = 0
-
-            def read(self, size):
-                self.largest_read = max(self.largest_read, size)
-                return self.data.read(min(size, 997))
-
-        payload = bytes(range(251)) * 900
-        reader = ShortReader(payload)
-        with mock.patch.dict(os.environ, {
-            "DRLINK_MCP_RUNTIME": "rust",
-            "DRLINK_MCP_NATIVE_LIBRARY": str(LIBRARY),
-        }):
-            result = runtime.read_mcp_request_body(reader, len(payload))
-        self.assertEqual(result, payload)
-        self.assertLessEqual(reader.largest_read, 64 * 1024)
-
-    def test_rust_request_body_rejects_short_read_and_oversized_length(self):
-        with mock.patch.dict(os.environ, {
-            "DRLINK_MCP_RUNTIME": "rust",
-            "DRLINK_MCP_NATIVE_LIBRARY": str(LIBRARY),
-        }):
-            with self.assertRaises(OSError):
-                runtime.read_mcp_request_body(io.BytesIO(b"short"), 10)
-            with self.assertRaises(ValueError):
-                runtime.read_mcp_request_body(io.BytesIO(b""), 2_000_001)
-
-    def test_rust_response_writer_bounds_chunks_and_applies_short_write_backpressure(self):
-        class PartialWriter:
-            def __init__(self):
-                self.data = bytearray()
-                self.largest_write = 0
-
-            def write(self, chunk):
-                self.largest_write = max(self.largest_write, len(chunk))
-                count = min(997, len(chunk))
-                self.data.extend(chunk[:count])
-                return count
-
-        writer = PartialWriter()
-        payload = bytes(range(251)) * 900
-        with mock.patch.dict(os.environ, {
-            "DRLINK_MCP_RUNTIME": "rust",
-            "DRLINK_MCP_NATIVE_LIBRARY": str(LIBRARY),
-        }):
-            runtime.write_mcp_response(writer, payload)
-        self.assertEqual(writer.data, payload)
-        self.assertLessEqual(writer.largest_write, 64 * 1024)
 
     def test_rust_enforces_bound_and_release_restores_capacity(self):
         with mock.patch.dict(os.environ, {

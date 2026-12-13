@@ -223,7 +223,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] exec timeout/resource handling.
 - [ ] true read-only policy requires `exec=false` in tests/docs.
 - [ ] each new tool call evaluates current policy.
-- [ ] running operation not implicitly killed by policy edit.
+- [ ] unrelated policy edits do not implicitly kill running operations; tracked native Server jobs are cancelled on loss of effective grant/account eligibility, with subsequent calls denied; Managed Host lifecycle remains unchanged.
 - [ ] AI activity audit attributable to principal/target/rule/revision.
 - [ ] real ChatGPT owner/UI on a currently supported full-MCP plan/surface OAuth Authorization Code / consent completes through the public MCP endpoint.
 - [ ] ChatGPT owner/UI tool discovery succeeds after authentication.
@@ -239,8 +239,8 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] protected owner/UI approval is bound to the exact prevalidated owner/UI evidence SHA256; digest mismatch fails closed.
 - [ ] `stable-release-owner-ui` has at least one required reviewer and administrator bypass is disabled.
 - [ ] denied, cancelled, skipped, or unconfigured protected owner/UI review fails closed before stable attestation proceeds.
-- [ ] Claude interoperability tested if claimed supported.
-- [ ] Cursor interoperability tested if claimed supported.
+- [ ] Existing candidate support claims have actual-client evidence (Claude Web where claimed); the UMCP candidate must satisfy the mandatory four-client item below.
+- [ ] For the Rust-native Universal MCP candidate, ChatGPT Web, Claude Web, Claude Code and Codex each pass actual-client OAuth, discovery, allowed/denied calls, reconnect/refresh/revoke and applicable operation parity. Other clients are out of scope; no inferred support. Complete UMCP-1–7 including removal of obsolete Python public MCP paths and package/upgrade/rollback evidence. See [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
 
 Evidence:
 
@@ -257,7 +257,7 @@ CHATGPT_OWNER_UI_TOOL_DISCOVERY=
 CHATGPT_OWNER_UI_ALLOW_DENY=
 ```
 
-## 14.1 ConfigurationBundle / AI-assisted configuration
+## 14.1 ConfigurationBundle and retained AI/MCP behavior
 
 - [ ] canonical `configurationBundle` mapping with `context: server|agent` validated; unsupported top-level formats rejected without mutation.
 - [ ] file input validated.
@@ -273,8 +273,8 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 - [ ] broadening/destructive confirmation uses existing impact engine and defaults No.
 - [ ] export is redacted and excludes tickets/secrets/private keys.
 - [ ] direct CLI and equivalent bundle have semantic parity.
-- [ ] AI-generated simple changes use canonical public CLI only.
-- [ ] AI-generated complex changes use a copy/paste ConfigurationBundle and public `drlink` only.
+- [ ] ordinary CLI and ConfigurationBundle acceptance is performed directly by the operator; no external AI configuration adviser or mirror is required.
+- [ ] retained AI Identity/Access, OAuth, and Native MCP behavior is qualified separately in applicable scenarios.
 - [ ] unsupported existing-client local target changes report `CLIENT_ACTION_REQUIRED`.
 - [ ] bundle enrollment plans issue 0 secrets during apply.
 - [ ] Zero-Touch issuance request max = 10.
@@ -298,7 +298,7 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 
 ## 16. CLI UX and product-surface reconciliation
 
-- [ ] `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` using `CLI_FEATURE_SCENARIO_RECONCILIATION.md`; this is a runtime non-destructive Feature ↔ CLI/AI ↔ Operator Workflow audit separate from Full User E2E. Every applicable feature/FCS requires 100% Direct-user and AI-assisted persona coverage; scripts/harnesses are supplemental evidence only. The audit uses read-only runtime evidence plus catalog/parser/docs/isolated tests and never changes assigned product state.
+- [ ] `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` using `CLI_FEATURE_SCENARIO_RECONCILIATION.md`; this is a runtime non-destructive Feature ↔ CLI/retained-AI-MCP ↔ Operator Workflow audit separate from Full User E2E. Every applicable feature/FCS requires 100% Direct-user coverage; retained AI/MCP evidence is required only for the product surfaces specified by the canonical FCS contract. Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror. Scripts/harnesses are supplemental evidence only. The audit uses read-only runtime evidence plus catalog/parser/docs/isolated tests and never changes assigned product state.
 - [ ] `CLI_PRODUCT_SURFACE_RECONCILIATION=PASS` is satisfied by the same exact-candidate reconciliation evidence.
 - [ ] reconciliation records the exact executed `TEST_CONTRACT_FILE_SHA256`, uses a committed contract (`TEST_CONTRACT_DIRTY=NO`), and passes single-run coordination; no concurrent run writes the same evidence/report surface.
 - [ ] `execution-lanes.tsv` and `docs-example-ledger.tsv` are complete and their derived counts/surfaces match the final summary/release JSON.
@@ -388,7 +388,12 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 Platform evidence:
 
 ```text
-Ubuntu 24=
+Ubuntu 22.04=
+Ubuntu 24.04=
+Ubuntu 26.04=
+Debian 12=
+Debian 13=
+Proxmox VE (compatibility, assigned scope)=
 Rocky Linux 8=
 Rocky Linux 9=
 Amazon Linux 2023=
@@ -464,7 +469,7 @@ Any change resets the pass counter.
 - [ ] `DOCUMENTATION_INDEX.md` correctly classifies canonical, operator, qualification, historical, and internal documents.
 - [ ] Product Master matches qualified behavior.
 - [ ] Control Plane Architecture matches implementation and contains no current-behavior first-match/per-rule-ALLOW-DENY drift.
-- [ ] CLI/AI Master, CLI IA, and CLI Reference match tested grammar and semantics.
+- [ ] CLI Master, CLI IA, and CLI Reference match tested grammar and semantics.
 - [ ] `CONFIGURATION_BUNDLE.md` matches the qualified canonical parser/schema and Server/Agent context boundaries.
 - [ ] Installation and upgrade guides use immutable-source/release references appropriate to the release channel.
 - [ ] Remote Access guide matches Remote Service ownership, endpoint lifecycle, and BLACKLIST/WHITELIST behavior.
@@ -517,7 +522,6 @@ CHATGPT_OWNER_UI_USER_AUTH_ACCEPTANCE=REQUIRED
 CHATGPT_OWNER_UI_USER_AUTH_STATUS=PASS|BLOCKED
 CONFIGURATION_BUNDLE=
 CONFIGURATION_DIRECT_CLI_PARITY=
-CONFIGURATION_AI_COPY_PASTE_REAL_E2E=
 ZERO_TOUCH_BOUNDED_BATCH=
 CLI_PRODUCT_SURFACE_RECONCILIATION=PASS|FAIL
 CLI_PRODUCT_SURFACE_EVIDENCE=
@@ -532,3 +536,7 @@ BLOCKERS=
 ```
 
 `FINAL_STATUS=PASS` is invalid if any mandatory applicable gate lacks retained evidence.
+
+## Pending IE/AP release acceptance
+
+When the owner-approved IE/AP scope is admitted to a release candidate, require the exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Existing release gates remain mandatory; this planned scope has no PASS receipt.

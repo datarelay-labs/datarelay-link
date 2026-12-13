@@ -2,7 +2,7 @@
 
 > **Status:** Living roadmap aligned to the v2.4.0 Control Plane / Policy / MCP architecture
 > **Product Master:** `PRODUCT_MASTER.md`
-> **Public model:** `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public model:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Roadmap principle
 
@@ -26,7 +26,7 @@ runtime generation
 backup / migration
 canonical CLI nouns
 ConfigurationBundle + shared Change Plan
-AI-generated canonical CLI / copy-paste bundle workflow
+canonical CLI and ConfigurationBundle workflows; retained Native MCP behavior is separately scoped
 bounded Zero-Touch issuance (max 10/request and active unused)
 short-only Zero-Touch launcher (ZT-P0-CONTRACT-20261026, owner revision 2026-11-24)
 ```
@@ -48,6 +48,47 @@ broad vendor destination catalogs
 2. Implement locator lifecycle, platform selection, multi-stage downloads and idempotent retry. Keep configuration and all later-stage verification outside the customer command.
 3. Establish automatic first-claim enrollment and preserve downstream authentication, artifact integrity and signed service destinations. The initial unauthenticated execution risk is recorded, not a passed security gate.
 4. Regenerate artifacts, update structural tests, validate native Linux/macOS/Windows, exact-HEAD CI and real external enrollment/service E2E before qualification.
+
+### P0 — mandatory Server-mediated Agent installation and optional customer proxy (IN PROGRESS, owner decision 2026-12-12)
+
+Two features only; reuse the existing Internet Access / Controlled Egress engine and Agent lifecycle. No new forward/reverse proxy engine, package catalog, dependency resolver, package verification engine, mirror, cache, or new public listener/port. Preserve the normal agentless Internet Access contract and existing FRP engine. Direct and Enterprise single-443 are both in scope, using their configured existing endpoints (Direct normally control 443 / management 6099; single-443 443). No forced mode switch.
+
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+
+**Implementation gap (PR #344, inspected 2026-12-12 at `7db0fc9e`):** Server-local Agent/FRP artifacts and enrolled product update already exist. The signed Agent grant API and shell helper exist but the dependency installer does not call the helper; pre-enrollment authorization without Python is missing. The current grant returns the existing HTTP Egress listener and creates observed-source-IP Internet Access rules; these are not a qualified same-management-endpoint transport or per-session authorization across shared NAT. The API accepts repository endpoints from the caller, and currently requires WHITELIST mode. Resolve these gaps in the existing IE-1/IE-2 work, not by enabling ordinary Internet Access or exposing another port. No runtime or E2E completion is inferred from this design.
+
+| WBS | Minimum deliverable | Status |
+|---|---|---|
+| IE-1 | Complete Bootstrap/Enrollment grant before Python or Agent identity exists, and signed Agent grant for update/repair. Bind actual download sessions to grant identity, not NAT IP; server-authorized exact repository FQDN/port scope, expiry, cancellation, completion and revocation including live session closure. Reuse Egress checks/datapath without changing ordinary user Internet Access policy or requiring it to be enabled. | Partial: Agent grant API/helper exist; remaining integration planned |
+| IE-2 | Make Server-mediated downloads mandatory in both modes: connect existing apt/dnf/yum and installer helpers to authenticated management HTTPS transport; keep Server-local verified Agent/FRP artifacts, update/repair/reinstall and engine update on the same authority; reject external URL overrides/redirects on normal Agent paths. Scope proxy to installer processes, including no_proxy and package-manager config precedence. Native OS dependency resolution and signature checks unchanged. | Partial: local artifacts/update exist; dependency and lifecycle integration planned |
+| AP-1 | Optional per-Agent customer HTTP CONNECT proxy (including Basic authentication); existing Zero-Touch wizard adds optional proxy URL, initial download uses it, installer persists only local Agent settings; existing direct command unchanged. | Planned |
+| AP-2 | Use that setting for management, installer/update and FRP control (existing `transport.proxyURL`); add Agent-only `set proxy <URL>`, `show proxy`, `unset proxy`; preserve identity, services, port allocations and proxy setting across restart, synchronize and update. | Planned |
+| IE/AP-TEST | Native supported OS matrix, both modes, missing dependencies, no proxy/customer CONNECT/Basic proxy, install/update/repair/reboot, deny and shared NAT isolation, no direct upstream attempts, no new public port, real SSH/RDP/HTTP/HTTPS as applicable. | Planned / existing partial evidence is not full acceptance |
+
+First implementation action: prove a minimal authenticated transport from the pre-dependency Bootstrap to the existing Egress engine over configured management HTTPS (443 or configured management port). When a customer proxy is present, it connects only to the DRLink endpoint, not arbitrary repositories. An installation-scoped loopback adapter or existing HTTPS/WSS ingress adaptation may be used only as a thin transport to the same Egress engine if required; no second policy engine or reverse file relay. Validate initial downloader/runtime availability, HTTPS CONNECT chaining, FRP TCP/WSS proxy compatibility, TLS trust, and endpoint routing before selecting the smallest viable adapter. Do not assume plain HTTP proxy chaining works or that current agentless source-IP rules authenticate enrollment. Do not open a new public port or weaken existing trust to make a test pass.
+
+Acceptance additions: Both modes must pass with direct upstream access blocked and only configured DRLink endpoints allowed (plus pre-existing customer DNS/time infrastructure as needed). Verify no additional Egress listener exposure, no external DNS lookup by the installer for upstream downloads where proxy-side resolution applies, no direct upstream attempt even on failure, no OS-wide proxy/repository edits, and no residual grant. Exercise missing dependencies on native supported apt/dnf/yum hosts, manual/Zero-Touch, partial repair/reinstall, product and engine update, normal Internet-connected host still using Server, same-NAT unrelated host deny, expired/revoked grant and active-session closure, server unavailable/invalid TLS/digest/redirect, actual remote service traffic. macOS retains documented preinstalled prerequisites; do not silently install Xcode/Homebrew. Windows retains native prerequisites and hash-before-execute. AL2 compatibility only. Existing exact-HEAD and real-host qualification rules remain; no previous result is reclassified.
+
+Execution order: queue after admitted active work without repinning or taking over existing candidates; do not claim implementation or qualification from this roadmap. Canonical product decision: [Product Master](PRODUCT_MASTER.md); protocol and security: [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md); CLI: [CLI Reference](CLI_REFERENCE.md); acceptance: [Full User E2E](FULL_USER_E2E_SCENARIOS.md).
+
+### P0 — Upgrade reliability and backward compatibility (OPEN, Issue #328)
+
+Preserve existing enrolled identities, service references, reservations, CA
+trust, and CLI compatibility; do not replace the product or silently weaken
+trust. The incident-remediation workstream is coordinated in Issue #328.
+
+- UR-01/02: reproduce field failures and unify endpoint role/trust checks.
+- UR-03/04/05: reuse transactional snapshots and authoritative signed Server
+  references; add durable recovery, idempotent versioned migrations, and
+  observed/desired state convergence without guessing ambiguous bindings.
+- UR-06/07: Windows update/run-state failure taxonomy, execution preflight,
+  actionable diagnostics and verified recovery; never change Defender policy.
+- UR-08: isolated Windows native Rust supervisor PoC after the contracts stabilize.
+- UR-09/10: persistent current 2.4-line native update cohorts (v2.3.0 upgrade retired by owner 2026-11-30) and exact-artifact
+  acceptance receipts integrated with the existing release gates. CI success
+  alone does not qualify a release.
+- UR-11: MCP file operations distinguish authorized absence from denied access;
+  preserve authorization, OS account boundaries, path checks, and audit.
 
 ## 2. Phase DL-0 — proven relay foundation
 
@@ -327,6 +368,28 @@ Maintain and qualify the canonical [AI Access workflow](AI_ACCESS_MCP.md) and [C
 4. UID/GID/HOME/file ownership, Git and jobs; root only when expressly granted; current grant/owner checks, audit, denial diagnostics and tracked-job revocation.
 5. Installer/upgrade/rollback and exact-candidate tests: ordinary natural-language development + administration, root-only, read-only, denied root/account/cwd, multi-identity, overlapping rules, new trusted host with no additional Agent setup, migration and genuine ChatGPT connection. Reuse existing U-007, U-011, A-006 and C-006 IDs; do not mark PASS from documentation or synthetic tests.
 
+### Rust Native Universal MCP Bridge & Server — owner decision 2026-11-30
+
+**Status: CANDIDATE IMPLEMENTED on draft PR #332 (2026-12-01); NOT accepted, released or deployed. UMCP-6 four-client actual E2E and the production cutover remain NOT_RUN.** Follow-on to [LPERF #302](https://github.com/datarelay-labs/datarelay-link/issues/302), coordinated with #328 and the existing DL-9 release gates. No new product version or release is implied. The mandatory supported-client target is exactly **ChatGPT Web, Claude Web, Claude Code, Codex**. Other clients are outside this workstream, not implicitly supported. One standard Streamable HTTP/HTTPS endpoint; no client-specific bridge, extra client-side installation or proprietary transport.
+
+Reference the verified Rust OAuth/HTTP design and test contracts in [ISOC Universal MCP OAuth PR #15](https://github.com/isoc-labs/isoc-authenticated-web-mcp/pull/15) (runtime source 70dfaffc02ad60ff374d1d760a3bd82b3a1b9506); inspect actual source and licensing before reuse. Do not transplant ISOC site sessions or its independent identity database.
+
+| WBS | Deliverable | Exit condition |
+|---|---|---|
+| UMCP-1 | Rust native server foundation (Axum/Tokio or verified equivalent); inventory existing public routes, tools, schemas, protocol revisions, errors, state ownership and packaging | Baseline contract and Python-vs-Rust parity fixtures; one public endpoint, compatible modern and negotiated classic MCP handshake, bounded async I/O |
+| UMCP-2 | Standard OAuth, PKCE S256, DCR, CIMD, static registration and existing credential modes | Strict native loopback host/path matching with port-only flexibility at authorization; exact actual redirect at token exchange; public-client metadata/auth-method interoperability, HTTPS exact-match, issuer/resource binding, refresh/revoke, consent, malicious URI/SSRF/replay negatives; preserve existing approvals and credential modes |
+| UMCP-3 | Existing Control Plane integration | One authority for AI Identity, AI Access, token/approval state, policy, jobs, audit and SQLite; explicit authenticated local interface (e.g. permission-restricted Unix socket), no direct duplicate DB writer or authorization bypass; per-call current permission/ownership/OS-account checks; existing Server executor and Agent/FRP paths unchanged |
+| UMCP-4 | Integrate existing Rust runtime and retire redundant FFI/worker logic in MCP server | Reuse applicable bounded streaming, admission, result paging and cancellation semantics; keep Agent native helpers and unrelated egress implementation; no duplicate production MCP dispatcher |
+| UMCP-5 | Performance and security regression | Same workload and hardware baseline vs Rust, CPU/RSS/p95/p99/concurrency, file/output integrity, timeouts, cleanup, denied operations and #302 resource/latency acceptance; report measured results, not assumed gains |
+| UMCP-6 | Four-client actual E2E | Each named client on public trusted HTTPS: fresh OAuth, existing reconnect, discovery, allowed/denied tool, Server and Managed Host operations within grants, file/command results, refresh/revoke/relogin; test independent identities and no cross-account access; record exact version, source, evidence and limitations; synthetic tests do not substitute |
+| UMCP-7 | Upgrade, rollback, and legacy retirement | Same-state upgrade from actual previous binary, preserve credentials/identity/rules/durable job records and audit/host reservations; drain or cancel transient native Server jobs safely before restart, never replay commands, public TLS/Nginx routes and non-MCP vhosts, Zero-Touch and relay operation. Verify package/install/doctor/restart/backup/rollback and exact-head CI plus applicable user gates. After parity and rollback rehearsal, remove obsolete Python public MCP HTTP server, superseded OAuth/dispatch branches, fallback selectors, duplicate CLI paths, stale tests/docs and packaging references; keep required shared Python authority, Agent helpers and supported data migrations. No silently selectable old server in final candidate; rollback via verified previous artifact and current compatible state, never restore revoked credentials. |
+
+The Rust process owns MCP transport, protocol negotiation, OAuth HTTP handling and validation of incoming protocol/authentication messages. The boundary must preserve existing approval/credential semantics and avoid double processing or forwarding the same command twice. The existing Python Control Plane remains the sole durable authorization/state authority; define its narrow integration contract before moving OAuth logic, and remove superseded code only once no caller depends on it. A full Control Plane, Agent, CLI, TLS certificate lifecycle or FRP rewrite is not required. Keep one public endpoint and one current policy implementation. Production deployment, release and security-policy changes remain separately governed.
+
+**Concrete retirement inventory (initial source review, not deletion authorization):** replace `server/drlink-mcp-bridge.py` and the public HTTP/JSON-RPC/worker entry points in `lib/drlink_mcp_bridge.py` with the native service; update `server/drlink-mcp-bridge.service` and installer/project-file manifests rather than leave a parallel public server. Reconcile the old Server-side `DRLINK_MCP_WORKERS`, `DRLINK_MCP_RUNTIME` and native-library fallback selectors, FFI call sites in `lib/drlink_mcp_runtime.py`, and `tools/operator-native-mcp-*` rollout helpers against actual callers; remove only those rendered obsolete by the new Server, not shared Agent/egress paths. Retain `lib/drlink_control_plane.py` as the shared authority, `lib/drlink_mcp_full_control.py` and `lib/drlink_mcp_server_executor.py` execution contracts, and `lib/drlink_mcp_tls.py` certificate lifecycle unless a later verified replacement exists. Map every current MCP/OAuth/dispatch test to equivalent Rust or boundary regression coverage before retiring Python-server-only tests; add negative checks for old public service/entry-point imports, retired selectors, duplicate routes, stale package payloads and policy/identity drift. Check the final built and installed artifact, not source alone. Do not mistake Python test harnesses, historic release artifacts, required state migrations, or Agent-only helpers for obsolete public Server code. **Candidate status (2026-12-01):** on draft PR #332 the Python public server entry point, worker/runtime selectors and public transport are removed and guarded by `tests/test-umcp-python-server-retired.py`; the Agent/egress native libraries and their selectors are retained as out of scope.
+
+Documentation and code closure: reconcile all active product/operator/CLI/architecture/security/release/install/upgrade docs, examples, generated contracts and public guides with this decision; remove obsolete support claims and executable legacy paths, not evidence or necessary migration semantics. Historical performance results remain historical. Check references, imports, service manifests, installer and dist artifacts for retired symbols; tests must fail on accidental reintroduction. Preserve mandatory existing release gates and distinguish current implementation from target until exact-candidate evidence exists.
+
 ## 12. Phase DL-10 — canonical CLI implementation
 
 Implement guided root:
@@ -418,7 +481,9 @@ No stale test is allowed to redefine the approved architecture.
 
 **Status:** Required before v2.4.0 stable.
 
-Implement one shared Change Plan path for direct CLI, AI-generated commands, and declarative ConfigurationBundle input.
+Implement one shared Change Plan path for direct CLI and declarative ConfigurationBundle input.
+
+Generic external tools may help users formulate valid CLI or Bundle input; this is not a separate product adviser or export workflow. Retained Native MCP behavior remains separately scoped.
 
 Required closure:
 
@@ -431,7 +496,7 @@ revision conflict protection
 policy-impact confirmation
 redacted export
 secret exclusion
-AI copy/paste real CLI E2E
+Direct CLI and ConfigurationBundle real-user E2E; retained Native MCP user evidence where applicable
 CLIENT_ACTION_REQUIRED boundary
 Zero-Touch enrollment plans separate from ticket issuance
 max 10 tickets per issuance request
@@ -510,13 +575,15 @@ verify clean stable install/bootstrap/update
 
 ## Cross-release performance track LPERF — MCP multi-host and Internet Access CPU spikes
 
-**Status:** PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304) implementation in progress; integration and exact-candidate qualification outstanding. **Priority:** P0. **Implementation tracker:** [#302](https://github.com/datarelay-labs/datarelay-link/issues/302). No production deployment or release authority is implied. This bounded track covers existing AI Access/MCP and Internet Access planes.
+The R1–R3 architecture and measurements below are the prior bounded-runtime workstream evidence. DL-9 UMCP-1–7 is the later owner-approved public MCP Server replacement; its final Server must not retain the old selectable Python public runtime. Unrelated Agent and egress runtime contracts remain unchanged.
+
+**Status:** PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304) merged 2026-11-28 at `0ee814b639cb815c20e5d4ebe6a4cceb0e01ed1a`; scoped R1–R3 implementation/local qualification closed and selected installed checks recorded. Full real-user/release qualification remains distinct; see [Issue #302 merge/installed evidence](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7235625040). **Priority:** P0. **Implementation tracker:** [#302](https://github.com/datarelay-labs/datarelay-link/issues/302). No production deployment or release authority is implied. This bounded track covers existing AI Access/MCP and Internet Access planes.
 
 **Operator symptom:** CPU spikes and degraded responsiveness when several Managed Hosts are connected through MCP while the Link Server also handles outbound Internet Access. Actual deployed source HEAD, Bridge worker count, bottleneck, and production capacity have **not** been confirmed. Earlier [AUD-21 MCP dispatch findings](MCP_BRIDGE_DISPATCH_DESIGN.md) are historical evidence only; PR #304 and exact-candidate benchmarks govern current implementation status, not proof of current deployment.
 
 | WBS | Scope | Required result |
 | --- | --- | --- |
-| LPERF-0 | Read-only source/installed HEAD, topology, Worker count (including `DRLINK_MCP_WORKERS`), CPU cores/RAM and process profiles | Timestamped, source/host-bound baseline; preserve active worktrees |
+| LPERF-0 | Read-only source/installed HEAD, topology, Rust MCP server process/thread model, Agent worker count, CPU cores/RAM and process profiles | Timestamped, source/host-bound baseline; preserve active worktrees |
 | LPERF-1 | MCP 1/10/30 concurrent calls across 1/10/30 Managed Hosts, representative 100-Agent fleet | CPU user/system, RSS/PSS, context switches, queue/run/total p50/p95/p99, errors, worker fairness; compare historical 30-call p95 <= 500 ms target on valid topology |
 | LPERF-2 | Internet Access HTTP forward/HTTPS CONNECT and applicable Fixed TCP: 10/50/100 connections, churn and throughput | Connection p95, traffic throughput, CPU/socket/DNS/policy bottlenecks, failed/denied traffic receipts |
 | LPERF-3 | Simultaneous multi-host MCP + Internet Access workloads on one Server | Isolate cross-plane contention and distinguish CPU hotspots from scheduling, SQLite and network I/O |
@@ -524,7 +591,7 @@ verify clean stable install/bootstrap/update
 | LPERF-5 | Owner-selected bounded Rust runtime migration: R1 Internet Access/TCP relay, R2 MCP I/O/dispatch/streaming/backpressure, R3 Linux/macOS executor lifecycle helpers | Keep Python as the only CLI, identity, authorization, policy, DB/job/nonce/audit authority; Go FRP and PowerShell Windows Agent unchanged; locked dependencies, reproducible packaging, fail-closed rollback |
 | LPERF-6 | Integrate R1–R3, normative functional/security tests, regression, independent audit/fix/retest, eligible real E2E, load/soak/resource bounds, packaging/rollback and EN/KO docs | Exact-HEAD CI and real surface evidence; preserve SSRF/DNS-rebinding/CONNECT-SNI, revocation, audit, bounds and existing service limits; performance comparisons are not migration gates |
 
-**Current Rust migration checkpoint (2026-11-27, candidate `6b37687a`):** The owner selected Rust for the bounded native runtime scope and superseded conditional adoption and language-benchmark gates. Completed loopback PoC measurements remain historical evidence. R1 has a Rust `cdylib` relay behind the existing Python-authorized socket boundary, with Python-owned periodic canonical policy revalidation and an explicit Python rollback mode. The relay avoids treating a zero-capacity `recv` as peer EOF under backpressure; bounded request half-close and tail-preservation regression passes. Prior HUP payload-drain and inactive-descriptor CPU-spin fixes remain covered. R2 has a pinned Rust `cdylib` for bounded dispatch admission, the existing 1 MiB output retention/64 KiB cursor-page contract, 64 KiB request-body reads and response writes, and partial-write retry. Python retains MCP identity/policy, durable jobs, DB, audit, cursor validation, dispatch, result waits, HTTP/TLS framing and socket ownership. The existing Python connection writer applies socket backpressure. Native socket accept and result-wait ownership remain unfinished. R3 integrates bounded Rust stdout/stderr draining for Python-spawned Linux/macOS Agent and Server executors. Python retains account selection, process creation, input, timeout selection, process-group termination and reaping. Linux Rust-selected regressions passed: MCP bridge workers 17/17, Server full-control 24/24, Server local executor 8/8 and AI Agent/MCP harness 19/19. Apple Silicon workflow `45936908695` passed the stateful `kqueue` process lifecycle tests on a source-equivalent candidate; normal EOF no longer signals the process group, while required cleanup denial remains an error. The full `tests/run-fast-pr.sh` completed `FAST_PR=PASS` on exact artifact HEAD `6b37687a`, including Rust runtime, CLI, installer, rollback, artifact closure, secret scan and public metadata checks. Exact-head Engineering System and macOS portable and Windows client workflows pass; lint is still in progress. Apple Silicon remains unrun on this artifact-only commit. The Agent Python adapter is in the payload, but native shared libraries are not in installer bundles, so automatic product selection still uses Python. Reproducible supported-platform native packaging/provenance, exact-head CI/review convergence, actual gateway E2E, full load/soak/resource and rollback qualification remain open. The current authorized host inventory has one disconnected host with `ai_executor=not_ready`; no real-user E2E PASS is claimed.
+**Historical LPERF R1–R3 checkpoint (2026-11-27, candidate `6b37687a`):** The owner selected Rust for the bounded native runtime scope and superseded conditional adoption and language-benchmark gates. Completed loopback PoC measurements remain historical evidence. R1 has a Rust `cdylib` relay behind the existing Python-authorized socket boundary, with Python-owned periodic canonical policy revalidation and an explicit Python rollback mode. The relay avoids treating a zero-capacity `recv` as peer EOF under backpressure; bounded request half-close and tail-preservation regression passes. Prior HUP payload-drain and inactive-descriptor CPU-spin fixes remain covered. R2 has a pinned Rust `cdylib` for bounded dispatch admission, the existing 1 MiB output retention/64 KiB cursor-page contract, 64 KiB request-body reads and response writes, and partial-write retry. Python retains MCP identity/policy, durable jobs, DB, audit, cursor validation, dispatch, result waits, HTTP/TLS framing and socket ownership. The existing Python connection writer applies socket backpressure. Native socket accept and result-wait ownership remain unfinished. R3 integrates bounded Rust stdout/stderr draining for Python-spawned Linux/macOS Agent and Server executors. Python retains account selection, process creation, input, timeout selection, process-group termination and reaping. Linux Rust-selected regressions passed: MCP bridge workers 17/17, Server full-control 24/24, Server local executor 8/8 and AI Agent/MCP harness 19/19. Apple Silicon workflow `45936908695` passed the stateful `kqueue` process lifecycle tests on a source-equivalent candidate; normal EOF no longer signals the process group, while required cleanup denial remains an error. The full `tests/run-fast-pr.sh` completed `FAST_PR=PASS` on exact artifact HEAD `6b37687a`, including Rust runtime, CLI, installer, rollback, artifact closure, secret scan and public metadata checks. Exact-head Engineering System and macOS portable and Windows client workflows pass; lint is still in progress. Apple Silicon remains unrun on this artifact-only commit. The Agent Python adapter is in the payload, but native shared libraries are not in installer bundles, so automatic product selection still uses Python. Reproducible supported-platform native packaging/provenance, exact-head CI/review convergence, actual gateway E2E, full load/soak/resource and rollback qualification remain open. The current authorized host inventory has one disconnected host with `ai_executor=not_ready`; no real-user E2E PASS is claimed.
 
 **Incremental runtime correction (2026-11-27):** R2 now uses the Rust runtime to accept one ready connection from the listener Python has already bound. Rust marks accepted descriptors close-on-exec; Python wraps the descriptor and retains the peer/socket lifecycle, HTTP, TLS and authorization. Python mode remains the fallback, and `auto` retains Python accept for older native libraries without this symbol; explicit Rust mode fails closed. The Rust runtime also supplies the per-job condition wait/signal used by MCP result subscriptions. Python's DB watcher notifies it, while Python continues to read SQLite, verify job status/ownership, and consume durable results. Missing wait symbols preserve the Python event path in `auto` and fail closed in explicit Rust mode. MCP native process capture reports a final drain timeout as an error after closing streams and reaping the child instead of returning an ordinary successful capture. Focused Rust runtime (16/16), DB watcher (7/7), Bridge workers (18/18), Server full-control (24/24) and direct listener acceptance tests passed on the current source. Packaged native libraries/provenance, remaining R2 connection lifecycle and user-facing/load qualification remain open.
 
@@ -538,7 +605,7 @@ verify clean stable install/bootstrap/update
 
 **Apple Silicon lifecycle follow-up (2026-11-27, source fix pending):** Exact workflow dispatch on `1f40804` passed native build, pinned Rust tests, target provenance and Linux x86_64/ARM64, but Apple Silicon MCP lifecycle found `killpg(SIGKILL)` returning `EPERM` after an exited leader. Cleanup now reaps the owned leader, probes whether the process group still exists, and ignores the signal race only when the group is proven absent; an inaccessible surviving group remains fail-closed. Focused lifecycle/runtime tests pass 21/21, worker-selection 13/13, MCP full-control 25/25 and Server-local executor 9/9. Exact Apple Silicon rerun and final full gate are pending.
 
-Reuse `tests/test-mcp-bridge-scale-target.py`, `tests/run-egress-benchmark.py` and current Engineering System acceptance contracts. Do not change production settings, OAuth/AI Access, sensitive secrets, or installed services without applicable separate authorization. Link-chat implementation should proceed from [#302](https://github.com/datarelay-labs/datarelay-link/issues/302) LPERF-0 through LPERF-6 after verifying source and active actor state.
+Use current Rust Native MCP parity evidence, `tests/run-egress-benchmark.py` and current Engineering System acceptance contracts. Do not change production settings, OAuth/AI Access, sensitive secrets, or installed services without applicable separate authorization. Link-chat implementation should proceed from [#302](https://github.com/datarelay-labs/datarelay-link/issues/302) LPERF-0 through LPERF-6 after verifying source and active actor state.
 
 **Current strategic Rust continuation (2026-11-27, artifact candidate `b4e9fd2f`):** Target-native R1–R3 libraries are packaged for Linux x86_64/ARM64 Agent+Server and Apple Silicon Agent. The target provenance verifier checks tracked and untracked native inputs; Agent lineage and Server project manifests include package install/update/rollback paths. On this exact source/artifact candidate, native package selector/provenance tests passed 6/6, Agent payload lineage/install/upgrade passed, macOS native-library rollback passed, and the complete Server project update suite completed `SERVER_PROJECT_UPDATE_TESTS=PASS`, including egress/MCP runtime restoration and legacy snapshot rejection before mutation. Exact-head `tests/run-fast-pr.sh` completed `FAST_PR=PASS`. Exact PR CI passed (run `46025360791` covered Linux x86_64, Linux ARM64, portable macOS and Apple Silicon; PR lint, governance, enforcement, adoption and Linux PowerShell checks also passed). The exact-head Codex review reported no major issues; addressed line findings have focused regression evidence in the PR threads. No merge, release, deployment, or permission/auth change was made.
 
@@ -546,7 +613,7 @@ Reuse `tests/test-mcp-bridge-scale-target.py`, `tests/run-egress-benchmark.py` a
 
 The latest #302 owner decision keeps MCP mixed-load p95 at 500 ms preferred and 550 ms as the current ceiling, including soak qualification, while preserving the workload and all security/resource bounds. It conditionally permits 600 ms inclusive only after a representative controlled retest rules out avoidable contention/harness effects and evidence-based safe tuning establishes the best reasonably achievable result. The current evidence does not meet that condition, so the mixed-load test remains at 550 ms. On `b4e9fd2`, clean Rust-selected shared-plane waves completed 90/90 jobs, three denied MCP calls, 20/20 egress acknowledgements, one policy denial, 21 audit IDs, zero unauthorized jobs/connections and 38 fixture FDs. Measurements varied: p95 409/494 ms passed the preferred target; other unprofiled runs measured 562/569/592 ms and exceeded the current ceiling. A 3,600-second attempt stopped on p95 592 ms in wave 2; a later attempt stopped on p95 569 ms in its first wave. The standalone Rust MCP scale suite also missed at 531 ms for 30 distributed targets and 645 ms for 30 calls to one target. These failures remain open and no soak PASS is claimed. A fallback interval experiment had no benefit and was reverted. The existing full mixed workload, thresholds, audit/security checks and 3,600-second requirement are unchanged.
 
-The current authorized-host lookup still returns only `final-e2e-rocky9-pass2` with `connectivity=disconnected` and `ai_executor=not_ready`. Surface Reconciliation and real Direct/AI-assisted Full User E2E remain NOT_RUN. Local regressions do not substitute for those gates. Continue investigating the MCP p95 tail and rerun the same mixed workload/3,600-second soak only after the existing ceiling is met; continue unaffected integration and qualification work meanwhile.
+The recorded 2026-11-27 authorized-host lookup returned only `final-e2e-rocky9-pass2` with `connectivity=disconnected` and `ai_executor=not_ready`. Surface Reconciliation and real Direct/AI-assisted Full User E2E remain NOT_RUN. Local regressions do not substitute for those gates. Continue investigating the MCP p95 tail and rerun the same mixed workload/3,600-second soak only after the existing ceiling is met; continue unaffected integration and qualification work meanwhile.
 
 **Exact `dbac330` controlled mixed-load retest:** with no other local test running, 10 CPUs online, system CPU idle above 91%, no cgroup CPU throttling, and recent system CPU/memory/I/O pressure near zero, the Rust-selected shared-plane wave completed 90/90 MCP jobs, denied 3 unauthorized calls, acknowledged 20/20 Egress transfers, recorded 21 audit IDs, zero unauthorized jobs/upstream attempts, and 38 fixture FDs. MCP p95 was 543 ms: above the preferred 500 ms, within the owner-approved 550 ms mixed-load/soak ceiling. The 3,600-second run used the old 500 ms assertion and stopped on this first wave; it is not a soak PASS. The mixed-plane test now enforces the 550 ms ceiling and reports both thresholds. The standalone MCP scale characterization retains its 500 ms assertion. The conditional 600 ms allowance is not adopted: available evidence does not establish the required bottleneck diagnosis and best-reasonably-achievable safe tuning.
 
@@ -575,6 +642,38 @@ signed policy/export packages
 ```
 
 These additions should reuse, not replace, the v2.4 identity/Object/policy/database foundation.
+
+### Owner-approved CLI usability improvements (2026-12-01) — UX-02, UX-03, UX-06 only
+
+**Status:** IMPLEMENTED on feature branch `feat/cli-ux-02-03-06-20261201` (draft PR, not merged); focused regressions green. Surface Reconciliation, Full User E2E and exact-HEAD CI remain NOT_RUN until executed on the exact candidate. P0 and P1 below order this improvement workstream, not an automatic change to the frozen v2.4 release scope. Claude is the owner-requested implementer for this workstream. Reconcile active lanes and existing implementations first; do not duplicate or disrupt them. Implement only demonstrated gaps. No P2 expansion.
+
+**Mandatory simplicity contract:** Keep existing action-first verbs/resources, Server/Agent ownership, CLI menus, object/group model and shared Change Plan / policy engine. No new top-level commands, duplicate wizards, additional menu trees, parallel engines, mandatory parameters, or automatic authorization expansion. Existing commands, defaults, scripts and automation remain compatible. Common tasks must require no extra mandatory steps compared with the baseline; advanced controls stay optional/contextual. Use current installed help/catalog/grammar and CLI Master as the baseline; measure before/after user journeys (steps, prompts, required inputs, errors) rather than adding features for their own sake. Keep help, Tab, ?, Wizard, one-shot, ConfigurationBundle and applicable existing UI surfaces aligned. No separate new Web UI, VPN, DNS/SSH gateway, or unrelated feature.
+
+- [x] **UX-02 (P0) — purpose-oriented existing Wizard.** Starting from existing menus/named set flows, complete publishing a Remote Service, allowing Internet Access, or authorizing AI Access without forcing separate Object-menu visits for routine cases. Reuse exact matching objects; offer inline creation when needed, never silently pick ambiguous or broader objects. Preserve Agent-owned Remote Service mutation and Server-owned policies. Use existing reviewed Change Plan and context-local atomicity; do not claim distributed atomicity or silently create access grants. Preserve current defaults, cancellation and rollback. Acceptance: a new operator can complete each routine task using existing discovery/help, with no new mandatory prompt, duplicate object or unauthorized change; existing one-shot forms and advanced object management still work.
+- [x] **UX-03 (P0) — service-level diagnostics.** Extend existing status/detail and system diagnostics flows; select an existing host/service or policy context rather than creating a diagnostic command family. Report a concise status, first actionable failing stage and next action; additional evidence only on demand. Remote Access: endpoint, policy for the specified source, reservation, tunnel/Agent, target reachability. Internet Access: proxy, source/destination policy, DNS and upstream connection. AI Access: endpoint/TLS, verified identity, effective permission, executor readiness. Use existing read-only diagnostic mechanisms and safe probes; never execute an arbitrary command or change policy as a diagnostic. Distinguish configured, observed and externally unverified states; show NOT TESTED where evidence is absent. Acceptance: injected failures are localized accurately; healthy checks do not claim external connectivity without actual evidence; existing system diagnostics remain valid.
+- [x] **UX-06 (P1) — optional expiry of existing WHITELIST allow Rules.** Remote, Internet and AI Access use one optional Rule property, not a new Temporary Access resource/menu/service. New Rules default to permanent; an existing Rule edit that omits expiry preserves it. Keep the normal guided flow unchanged for permanent Rules; expose expiry as an optional field in the existing review/edit path, showing remaining time and absolute expiry when set. Proposed single additive one-shot field: `expires 24h` (duration), `expires <RFC3339 timestamp with offset>` (absolute), `expires never` (explicit clear); same semantics in ConfigurationBundle. Validate against existing grammar before finalizing the field; no aliases or additional commands. Persist UTC absolute expiry, preserve on restart, upgrade, backup/restore and export/import; relative duration resolves once at committed mutation, not on replay/preview/restart. Existing rows migrate as permanent. Disabled/expired states must be distinguished, and expired Rules retained for inspection and audit; explicit reviewed extension may reactivate an enabled expired Rule. Expiry is evaluated at runtime for each new authorization (including queued AI jobs before execution), not dependent on a cleanup timer; cached authorization cannot outlive expiry. Audit creation/change/expiry observation without per-request log flooding. Initial scope: WHITELIST allow only, no timed BLACKLIST, no automatic policy disable/delete or fallback to Remote Access no-policy ALLOW when last Rule expires. Other valid grants remain effective. Fail closed for invalid time/state; test clock changes and stale generations. **Admission-only expiry:** new connections/requests/jobs denied at expiry unless separately allowed; already admitted TCP/CONNECT sessions and executing jobs are not guaranteed to terminate, and the Wizard/help must state this clearly. Hard session cutoff is not included; do not present expiry as a hard disconnect. Acceptance: permanent compatibility, omission/clear/extend, absolute-time roundtrip, overlapping grants, last-rule expiry, disabled/expired distinction, restart/upgrade/restore, cache-boundary and real negative authorization evidence across the three planes.
+
+**Implementation record (2026-12-01):** UX-02 (existing Wizard reuses exact objects and creates inline), UX-03 (`show remote-service` / `show internet-access` / `show ai-access` diagnosis, `NOT TESTED` without evidence) and UX-06 (`expires` one-shot field, ConfigurationBundle `expires`, Wizard review and `show` display, admission-only disclosure, per-plane evaluation, queued AI job re-check at claim, deduplicated expiry-observation audit) are implemented without a new command, menu or resource. Still NOT_RUN: Surface Reconciliation, Full User E2E on the exact candidate, exact-HEAD CI, and a real-network negative authorization run (the three planes are covered by in-process authorization tests only). Not included by design: hard session/job cutoff and timed BLACKLIST.
+
+**Real-environment verification (2026-12-01, installed Server + Agent, candidate 3cf561da; CI wiring fix 183beb50):** F1a and F1b are resolved without widening the egress DB permission: the first lapsed-Rule denial writes exactly one `rule-expiry-observed` audit event for Remote (real Agent destination) and Internet (egress relays through the drlink-access private socket; a regression found while verifying — egress could not import `drlink_expiry_relay` from the non-listable lib dir and failed Internet Access closed — is fixed and covered by `tests/test-egress-runtime-no-list-permission.py`). Executed on the real product: Remote allow ×2 / lapsed deny ×3 / one audit event; Internet allow / out-of-rule deny / expiry (`EXPIRED`) with one audit event; upgrade state preservation (f92d774b and c97f35eb → candidates); Server reboot continuity (state, Rules, audit, relay socket recreated, Agent reconnect); Zero-Touch enrollment through the guided TTY flow (ticket issued, one-time command never recorded; the earlier stall was a test-driver error, not a product defect); UX-03 `show remote-service` on the real Agent — baseline HEALTHY, target stopped (status stays HEALTHY and reports `Target reachability = NOT TESTED`, by design), Agent tunnel stopped (`DEGRADED`, first failing stage `Tunnel/Agent`, next action), disabled, restored; U-002/U-005 HTTP, HTTPS, Custom TCP and Fixed TCP allow plus deny after Rule removal, Fixed endpoint unchanged across Agent restart; AI Access real MCP bridge allow (audited) and deny (`NO_COMPLETE_EXECUTION_GRANT`, audited). NOT_RUN/BLOCKED: AI Access new-identity provisioning and Rule expiry through the real bridge (OAuth user consent), Termius GUI (user), and the remaining Full User E2E IDs that need two independently assigned Servers, persona receipts and clean-room gates. Details: Issue #45 `[Claude]` comment and the validation ledger.
+
+**Server-managed Remote Service verification (2026-12-03, Server + Linux Agent, candidate 27198375; PR #337, Issue #45):** a real-traffic check found that queueing and acknowledging a Managed Host Remote Service request advanced the config revision without advancing the runtime generation, so live user traffic failed closed with `GENERATION_MISMATCH` after every request; both mutations now recompile the runtime in the same commit (regression `tests/test-runtime-generation-atomicity.py`), and `drlink_v24.py` is now an allocator runtime helper so an upgrade restarts the long-running allocator when it changes (`tests/test-core-correctness-lifecycle.sh`). Executed on the real product: Server-initiated add, edit, disable, enable and delete of an Agent-owned Remote Service with HTTP/HTTPS/TCP/SSH traffic probes after each step, other services and public ports unchanged, a re-created service regains its previous public port, offline queue stays `PENDING` and the reconnecting Agent reports `CONFLICT` for a diverged local edit, and a duplicate destination+Service Object request fails closed with no change. A duplicate destination+Service Object is now rejected at queue time by the Server CLI with the existing Remote Service name and the `unset managed-host <HOST> remote-service <NAME>` resolution (no request is created), and `show managed-host <HOST> remote-services` adds a one-line cause and resolution under each `FAILED` request (`APPLY_FAILED`, `CONFLICT`, `INTERRUPTED`) instead of only the reason code (`tests/test-v24-remote-service-distributed-atomicity.py`). Also executed on the real product with the upgraded candidate: the allocator restarted automatically during the upgrade (PID changed, no manual step), and the Server CLI wizard create (Apply), edit (Before/After review, disable) and cancel (Ctrl-C and Cancel menu) with real traffic after each step. NOT_RUN: macOS real host, Full E2E (owner feedback pending).
+
+### Owner feedback — central Remote Service management (2026-12-03)
+
+- [ ] **Server managed-host Remote Service lifecycle.** Extend existing host
+  selection with remote-service Tab completion, reviewed wizard, one-shot
+  create/edit/enable/disable and confirmed deletion. Use the authenticated
+  Agent lifecycle exchange; preserve Agent ownership, endpoint reservation and
+  access policy. Queue and acknowledge typed requests, reject stale definitions,
+  prevent replay, and display pending/failed separately from runtime health.
+  The Python lifecycle worker (Linux/macOS) and the PowerShell lifecycle worker
+  (Windows) both apply the typed requests; exact-candidate CI and native
+  Server/Agent traffic acceptance remain required before claiming complete
+  cross-platform delivery. User acceptance precedes
+  Full User E2E.
+
+**Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
 
 ## 19. Stable non-goals
 
@@ -619,9 +718,12 @@ Reason:
 Narrowing systemd User=/CapabilityBoundingSet= for drlink-access,
 drlink-client (frpc), drlink-server (frps), and the allocator requires
 platform-specific installer compatibility validation (Amazon Linux 2 and
-older systemd) plus dual-role file ownership audits. Shipping that during
-v2.4.0 qualification risks installer/runtime instability for the 1–50 client
-target without changing the product contract.
+older systemd). Shipping that during v2.4.0 qualification risks
+installer/runtime instability for the 1–50 client target without changing the
+product contract.
+
+The former dual-role file-ownership audit is out of current scope because
+supported installations use one role per host.
 
 Post-v2.4 follow-up:
 
@@ -650,7 +752,7 @@ zero, and only the first of three `vmstat` samples showed swap-in/out. Raw log:
 `/tmp/lperf-shared-plane-7a4b886-soak-3600.log`. This is synthetic local lab
 qualification, not installed-service or real-user E2E.
 
-The current authorized-host inventory still contains only
+The recorded 2026-11-27 authorized-host inventory contained only
 `final-e2e-rocky9-pass2` with `connectivity=disconnected` and
 `ai_executor=not_ready`. Surface Reconciliation and real Direct/AI-assisted
 Full User E2E remain NOT_RUN. No production, merge, release, or permission/auth
@@ -674,6 +776,42 @@ Full User E2E remain **NOT_RUN/BLOCKED**. The owner-approved exception closes
 this Rust workstream's implementation/local qualification only and records the
 residual real-user validation risk. It does not convert unexecuted E2E to PASS,
 weaken any global E2E/security/release requirement, or authorize release.
-PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
-authorization and global gates. Real-user E2E and release qualification are
-deferred.
+At the scoped closeout checkpoint PR #304 was OPEN/DRAFT. It subsequently merged on 2026-11-28 at `0ee814b639cb815c20e5d4ebe6a4cceb0e01ed1a` under owner authorization; selected installed checks and start of real E2E were recorded in [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7235625040). Do not infer full real-user or release PASS from these earlier results. The new UMCP workstream is separate.
+
+## Independent full audit — integrated defect list and fix priority (2026-12-03, Issue #45, audited HEAD `caed4587`)
+
+Claude and ChatGPT audited the same HEAD independently; the merged result is
+IA-01…IA-22 in Issue #45 (comment 7366748139) and on dev-drlink
+`/home/aella/audit/AUDIT-INTEGRATED-20261203-caed4587.md`. This entry records
+priorities only. It does not convert any NOT_RUN item to PASS, lower the MCP
+mixed-load p95 ceiling (500 ms preferred / 550 ms max), exclude any test, or
+authorize merge, deployment or release. The full audit is not complete; the
+UNVERIFIED list in the report remains open.
+
+- [ ] **P0 — AI Access claim-time re-evaluation (IA-01/02/03).** A queued AI job
+  must be re-authorized against current Rules, identity and path operand when it
+  is claimed; temporary-Rule expiry must not be masked by an unrelated permanent
+  Rule; an empty stored `expires_at` must fail closed.
+- [ ] **P0 — Restore and pending-intent integrity (IA-05, IA-04).** Restore must
+  reconcile Server-managed Remote Service requests the way it reconciles AI jobs,
+  and a pending request must protect the Service Object it references.
+- [ ] **P1 — Remote Service request lifecycle (IA-08, IA-06, IA-07, IA-09, IA-10, IA-12).**
+  Cancel/withdraw/expire for PENDING, consistent state after transient catalog
+  failure, rollback that accounts for queued requests, duplicate destination
+  rejection, accurate INTERRUPTED reporting, status/retention without silent loss.
+- [ ] **P2 — Management response MAC and upgrade restart coverage (IA-14, IA-15, IA-18),
+  central wizard create/edit (IA-13).**
+- IA-19 (MCP mixed-load p95) is withdrawn as a defect. The audit first ran the
+  gate without `SCALE_AGENT_PROCS=8 SCALE_SERVER_PROCS=2 SCALE_BRIDGE_PROCS=8`
+  (one process, one GIL: ~2.5 s, the harness-configuration failure recorded
+  above). With the documented topology the shared-plane gate passes (p95 436 ms,
+  90/90 jobs, 20/20 acks, 21 audit IDs, 0 forbidden connects). Targets and tests
+  are unchanged. Open LOW observation: the standalone single-host worst case
+  measured 507 ms once against its retained 500 ms assertion (unregistered
+  characterization); repeat it before any decision, and consider a runner
+  default or warning for the topology variables.
+- [ ] **P3 — IA-11, IA-16, IA-17, IA-20, IA-21, IA-22** (messages, insecure-TLS env
+  guard, constant-time token compare, apple-silicon gating, expiry-relay failure
+  handling, documentation consistency).
+- Recorded design decision, not a defect: the fixed Zero-Touch entry uses
+  `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.

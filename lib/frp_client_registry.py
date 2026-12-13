@@ -112,12 +112,21 @@ def is_loopback_ip(value):
     return ipaddress.ip_address(parsed).is_loopback
 
 
-def first_forwarded_ip(value):
+def trusted_forwarded_ip(value):
+    """Rightmost forwarded hop that is not itself a loopback proxy.
+
+    A reverse proxy appends the address it actually observed, so only the
+    right-hand end of the chain is trustworthy; hops to its left are whatever
+    the client chose to send. Returns None when nothing usable remains
+    (empty, an unparseable hop, or a chain of loopback hops only).
+    """
     if value is None:
         return None
-    for part in str(value).split(','):
+    for part in reversed(str(value).split(',')):
         parsed = normalize_ip(part)
-        if parsed is not None:
+        if parsed is None:
+            return None
+        if not is_loopback_ip(parsed):
             return parsed
     return None
 
@@ -125,15 +134,19 @@ def first_forwarded_ip(value):
 def request_source_ip(peer_host, headers=None):
     """Return the observed request source IP.
 
-    Trust X-Forwarded-For only when the TCP peer is loopback (nginx on
-    single443). Otherwise use the socket peer. Never use source IP as
-    identity.
+    Forwarding headers are considered only when the TCP peer is loopback (a
+    local reverse proxy such as nginx or cloudflared); even then only the
+    rightmost non-loopback hop counts, so a client cannot choose its own source
+    or rate-limit identity by prepending hops. An unusable chain fails closed to
+    the socket peer. Never use source IP as identity.
     """
     peer = normalize_ip(peer_host)
     if peer is not None and is_loopback_ip(peer):
-        forwarded = first_forwarded_ip(header_get(headers, 'X-Forwarded-For'))
-        if forwarded is None:
-            forwarded = first_forwarded_ip(header_get(headers, 'X-Real-IP'))
+        chain = header_get(headers, 'X-Forwarded-For')
+        if str(chain or '').strip():
+            forwarded = trusted_forwarded_ip(chain)
+        else:
+            forwarded = trusted_forwarded_ip(header_get(headers, 'X-Real-IP'))
         if forwarded is not None:
             return forwarded
     return peer

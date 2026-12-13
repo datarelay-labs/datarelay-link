@@ -3,7 +3,7 @@
 > **Document role:** Protocol and security behavior for the Internet Access plane
 > **Status:** v2.4.0 target architecture; implementation qualification pending
 > **Policy model:** deny-by-default WHITELIST Internet Access policy using the shared v2.4 control plane
-> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 ## 1. Purpose
 
@@ -58,6 +58,52 @@ Merge and preserve the pre-existing `no_proxy` and `NO_PROXY` bypass entries nee
 Applications that use an application-specific standard proxy setting may use that instead, but it must resolve to the same Data Relay Link endpoint. Prefer process-scoped or temporary test configuration. If qualification changes persistent application proxy configuration, capture the pre-test value/state and restore it exactly (or remove the test-only override when none existed) before the scenario can PASS. For APT, prefer a temporary `APT_CONFIG` plus temporary source/list/cache paths; only modify persistent `Acquire::http::Proxy` / `Acquire::https::Proxy` configuration when necessary, and then restore the prior bytes/absence during cleanup.
 
 A per-command proxy override such as `curl -x ...` is useful for diagnostics, but it is not sufficient evidence that the protected-host user workflow works as designed.
+
+### 2.2 Planned installation/update use of the existing engine (owner 2026-12-11)
+
+Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. The Agent installer must reuse the same Egress engine when external dependencies are needed in either deployment mode through a separately authenticated, time-bounded installation grant. Before Agent installation, the valid Bootstrap/Enrollment flow obtains this grant; an installed Agent update uses its existing authenticated identity. Grant scope is installation repository FQDN/port and lifetime only; no package-by-package engine. Ordinary source-IP rules, user policy and default DENY are not relaxed, and shared NAT/customer Proxy IP is never sufficient to identify a grant holder. Existing FQDN, SNI/CONNECT, DNS, SSRF and revalidation protections apply. HTTPS CONNECT does not prove file/package purpose; destination restrictions and short lifetime bound this deliberate limitation.
+
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+
+Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. The actual data connection must authenticate the grant, not merely the grant creation request; server-authorized repository scope and existing protections apply to each connection. Installation grant is independent of ordinary Internet Access activation or policy mode and must not alter that policy. **Implementation gap (PR #344, inspected 2026-12-12 at `7db0fc9e`):** Server-local Agent/FRP artifacts and enrolled product update already exist. The signed Agent grant API and shell helper exist but the dependency installer does not call the helper; pre-enrollment authorization without Python is missing. The current grant returns the existing HTTP Egress listener and creates observed-source-IP Internet Access rules; these are not a qualified same-management-endpoint transport or per-session authorization across shared NAT. The API accepts repository endpoints from the caller, and currently requires WHITELIST mode. Resolve these gaps in the existing IE-1/IE-2 work, not by enabling ordinary Internet Access or exposing another port. No runtime or E2E completion is inferred from this design.
+
+See roadmap IE-1/2 and deployment modes; this is planned, not yet supported.
+
+### 2.3 Implemented grant API and Agent helper (IE-1/IE-2)
+
+Installation and update downloads reuse the existing Egress engine through a short-lived, scoped grant. There is no second proxy, no package mirror or cache, and no new public port.
+
+An enrolled Agent opens and closes a grant over the existing signed management channel:
+
+```text
+POST /v1/install-grant        {"repositories": ["archive.ubuntu.com:80"], "lifetime_sec": 900}
+POST /v1/install-grant/close  {"grant_id": "ig_..."}
+```
+
+Both operations carry the standard management signature, timestamp and nonce, so an unsigned or replayed request is refused and changes nothing. The Server binds the grant to the Agent identity that signed the request and to the source address it actually observed; a grant cannot be closed by another identity.
+
+A grant is stored in the authoritative Internet Access policy (section 3), not in `egress-control.json`: for each requested repository endpoint the Server creates one run-owned Host object for the observed `/32` source, one exact-FQDN object, and one enabled allow rule (`igrant-<id>-<n>`, tcp, port 80 or 443), plus a `0600` record in `install-grants.json` beside the control database. Rules are enabled last, so a partly built grant never allows traffic, and the policy mode is never changed: a grant is refused unless Internet Access is already in WHITELIST mode. Every other destination, port, protocol and source stays at the engine's default DENY. One holder has at most one active grant, grants expire (default 900 s, maximum 3600 s), and expiry, completion, cancellation or revocation removes the grant's own rules and objects; expired grants are closed by the next signed management request (at most every 15 s) and when a new grant is opened. Existing objects and rules are never modified.
+
+This section describes the grant API and Agent helper only. The Server API and Agent-side helper (`frp_client_install_grant_run`, which opens a grant, runs one command with the endpoint as its process environment and closes the grant) are implemented and tested. The installer and update flows do not call the helper yet; wiring it into the package-manager steps is the planned IE roadmap item in section 2.2 and has not been run on a real restricted network.
+
+The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
+
+#### Installation grant store lock
+
+Grant record reads and read-modify-write operations share one private lock across
+Server workers. Waiting to acquire it is bounded to 10 seconds; this is not a
+maximum hold duration. Once acquired, the lock covers local grant-store I/O and
+the corresponding Internet Access database changes or cleanup. Opening a grant
+accepts at most eight repository endpoints, and the critical section makes no
+network calls. SQLite busy waits are bounded to 5 seconds per database lock
+acquisition. There is no separate hard wall-clock hold deadline: releasing a
+lock while policy and grant records are being changed would be unsafe, and OS
+scheduling or storage stalls can extend the hold.
+
+A lock-file symlink or unsafe path is refused. Temporary resource pressure while
+opening the store lock maps to HTTP 503 with `error_class=SERVER_BUSY`, so
+callers can retry shortly. This does not relax Internet Access policy or leave a
+partial grant.
 
 ## 3. Policy authority
 
@@ -200,6 +246,14 @@ Where the implementation can observe TLS SNI for CONNECT validation, the request
 
 If the implementation cannot safely bind the request to the expected destination identity, fail closed.
 
+The Agent's proxy route probe opens and closes an FRP `CONNECT` tunnel without
+sending a TLS ClientHello. The gateway therefore records a
+`POST_CONNECT_TLS_IDENTITY_DENY` for that probe and closes it, as required by
+the fail-closed identity check. A later real FRP connection sends its TLS
+ClientHello and is evaluated against the expected SNI. Operators can see this
+probe DENY beside a successful route check; it is expected probe traffic and
+does not indicate that the TLS identity policy was relaxed or bypassed.
+
 ## 9. ECH
 
 If Encrypted ClientHello prevents required destination/SNI validation in a security path that depends on it, the connection must not silently bypass the check. The implementation may deny the affected connection unless another verified binding mechanism is available.
@@ -303,7 +357,7 @@ Unsafe broad forms such as generic public-suffix-wide authorization are rejected
 
 ## 17. Fixed TCP outbound listener — unqualified architecture target
 
-The controlling public product contract (PRODUCT_MASTER.md sections 13 and 28, CLI/AI Master section 9) defines Fixed TCP as a Service Object subtype and allocates its external endpoint when a Remote Service uses that subtype. The public Internet Access surface is the TCP/HTTP/HTTPS CONNECT policy and proxy path. A separately provisioned outbound listener for proxy-unaware applications is an architecture target, not a currently qualified or advertised independent public resource. Internal runtime/legacy CRUD is not a supported provisioning surface. This does not remove or weaken any existing runtime security checks.
+The controlling public product contract (PRODUCT_MASTER.md sections 13 and 28, CLI Master section 9) defines Fixed TCP as a Service Object subtype and allocates its external endpoint when a Remote Service uses that subtype. The public Internet Access surface is the TCP/HTTP/HTTPS CONNECT policy and proxy path. A separately provisioned outbound listener for proxy-unaware applications is an architecture target, not a currently qualified or advertised independent public resource. Internal runtime/legacy CRUD is not a supported provisioning surface. This does not remove or weaken any existing runtime security checks.
 
 If a candidate advertises such an outbound listener or exposes a supported public provisioning journey, U-012 must exercise its actual allowed and denied traffic; absence or failure of a claimed path is a finding. Otherwise record its applicability based on the current public catalog and the governing contract, and exercise the other U-012 paths. Do not use obsolete commands, fabricate listener configuration, or substitute inbound Remote Access traffic.
 

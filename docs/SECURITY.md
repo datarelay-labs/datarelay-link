@@ -2,7 +2,7 @@
 
 > **Document role:** Canonical security invariants and trust boundaries
 > **Status:** v2.4.0 target architecture; implementation qualification pending
-> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
+> **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 `Data Relay Link` **2.4.0**
 Pinned FRP version: **0.71.0**
@@ -174,6 +174,12 @@ Ambiguous parsing or unsafe resolution fails closed.
 
 Internet Access does not turn Managed Host enrollment identity into a proxy authentication credential. A Managed Host used as an Internet Access source remains an address-backed selector: the observed proxy peer IP must match an eligible active address reported for that Managed Host. Internet Access is WHITELIST-only, so inability to prove the source identity is simply a failed match and therefore DENY. This preserves the separate durable Managed Host identity model while refusing to invent per-host identity across NAT.
 
+### 11.1 Mandatory installation-only Egress grant (target, both modes)
+
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+
+The ordinary agentless Internet Access source model above is unchanged. The installer-specific exception is a separate authenticated, expiring grant bound to valid Bootstrap/Enrollment (before Agent exists) or existing authenticated Agent update; not an enrollment credential usable as a general Internet Access login. Default DENY for invalid/expired/revoked grants, non-approved repository destinations, private/special addresses and arbitrary Internet requests. Preserve existing DNS, exact-IP, SNI/CONNECT, redirect destination checks, resource limits and audit; close active install access on completion/cancellation/revocation/expiry. No reliance on a shared NAT or customer Proxy IP. Authenticate the actual download session and bind it to the grant holder, not only issuance; validate requested repositories against server-authorized installation scope and deny unapproved destinations. No source-IP-only temporary allow rule may satisfy this contract. Ordinary user Internet Access configuration and mode remain unchanged; no enablement prerequisite. Close active granted sessions on expiry/revoke/completion. Native package-manager verification and current product artifact trust remain; no new package verification engine. HTTPS CONNECT cannot enforce package-level purpose, so scope is repository FQDN/port plus short-lived authorization. Do not forward customer proxy credentials to upstream repositories or expose them in generated commands, URLs, logs, support bundles or config exports. Store credentials only in the Agent's protected local secret storage; use safe local input for first download authentication. No global OS proxy mutation or silent direct fallback. Existing unauthenticated Stage-0 risk is not waived; do not send grant secrets over an unauthenticated management channel. See Zero-Touch contract and roadmap IE/AP. Planned.
+
 ## 12. Object context validation
 
 Objects are neutral but context validation is mandatory.
@@ -238,7 +244,7 @@ For the eight-character entry target, issuance grants a sensitive, expiring bear
 
 An Enrollment Code is a one-time authorization credential. Once consumed, it must fail fresh-install/re-enrollment preflight and cannot be used again after uninstall/reinstall. The only exception is crash/lost-response recovery for the **same enrollment transaction**: current clients persist a random 128-bit `operation_id` in protected pending-enrollment state before `/enroll`; the Server binds the successful Enrollment record to that operation ID and permits replay only when the same operation ID, management identity, and service set are presented. A new operation ID is a new transaction and requires a new Enrollment Code. Legacy pending transactions without an operation ID retain only the older same-key/same-services replay compatibility path.
 
-ConfigurationBundle and AI-assisted configuration are never secret-distribution channels. Applying a bundle that attempts to embed a raw enrollment ticket, install credential, private key, OAuth/static bearer secret, or equivalent protected value fails validation before mutation.
+ConfigurationBundle is never a secret-distribution channel. Applying a bundle that attempts to embed a raw enrollment ticket, install credential, private key, OAuth/static bearer secret, or equivalent protected value fails validation before mutation.
 
 ## 15. PKI and management identity
 
@@ -251,6 +257,8 @@ Agent↔Server management operations (`/v1/catalog`, `/v1/remote-services`) reus
 Do not reuse an upstream FRP token as a general management or MCP credential.
 
 ## 16. MCP Bridge trust boundary
+
+The approved next architecture is the [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) for ChatGPT Web, Claude Web, Claude Code and Codex. Use one authorization/state authority; no direct alternate DB writer, duplicate policy engine, trusted client-name shortcut, automatic consent or permission widening. Native loopback flexibility is restricted to port changes for an otherwise matching callback at authorization; bind token exchange to the actual authorized URI. Validate issuer/resource, PKCE, client metadata and SSRF defenses. Existing grants, revocation and audit remain authoritative. This planned migration does not establish runtime compliance.
 
 MCP is included in the v2.4.0 target.
 
@@ -406,7 +414,7 @@ For file operations, store path, byte count/direction, result, and rule attribut
 
 A new MCP tool call sees current policy.
 
-A command already running is not implicitly killed by a later policy edit unless the operator invokes an explicit cancellation mechanism.
+A previously authorized operation is not terminated solely by an unrelated policy edit. For tracked native Server jobs, loss of the effective grant or account eligibility requires cancellation and denies subsequent input/poll/stop access under the current native execution contract (see [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md)); explicit cancellation and the existing Managed Host lifecycle remain distinct. Never reuse a stale authorization decision for a new invocation.
 
 ## 26. Audit integrity
 

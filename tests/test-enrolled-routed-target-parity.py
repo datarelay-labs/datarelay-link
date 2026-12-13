@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,7 @@ if not LIB.is_dir():
     LIB = Path("/usr/local/lib/drlink")
 sys.path.insert(0, str(LIB))
 
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_runtime_policy as rp  # noqa: E402
 import drlink_upgrade_reconcile as ur  # noqa: E402
@@ -83,6 +84,12 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             addresses=[{"address": "198.51.100.10", "active": True}],
         )
 
+    def test_projection_classification_failure_is_not_silently_skipped(self):
+        with mock.patch.object(ur, "is_v24_runtime_projection",
+                               side_effect=RuntimeError("injected classification failure")):
+            with self.assertRaisesRegex(ControlPlaneError, "Could not determine"):
+                self._publish()
+
     def _server_rows(self):
         return [dict(r) for r in self.server.conn.execute(
             "SELECT s.name, s.public_port, s.target_host, s.target_mode, "
@@ -105,6 +112,21 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
                 self.assertEqual(actual, expected)
         for loopback in ("127.0.0.1", "localhost"):
             self.assertIsNone(v24.enrolled_target_object_name(loopback))
+
+    def test_failed_multi_service_enrollment_leaves_no_partial_sqlite_state(self):
+        from unittest.mock import patch
+        before = self.server.current_revision()
+        original = self.server.set_published_service
+        def fail_second(client, name, **kwargs):
+            if name == "aio-ssh":
+                raise RuntimeError("injected second publication failure")
+            return original(client, name, **kwargs)
+        with patch.object(self.server, "set_published_service", side_effect=fail_second):
+            with self.assertRaises(Exception):
+                self._publish()
+        self.assertIsNone(self.server.get_client(CLIENT))
+        self.assertEqual(self._server_rows(), [])
+        self.assertEqual(self.server.current_revision(), before)
 
     def test_enrollment_lan_targets_are_bound_not_self(self):
         self._publish()
@@ -393,6 +415,39 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             (row["published_id"],),
         ).fetchone()
         self.assertIn("diverges", ur.server_target_projection_reason(self.server, pub, meta))
+
+    def test_changed_referenced_network_object_is_authoritative_drift(self):
+        self._publish()
+        row = self._server_rows()[1]
+        obj = self.server.get_object(row["destination_name"])
+        self.server.conn.execute(
+            "UPDATE object_values SET value=?, normalized=? WHERE object_id=?",
+            ("192.0.2.77", "192.0.2.77", obj["id"]),
+        )
+        pub = self.server.conn.execute(
+            "SELECT * FROM published_services WHERE id=?", (row["published_id"],)
+        ).fetchone()
+        meta = self.server.conn.execute(
+            "SELECT * FROM remote_service_meta WHERE service_id=?",
+            (row["published_id"],),
+        ).fetchone()
+        self.assertIn("diverges", ur.server_target_projection_reason(self.server, pub, meta))
+
+    def test_changed_referenced_service_object_is_authoritative_drift(self):
+        self._publish()
+        row = self._server_rows()[1]
+        self.server.conn.execute(
+            "UPDATE service_objects SET port=port+1 WHERE id=?",
+            (row["service_object_id"],),
+        )
+        pub = self.server.conn.execute(
+            "SELECT * FROM published_services WHERE id=?", (row["published_id"],)
+        ).fetchone()
+        meta = self.server.conn.execute(
+            "SELECT * FROM remote_service_meta WHERE service_id=?",
+            (row["published_id"],),
+        ).fetchone()
+        self.assertIn("Service Object port", ur.server_target_projection_reason(self.server, pub, meta))
 
 
 if __name__ == "__main__":

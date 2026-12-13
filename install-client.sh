@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 _FRP_INSTALL_CLIENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Bash 4.2 (Amazon Linux 2) may drop BASH_SOURCE[0] inside a
@@ -382,6 +383,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_frpc_supervisor.py
 Restart=always
 RestartSec=5
@@ -596,6 +598,30 @@ frp_client_repair_server_mismatch_guidance() {
   fi
 }
 
+frp_client_validate_server_repair_bundle() {
+  local local_info origin ca expected_installer previous_allocator
+  local_info="$(frp_client_server_local_update_origin)" || {
+    echo "ERROR: partial Agent repair requires the configured Server's qualified installer." >&2
+    return 1
+  }
+  IFS=$'\t' read -r origin ca <<<"$local_info"
+  expected_installer="${origin%/}/artifacts/agent/bootstrap-client.sh"
+  if [[ -z "${FRP_INSTALLER_URL:-}" || "$FRP_INSTALLER_URL" != "$expected_installer" \
+        || -z "${FRP_BUNDLE_FILE:-}" || ! -f "$FRP_BUNDLE_FILE" ]]; then
+    echo "ERROR: partial Agent repair must use the exact Server-local qualified installer bundle." >&2
+    return 1
+  fi
+  previous_allocator="${ALLOCATOR_URL:-}"
+  ALLOCATOR_URL="${origin%/}/enroll"
+  if ! frp_client_verify_fresh_source_provenance "$ca"; then
+    ALLOCATOR_URL="$previous_allocator"
+    echo "ERROR: partial Agent repair bundle failed Server qualification." >&2
+    return 1
+  fi
+  ALLOCATOR_URL="$previous_allocator"
+  return 0
+}
+
 frp_client_existing_install_message() {
   if frp_zero_touch_active; then
     echo "This Agent is already installed." >&2
@@ -610,43 +636,84 @@ frp_client_existing_install_message() {
   echo "Upgrade in place with:" >&2
   echo "  sudo drlink system update product" >&2
   echo >&2
-  local upgrade_ref upgrade_url
-  upgrade_ref="$(frp_client_installed_source_ref 2>/dev/null || true)"
-  if [[ -z "$upgrade_ref" || "$upgrade_ref" == "unknown" ]]; then
-    upgrade_ref="$(frp_release_git_ref 2>/dev/null || true)"
-  fi
-  if [[ -z "$upgrade_ref" || "$upgrade_ref" == "unknown" ]]; then
-    upgrade_ref="$(frp_read_kv_file "$(frp_version_state_file)" SOURCE_REF 2>/dev/null || true)"
-  fi
-  if [[ -n "$upgrade_ref" && "$upgrade_ref" != "unknown" ]]; then
-    upgrade_url="https://${FRP_GITHUB_RAW_HOST}/${FRP_GITHUB_OWNER}/${FRP_GITHUB_REPO}/${upgrade_ref}/dist/bootstrap-client.sh"
-    echo "or, from the bootstrap bundle for this install's source ref (${upgrade_ref}):" >&2
-    echo "  curl -fsSL ${upgrade_url} | sudo bash -s -- --upgrade" >&2
-  else
-    echo "or re-run the same bootstrap-client.sh --upgrade command used for this install." >&2
-  fi
+  echo "Agent updates and repairs must use the configured DRLink Server; do not download an installer from an external URL." >&2
   echo >&2
   echo "Use sudo drlink to change Remote Services." >&2
   echo "An Enrollment Code is only for first install or trust recovery." >&2
 }
 
 frp_client_upgrade_from_this_tree() {
+  if ! frp_require_single_host_role client; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
   local source="${FRP_CLIENT_UPDATE_SOURCE:-${_FRP_INSTALL_CLIENT_DIR}}"
   local check_only=0
   local kind="bundle"
+  local lock lock rc portable_lock=0
   if [[ "${FRP_CLIENT_UPDATE_CHECK:-}" == "1" ]]; then
     check_only=1
   fi
   if [[ -n "${FRP_CLIENT_UPDATE_SOURCE:-}" ]]; then
     kind="source"
   fi
-  _FRP_CLIENT_UPDATE_KIND="$kind" frp_client_apply_upgrade "$source" "$check_only"
+  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]]; then
+    lock="$(frp_host_role_lock_path)"
+    if frp_is_darwin; then
+      mkdir -p "$(dirname "$lock")"
+      if ! frp_acquire_host_role_directory_lock "$lock"; then
+        frp_emit_failure_class CLIENT_LOCK_BUSY
+        return 1
+      fi
+      portable_lock=1
+    elif ! command -v flock >/dev/null 2>&1; then
+      echo "ERROR: flock is required to serialize host role changes." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+    else
+      if [[ -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+        echo "ERROR: unsafe host role installation lock path." >&2
+        frp_emit_failure_class INSTALL_PRECHECK_FAILED
+        return 1
+      fi
+      if ! frp_open_linux_lock_fd "$lock"; then
+        echo "ERROR: unable to open host role installation lock." >&2
+        frp_emit_failure_class INSTALL_PRECHECK_FAILED
+        return 1
+      fi
+      if ! flock -n "$FRP_LINUX_LOCK_FD"; then
+        echo "ERROR: another Server or Agent installation/update is already running." >&2
+        frp_close_linux_lock_fd "$FRP_LINUX_LOCK_FD"
+        FRP_LINUX_LOCK_FD=""
+        frp_emit_failure_class CLIENT_LOCK_BUSY
+        return 1
+      fi
+    fi
+  fi
+  if _FRP_CLIENT_UPDATE_KIND="$kind" frp_client_apply_upgrade "$source" "$check_only"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ -n "${FRP_LINUX_LOCK_FD:-}" ]]; then
+    flock -u "$FRP_LINUX_LOCK_FD" 2>/dev/null || true
+    frp_close_linux_lock_fd "$FRP_LINUX_LOCK_FD" 2>/dev/null || true
+    FRP_LINUX_LOCK_FD=""
+  fi
+  if [[ "$portable_lock" == "1" ]]; then
+    frp_release_host_role_directory_lock "$lock"
+  fi
+  return "$rc"
 }
 
 frp_client_main() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     echo "ERROR: run as root, e.g. curl ... | sudo env FRP_ALLOCATOR_URL=... bash" >&2
     exit 1
+  fi
+  if ! frp_require_single_host_role client; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
   fi
 
   # Resolve machine ID without creating client directories yet. Missing URL must
@@ -681,6 +748,18 @@ frp_client_main() {
   fi
 
   if frp_client_has_existing_install; then
+    if frp_zero_touch_active && frp_client_installed_agent_payload_damaged; then
+      echo "Installed Agent files are missing or damaged; repairing from the qualified DRLink Server bundle." >&2
+      frp_client_verify_fresh_source_provenance || {
+        echo "ERROR: damaged Agent repair requires the freshly qualified DRLink Server bundle." >&2
+        frp_emit_failure_class AGENT_FILES_DAMAGED
+        return 1
+      }
+      # The short Zero-Touch command already fetched this exact Server bundle.
+      # Apply it in place; do not redeem or consume another enrollment grant.
+      frp_client_upgrade_from_this_tree || return $?
+      return 0
+    fi
     frp_client_existing_install_message
     return 1
   fi
@@ -694,6 +773,11 @@ frp_client_main() {
     if frp_client_partial_is_safe_to_repair; then
       if ! frp_client_repair_server_matches_input; then
         frp_client_repair_server_mismatch_guidance
+        frp_emit_failure_class RECOVERY_REQUIRED
+        return 1
+      fi
+      if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" ]] \
+          && ! frp_client_validate_server_repair_bundle; then
         frp_emit_failure_class RECOVERY_REQUIRED
         return 1
       fi
@@ -962,6 +1046,7 @@ frp_client_main() {
   FRPC_TOML="$(frp_client_path /etc/frp/frpc.toml)"
   ACCESS_INFO="$(frp_client_path /etc/frp/access-info.txt)"
   mkdir -p "$(dirname "$FRPC_TOML")"
+  frp_client_persist_customer_proxy "$(dirname "$FRPC_TOML")" || exit 1
   echo "Validating configuration ..."
   render_frpc_toml "$FRPC_TOML" "$FRP_SERVER" "$FRP_SERVER_PORT" "$FRP_TOKEN" "$HOST_ID" "$SERVICES_FILE" "${FRP_TRANSPORT:-tcp}"
   frp_client_verify_config "$FRPC_TOML" || exit 1
@@ -997,7 +1082,7 @@ frp_client_main() {
     while IFS= read -r proxy_name; do
       [[ -n "$proxy_name" ]] && PROXY_NAMES+=("$proxy_name")
     done < <(proxy_names_from_services "$HOST_ID")
-    if ! frp_client_note_enrolled_proxies_verified "${PROXY_NAMES[@]}"; then
+    if ! frp_client_note_enrolled_proxies_verified ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; then
       echo "ERROR: Relay Engine (FRP) did not register every requested proxy successfully" >&2
       frp_client_recent_runtime_logs 80 >&2 || true
       echo "Recovery: sudo drlink system diagnostics" >&2
@@ -1133,14 +1218,33 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
     frp_client_upgrade_from_this_tree
     exit $?
   fi
-  if ! frp_is_darwin && [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 && "${_DRLINK_INSTALL_LOCK_HELD:-}" != 1 ]]; then
+  if [[ ( -z "${FRP_CLIENT_TEST_ROOT:-}" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ) && ( "$EUID" -eq 0 || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ) && "${_DRLINK_INSTALL_LOCK_HELD:-}" != 1 ]]; then
+    install_lock="$(frp_host_role_lock_path)"
+    if frp_is_darwin; then
+      mkdir -p "$(dirname "$install_lock")"
+      if bash -c '
+        . "$1/lib/frp-common.sh"
+        export _DRLINK_INSTALL_LOCK_HELD=1
+        frp_run_with_host_role_directory_lock "$2" "$3" "$4"
+      ' _drlink_agent_lock "$_FRP_INSTALL_CLIENT_DIR" "$install_lock" "$BASH" \
+        "${_FRP_INSTALL_CLIENT_DIR}/install-client.sh"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      if [[ "$rc" == 75 ]]; then
+        echo "ERROR: another Agent installation is in progress." >&2
+        frp_emit_failure_class CLIENT_LOCK_BUSY
+        exit 1
+      fi
+      exit "$rc"
+    fi
     if ! command -v flock >/dev/null 2>&1; then
       echo "ERROR: flock is required to serialize Agent installation." >&2
       exit 1
     fi
     # /run is root-owned. The flock parent retains the lock while its child
     # runs, but -o prevents the installer/daemon from inheriting the lock fd.
-    install_lock=/run/drlink-agent-install.lock
     if [[ -L "$install_lock" || ( -e "$install_lock" && ! -f "$install_lock" ) ]]; then
       echo "ERROR: unsafe Agent installation lock path." >&2
       exit 1

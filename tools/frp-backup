@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import sys
+sys.dont_write_bytecode = True
 import tarfile
 import tempfile
 import time
@@ -57,6 +58,7 @@ REQUIRED = tuple(
 )
 OPTIONAL_FILES = (
     "etc/drlink/frontend.conf",
+    "etc/drlink/frontend-external-vhosts.json",
     "var/lib/drlink/mgmt-nonces.json",
     "var/lib/drlink/nginx-ownership",
     *_STATE_PATHS.backup_optional_files(),
@@ -94,7 +96,6 @@ def snapshot_sqlite(source: Path, target: Path) -> None:
             src.backup(dest)
             # Flatten to a single-file DB so -wal/-shm are not archived.
             dest.execute("PRAGMA journal_mode=DELETE")
-            dest.commit()
         finally:
             dest.close()
     finally:

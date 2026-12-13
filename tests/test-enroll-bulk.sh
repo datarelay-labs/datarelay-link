@@ -169,6 +169,21 @@ print('ok')
 PY
 echo "PASS BULK_MID_FAILURE_ROLLBACK"
 echo "PASS BULK_EXISTING_RECORDS_PRESERVED"
+
+# If batch-revoke persistence fails, fallback deletion still runs and the CLI
+# reports that recovery path without claiming that the revoke write succeeded.
+if FRP_ENROLL_BULK_HOOK_FAIL_AFTER=1 FRP_ENROLL_BULK_HOOK_REVOKE_FAIL=1 \
+  python3 "$ROOT/tools/frp-enroll-bulk" --count 3 --label-prefix revoke-fail \
+  >"$WORK/revoke-fail.out" 2>"$WORK/revoke-fail.err"; then
+  echo "FAIL injected revoke persistence failure was accepted" >&2
+  exit 1
+fi
+grep -Fq 'rollback completed by removing unused batch files after revoke error' "$WORK/revoke-fail.err"
+! grep -Fq 'Traceback' "$WORK/revoke-fail.err" || { echo "FAIL revoke cleanup emitted traceback" >&2; exit 1; }
+[[ "$(ls "$TREE/var/lib/drlink/bootstrap"/*.json | wc -l)" -eq "$EXISTING" ]] || {
+  echo "FAIL revoke persistence error left batch tickets" >&2; exit 1;
+}
+echo "PASS BULK_REVOKE_ERROR_FALLBACK_CLEANUP"
 echo "PASS BULK_ATOMICITY_TEST"
 
 echo "ENROLL_BULK_TEST=PASS"

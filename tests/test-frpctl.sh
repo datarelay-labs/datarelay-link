@@ -23,7 +23,7 @@ mkdir -p "$HOME"
 
 write_client_tree() {
   local tree="$1"
-  mkdir -p "$tree/etc/frp" "$tree/etc/drlink"
+  mkdir -p "$tree/etc/frp" "$tree/etc/drlink" "$tree/etc/systemd/system"
   python3 - "$tree/etc/frp/client-state.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -48,11 +48,17 @@ PY
 PROJECT_VERSION=1.4.0
 FRP_VERSION=0.71.0
 EOF
+  cat >"$tree/etc/systemd/system/drlink-client.service" <<'EOF'
+[Unit]
+Description=Data Relay Link Agent Host
+[Service]
+ExecStart=/usr/local/bin/frpc -c /etc/frp/frpc.toml
+EOF
 }
 
 write_server_tree() {
   local tree="$1"
-  mkdir -p "$tree/etc/drlink" "$tree/var/lib/drlink"
+  mkdir -p "$tree/etc/drlink" "$tree/var/lib/drlink" "$tree/etc/systemd/system"
   python3 - "$tree/etc/drlink/config.json" "$tree/var/lib/drlink/registry.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -92,6 +98,12 @@ from drlink_control_plane import ControlPlane
 plane = ControlPlane(sys.argv[2])
 plane.close()
 PYDB
+  cat >"$tree/etc/systemd/system/drlink-server.service" <<'EOF'
+[Unit]
+Description=Data Relay Link Server
+[Service]
+ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
+EOF
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.4.0
 FRP_VERSION=0.71.0
@@ -133,11 +145,8 @@ expect_rejected() {
 
 CLIENT="$WORKDIR/client"
 SERVER="$WORKDIR/server"
-BOTH="$WORKDIR/both"
 write_client_tree "$CLIENT"
 write_server_tree "$SERVER"
-write_client_tree "$BOTH"
-write_server_tree "$BOTH"
 
 # ---------------------------------------------------------------------------
 # Canonical help and unknown-command behavior
@@ -390,7 +399,7 @@ sys.path.insert(0, str(root / "lib"))
 import frp_cli_catalog as c
 import frp_ctl_grammar as g
 
-for role in ("server", "client", "both"):
+for role in ("server", "client"):
     roots = set(g.canonical_verbs(role))
     assert roots <= {"show", "set", "unset", "test", "system", "menu", "help", "exit"}, (role, roots)
     assert "show" in roots and "system" in roots
@@ -428,9 +437,9 @@ for root_token in (
 PY
 pass "FRPCTL_GREENFIELD_SURFACE"
 
-# Minimal distro images intentionally omit Git. Whitespace / source-tree
+# Minimal distro installs intentionally omit Git. Whitespace / source-tree
 # checks are performed by the repository's native GitHub lint/PR gate, not
-# by the runtime portability test inside the stripped-down container.
+# by the runtime portability test on a stripped-down host.
 if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git -C "$ROOT" diff --check -- tools/frpctl lib/frp_ctl_grammar.py lib/frp_cli_catalog.py tests/test-frpctl.sh
   echo "FRPCTL_SOURCE_DIFF_CHECK=PASS"

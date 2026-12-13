@@ -783,5 +783,25 @@ class AgentPausedRemoteServiceMutation(_Base):
         self.assertEqual(load_lifecycle_intent(self.tmp), "paused")
 
 
+class EnrollmentCreationSemantics(_Base):
+    def _enrollments(self):
+        return [dict(r) for r in self.plane.conn.execute(
+            "SELECT id, kind, status FROM enrollments ORDER BY created_at, id")]
+
+    def test_set_enrollment_issues_one_enrollment_of_requested_kind(self):
+        """Requirement: `set enrollment <kind>` persists exactly one issued enrollment of that kind."""
+        self.assertEqual(self._enrollments(), [])
+        rc, out, err = self._run("set", "enrollment", "manual")
+        self.assertEqual(rc, 0, err)
+        rows = self._enrollments()
+        self.assertEqual([(r["kind"], r["status"]) for r in rows], [("manual", "issued")])
+        self.assertTrue(rows[0]["id"].startswith("enr"))
+        rc, out, err = self._run("set", "enrollment")
+        self.assertEqual(rc, 0, err)
+        kinds = sorted(r["kind"] for r in self._enrollments())
+        self.assertEqual(kinds, ["manual", "manual"])
+        self.assertEqual(len({r["id"] for r in self._enrollments()}), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

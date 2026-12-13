@@ -8,7 +8,7 @@
 Separate intended contract from observed implementation. For intended product behavior, use the domain authority below; for what is installed or implemented, use exact candidate source, runtime and evidence. A mismatch is a tracked defect or explicitly marked pending design, not permission to revive an old behavior.
 
 1. `PRODUCT_MASTER.md` — product charter and product-level decisions.
-2. `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` — canonical CLI and AI-assisted configuration behavior.
+2. `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` — canonical public CLI behavior.
 3. `VERSION_POLICY.md` — version, release-channel, provenance, tag, and release-line rules.
 4. Area-specific canonical documents listed below.
 5. Generated views and examples must derive from those contracts and exact-candidate code.
@@ -19,10 +19,12 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 
 ## Canonical product and CLI specifications
 
+The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained in [DATA_RELAY_ROADMAP.md, DL-9](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Four clients only; current implementation and historical evidence are distinct from the planned native-server target.
+
 | Area | Canonical document |
 |---|---|
 | Product model / scope | `PRODUCT_MASTER.md` |
-| CLI + AI configuration | `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md` |
+| CLI | `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md` |
 | Direct CLI grammar | `CLI_REFERENCE.md` |
 | Guided CLI / UX | `Data Relay Link CLI Information Architecture.md` |
 | ConfigurationBundle | `CONFIGURATION_BUNDLE.md` |
@@ -32,8 +34,8 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 | Release qualification | `RELEASE_CHECKLIST.md`, `RELEASE_VALIDATION.md` |
 | Feature ↔ CLI/AI ↔ Operator Workflow reconciliation | `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — `FCS_CLI_ONLY` (13 Direct) or `FCS_FULL` (15 with AI/MCP) |
 | Exhaustive direct CLI audit | `CLI_EXHAUSTIVE_AUDIT.md` |
-| Exhaustive AI-assisted command audit | `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md` |
 | Internal control-plane architecture | `CONTROL_PLANE_ARCHITECTURE.md` |
+| Rust-native public MCP migration and four-client acceptance | [DL-9 UMCP-1–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) (planned; not an installed support claim) |
 
 ## Operator lifecycle documents
 
@@ -43,7 +45,7 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 | Upgrade / release channels | `UPGRADE.md` |
 | Remote Service + Remote Access operation | `REMOTE_ACCESS.md` |
 | MCP Server Settings / AI Access | `AI_ACCESS_MCP.md` |
-| Native Server-self MCP (v2.4, optional/unqualified candidate) | `SERVER_NATIVE_MCP.md` |
+| Native Server-self execution (optional for Managed Host-only use; qualification separate) | `SERVER_NATIVE_MCP.md` |
 | Troubleshooting | `TROUBLESHOOTING.md` |
 | Zero-Touch design and acceptance | `ZERO_TOUCH_REGRESSION_CONTROL.md` |
 | Deployment topology | `DEPLOYMENT_MODES.md` |
@@ -60,10 +62,9 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 | CLI-only prerequisite/blocker audit | `CLI_ONLY_E2E_BLOCKER_AUDIT.md` |
 | Feature ↔ CLI/AI ↔ Operator Workflow reconciliation | `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — `FCS_CLI_ONLY` (13 Direct) or `FCS_FULL` (15 with AI/MCP) |
 | Direct public CLI exhaustive audit | `CLI_EXHAUSTIVE_AUDIT.md` |
-| AI-assisted command / ConfigurationBundle / MCP exhaustive audit | `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md` |
-| Combined request such as `CLI 및 AI지원 명령을 전수 감사해줘` | Read and execute both audit documents against the same exact candidate |
+| Retained AI/MCP behavior | `CLI_FEATURE_SCENARIO_RECONCILIATION.md` (`FCS_FULL`) and applicable `FULL_USER_E2E_SCENARIOS.md` cases |
 
-These are executable audit contracts. An unqualified trigger starts execution immediately; it is not a request to merely summarize the documents. Direct CLI and AI-assisted lanes may run in parallel when they do not share destructive state. Findings from either lane can block candidate freeze.
+These are executable audit contracts. An unqualified trigger starts execution immediately; it is not a request to merely summarize the documents. Retained AI/MCP behavior is tested only in applicable product scenarios; external AI configuration-adviser workflows are retired.
 
 ## Qualification and evidence documents
 
@@ -72,9 +73,8 @@ These are executable audit contracts. An unqualified trigger starts execution im
 These documents are useful for qualification but do not redefine product semantics:
 
 - [`FULL_USER_E2E_SCENARIOS.md`](FULL_USER_E2E_SCENARIOS.md) — canonical real-user black-box product-quality contract. It resolves deterministically from `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`, starts immediately on an unqualified trigger, exercises novice/manual-free user workflows with real traffic/lifecycle/failure/recovery/performance/concurrency, accumulates findings without pausing, and updates the active Work Packet once after the run is exhausted.
-- `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — canonical non-destructive Product feature ↔ canonical CLI + AI-assisted support ↔ operator-workflow coherence audit. It deterministically resolves the Data Relay Link canonical path, uses runtime only for read-only evidence, never mutates product state, accumulates findings without pausing, and updates the active Work Packet only after the audit is fully exhausted. State-changing lifecycle qualification belongs to FULL_USER_E2E (116 IDs) or the independently selected CLI_ONLY_E2E (100 non-AI/MCP IDs), never the non-destructive FCS audit.
+- `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — canonical non-destructive Product feature ↔ canonical CLI + applicable AI/MCP support ↔ operator-workflow coherence audit. It deterministically resolves the Data Relay Link canonical path, uses runtime only for read-only evidence, never mutates product state, accumulates findings without pausing, and updates the active Work Packet only after the audit is fully exhausted. State-changing lifecycle qualification belongs to FULL_USER_E2E (116 IDs) or the independently selected CLI_ONLY_E2E (102 direct-user IDs; 14 AI/MCP-only IDs excluded), never the non-destructive FCS audit.
 - `CLI_EXHAUSTIVE_AUDIT.md` — trigger-driven black-box audit of public CLI syntax, usability, safety, workflow closure; it invokes the dedicated reconciliation contract when structural product-surface qualification is required
-- `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md` — trigger-driven natural-language → AI-generated command/bundle/MCP audit with real execution and self-recovery checks
 - `HUMAN_UX_ADVERSARIAL_E2E.md`
 
 Together, a clean `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` and `FULL_USER_E2E=PASS` on the same supported product candidate constitute `PRODUCT_QUALITY_CLOSURE=PASS`: no known in-scope product defect and no unresolved actionable product/usability improvement remains under the two exhaustive quality contracts. This is not a release declaration; `RELEASE_VALIDATION.md` and `RELEASE_CHECKLIST.md` still govern the existing release procedure.
@@ -82,7 +82,7 @@ Together, a clean `CLI_FEATURE_SCENARIO_RECONCILIATION=PASS` and `FULL_USER_E2E=
 ## Internal implementation, migration and evidence documents
 
 - `FRP_UPGRADE.md` — Relay Engine/upstream compatibility and migration detail. FRP/internal helper names in this file are not public Data Relay Link CLI vocabulary.
-- `WINDOWS_CLIENT_DESIGN.md` — platform design notes; public command behavior remains governed by the CLI/AI Master.
+- `WINDOWS_CLIENT_DESIGN.md` — platform design notes; public command behavior remains governed by the CLI Master.
 - `DATA_RELAY_ROADMAP.md` — outstanding and deferred design work, including privilege separation.
 
 ## Current v2.4.0 public model
@@ -139,14 +139,20 @@ FULL_USER_E2E 수행해
 GitHub에서 FULL_USER_E2E 문서 찾아서 수행해
 CLI 전수 감사해줘
 CLI 명령 전수 감사해줘
-AI 지원 명령 전수 감사해줘
-AI지원 전수 감사해줘
-CLI 및 AI지원 명령을 전수 감사해줘
-CLI와 AI 지원 명령 전수 감사
+AI 지원 명령 전수 감사해줘 (retained AI/MCP behavior only)
+AI지원 전수 감사해줘 (retained AI/MCP behavior only)
+CLI 및 AI지원 명령을 전수 감사해줘 (CLI audit plus applicable FCS_FULL / Full User E2E scenarios)
+CLI와 AI 지원 명령 전수 감사 (CLI audit plus applicable FCS_FULL / Full User E2E scenarios)
 ~~~
 
 `CLI, 기능, 시나리오의 연계성을 테스트 진행`, `GitHub에서 CLI_FEATURE_SCENARIO_RECONCILIATION 문서 찾아서 테스트 진행해`, and equivalent wording execute `CLI_FEATURE_SCENARIO_RECONCILIATION.md` immediately. Resolve `datarelay-labs/datarelay-link/docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md` deterministically instead of broad-searching GitHub. Immediate execution means feature inventory → public CLI discovery → operator-workflow reconciliation → post-hoc hidden/parser/doc enumeration. Runtime use is read-only; state-changing commands are audited via contract/source/isolated tests. Findings are accumulated and execution continues; GitHub Issue reporting happens once after all executable checks finish.
 
 `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, and equivalent wording execute `FULL_USER_E2E_SCENARIOS.md` immediately. Resolve `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md` deterministically, use the active-worktree pointer first, do not broad-search unrelated repositories, and execute the full `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL` profile unless the user explicitly narrows scope. Findings accumulate while all independent lanes continue; the active Work Packet is updated once after the run is exhausted.
 
-CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. AI-only requests execute `AI_ASSISTED_COMMAND_EXHAUSTIVE_AUDIT.md`. FULL_USER_E2E remains responsible for live state-changing journeys.
+AI-supported-command audit wording does not start a separate external configuration-adviser audit. Execute `CLI_FEATURE_SCENARIO_RECONCILIATION.md` (`FCS_FULL`) for read-only feature consistency and applicable `FULL_USER_E2E_SCENARIOS.md` scenarios for real retained AI Identity/Access, OAuth, and Native MCP behavior.
+
+CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. Retained AI/MCP evidence is collected only for applicable `FCS_FULL` and Full User E2E scenarios. FULL_USER_E2E remains responsible for live state-changing journeys.
+
+## Pending owner-approved IE/AP design (2026-12-11)
+
+[Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI/installation/OS/upgrade docs describe planned UX. These sections are future behavior, not current installed capability. Existing CLI catalog and E2E IDs remain authoritative for the current candidate until implementing source and derived artifacts are reconciled. No separate design document or new proxy subsystem.

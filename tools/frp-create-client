@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -321,9 +322,19 @@ def preflight_installer_url(
             return
         except (OSError, ValueError) as exc:
             if strict_https:
-                fail('%s HTTPS TLS/reachability check failed: %s; no enrollment ticket was issued. '
+                reason = getattr(exc, 'reason', exc)
+                trust = 'pinned Private CA' if ca_file is not None else 'OS CA trust'
+                authority = parsed.hostname
+                if parsed.port is not None:
+                    authority = '%s:%s' % (authority, parsed.port)
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    fail('%s TLS_CERTIFICATE_VERIFY_FAILED: %s (%s); no enrollment ticket was issued. '
+                         'Verify the certificate chain and DNS/IP SAN. If MCP uses a public '
+                         'certificate, its TLS authority must not replace a Private CA pinned '
+                         'allocator. Do not disable TLS verification.' % (label, authority, trust))
+                fail('%s HTTPS TLS/reachability check failed: %s (%s, %s); no enrollment ticket was issued. '
                      'Verify the certificate chain and DNS/IP SAN before creating the Agent.'
-                     % (label, type(exc).__name__))
+                     % (label, type(reason).__name__, authority, trust))
             return
     fail('%s does not support GET after HEAD 405/501; no enrollment ticket was issued' % label)
 
@@ -694,6 +705,13 @@ def parse_args(argv=None):
         help='Agent platform for the one-line command (default: linux)',
     )
     p.add_argument(
+        '--proxy',
+        default='',
+        metavar='URL',
+        help='Owner-selected customer HTTP CONNECT proxy for this enrollment '
+             '(http://host:port, no credentials)',
+    )
+    p.add_argument(
         '--rdp',
         action='store_true',
         help='Windows RDP convenience service (custom TCP to 127.0.0.1:3389)',
@@ -884,7 +902,7 @@ def _enrollment_track_hints(tracking_id=''):
         '  %sshow enrollments' % prefix,
         '  %sunset enrollment %s' % (prefix, tid),
         '',
-        'Active enrollment:',
+        'Active enrollment (pending or bound):',
         '  unset revokes it.',
         '',
         'Completed, expired or revoked enrollment:',
@@ -999,12 +1017,12 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
 
 
 def print_entry_command(authority, locator, platform, ttl, ticket_id,
-                        client_name='', note='', management_only=False):
+                        client_name='', note='', management_only=False, proxy=''):
     zt = _zt()
     try:
         if zt is None:
             raise ValueError('Zero-Touch helper unavailable')
-        command = zt.render_entry_command(authority, locator, platform)
+        command = zt.render_entry_command(authority, locator, platform, proxy=proxy)
     except ValueError as exc:
         fail(str(exc))
     print()
@@ -1139,8 +1157,8 @@ def main(argv=None):
                         details={'mode': 'manual', 'label': client_name, 'enrollment_id': enrollment_id},
                     )
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            print('WARNING: enrollment audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
         return 0
 
     # Re-check the same gate at issuance: a Server setting or certificate may
@@ -1179,6 +1197,16 @@ def main(argv=None):
     if not confirm_client_setup():
         return 0
 
+    entry_proxy = str(getattr(a, 'proxy', '') or '').strip()
+    if entry_proxy:
+        zt_mod = _zt()
+        if zt_mod is None:
+            fail('zero-touch helper is unavailable. No changes were applied.')
+        try:
+            entry_proxy = zt_mod.entry_proxy(entry_proxy)
+        except ValueError as exc:
+            fail('%s. No changes were applied.' % exc)
+
     bootstrap_cfg = str(cfg.get('bootstrap_dir') or '').strip()
     if bootstrap_cfg:
         bootstrap_dir = remap(bootstrap_cfg)
@@ -1195,6 +1223,7 @@ def main(argv=None):
             label=client_name,
             cfg=issuance_cfg,
             entry_platform=platform,
+            entry_proxy=entry_proxy,
         )
     except Exception as exc:
         if type(exc).__name__ == 'ZeroTouchCapacityError' or 'MAX_ISSUABLE' in str(exc):
@@ -1204,7 +1233,8 @@ def main(argv=None):
     ticket_id = str(ticket_record.get('id') or '')
     locator = str(ticket_record.get('_entry_locator') or '')
     print_entry_command(authority, locator, platform, ttl, ticket_id,
-                        client_name=client_name, note=note, management_only=not services)
+                        client_name=client_name, note=note, management_only=not services,
+                        proxy=entry_proxy)
     try:
         here = Path(__file__).resolve()
         for path in (
@@ -1217,8 +1247,8 @@ def main(argv=None):
                 spec.loader.exec_module(audit)
                 audit.try_emit('enrollment.created', details={'label': client_name})
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        print('WARNING: enrollment audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
     return 0
 
 

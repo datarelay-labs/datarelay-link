@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -125,6 +126,68 @@ class BoundedZeroTouchTests(unittest.TestCase):
         revoked = self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
         self.assertEqual(len(revoked), 3)
         self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 0)
+
+    def test_batch_revoke_reports_persistence_failure(self):
+        batch_id, issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "revoke-failure"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-write-denied",
+        )
+        ticket_path = self.boot / (issued[0][2]["id"] + ".json")
+        with mock.patch.object(self.alloc, "atomic_write_json",
+                               side_effect=PermissionError("injected ticket write denial")):
+            with self.assertRaisesRegex(RuntimeError, "refusing to report batch revocation success"):
+                self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
+        record = json.loads(ticket_path.read_text(encoding="utf-8"))
+        self.assertFalse(record.get("revoked_at"))
+        self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 1)
+
+    def test_corrupt_ticket_blocks_capacity_calculation(self):
+        self._issue(1, label_prefix="corrupt")
+        ticket = next(self.boot.glob("*.json"))
+        ticket.write_text("{malformed", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+            self.alloc.count_active_unused_bootstrap_tickets(self.boot)
+        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+            self._issue(1, label_prefix="must-not-issue")
+
+    def test_corrupt_ticket_blocks_batch_revocation(self):
+        _batch, issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "revoke-me"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-corrupt",
+        )
+        (self.boot / (issued[0][2]["id"] + ".json")).write_text("{malformed", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
+            self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, "batch-corrupt")
+
+    def test_ticket_directory_scan_failure_blocks_capacity_and_revocation(self):
+        batch_id, _issued = self.alloc.issue_bootstrap_ticket_batch(
+            self.enroll,
+            self.boot,
+            [{"services": [], "note": "", "label": "scan-failure"}],
+            3600,
+            cfg=self.cfg,
+            batch_id="batch-scan-denied",
+        )
+        original_glob = Path.glob
+
+        def fail_bootstrap_scan(path, pattern):
+            if path == self.boot and pattern == "*.json":
+                raise PermissionError("injected ticket directory scan denial")
+            return original_glob(path, pattern)
+
+        with mock.patch.object(Path, "glob", fail_bootstrap_scan):
+            with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
+                self.alloc.count_active_unused_bootstrap_tickets(self.boot)
+            with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
+                self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, batch_id)
 
     def test_concurrent_capacity_race(self):
         errors = []

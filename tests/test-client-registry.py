@@ -196,8 +196,26 @@ def test_tags():
     pass_('CLIENT_TAG_VALIDATION_AND_MATCHING')
 
 
+def test_source_ip_rightmost_hop():
+    # attacker-controlled leading hops must not choose the source
+    cases = [
+        ('127.0.0.1', {'X-Forwarded-For': '127.0.0.1, 203.0.113.9'}, '203.0.113.9'),
+        ('127.0.0.1', {'X-Forwarded-For': '198.51.100.1, 203.0.113.9'}, '203.0.113.9'),
+        ('::1', {'X-Forwarded-For': '198.51.100.7, 203.0.113.9, ::ffff:127.0.0.1'}, '203.0.113.9'),
+        ('127.0.0.1', {'X-Forwarded-For': '203.0.113.9, garbage'}, '127.0.0.1'),
+        ('127.0.0.1', {'X-Forwarded-For': '127.0.0.1, ::1'}, '127.0.0.1'),
+        ('198.51.100.23', {'X-Forwarded-For': '127.0.0.1'}, '198.51.100.23'),
+    ]
+    for peer, headers, want in cases:
+        got = creg.request_source_ip(peer, headers)
+        if got != want:
+            fail('rightmost hop', '%r %r -> %r want %r' % (peer, headers, got, want))
+    pass_('SOURCE_IP_RIGHTMOST_HOP')
+
+
 def main():
     test_source_ip()
+    test_source_ip_rightmost_hop()
     test_display_and_match()
     test_seed_does_not_overwrite()
     test_tags()

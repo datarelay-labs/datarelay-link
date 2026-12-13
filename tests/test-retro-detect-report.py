@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Retro-detection diagnostics retain assertion context from both streams."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("retro_detect", ROOT / "tools" / "retro_detect.py")
+retro_detect = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(retro_detect)
+
+
+class RetroDetectionReportTests(unittest.TestCase):
+    def test_failure_output_preserves_stderr_and_stdout(self):
+        self.assertEqual(retro_detect.failure_output("setup warning\n", "ASSERT: expected state\n"),
+                         "setup warning\nASSERT: expected state\n")
+
+    def test_failure_output_strips_terminal_color(self):
+        self.assertEqual(retro_detect.failure_output("\x1b[31merror\x1b[0m\n", ""), "error\n")
+
+    def test_diagnostic_tail_keeps_assertion_before_later_output(self):
+        lines = ["ASSERT: rollback left an unexpected file"] + ["routine output"] * 8
+        result = {"ok": False, "kind": "FAILED", "test": "fixture.py",
+                  "output": "\n".join(lines), "returncode": 1}
+        report = retro_detect.tail(result)
+        if "ASSERT: rollback left an unexpected file" not in report:
+            self.fail("RETRO_ASSERT: diagnostic tail lost the invariant failure before routine output")
+
+    def test_unrelated_assertion_does_not_prove_expected_invariant(self):
+        result = {"ok": False, "kind": "FAILED", "output": "AssertionError: unrelated setup", "returncode": 1}
+        self.assertEqual(retro_detect.classify_failure(result, "ASSERT: wrong authorization"),
+                         "UNEXPECTED_FAILURE")
+
+    def test_only_invariant_marker_is_credited(self):
+        result = {"ok": False, "kind": "FAILED", "output": "ASSERT: stale group reference accepted", "returncode": 1}
+        self.assertEqual(retro_detect.classify_failure(result, "ASSERT: stale group reference accepted"),
+                         "INVARIANT")
+        self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
+
+    def test_committed_manifest_selectors_exist(self):
+        defects = json.loads((ROOT / ".engineering" / "retro-detection.json").read_text())["defects"]
+        self.assertEqual(retro_detect.verify_manifest(defects), [])
+
+    def test_manifest_rejects_removed_or_renamed_selector_locally(self):
+        path = "tests/test-retro-detect-report.py"
+        fix = retro_detect.git("rev-parse", "HEAD").strip()
+        defects = [{
+            "id": "LOCAL-SELECTOR-GUARD", "fix": fix, "class": "C3",
+            "tests": [path], "selectors": {path: ["RetroDetectionReportTests.test_renamed_away"]},
+            "expect": "FAIL: invariant-specific marker",
+        }]
+        problems = retro_detect.verify_manifest(defects)
+        self.assertTrue(any("selected verifier" in problem and "missing at HEAD" in problem
+                            for problem in problems), problems)
+
+
+if __name__ == "__main__":
+    unittest.main()

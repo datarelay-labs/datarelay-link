@@ -3,13 +3,12 @@
 # Does NOT merge, tag, or release.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=lib/prod-qual-common.sh
-source "$ROOT/tests/lib/prod-qual-common.sh"
-
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
 frp_require_release_target || exit 1
-PUBLIC_MCP_ENDPOINT="https://${FRP_E2E_PUBLIC_HOSTNAME}/mcp"
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
+PUBLIC_MCP_ENDPOINT="$(frp_mcp_endpoint 2>/dev/null || true)"
 
 PASS_NAME="${1:-PASS1}"
 RUN_ID="${FRP_E2E_QUAL_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -25,7 +24,7 @@ PROD_QUAL_FAILS=0
 FROZEN_HEAD="$(pq_head_sha)"
 export PROD_QUAL_OUT PROD_QUAL_SUMMARY PROD_QUAL_GATES
 export FRP_E2E_PUBLIC_HOSTNAME FRP_E2E_SERVER_IP FRP_E2E_SERVER_ALIAS
-export FRP_E2E_SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-1800}"
+export FRP_E2E_SOAK_SECONDS="${FRP_E2E_SOAK_SECONDS:-3600}"
 export FRP_E2E_CHURN_SECONDS="${FRP_E2E_CHURN_SECONDS:-300}"
 # Matrix already performs a fleet server reboot; extra reboot is optional.
 export FRP_E2E_QUAL_SERVER_REBOOT="${FRP_E2E_QUAL_SERVER_REBOOT:-0}"
@@ -42,97 +41,27 @@ echo "PASS_NAME=$PASS_NAME" >>"$PROD_QUAL_GATES"
 echo "FROZEN_HEAD=$FROZEN_HEAD" >>"$PROD_QUAL_GATES"
 echo "${PASS_NAME}_HEAD=$FROZEN_HEAD" >>"$PROD_QUAL_GATES"
 
-# A-019 prior-stable upgrade evidence is a mandatory exact-HEAD prerequisite.
-# It is produced only by a clean run of run-v230-to-v240-upgrade-e2e.sh.
-A019_EVIDENCE="${FRP_E2E_A019_EVIDENCE:-$ROOT/e2e-reports/release-qualification/a019-v230-to-v240.json}"
-A019_LOG="$OUT/a019-upgrade-evidence.log"
-if python3 - "$A019_EVIDENCE" "$FROZEN_HEAD" "$ROOT/release-manifest.json" >"$A019_LOG" 2>&1 <<'PY'
-import json, sys
-from pathlib import Path
-path, expected, manifest_path = Path(sys.argv[1]), sys.argv[2].lower(), Path(sys.argv[3])
-if not path.is_file():
-    raise SystemExit("A-019 evidence missing: %s" % path)
-doc = json.loads(path.read_text(encoding="utf-8"))
-if doc.get("schema_version") != 1:
-    raise SystemExit("A-019 evidence schema_version must be 1")
-if str(doc.get("git_head") or "").lower() != expected:
-    raise SystemExit("A-019 git_head does not match frozen HEAD")
-if str(doc.get("provenance_head") or "").lower() != expected:
-    raise SystemExit("A-019 provenance_head does not match frozen HEAD")
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-expected_source = str(manifest.get("source_head") or "").lower()
-if not expected_source or str(doc.get("source_head") or "").lower() != expected_source:
-    raise SystemExit("A-019 source_head does not match release-manifest source_head")
-if str(doc.get("end_head") or "").lower() != expected or doc.get("head_unchanged") is not True:
-    raise SystemExit("A-019 did not finish on the same HEAD")
-if doc.get("worktree_clean_start") is not True or doc.get("worktree_clean_end") is not True:
-    raise SystemExit("A-019 canonical evidence must come from a clean worktree")
-if doc.get("release_target_qualified") is not True:
-    raise SystemExit("A-019 canonical evidence must come from an approved release target")
-if doc.get("final_status") != "PASS":
-    raise SystemExit("A-019 final_status is not PASS")
-gates = doc.get("gates")
-if not isinstance(gates, dict):
-    raise SystemExit("A-019 gates are missing")
-required = (
-    "A019_RELEASE_TARGET_PREFLIGHT",
-    "A019_SOURCE_PROVENANCE_BINDING",
-    "A019_DISPOSABLE_TARGET_PRECHECK",
-    "V230_BOOTSTRAP_STAGED",
-    "V230_VERSION_IDENTITY",
-    "V230_LEGACY_LAYOUT_RUNTIME",
-    "V230_STATE_SEED",
-    "V230_NO_EGRESS_FIXTURE",
-    "V230_BACKUP",
-    "V230_BACKUP_RESTORABLE",
-    "V230_GOLDEN_EVIDENCE",
-    "V240_BOOTSTRAP_STAGED",
-    "UPGRADE_CLIENT_ID_PRESERVED",
-    "UPGRADE_PUBLIC_PORT_PRESERVED",
-    "UPGRADE_GROUP_TAG_STATE_PRESERVED",
-    "UPGRADE_METADATA_MIGRATION_MARKED",
-    "UPGRADE_RESTRICTIVE_POLICY_PRESERVED",
-    "UPGRADE_RUNTIME_HEALTH",
-    "UPGRADE_V230_BACKUP_RETAINED",
-    "UPGRADE_REBOOT_RECOVERY",
-    "UPGRADE_FIXED_TCP_AVAILABLE",
-    "A019_HEAD_UNCHANGED",
-    "LIVE_V230_TO_V240_UPGRADE",
-)
-for key in required:
-    if gates.get(key) != "PASS":
-        raise SystemExit("A-019 required gate %s=%s" % (key, gates.get(key)))
-for key, value in gates.items():
-    if value in {"FAIL", "BLOCKED", "NOT_RUN"}:
-        raise SystemExit("A-019 blocking gate %s=%s" % (key, value))
-print("A019_EVIDENCE=PASS")
-print("A019_HEAD=%s" % expected)
-PY
-then
-  cat "$A019_LOG"
-  pq_gate UPGRADE_V230_TO_V240 PASS
+# Owner scope 2026-11-30: v2.3.0 to v2.4.0 is retired from qualification.
+# Do not stage/downgrade a host or fabricate PASS for the historical lane.
+pq_note "LEGACY_V230_UPGRADE_SCOPE=NOT_APPLICABLE (owner retired unused baseline)"
+# A-019 retains native current-line Agent receipts on the exact candidate.
+NATIVE_UPGRADE_EVIDENCE="${FRP_E2E_NATIVE_AGENT_UPGRADE_EVIDENCE:-$ROOT/e2e-reports/release-qualification/native-agent-upgrade.json}"
+if python3 "$ROOT/scripts/check-release-qualification-evidence.py" --root "$ROOT" \
+    --native-upgrade-evidence "$NATIVE_UPGRADE_EVIDENCE" \
+    --validated-output "$OUT/native-agent-upgrade.json" >"$OUT/native-agent-upgrade.log" 2>&1; then
+  pq_gate UPGRADE_NATIVE_AGENT_COHORT PASS
 else
-  cat "$A019_LOG" >&2 || true
-  pq_gate UPGRADE_V230_TO_V240 BLOCKED
-  pq_note "ERROR: clean exact-HEAD A-019 evidence is required before production-realistic qualification"
-  exit 1
+  cat "$OUT/native-agent-upgrade.log" >&2 || true
+  pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED
+  pq_note "BLOCKED A-019 qualification evidence; independent functional tests continue"
 fi
 
-# --- Precheck ---
-# Fail closed before the matrix, macOS retry, fleet rebuild, reboot, or any
-# other destructive path. A failed host precheck must not be ignored.
-pq_note "==== INFRA PRECHECK ===="
-if ! pq_precheck_hosts; then
-  pq_note "ERROR: host precheck failed; refusing matrix and destructive qualification paths"
-  exit 1
-fi
-
-# v2.4 stable qualification requires retained real ChatGPT owner/UI
-# acceptance evidence bound to this exact provenance/content bundle. Fail before
-# any matrix install/reboot when the evidence is missing, stale, or incomplete.
+# No fleet-wide connection/readiness gate. Actual matrix actions supply
+# management evidence. Missing A-019/owner UI evidence blocks qualification,
+# not independent native functional testing on the assigned estate.
 CHATGPT_OWNER_EVIDENCE="${FRP_E2E_CHATGPT_OWNER_EVIDENCE:-$ROOT/e2e-reports/chatgpt-owner-acceptance.json}"
 CHATGPT_OWNER_LOG="$OUT/chatgpt-owner-acceptance.log"
-if python3 "$ROOT/scripts/check-chatgpt-owner-acceptance.py" \
+if [[ -n "$PUBLIC_MCP_ENDPOINT" ]] && python3 "$ROOT/scripts/check-chatgpt-owner-acceptance.py" \
     --root "$ROOT" --evidence "$CHATGPT_OWNER_EVIDENCE" \
     --expected-endpoint "$PUBLIC_MCP_ENDPOINT" >"$CHATGPT_OWNER_LOG" 2>&1; then
   cat "$CHATGPT_OWNER_LOG"
@@ -148,14 +77,7 @@ else
   pq_gate CHATGPT_OWNER_UI_USER_AUTH BLOCKED
   pq_gate CHATGPT_OWNER_UI_TOOL_DISCOVERY BLOCKED
   pq_gate CHATGPT_OWNER_UI_ALLOW_DENY BLOCKED
-  pq_note "ERROR: real ChatGPT owner/UI acceptance evidence is required before destructive qualification"
-  exit 1
-fi
-
-# macOS reverse SSH is intermittent; wait before matrix so we do not claim PASS on BLOCKED.
-if ! pq_ssh frp-e2e-macos 'echo ok' >/dev/null 2>&1; then
-  # Short wait: Linux matrix profiles run first and give the tunnel more time.
-  pq_wait_macos 24 || pq_note "WARN proceeding; macOS may BLOCKED and will be retried"
+  pq_note "BLOCKED owner/UI qualification evidence; independent functional tests continue"
 fi
 
 # --- Multi-OS functional matrix (fleet build) ---
@@ -169,7 +91,7 @@ env \
   FRP_E2E_PUBLIC_HOSTNAME="$FRP_E2E_PUBLIC_HOSTNAME" \
   FRP_E2E_SERVER_IP="$FRP_E2E_SERVER_IP" \
   FRP_E2E_SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS" \
-  FRP_E2E_MATRIX_TARGETS="${FRP_E2E_MATRIX_TARGETS:-ubuntu-24.04,amazon-linux-2023,rocky-linux-8.10,macos-arm64,windows-10}" \
+  FRP_E2E_MATRIX_TARGETS="${FRP_E2E_MATRIX_TARGETS:-$PROD_QUAL_MATRIX_TARGETS}" \
   FRP_E2E_MATRIX_FLEET=1 \
   FRP_E2E_MATRIX_IP_FALLBACK=1 \
   bash "$ROOT/tests/run-real-e2e-matrix.sh" \
@@ -187,7 +109,6 @@ else
   # Retry macOS once if blocked and tunnel recovers.
   if grep -q $'macos-arm64\tBLOCKED' "$MATRIX_OUT/matrix.tsv" 2>/dev/null; then
     pq_note "==== MACOS RETRY AFTER BLOCKED ===="
-    if pq_wait_macos 60; then
       set +e
       env \
         FRP_E2E_PROFILE=macos-arm64 \
@@ -201,20 +122,11 @@ else
         FRP_E2E_SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS" \
         bash "$ROOT/tests/run-real-e2e.sh" | tee "$OUT/macos-retry.log"
       set -uo pipefail
-      if [[ -f "$OUT/macos-retry/matrix-row.tsv" ]] && awk -F'\t' 'NR==1{exit !($2=="PASS" && $3=="PASS" && $4=="PASS")}' "$OUT/macos-retry/matrix-row.tsv"; then
-        pq_gate MACOS_REAL_E2E PASS
-        # Rewrite matrix row for summary
-        grep -v $'macos-arm64\t' "$MATRIX_OUT/matrix.tsv" >"$MATRIX_OUT/matrix.tsv.tmp" || true
-        cat "$OUT/macos-retry/matrix-row.tsv" >>"$MATRIX_OUT/matrix.tsv.tmp"
-        mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"
-      else
-        pq_gate MACOS_REAL_E2E FAIL
-      fi
-    else
-      pq_gate MACOS_REAL_E2E BLOCKED
-    fi
+      # Gate history is sticky: retain the first attempt and record recovery
+      # separately. The authoritative matrix also keeps its original BLOCKED row.
+      pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"
   fi
-  if grep -Eq '=(FAIL|BLOCKED)$' <(grep -E '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS)_REAL_E2E=' "$PROD_QUAL_GATES"); then
+  if ! pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
     pq_gate FUNCTIONAL_FULL_MATRIX FAIL
   else
     pq_gate FUNCTIONAL_FULL_MATRIX PASS
@@ -226,12 +138,11 @@ fi
 # Matrix uninstalls macOS/Windows at profile end; re-enroll them for live multi-OS fleet.
 pq_note "==== LIVE FLEET REBUILD (macos/windows keep) ===="
 set +e
-pq_wait_macos 30 || true
 for profile in macos-arm64 windows-10; do
-  [[ "$profile" == "macos-arm64" ]] && ! pq_ssh frp-e2e-macos 'echo ok' >/dev/null 2>&1 && {
-    pq_note "SKIP fleet-keep macos: SSH down"
+  if [[ "$PROD_QUAL_INVENTORY_CONFIGURED" == yes ]] && ! pq_inventory_alias "$profile" >/dev/null 2>&1; then
+    pq_note "BLOCKED fleet-keep $profile: no owner-assigned native host"
     continue
-  }
+  fi
   env \
     FRP_E2E_PROFILE="$profile" \
     FRP_E2E_SCENARIO=full \
@@ -241,7 +152,6 @@ for profile in macos-arm64 windows-10; do
     FRP_E2E_CLIENT_REBOOT_REPEAT=0 \
     FRP_E2E_SERVER_REBOOT_REPEAT=0 \
     FRP_E2E_BACKUP_REPEAT=0 \
-    FRP_E2E_STOP_ON_FAIL=1 \
     FRP_E2E_OUT_DIR="$OUT/fleet-keep-$profile" \
     FRP_E2E_RUN_ID="${PASS_NAME,,}-fleetkeep-$profile-$RUN_ID" \
     FRP_E2E_PUBLIC_HOSTNAME="$FRP_E2E_PUBLIC_HOSTNAME" \
@@ -434,12 +344,10 @@ if [[ "${FRP_E2E_QUAL_SKIP_LOCAL:-0}" != "1" ]]; then
     [[ "${LINT_CI:-}" == "PASS" ]] && pq_gate LINT_CI PASS || pq_gate LINT_CI FAIL
     [[ "${WINDOWS_CI:-}" == "PASS" ]] && pq_gate WINDOWS_CI PASS || pq_gate WINDOWS_CI FAIL
     [[ "${MACOS_CI:-}" == "PASS" ]] && pq_gate MACOS_CI PASS || pq_gate MACOS_CI FAIL
-    [[ "${DISTRO_MATRIX:-}" == "PASS" ]] && pq_gate DISTRO_MATRIX PASS || pq_gate DISTRO_MATRIX FAIL
   else
     pq_gate LINT_CI NOT_RUN
     pq_gate WINDOWS_CI NOT_RUN
     pq_gate MACOS_CI NOT_RUN
-    pq_gate DISTRO_MATRIX NOT_RUN
   fi
 else
   pq_note "SKIP local automated gates (FRP_E2E_QUAL_SKIP_LOCAL=1); marking NOT_RUN (not PASS)"
@@ -455,7 +363,6 @@ else
   pq_gate LINT_CI NOT_RUN
   pq_gate WINDOWS_CI NOT_RUN
   pq_gate MACOS_CI NOT_RUN
-  pq_gate DISTRO_MATRIX NOT_RUN
 fi
 
 # Write machine-readable summary only after the terminal PASS/FAIL gate exists.
@@ -488,6 +395,14 @@ doc = {
     "evidence_paths": evidence,
     "final_status": gates.get(pass_name, "UNKNOWN"),
 }
+cohort_path = out / "native-agent-upgrade.json"
+if cohort_path.is_file():
+    import hashlib
+    cohort = json.loads(cohort_path.read_text(encoding="utf-8"))
+    doc["native_agent_upgrade"] = cohort
+    doc["native_agent_upgrade_sha256"] = hashlib.sha256(
+        (json.dumps(cohort, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    ).hexdigest()
 (out / "summary.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 }
@@ -501,19 +416,9 @@ else
   echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
 fi
 
-# Determine pass result.
-# Client *_SSH precheck flaps (esp. macOS reverse tunnel) must not fail the pass
-# when the corresponding *_REAL_E2E gate later PASSes.
-if grep -q '^MACOS_REAL_E2E=PASS$' "$PROD_QUAL_GATES" && grep -q '^MACOS_SSH=FAIL$' "$PROD_QUAL_GATES"; then
-  pq_gate MACOS_SSH PASS
-fi
-# Mandatory gates may never disappear into NOT_RUN. FAIL, BLOCKED, and NOT_RUN
-# all prevent a qualification PASS; HEADROOM_LIMIT remains an explicitly bounded
-# capacity outcome handled separately.
-FAIL_COUNT="$(grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" \
-  | grep -Ev '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH=' \
-  | grep -Ev '=HEADROOM_LIMIT$' \
-  | wc -l | tr -d ' ')"
+# Determine pass result. Existing SSH failures remain independent blocking gates.
+# Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
+FAIL_COUNT="$(pq_failed_gates | wc -l | tr -d ' ')"
 FINAL_RC=0
 if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
   pq_gate "$PASS_NAME" PASS
@@ -521,7 +426,7 @@ if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
 else
   pq_gate "$PASS_NAME" FAIL
   pq_note "FINAL_${PASS_NAME}=FAIL FAIL_COUNT=$FAIL_COUNT"
-  grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" | grep -Ev '^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH=' | tee "$OUT/failures.txt" || true
+  pq_failed_gates | tee "$OUT/failures.txt"
   FINAL_RC=1
 fi
 

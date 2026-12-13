@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import threading
@@ -26,6 +27,7 @@ ThreadingHTTPServer = type(
 )
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+_LOG = logging.getLogger(__name__)
 
 
 def _load_module(name: str, rel: str):
@@ -236,8 +238,8 @@ class PolicyCache:
             if plane is not None:
                 try:
                     plane.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.warning("failed to close rejected isolated access plane (%s)", type(close_exc).__name__)
             self._release_reader_slot()
             self.load_error = str(exc)
             return None, self.load_error, cfg
@@ -277,16 +279,16 @@ class PolicyCache:
                     and ident == plane._db_ident
                 ):
                     return plane
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("discarding invalid parked access plane (%s)", type(exc).__name__)
             self._discard(plane)
 
     @staticmethod
     def _discard(plane):
         try:
             plane.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("failed to close discarded access plane (%s)", type(exc).__name__)
 
     def _drop_idle(self):
         with self._idle_lock:
@@ -418,11 +420,12 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                 return
             try:
                 cache.release_isolated(plane, reusable)
-            except Exception:
+            except Exception as release_exc:
+                _LOG.warning("isolated access plane release failed (%s); closing directly", type(release_exc).__name__)
                 try:
                     plane.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.warning("direct access plane close failed (%s)", type(close_exc).__name__)
 
         def do_GET(self):
             def _handle():
@@ -505,8 +508,8 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                         if ACL is not None:
                             try:
                                 ACL.emit_conn_log(event, cfg=cfg)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                _LOG.warning("access denial connection log failed (%s)", type(exc).__name__)
                         self._send_json(
                             200,
                             {
@@ -545,8 +548,8 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                     if ACL is not None:
                         try:
                             ACL.emit_conn_log(verdict, cfg=cfg)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
                     if verdict.get("decision") == RP.DECISION_ALLOW:
                         self._send_json(200, {"reject": False, "unchange": True})
                     else:
@@ -561,6 +564,24 @@ def make_handler(cache: PolicyCache, plugin_path: str):
             self._with_slot(_handle)
 
     return Handler
+
+
+def _start_expiry_relay(cfg: dict) -> None:
+    """Serve the egress account's lapsed-Rule observations (drlink-egress cannot write the Control DB)."""
+    try:
+        import pwd
+
+        import drlink_expiry_relay as relay
+
+        egress_uid = pwd.getpwnam(relay.EGRESS_ACCOUNT).pw_uid
+        root = RP.root_from_cfg(cfg)
+        if not os.path.isdir(os.path.dirname(relay.socket_path(root))):
+            return
+        relay.serve(root, allowed_uids={0, egress_uid}, group=relay.EGRESS_ACCOUNT)
+    except KeyError:
+        return  # no egress account on this host: nothing needs the relay
+    except Exception as exc:  # never keep the access plugin from serving
+        print("WARNING: rule-expiry relay not started: %s" % exc, file=sys.stderr)
 
 
 def main():
@@ -603,6 +624,7 @@ def main():
         )
 
     server = AccessServer((host, port), handler)
+    _start_expiry_relay(cfg)
     print("drlink-access listening on http://%s:%s%s" % (host, port, plugin_path), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

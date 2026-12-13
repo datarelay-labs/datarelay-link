@@ -1,7 +1,7 @@
 # Data Relay Link — MCP Server Settings and AI Access
 
 > **Status:** owner direction 2026-11-28: centralized Managed Host authorization; native Server multi-account execution. Installed-runtime qualification pending.
-> **Authority:** Public CLI semantics come from the CLI/AI Master; security and transport boundaries come from `SECURITY.md`.
+> **Authority:** Public CLI semantics come from the CLI Master; security and transport boundaries come from `SECURITY.md`.
 
 ## 1. Model
 
@@ -17,7 +17,7 @@ This is the candidate UX contract, not a claim of installed release qualificatio
 - **Advanced Permissions**: custom Permission Objects/Groups only when needed. Read-only grants host-info, process-read and scoped file-read, never shell. For This Server, Full management supports selected existing OS accounts, including explicitly approved root, with direct-file paths defaulting to `/**` only on a new explicitly reviewed full-management rule. No automatic root grant.
 - AI Access is WHITELIST-only. The wizard and one-shot Rule grammar require no mode field; first reviewed rule initializes WHITELIST atomically. No Policy, disabled enforcement, unverified/revoked identity, no matching rule or unsafe/unavailable target remains DENY.
 
-First connection: MCP Server Settings (endpoint, TLS and optional native execution) → AI Identity: connect ChatGPT/Claude/Other → complete verified OAuth/PKCE or supported credential workflow → open the named Access Rule with Source preselected → choose Destination, Permission and execution accounts/default (This Server management only), review effective paths and OS authority → apply once and verify. Skipping the rule leaves DENY. The optional first-owner shortcut is only an explicitly reviewed rule, not a special trust mechanism. Existing hosts are the default; future trusted group members require explicit dynamic scope. No per-Agent AI execution configuration is required. Removing trust/group membership withdraws applicable grants. Subsequent AI connections reuse infrastructure, not other identities' grants.
+First connection: MCP Server Settings (endpoint, TLS and optional native execution) → AI Identity: connect an interactive client through the common OAuth flow → complete verified OAuth/PKCE or supported credential workflow → open the named Access Rule with Source preselected → choose Destination, Permission and execution accounts/default (This Server management only), review effective paths and OS authority → apply once and verify. Skipping the rule leaves DENY. The optional first-owner shortcut is only an explicitly reviewed rule, not a special trust mechanism. Existing hosts are the default; future trusted group members require explicit dynamic scope. No per-Agent AI execution configuration is required. Removing trust/group membership withdraws applicable grants. Subsequent AI connections reuse infrastructure, not other identities' grants.
 
 The guided Rule destination picker lists enrolled Managed Hosts (including offline), Network Groups containing Managed Hosts, explicit Managed Host Groups, reviewed all-trusted scope and This Server. Routed LAN Network Objects (including `enrolled-target-*`) are not AI executors; preserve their Remote Service references. Server-local execution setup reviews eligible OS accounts and optional nonprivileged workspace but does not grant AI access. A This Server rule chooses an authorized default and subset. Managed Host rules use the existing Agent execution model without a separate host-local AI configuration. When This Server management is selected without a configured execution profile, offer the same local setup inline; declining or failed verification cancels Rule creation. Local configuration is independently reviewed and survives cancellation of the subsequent Rule. Native read-only file/process grants require an available nonprivileged reader. Switching an existing management Rule to read-only proposes the configured nonprivileged reader as its sole reviewed binding, not the former administrative accounts. CLI and Bundle account edits are reviewed; account-only Bundle changes require confirmation. Invalid per-account roots or default directories make the profile not ready. Legacy singleton read-only access cannot inherit administrative UID 0 authority. No automatic privilege expansion.
 
@@ -30,6 +30,7 @@ show ai-identity <NAME>
 unset ai-identity <NAME>
 set ai-access
 set ai-access <RULE>
+set ai-access <RULE> job-timeout <seconds|inherit>
 show ai-access
 unset ai-access <RULE>
 test ai-access source <AI_IDENTITY> destination <DESTINATION> permission <PERMISSION> [path <PATH>]
@@ -37,6 +38,8 @@ show ai-access-log
 ```
 `set mcp-server` opens MCP Server Settings; `set ai-identity` opens the single connection/authentication wizard; `set ai-access` opens named Rule creation/editing. Named Identity opens onboarding or management; named Rule opens create/edit. Reusing a Rule name replaces selected Source/Destination rather than adding a second Rule. File permissions require absolute path scopes such as `/**`, `/home/**` or `/home/**,/opt/**`; command execution is not a filesystem sandbox. `show ai-identity <NAME>` lists its configured rules; `unset ai-access <RULE>` deletes only that rule, while `unset ai-access policy` resets all rules after confirmation. Cancellation preserves policy. AI Identity management contains pending requests, approve/deny, reconnect, authentication method, rotation and revocation; security-sensitive effects require the existing explicit review/authorization, never a duplicate or bypass. Explicit TLS intent uses `set mcp-server <SETTING> <VALUE>`; MCP Server owns `unset mcp-server` (remove route, retain certificate/account material), `unset mcp-server purge` (interactive destructive confirmation), certificate lifecycle and `system diagnostics mcp`. The approved one-shot grammar is documented in CLI Reference. Preserve real user OAuth, positive and negative authorization, safe certificate activation/rollback, upgrade state continuity and exact-head E2E release gates.
 
+
+Async Managed Host jobs default to a 3,600-second deadline and have an absolute 86,400-second maximum. `job_start.execution_timeout` above the effective Server, Agent, or matching AI Rule cap is denied and audited with the requested value, effective cap, and limiting source. Configure the Server cap with `frp-server-set managed-job-timeout-cap <1..86400>`; unset inherits the 86,400-second maximum. Configure an Agent-local cap in its service environment with `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default 86400). An AI Rule may set `job-timeout <seconds>` or `job-timeout inherit`; this setting applies only to asynchronous jobs. Synchronous `exec_timeout` remains 30 seconds and is unchanged.
 
 ```text
 Authentication
@@ -64,7 +67,8 @@ Examples:
 ```text
 chatgpt
 claude
-cursor-dev
+claude-code
+codex
 custom-ai
 ```
 
@@ -99,7 +103,7 @@ Public MCP is served only through the `single443` HTTPS frontend. `direct` deplo
 
 For a single443 Server with an explicitly configured MCP TLS hostname and mode, that hostname is the canonical `https://<MCP-HOSTNAME>/mcp` origin for OAuth issuer, discovery, registration and token exchange. The configured MCP hostname is the authoritative public origin; do not expose a competing public configuration path. After a hostname change, inspect `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource/mcp` through the externally reachable MCP HTTPS hostname; the issuer, registration endpoint, token endpoint and protected resource must all match the routed, certificate-valid FQDN. Internal loopback discovery checks do not substitute for the external client test.
 
-### First-time ChatGPT OAuth connection (DCR / CIMD)
+### First-time remote OAuth connection (DCR / CIMD)
 
 On a fresh DRLink Server, there may be no existing AI Identity. The first
 remote OAuth authorization must **not** require a pre-existing VERIFIED
@@ -126,6 +130,8 @@ identity (that would make initial onboarding impossible).
    first identity, the superseded authorization code is invalidated and
    cannot later acquire trusted access.
 4. The verified identity remains DENY until the operator reviews and applies a separate Access Rule. The wizard may preselect the verified source and offer an explicit Owner profile as described above; no policy is created if the operator skips this step.
+
+**Planned four-client target:** ChatGPT Web, Claude Web, Claude Code and Codex. The above ChatGPT example is the existing onboarding pattern, not proof of CLI support. The future client setup uses the same public HTTPS `/mcp` endpoint and common operator approval; no separate client-specific bridge. For ChatGPT Web and Claude Web, add the endpoint in their remote MCP connector UI. For Claude Code, the intended native setup is `claude mcp add --transport http drlink https://mcp.example.com/mcp` followed by authentication through `/mcp`; for Codex, `codex mcp add drlink --url https://mcp.example.com/mcp` followed by `codex mcp login drlink` if required. Replace the example hostname with the configured MCP hostname. These command patterns are taken from ISOC's verified client workflow and remain unqualified for DRLink until UMCP-6. A client name or registration is not an AI Identity: approve the actual pending request against its independently managed identity, then explicitly configure AI Access. Existing automation credentials are separate from interactive support. The Rust-native implementation must preserve explicit operator approval, verified identity binding and separate AI Access authorization, with native loopback callbacks, DCR/CIMD and exact token-exchange binding. See [DL-9 Universal MCP roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Other clients are outside this workstream.
 
 This flow permits first-time OAuth onboarding without using a private
 registration database edit, fabricated credentials or an automatic
@@ -212,7 +218,7 @@ Review           : aella, ubuntu, root; default aella
 
 Select accounts from the Server's eligible existing OS users, not arbitrary names supplied by an AI. The Server-local execution ceiling and the authenticated AI's This Server Rule must both authorize the chosen account. The Server's privileged CLI reviews local eligibility and the Rule. Never silently increase the local ceiling. Root grants real administrative authority, including the ability to change DRLink itself. Existing OS escalation rights remain real authority.
 
-**Managed Hosts (owner direction 2026-11-28):** retain existing Agent installation, enrollment, authentication, job transport, service execution identity and existing platform-specific safeguards. All AI-specific permissions, target/group selection and direct-file scopes are managed centrally on the Server with AI Access Rules. No additional Agent execution configuration, account advertisement, account-bound RPC, or local approval wizard is introduced. Managed Host rules do not accept execution-account bindings; MCP rejects run_as/cwd overrides for those targets rather than silently ignoring them. Existing Agent behavior is not equivalent to arbitrary OS-account selection. Explicitly bound This Server Rules cannot be repurposed as Managed Host Rules; create a separate Rule.
+**Managed Hosts (owner direction 2026-11-28):** retain existing Agent installation, enrollment, authentication, job transport, service execution identity and existing platform-specific safeguards. All AI-specific permissions, target/group selection and direct-file scopes are managed centrally on the Server with AI Access Rules. The Agent-local Async Job timeout cap is only a duration limit; it does not change execution account, permission or OS authority. No account advertisement, account-bound RPC, or local account-approval wizard is introduced. Managed Host rules do not accept execution-account bindings; MCP rejects run_as/cwd overrides for those targets rather than silently ignoring them. Existing Agent behavior is not equivalent to arbitrary OS-account selection. Explicitly bound This Server Rules cannot be repurposed as Managed Host Rules; create a separate Rule.
 
 For each native Server operation, resolve target and current identity, then choose the explicitly requested `run_as` or a unique effective default. Apply one complete enabled matching rule that authorizes the capability, account and applicable path together; do not union independent rules into a new grant. If matching eligible rules disagree on the implicit default, return an ambiguity error with the authorized choices; explicit `run_as` can select an otherwise fully authorized rule. Never silently choose root or substitute another account. Job operations inherit the original target, immutable identity, UID/account, rule context and cwd; do not accept an account switch. Recheck current entitlement for every call, deny revoked job access and terminate tracked running jobs on revocation or loss of their grant; detached OS processes are not guaranteed retractable.
 
@@ -321,6 +327,16 @@ the configured MCP SNI hostname. Certificate and frontend configuration are
 restored together on failure. Clearing MCP TLS intent removes its SNI route;
 purging secrets happens only after that route has been removed and reloaded.
 The distinct control hostname retains its private-CA certificate and WSS route.
+The Agent allocator/management authority and FRP control authority retain
+the enrolled Private CA trust contract. A public MCP certificate
+(AUTO_ACME or USER_CERTIFICATE) must use a separate TLS authority from these
+pinned endpoints on the same listener. TLS certificate selection precedes
+HTTP routing. An incompatible configuration fails with
+`ENDPOINT_TLS_ROLE_CONFLICT` before publishing new certificate material or
+committing an upgrade; correct the allocator/control authority and SAN
+using the existing CA, rather than switching trust or re-enrolling Agents.
+The short Bootstrap entry authority can still be distinct; its downstream
+authenticated installer continues to use the pinned allocator.
 HTTP-01 is enabled only for AUTO_ACME; an imported certificate does not require
 a new listener on port 80. On **first** AUTO_ACME issuance there is not yet
 an active public MCP certificate: the issuer must first stage a challenge-only
@@ -335,7 +351,7 @@ or successful unit fixture substitutes for a real publicly trusted certificate.
 These checks qualify local certificate activation; real MCP host interoperability
 remains a separate user gate.
 
-Do not claim ChatGPT, Claude, Cursor, or another MCP host as supported solely from protocol conformance.
+Do not claim any of the four target clients supported solely from protocol conformance. Each requires actual-client evidence; no additional client is in scope.
 
 Release qualification must retain real interoperability evidence for every host explicitly claimed as supported.
 

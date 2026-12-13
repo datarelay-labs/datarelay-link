@@ -25,15 +25,12 @@ all_tools = (
     "frp-upstream", "frp-client", "frpctl",
 )
 # Preserve each runner's scope: fast PR checks tracked shell files only;
-# full and portability also inspect untracked scripts and named entrypoints.
+# full also inspects untracked scripts and named entrypoints.
 runners = (
     ("full", "run-all.sh", 'echo "=== shell syntax ==="',
      'echo "=== Python compile ==="', all_tools, True),
     ("fast", "run-fast-pr.sh", 'echo "=== shell syntax ==="',
      'echo "=== Python compile ==="', (), False),
-    ("portability", "run-portability-container.sh", "while IFS= read -r -d '' f; do",
-     './tests/test-portability.sh',
-     ("frp-server-status", "frp-update", "frp-client", "frpctl"), True),
 )
 valid = "#!/usr/bin/env bash\nprintf executed > .syntax-executed\n"
 invalid = "#!/usr/bin/env bash\nif then\n"

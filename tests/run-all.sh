@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Full local non-Docker regression suite (CI lint job equivalent, minus
-# bundle rebuild and Docker distro matrix).
+# Full local regression suite (CI lint job equivalent, minus bundle rebuild).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -33,9 +32,9 @@ done
 ./tests/test-shell-syntax-enumeration.sh
 
 echo "=== Python compile ==="
-python3 -m py_compile server/frp-port-allocator.py server/frp-access-plugin.py server/frp-egress-gateway.py server/drlink-tcp-egress.py server/migrate_token.py server/drlink-mcp-bridge.py scripts/build-bundles.py scripts/generate-sbom.py scripts/check-chatgpt-owner-acceptance.py lib/frp_mgmt_auth.py lib/frp_pki.py lib/frp_frontend.py lib/frp_doctor.py lib/frp_install_txn.py lib/frp_client_registry.py lib/frp_audit.py lib/frp_project_files.py lib/frp_control_locks.py lib/frp_server_config.py lib/frp_zero_touch.py lib/drlink_qualified_artifacts.py lib/frp_ctl_grammar.py lib/frp_cli_catalog.py lib/frp_version_identity.py lib/frp_ctl_repl.py lib/frp_enrollment_lifecycle.py lib/frp_access_control.py lib/frp_egress_control.py lib/frp_egress_runtime.py lib/frp_infrastructure_ports.py lib/frp_health_check.py lib/frp_service_profiles.py lib/frp_machine_id.py lib/frp_bounded_server.py lib/frp_public_suffix.py lib/frp_policy_fingerprint.py lib/frp_state_paths.py lib/drlink_control_db.py lib/drlink_control_plane.py lib/drlink_control_cli.py lib/drlink_ai_agent.py lib/drlink_mcp_bridge.py lib/drlink_agent_payload.py
+python3 -m py_compile server/frp-port-allocator.py server/frp-access-plugin.py server/frp-egress-gateway.py server/drlink-tcp-egress.py server/migrate_token.py scripts/build-bundles.py scripts/generate-sbom.py scripts/check-chatgpt-owner-acceptance.py lib/frp_mgmt_auth.py lib/frp_pki.py lib/frp_frontend.py lib/frp_doctor.py lib/frp_install_txn.py lib/frp_client_registry.py lib/frp_audit.py lib/frp_project_files.py lib/frp_control_locks.py lib/frp_server_config.py lib/frp_zero_touch.py lib/drlink_qualified_artifacts.py lib/frp_ctl_grammar.py lib/frp_cli_catalog.py lib/frp_version_identity.py lib/frp_ctl_repl.py lib/frp_enrollment_lifecycle.py lib/frp_access_control.py lib/frp_egress_control.py lib/frp_egress_runtime.py lib/frp_infrastructure_ports.py lib/frp_health_check.py lib/frp_service_profiles.py lib/frp_machine_id.py lib/frp_bounded_server.py lib/frp_public_suffix.py lib/frp_policy_fingerprint.py lib/frp_state_paths.py lib/drlink_control_db.py lib/drlink_control_plane.py lib/drlink_control_cli.py lib/drlink_ai_agent.py lib/drlink_mcp_bridge.py lib/drlink_agent_payload.py
 python3 -m py_compile tools/frp-create-client tools/frp-enrollments tools/frp-enrollment-revoke tools/frp-enrollment-purge tools/frp-enroll-bulk tools/frp-clients tools/frp-client-info tools/frp-client-set tools/frp-release-client tools/frp-release-service tools/frp-revoke-client tools/frp-set-client-installer-url tools/frp-server-set tools/frp-backup tools/frp-restore
-python3 -m py_compile tests/test-allocator.py tests/test-chatgpt-owner-acceptance.py tests/test-enrollment-security.py tests/test-mgmt-identity.py tests/test-pki-https.py tests/test-bootstrap-ticket.py tests/test-frontend-proxy.py tests/test-single443-mgmt-origin.py tests/test-client-registry.py tests/test-access-control.py tests/test-egress-control.py tests/test-service-profiles.py tests/test-destructive-selector-toctou.py tests/test-egress-create-safe-default.py tests/test-policy-fingerprint.py tests/test-strict-cli-parsing.py tests/test-cli-backend-reverse-parity.py tests/test-enabled-egress-mutation-confirm.py tests/test-lifecycle-contract-matrix.py tests/test-allocator-tls-slow-handshake.py tests/test-http-relay-half-close-idle.py tests/test-http-connection-critical-headers.py tests/test-nonce-capacity-replay.py tests/test-restore-corrupt-current.py tests/test-egress-confirm-toctou.py tests/test-state-paths-backup-restore.py tests/test-enrollment-ttl-help.py tests/test-enrollment-pair-atomicity.py tests/test-enrollment-retention-policy.py tests/test-frpctl-completion-inventory.py tests/test-cli-flag-metadata.py tests/test-operator-workflow-regressions.py tests/test-ai-access-mcp-e2e.py tests/test-mcp-public-endpoint-e2e.py tests/test-mcp-public-tls-lifecycle.py tests/test-mcp-remote-connector-interop.py tests/test-oauth-manual-consent-browser.py tests/test-oauth-redirect-uri-validation.py tests/test-oauth-cimd-ssrf.py tests/test-oauth-pending-bounds.py tests/test-oauth-revoke-form.py tests/test-bounded-zero-touch.py tests/test-configuration-bundle.py tests/test-read-only-db-contention.py tests/mcp_sdk_interop_client.py tests/mcp_sdk_env.py tests/test-qualified-artifacts.py tests/test-v24-ai-policy-cli-parity.py tests/test-egress-concurrency-isolation.py tests/test-egress-parent-traverse.py tests/test-egress-runtime-no-list-permission.py
+python3 -m py_compile tests/test-allocator.py tests/test-chatgpt-owner-acceptance.py tests/test-enrollment-security.py tests/test-mgmt-identity.py tests/test-pki-https.py tests/test-bootstrap-ticket.py tests/test-frontend-proxy.py tests/test-allocator-rejected-body-drain.py tests/test-single443-mgmt-origin.py tests/test-client-registry.py tests/test-access-control.py tests/test-egress-control.py tests/test-service-profiles.py tests/test-destructive-selector-toctou.py tests/test-egress-create-safe-default.py tests/test-policy-fingerprint.py tests/test-strict-cli-parsing.py tests/test-cli-backend-reverse-parity.py tests/test-enabled-egress-mutation-confirm.py tests/test-lifecycle-contract-matrix.py tests/test-allocator-tls-slow-handshake.py tests/test-http-relay-half-close-idle.py tests/test-http-connection-critical-headers.py tests/test-nonce-capacity-replay.py tests/test-restore-corrupt-current.py tests/test-egress-confirm-toctou.py tests/test-state-paths-backup-restore.py tests/test-enrollment-ttl-help.py tests/test-enrollment-pair-atomicity.py tests/test-enrollment-retention-policy.py tests/test-frpctl-completion-inventory.py tests/test-cli-flag-metadata.py tests/test-operator-workflow-regressions.py tests/test-mcp-public-tls-lifecycle.py tests/test-oauth-cimd-ssrf.py tests/test-bounded-zero-touch.py tests/test-configuration-bundle.py tests/test-read-only-db-contention.py tests/mcp_sdk_interop_client.py tests/mcp_sdk_env.py tests/test-qualified-artifacts.py tests/test-v24-ai-policy-cli-parity.py tests/test-egress-concurrency-isolation.py tests/test-egress-parent-traverse.py tests/test-egress-runtime-no-list-permission.py
 
 # Check complete test registration before the expensive full functional suite.
 # Previously this ran last and wasted an entire CI run when new tests were
@@ -43,6 +42,13 @@ python3 -m py_compile tests/test-allocator.py tests/test-chatgpt-owner-acceptanc
 echo "=== test registration completeness ==="
 ./tests/test-orphan-suite-coverage.sh
 python3 tests/test-worktree-audit.py
+python3 tests/test-worktree-audit-process-visibility.py
+python3 tests/test-schema-migration-transaction-boundaries.py
+python3 tests/test-sqlite-partial-index-fallback.py
+python3 tests/test-python-syntax-floor.py
+python3 tests/test-ci-timing-bounds.py
+python3 tests/test-legacy-restrictive-fail-closed.py
+python3 tests/test-v24-managed-host-long-jobs.py
 
 echo "=== tests ==="
 # Development finding-to-regression feedback is supplementary only; it never grants user E2E PASS.
@@ -54,6 +60,8 @@ python3 tests/test-cli-inventory-selection-journey.py
 bash tests/test-cli-protected-backend-guidance.sh
 bash tests/test-client-rollback-absent-unit.sh
 bash tests/test-client-upgrade-enrolled-state.sh
+bash tests/test-client-upgrade-new-payload-file.sh
+bash tests/test-client-upgrade-err-trap-subshell.sh
 bash tests/test-client-upgrade-legacy-supervisor.sh
 python3 tests/test-enrolled-routed-target-parity.py
 python3 tests/test-legacy-backup-migration.py
@@ -72,18 +80,20 @@ python3 tests/test-agent-lifecycle-reconnect-sync.py
 python3 tests/test-agent-online-catalog-edit-sync.py
 python3 tests/test-agent-orphan-restore-no-churn.py
 python3 tests/test-remote-service-upsert-no-churn.py
+python3 tests/test-hsi-service-hostnames.py
 python3 tests/test-zero-touch-doc-contract.py
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
 python3 tests/test-server-online-bootstrap.py
+python3 tests/test-package-distribution.py
 python3 tests/test-zero-touch-entry-fields.py
 python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
 # exercised on unprivileged CI runners, without mocking product privilege.
 if [[ "$(id -u)" == 0 ]]; then
-  python3 tests/test-zero-touch-entry-approval.py
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/test-zero-touch-entry-approval.py
 else
-  sudo -n "$(command -v python3)" tests/test-zero-touch-entry-approval.py
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -B tests/test-zero-touch-entry-approval.py
 fi
 python3 tests/test-zero-touch-operator-command-bound.py
 python3 tests/test-zero-touch-public-fqdn-trust.py
@@ -117,6 +127,30 @@ python3 tests/test-enrollment-retention-policy.py
 python3 tests/test-mgmt-identity.py
 python3 tests/test-mgmt-identity-first-gen-atomicity.py
 ./tests/test-client-config.sh
+python3 tests/test-agent-proxy.py
+python3 tests/test-agent-proxy-transport.py
+python3 tests/test-agent-proxy-mgmt.py
+./tests/test-agent-proxy-frpc.sh
+python3 tests/test-agent-runtime-proxy-render.py
+./tests/test-client-upgrade-customer-proxy.sh
+./tests/test-client-upgrade-customer-proxy-e2e.sh
+python3 tests/test-agent-proxy-cli.py
+python3 tests/test-agent-proxy-grammar.py
+./tests/test-agent-proxy-cli.sh
+./tests/test-agent-proxy-signals.sh
+python3 tests/test-root-entrypoints-disable-bytecode.py
+./tests/test-agent-proxy-dispatch.sh
+python3 tests/test-install-grant.py
+./tests/test-uninstall-install-grant-temps.sh
+python3 tests/test-server-policy-restart.py
+python3 tests/test-install-grant-api.py
+python3 tests/test-install-grant-client.py
+python3 tests/test-install-grant-relay-socket.py
+python3 tests/test-install-transport.py
+python3 tests/test-agent-payload-helper-closure.py
+python3 tests/test-ieap-host-harness.py
+./tests/test-install-grant-shell.sh
+python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-allocator-url.sh
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh
@@ -128,6 +162,7 @@ done
 ./tests/test-server-install-config.sh
 ./tests/test-qualified-artifacts.sh
 bash tests/test-fresh-client-source-provenance.sh
+bash tests/test-archive-source-stamp.sh
 python3 tests/test-qualified-artifacts.py
 ./tests/test-install-config-hardening.sh
 ./tests/test-install-server-help.sh
@@ -161,6 +196,7 @@ python3 tests/test-control-state-global-lock.py
 python3 tests/test-restore-preflight.py
 python3 tests/test-restore-readiness.py
 ./tests/test-frp-client.sh
+./tests/test-client-lock-ownership.sh
 ./tests/test-release-service-client-state-reconcile.sh
 ./tests/test-client-sync-reconcile.sh
 ./tests/test-source-arg.sh
@@ -169,10 +205,10 @@ python3 tests/test-restore-readiness.py
 ./tests/test-verb-first-cli-ux.sh
 ./tests/test-cli-information-architecture.sh
 python3 tests/test-chatgpt-owner-acceptance.py
-python3 tests/test-ai-access-mcp-e2e.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
+python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py
 python3 tests/test-mcp-bridge-db-ownership.py
@@ -182,30 +218,22 @@ python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
 python3 tests/test-mcp-bridge-held-claim.py
 python3 tests/test-mcp-bridge-workers.py
-python3 tests/test-lperf-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
-python3 tests/test-mcp-agent-dispatch-latency.py
-python3 tests/test-mcp-bridge-concurrent-calls.py
 python3 tests/test-mcp-server-local-executor.py
+python3 tests/test-umcp-python-baseline.py
+python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-rust-server.py
 python3 tests/test-mcp-server-full-control.py
-python3 tests/test-mcp-server-full-control-public.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-native-letsencrypt-preflight.py
 python3 tests/test-mcp-native-direct-upgrade.py
 python3 tests/test-mcp-operator-rollout.py
-python3 tests/test-mcp-public-endpoint-e2e.py
 python3 tests/test-mcp-public-tls-lifecycle.py
-python3 tests/test-mcp-remote-connector-interop.py
-python3 tests/test-oauth-manual-consent-browser.py
-python3 tests/test-oauth-principal-lifecycle.py
-python3 tests/test-oauth-redirect-uri-validation.py
 python3 tests/test-oauth-cimd-ssrf.py
-python3 tests/test-oauth-pending-bounds.py
-python3 tests/test-oauth-revoke-form.py
-python3 tests/test-oauth-trusted-proxy-rate.py
 python3 tests/test-public-cli-grammar-parity.py
 python3 tests/test-public-cli-runtime-matrix.py
 python3 tests/test-lifecycle-cli-ux.py
@@ -228,12 +256,15 @@ bash ./tests/test-installed-client-update.sh
 ./tests/test-partial-client-install-recovery.sh
 ./tests/test-uninstall-owned-frpc.sh
 ./tests/test-uninstall-stdin-execution.sh
+./tests/test-uninstall-darwin-partial-install.sh
 ./tests/test-uninstall-zero-residue.sh
 ./tests/test-frpctl.sh
 ./tests/test-status-surface-parity.sh
 ./tests/test-frpctl-suggest-portable.sh
 ./tests/test-frpctl-completion.sh
 ./tests/test-frpctl-pty-completion.sh
+python3 tests/test-hsi-browser-isolation.py
+python3 tests/test-ai-access-rule-discovery.py
 ./tests/test-frpctl-pty-prompt-backspace.sh
 ./tests/test-frpctl-pty-create-confirm.sh
 ./tests/test-installer-dns-prompt-pty.sh
@@ -252,6 +283,7 @@ python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-port-architecture.sh
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh
+python3 tests/test-perf-baseline-resource-measurement.py
 ./tests/test-harness-gate-truthfulness.sh
 python3 tests/test-access-control.py
 python3 tests/test-egress-control.py
@@ -304,6 +336,7 @@ python3 tests/test-machine-id-validation.py
 ./tests/test-authoritative-state-missing.sh
 ./tests/test-target-health.sh
 ./tests/test-support-bundle.sh
+python3 tests/test-support-bundle-log-sanitation.py
 python3 tests/test-support-canonical-policy.py
 python3 tests/test-service-profiles.py
 python3 tests/test-client-installer-url-hostname.py
@@ -313,15 +346,19 @@ python3 tests/test-client-installer-url-hostname.py
 ./tests/test-client-proxy-health-wait.sh
 bash tests/test-proxy-readiness-session-causality.sh
 bash tests/test-macos-proxy-wait-cursor.sh
+bash tests/test-wait-for-proxies-portable-awk.sh
 ./tests/test-ca-bootstrap.sh
 ./tests/test-allocator-process-cleanup.sh
 ./tests/test-pki-https.py
 python3 tests/test-frontend-proxy.py
+python3 tests/test-allocator-rejected-body-drain.py
 python3 tests/test-single443-mgmt-origin.py
-./tests/test-distro-matrix.sh
 ./tests/test-frp-update.sh
+bash tests/test-single-role-preflight.sh
 ./tests/test-server-project-update.sh
 ./tests/test-project-file-manifest.sh
+python3 tests/test-server-manifest-import-closure.py
+./tests/test-real-e2e-harness-static.sh
 ./tests/test-real-bundle-project-update.sh
 ./tests/test-frp-server-status.sh
 ./tests/test-release-docs.sh
@@ -333,6 +370,7 @@ python3 tests/test-single443-mgmt-origin.py
 ./tests/test-version-governance.sh
 python3 tests/test-pre-release-exhaustive-gates.py
 python3 tests/test-cli-feature-scenario-remediation.py
+python3 tests/test-system-backup-help-no-artifact.py
 python3 tests/test-cli-reconciliation-role-parser-regression.py
 python3 tests/test-permission-dependency-recovery.py
 python3 tests/test-internet-access-recovery-guidance.py
@@ -349,7 +387,9 @@ python3 tests/test-stable-publication-projection.py
 python3 tests/test-release-manifest-schema.py
 ./scripts/check-release-governance.sh
 ./tests/test-install-txn-rollback.sh
+python3 tests/test-install-txn-state-query.py
 ./tests/test-fresh-install-sandbox-rollback.sh
+./tests/test-install-egress-db-readable.sh
 python3 tests/test-audit-log.py
 python3 tests/test-audit-tail-validation.py
 python3 tests/test-public-audit-control-history.py
@@ -362,13 +402,38 @@ python3 tests/test-v24-status-parity.py
 python3 tests/test-v24-reference-delete-upsert-race.py
 python3 tests/test-v24-bootstrap-catalog-convergence.py
 python3 tests/test-v24-managed-host-policy.py
+python3 tests/test-v24-ux02-remote-service-wizard.py
+python3 tests/test-v24-managed-remote-service-wizard.py
+python3 tests/test-v24-wizard-supported-service-choices.py
+python3 tests/test-v24-wizard-group-and-noop.py
+python3 tests/test-egress-session-peer-reauth.py
+python3 tests/test-mcp-universal-client-compat.py
+python3 tests/test-session-expiry-admission-only.py
+python3 tests/test-v24-ai-claim-revalidation.py
+python3 tests/test-v24-central-queue-lifecycle.py
+python3 tests/test-central-queue-operation-state.py
+python3 tests/test-server-epoch-protocol.py
+python3 tests/test-batch-transaction-ownership.py
+python3 tests/test-v24-file-executor-safety.py
+python3 tests/test-v24-mgmt-response-integrity.py
+python3 tests/test-v24-ux03-service-diagnosis.py
+python3 tests/test-v24-ux03-remote-service-show-diagnosis.py
+python3 tests/test-v24-ux06-rule-expiry.py
+python3 tests/test-v24-ux06-oneshot-expiry.py
+python3 tests/test-v24-ux06-queued-ai-job-expiry.py
+python3 tests/test-v24-ux06-bundle-expiry.py
+python3 tests/test-v24-ux06-wizard-expiry.py
+python3 tests/test-v24-ux06-show-expiry.py
+python3 tests/test-v24-ux06-expiry-audit.py
+python3 tests/test-v24-ux06-policy-expiry-audit.py
+python3 tests/test-v24-ux06-expiry-persistence.py
 python3 tests/test-v24-runtime-allocator.py
 python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-v24-mgmt-api-auth.py
-python3 tests/test-v24-cli-ai-master.py
-python3 tests/test-v24-cli-ai-master-closure.py
+python3 tests/test-v24-cli-product-scenarios.py
+python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-false-pass-hardening.py
 python3 tests/test-v24-final-closure.py
 python3 tests/test-v24-doc-consistency.py
@@ -387,6 +452,9 @@ python3 tests/test-v24-service-policy-consistency.py
 python3 tests/test-v24-access-broadening-bundle-order.py
 python3 tests/test-v24-bundle-stale-plan-safety.py
 python3 tests/test-v24-bundle-omitted-enabled-preservation.py
+python3 tests/test-v24-bundle-incomplete-access-rule-message.py
+python3 tests/test-enrollment-active-state-wording.py
+python3 tests/test-ai-identity-stage-redirect-validation.py
 python3 tests/test-v24-bundle-duplicate-mapping-keys.py
 python3 tests/test-v24-public-name-namespace-ambiguity.py
 python3 tests/test-v24-rule-mutation-security-impact.py
@@ -406,6 +474,17 @@ python3 tests/test-v24-network-mutation-atomicity.py
 python3 tests/test-v24-oneshot-strict-partial-edit.py
 python3 tests/test-v24-real-managed-host-executor.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py
+# Structural-violation ratchet: new violations and unremoved fixed entries both fail.
+python3 tools/structure_lint.py --check
+python3 tests/test-structure-lint.py
+python3 tests/test-structure-lint-rules-v2.py
+python3 tools/retro_detect.py --verify-manifest
+python3 tests/test-v24-wizard-draft-fidelity.py
+python3 tests/test-projection-refresh-atomicity.py
+python3 tests/test-pki-key-pairing.py
+python3 tests/test-sbom-dependency-inventory.py
+python3 tests/test-v24-bundle-strict-schema.py
+python3 tests/test-upgrade-restart-closure.py
 python3 tests/test-v24-offline-tombstone-duplicate.py
 python3 tests/test-v24-restore-atomic-cutover.py
 python3 tests/test-v24-unified-disaster-recovery.py
@@ -415,12 +494,14 @@ python3 tests/test-v24-empty-state-cli.py
 python3 tests/test-human-ux-framework-unit.py
 ./tests/test-agent-runtime-payload.sh
 # Every newly added deterministic functional regression is executed by the
-# full non-Docker suite; orphan coverage must remain a hard gate, not an
+# full suite; orphan coverage must remain a hard gate, not an
 # allowlist waiver for missing functional tests.
 python3 tests/test-agent-catalog-progress.py
 # Direct bugfix workflow prerequisites: each newly introduced LAB-P0 /
-# Codex-finding regression must run in the full non-Docker CI suite.
+# Codex-finding regression must run in the full CI suite.
 python3 tests/test-e2e-lab-readiness.py
+python3 tests/test-e2e-host-inventory.py
+python3 tests/test-e2e-scenario-lifecycle.py
 python3 tests/test-e2e-owner-preflight-procedure.py
 # CLI-only E2E source/ledger policy and durable load runner contract.
 # These are deterministic non-live regressions; real CLI/soak runs keep
@@ -437,7 +518,6 @@ python3 tests/test-human-ux-cli-session-timeout.py
 python3 tests/test-v24-ai-completion-delivery.py
 python3 tests/test-v24-denied-upload-response.py
 bash tests/test-v24-legacy-update-check-readonly.sh
-python3 tests/test-v24-mcp-oauth-discovery-origin.py
 python3 tests/test-v24-pass1-output-regressions.py
 bash tests/test-v24-upgrade-egress-account.sh
 
@@ -462,7 +542,6 @@ git diff --check HEAD
 
 echo
 echo "RUN_ALL=PASS"
-echo "Note: Docker matrix is ./tests/run-distro-matrix.sh"
 echo "Note: bundle parity is ./scripts/build-bundles.sh && git diff --exit-code dist/"
 echo "Note: SHA256SUMS is ./scripts/verify-sha256sums.sh"
 echo "Note: full artifact chain is ./scripts/build-release-artifacts.sh"

@@ -77,14 +77,15 @@ class OperationalUxClosureTests(unittest.TestCase):
                 continue
             roles = str(row.get("roles") or "any")
             role_candidates = []
-            if roles in ("any", "both", "dual"):
+            if roles == "any":
                 role_candidates = ["server", "client"]
             elif roles == "server":
                 role_candidates = ["server"]
             elif roles == "client":
                 role_candidates = ["client"]
             else:
-                role_candidates = ["server", "client"]
+                failures.append((row.get("path"), "unsupported role scope: %s" % roles))
+                continue
             for example in row.get("examples") or []:
                 tokens = shlex.split(str(example))
                 if not tokens:

@@ -21,9 +21,12 @@ path.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import socketserver
 import ssl
 import sys
@@ -39,8 +42,25 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+try:
+    import drlink_agent_proxy as AGENT_PROXY
+except ModuleNotFoundError as exc:  # Artifact transport must survive damaged Agent files.
+    if exc.name != "drlink_agent_proxy":
+        raise
+    AGENT_PROXY = None
+try:  # Server-only: Agent payloads carry no Egress engine or grant store.
+    import drlink_install_grant as INSTALL_GRANT
+except Exception:  # pragma: no cover - exercised by the Agent payload test
+    INSTALL_GRANT = None
+try:
+    import frp_egress_control as EGRESS_CONTROL
+except Exception:  # pragma: no cover - exercised by the Agent payload test
+    EGRESS_CONTROL = None
+from drlink_transitions import record_managed_request_effect, transition as _state_transition
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
+
+_LOG = logging.getLogger(__name__)
 
 
 class MgmtSyncError(ControlPlaneError):
@@ -325,8 +345,9 @@ def _restore_bytes(path: Path, raw: Optional[bytes], mode: int) -> None:
     except Exception:
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
+        except OSError as cleanup_error:
+            _LOG.warning("unable to remove management-origin restore temporary %s: %s",
+                         tmp, cleanup_error)
         raise
 
 
@@ -541,6 +562,10 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_AI_JOB_CLAIM, parsed
     if method_u == "POST" and parsed == "/v1/ai-jobs/complete":
         return MGMT.MGMT_OP_AI_JOB_COMPLETE, parsed
+    if method_u == "POST" and parsed == "/v1/install-grant":
+        return MGMT.MGMT_OP_INSTALL_GRANT_OPEN, parsed
+    if method_u == "POST" and parsed == "/v1/install-grant/close":
+        return MGMT.MGMT_OP_INSTALL_GRANT_CLOSE, parsed
     return None
 
 
@@ -590,14 +615,26 @@ def _load_response_mac(root: Optional[str] = None) -> str:
         return ""
 
 
-def _verify_response_mac(data: dict, root: Optional[str] = None) -> dict:
-    """Verify existing management response HMAC when the Agent has a MAC key."""
+def _verify_response_mac(
+    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None
+) -> dict:
+    """Authenticate a management response and bind it to the request that produced it.
+
+    An enrolled Agent always has client-identity.mac, so a missing, empty or unreadable key is a
+    repair failure, never "accept unsigned". Only hermetic test fixtures (DRLINK_TEST_ROOT) run
+    without a key. The Server signs ``request_nonce`` (the nonce of the authenticated request)
+    inside the response, so a response recorded for another request cannot be replayed here.
+    """
     mac = _load_response_mac(root)
     if not mac:
-        # Test fixtures without enrollment MAC rely on TLS. Production enrolled
-        # Agents always have client-identity.mac.
-        data.pop("response_hmac", None)
-        return data
+        if os.environ.get("DRLINK_TEST_ROOT"):
+            data.pop("response_hmac", None)
+            data.pop("request_nonce", None)
+            return data
+        raise MgmtSyncError(
+            "ERROR:\nThis Managed Host has no usable management response key.\n\n"
+            "Re-enroll or repair the Agent. No changes were applied."
+        )
     received = str(data.pop("response_hmac", "") or "").strip()
     if not received:
         raise MgmtSyncError(
@@ -608,6 +645,12 @@ def _verify_response_mac(data: dict, root: Optional[str] = None) -> dict:
     if not hmac.compare_digest(received, expected):
         raise MgmtSyncError(
             "ERROR:\nThe DRLink Server management response failed integrity verification.\n\n"
+            "No changes were applied."
+        )
+    bound = data.pop("request_nonce", None)
+    if request_nonce is None or not isinstance(bound, str) or not hmac.compare_digest(bound, request_nonce):
+        raise MgmtSyncError(
+            "ERROR:\nThe DRLink Server management response does not belong to this request.\n\n"
             "No changes were applied."
         )
     return data
@@ -625,6 +668,37 @@ def _raise_http_auth_error(code: int, detail: str) -> None:
         "ERROR:\nServer management request failed (%s).\n\n%s\n\nNo changes were applied."
         % (code, (detail or "").strip() or "request rejected")
     )
+
+
+def _customer_proxy_for_management(root: Optional[str] = None):
+    """Use saved Agent proxy or the explicit Zero-Touch first-hop setting.
+
+    Zero-Touch runs before an Agent proxy store exists. Its generated installer
+    exports DRLINK_CUSTOMER_PROXY for installer-owned requests; generic proxy
+    environment variables must not silently change Direct mode.
+    """
+    import drlink_install_transport as install_transport
+    proxy = install_transport.load_customer_proxy(root)
+    if proxy is not None:
+        return proxy
+    explicit = str(os.environ.get("DRLINK_CUSTOMER_PROXY") or "").strip()
+    if not explicit:
+        return None
+    try:
+        return install_transport.parse_proxy_url(explicit)
+    except install_transport.ProxyConfigError as exc:
+        raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+
+
+def _management_opener(proxy, context):
+    if AGENT_PROXY is None:
+        if proxy is not None:
+            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=context),
+        )
+    return AGENT_PROXY.build_opener(proxy, context)
 
 
 def _request_json(
@@ -647,7 +721,19 @@ def _request_json(
     )
     ctx = _tls_context(url, root)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        # AP-1: this Agent's saved customer proxy (if any) carries the call;
+        # a failing proxy is an error, never a silent direct connection.
+        customer_proxy = _customer_proxy_for_management(root)
+    except Exception as exc:
+        import drlink_install_transport as install_transport
+        if not isinstance(exc, install_transport.ProxyConfigError):
+            raise
+        raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+    try:
+        # build_opener(None, ctx) is a pinned direct connection: environment
+        # proxy variables are never consulted, matching "not set (Direct)".
+        opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
+        with opened as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -657,14 +743,22 @@ def _request_json(
             detail = str(exc)
         code = int(exc.code)
         parsed_error = ""
+        parsed_error_class = ""
         try:
             payload = json.loads(detail)
             if isinstance(payload, dict):
                 parsed_error = str(payload.get("error") or "")
+                parsed_error_class = str(payload.get("error_class") or "")
         except Exception:
             parsed_error = ""
+            parsed_error_class = ""
         if code in (401, 403):
             _raise_http_auth_error(code, parsed_error or detail)
+        if code == 503 and parsed_error_class == "SERVER_BUSY":
+            raise MgmtUnavailableError(
+                "ERROR:\nDRLink Server management is temporarily busy.\n\n"
+                "Retry the operation shortly. No changes were applied."
+            ) from exc
         if method.upper() == "GET" and code in (502, 503, 504):
             raise MgmtUnavailableError(
                 "ERROR:\nDRLink Server management is temporarily unavailable (%s).\n\n"
@@ -725,7 +819,7 @@ def _request_json(
             % str(data.get("error")).strip()
         )
     try:
-        return _verify_response_mac(data, root=root)
+        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
     except MgmtSyncError as exc:
         if mutating:
             raise MgmtAmbiguousWriteError(
@@ -771,9 +865,11 @@ def upsert_remote_service_on_server(
     target_host: str,
     target_port: int,
     target_mode: str,
+    public_hostname: Optional[str] = None,
     preserve_endpoint_port: Optional[int] = None,
     runtime_verified: bool = False,
     destination_client_id: Optional[str] = None,
+    managed_request: Optional[dict] = None,
 ) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:
@@ -794,8 +890,12 @@ def upsert_remote_service_on_server(
     }
     if destination_client_id:
         body["destination_client_id"] = str(destination_client_id)
+    if public_hostname is not None:
+        body["public_hostname"] = str(public_hostname)
     if preserve_endpoint_port is not None:
         body["preserve_endpoint_port"] = int(preserve_endpoint_port)
+    if managed_request is not None:
+        body["managed_request"] = managed_request
     return _request_json("POST", base + "/v1/remote-services", body, root=root)
 
 
@@ -815,7 +915,8 @@ def report_remote_service_status_on_server(
 
 
 def report_agent_lifecycle_on_server(
-    *, root: Optional[str] = None, state: str = "connected"
+    *, root: Optional[str] = None, state: str = "connected",
+    remote_service_results: Optional[list] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -827,25 +928,185 @@ def report_agent_lifecycle_on_server(
     lifecycle = str(state or "").strip().lower()
     if lifecycle not in ("connected", "disconnected"):
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
+    body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES)}
+    if remote_service_results is not None:
+        body["remote_service_results"] = remote_service_results
+    response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
+    if "epoch_v1" in response.get("remote_service_negotiated", []):
+        epoch = response.get("server_epoch")
+        requests = response.get("remote_service_requests")
+        if (not isinstance(epoch, str) or not epoch or not isinstance(requests, list)
+                or any(not isinstance(r, dict) or r.get("epoch") != epoch for r in requests)):
+            raise MgmtSyncError("Remote Service delivery epoch does not match the authenticated response.")
+    return response
+
+
+INSTALL_GRANT_NO_URL = (
+    "ERROR:\nNo Server management URL is configured for an installation grant.\n\n"
+    "No changes were applied."
+)
+
+
+def _install_os_family(root=None):
+    """Return the normalized native package family without executing probes."""
+    path = Path(root or "/") / "etc" / "os-release"
+    values = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in ("ID", "ID_LIKE", "VERSION_ID"):
+                values[key] = value.strip().strip('"').strip("'").lower()
+    except OSError as exc:
+        _LOG.debug("os-release unavailable (%s)", type(exc).__name__)
+    aliases = {
+        "ubuntu": "ubuntu", "debian": "debian", "rocky": "rocky",
+        "almalinux": "almalinux", "amzn": "amzn", "rhel": "rhel",
+        "fedora": "fedora",
+    }
+    candidates = [values.get("ID", "")] + values.get("ID_LIKE", "").split()
+    for item in candidates:
+        if item in aliases:
+            return aliases[item]
+    raise MgmtSyncError("Cannot determine a supported OS family for the installation grant")
+
+
+def open_install_grant_on_server(
+    *, root: Optional[str] = None, repositories, lifetime_sec: Optional[int] = None,
+    os_family: Optional[str] = None,
+) -> dict:
+    """Open a scoped, expiring installation grant for this Agent's downloads.
+
+    The grant is authorized by the existing signed management channel and is
+    served by the Server's existing Controlled Egress listener; the Agent never
+    receives a general-purpose proxy and never falls back to a direct route.
+    """
+    repos = [str(item).strip() for item in (repositories or []) if str(item).strip()]
+    if not repos:
+        raise MgmtSyncError(
+            "At least one repository host:port is required for an installation grant"
+        )
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+    family = str(os_family or _install_os_family(root)).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise MgmtSyncError("Invalid OS family for installation grant")
+    body: dict = {"repositories": repos, "os_family": family}
+    if lifetime_sec is not None:
+        try:
+            body["lifetime_sec"] = int(lifetime_sec)
+        except (TypeError, ValueError):
+            raise MgmtSyncError("Installation grant lifetime must be a whole number of seconds") from None
+    grant = _request_json("POST", base + "/v1/install-grant", body, root=root)
+    if not isinstance(grant, dict):
+        raise MgmtSyncError("The Server did not return an installation grant")
+    if not str(grant.get("session_secret") or ""):
+        raise MgmtSyncError("The Server returned no authenticated installation session credential")
+    parsed_base = urlparse(base)
+    host = str(parsed_base.hostname or "").strip()
+    port = int(parsed_base.port or (443 if parsed_base.scheme == "https" else 80))
+    if parsed_base.scheme != "https" or not host or not 1 <= port <= 65535:
+        raise MgmtSyncError("Installation transport requires the configured HTTPS management origin")
+    resolved = dict(grant)
+    resolved["management_url"] = "https://%s:%d" % (host, port)
+    return resolved
+
+
+def open_bootstrap_install_grant_on_server(
+    *, root: Optional[str] = None, ticket: str, machine_id: str,
+    os_family: Optional[str] = None,
+) -> dict:
+    """Open the one-time pre-enrollment grant using the bootstrap ticket."""
+    presented = str(ticket or "").strip()
+    machine = str(machine_id or "").strip()
+    if not presented or not machine:
+        raise MgmtSyncError("A bootstrap ticket and machine identity are required")
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+    family = str(os_family or _install_os_family(root)).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise MgmtSyncError("Invalid OS family for the bootstrap installation grant")
+    url = base + "/bootstrap/install-grant"
+    body = json.dumps({
+        "ticket": presented,
+        "machine_id": machine,
+        "os_family": family,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        proxy = _customer_proxy_for_management(root)
+        with _management_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
+            raw = response.read()
+        grant = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        raise MgmtSyncError("Bootstrap installation grant request failed (%s): %s" %
+                            (exc.code, detail[:512])) from exc
+    except Exception as exc:
+        raise MgmtSyncError("Bootstrap installation grant request failed: %s" % exc) from exc
+    if not isinstance(grant, dict) or not grant.get("grant_id") or not grant.get("session_secret"):
+        raise MgmtSyncError("The Server did not return an authenticated bootstrap grant")
+    parsed = urlparse(base)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise MgmtSyncError("Bootstrap installation transport requires management HTTPS")
+    grant["management_url"] = "https://%s:%d" % (parsed.hostname, parsed.port or 443)
+    return grant
+
+
+def close_install_grant_on_server(*, root: Optional[str] = None, grant_id) -> dict:
+    """Close one of this Agent's installation grants as soon as installing ends."""
+    identifier = str(grant_id or "").strip()
+    if not identifier:
+        raise MgmtSyncError("An installation grant id is required to close a grant")
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
     return _request_json(
-        "POST", base + "/v1/agent-lifecycle", {"state": lifecycle}, root=root
+        "POST", base + "/v1/install-grant/close", {"grant_id": identifier}, root=root
     )
 
 
+def installer_proxy_env(grant) -> dict:
+    """Environment for installer-owned download processes only (no OS setting)."""
+    url = str((grant or {}).get("proxy_url") or "").strip()
+    if not url:
+        raise MgmtSyncError("The installation grant carries no download endpoint")
+    parsed = urlparse(url)
+    if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
+        raise MgmtSyncError("The installation grant endpoint must be http://host:port")
+    if parsed.username or parsed.password:
+        raise MgmtSyncError(
+            "Installation grant endpoints never carry credentials in the URL"
+        )
+    endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
+    return {name: endpoint for name in
+            ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
+
+
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
-                                    expected_publication: Optional[dict] = None) -> dict:
+                                    expected_publication: Optional[dict] = None,
+                                    managed_request: Optional[dict] = None) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:
         raise MgmtSyncError(
             "ERROR:\nNo Server management URL is configured for Remote Service delete.\n\n"
             "No changes were applied."
         )
-    return _request_json(
-        "DELETE",
-        base + "/v1/remote-services/" + quote(name, safe=""),
-        body={"expected_publication": expected_publication} if expected_publication is not None else None,
-        root=root,
-    )
+    body = {}
+    if expected_publication is not None:
+        body["expected_publication"] = expected_publication
+    if managed_request is not None:
+        body["managed_request"] = managed_request
+    return _request_json("DELETE", base + "/v1/remote-services/" + quote(name, safe=""),
+                         body=body or None, root=root)
 
 
 # Mirrors drlink_control_plane.MAX_CLAIM_WAIT_MS (the Server clamps again).
@@ -1066,7 +1327,11 @@ class InMemoryMgmtVerifier:
 def _authenticate_mgmt_api(verifier, headers, body, *, op, method, path) -> MgmtAuthContext:
     if verifier is None:
         raise MgmtAuthError("management authentication required")
-    return verifier.authenticate(headers, body, op=op, method=method, path=path)
+    auth = verifier.authenticate(headers, body, op=op, method=method, path=path)
+    # IA-14: a Managed Host without a response key cannot verify any answer, so refuse
+    # before the request mutates anything instead of replying unsigned.
+    _require_response_key(auth)
+    return auth
 
 
 def _commit_auth_nonce(verifier, auth: MgmtAuthContext) -> None:
@@ -1075,11 +1340,17 @@ def _commit_auth_nonce(verifier, auth: MgmtAuthContext) -> None:
         raise MgmtAuthError(error)
 
 
-def _with_response_mac(payload: dict, auth: MgmtAuthContext) -> dict:
+def _require_response_key(auth: MgmtAuthContext) -> str:
     mac = str(auth.client.get("mgmt_mac_key") or "").strip()
     if not mac:
-        return payload
+        raise MgmtAuthError("management response authentication is not available")
+    return mac
+
+
+def _with_response_mac(payload: dict, auth: MgmtAuthContext) -> dict:
+    mac = _require_response_key(auth)
     out = dict(payload)
+    out["request_nonce"] = auth.nonce
     out["response_hmac"] = MGMT.hmac_hex(mac, MGMT.canonical_json(out))
     return out
 
@@ -1100,7 +1371,7 @@ def _require_managed_host(plane, machine_id: str):
     return row
 
 
-def build_catalog_payload(plane) -> dict:
+def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     network_objects = []
     for obj in plane.list_objects():
         if obj["type"] not in ("host", "network", "fqdn", "managed_endpoint"):
@@ -1188,73 +1459,116 @@ def build_catalog_payload(plane) -> dict:
                 "addresses": addresses,
             }
         )
-    return {
+    payload = {
         "networkObjects": network_objects,
         "serviceObjects": service_objects,
         "managedHosts": managed_hosts,
         "syncedAt": utc_now_iso(),
     }
+    if machine_id is not None:
+        payload["publicationVersionCAS"] = 1
+        # Read-only projection of this authenticated host's existing bindings.
+        # Include unresolved rows too, so an Agent cannot guess a replacement
+        # for an existing publication with an incomplete reference.
+        import frp_server_config as scfg
+        try:
+            endpoint_host = scfg.resolve_public_endpoint_host(root=getattr(plane, "root", None), fallback="")
+        except (ValueError, OSError):
+            # Older/minimal Server configuration may not expose a hostname.
+            # Keep catalog available; the Agent retains its enrolled endpoint.
+            endpoint_host = ""
+        payload["ownedRemoteServices"] = [
+            {
+                "name": row["name"],
+                "machine_id": row["client_id"],
+                "publication_id": row["id"],
+                "generation": int(row["row_version"]),
+                "service": row["service_name"],
+                "service_object_id": row["service_object_id"],
+                "destination": row["destination_name"],
+                "destination_client_id": row["destination_client_id"],
+                "target_host": row["target_host"],
+                "target_port": row["target_port"],
+                "target_mode": row["target_mode"],
+                "enabled": bool(row["enabled"]),
+                "endpoint_host": endpoint_host,
+                "endpoint_port": row["public_port"],
+                "pool_class": row["pool_class"],
+                "pending_allocation": row["pending_allocation"],
+                "delete_pending": row["delete_pending"],
+            }
+            for row in plane.conn.execute(
+                "SELECT p.*, m.service_object_id, m.destination_name, "
+                "m.destination_client_id, m.pool_class, m.pending_allocation, "
+                "m.delete_pending, o.name AS service_name "
+                "FROM published_services p "
+                "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.released=0 ORDER BY p.name",
+                (machine_id,),
+            )
+        ]
+    return payload
 
 
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
     """Replace Agent local synchronized catalog from Server payload."""
     now = utc_now_iso()
-    plane_db.conn.execute("DELETE FROM agent_object_catalog")
-    count = 0
-    for obj in catalog.get("networkObjects") or []:
-        if not isinstance(obj, dict) or not obj.get("name"):
-            continue
-        entry = {
-            "name": obj["name"],
-            "type": obj.get("type"),
-            "values": obj.get("values") or [],
-            "origin": obj.get("origin"),
-            "generation": obj.get("generation"),
-            "id": obj.get("id"),
-        }
-        if obj.get("client_id"):
-            entry["client_id"] = obj.get("client_id")
-        if obj.get("addresses"):
-            entry["addresses"] = obj.get("addresses")
-        payload = json.dumps(entry, sort_keys=True)
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("network-object", obj["name"], payload, now),
-        )
-        count += 1
-    for sobj in catalog.get("serviceObjects") or []:
-        if not isinstance(sobj, dict) or not sobj.get("name"):
-            continue
-        payload = json.dumps(
-            {
-                "name": sobj["name"],
-                "type": sobj.get("type"),
-                "port": sobj.get("port"),
-                "generation": sobj.get("generation"),
-                "id": sobj.get("id"),
-                "pool_class": sobj.get("pool_class"),
-            },
-            sort_keys=True,
-        )
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("service-object", sobj["name"], payload, now),
-        )
-        count += 1
-    for host in catalog.get("managedHosts") or []:
-        if not isinstance(host, dict) or not host.get("name"):
-            continue
-        payload = json.dumps(host, sort_keys=True)
-        plane_db.conn.execute(
-            "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
-            ("managed-host", host["name"], payload, now),
-        )
-        count += 1
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM agent_object_catalog")
+        count = 0
+        for obj in catalog.get("networkObjects") or []:
+            if not isinstance(obj, dict) or not obj.get("name"):
+                continue
+            entry = {
+                "name": obj["name"],
+                "type": obj.get("type"),
+                "values": obj.get("values") or [],
+                "origin": obj.get("origin"),
+                "generation": obj.get("generation"),
+                "id": obj.get("id"),
+            }
+            if obj.get("client_id"):
+                entry["client_id"] = obj.get("client_id")
+            if obj.get("addresses"):
+                entry["addresses"] = obj.get("addresses")
+            payload = json.dumps(entry, sort_keys=True)
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("network-object", obj["name"], payload, now),
+            )
+            count += 1
+        for sobj in catalog.get("serviceObjects") or []:
+            if not isinstance(sobj, dict) or not sobj.get("name"):
+                continue
+            payload = json.dumps(
+                {
+                    "name": sobj["name"],
+                    "type": sobj.get("type"),
+                    "port": sobj.get("port"),
+                    "generation": sobj.get("generation"),
+                    "id": sobj.get("id"),
+                    "pool_class": sobj.get("pool_class"),
+                },
+                sort_keys=True,
+            )
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("service-object", sobj["name"], payload, now),
+            )
+            count += 1
+        for host in catalog.get("managedHosts") or []:
+            if not isinstance(host, dict) or not host.get("name"):
+                continue
+            payload = json.dumps(host, sort_keys=True)
+            plane_db.conn.execute(
+                "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?, ?, ?, ?)",
+                ("managed-host", host["name"], payload, now),
+            )
+            count += 1
     commit = getattr(plane_db, "commit_if_autonomous", None)
     if callable(commit):
         commit()
-    elif not getattr(plane_db, "_batch_mode", False):
-        plane_db.conn.commit()
     return count
 
 
@@ -1271,7 +1585,8 @@ def _publication_receipt(row):
 def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_host,
                                   target_port, enabled, endpoint_port, status, reason,
                                   pool_class, service_object_id, destination,
-                                  destination_client_id, runtime_verified):
+                                  destination_client_id, runtime_verified,
+                                  public_hostname):
     """Return the stored (status, reason) when the stored publication, meta and
     port claim already equal the desired Remote Service state, so an upsert
     would only churn the revision; otherwise None.
@@ -1298,6 +1613,7 @@ def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_
             or int(pub["enabled"]) != int(bool(enabled))
             or pub["public_port"] is None
             or int(pub["public_port"]) != int(endpoint_port)
+            or str(pub["public_hostname"] or "") != str(public_hostname or "")
         ):
             return None
         meta = plane.conn.execute(
@@ -1359,6 +1675,108 @@ def _mutate_publication(plane, auth, *args, **kwargs):
         return plane._mutate(*args, **kwargs)
 
 
+def _parse_expected_publication_version(value):
+    # Explicit absence differs from an omitted compatibility condition.
+    if not isinstance(value, dict) or set(value) != {"id", "generation"}:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: expected publication id and generation")
+    ident, generation = value["id"], value["generation"]
+    if ident is None and generation is None:
+        return value
+    if not isinstance(ident, str) or not ident or type(generation) is not int or generation < 1:
+        raise MgmtSyncError("INVALID_PUBLICATION_VERSION: invalid publication identity or generation")
+    return value
+
+
+def _check_expected_publication_version(expected, pub):
+    if expected is None:
+        return  # old Agent wire compatibility
+    actual = {"id": pub["id"], "generation": int(pub["row_version"])} if pub is not None else {"id": None, "generation": None}
+    if expected != actual:
+        raise MgmtSyncError(
+            "PUBLICATION_CONFLICT: Remote Service changed since the Agent observed it. "
+            "Review the current Server publication before retrying. No changes were applied."
+        )
+
+
+def _validate_managed_publication(plane, client_id, name, operation, context, *, target=None, enabled=None,
+                                  public_hostname=None, public_hostname_present=False):
+    """Fence a managed request at the Server write boundary, before allocator effects.
+
+    A normal Agent-local operation has no context and retains its existing contract.
+    Managed requests must match current epoch, ownership, operation, reviewed definition
+    and relevant object versions. Once the first publication commits, only its same
+    desired state can be verified again; a later cancel cannot pretend it never ran.
+    """
+    if context is None:
+        return None
+    if (not isinstance(context, dict) or set(context) != {"id", "epoch"}
+            or not isinstance(context["id"], str) or not isinstance(context["epoch"], str)):
+        raise MgmtSyncError("Invalid managed Remote Service request context.")
+    epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if epoch is None or epoch[0] != context["epoch"]:
+        raise MgmtSyncError("Managed Remote Service request belongs to an old Server epoch.")
+    row = plane.conn.execute(
+        "SELECT * FROM managed_remote_service_requests WHERE id=? AND client_id=? AND name=? COLLATE NOCASE",
+        (context["id"], client_id, name)).fetchone()
+    if (row is None or row["status"] != "PENDING" or row["operation"] != operation
+            or row["delivered_at"] is None):
+        raise MgmtSyncError("Managed Remote Service request is no longer pending for this operation.")
+    if row["cancel_requested_at"] and not row["effect_applied_at"]:
+        raise MgmtSyncError("Managed Remote Service request was cancelled before publication.")
+    current = v24._managed_remote_service_definition(plane, client_id, name)
+    if row["effect_applied_at"]:
+        if not v24._managed_request_publication_valid(plane, client_id, row):
+            raise MgmtSyncError("Managed Remote Service publication changed after the request was applied.")
+    elif current != json.loads(row["expected_json"]):
+        raise MgmtSyncError("Managed Remote Service changed after the request was reviewed.")
+    if operation == "set":
+        desired = json.loads(row["desired_json"])
+        if "public_hostname" in desired:
+            if not public_hostname_present:
+                raise MgmtSyncError("Managed Remote Service hostname is missing from the Agent publication.")
+            from frp_hostname import preserve_stored_public_hostname
+            request_hostname = preserve_stored_public_hostname(public_hostname)
+            if request_hostname != desired["public_hostname"]:
+                raise MgmtSyncError("Managed Remote Service hostname differs from the reviewed request.")
+        try:
+            from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+            refs = v24.managed_request_reference_versions(plane, client_id, desired)
+            want = resolve_authoritative_remote_target(plane, destination=desired["destination"],
+                owner_client_id=client_id, service_name=desired["service"])
+        except ControlPlaneError as exc:
+            raise MgmtSyncError("Managed Remote Service request dependency no longer resolves.") from exc
+        if row["ref_versions"] is not None:
+            try:
+                from drlink_references import revalidate_at_use
+                kinds = {"service": "service_object", "client": "managed_host",
+                         "object": "network_object"}
+                stored = json.loads(row["ref_versions"])
+                if not isinstance(stored, dict) or set(stored) != set(refs):
+                    raise ValueError("reference key set changed")
+                for key, current in refs.items():
+                    value = stored[key]
+                    if (not isinstance(value, dict) or set(value) != {"id", "version"}
+                            or not isinstance(value["id"], str) or not value["id"]
+                            or isinstance(value["version"], bool)
+                            or not isinstance(value["version"], int) or value["version"] < 1
+                            or value != current):
+                        raise ValueError("reference identity or version changed")
+                snapshot = [
+                    {"kind": kinds[key], "id": value["id"],
+                     "row_version": value["version"]}
+                    for key, value in stored.items()
+                ]
+                revalidate_at_use(plane.conn, snapshot)
+            except (ControlPlaneError, KeyError, TypeError, ValueError) as exc:
+                raise MgmtSyncError(
+                    "Managed Remote Service request dependency changed after review.") from exc
+        if (desired["enabled"] != enabled or target["service_object"]["id"] != want["service_object"]["id"]
+                or any(target.get(k) != want.get(k) for k in
+                       ("target_mode", "target_host", "target_port", "destination_client_id"))):
+            raise MgmtSyncError("Managed Remote Service publication does not match the reviewed request.")
+    return row["id"]
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
     name = str(body.get("name") or "").strip()
@@ -1369,6 +1787,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     pool_class = str(body.get("pool_class") or "normal").strip().lower()
     preserve = body.get("preserve_endpoint_port")
     runtime_verified = bool(body.get("runtime_verified", False))
+    expected_version = (_parse_expected_publication_version(body["expected_publication_version"])
+                        if "expected_publication_version" in body else None)
     if not name or not destination or not service:
         raise MgmtSyncError("Remote Service name, destination, and service are required")
 
@@ -1423,10 +1843,17 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         )
 
     endpoint_port = proxy_id = publication = None
+    desired_hostname = None
     status = reason = ""
 
     def write():
-        nonlocal endpoint_port, proxy_id, publication, status, reason
+        nonlocal endpoint_port, proxy_id, publication, status, reason, desired_hostname
+        if expected_version is not None:
+            current = plane.conn.execute(
+                "SELECT id,row_version FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                (client["id"], name),
+            ).fetchone()
+            _check_expected_publication_version(expected_version, current)
         # The initial dependency lookup happens before BEGIN IMMEDIATE. A public
         # Server deletion/edit can commit before this Agent publication acquires
         # the write lock. Re-resolve under the same transaction as the insert,
@@ -1445,6 +1872,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 "Remote Service dependency changed during publication. "
                 "Synchronize the catalog and retry. No changes were applied."
             ) from exc
+        managed_id = _validate_managed_publication(plane, client["id"], name, "set",
+            body.get("managed_request"), target=latest_target, enabled=enabled,
+            public_hostname=body.get("public_hostname"),
+            public_hostname_present="public_hostname" in body)
         latest_object = latest_target["service_object"]
         if (
             str(latest_object["id"]) != str(sobj["id"])
@@ -1515,10 +1946,22 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
         existing = plane.conn.execute(
-            "SELECT s.id, s.public_port FROM published_services s "
+            "SELECT s.id, s.public_port, s.public_hostname FROM published_services s "
             "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
             (client["id"], name),
         ).fetchone()
+        from frp_hostname import normalize_public_hostname_change
+        hostname_input = (
+            body.get("public_hostname") if "public_hostname" in body
+            else (existing["public_hostname"] if existing is not None else None)
+        )
+        try:
+            desired_hostname = normalize_public_hostname_change(
+                existing["public_hostname"] if existing is not None else None,
+                hostname_input,
+            )
+        except ValueError as exc:
+            raise MgmtSyncError(str(exc)) from exc
         endpoint_port = None
         proxy_id = None
         # The Server reservation is authoritative. An Agent's cached port hint
@@ -1575,14 +2018,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             # Test/local path without a live Allocator instance. Keep its port
             # reservation inside this outer publication transaction so a later
             # activation failure can roll back the complete mutation.
-            allocation_batch_prev = getattr(plane, "_batch_mode", False)
-            plane._batch_mode = True
-            try:
+            with plane.batch():
                 endpoint_port = v24.allocate_endpoint_port(
                     plane, client["id"], name, pool_class
                 )
-            finally:
-                plane._batch_mode = allocation_batch_prev
 
         if enabled and runtime_verified and endpoint_port is not None:
             try:
@@ -1644,14 +2083,13 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 destination=destination,
                 destination_client_id=destination_client_id,
                 runtime_verified=runtime_verified,
+                public_hostname=desired_hostname,
             )
             if stored_state is not None:
                 status, reason = stored_state
                 publication = _publication_receipt(current_pub)
                 raise NoOpMutation("Remote Service %s already current" % name)
-        nested_prev = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             plane.set_published_service(
                 client["id"],
                 name,
@@ -1661,6 +2099,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 target_port=target_port,
                 enabled=enabled,
                 public_port=endpoint_port,
+                public_hostname=(desired_hostname or "") if "public_hostname" in body else None,
             )
             pub = plane.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
@@ -1690,13 +2129,13 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     "VALUES (?, ?, ?, ?, 0, ?)",
                     (endpoint_port, client["id"], pub["id"], name, utc_now_iso()),
                 )
+            if managed_id is not None:
+                record_managed_request_effect(plane.conn, managed_id)
             return {
                 "entity": {"type": "remote-service", "id": name, "name": name},
                 "operation": "set",
                 "after": "agent %s remote-service %s" % (machine_id, name),
             }
-        finally:
-            plane._batch_mode = nested_prev
 
     try:
         _mutate_publication(plane, auth,
@@ -1716,6 +2155,21 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         )
     except Exception:
         endpoint_host = os.environ.get("DRLINK_HOST") or endpoint_host
+    # A hostname belongs to this Remote Service, unlike the shared Server
+    # access alias. Returning it as the endpoint host lets the Agent persist
+    # and display the assigned origin while preserving the same FRP port and
+    # end-to-end TLS stream. Legacy publications retain the shared host.
+    service_host = plane.conn.execute(
+        "SELECT public_hostname FROM published_services "
+        "WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+        (client["id"], name),
+    ).fetchone()
+    if service_host and service_host["public_hostname"]:
+        endpoint_host = str(service_host["public_hostname"])
+    assigned_hostname = (
+        str(service_host["public_hostname"])
+        if service_host and service_host["public_hostname"] else None
+    )
     return {
         "name": name,
         "destination": destination,
@@ -1724,6 +2178,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "enabled": enabled,
         "status": status,
         "endpoint_host": endpoint_host,
+        "public_hostname": assigned_hostname,
         "endpoint_port": endpoint_port,
         "pool_class": pool_class,
         "pending_allocation": 0 if endpoint_port is not None else 1,
@@ -1732,7 +2187,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "machine_id": machine_id,
         "proxy_id": proxy_id,
         "publication": publication,
-        "generation": 1,
+        "generation": 1,  # legacy wire field; explicit publication version below
+        "publication_id": publication["id"],
+        "publication_generation": int(publication["row_version"]),
         "runtime_verified": runtime_verified,
         "target_host": target_host,
         "target_port": target_port,
@@ -1741,7 +2198,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
 
 def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
-                                 expected_publication: Optional[dict] = None) -> dict:
+                                 expected_publication: Optional[dict] = None,
+                                 expected_version: Optional[dict] = None,
+                                 managed_request: Optional[dict] = None) -> dict:
     machine_id = auth.machine_id
     client = _require_managed_host(plane, machine_id)
     if expected_publication is not None and (
@@ -1754,13 +2213,17 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
 
     outcome = {"status": "ABSENT", "name": name}
     def write():
+        managed_id = _validate_managed_publication(plane, client["id"], name, "delete", managed_request)
         # Compare under the same write lock used by upsert/allocator changes.
         pub = plane.conn.execute(
             "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
             (client["id"], name),
         ).fetchone()
+        # An already absent service is an idempotent delete. An existing
+        # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
@@ -1788,16 +2251,19 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
                     "Server allocator release did not match the published Remote Service port. "
                     "Server publication was not deleted; check endpoint ownership."
                 )
-        if pub["public_port"] is not None:
+        with plane.batch():
+            if pub["public_port"] is not None:
+                plane.conn.execute(
+                    "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? AND service_id=?",
+                    (pub["public_port"], client["id"], pub["id"]),
+                )
+            plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
             plane.conn.execute(
-                "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? AND service_id=?",
-                (pub["public_port"], client["id"], pub["id"]),
+                "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
+                (utc_now_iso(), pub["id"]),
             )
-        plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
-        plane.conn.execute(
-            "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
-            (utc_now_iso(), pub["id"]),
-        )
+        if managed_id is not None:
+            record_managed_request_effect(plane.conn, managed_id)
         outcome.update(status="DELETED", released_port=pub["public_port"])
         return {"entity": {"type": "remote-service", "id": name, "name": name},
                 "operation": "unset", "after": "agent %s remote-service %s" % (machine_id, name)}
@@ -1828,6 +2294,25 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "SELECT agent_heartbeat_at, agent_lifecycle_state FROM clients WHERE id = ?",
         (machine_id,),
     ).fetchone()
+    # Only an enrolled, MAC-authenticated host receives typed control requests.
+    # Legacy Agents ignore this additive response field; no Server publication
+    # changes until the Agent executes the ordinary authenticated service API.
+    requests = []
+    acknowledgements = []
+    negotiated = []
+    if state == "connected" and auth.client.get("mgmt_mac_key"):
+        negotiated = v24.record_managed_request_capabilities(
+            plane, machine_id, body.get("remote_service_capabilities", []))
+        if "remote_service_results" in body:
+            acknowledgements = v24.acknowledge_managed_remote_service_requests(
+                plane, machine_id, body["remote_service_results"])
+            epochs = {r["id"]: r.get("epoch") for r in body["remote_service_results"]}
+            for ack in acknowledgements:
+                ack["epoch"] = epochs[ack["id"]]
+        v24.promote_activation_pending_requests(plane, machine_id)
+        requests = v24.deliver_pending_remote_service_requests(plane, machine_id)
+    elif "remote_service_results" in body:
+        raise MgmtAuthError("Remote Service request receipts require enrolled authentication")
     # Presence can remain fresh while Server verification is lost during
     # reconciliation. A locally HEALTHY Agent otherwise skips synchronization
     # forever. Request a new runtime report without treating heartbeat as proof.
@@ -1846,6 +2331,12 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "reconcile_required": bool(
             state == "connected" and (not was_fresh or verification_missing)
         ),
+        "remote_service_requests": requests,
+        "remote_service_acks": acknowledgements,
+        "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES),
+        "remote_service_negotiated": negotiated,
+        "server_epoch": (requests[0]["epoch"] if requests else v24.current_server_epoch(plane))
+                        if "epoch_v1" in negotiated else None,
     }
 
 
@@ -1960,9 +2451,7 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
 
     def write():
         nonlocal changed
-        nested_prev = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -1985,6 +2474,24 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 ).fetchone()
                 if pub is None:
                     continue
+                # New clients bind a health claim to a specific publication
+                # and row version. Older clients omit both fields; retain
+                # their existing protocol without treating it as versioned.
+                if "publication_id" in item or "publication_generation" in item:
+                    reported_version = item.get("publication_generation")
+                    if (item.get("publication_id") != pub["id"]
+                            or type(reported_version) is not int
+                            or reported_version != int(pub["row_version"])):
+                        updated.append({
+                            "name": name, "status": "DEGRADED",
+                            "reason": "Publication generation changed; synchronize before reporting runtime.",
+                            "endpoint_port": pub["public_port"],
+                            "pending_allocation": int(pub["public_port"] is None),
+                            "runtime_verified": False,
+                            "publication_id": pub["id"],
+                            "publication_generation": int(pub["row_version"]),
+                        })
+                        continue
                 meta = plane.conn.execute(
                     "SELECT * FROM remote_service_meta WHERE service_id = ?",
                     (pub["id"],),
@@ -2084,6 +2591,8 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 # Never echo the unvalidated Agent claim; HEALTHY is only
                 # computed by effective_remote_service_status above.
                 projection["runtime_verified"] = bool(verified_flag)
+                projection["publication_id"] = pub["id"]
+                projection["publication_generation"] = int(pub["row_version"])
                 try:
                     current_verified = int(meta["runtime_verified"] or 0)
                 except (KeyError, IndexError, TypeError):
@@ -2095,10 +2604,13 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     or current_verified != verified_flag
                 ):
                     changed = True
-                    plane.conn.execute(
-                        "UPDATE remote_service_meta SET status = ?, reason = ?, pending_allocation = ?, "
-                        "runtime_verified = ? WHERE service_id = ?",
-                        (status, extra or "", pending, verified_flag, pub["id"]),
+                    _state_transition(
+                        plane.conn, "remote_service_meta", pub["id"],
+                        frm=str(meta["status"] or "").upper(),
+                        frm_reason=str(meta["reason"] or ""), to=status,
+                        reason=extra or "",
+                        updates={"pending_allocation": pending,
+                                 "runtime_verified": verified_flag},
                     )
                 updated.append(projection)
             if not changed:
@@ -2111,8 +2623,6 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 "operation": "status",
                 "after": "agent %s status %s" % (machine_id, len(updated)),
             }
-        finally:
-            plane._batch_mode = nested_prev
 
     # Runtime status, temporary reachability, and endpoint health are
     # operational projections, not desired configuration. Do not advance
@@ -2221,12 +2731,170 @@ def start_mgmt_server(
 def stop_mgmt_server(server) -> None:
     try:
         server.shutdown()
-    except Exception:
-        pass
+    except (OSError, RuntimeError) as exc:
+        _LOG.warning("management server shutdown failed (%s)", type(exc).__name__)
     try:
         server.server_close()
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.warning("management server socket close failed (%s)", type(exc).__name__)
+
+
+def _require_install_grant_support():
+    if INSTALL_GRANT is None or EGRESS_CONTROL is None:
+        raise MgmtSyncError(
+            "This Server does not provide installation grants. No changes were applied."
+        )
+
+
+def _install_grant_cfg(auth):
+    allocator = getattr(auth, "allocator", None)
+    cfg = getattr(allocator, "cfg", None)
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _install_grant_proxy_endpoint(cfg: dict) -> dict:
+    """Existing management HTTPS origin; Egress's private listener is not public."""
+    host = ""
+    base = str((cfg or {}).get("allocator_public_url") or "").strip()
+    port = 0
+    if base:
+        parsed = urlparse(base)
+        host = parsed.hostname or ""
+        port = int(parsed.port or (443 if parsed.scheme == "https" else 0))
+    if not host:
+        host = str((cfg or {}).get("public_hostname") or "").strip()
+    if not port:
+        try:
+            port = int((cfg or {}).get("allocator_port") or (cfg or {}).get("mgmt_port") or 443)
+        except (TypeError, ValueError):
+            port = 443
+    return {"host": host, "port": port}
+
+
+DEFAULT_INSTALL_REPOSITORIES = {
+    "ubuntu": ("archive.ubuntu.com:80", "archive.ubuntu.com:443",
+               "security.ubuntu.com:80", "security.ubuntu.com:443",
+               "ports.ubuntu.com:80", "ports.ubuntu.com:443"),
+    "debian": ("deb.debian.org:80", "deb.debian.org:443",
+               "security.debian.org:80", "security.debian.org:443"),
+    "rocky": ("dl.rockylinux.org:80", "dl.rockylinux.org:443"),
+    "almalinux": ("repo.almalinux.org:80", "repo.almalinux.org:443"),
+    "fedora": ("download.fedoraproject.org:80", "download.fedoraproject.org:443"),
+    "amzn": ("cdn.amazonlinux.com:80", "cdn.amazonlinux.com:443"),
+    "rhel": ("cdn.redhat.com:443",),
+}
+
+
+def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dict:
+    """Open a time-limited installation grant bound to this Agent identity.
+
+    The grant lives in the canonical Internet Access policy the Egress gateway
+    enforces, scoped to the observed source and the exact repository endpoints.
+    """
+    _require_install_grant_support()
+    cfg = _install_grant_cfg(auth)
+    family = str((data or {}).get("os_family") or "").strip().lower()
+    configured = cfg.get("install_repository_allowlist")
+    allowlist = (configured if isinstance(configured, dict)
+                 else DEFAULT_INSTALL_REPOSITORIES)
+    allowed = allowlist.get(family) if family else None
+    if not isinstance(allowed, (list, tuple)) or not allowed:
+        raise MgmtSyncError("The Server has no installation repository scope for this OS family")
+    try:
+        requested = INSTALL_GRANT._validate_repositories(data.get("repositories"))
+        authorized = INSTALL_GRANT._validate_repositories(allowed)
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    if not requested or not set(requested).issubset(set(authorized)):
+        raise MgmtSyncError("Requested repositories exceed the Server-authorized OS scope")
+    requested_text = ["%s:%d" % (host, port) for host, port in requested]
+    store = INSTALL_GRANT.store_path_for(plane)
+    try:
+        INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+        grant = INSTALL_GRANT.open_grant(
+            holder_kind="agent",
+            holder_id=str(auth.machine_id),
+            source_ip=str(peer_host or ""),
+            repositories=requested_text,
+            lifetime_sec=data.get("lifetime_sec"),
+            plane=plane,
+            store_path=store,
+        )
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    return {
+        "grant_id": grant["id"],
+        # One-time relay credential. The grant store persists only its digest;
+        # this response travels over the existing signed management channel.
+        "session_secret": grant["session_secret"],
+        "expires_at": int(grant["expires_at"]),
+        "lifetime_sec": int(grant["lifetime_sec"]),
+        "repositories": list(grant["repositories"]),
+        "proxy": _install_grant_proxy_endpoint(cfg),
+    }
+
+
+def server_close_install_grant(plane, auth, data: dict) -> dict:
+    """Close one of this Agent's own grants; another holder's grant is untouched."""
+    _require_install_grant_support()
+    store = INSTALL_GRANT.store_path_for(plane)
+    grant_id = str((data or {}).get("grant_id") or "").strip()
+    try:
+        record = INSTALL_GRANT.active_grant(grant_id, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    if record is None:
+        return {"grant_id": grant_id, "closed": False}
+    holder = record.get("holder") or {}
+    expected = hashlib.sha256(str(auth.machine_id).encode("utf-8")).hexdigest()
+    if holder.get("kind") != "agent" or holder.get("id_sha256") != expected:
+        return {"grant_id": grant_id, "closed": False}
+    try:
+        closed = INSTALL_GRANT.close_grant(grant_id, plane=plane, store_path=store)
+    except INSTALL_GRANT.GrantBusyError:
+        raise MgmtUnavailableError(
+            "ERROR:\nThe installation grant store is temporarily busy.\n\n"
+            "Retry the operation shortly. No changes were applied."
+        ) from None
+    except INSTALL_GRANT.GrantError as exc:
+        raise MgmtSyncError(str(exc)) from None
+    return {"grant_id": grant_id, "closed": bool(closed)}
+
+
+_INSTALL_GRANT_PURGE = {"at": 0.0}
+_INSTALL_GRANT_PURGE_INTERVAL_SEC = 15.0
+
+
+def _purge_expired_install_grants(plane) -> None:
+    """Remove the leftovers of expired installation grants; at most every 15 s.
+
+    This is housekeeping only. A grant rule carries its own expiry and the
+    gateway stops honouring it at that instant (see
+    drlink_control_plane.install_grant_rule_is_live). The 15 s interval is a
+    cleanup throttle, not a period in which an expired grant still allows new
+    or existing connections. It runs after a management request is
+    authenticated, and a failure never affects that request.
+    """
+    if INSTALL_GRANT is None:
+        return
+    now = time.monotonic()
+    if now - _INSTALL_GRANT_PURGE["at"] < _INSTALL_GRANT_PURGE_INTERVAL_SEC:
+        return
+    _INSTALL_GRANT_PURGE["at"] = now
+    try:
+        store = INSTALL_GRANT.store_path_for(plane)
+        if store.is_file():
+            INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
+    except Exception as exc:  # pragma: no cover - grants must never break management
+        _LOG.warning("install grant purge failed (%s)", type(exc).__name__)
 
 
 def handle_allocator_http(
@@ -2236,6 +2904,7 @@ def handle_allocator_http(
     headers,
     body: bytes,
     verifier=None,
+    peer_host: str = "",
 ) -> Optional[tuple[int, dict]]:
     """Allocator integration hook.
 
@@ -2260,12 +2929,15 @@ def handle_allocator_http(
             )
             _require_managed_host(plane, auth.machine_id)
             _commit_auth_nonce(verifier, auth)
+        _purge_expired_install_grants(plane)
         # Public Agent connectivity is owned exclusively by the dedicated
         # signed lifecycle operation. Catalog, Remote Service, and other
         # management traffic must not revive or refresh lifecycle presence.
         # AI executor freshness is updated only inside the AI job methods.
         if method.upper() == "GET" and parsed == "/v1/catalog":
-            return 200, _with_response_mac(build_catalog_payload(plane), auth)
+            # Never publish authority metadata in an unsigned compatibility reply.
+            owner = auth.machine_id if auth.client.get("mgmt_mac_key") else None
+            return 200, _with_response_mac(build_catalog_payload(plane, machine_id=owner), auth)
         if method.upper() == "POST" and parsed == "/v1/remote-services":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
@@ -2289,8 +2961,12 @@ def handle_allocator_http(
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
+            expected_version = (_parse_expected_publication_version(data["expected_publication_version"])
+                                if "expected_publication_version" in data else None)
             result = server_delete_remote_service(plane, auth, name,
-                                                 expected_publication=data.get("expected_publication"))
+                                                 expected_publication=data.get("expected_publication"),
+                                                 expected_version=expected_version,
+                                                 managed_request=data.get("managed_request"))
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/ai-jobs/claim":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
@@ -2304,6 +2980,20 @@ def handle_allocator_http(
                 return 400, {"error": "invalid JSON"}
             result = server_complete_ai_job(plane, auth, data)
             return 200, _with_response_mac(result, auth)
+        if method.upper() == "POST" and parsed == "/v1/install-grant":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            if not isinstance(data, dict):
+                return 400, {"error": "invalid JSON"}
+            result = server_open_install_grant(plane, auth, data, peer_host=peer_host)
+            return 200, _with_response_mac(result, auth)
+        if method.upper() == "POST" and parsed == "/v1/install-grant/close":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            if not isinstance(data, dict):
+                return 400, {"error": "invalid JSON"}
+            result = server_close_install_grant(plane, auth, data)
+            return 200, _with_response_mac(result, auth)
+    except MgmtUnavailableError as exc:
+        return 503, {"error": str(exc), "error_class": "SERVER_BUSY"}
     except MgmtAuthError as exc:
         return 403, _public_auth_error(str(exc))
     except MgmtSyncError as exc:

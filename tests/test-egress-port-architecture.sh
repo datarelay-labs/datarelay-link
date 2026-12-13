@@ -115,7 +115,7 @@ unset FRP_PUBLIC_IP FRP_PUBLIC_HOST FRP_INTERNAL_IP FRP_CONTROL_PORT \
 export FRP_PUBLIC_HOST=203.0.113.10
 # Ensure this negative preflight reaches egress-range validation even when a
 # runner's inherited controlling TTY would otherwise prompt for fresh-setup
-# fields (or in a noninteractive distro CI container).
+# fields (or in a noninteractive CI shell).
 export FRP_PUBLIC_HOSTNAME=""
 export FRP_INTERNAL_IP="192.0.2.10"
 export FRP_DEPLOYMENT_MODE="direct"
@@ -170,6 +170,11 @@ for path in root.rglob("*"):
     # 6080. It is not an active product default and must not cause source
     # governance to fail.
     if "e2e-reports" in path.parts:
+        continue
+    # run-all.sh installs its pinned MCP SDK in the ignored repository-local
+    # .venv tree. Third-party package text is not product source and must not
+    # participate in product-default consistency checks.
+    if ".venv" in path.parts:
         continue
     if not path.is_file() or ".git" in path.parts or "frp_" in path.name and path.suffix == "":
         continue

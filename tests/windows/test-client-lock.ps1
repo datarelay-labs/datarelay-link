@@ -10,6 +10,7 @@ try {
     if ($hp) { $hostExe = $hp }
 } catch { }
 
+$procs = @()
 try {
     $id = New-FrpEcdsaIdentity
     Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
@@ -22,24 +23,79 @@ try {
         -FrpServerPort 7000 -Hostname 'win' -MachineId $mid -HostId 'abcd' `
         -Services $services -Transport 'tcp' -InstallStatus 'installed' | Out-Null
 
+    $lock = Get-FrpClientLockPath
     Assert-FrpTrue (Enter-FrpClientLock) 'acquire lock'
     Assert-FrpTrue (Enter-FrpClientLock) 'reentrant same process'
     Exit-FrpClientLock
     Exit-FrpClientLock
-    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpClientLockPath))) 'released'
+    # The lock file is a persistent inode; released means it can be opened exclusively again.
+    Assert-FrpTrue (Test-Path -LiteralPath $lock -PathType Leaf) 'lock file persists after release'
+    $probe = [System.IO.File]::Open($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $probe.Dispose()
 
-    $lock = Get-FrpClientLockPath
-    New-Item -ItemType Directory -Path $lock -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $lock 'pid') -Value ([string]$PID)
-    Assert-FrpTrue (-not (Enter-FrpClientLock)) 'live holder without depth blocks'
+    # Uninstall deletes the product root, which contains this lock file. Windows cannot delete a file
+    # that another handle holds open, so the owner must be able to close its OS handle while it is
+    # still inside the critical section, and the later release must stay harmless.
+    Assert-FrpTrue (Enter-FrpClientLock) 'acquire lock before closing its handle'
+    Close-FrpClientLockHandle
+    $probe = [System.IO.File]::Open($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $probe.Dispose()
+    Exit-FrpClientLock
+    Assert-FrpTrue (Enter-FrpClientLock) 'lock is acquirable after its handle was closed and released'
+    Exit-FrpClientLock
 
+    # AUD-15: concurrent acquisition by real processes. Exactly one may win.
+    $libDir = $script:WindowsLib
+    $childCode = @"
+`$ErrorActionPreference = 'Stop'
+. '$libDir/FrpPaths.ps1'
+. '$libDir/FrpState.ps1'
+. '$libDir/FrpLock.ps1'
+`$ok = [bool](Enter-FrpClientLock)
+[Console]::Out.WriteLine('LOCK=' + `$ok)
+[Console]::Out.Flush()
+if (`$ok) { Start-Sleep -Seconds 300 }
+"@
+    $childFile = Join-Path $env:FRP_WINDOWS_ROOT 'lock-child.ps1'
+    Set-Content -LiteralPath $childFile -Value $childCode
+    $procs = @()
+    foreach ($i in 1..4) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $hostExe
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$childFile`""
+        $psi.RedirectStandardOutput = $true
+        $psi.UseShellExecute = $false
+        $procs += [System.Diagnostics.Process]::Start($psi)
+    }
+    $winners = @()
+    $holder = $null
+    foreach ($p in $procs) {
+        $line = $p.StandardOutput.ReadLine()
+        if ($line -eq 'LOCK=True') { $winners += $p; $holder = $p }
+    }
+    Assert-FrpEqual $winners.Count 1 'exactly one concurrent process owns the lock'
+
+    # A live owner blocks every other caller, including the CLI.
+    Assert-FrpTrue (-not (Enter-FrpClientLock)) 'live holder blocks'
     $addOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath set remote-service web destination this-host service ssh enabled 2>&1 | Out-String
     Assert-FrpTrue ($LASTEXITCODE -ne 0) 'set remote-service fails when lock held'
-    Assert-FrpTrue ($addOut -match 'already running') 'set remote-service reports lock contention'
-
+    Assert-FrpTrue ($addOut -match 'already running') ("set remote-service reports lock contention: $addOut")
     $statusOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath show status 2>&1 | Out-String
     Assert-FrpTrue ($LASTEXITCODE -eq 0) ("show status remains usable while lock is held: $statusOut")
     Assert-FrpTrue ($statusOut -match '(?i)enrolled=') ("status output while lock held: $statusOut")
+
+    # Crash recovery: the OS releases a dead owner's handle; nothing to reclaim by hand.
+    $holder.Kill()
+    $holder.WaitForExit()
+    foreach ($p in $procs) { if (-not $p.HasExited) { $p.Kill() } ; $p.WaitForExit() }
+    Assert-FrpTrue (Enter-FrpClientLock) 'lock is acquirable after the owner was killed'
+    Exit-FrpClientLock
+
+    # Releases before this one used a directory lock with a PID file.
+    Remove-Item -LiteralPath $lock -Force
+    New-Item -ItemType Directory -Path $lock -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $lock 'pid') -Value ([string]$PID)
+    Assert-FrpTrue (-not (Enter-FrpClientLock)) 'live legacy directory owner blocks'
     Remove-Item -LiteralPath $lock -Recurse -Force
 
     # F027: a stale PowerShell lock PID can be reused by an unrelated live OS
@@ -48,6 +104,7 @@ try {
         $_.Id -gt 0 -and $_.ProcessName -notin @('powershell', 'pwsh')
     } | Sort-Object Id | Select-Object -First 1
     Assert-FrpTrue ($null -ne $other) 'fixture has a live unrelated OS process'
+    Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $lock -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $lock 'pid') -Value ([string]$other.Id)
     Assert-FrpTrue (Enter-FrpClientLock) 'stale reused PID does not block update'
@@ -56,6 +113,7 @@ try {
 
     # Even another PowerShell process can inherit a reused numeric PID.
     # Its process start time must not be newer than the lock ownership file.
+    Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $lock -Force | Out-Null
     $pidFile = Join-Path $lock 'pid'
     Set-Content -LiteralPath $pidFile -Value ([string]$PID)
@@ -63,6 +121,7 @@ try {
     Assert-FrpTrue (Enter-FrpClientLock) 'reused PowerShell PID with older lock is reclaimed'
     Exit-FrpClientLock
 
+    Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $lock -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $lock 'pid') -Value '999999'
     Assert-FrpTrue (Enter-FrpClientLock) 'stale pid reclaimed'
@@ -70,6 +129,7 @@ try {
 
     Write-FrpTestPass 'test-client-lock'
 } finally {
+    foreach ($p in @($procs)) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }
     try { Exit-FrpClientLock } catch { }
     Remove-FrpWindowsTestRoot
 }

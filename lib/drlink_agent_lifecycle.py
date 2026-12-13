@@ -127,6 +127,12 @@ def reconcile_once(root: Optional[str] = None) -> dict:
             locks.enter_context(ExclusiveFileLock(lock, timeout=0))
         except LockTimeout:
             return {"status": "DEFERRED", "updated": 0}
+        # A crashed Apply has released its process lock, but its transaction
+        # may still own an unresolved Server generation. Do not let the worker
+        # restart or reproject it before explicit authenticated recovery.
+        pending = lock.with_name("apply-pending.json")
+        if os.path.lexists(pending):
+            return {"status": "DEFERRED", "updated": 0, "reason": "pending Apply recovery"}
         return _reconcile_once(root)
 
 
@@ -151,6 +157,17 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
     plane = ControlPlane(root)
     try:
         ensure_v2_schema(plane.conn)
+        if "ack_v1" in (heartbeat or {}).get("remote_service_capabilities", []):
+            from drlink_v24 import retry_managed_remote_service_receipts
+            retried = retry_managed_remote_service_receipts(plane, root=root)
+            if retried is not None:
+                heartbeat = retried
+                server_requests_reconciliation = (server_requests_reconciliation or
+                                                  bool(heartbeat.get("reconcile_required")))
+        requests = (heartbeat or {}).get("remote_service_requests") or []
+        if requests:
+            from drlink_v24 import apply_managed_remote_service_requests
+            return apply_managed_remote_service_requests(plane, requests, root=root)
         local_reconciliation_needed = reconciliation_needed(plane)
         local_verification_retry = (
             not local_reconciliation_needed

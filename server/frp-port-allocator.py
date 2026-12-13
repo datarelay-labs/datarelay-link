@@ -65,6 +65,15 @@ ZERO_TOUCH_MAX_TTL_SEC = 24 * 3600
 HOSTNAME_MAX_LEN = 253
 # Request body already caps at 64KiB; also bound idle reads and fan-out.
 ALLOCATOR_REQUEST_TIMEOUT_SEC = 30
+# A request whose body is refused is still answered only after its declared
+# body (up to this bound) has been consumed. Replying and closing while the
+# peer is still streaming resets the connection, which a streaming reverse
+# proxy (nginx proxy_request_buffering off) reports as 502 instead of the
+# real 4xx. Matches the frontend client_max_body_size.
+ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT = 1024 * 1024
+# Wall-clock cap for reading a refused body; a slow sender must not hold a
+# handler slot for the per-read socket timeout times the number of reads.
+ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC = 5.0
 # TLS handshake runs in a worker after accept(); keep this short so stalled
 # ClientHello cannot monopolize the accept loop or hold slots for long.
 ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
@@ -72,6 +81,48 @@ ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
 )
 ALLOCATOR_MAX_CONCURRENT = 32
 _REQUEST_SLOTS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT)
+# Installer relays are long-lived and share the allocator worker pool with
+# enrollment and management APIs. Keep a fixed part of that pool available to
+# ordinary requests, and prevent one grant from occupying every relay slot.
+INSTALL_RELAY_MAX_CONCURRENT = 8
+INSTALL_RELAY_MAX_PER_GRANT = 2
+
+
+class InstallRelayLimiter:
+    """Bound long-lived installer tunnels globally and for each grant."""
+
+    def __init__(self, maximum=INSTALL_RELAY_MAX_CONCURRENT,
+                 per_grant=INSTALL_RELAY_MAX_PER_GRANT):
+        self.maximum = int(maximum)
+        self.per_grant = int(per_grant)
+        self._lock = threading.Lock()
+        self._active = 0
+        self._by_grant = {}
+
+    def acquire(self, grant_id):
+        key = str(grant_id)
+        with self._lock:
+            count = self._by_grant.get(key, 0)
+            if self._active >= self.maximum or count >= self.per_grant:
+                return False
+            self._active += 1
+            self._by_grant[key] = count + 1
+            return True
+
+    def release(self, grant_id):
+        key = str(grant_id)
+        with self._lock:
+            count = self._by_grant.get(key, 0)
+            if count <= 0:
+                return
+            if count <= 1:
+                self._by_grant.pop(key, None)
+            else:
+                self._by_grant[key] = count - 1
+            self._active -= 1
+
+
+_INSTALL_RELAY_LIMITER = InstallRelayLimiter()
 
 
 def _load_mgmt_auth():
@@ -167,6 +218,49 @@ def _load_mgmt_sync():
 MGMT_SYNC = _load_mgmt_sync()
 
 
+def _load_install_grant_module():
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT') or ''
+    candidates = [
+        Path(__file__).resolve().parent.parent / 'lib' / 'drlink_install_grant.py',
+        Path('/usr/local/lib/drlink/drlink_install_grant.py'),
+    ]
+    if root:
+        candidates.insert(0, Path(root) / 'usr/local/lib/drlink/drlink_install_grant.py')
+        candidates.insert(0, Path(root) / 'lib/drlink_install_grant.py')
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('drlink_install_grant', path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules['drlink_install_grant'] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+INSTALL_GRANT = (getattr(MGMT_SYNC, 'INSTALL_GRANT', None)
+                 or _load_install_grant_module())
+INSTALL_EGRESS_LOCK = threading.Lock()
+
+
+def _install_egress_gateway(allocator):
+    """Lazily bind installer tunnels to the allocator's existing Egress engine."""
+    with INSTALL_EGRESS_LOCK:
+        existing = getattr(allocator, '_install_egress_gateway', None)
+        if existing is not None:
+            return existing
+        path = Path(__file__).resolve().parent / 'frp-egress-gateway.py'
+        spec = importlib.util.spec_from_file_location('frp_egress_gateway_install', path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError('Controlled Egress gateway is unavailable')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        cache = module.PolicyCache(Path(allocator.config_path))
+        gateway = module.GatewayState(cache)
+        allocator._install_egress_gateway = (module, gateway)
+        return allocator._install_egress_gateway
+
+
 def _open_control_plane(cfg):
     if RP is None:
         return None
@@ -175,6 +269,19 @@ def _open_control_plane(cfg):
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
         return None
+
+
+def _note_best_effort_failure(action, exc):
+    """Record a failed best-effort step without request data or credentials."""
+    print('allocator %s failed: %s' % (action, type(exc).__name__), flush=True)
+
+
+def _close_control_plane(plane, context):
+    """Close a request-owned plane without hiding cleanup failures in logs."""
+    try:
+        plane.close()
+    except Exception as exc:
+        print('allocator control-plane close failed during %s: %s' % (context, exc), flush=True)
 
 
 def enrollment_service_projection(existing_services, requested):
@@ -202,19 +309,19 @@ def enrollment_service_projection(existing_services, requested):
     return services
 
 
-def sync_enrollment_to_control_plane(cfg, client, machine_id):
+def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None):
     """Persist enrolled client inventory into SQLite (authoritative).
 
     The allocator may also maintain a derived enrollment inventory projection
     under /var/lib/drlink/runtime/ for transport/reconcile, but SQLite is SSOT.
     """
     if RP is None or not isinstance(client, dict) or not machine_id:
-        return
+        return False
     try:
         plane = RP.open_plane(cfg)
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
-        return
+        return False
     try:
         addresses = []
         observed = client.get('observed') if isinstance(client.get('observed'), dict) else {}
@@ -233,14 +340,61 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id):
             services=client.get('services') if isinstance(client.get('services'), dict) else {},
             addresses=addresses,
             connected=True,
+            before_commit=before_commit,
         )
+        return True
     except Exception as exc:
         print('allocator control-plane sync failed: %s' % exc, flush=True)
+        return False
     finally:
-        try:
+        _close_control_plane(plane, 'enrollment sync')
+
+
+def verify_sqlite_apply_authority(cfg, machine_id, services):
+    """Confirm allocator inventory agrees with canonical publication rows.
+
+    Read only, one SQLite snapshot. This is not a cross-store transaction;
+    a subsequent operator mutation can still invalidate the observation.
+    """
+    if RP is None:
+        raise ValueError('SQLite authority unavailable')
+    from drlink_v24 import enrolled_destination_reference
+    from drlink_upgrade_reconcile import is_v24_runtime_projection
+
+    plane = None
+    try:
+        plane = RP.ControlPlane(RP.root_from_cfg(cfg), read_only=True)
+        plane.conn.execute("BEGIN")
+        rows = {str(r['name']).casefold(): r for r in plane.conn.execute(
+            "SELECT p.*, m.delete_pending FROM published_services p "
+            "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+            "WHERE p.client_id=? AND p.released=0", (machine_id,))}
+        expected_enabled = set()
+        for sid, rec in services.items():
+            if not isinstance(rec, dict):
+                raise ValueError('invalid inventory record')
+            name = (str(rec.get('name') or sid) if is_v24_runtime_projection(
+                sid, rec, plane=plane, client_id=machine_id) else str(sid)).casefold()
+            row = rows.get(name)
+            enabled = rec.get('enabled') is not False
+            if enabled:
+                expected_enabled.add(name)
+            if row is None or bool(row['enabled']) != enabled or row['delete_pending']:
+                raise ValueError('SQLite publication missing, disabled or pending deletion')
+            if coerce_port(row['public_port']) != coerce_port(rec.get('remote_port')):
+                raise ValueError('SQLite reservation differs')
+            if enabled:
+                host, _ = enrolled_destination_reference(rec.get('local_ip'))
+                if (str(row['target_host']) != host
+                        or coerce_port(row['target_port']) != coerce_port(rec.get('local_port'))):
+                    raise ValueError('SQLite publication target differs')
+        if {name for name, row in rows.items() if row['enabled'] and not row['delete_pending']} != expected_enabled:
+            raise ValueError('SQLite enabled publication scope differs')
+    except Exception as exc:
+        raise ValueError('SQLite publication authority unavailable or inconsistent') from exc
+    finally:
+        if plane is not None:
             plane.close()
-        except Exception:
-            pass
 
 
 def _load_machine_id():
@@ -621,11 +775,30 @@ def hmac_hex(secret, message):
     return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
+def rollback_paths_or_raise(paths, cause):
+    failures = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(type(exc).__name__)
+    if failures:
+        kinds = ','.join(sorted(set(failures)))
+        raise RuntimeError(
+            'BOOTSTRAP_TICKET_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+            (type(cause).__name__, kinds)
+        ) from None
+
+
 def unlink_quiet(path):
     try:
-        Path(path).unlink()
-    except OSError:
-        pass
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        _note_best_effort_failure('file removal', exc)
 
 
 def hash_bootstrap_secret(secret):
@@ -837,7 +1010,7 @@ def bootstrap_wrap_matches_record(raw_ticket, record):
 def _read_text_secret(path):
     try:
         return Path(path).read_text(encoding='utf-8').strip()
-    except OSError:
+    except FileNotFoundError:
         return ''
 
 
@@ -858,24 +1031,46 @@ def bootstrap_wrap_secret(cfg=None, bootstrap_dir=None, create=False):
     if not bootstrap_dir:
         return ''
     key_path = Path(bootstrap_dir) / BOOTSTRAP_WRAP_KEY_NAME
+    ensure_secret_dir(key_path.parent, 0o700)
     secret = _read_text_secret(key_path)
     if secret or not create:
         return secret
     secret = secrets.token_hex(32)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         fd = os.open(str(key_path), flags, 0o600)
     except FileExistsError:
         return _read_text_secret(key_path)
     try:
-        os.write(fd, (secret + '\n').encode('utf-8'))
-    finally:
+        payload = (secret + '\n').encode('ascii')
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError('bootstrap wrap-key write made no progress')
+            offset += written
+        os.fsync(fd)
         os.close(fd)
-    try:
-        os.chmod(str(key_path), 0o600)
-    except OSError:
-        pass
+        fd = None
+    except Exception as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            key_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_exc:
+            raise RuntimeError(
+                'BOOTSTRAP_WRAP_KEY_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
+                (type(exc).__name__, type(cleanup_exc).__name__)
+            ) from None
+        raise
     return secret
 
 
@@ -1012,13 +1207,15 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     count = 0
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return 0
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing capacity calculation') from exc
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            # Capacity must not be understated when persisted ticket state is
+            # unreadable. Refuse issuance until the operator repairs the file.
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing capacity calculation' % path) from exc
         if bootstrap_ticket_is_active_unused(record, now=now):
             count += 1
     return count
@@ -1071,15 +1268,16 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     bootstrap_dir = Path(bootstrap_dir)
     now_iso = now_iso or utc_now_iso()
     revoked = []
+    write_failures = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
-    except OSError:
-        return revoked
+    except OSError as exc:
+        raise RuntimeError('cannot enumerate bootstrap tickets; refusing batch revocation') from exc
     for path in entries:
         try:
             record = load_json(path)
-        except Exception:
-            continue
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise RuntimeError('cannot read bootstrap ticket %s; refusing batch revocation' % path) from exc
         if not isinstance(record, dict):
             continue
         if str(record.get('batch_id') or '') != batch_id:
@@ -1089,9 +1287,16 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
         record['revoked_at'] = now_iso
         try:
             atomic_write_json(path, record, mode=0o600)
-        except OSError:
+        except OSError as exc:
+            write_failures.append(type(exc).__name__)
             continue
         revoked.append(str(record.get('id') or path.stem))
+    if write_failures:
+        kinds = ','.join(sorted(set(write_failures)))
+        raise RuntimeError(
+            'failed to persist %d bootstrap ticket revocation(s); refusing to report batch revocation success '
+            '(error_types=%s)' % (len(write_failures), kinds)
+        ) from None
     return revoked
 
 
@@ -1134,10 +1339,19 @@ def bootstrap_dir_from_cfg(cfg):
 def ensure_secret_dir(path, mode=0o700):
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
+    required_flags = ('O_DIRECTORY', 'O_NOFOLLOW')
+    if any(not hasattr(os, flag) for flag in required_flags):
+        raise OSError('safe secret directory open flags are unavailable')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(str(p), flags)
     try:
-        os.chmod(str(p), mode)
-    except OSError:
-        pass
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(str(p))
+        os.fchmod(fd, mode)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            raise PermissionError('private directory mode was not applied')
+    finally:
+        os.close(fd)
     return p
 
 
@@ -1180,7 +1394,11 @@ def cleanup_expired_bootstrap_tickets(
             now=now,
             already_locked=already_locked,
         )
-    except Exception:
+    except Exception as exc:
+        print(
+            'allocator enrollment retention cleanup failed (%s)' % type(exc).__name__,
+            flush=True,
+        )
         return
 
 
@@ -1292,11 +1510,7 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     if enroll_path.exists() or ticket_path.exists() or (index_path is not None and index_path.exists()):
         raise BootstrapPathExists('bootstrap ticket path already exists')
     if index_path is not None:
-        index_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(index_path.parent), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(index_path.parent, 0o700)
     try:
         atomic_write_json(enroll_path, enroll_record, mode=0o600)
         try:
@@ -1315,11 +1529,8 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
                 {'ticket_id': public_ticket['id'], 'handle_hash': handle_hash},
                 mode=0o600,
             )
-    except Exception:
-        if index_path is not None:
-            unlink_quiet(index_path)
-        unlink_quiet(ticket_path)
-        unlink_quiet(enroll_path)
+    except Exception as exc:
+        rollback_paths_or_raise((index_path, ticket_path, enroll_path), exc)
         raise
     return enroll_path, ticket_path
 
@@ -1335,8 +1546,13 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     windows_inputs=None,
     wrap_secret='',
     entry_platform=None,
+    entry_proxy='',
 ):
     """Persist one pair, retrying when the ticket or handle path already exists."""
+    # Owner-approved, credential-free customer proxy for this enrollment only.
+    if entry_proxy and ZT is None:
+        raise ValueError('customer proxy requires the Zero-Touch module')
+    customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
         raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
@@ -1355,7 +1571,8 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
                                           entry_platform, ticket_record['expires_at'])
             locator_path = entry_locator_index_path(bootstrap_dir, locator)
-            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim', 'candidates': {}}
+            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
+                                               'candidates': {}, 'customer_proxy': customer_proxy}
             ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
             ticket_record['_entry_locator'] = locator
             enroll_record['entry_ticket_id'] = ticket_record['id']
@@ -1366,12 +1583,12 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             return raw_ticket, enroll_record, ticket_record
         except BootstrapPathExists as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             last = exc
             continue
-        except Exception:
+        except Exception as exc:
             if locator_path is not None:
-                unlink_quiet(locator_path)
+                rollback_paths_or_raise((locator_path,), exc)
             raise
     raise RuntimeError('failed to allocate a unique bootstrap ticket') from last
 
@@ -1388,6 +1605,7 @@ def issue_bootstrap_ticket(
     batch_id='',
     requested_count=1,
     entry_platform=None,
+    entry_proxy='',
 ):
     """Create a hashed bootstrap ticket plus a normal enrollment record.
 
@@ -1409,14 +1627,7 @@ def issue_bootstrap_ticket(
     """
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(enrollments_dir), 0o700)
-        except OSError:
-            pass
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
@@ -1448,6 +1659,7 @@ def issue_bootstrap_ticket(
             windows_inputs=windows_inputs,
             wrap_secret=wrap_secret,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
 
@@ -1474,10 +1686,7 @@ def issue_bootstrap_ticket_batch(
     batch_id = str(batch_id or secrets.token_hex(8))
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
-    try:
-        os.chmod(str(enrollments_dir), 0o700)
-    except OSError:
-        enrollments_dir.mkdir(parents=True, exist_ok=True)
+    enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
     cleanup_cfg = None
     if cfg:
         cleanup_cfg = dict(cfg)
@@ -1523,14 +1732,11 @@ def issue_bootstrap_ticket_batch(
                 locator_path = entry_locator_index_path(bootstrap_dir, ticket_record.get('_entry_locator'))
                 created_paths.append((enroll_path, ticket_path, index_path, locator_path))
                 issued.append((raw_ticket, enroll_record, ticket_record))
-        except Exception:
+        except Exception as exc:
+            rollback_paths = []
             for enroll_path, ticket_path, index_path, locator_path in created_paths:
-                if locator_path is not None:
-                    unlink_quiet(locator_path)
-                if index_path is not None:
-                    unlink_quiet(index_path)
-                unlink_quiet(ticket_path)
-                unlink_quiet(enroll_path)
+                rollback_paths.extend((locator_path, index_path, ticket_path, enroll_path))
+            rollback_paths_or_raise(rollback_paths, exc)
             raise
     return batch_id, issued
 
@@ -2036,11 +2242,7 @@ class Allocator:
         self._entry_rate_sources = {}
         self.cfg = {}
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
-        self.enrollments_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(self.enrollments_dir), 0o700)
-        except OSError:
-            pass
+        ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
     def _config_mtime_ns(self):
@@ -2384,6 +2586,128 @@ class Allocator:
     def save_bootstrap(self, path, record):
         atomic_write_json(path, record, mode=0o600)
 
+    def enrollment_transaction_path(self, enrollment_id):
+        """Return the bounded journal path for one enrollment credential."""
+        directory = self.enrollments_dir / '.transactions'
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(str(directory), 0o700)
+        except OSError as exc:
+            _note_best_effort_failure('enrollment journal directory permission', exc)
+        digest = hashlib.sha256(str(enrollment_id).encode('utf-8')).hexdigest()
+        return directory / (digest + '.json')
+
+    def write_enrollment_transaction(self, path, journal):
+        atomic_write_json(path, journal, mode=0o600)
+        try:
+            os.chmod(str(path), 0o600)
+        except OSError as exc:
+            _note_best_effort_failure('enrollment journal permission', exc)
+
+    def enrollment_control_plane_client_exists(self, machine_id):
+        if RP is None:
+            return None
+        plane = None
+        try:
+            plane = RP.open_plane(self.cfg)
+            return plane.conn.execute(
+                'SELECT 1 FROM clients WHERE id=?', (str(machine_id),)
+            ).fetchone() is not None
+        except Exception:
+            return None
+        finally:
+            if plane is not None:
+                _close_control_plane(plane, 'enrollment client lookup')
+
+    def recover_initial_enrollment_transaction(self, machine_id, enrollment_id):
+        """Reconcile a journaled initial enrollment without guessing authority.
+
+        A matching registry and canonical SQLite projection can finish the
+        enrollment record/ticket commit. If SQLite never acquired a client and
+        the registry still exactly matches the journaled intent, the registry
+        half may be rolled back. Any later or ambiguous state remains blocked.
+        """
+        path = self.enrollment_transaction_path(enrollment_id)
+        if not path.exists():
+            return None
+        try:
+            if path.stat().st_size > 32768:
+                raise ValueError('journal exceeds size limit')
+            journal = load_json(path)
+            if (not isinstance(journal, dict)
+                    or journal.get('schema_version') != 1
+                    or type(journal.get('schema_version')) is not int
+                    or journal.get('machine_id') != str(machine_id)
+                    or journal.get('enrollment_id') != str(enrollment_id)
+                    or journal.get('phase') not in (
+                        'prepared', 'registry_committed', 'sqlite_committed',
+                        'record_committed', 'ticket_consumed')):
+                raise ValueError('unsupported or mismatched journal')
+            services_sha256 = journal.get('services_sha256')
+            if not isinstance(services_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', services_sha256):
+                raise ValueError('invalid service digest')
+            request_sha256 = journal.get('request_sha256')
+            if not isinstance(request_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', request_sha256):
+                raise ValueError('invalid request digest')
+        except Exception as exc:
+            return 'RECOVERY_REQUIRED: preserve initial enrollment journal (%s)' % exc
+
+        state = self.load_registry()
+        client = (state.get('clients') or {}).get(machine_id)
+        registry_matches = (
+            isinstance(client, dict)
+            and hashlib.sha256(canonical_json(client.get('services') or {}).encode('utf-8')).hexdigest()
+            == services_sha256
+        )
+        sqlite_matches = False
+        if registry_matches:
+            try:
+                verify_sqlite_apply_authority(self.cfg, machine_id, client.get('services') or {})
+                sqlite_matches = self.enrollment_control_plane_client_exists(machine_id) is True
+            except Exception:
+                sqlite_matches = False
+
+        record, record_path = self.load_enrollment(enrollment_id)
+        if record is None or record_path is None:
+            return 'RECOVERY_REQUIRED: enrollment record is missing; preserve the journal'
+        if record.get('bound_machine_id') not in (None, machine_id):
+            return 'RECOVERY_REQUIRED: enrollment record is bound elsewhere; preserve the journal'
+
+        if registry_matches and sqlite_matches:
+            record['bound_machine_id'] = machine_id
+            record['used_at'] = record.get('used_at') or journal.get('committed_at') or utc_now_iso()
+            record['last_used_at'] = record.get('last_used_at') or record['used_at']
+            operation_id = journal.get('operation_id')
+            if operation_id:
+                record['operation_id'] = operation_id
+            else:
+                record.pop('operation_id', None)
+            try:
+                self.save_enrollment(record_path, record)
+                self.write_enrollment_transaction(path, dict(journal, phase='record_committed'))
+                if not self.complete_bootstrap_for_enrollment(enrollment_id, machine_id):
+                    return 'RECOVERY_REQUIRED: bootstrap ticket completion failed; preserve the journal'
+                self.write_enrollment_transaction(path, dict(journal, phase='ticket_consumed'))
+                unlink_quiet(path)
+                return {'recovered': True, 'request_sha256': request_sha256}
+            except Exception:
+                return 'RECOVERY_REQUIRED: could not complete enrollment record/ticket; preserve the journal'
+
+        sqlite_exists = self.enrollment_control_plane_client_exists(machine_id)
+        if not registry_matches and client is None and sqlite_exists is False:
+            # The operation stopped before either durable client projection.
+            unlink_quiet(path)
+            return False
+        if (registry_matches and not sqlite_matches and sqlite_exists is False
+                and journal.get('sqlite_prior_client') is False):
+            # SQLite's transaction did not commit. Remove only the exact
+            # journal-owned registry generation; never overwrite newer state.
+            state.setdefault('clients', {}).pop(machine_id, None)
+            self.save_registry(state)
+            unlink_quiet(path)
+            return False
+        return 'RECOVERY_REQUIRED: registry and SQLite do not prove one enrollment generation; preserve the journal'
+
     def cleanup_expired_bootstrap_tickets(
         self, now=None, keep_id=None, force=False, already_locked=False
     ):
@@ -2396,7 +2720,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2409,6 +2733,7 @@ class Allocator:
             batch_id=batch_id,
             requested_count=requested_count,
             entry_platform=entry_platform,
+            entry_proxy=entry_proxy,
         )
 
     def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
@@ -2680,10 +3005,12 @@ class Allocator:
         record, _path = self._entry_active_ticket(locator, allow_completed=True)
         if record is None:
             return None
-        return self._render_bootstrap_script(record['entry_approval']['platform'], None,
-                                             entry_locator=locator)
+        approval = record['entry_approval']
+        return self._render_bootstrap_script(
+            approval['platform'], None, entry_locator=locator,
+            customer_proxy=approval.get('customer_proxy') or '')
 
-    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None):
+    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
         self.reload_cfg_if_changed()
         allocator = str(self.cfg.get('allocator_public_url') or '').strip()
         try:
@@ -2711,7 +3038,8 @@ class Allocator:
                             if entry_locator is not None else {})
             if platform == 'windows':
                 return ZT.render_short_url_windows_bootstrap_script(
-                    allocator, ca_fp, credential, installer, **entry_kwargs
+                    allocator, ca_fp, credential, installer,
+                    customer_proxy=customer_proxy, **entry_kwargs
                 )
             provenance = None
             # Public DNS aliases can differ from the allocator's pinned-IP
@@ -2733,7 +3061,8 @@ class Allocator:
                     return None
             return ZT.render_short_url_bootstrap_script(
                 allocator, ca_fp, credential, installer,
-                qualified_provenance=provenance, **entry_kwargs,
+                qualified_provenance=provenance, customer_proxy=customer_proxy,
+                **entry_kwargs,
             )
         except (ValueError, OSError):
             return None
@@ -2775,6 +3104,127 @@ class Allocator:
         if len(stored) != 64 or not hmac.compare_digest(digest, stored.lower()):
             return None
         return script
+
+    def open_bootstrap_install_grant(self, body, *, peer_host, plane):
+        """Issue pre-Python installer authority from one live Zero-Touch ticket.
+
+        The ticket is checked and bound to this machine but not consumed. The
+        grant scope comes only from Server configuration for the selected OS
+        family; caller-provided repositories are deliberately ignored.
+        """
+        if INSTALL_GRANT is None or MGMT_SYNC is None:
+            return 503, api_error('installation grants are unavailable', 'SERVER_MUTATION_FAILED')
+        try:
+            payload = json.loads(body.decode('utf-8'))
+            if not isinstance(payload, dict):
+                raise ValueError('invalid JSON')
+            presented = str(payload.get('ticket') or '')
+            parsed = parse_bootstrap_ticket(presented)
+            if not parsed:
+                return self._invalid_ticket_response()
+            raw_machine_id = str(payload.get('machine_id') or '').strip()
+            if MID is not None:
+                machine_id = MID.validate_machine_id(raw_machine_id, required=True)
+            else:
+                machine_id = raw_machine_id
+                if (not machine_id or len(machine_id) > MACHINE_ID_MAX_LEN or
+                        any(c in machine_id for c in '\r\n/\\')):
+                    raise ValueError('invalid machine_id')
+            family = str(payload.get('os_family') or '').strip().lower()
+            configured = self.cfg.get('install_repository_allowlist')
+            allowlist = (configured if isinstance(configured, dict)
+                         else MGMT_SYNC.DEFAULT_INSTALL_REPOSITORIES)
+            repositories = allowlist.get(family) if family else None
+            if not isinstance(repositories, (list, tuple)) or not repositories:
+                return 400, api_error('Server has no repository scope for this OS family',
+                                      'AUTH_FAILED')
+            repositories = [
+                '%s:%d' % item for item in INSTALL_GRANT._validate_repositories(repositories)
+            ]
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return 400, api_error(str(exc) or 'invalid installation grant request', 'AUTH_FAILED')
+
+        ticket_id, ticket_secret = parsed
+        now = int(time.time())
+        holder_id = 'bootstrap:' + hashlib.sha256(
+            (ticket_id + ':' + machine_id).encode('utf-8')
+        ).hexdigest()
+        try:
+            with LOCK:
+                with self.registry_lock():
+                    self.cleanup_expired_bootstrap_tickets(
+                        keep_id=ticket_id, force=True, already_locked=True
+                    )
+                    record, path = self.load_bootstrap(ticket_id)
+                    if not bootstrap_wrap_matches_record(
+                            'bt1.%s.%s' % (ticket_id, ticket_secret), record):
+                        return self._invalid_ticket_response()
+                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
+                        return self._invalid_ticket_response()
+                    if record.get('revoked_at'):
+                        return 403, api_error('bootstrap ticket has been revoked',
+                                              'BOOTSTRAP_TICKET_REVOKED')
+                    if record.get('completed_at'):
+                        return 409, api_error('bootstrap ticket has already completed enrollment',
+                                              'BOOTSTRAP_TICKET_USED')
+                    try:
+                        ticket_expires = int(record.get('expires_at') or 0)
+                    except (TypeError, ValueError):
+                        ticket_expires = 0
+                    if now > ticket_expires:
+                        return 410, api_error('bootstrap ticket has expired',
+                                              'BOOTSTRAP_TICKET_EXPIRED')
+                    bound = str(record.get('bound_machine_id') or '')
+                    if bound and bound != machine_id:
+                        return 409, api_error('bootstrap ticket is bound to another machine',
+                                              'BOOTSTRAP_TICKET_BOUND')
+                    enrollment_id = str(record.get('enrollment_id') or '')
+                    enrollment, _enrollment_path = self.load_enrollment(enrollment_id)
+                    if not isinstance(enrollment, dict):
+                        return self._invalid_ticket_response()
+                    try:
+                        enrollment_expires = int(enrollment.get('expires_at') or 0)
+                    except (TypeError, ValueError):
+                        enrollment_expires = 0
+                    if (enrollment.get('revoked_at') or enrollment.get('used_at') or
+                            now > enrollment_expires):
+                        return 410, api_error('enrollment authority has expired or been revoked',
+                                              'BOOTSTRAP_TICKET_EXPIRED')
+                    enrollment_bound = str(enrollment.get('bound_machine_id') or '')
+                    if enrollment_bound and enrollment_bound != machine_id:
+                        return 409, api_error('enrollment authority is bound to another machine',
+                                              'BOOTSTRAP_TICKET_BOUND')
+                    if not bound:
+                        record['bound_machine_id'] = machine_id
+                        self.save_bootstrap(path, record)
+                    store = INSTALL_GRANT.store_path_for(plane)
+                    INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store, now=now)
+                    grant = INSTALL_GRANT.open_grant(
+                        holder_kind='enrollment', holder_id=holder_id,
+                        source_ip=str(peer_host or ''), repositories=repositories,
+                        lifetime_sec=900, plane=plane, store_path=store, now=now,
+                    )
+                    record['install_grant_holder_id'] = holder_id
+                    try:
+                        self.save_bootstrap(path, record)
+                    except OSError:
+                        INSTALL_GRANT.close_grant(
+                            grant['id'], plane=plane, store_path=store, now=now,
+                        )
+                        raise
+                    return 200, {
+                        'grant_id': grant['id'],
+                        'session_secret': grant['session_secret'],
+                        'expires_at': int(grant['expires_at']),
+                        'lifetime_sec': int(grant['lifetime_sec']),
+                        'repositories': list(grant['repositories']),
+                        'proxy': MGMT_SYNC._install_grant_proxy_endpoint(self.cfg),
+                    }
+        except INSTALL_GRANT.GrantBusyError:
+            return 503, api_error('installation grant store is temporarily busy', 'SERVER_BUSY')
+        except (INSTALL_GRANT.GrantError, OSError, RegistrySchemaError, ValueError) as exc:
+            return 500, api_error(str(exc) or 'installation grant could not be opened',
+                                  'SERVER_MUTATION_FAILED')
 
     def redeem_bootstrap(self, body):
         """Bind a bootstrap ticket to the first machine and return enrollment data."""
@@ -2936,8 +3386,16 @@ class Allocator:
         for path in entries:
             try:
                 record = load_json(path)
-            except Exception:
-                continue
+            except (OSError, ValueError, UnicodeError) as exc:
+                # Unknown ticket state may include the enrollment being
+                # completed; do not report success while a reusable ticket
+                # could not be inspected.
+                print(
+                    'cannot inspect bootstrap ticket during enrollment completion (%s)'
+                    % type(exc).__name__,
+                    flush=True,
+                )
+                return False
             if not isinstance(record, dict):
                 continue
             if str(record.get('enrollment_id') or '') != str(enrollment_id):
@@ -2947,6 +3405,20 @@ class Allocator:
                 continue
             if record.get('completed_at'):
                 return True
+            holder_id = str(record.get('install_grant_holder_id') or '')
+            if holder_id and INSTALL_GRANT is not None:
+                plane = _open_control_plane(self.cfg)
+                if plane is None:
+                    return False
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                    INSTALL_GRANT.revoke_grants_for_holder(
+                        'enrollment', holder_id, plane=plane, store_path=store,
+                    )
+                except Exception:
+                    return False
+                finally:
+                    _close_control_plane(plane, 'bootstrap completion')
             record['completed_at'] = now_iso
             if not bound:
                 record['bound_machine_id'] = machine_id
@@ -3240,7 +3712,9 @@ class Allocator:
             )
         return 200, {'valid': True, 'status': 'ready'}
 
-    def _used_enrollment_idempotent_replay(self, client, record, payload, requested):
+    def _used_enrollment_idempotent_replay(
+        self, client, record, payload, requested, *, journal_recovery=False
+    ):
         """Allow only the original enrollment operation to replay after commit.
 
         New clients bind the first successful enrollment to operation_id. A
@@ -3274,19 +3748,20 @@ class Allocator:
         # Legacy/no-key clients cannot prove that distinction: after public
         # uninstall the same machine_id and service set may be recreated, so
         # accepting "no key == no key" would make a consumed code reusable.
-        if raw in (None, '') or not stored_pem:
+        if (raw in (None, '') or not stored_pem) and not journal_recovery:
             return None, 'enrollment code already used'
-        try:
-            presented = MGMT.canonicalize_pubkey_pem(raw)
-            stored = MGMT.canonicalize_pubkey_pem(stored_pem)
-        except Exception:
-            return None, 'enrollment code already used'
-        if presented != stored:
-            return None, 'enrollment code already used'
-        presented_alg = str(payload.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
-        stored_alg = str(client.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
-        if presented_alg != MGMT.MGMT_ALG or stored_alg != MGMT.MGMT_ALG:
-            return None, 'enrollment code already used'
+        if not journal_recovery:
+            try:
+                presented = MGMT.canonicalize_pubkey_pem(raw)
+                stored = MGMT.canonicalize_pubkey_pem(stored_pem)
+            except Exception:
+                return None, 'enrollment code already used'
+            if presented != stored:
+                return None, 'enrollment code already used'
+            presented_alg = str(payload.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
+            stored_alg = str(client.get('mgmt_alg') or MGMT.MGMT_ALG).strip().lower()
+            if presented_alg != MGMT.MGMT_ALG or stored_alg != MGMT.MGMT_ALG:
+                return None, 'enrollment code already used'
 
         existing = client.get('services') or {}
         if not isinstance(existing, dict):
@@ -3324,6 +3799,7 @@ class Allocator:
         registry_service_ids = []
         response_mac_key = None
         pending_nonce = None
+        recovery_receipt = None
         try:
             with LOCK:
                 with self.registry_lock():
@@ -3341,6 +3817,98 @@ class Allocator:
                     if not isinstance(services, dict):
                         services = {}
                     registry_service_ids = sorted(str(sid) for sid in services.keys())
+                    services_sha256 = hashlib.sha256(
+                        canonical_json(services).encode('utf-8')
+                    ).hexdigest()
+                    # This is a read-only recovery query, not an enrollment
+                    # replay. Compare the authenticated original intent to
+                    # current authority under the same registry lock. Never
+                    # overwrite a subsequent operator change.
+                    payload = json.loads(body.decode('utf-8'))
+                    preflight_receipt = None
+                    if 'apply_preflight' in payload:
+                        try:
+                            preflight = payload['apply_preflight']
+                            op = payload.get('operation_id')
+                            if (not isinstance(preflight, dict)
+                                    or type(preflight.get('schema_version')) is not int
+                                    or preflight.get('schema_version') != 1
+                                    or not isinstance(op, str)
+                                    or not ENROLL_OPERATION_ID_RE.fullmatch(op)):
+                                raise ValueError('invalid Apply preflight')
+                            verify_sqlite_apply_authority(self.cfg, machine_id, services)
+                            preflight_receipt = {
+                                'operation_id': op,
+                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                'apply_preflight_verified': True,
+                                'services_sha256': services_sha256,
+                            }
+                        except (ValueError, TypeError, KeyError):
+                            return 409, api_error(
+                                'current Server/SQLite authority cannot be proven for Apply; preserve journal',
+                                'RECOVERY_REQUIRED',
+                            )
+                    if 'apply_recovery' in payload and preflight_receipt is not None:
+                        return 400, api_error('invalid combined Apply recovery request', 'AUTH_FAILED')
+                    if 'apply_recovery' in payload:
+                        try:
+                            recovery = payload['apply_recovery']
+                            op = payload.get('operation_id')
+                            if (not isinstance(recovery, dict)
+                                    or recovery.get('schema_version') != 1
+                                    or type(recovery.get('schema_version')) is not int
+                                    or not isinstance(op, str)
+                                    or not ENROLL_OPERATION_ID_RE.fullmatch(op)):
+                                raise ValueError('invalid recovery request')
+                            prior_digest = recovery.get('expected_prior_services_sha256')
+                            if (prior_digest is not None
+                                    and (not isinstance(prior_digest, str)
+                                         or not re.fullmatch(r'[0-9a-f]{64}', prior_digest))):
+                                raise ValueError('invalid prior authority digest')
+                            verify_sqlite_apply_authority(self.cfg, machine_id, services)
+                            if (prior_digest is not None
+                                    and hmac.compare_digest(prior_digest, services_sha256)):
+                                recovery_receipt = {
+                                    'operation_id': op,
+                                    'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                    'apply_prior_authority_verified': True,
+                                }
+                            else:
+                                requested = normalize_services(payload.get('services'))
+                                existing = enrollment_service_projection(services, requested)
+                                enabled = {sid for sid, rec in existing.items()
+                                           if isinstance(rec, dict) and rec.get('enabled') is True}
+                                if enabled != {spec['id'] for spec in requested}:
+                                    raise ValueError('enabled service set differs')
+                                ports = recovery.get('expected_ports')
+                                if not isinstance(ports, dict):
+                                    raise ValueError('invalid reservation evidence')
+                                for sid, port in ports.items():
+                                    rec = existing.get(sid)
+                                    if (type(port) is not int or not isinstance(rec, dict)
+                                            or coerce_port(rec.get('remote_port')) != port):
+                                        raise ValueError('reservation differs')
+                                allocated = []
+                                for spec in requested:
+                                    sid = spec['id']
+                                    actual = normalize_service(dict(existing[sid], id=sid))
+                                    if actual != spec:
+                                        raise ValueError('service target or scope differs')
+                                    port = coerce_port(existing[sid].get('remote_port'))
+                                    if port is None:
+                                        raise ValueError('missing reservation')
+                                    allocated.append({'id': sid, 'remote_port': port})
+                                recovery_receipt = {
+                                    'operation_id': op,
+                                    'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                    'services': allocated,
+                                    'apply_recovery_verified': True,
+                                }
+                        except (ValueError, TypeError, KeyError, ServiceValidationError):
+                            return 409, api_error(
+                                'current Server authority does not match pending Apply; preserve journal',
+                                'RECOVERY_REQUIRED',
+                            )
 
                     if pending_nonce:
                         nonce_error = self.commit_nonce(
@@ -3380,13 +3948,21 @@ class Allocator:
             'frp_transport': cfg_frp_transport(self.cfg),
             'registry_service_ids': registry_service_ids,
         }
+        response_payload['services_sha256'] = services_sha256
         response_payload['public_hostname'] = cfg_public_hostname(self.cfg)
+        if recovery_receipt is not None:
+            response_payload.update(recovery_receipt)
+        if preflight_receipt is not None:
+            response_payload.update(preflight_receipt)
+        # Bind the signed response to the authenticated request that produced it.
+        response_payload['request_nonce'] = str(headers.get('X-Mgmt-Nonce') or '').strip().lower()
         response_payload['response_hmac'] = MGMT.hmac_hex(
             response_mac_key, canonical_json(response_payload)
         )
         return 200, response_payload
 
-    def enroll(self, enrollment_id, timestamp, signature, body, headers=None, peer_host=None):
+    def enroll(self, enrollment_id, timestamp, signature, body, headers=None, peer_host=None,
+               compensation_only=False):
         headers = headers or {}
         identity_auth = str(headers.get('X-Mgmt-Auth') or '').strip() == '1'
         source_ip = CREG.request_source_ip(peer_host, headers)
@@ -3415,6 +3991,12 @@ class Allocator:
                 'operation_id must be 32 lowercase hexadecimal characters',
                 'AUTH_FAILED',
             )
+        expected_services_sha256 = payload.get('expected_services_sha256')
+        if expected_services_sha256 is not None and (
+                not identity_auth or not operation_id
+                or not isinstance(expected_services_sha256, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', expected_services_sha256)):
+            return 400, api_error('invalid Apply authority compare-and-swap', 'AUTH_FAILED')
         if MID is not None:
             try:
                 machine_id = MID.validate_machine_id(machine_id, required=True)
@@ -3432,8 +4014,17 @@ class Allocator:
         except ValueError:
             return 400, api_error('invalid hostname', 'AUTH_FAILED')
 
+        if compensation_only:
+            if (not identity_auth or str(headers.get('X-Mgmt-Reconcile') or '').strip() == '1'
+                    or not isinstance(payload.get('apply_compensation'), dict)
+                    or 'apply_recovery' in payload):
+                return 400, api_error('invalid authenticated compensation request', 'AUTH_FAILED')
+        elif 'apply_compensation' in payload:
+            return 400, api_error('conditional compensation requires its dedicated endpoint', 'AUTH_FAILED')
         if identity_auth and str(headers.get('X-Mgmt-Reconcile') or '').strip() == '1':
             return self.reconcile_client_registry(machine_id, headers, body, peer_host)
+        if 'apply_recovery' in payload:
+            return 400, api_error('Apply recovery requires authenticated read-only reconciliation', 'AUTH_FAILED')
 
         try:
             requested = normalize_services(payload.get('services'))
@@ -3445,11 +4036,25 @@ class Allocator:
         pending_nonce = None
         allocated = []
         response_mac_key = None
+        authority_receipt = None
+        journal_recovery = False
+        journal_request_sha256 = None
+        compensation = payload.get('apply_compensation')
+        if 'apply_compensation' in payload and (not identity_auth or not isinstance(compensation, dict)):
+            return 400, api_error('invalid authenticated compensation request', 'AUTH_FAILED')
 
         try:
             with LOCK:
                 with self.registry_lock():
                     if not identity_auth:
+                        recovery_error = self.recover_initial_enrollment_transaction(
+                            machine_id, enrollment_id
+                        )
+                        if isinstance(recovery_error, str):
+                            return 409, api_error(recovery_error, 'RECOVERY_REQUIRED')
+                        if isinstance(recovery_error, dict):
+                            journal_recovery = True
+                            journal_request_sha256 = recovery_error.get('request_sha256')
                         record, enroll_path = self.load_enrollment(enrollment_id)
                         if not record:
                             return 403, api_error('unknown enrollment id', 'AUTH_FAILED')
@@ -3497,8 +4102,17 @@ class Allocator:
                             return 403, api_error(
                                 'enrollment code already used', 'AUTH_FAILED'
                             )
+                        journal_replay = (
+                            journal_recovery
+                            and isinstance(journal_request_sha256, str)
+                            and hmac.compare_digest(
+                                journal_request_sha256,
+                                hashlib.sha256(body).hexdigest(),
+                            )
+                        )
                         allocated, replay_error = self._used_enrollment_idempotent_replay(
-                            client, record, payload, requested
+                            client, record, payload, requested,
+                            journal_recovery=journal_replay,
                         )
                         if replay_error:
                             return 403, api_error(replay_error, 'AUTH_FAILED')
@@ -3524,6 +4138,48 @@ class Allocator:
                                 )
                         if client is None:
                             return 403, api_error('unknown client identity', 'AUTH_FAILED')
+                        if expected_services_sha256 is not None:
+                            try:
+                                verify_sqlite_apply_authority(
+                                    self.cfg, machine_id, client.get('services') or {}
+                                )
+                                current_services_sha256 = hashlib.sha256(
+                                    canonical_json(client.get('services') or {}).encode('utf-8')
+                                ).hexdigest()
+                            except ValueError:
+                                return 409, api_error(
+                                    'current Server/SQLite authority is inconsistent; preserve Apply journal',
+                                    'RECOVERY_REQUIRED',
+                                )
+                            if not hmac.compare_digest(
+                                    expected_services_sha256, current_services_sha256):
+                                return 409, api_error(
+                                    'Server authority changed since Apply prepare; preserve journal',
+                                    'RECOVERY_REQUIRED',
+                                )
+                        if compensation is not None:
+                            try:
+                                if (type(compensation.get('schema_version')) is not int
+                                        or compensation['schema_version'] != 1
+                                        or not operation_id):
+                                    raise ValueError('invalid compensation version')
+                                verify_sqlite_apply_authority(self.cfg, machine_id, client.get('services') or {})
+                                expected = compensation['authority_sha256']
+                                actual = hashlib.sha256(canonical_json(client.get('services') or {}).encode('utf-8')).hexdigest()
+                                if not isinstance(expected, str) or not hmac.compare_digest(expected, actual):
+                                    raise ValueError('Server service generation changed')
+                                ports = compensation['expected_ports']
+                                if not isinstance(ports, dict):
+                                    raise ValueError('missing previous reservations')
+                                existing = enrollment_service_projection(client.get('services'), requested)
+                                if not {spec['id'] for spec in requested}.issubset(ports):
+                                    raise ValueError('missing enabled reservation')
+                                for sid, port in ports.items():
+                                    if (type(port) is not int or not 1 <= port <= 65535
+                                            or coerce_port((existing.get(sid) or {}).get('remote_port')) != port):
+                                        raise ValueError('previous reservation changed')
+                            except (ValueError, TypeError, KeyError):
+                                return 409, api_error('Server authority changed; compensation refused', 'RECOVERY_REQUIRED')
                         previous_client = json.loads(json.dumps(client))
                         client['hostname'] = hostname or client.get('hostname', '')
                         client['last_enrolled_at'] = now_iso
@@ -3581,7 +4237,6 @@ class Allocator:
 
                         client['services'] = updated
                         self.save_registry(state)
-                        sync_enrollment_to_control_plane(self.cfg, client, machine_id)
 
                         if pending_nonce:
                             try:
@@ -3610,19 +4265,41 @@ class Allocator:
                                 return 403, api_error(
                                     nonce_error, classify_auth_error(nonce_error)
                                 )
+                        if not sync_enrollment_to_control_plane(self.cfg, client, machine_id):
+                            clients[machine_id] = previous_client
+                            self.save_registry(state)
+                            return 500, api_error(
+                                'SQLite publication synchronization failed; verify current authority before retry',
+                                'RECOVERY_REQUIRED',
+                            )
                         response_mac_key = client.get('mgmt_mac_key')
+                        if operation_id:
+                            try:
+                                verify_sqlite_apply_authority(self.cfg, machine_id, client['services'])
+                            except ValueError:
+                                return 409, api_error(
+                                    'SQLite publication authority does not match applied inventory; preserve journal',
+                                    'RECOVERY_REQUIRED',
+                                )
+                            authority_receipt = {
+                                'operation_id': operation_id,
+                                'request_nonce': str(headers.get('X-Mgmt-Nonce') or ''),
+                                'apply_authority_sha256': hashlib.sha256(canonical_json(client['services']).encode('utf-8')).hexdigest(),
+                                'apply_compensation_verified': compensation is not None,
+                            }
                     else:
                         previous_client = (
                             json.loads(json.dumps(client))
                             if isinstance(client, dict)
                             else None
                         )
-                        previous_enrollment = (
-                            json.loads(json.dumps(record))
-                            if isinstance(record, dict)
-                            else None
-                        )
                         now_iso = utc_now_iso()
+                        initial_enrollment = (
+                            not identity_auth and record is not None
+                            and previous_client is None
+                        )
+                        enrollment_journal_path = None
+                        enrollment_journal = None
 
                         if client is None:
                             client = {
@@ -3713,26 +4390,97 @@ class Allocator:
                             })
 
                         client['services'] = updated
+                        if initial_enrollment:
+                            enrollment_journal_path = self.enrollment_transaction_path(
+                                record.get('id') or enrollment_id
+                            )
+                            prior_sqlite_client = self.enrollment_control_plane_client_exists(machine_id)
+                            enrollment_journal = {
+                                'schema_version': 1,
+                                'phase': 'prepared',
+                                'machine_id': machine_id,
+                                'enrollment_id': str(record.get('id') or enrollment_id),
+                                'operation_id': operation_id or None,
+                                'request_sha256': hashlib.sha256(body).hexdigest(),
+                                'services_sha256': hashlib.sha256(
+                                    canonical_json(client.get('services') or {}).encode('utf-8')
+                                ).hexdigest(),
+                                'sqlite_prior_client': prior_sqlite_client,
+                                'committed_at': now_iso,
+                            }
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
                         self.save_registry(state)
-                        sync_enrollment_to_control_plane(self.cfg, client, machine_id)
-
-                        def _rollback_enrollment_attempt():
+                        if enrollment_journal is not None:
+                            enrollment_journal = dict(
+                                enrollment_journal, phase='registry_committed'
+                            )
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
+                            try:
+                                _test_enrollment_failure_point('AFTER_REGISTRY_DURABLE')
+                            except Exception:
+                                return 409, api_error(
+                                    'registry committed but SQLite synchronization is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
+                        if not sync_enrollment_to_control_plane(
+                                self.cfg, client, machine_id,
+                                before_commit=lambda: _test_enrollment_failure_point(
+                                    'AFTER_REGISTRY_COMMIT')):
+                            if enrollment_journal is not None:
+                                try:
+                                    verify_sqlite_apply_authority(
+                                        self.cfg, machine_id, client.get('services') or {}
+                                    )
+                                    sqlite_client_exists = self.enrollment_control_plane_client_exists(
+                                        machine_id
+                                    )
+                                except Exception:
+                                    sqlite_committed = False
+                                else:
+                                    sqlite_committed = (
+                                        enrollment_journal.get('sqlite_prior_client') is False
+                                        and sqlite_client_exists is True
+                                    )
+                                if sqlite_committed:
+                                    return 409, api_error(
+                                        'SQLite committed but enrollment finalization is pending; retry with the same identity and enrollment code',
+                                        'RECOVERY_REQUIRED',
+                                    )
+                                if enrollment_journal.get('sqlite_prior_client') is not False:
+                                    return 409, api_error(
+                                        'SQLite prior authority is ambiguous; preserve enrollment journal and retry after review',
+                                        'RECOVERY_REQUIRED',
+                                    )
                             if previous_client is None:
                                 clients.pop(machine_id, None)
                             else:
                                 clients[machine_id] = previous_client
                             self.save_registry(state)
-                            if (
-                                previous_enrollment is not None
-                                and enroll_path is not None
-                            ):
-                                self.save_enrollment(enroll_path, previous_enrollment)
+                            if enrollment_journal_path is not None:
+                                unlink_quiet(enrollment_journal_path)
+                            return 500, api_error(
+                                'SQLite enrollment synchronization failed; verify current authority before retry',
+                                'RECOVERY_REQUIRED',
+                            )
 
-                        try:
-                            _test_enrollment_failure_point('AFTER_REGISTRY_COMMIT')
-                        except Exception:
-                            _rollback_enrollment_attempt()
-                            raise
+                        if enrollment_journal is not None:
+                            enrollment_journal = dict(
+                                enrollment_journal, phase='sqlite_committed'
+                            )
+                            self.write_enrollment_transaction(
+                                enrollment_journal_path, enrollment_journal
+                            )
+                            try:
+                                _test_enrollment_failure_point('AFTER_SQLITE_COMMIT')
+                            except Exception:
+                                return 409, api_error(
+                                    'SQLite committed but enrollment finalization is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
 
                         if record is not None and enroll_path is not None:
                             record['bound_machine_id'] = machine_id
@@ -3745,10 +4493,17 @@ class Allocator:
                             try:
                                 self.save_enrollment(enroll_path, record)
                             except Exception:
-                                # Fail closed: never leave registry enrolled while
-                                # the enrollment record remains unused/unbound.
-                                _rollback_enrollment_attempt()
+                                # A committed SQLite projection is reconciled from
+                                # the durable journal on the next same-credential
+                                # retry; do not claim a cross-store rollback.
                                 raise
+                            if enrollment_journal is not None:
+                                enrollment_journal = dict(
+                                    enrollment_journal, phase='record_committed'
+                                )
+                                self.write_enrollment_transaction(
+                                    enrollment_journal_path, enrollment_journal
+                                )
                             try:
                                 _test_enrollment_failure_point(
                                     'AFTER_ENROLLMENT_RECORD_COMMIT'
@@ -3762,12 +4517,16 @@ class Allocator:
                                 record.get('id') or enrollment_id, machine_id
                             )
                             if not completed:
-                                # Fail closed: never report enrollment success while the
-                                # bootstrap ticket remains reusable. Roll back registry
-                                # and enrollment mutations from this attempt.
-                                _rollback_enrollment_attempt()
-                                raise OSError(
-                                    'failed to consume bootstrap ticket after enrollment'
+                                return 409, api_error(
+                                    'SQLite and registry committed but bootstrap ticket completion is pending; retry with the same identity and enrollment code',
+                                    'RECOVERY_REQUIRED',
+                                )
+                            if enrollment_journal is not None:
+                                enrollment_journal = dict(
+                                    enrollment_journal, phase='ticket_consumed'
+                                )
+                                self.write_enrollment_transaction(
+                                    enrollment_journal_path, enrollment_journal
                                 )
                             try:
                                 _test_enrollment_failure_point('AFTER_BOOTSTRAP_CONSUME')
@@ -3776,6 +4535,8 @@ class Allocator:
                                 # generation (registry + enrollment bound). Do not resurrect
                                 # an unused enrollment code after bootstrap was spent.
                                 raise
+                        if enrollment_journal_path is not None:
+                            unlink_quiet(enrollment_journal_path)
                         response_mac_key = None
         except RegistrySchemaError as exc:
             print('allocator registry error: %s' % exc, flush=True)
@@ -3790,11 +4551,23 @@ class Allocator:
             )
         except OSError as exc:
             print('allocator persist error: %s' % exc, flush=True)
+            if (not identity_auth and enrollment_id
+                    and self.enrollment_transaction_path(enrollment_id).exists()):
+                return 409, api_error(
+                    'initial enrollment is committed or ambiguous; retry with the same identity and enrollment code',
+                    'RECOVERY_REQUIRED',
+                )
             return 500, api_error(
                 'failed to persist registry', 'SERVER_MUTATION_FAILED'
             )
         except RuntimeError as exc:
             print('allocator runtime error: %s' % exc, flush=True)
+            if (not identity_auth and enrollment_id
+                    and self.enrollment_transaction_path(enrollment_id).exists()):
+                return 409, api_error(
+                    'initial enrollment is committed or ambiguous; retry with the same identity and enrollment code',
+                    'RECOVERY_REQUIRED',
+                )
             return 500, api_error(
                 'internal server error', 'SERVER_MUTATION_FAILED'
             )
@@ -3813,6 +4586,11 @@ class Allocator:
                     'management response authentication is not available',
                     'SERVER_MUTATION_FAILED',
                 )
+            if authority_receipt is not None:
+                response_payload.update(authority_receipt)
+            response_payload['request_nonce'] = str(
+                headers.get('X-Mgmt-Nonce') or ''
+            ).strip().lower()
             response_payload['response_hmac'] = MGMT.hmac_hex(
                 mac_secret, canonical_json(response_payload)
             )
@@ -3881,6 +4659,12 @@ def make_handler(allocator):
                 pass
 
         def log_message(self, fmt, *args):
+            # BaseHTTPRequestHandler includes the CONNECT request target in
+            # its default request log. Keep tunnel authorities and credentials
+            # out of allocator access/error logs; Controlled Egress retains its
+            # structured destination decision records.
+            if getattr(self, 'command', '') == 'CONNECT':
+                return
             try:
                 message = fmt % args
             except Exception:
@@ -3888,13 +4672,118 @@ def make_handler(allocator):
             message = redact_allocator_log_path(message)
             print('%s - %s' % (self.address_string(), message), flush=True)
 
-        def send_json(self, code, data):
+        def send_json(self, code, data, close=False):
             body = json.dumps(data).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
+            if close:
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(body)
+
+        def _reject_request_body(self, code, data, declared_length,
+                                 transfer_encoding=None, has_content_length=False):
+            """Refuse a request body without leaving it unread on the socket.
+
+            A bounded body is consumed first so the sender finishes writing and
+            then reads this answer; an unbounded or unparseable one is not read,
+            and the connection is closed so its bytes can never be parsed as the
+            next request.
+            """
+            if transfer_encoding is not None:
+                if (not has_content_length and len(transfer_encoding) == 1 and
+                        transfer_encoding[0].strip().lower() == 'chunked'):
+                    self._drain_rejected_chunked_body()
+            elif isinstance(declared_length, int) and \
+                    0 < declared_length <= ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT:
+                remaining = declared_length
+                deadline = time.monotonic() + \
+                    ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+                previous_timeout = self.request.gettimeout()
+                try:
+                    while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        self.request.settimeout(left)
+                        read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                        chunk = read_once(min(4096, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError as exc:
+                    _note_best_effort_failure('rejected request body drain', exc)
+                finally:
+                    try:
+                        self.request.settimeout(previous_timeout)
+                    except OSError as exc:
+                        _note_best_effort_failure('socket timeout restore', exc)
+            self.send_json(code, data, close=True)
+
+        def _drain_rejected_chunked_body(self):
+            """Consume one bounded chunked body under the shared drain deadline."""
+            deadline = time.monotonic() + ALLOCATOR_REJECTED_BODY_DRAIN_DEADLINE_SEC
+            previous_timeout = self.request.gettimeout()
+            drained = 0
+
+            def read_bytes(count):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return b''
+                self.request.settimeout(left)
+                read_once = getattr(self.rfile, 'read1', self.rfile.read)
+                return read_once(count)
+
+            def read_line(limit):
+                line = bytearray()
+                while len(line) < limit:
+                    byte = read_bytes(1)
+                    if not byte:
+                        return bytes(line)
+                    line.extend(byte)
+                    if line.endswith(b'\r\n'):
+                        return bytes(line)
+                return bytes(line)
+
+            try:
+                while True:
+                    line = read_line(4097)
+                    if not line or len(line) > 4096 or not line.endswith(b'\r\n'):
+                        return
+                    size_text = line[:-2].split(b';', 1)[0].strip()
+                    if not size_text or any(c not in b'0123456789abcdefABCDEF' for c in size_text):
+                        return
+                    size = int(size_text, 16)
+                    if size == 0:
+                        trailer_bytes = 0
+                        while True:
+                            trailer = read_line(8193)
+                            if not trailer or len(trailer) > 8192 or not trailer.endswith(b'\r\n'):
+                                return
+                            trailer_bytes += len(trailer)
+                            if trailer_bytes > 8192:
+                                return
+                            if trailer == b'\r\n':
+                                return
+                    if size > ALLOCATOR_REJECTED_BODY_DRAIN_LIMIT - drained:
+                        return
+                    remaining = size
+                    while remaining > 0:
+                        chunk = read_bytes(min(65536, remaining))
+                        if not chunk:
+                            return
+                        remaining -= len(chunk)
+                    if read_line(2) != b'\r\n':
+                        return
+                    drained += size
+            except OSError:
+                return
+            finally:
+                try:
+                    self.request.settimeout(previous_timeout)
+                except OSError as exc:
+                    _note_best_effort_failure('socket timeout restore', exc)
 
         def _send_bootstrap_headers(self, code, content_type, body):
             if isinstance(body, str):
@@ -4013,9 +4902,44 @@ def make_handler(allocator):
                     _REQUEST_SLOTS.release()
             return fn()
 
+        def _content_length(self, required=False):
+            """Return one strict ASCII Content-Length, or None if invalid."""
+            values = self.headers.get_all('Content-Length') or []
+            if not values:
+                return 0 if not required else None
+            if len(values) != 1:
+                return None
+            value = values[0].strip()
+            if not value or not value.isascii() or not value.isdigit():
+                return None
+            return int(value)
+
         def do_GET(self):
+            # Installer relay uses an ordinary management-path GET Upgrade so
+            # stock Nginx can route it on Single-443 (CONNECT is rejected by
+            # nginx's parser before location selection).
+            if self._request_path() == '/bootstrap/install-relay':
+                self._handle_install_relay_upgrade()
+                return
+
             def _handle():
                 allocator.reload_cfg_if_changed()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                length_values = self.headers.get_all('Content-Length') or []
+                has_body = bool(transfer_encoding) or any(value.strip() not in ('', '0') for value in length_values)
+                length = self._content_length()
+                if has_body:
+                    self._reject_request_body(
+                        400, {'error': 'request body not supported'}, length,
+                        transfer_encoding=transfer_encoding if transfer_encoding else None,
+                        has_content_length=bool(length_values),
+                    )
+                    return
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
+                    return
                 path = self._request_path()
                 if self._handle_entry_get(path):
                     return
@@ -4127,31 +5051,159 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'catalog GET')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)
+
+        def _handle_install_relay_upgrade(self):
+            """Authenticate the installer session before handing off the socket."""
+            self.close_connection = True
+            if INSTALL_GRANT is None:
+                self.send_error(503, 'Controlled Egress unavailable')
+                return
+            if (self.headers.get_all('Transfer-Encoding') or
+                    any(value.strip() not in ('', '0') for value in
+                        (self.headers.get_all('Content-Length') or []))):
+                self.send_error(400, 'installation relay body is not supported')
+                return
+            upgrades = self.headers.get_all('Upgrade') or []
+            connections = self.headers.get_all('Connection') or []
+            connection_tokens = [
+                token.strip().lower()
+                for value in connections for token in value.split(',')
+            ]
+            if (len(upgrades) != 1 or upgrades[0].strip().lower() != 'drlink-install/1'
+                    or 'upgrade' not in connection_tokens):
+                self.send_error(426, 'installation relay upgrade is required')
+                return
+            relay_auth = self.headers.get_all('Proxy-Authorization') or []
+            targets = self.headers.get_all('X-DRLink-Install-Target') or []
+            if len(relay_auth) != 1:
+                self.send_error(407, 'one grant credential is required')
+                return
+            if len(targets) != 1:
+                self.send_error(400, 'one installation target is required')
+                return
+            parsed_auth = INSTALL_GRANT.parse_relay_authorization(relay_auth[0])
+            if parsed_auth is None:
+                self.send_error(407, 'one grant credential is required')
+                return
+            grant_id, _session_secret = parsed_auth
+            if not _INSTALL_RELAY_LIMITER.acquire(grant_id):
+                self.send_error(503, 'installer relay capacity reached')
+                return
+            try:
+                module, gateway = _install_egress_gateway(allocator)
+                hostname, port = module.EG.parse_authority_host_port(targets[0])
+                plane = _open_control_plane(allocator.cfg)
+                if plane is None:
+                    self.send_error(503, 'Controlled Egress unavailable')
+                    return
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                finally:
+                    plane.close()
+                module.serve_install_connect(
+                    gateway, self.request, hostname=hostname, port=port,
+                    authorization=relay_auth[0], grant_module=INSTALL_GRANT,
+                    grant_store=store, response_upgrade=True,
+                )
+            except Exception:
+                # Never include target, request headers, or grant credentials.
+                print('allocator installation relay failed closed', flush=True)
+                try:
+                    self.send_error(503, 'Installation transport unavailable')
+                except OSError as exc:
+                    _note_best_effort_failure('installation 503 response', exc)
+            finally:
+                _INSTALL_RELAY_LIMITER.release(grant_id)
+
+        def do_CONNECT(self):
+            """Installer CONNECT over the already established management TLS."""
+            self.close_connection = True
+            if INSTALL_GRANT is None:
+                self.send_error(503, 'Controlled Egress unavailable')
+                return
+            if (self.headers.get_all('Transfer-Encoding') or
+                    any(value.strip() not in ('', '0') for value in
+                        (self.headers.get_all('Content-Length') or []))):
+                self.send_error(400, 'CONNECT request body is not supported')
+                return
+            relay_auth = self.headers.get_all('Proxy-Authorization') or []
+            if len(relay_auth) != 1:
+                self.send_error(407, 'one grant credential is required')
+                return
+            upgrades = self.headers.get_all('Upgrade') or []
+            connections = self.headers.get_all('Connection') or []
+            connection_tokens = [
+                token.strip().lower()
+                for value in connections for token in value.split(',')
+            ]
+            if (len(upgrades) != 1 or upgrades[0].strip().lower() != 'drlink-install/1'
+                    or 'upgrade' not in connection_tokens):
+                self.send_error(426, 'installation CONNECT upgrade is required')
+                return
+            parsed_auth = INSTALL_GRANT.parse_relay_authorization(relay_auth[0])
+            if parsed_auth is None:
+                self.send_error(407, 'one grant credential is required')
+                return
+            grant_id, _session_secret = parsed_auth
+            if not _INSTALL_RELAY_LIMITER.acquire(grant_id):
+                self.send_error(503, 'installer relay capacity reached')
+                return
+            try:
+                module, gateway = _install_egress_gateway(allocator)
+                hostname, port = module.EG.parse_authority_host_port(self.path)
+                plane = _open_control_plane(allocator.cfg)
+                if plane is None:
+                    self.send_error(503, 'Controlled Egress unavailable')
+                    return
+                try:
+                    store = INSTALL_GRANT.store_path_for(plane)
+                finally:
+                    plane.close()
+                module.serve_install_connect(
+                    gateway, self.request, hostname=hostname, port=port,
+                    authorization=relay_auth[0],
+                    grant_module=INSTALL_GRANT, grant_store=store,
+                    response_upgrade=True,
+                )
+            except Exception:
+                # Do not log request headers, CONNECT authority, or credential.
+                print('allocator installation CONNECT failed closed', flush=True)
+                try:
+                    self.send_error(503, 'Installation transport unavailable')
+                except OSError as exc:
+                    _note_best_effort_failure('installation 503 response', exc)
+            finally:
+                _INSTALL_RELAY_LIMITER.release(grant_id)
 
         def do_POST(self):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
+                length = self._content_length(required=True)
+                # AI job completion may carry bounded file payloads (content_b64).
+                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                if length is None or length <= 0 or length > max_len:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, length
+                    )
+                    return
                 try:
-                    length = int(self.headers.get('Content-Length', '0'))
-                    # AI job completion may carry bounded file payloads (content_b64).
-                    max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
-                    if length <= 0 or length > max_len:
-                        self.send_json(
-                            400, {'error': 'invalid request body length'}
-                        )
-                        return
                     body = self.rfile.read(length)
                 except Exception:
                     self.send_json(
-                        400, {'error': 'invalid request body length'}
+                        400, {'error': 'invalid request body length'}, close=True
                     )
                     return
                 try:
@@ -4164,7 +5216,7 @@ def make_handler(allocator):
                         )
                         self.send_json(code, result)
                         return
-                    if path == '/enroll':
+                    if path in ('/enroll', '/enroll/compensate'):
                         peer_host = ''
                         try:
                             peer_host = self.client_address[0]
@@ -4177,6 +5229,7 @@ def make_handler(allocator):
                             body,
                             headers=self.headers,
                             peer_host=peer_host,
+                            compensation_only=(path == '/enroll/compensate'),
                         )
                         self.send_json(code, result)
                         return
@@ -4196,12 +5249,36 @@ def make_handler(allocator):
                         code, result = allocator.redeem_bootstrap(body)
                         self.send_json(code, result)
                         return
+                    if path == '/bootstrap/install-grant':
+                        source = CREG.request_source_ip(self.client_address[0], self.headers)
+                        if self.path != path or allocator.entry_rate_limited(source):
+                            self._send_bootstrap_headers(
+                                429, 'application/json',
+                                json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),
+                            )
+                            return
+                        plane = _open_control_plane(allocator.cfg)
+                        if plane is None:
+                            self.send_json(503, api_error(
+                                'control plane unavailable', 'SERVER_MUTATION_FAILED'))
+                            return
+                        try:
+                            peer_host = CREG.request_source_ip(
+                                self.client_address[0], self.headers)
+                            code, result = allocator.open_bootstrap_install_grant(
+                                body, peer_host=peer_host, plane=plane)
+                            self.send_json(code, result)
+                        finally:
+                            _close_control_plane(plane, 'bootstrap install grant')
+                        return
                     if path in (
                         '/v1/remote-services',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
                         '/v1/ai-jobs/complete',
+                        '/v1/install-grant',
+                        '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
                         plane = _open_control_plane(allocator.cfg)
                         if plane is None:
@@ -4221,15 +5298,14 @@ def make_handler(allocator):
                                 self.headers,
                                 body,
                                 verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                                peer_host=CREG.request_source_ip(
+                                    self.client_address[0], self.headers),
                             )
                             if handled is not None:
                                 self.send_json(handled[0], handled[1])
                                 return
                         finally:
-                            try:
-                                plane.close()
-                            except Exception:
-                                pass
+                            _close_control_plane(plane, 'management POST')
                     self.send_json(404, {'error': 'not found'})
                 except json.JSONDecodeError:
                     self.send_json(400, api_error('invalid JSON', 'AUTH_FAILED'))
@@ -4267,19 +5343,42 @@ def make_handler(allocator):
             def _handle():
                 allocator.reload_cfg_if_changed()
                 path = self._request_path()
+                transfer_encoding = self.headers.get_all('Transfer-Encoding') or []
+                if transfer_encoding:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        transfer_encoding=transfer_encoding,
+                        has_content_length='Content-Length' in self.headers,
+                    )
+                    return
+                length = self._content_length()
+                length_values = self.headers.get_all('Content-Length') or []
+                if length is None:
+                    self._reject_request_body(
+                        400, {'error': 'invalid request body length'}, None,
+                        has_content_length=True)
+                    return
+                if length_values:
+                    if length > 0 and (
+                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                        self._reject_request_body(
+                            400, {'error': 'request body not supported'}, length)
+                        return
                 if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                    if length > 65536:
+                        self._reject_request_body(
+                            413, api_error('request body is too large', 'INVALID_REQUEST'),
+                            length)
+                        return
                     plane = _open_control_plane(allocator.cfg)
                     if plane is None:
-                        self.send_json(
+                        self._reject_request_body(
                             503,
-                            api_error(
-                                'control plane unavailable',
-                                'SERVER_MUTATION_FAILED',
-                            ),
+                            api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'),
+                            length,
                         )
                         return
                     try:
-                        length = int(self.headers.get('Content-Length', '0'))
                         raw = self.rfile.read(length) if length else b''
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,
@@ -4293,10 +5392,7 @@ def make_handler(allocator):
                             self.send_json(handled[0], handled[1])
                             return
                     finally:
-                        try:
-                            plane.close()
-                        except Exception:
-                            pass
+                        _close_control_plane(plane, 'management DELETE')
                 self.send_json(404, {'error': 'not found'})
 
             self._with_slot(_handle)

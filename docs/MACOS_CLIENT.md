@@ -41,6 +41,10 @@ The shared bootstrap detects Darwin independently, rejects Intel/Rosetta
 shells, downloads `frp_0.71.0_darwin_arm64.tar.gz`, and verifies SHA-256
 `45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6`.
 
+### Planned customer proxy support (IE/AP)
+
+The existing short entry remains the default. Optional curl proxy setting applies from the first request and persists only for DRLink-managed install/update, management and FRP launchd control; do not change system network proxy or unrelated apps. Reuse existing Egress for supported installer downloads; do not add Homebrew/Xcode distribution, OS package catalog or new runtime support in this scope. The current native prerequisites and Apple Silicon support boundary remain; test prerequisite absence explicitly without claiming unsupported host success. See Zero-Touch and CLI Reference. Pending native qualification.
+
 ## Service control
 
 Normal client commands use `sudo drlink`. Everyday lifecycle examples:

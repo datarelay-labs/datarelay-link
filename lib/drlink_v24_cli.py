@@ -10,6 +10,7 @@ from typing import Optional
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_rule_expiry as rx
 
 try:
     import frp_server_config as _scfg
@@ -760,7 +761,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         client = plane.require_client(rest[1])
         if view == "remote-services":
             services = plane.conn.execute(
-                "SELECT s.name, s.public_port, s.enabled, m.destination_name, m.status, "
+                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, m.destination_name, m.status, "
                 "m.service_object_id, m.pending_allocation, m.runtime_verified "
                 "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id = s.id "
                 "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
@@ -770,10 +771,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 sys.stdout.write(
                     "No Remote Services reported for this Managed Host.\n"
                     "On the Agent Host, inspect: show remote-services\n"
-                    "To configure a service on the Agent Host: set remote-service <NAME>\n"
                 )
-                return 0
-            sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
+            else:
+                sys.stdout.write("%-18s %-14s %-10s %-24s %-32s %s\n" % (
+                    "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
             for s in services:
                 sobj = None
                 if s["service_object_id"]:
@@ -801,15 +802,36 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     runtime_verified=verified,
                 )
                 sys.stdout.write(
-                    "%-18s %-14s %-10s %-24s %s\n"
+                    "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
                         s["name"],
                         s["destination_name"] or "-",
                         sobj["name"] if sobj else "-",
                         endpoint,
+                        s["public_hostname"] or "-",
                         status,
                     )
                 )
+            latest = {}
+            for request in v24.managed_remote_service_requests(plane, client["id"]):
+                latest.setdefault(request["name"].lower(), request)
+            if latest:
+                sys.stdout.write("\nRemote Service requests (latest per name):\n")
+                for request in latest.values():
+                    sys.stdout.write("  %s  %s  %s  %s%s\n" % (
+                        request["id"], request["name"], request["operation"], request["status"],
+                        (" (" + request["reason"] + ")") if request["reason"] else ""))
+                    explanation = v24.managed_remote_service_failure_explanation(
+                        plane, client["id"], request)
+                    if explanation:
+                        sys.stdout.write("      %s\n" % explanation)
+            capabilities = v24.managed_request_capabilities(plane, client["id"])
+            if "epoch_v1" not in capabilities:
+                sys.stdout.write("\nLast reported protocol: legacy or unknown; epoch protection not guaranteed.\n")
+            else:
+                sys.stdout.write("\nLast reported protocol: %s (not proof of earlier deliveries).\n" %
+                                 ", ".join(capabilities))
+            sys.stdout.write("\nNext: set managed-host %s remote-service <NAME>\n" % client["id"])
             return 0
         if view == "agent":
             host_label = client["label"] or client["hostname"] or client["id"][:8]
@@ -951,7 +973,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if not rows:
             sys.stdout.write("No Remote Services configured.\n")
             return 0
-        sys.stdout.write("%-18s %-14s %-10s %-24s %s\n" % ("NAME", "DESTINATION", "SERVICE", "ENDPOINT", "STATUS"))
+        sys.stdout.write("%-18s %-14s %-10s %-24s %-28s %s\n" % (
+            "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
             _agent_authenticated_management(plane, runtime_level)
@@ -965,8 +988,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 else "%s:%s" % (_public_endpoint_host(plane, row["endpoint_host"]), row["endpoint_port"])
             )
             sys.stdout.write(
-                "%-18s %-14s %-10s %-24s %s\n"
-                % (row["name"], row["destination"], row["service_object"], endpoint, _agent_service_status(plane, row, runtime_level, management_verified))
+                "%-18s %-14s %-10s %-24s %-28s %s\n"
+                % (row["name"], row["destination"], row["service_object"], endpoint,
+                   (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-",
+                   _agent_service_status(plane, row, runtime_level, management_verified))
             )
         sys.stdout.write(
             "Note: Status verifies the Agent/FRP proxy, not application availability at the target.\n"
@@ -996,11 +1021,12 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             plane, row, runtime_level, management_verified
         )
         sys.stdout.write(
-            "Remote Service: %s\nDestination: %s\nService: %s\nStatus: %s\nEndpoint: %s\nEnabled: %s\n"
+            "Remote Service: %s\nDestination: %s\nService: %s\nHostname: %s\nStatus: %s\nEndpoint: %s\nEnabled: %s\n"
             % (
                 row["name"],
                 row["destination"],
                 row["service_object"],
+                (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-",
                 effective_status,
                 endpoint,
                 "YES" if row["enabled"] else "NO",
@@ -1067,6 +1093,19 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "  show remote-service %s\n"
                 "  show status\n" % row["name"]
             )
+        import drlink_service_diagnosis as diag
+
+        sys.stdout.write(
+            diag.render_diagnosis(
+                diag.remote_service_stages(
+                    row,
+                    runtime_level=runtime_level,
+                    management_verified=management_verified,
+                    effective_status=effective_status,
+                    paused=load_lifecycle_intent(plane.root) == 'paused',
+                )
+            )
+        )
         return 0
     return None
 
@@ -1139,7 +1178,7 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
         sys.stdout.write("\nRules:\n")
         rows = list(
             plane.conn.execute(
-                "SELECT name, enabled FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
+                "SELECT name, enabled, expires_at FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
             )
         )
         if not rows:
@@ -1148,7 +1187,7 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             for row in rows:
                 sys.stdout.write(
                     "  %s (%s)\n"
-                    % (row["name"], "enabled" if row["enabled"] else "disabled")
+                    % (row["name"], rx.list_status(row["enabled"], row["expires_at"]))
                 )
         return 0
     rule = plane._get_rule(family, rest[1])
@@ -1168,6 +1207,8 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             "YES" if view["enabled"] else "NO",
         )
     )
+    for line in rx.detail_lines(rule["expires_at"] if "expires_at" in rule.keys() else None):
+        sys.stdout.write(line + "\n")
     return 0
 
 
@@ -1197,18 +1238,29 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         if recovery:
             sys.stdout.write("Recovery    : %s\n" % recovery)
         sys.stdout.write("\nRules:\n")
-        rows = list(plane.conn.execute("SELECT name, enabled FROM ai_policy_rules ORDER BY name"))
+        rows = list(plane.conn.execute("SELECT name, enabled, expires_at, job_timeout_seconds FROM ai_policy_rules ORDER BY name"))
         if not rows:
             sys.stdout.write("  No rules configured.\n")
         else:
             for row in rows:
-                sys.stdout.write(
-                    "  %s (%s)\n"
-                    % (row["name"], "enabled" if row["enabled"] else "disabled")
-                )
+                cap_label = " inherits job cap" if row["job_timeout_seconds"] is None else " job cap=%ss" % row["job_timeout_seconds"]
+                sys.stdout.write("  %s (%s)%s\n" %
+                                 (row["name"], rx.list_status(row["enabled"], row["expires_at"]), cap_label))
         archived = plane.conn.execute("SELECT COUNT(*) FROM ai_access_rules").fetchone()[0]
         if archived:
             sys.stdout.write("Retained pre-v2.4 records: %s (not effective AI Access rules; review before recreating in current policy).\n" % archived)
+        import drlink_service_diagnosis as diag
+
+        sys.stdout.write(
+            diag.render_diagnosis(
+                diag.ai_access_stages(
+                    mode=pol["mode"],
+                    enforcement=pol["enforcement"],
+                    enabled_rules=diag.enabled_rule_count(plane, "ai_policy_rules"),
+                    executor_readiness=diag.collect_executor_readiness(plane),
+                )
+            )
+        )
         return 0
     row = plane.conn.execute(
         "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (rest[1],)
@@ -1230,7 +1282,9 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
             or "-"
         ),
         "Enabled     : %s" % ("YES" if row["enabled"] else "NO"),
+        "Async Job cap: %s" % ("inherit" if row["job_timeout_seconds"] is None else "%s seconds" % row["job_timeout_seconds"]),
     ]
+    lines.extend(rx.detail_lines(row["expires_at"], pad=True))
     binding = v24.ai_rule_execution(row)
     if binding:
         lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
@@ -1305,7 +1359,7 @@ def _show_identity_access(plane, principal) -> None:
             matched_hosts = [host for host in hosts if v24._ref_name_match(
                 plane, row["destination_ref_kind"], row["destination_ref_id"], host)]
             authorized.update(matched_hosts)
-        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], "enabled" if row["enabled"] else "disabled"))
+        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], rx.list_status(row["enabled"], row["expires_at"])))
         sys.stdout.write("    Destination: %s\n    Permission: %s\n    Capabilities: %s\n    Paths: %s\n" % (
             destination, permission, ", ".join(sorted(capabilities)) or "-", ", ".join(paths) or "-"))
         sys.stdout.write("    Policy-matched current trusted Managed Hosts: %s\n" % (", ".join(matched_hosts) or "none"))
@@ -1371,6 +1425,29 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
+    if res == "managed-host":
+        _require_server(plane, "Managed Hosts")
+        if len(rest) < 3 or rest[2] != "remote-service":
+            raise ControlPlaneError("Usage: set managed-host <HOST> group <GROUP> | remote-service <NAME>")
+        if len(rest) < 4:
+            raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
+        host, name = rest[1], rest[3]
+        if len(rest) == 4:
+            from drlink_v24_wizard import run_managed_remote_service_wizard
+            return run_managed_remote_service_wizard(plane, host, name)
+        kv = v24.parse_kv_tokens(
+            rest[4:], allowed={"destination", "service", "enabled", "hostname"},
+            resource="Remote Service", allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled")
+        enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
+        hostname_arg = None
+        if "hostname" in kv:
+            hostname_arg = "" if kv["hostname"].casefold() == "none" else kv["hostname"]
+        result = v24.queue_managed_remote_service(
+            plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled,
+            **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
+        sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
+                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
+        return 0
     # Policy enable/disable without rule name
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) == 2 and rest[1] in ("enabled", "disabled"):
         _require_server(plane, _policy_resource_label(res))
@@ -1605,9 +1682,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         title = "Remote Access" if res == "remote-access" else "Internet Access"
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"mode", "source", "destination", "service", "enabled"},
+            allowed={"mode", "source", "destination", "service", "enabled", "expires"},
             resource=title,
-            allowed_hint="source, destination, service, mode, enabled|disabled",
+            allowed_hint="source, destination, service, mode, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1625,6 +1702,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             service=kv.get("service"),
             enabled=enabled,
             oneshot=True,
+            expires=kv.get("expires"),
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
@@ -1642,9 +1720,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "ai-access", name)
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "enabled"},
+            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "job-timeout", "enabled", "expires"},
             resource="AI Access",
-            allowed_hint="source, destination, permission, paths, accounts, default-account, enabled|disabled",
+            allowed_hint="source, destination, permission, paths, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1662,6 +1740,16 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "default": kv["default-account"],
                 "accounts": kv["accounts"].split(","),
             })
+        job_timeout_seconds = None
+        if "job-timeout" in kv:
+            token = str(kv["job-timeout"]).strip().lower()
+            if token not in ("inherit", "none", ""):
+                try:
+                    job_timeout_seconds = int(token)
+                except ValueError as exc:
+                    raise ControlPlaneError("job-timeout must be 1..86400 seconds or inherit.") from exc
+                if not 1 <= job_timeout_seconds <= 86400:
+                    raise ControlPlaneError("job-timeout must be 1..86400 seconds or inherit.")
         result = _run(
             v24.set_ai_access_rule,
             plane,
@@ -1671,8 +1759,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             permission=kv.get("permission"),
             paths=paths,
             execution=execution,
+            **({"job_timeout_seconds": job_timeout_seconds} if "job-timeout" in kv else {}),
             enabled=enabled,
             oneshot=True,
+            expires=kv.get("expires"),
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
@@ -1703,9 +1793,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "remote-service", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"destination", "service", "enabled"},
+            allowed={"destination", "service", "enabled", "hostname"},
             resource="Remote Service",
-            allowed_hint="destination, service, enabled|disabled",
+            allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled",
         )
         enabled = None
         if "enabled" in kv:
@@ -1718,6 +1808,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 name,
                 destination=kv.get("destination"),
                 service=kv.get("service"),
+                public_hostname=(
+                    "" if str(kv["hostname"]).lower() in ("none", "off", "clear")
+                    else kv["hostname"]
+                ) if "hostname" in kv else None,
                 enabled=enabled,
                 oneshot=True,
                 root=plane.root,
@@ -1853,6 +1947,35 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_server(plane, "Managed Hosts")
         if len(rest) < 2:
             raise ControlPlaneError("Usage: unset managed-host <HOST>")
+        if len(rest) > 2:
+            if len(rest) == 4 and rest[2] == "remote-service-request":
+                result = v24.cancel_managed_remote_service_request(plane, rest[1], rest[3])
+                if result.get("cancel_requested"):
+                    sys.stdout.write(
+                        "Remote Service request %s was already delivered to the Agent. Cancel requested; "
+                        "the Agent reports whether it was applied.\n" % result["id"])
+                else:
+                    sys.stdout.write("Remote Service request cancelled: %s\n" % result["id"])
+                return 0
+            if len(rest) != 4 or rest[2] != "remote-service":
+                raise ControlPlaneError(
+                    "Usage: unset managed-host <HOST> remote-service <NAME> | remote-service-request <NAME>")
+            from drlink_control_cli import _confirm_from_stdin
+            host = plane.require_client(rest[1])
+            name = v24.validate_public_name(rest[3], "Remote Service name")
+            existing = v24._managed_remote_service_definition(plane, host["id"], name)
+            if existing is None:
+                raise ControlPlaneError("Remote Service not found on this Managed Host.")
+            if not _confirm_from_stdin(
+                "Delete Remote Service %s on %s (endpoint port %s)? "
+                "The Agent will remove its configuration and release the endpoint. Continue? [y/N]:"
+                % (name, host["label"] or host["id"], existing["endpoint_port"])):
+                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                return 1
+            result = v24.queue_managed_remote_service(plane, host["id"], name, delete=True,
+                                                      expected_definition=existing)
+            sys.stdout.write("Remote Service deletion request: %s (PENDING Agent application)\n" % result["id"])
+            return 0
         from drlink_control_cli import _confirm_from_stdin
         from drlink_control_plane import ConfirmationRequired
 

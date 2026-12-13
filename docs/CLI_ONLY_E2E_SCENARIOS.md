@@ -1,20 +1,20 @@
-# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (100 scenarios)
+# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenarios)
 
 > **Status:** Independent, executable CLI-only user test contract. **Not** Full User E2E / MCP / AI qualification.
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1bdfe3d53a9f604ebd45af18cafe4329537928f1aadf449bbe886784c5fe83fa`
+> **Canonical Full User E2E SHA256:** `6c21e546f9711cf0833243de384febc48b2a580add2770b79f35b109ae4367e2`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** LXC/LXD is excluded by owner decision (2026-11-02). Use authorized native hosts for user E2E; isolated processes/temporary ports provide supporting evidence only.
+> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
 
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
-- **CLI-only:** 100 retained original IDs, including mixed IDs with only the specifically excluded AI/MCP substeps removed.
-- **Excluded AI/MCP-only:** U-007, U-011, O-013, O-014, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
+- **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
+- **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
 - **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
@@ -30,17 +30,23 @@
 4. Dirty worktree: never build a falsely qualified candidate from uncommitted source. Continue public CLI observations against a truthfully pinned existing installation, with its actual `INSTALLED_HEAD`; only an exact installed HEAD or a cryptographically verified generated-only provenance commit whose first content parent matches the installed Source HEAD may qualify for candidate PASS. Never accept an older ancestor, another branch or product-file changes in that provenance commit.
 5. Missing prerequisite blocks only the dependent action. `ENVIRONMENT_BLOCKER` must mean demonstrated host/topology/required external resource unavailability, not a personal preference, stale report, absent release SLO or unstarted setup work.
 6. Historical platform/tool refusal is **evidence to re-check under present policy**, not a permanent ban. An actual current denial remains binding for that **exact operation**: do not bypass it by changing executor, sandbox, host, command, identity, permissions or route. Record tool, host, attempted command, literal error and impact, continue independent checks. High-risk production/credential/permission/release effects still need their own authority.
-7. Use the owner-assigned functional Server (`frp-e2e-server`) for all CLI-only tests, including real public DNS/FQDN, public/bootstrap hostname and fallback, enrollment, lifecycle, traffic, concurrency, performance and Soak. Resolve its real public FQDN from the owner-private host map; the SSH IP is not the FQDN. Missing DNS affects only the dependent hostname criteria. The separate MCP Server is excluded from this CLI-only profile.
+7. Use the owner-assigned functional Server (`frp-e2e-server`) for normal CLI-only tests; supplement with the dedicated `dev-drproxy` Egress/customer-proxy lane using the already assigned AT Secu KVM guests. Start each eligible criterion with its actual scenario action using configured SSH settings; do not run separate SSH, reachability, role or readiness preflight probes. Record blockers from those actions only, then continue independent criteria. Include real public DNS/FQDN, public/bootstrap hostname and fallback, enrollment, lifecycle, traffic, concurrency, performance and Soak. Resolve its real public FQDN from the owner-private host map; the SSH IP is not the FQDN. Missing DNS affects only the dependent hostname criteria. The separate MCP Server is excluded from this CLI-only profile.
 8. All claims require **actual public CLI actions** through `drlink`; helper scripts can orchestrate/measure/record but cannot replace a user-role discovery path, a real confirmation or actual application traffic. Every per-host prerequisite and effect must be observed directly. Interactive PTY/TTY is required **only for an operation whose public CLI contract needs it**; a failed TTY tool blocks its interactive criterion alone. Do not turn CI, source inspection or scripted PASS into user E2E PASS.
 
 ## 3. Per-run state, ownership, lifecycle and evidence
 
-- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (100 CLI-only + 16 exclusions) using:
+- Generate one private persistent `RUN_ID` directory outside `/tmp`, mode 0700; secret-bearing evidence mode 0600. Initialize **116 original ledger rows** (102 CLI-only + 14 exclusions) using:
 
   `python3 tools/cli_only_e2e_inventory.py init --run-root <PRIVATE_RUN_ID> --source-head <FULL_40_CHARACTER_GIT_SHA>`
 
+- Resolve test assignments from the same owner-private E2E host inventory as Full User E2E (`~/.config/drlink/e2e-hosts.json` or `DRLINK_E2E_HOST_INVENTORY`). Freeze the selected registry per RUN_ID; SSH config supplies routes, not authorization. Set `DRLINK_E2E_HOST_INVENTORY` to the frozen `ledger/host-inventory.json` for the supporting harnesses. Use the owner-designated functional Server with an explicit private `server` role, disposable assignment and exact `server_purpose: functional-performance`, `server_ip`, `public_hostname` tuple; do not automatically assign protected or reserved hosts. KVM guests on the same NAT are not independent external/cloud networks. Use every applicable disposable guest; exclude management, reserved and compatibility-readonly hosts from mutating lanes. Report missing mandatory platform evidence honestly.
+- **Reuse the existing test estate:** A busy or previously tested host is not missing. Finish its current scenario, clean/reset its disposable product state, reinstall the required native role where needed, then reuse it. Queue conflicting operations; do not ask for another host or create a substitute merely to avoid cleanup. Exhaust mapped compatible alternatives and cleanup/reuse before declaring a concrete host capability unavailable.
+- **Standing destructive test-host authorization:** No separate sandbox, pre-test backup, snapshot, rollback plan, restoration of old disposable test settings/data, or repeated owner approval for designated test machines. Delete stale test data and create the next scenario's required state. Preserve the management path, unrelated/other-actor state and immutable evidence. Backup/restore, rollback, identity-preservation and security assertions remain when they are the product behavior being tested. Actual current platform/tool denials remain binding for the denied effect.
+- **Finish-first execution (owner 2026-12-06):** For each started original ID, complete all applicable criterion groups, negative/recovery steps, native variants and repeats before releasing its resources. Record interim progress as IN_PROGRESS. Do not close as PARTIAL because runnable work was deferred or only an easy substep was tested. A terminal PARTIAL requires actual PASS evidence for completed groups and concrete BLOCKED_* evidence for every remaining affected group; a product assertion failure stays FAIL. If no criterion ran successfully, report its actual blocker, not PARTIAL. Unknown numeric SLO follows the existing separate numeric qualification disposition. Do not re-run a denied effect via another route.
+- Use `python3 tools/e2e_scenario_lifecycle.py begin --run-root <RUN_ID> --scenario-id <ID> --targets <semicolon-separated canonical aliases> --namespace <unique-name>` before actual actions. Reserve the shared Server plus actual Agent/target resources; independent namespaced lanes may overlap on distinct guests, while shared Server/global policy/restore/outage/load cases reserve an exclusive window. Keep required race/parallel/Soak actors inside their scenario. The short controller-local coordinator tracks conflicting resources across cooperating RUN_IDs, not external actors or real execution. RESOURCE_BUSY is a queue condition; use available to select free candidates and resume the same namespace without extra approval. Check existing owner scopes and preserve frozen evidence.
+- Record each criterion result using the existing `record-criterion` action. Complete all runnable groups; for a genuine dependency failure, record its actual attempted operation/evidence and affected groups. Close the parent after all runnable groups are dispositioned; use the existing action receipt when it contains cleanup, or pass `--cleanup-evidence <relative receipt>` when separate evidence is useful. For cleanup, stop owned processes/traffic/helpers, remove temporary owned publications/objects/files, clear disposable settings/policy/ports/proxy and build the next scenario baseline; preserve/restore old state only when a product assertion, management path or another active lane requires it, and confirm the required post-scenario state with relevant public readback/traffic; preserve deliberate shared fixtures and management infrastructure. Record no-owned-resources with evidence when applicable. A failed cleanup quarantines affected resources; recover with verified receipt using `tools/e2e_scenario_lifecycle.py recover`. Continue other independent lanes, not a blanket global stop. Resume unfinished leases via `status` rather than starting unrelated work on the same resources.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
-- Before each host's first **mutating** CLI test, inventory previous actors' immutable evidence and resources. Clean **only resources of the current run or expressly disposable test-owned resources**, via documented public lifecycle paths. Do not delete other worker resources, customer data, management tunnels/SSH, preserved previous-run evidence, or globally reset a host merely to obtain a label. If a clean-install scenario really requires a clean host, use an independently owner-authorized disposable host; inability to obtain it blocks **that** fresh-install scenario, not all existing-installed behavior.
+- Before each host's first **mutating** CLI test, inventory previous actors' immutable evidence and resources. Clean **current-run and stale disposable test-owned resources**, via documented public lifecycle paths. Do not delete other worker resources, customer data, management tunnels/SSH, preserved previous-run evidence, or globally reset a host merely to obtain a label. If a clean-install scenario really requires a clean host, use an independently owner-authorized disposable host; inability to obtain it blocks **that** fresh-install scenario, not all existing-installed behavior.
 - Preserve persistent client identity, Service IDs, allocated public ports, security policy and rollback state according to each scenario. Include genuine negative tests and recovery; valid pre-existing tests are not repeated merely for different ledger IDs when direct same-run evidence legitimately satisfies both.
 - When a candidate mismatch exists, record stale runtime as correlation only. After fixes freeze old evidence; install a new immutable qualified candidate on a separately authorized host and re-run affected conditions at its exact HEAD.
 - Any currently denied Functional Server uninstall (historically B014) or other high-risk native effect must be re-evaluated on the **same authorized tool/target under current policy**. If the current attempt is denied, retain the precise denial and leave only the dependent test blocked; never alter route or use an alternative actor to defeat it.
@@ -87,9 +93,10 @@ RESTART_RECONNECT_RECOVERY=AT_LEAST_3_CYCLES_WHERE_SAFE
 RACE_CONTENTION_CASES=AT_LEAST_3_ROUNDS
 FAILURE_INJECTION_RECOVERY=AT_LEAST_2_INJECT_RECOVER_CYCLES
 PERFORMANCE_POINT_SAMPLES=AT_LEAST_3_AFTER_WARMUP_WHERE_MEASURABLE
+RETAINED_AI_MCP_HIGH_RISK_REPETITION=AT_LEAST_2_EQUIVALENT_STARTING_STATES_WHERE_APPLICABLE
 ~~~
 
-Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct CLI execution; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
+Repetition must vary at least one meaningful dimension rather than replaying identical commands blindly: fresh/existing/stale state; alternate lifecycle order; one-shot/REPL/wizard surface; Direct or applicable retained AI/MCP workflow; idle/loaded system; single/concurrent writer; host/platform/role; normal/cancel/interrupted/retry path; or valid boundary/invalid boundary+1.
 
 Every repeated state-changing scenario records `REPEAT_INDEX`, `STARTING_STATE`, `SEQUENCE_VARIANT`, `CONCURRENT_BACKGROUND_ACTIVITY`, and whether the final authoritative state matches intent.
 
@@ -105,19 +112,20 @@ RECOVERY_REPEAT_GAPS=0
 
 ### 1.3.3 Manual-free operator and deliberate-mistake contract
 
-The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, private CLI Master, source code, test code, or hidden state. They may use only the installed product's public UX; this direct-only profile does not include an AI Adviser.
+The acting User, Operator, Administrator, Incident Responder, and Platform Maintainer must complete the run without consulting the product manual, runbook, scenario command examples, CLI Reference, source code, test code, or hidden state. Direct CLI work uses the installed product's public UX. Actual AI/MCP product surfaces are used only for scenarios that require their behavior; an external AI configuration adviser is not required for ordinary CLI/Bundle work.
 
 ~~~text
 ACTING_PERSONA_MANUAL_ACCESS=FORBIDDEN
 ACTING_PERSONA_RUNBOOK_ACCESS=FORBIDDEN
 ACTING_PERSONA_SOURCE_ACCESS=FORBIDDEN
 ACTING_PERSONA_ALLOWED_DISCOVERY=DRLINK_ENTRY|MENU|QUESTION_MARK|HELP|HELP_COMMANDS|TAB|WIZARD|ERROR_OUTPUT|STATUS_OUTPUT
+RETAINED_AI_MCP_INPUT=SCENARIO_GOAL_AND_AUTHORIZED_PUBLIC_CONTEXT_WHERE_APPLICABLE
 AUDITOR_CANONICAL_DOC_RECONCILIATION=POST_HOC_ONLY
 ~~~
 
 Deliberately inject realistic mistakes across all roles. At minimum, when the relevant surface exists, cover wrong role/context, shell-vs-REPL/menu/wizard confusion, privilege mistakes, blank/typo/case/reserved/duplicate/ambiguous/stale selectors, malformed or out-of-range addresses/ports/URLs/TTLs/files/Bundles/stdin, wrong dependency/order, referenced-object deletion, repeated apply/delete/create, stale revisions, cancel/back/interruption, expired/reused enrollment, wrong hostname/server URL, omitted optional fields, wrong SSH username assumption, revoked credentials, DNS/TLS/target/Agent/Server/network failures, and concurrent same-name/same-object/last-slot/delete-vs-traffic/edit-vs-traffic/restart-vs-mutation races.
 
-Mistakes must stay inside the designated test estate. Recovery must come from public CLI guidance using only user-visible output; source-level knowledge does not count.
+Mistakes must stay inside the designated test estate. Direct CLI recovery must come from public CLI guidance using only user-visible output; retained AI/MCP behavior applies only when the scenario exercises that product behavior. Source-level knowledge does not count.
 
 Required gate:
 
@@ -303,6 +311,17 @@ set remote-access enabled
 
 Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
 
+### Optional Rule expiry check (UX-06)
+
+For Remote Access and Internet Access, as a user: create one Rule with `expires 1h`
+and one permanent Rule for a different destination; confirm `show` lists the absolute time and remaining time
+and the Wizard review states that expiry stops new connections only; move past the expiry and confirm a new
+request through the expired Rule is denied while the permanent Rule is unaffected; confirm the Rule is shown
+as `expired` (not `disabled`) and is still listed; extend it and confirm access returns after the reviewed
+change; confirm a session or job admitted before expiry is not claimed to be terminated. Record the real
+denial evidence for each plane. Status of this check on a candidate stays NOT_RUN until executed on that
+exact candidate.
+
 
 ## U-004 — Relay Host to another LAN destination — MANDATORY
 
@@ -363,6 +382,9 @@ Also prove the Fixed TCP pool is distinct from the normal Remote Service pool.
 
 
 ## U-006 — Internet Access real applications — MANDATORY
+
+**Dedicated native proxy lane (owner 2026-12-11):** use `dev-drproxy` as a real DRLink Server running existing Controlled Egress. From assigned AT Secu KVM guests, apply proxy configuration only to each test application/process and exercise allowed and denied HTTP/HTTPS, wget/git and native package-manager traffic. Use narrowly scoped observed-source IP/CIDR and exact destination/port policy, confirm default DENY and revocation, preserve existing SSRF/SNI restrictions. Shared KVM NAT source cannot prove per-host identity; do not claim individual source isolation from identical observed IPs. No open proxy or broad permanent Internet allowance; restore process/app configuration and remove run-owned rules. Keep management SSH independent.
+
 
 Create/reuse Network and Service Objects and an Internet Access WHITELIST rule.
 
@@ -499,6 +521,9 @@ The guided flow must not require knowledge of hidden backend commands, must not 
 
 ## U-012 — Internet Access protocol/application coverage — MANDATORY
 
+Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
+
+
 In addition to U-006, explicitly exercise every currently supported Internet Access data path claimed by the candidate:
 
 - approved HTTP;
@@ -543,7 +568,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -603,6 +628,9 @@ Verify the user can reach the major product jobs from public discovery alone and
 
 
 ## O-002 — Zero-Touch enrollment — MANDATORY
+
+**IE/AP proxy installation and remote-control extension (only once implemented, no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
+
 
 Server:
 
@@ -670,6 +698,23 @@ Verify:
 - same-pool destination/service edit preserves endpoint;
 - TCP <-> Fixed TCP in-place cross-pool edit is rejected;
 - delete eventually releases endpoint reservation.
+
+Server-managed Remote Service substep (compatible Agent):
+
+~~~text
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+show managed-host <HOST> remote-services
+set managed-host <HOST> remote-service <NAME> disabled
+set managed-host <HOST> remote-service <NAME> enabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
+Agent application, PENDING versus APPLIED/FAILED, same-pool endpoint
+preservation, unchanged access policy, actual HTTPS traffic and confirmed
+deletion/release. Verify that conflicting local changes are not overwritten
+and another Agent cannot receive or acknowledge the host's request.
+Record any unsupported Agent implementation explicitly; do not count it as PASS.
 
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
@@ -834,6 +879,58 @@ set remote-service bad-context
 ~~~
 
 Expected: clear instruction to run on the owning Agent Host and no mutation.
+
+
+## O-013 — Direct one-resource CLI workflow — MANDATORY
+
+Starting from a stated operator goal, discover and execute the supported public CLI workflow directly. This scenario evaluates Data Relay Link's public CLI directly.
+
+Required flow:
+
+~~~text
+operator goal
+→ discover the public command using product help/menu/Tab or the guided CLI
+→ create or update one namespaced Resource
+→ inspect and test the resulting configuration
+→ verify the real service traffic
+~~~
+
+Then submit a deliberately incomplete new Resource and a malformed command. Verify both fail with actionable public errors and leave authoritative state, unrelated Resources, services, and reserved ports unchanged. Correct the input and retry successfully.
+
+Verify:
+
+- new Resource creation uses only public names and fields; no hidden database ID is required;
+- an incomplete new Resource is rejected atomically;
+- an existing Resource partial edit changes only supplied fields;
+- malformed input does not alter unrelated product state;
+- help, Tab, and errors do not execute a mutation by themselves.
+
+
+## O-014 — Direct multi-resource ConfigurationBundle workflow — MANDATORY
+
+Use the documented public CLI and ConfigurationBundle format to prepare and apply a multi-resource change. This scenario evaluates direct operator preparation and application of configuration.
+
+Required flow:
+
+~~~text
+prepare a namespaced Bundle using public resource fields
+→ test configuration -
+→ :end
+→ system diff configuration -
+→ system apply configuration -
+→ show/test verification
+→ real traffic verification
+~~~
+
+Also execute:
+
+- same Bundle reapply -> NO CHANGE;
+- Test Bundle A, then Apply different Bundle B -> B is independently revalidated;
+- export current configuration and use it as the source for a direct operator edit, then test/diff/apply;
+- invalid final Resource -> no earlier Resource remains;
+- cross-context Bundle request -> keep Agent and Server operations separate; never imply a distributed atomic transaction.
+
+All DRLink mutations remain CLI-only. Other retained product capabilities are covered by their own applicable scenarios.
 
 
 ## O-015 — Wizard draft/cancel/invalid-input atomicity — MANDATORY
@@ -1068,7 +1165,7 @@ Verify the current limits and credential lifecycle through real Server CLI workf
 - ConfigurationBundle does not replace or skip the documented ticket lifecycle;
 - expiry does not disconnect an already enrolled host.
 
-Use the current authoritative limits from the current v2.4.0 CLI Reference and release validation at execution time.
+Use the current authoritative limits from the CLI Reference and release validation at execution time.
 
 
 ## A-013 — Endpoint pools and allocation lifecycle — MANDATORY
@@ -1124,9 +1221,9 @@ PUBLIC_CLI_COMMAND_OR_VARIANT
 -> DIRECT_RESULT/EVIDENCE
 ~~~
 
-Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have at least one current-run Direct execution record **inside a real use case**. Section 14 is reconciled after public discovery; it is not the human operator's command script.
+Each distinct applicable command and behavior-changing variant in the frozen current installed public CLI catalog (reconciled with section 14 and current CLI Reference) must have a current-run Direct execution record **inside a real use case**. Record Direct CLI execution inside a real use case for each applicable command and behavior-changing variant. This direct-only profile does not require external AI configuration adviser or mirror evidence. Section 14 is reconciled after public discovery; it is not the human operator's command script.
 
-Separately map every canonical current v2.4.0 CLI Reference scenario relevant to the current candidate, including:
+Separately map every canonical CLI Reference scenario relevant to the current candidate, including:
 
 - first run/no-policy;
 - Zero-Touch + direct SSH;
@@ -1144,6 +1241,7 @@ Separately map every canonical current v2.4.0 CLI Reference scenario relevant to
 - final-Resource Bundle failure;
 - idempotent reapply;
 - test A/apply B;
+- direct export, edit, test, diff, apply, and reapply;
 - referenced Object deletion;
 - last Rule semantics;
 - runtime activation rollback;
@@ -1189,7 +1287,7 @@ unset server bootstrap-hostname
 
 Exercise explicit Bootstrap hostname, inherited public hostname, and neither hostname (allocator HTTPS authority). Installer URLs are automatically derived from qualified Server-local artifacts; legacy overrides cannot influence issuance or rendering.
 
-Before the first mutation, capture the current values of both hostname settings. The scenario may exercise clear/unset behavior, but **cleanup is part of PASS**: before leaving A-018, restore every setting to its exact pre-scenario value (including an originally configured `bootstrap_hostname`) and re-read the resulting onboarding output. A scenario that leaves the Server in its temporary cleared/test value is FAIL because it contaminates later Zero-Touch and provenance tests.
+Exercise each hostname variant and its actual onboarding effects. Before leaving A-018, set the owner-assigned functional FQDN and the bootstrap configuration needed by the next scenario (clear the bootstrap override if none is needed), and re-read the resulting onboarding output. No backup or restoration of an arbitrary previous disposable test configuration is required. A scenario that leaves the Server in its temporary cleared/test value is FAIL because it contaminates later Zero-Touch and provenance tests.
 
 After each relevant change, regenerate or inspect:
 
@@ -1203,11 +1301,13 @@ After each relevant change, regenerate or inspect:
 Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. No extra configuration or inline verifier. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
 
 
-## A-019 — Prior-stable upgrade to candidate — MANDATORY when an upgrade path is claimed
+## A-019 — Current-line update to candidate — MANDATORY when an upgrade path is claimed
 
-On each applicable real platform, start from the actual currently supported prior stable release and update using only the supported public CLI/install path.
+The owner retired v2.3.0 → 2.4 validation on 2026-11-30. Do not stage v2.3.0 for this scenario.
 
-An empty prior-stable Server is **insufficient** for full PASS. Before upgrade, the prior-stable fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
+On each applicable real platform, start from the actual deployed 2.4 development baseline (see VERSION_POLICY.md) and update using only the supported public CLI/install path.
+
+An empty baseline Server is **insufficient** for full PASS. Before upgrade, the baseline fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
 
 1. preserved identity material (Server and/or enrolled client/Managed Host identity as applicable);
 2. at least one Service/Remote Service or equivalent endpoint reservation;
@@ -1229,7 +1329,7 @@ Verify:
 - reboot after upgrade succeeds;
 - real Remote Access and Internet Access traffic succeeds after upgrade.
 
-If only an empty prior-stable install can be staged, the maximum disposition is `PARTIAL` with `PRIOR_STABLE_FIXTURE=EMPTY`, not PASS. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
+If only an empty baseline install is initially staged, create meaningful non-empty state on the assigned reusable test host and continue. If an actual dependency prevents staging, record the affected criterion BLOCKED with evidence; PARTIAL requires completed criteria plus that concrete blocker, not merely an empty fixture. Historical upgrade evidence from another HEAD does not satisfy the current requested run.
 
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
@@ -1381,7 +1481,7 @@ Use a clean Agent enrollment with an initial Remote Service whose local target i
 
 ## S-024 — Human/operator/admin misconfiguration and recovery matrix — MANDATORY
 
-Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing, and recovery must use only public CLI guidance grounded in user-visible output.
+Execute the deliberate-mistake classes from section 1.3.3 across realistic User, Agent Operator, Administrator, Incident Responder, and Platform Maintainer missions. Each mistake must occur inside a real task, not as isolated parser fuzzing. Direct CLI recovery must use public CLI guidance grounded in user-visible output.
 
 For each applicable mistake class, verify truthful/atomic failure, actionable recovery guidance, no duplicate/ghost state, preservation of prior valid state, successful corrected retry, and real traffic/effect matching the intended final state.
 
@@ -1404,12 +1504,13 @@ Bring every available supported-platform test host online at the same time.
 Target matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 Each applicable host must simultaneously maintain:
@@ -1586,7 +1687,7 @@ Verify isolation between hosts and deterministic final state. A lifecycle operat
 
 ## C-015 — Parallel role-and-mistake storm — MANDATORY
 
-Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere, and direct CLI work in parallel with a Direct lane on isolated namespaced state.
+Use the maximum safe concurrency available on the current hosts and overlap independent real-world mistakes and recovery work: stale/conflicting Administrator changes, wrong-selector Agent Operator recovery, long-lived/short-lived End User traffic during independent service lifecycle changes, Incident Responder outage diagnosis while normal work continues elsewhere.
 
 Run at least three rounds with rotated roles/hosts when topology allows. Per-lane timestamps must prove the overlap rather than infer it.
 
@@ -2064,7 +2165,7 @@ CPS_CHURN + LONG_LIVED_CONNECTIONS + FILE_TRANSFER
 CPS_CHURN + ENDPOINT_ALLOCATION_CONTENTION
 NETWORK_IMPAIRMENT + READ_ONLY_CONTROL_OPERATIONS + TRAFFIC_RECOVERY
 MIXED_PROTOCOL_LOAD + DELIBERATE_INVALID_OPERATOR_INPUT_AND_RECOVERY
-MIXED_PROTOCOL_LOAD + DIRECT_CLI_CONTROL_OPERATION_ON_ISOLATED_STATE
+MIXED_PROTOCOL_LOAD + RETAINED_AI_MCP_OPERATION_ON_ISOLATED_STATE
 ~~~
 
 For every row capture idle/baseline behavior, background load/resource state, the concurrent functional or recovery action, command latency and authoritative final state, real traffic effect during/after the action, and post-load recovery/resource return. A row may share a continuous load window with another row, but each functional assertion requires distinct evidence.
@@ -2087,12 +2188,13 @@ For CLI_ONLY_E2E, record every claimed platform at its actual qualification leve
 Current release validation includes this matrix:
 
 ~~~text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, only within assigned scope)
 ~~~
 
 For each platform record one of:
@@ -2100,15 +2202,14 @@ For each platform record one of:
 ~~~text
 PASS_REAL
 PASS_SYSTEM_SERVICE
-PASS_CONTAINER_ONLY
 NOT_APPLICABLE
 BLOCKED_ENVIRONMENT
 FAIL
 ~~~
 
-Do not upgrade container/userspace evidence into Real E2E PASS.
+Only evidence from the authorized native host or VM qualifies for Real E2E PASS.
 
-Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only.
+Where a platform cannot host the Server role, execute its applicable Agent/client scenarios only. Newly assigned OS versions are compatibility test targets, not supported-platform claims; determine their actual support from candidate behavior. An enrolled Proxmox management Agent can be observed read-only; clean install, upgrade and uninstall require an independent management path and explicit disposable assignment.
 
 At least one CLI_ONLY_E2E pass must also prove the entire available matrix concurrently via C-001 through C-012; per-platform serial PASS alone is insufficient for the all-host simultaneous gate.
 
@@ -2140,7 +2241,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 # 14. Complete CLI coverage list used by E2E
 
-This section mirrors the public v2.4.0 direct CLI Reference. It is a coverage checklist, not a second grammar authority.
+This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
 CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
 
@@ -2363,7 +2464,7 @@ Use only the commands actually applicable to the target OS/application.
 Retain the 116-row original-ID inventory and machine-readable ledger from
 tools/cli_only_e2e_inventory.py. A qualified PASS requires actual matching
 installed Source HEAD, direct user action/traffic evidence and verified cleanup.
-Report all 100 CLI-only outcomes and 16 EXCLUDED_AI_MCP outcomes with true
+Report all 102 CLI-only outcomes and 14 EXCLUDED_AI_MCP outcomes with true
 substep, platform, performance and safety dispositions. This does not confer
 Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 

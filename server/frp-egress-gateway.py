@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import socketserver
@@ -542,27 +543,24 @@ def _connection_hop_headers(headers: dict[str, str]) -> set[str]:
 
 
 class _BodySpool:
-    """Exact Content-Length body held in memory or a private tempfile.
+    """Exact Content-Length body held in memory or an anonymous private tempfile.
 
     Full body is received before DNS/connect (incomplete → no upstream I/O),
     but RSS stays bounded for large uploads via disk spooling.
     """
 
-    __slots__ = ("_mem", "_path", "size")
+    __slots__ = ("_mem", "_file", "size")
 
     def __init__(self):
         self._mem: Optional[bytes] = None
-        self._path: Optional[str] = None
+        self._file = None
         self.size = 0
 
     def close(self) -> None:
         self._mem = None
-        if self._path:
-            try:
-                os.unlink(self._path)
-            except OSError:
-                pass
-            self._path = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
     def send_to(self, upstream: socket.socket) -> None:
         if self.size == 0:
@@ -573,13 +571,13 @@ class _BodySpool:
                 upstream.sendall(self._mem[offset : offset + STREAM_BUF])
                 offset += STREAM_BUF
             return
-        assert self._path is not None
-        with open(self._path, "rb") as fh:
-            while True:
-                chunk = fh.read(STREAM_BUF)
-                if not chunk:
-                    break
-                upstream.sendall(chunk)
+        assert self._file is not None
+        self._file.seek(0)
+        while True:
+            chunk = self._file.read(STREAM_BUF)
+            if not chunk:
+                break
+            upstream.sendall(chunk)
 
 
 def _spool_exact_body(
@@ -612,22 +610,18 @@ def _spool_exact_body(
                 got += len(chunk)
             spool._mem = b"".join(chunks)
             return spool
-        fd, path = tempfile.mkstemp(prefix="drlink-egress-body-")
-        spool._path = path
-        with os.fdopen(fd, "wb") as fh:
-            if body_prefix:
-                fh.write(body_prefix)
-            got = len(body_prefix)
-            while got < content_length:
-                chunk = sock.recv(min(STREAM_BUF, content_length - got))
-                if not chunk:
-                    raise EG.EgressError("incomplete request body")
-                fh.write(chunk)
-                got += len(chunk)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        spool._file = tempfile.TemporaryFile(mode="w+b")
+        if body_prefix:
+            spool._file.write(body_prefix)
+        got = len(body_prefix)
+        while got < content_length:
+            chunk = sock.recv(min(STREAM_BUF, content_length - got))
+            if not chunk:
+                raise EG.EgressError("incomplete request body")
+            spool._file.write(chunk)
+            got += len(chunk)
+        spool._file.flush()
+        spool._file.seek(0)
         return spool
     except socket.timeout as exc:
         # A slow or incomplete allowed POST is a request-framing error, not an
@@ -646,9 +640,9 @@ def _read_exact_body(sock: socket.socket, body_prefix: bytes, content_length: in
     try:
         if spool._mem is not None:
             return spool._mem
-        assert spool._path is not None
-        with open(spool._path, "rb") as fh:
-            return fh.read()
+        assert spool._file is not None
+        spool._file.seek(0)
+        return spool._file.read()
     finally:
         spool.close()
 
@@ -866,6 +860,166 @@ def _authorize_and_connect(
     decision["candidate_ips"] = list(validated)
     decision["authorized_candidates"] = connect_ips
     return _connect_authorized(gw, decision, hostname=host_token, port=port, connect_ips=connect_ips, cfg=cfg)
+
+
+def handle_install_connect(
+    gw: GatewayState,
+    request: socket.socket,
+    *,
+    hostname: str,
+    port: int,
+    grant_id: str,
+    session_secret: str,
+    grant_module,
+    grant_store,
+    response_upgrade: bool = False,
+) -> bool:
+    """Serve one grant-authenticated CONNECT on the management TLS ingress.
+
+    The grant, rather than the observed source address/Internet Access policy,
+    is the authorization identity. Resolution, unsafe-address filtering,
+    pinned-candidate dialing, TLS SNI validation and relay remain in the
+    Controlled Egress implementation.
+    """
+    record = grant_module.authenticate_relay(
+        grant_id, session_secret, store_path=grant_store
+    )
+    if record is None:
+        _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant denied\n")
+        return True
+    try:
+        canonical, _ = EG.canonicalize_hostname(hostname, allow_wildcard=False)
+        target_port = int(port)
+        allowed = {str(item).lower() for item in (record.get("repositories") or [])}
+    except (EG.EgressError, TypeError, ValueError):
+        _send_simple_sock(request, 403, "Forbidden", b"destination denied\n")
+        return True
+    if "%s:%d" % (canonical, target_port) not in allowed:
+        _send_simple_sock(request, 403, "Forbidden", b"destination denied\n")
+        return True
+    if not gw.try_acquire():
+        _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
+        return True
+    source_key = "install-grant:%s" % grant_id
+    if not gw.try_acquire_source(source_key):
+        gw.release()
+        _send_simple_sock(request, 503, "Service Unavailable", b"grant connection limit\n")
+        return True
+    gw.bump_active(1)
+    upstream = None
+    session_id = secrets.token_hex(16)
+    registered = False
+    try:
+        try:
+            candidates = gw.dns.resolve_validated(canonical)
+        except (EG.EgressError, OSError):
+            _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
+            return True
+        with gw.cache.lock:
+            cfg = dict(gw.cache.cfg)
+        decision = {
+            "decision": EG.DECISION_ALLOW,
+            "reason": "INSTALL_GRANT_ALLOW",
+            "method": "CONNECT",
+            "protocol": EG.PROTOCOL_HTTPS if target_port != 80 else EG.PROTOCOL_HTTP,
+            "source_ip": "<install-grant>",
+            "hostname": canonical,
+            "port": target_port,
+            "candidate_ips": list(candidates),
+            "authorized_candidates": list(candidates),
+            "timestamp": EG.utc_now_iso(),
+            "connection_id": session_id,
+        }
+        upstream, decision = _connect_authorized(
+            gw, decision, hostname=canonical, port=target_port,
+            connect_ips=candidates, cfg=cfg,
+        )
+        if upstream is None:
+            _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
+            return True
+        # Repository mirrors commonly publish package indexes and packages on
+        # port 80.  The authenticated grant and server-owned exact host:port
+        # scope are the authority for those requests; TLS SNI is available
+        # only on HTTPS tunnels.  HTTPS retains the existing post-CONNECT SNI
+        # identity check below.
+        is_https = target_port != 80
+        session = {
+            "session_id": session_id,
+            "connection_id": session_id,
+            "source_ip": "<install-grant>",
+            "hostname": canonical,
+            "port": target_port,
+            "protocol": EG.PROTOCOL_HTTPS if is_https else EG.PROTOCOL_HTTP,
+            "method": "CONNECT",
+            "candidate_ips": list(candidates),
+            "authorized_candidates": list(candidates),
+            "start_time": time.time(),
+        }
+        if not grant_module.register_relay_session(
+            grant_id, session_secret, session_id, request, store_path=grant_store
+        ):
+            _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant expired\n")
+            return True
+        registered = True
+        if response_upgrade:
+            request.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
+            )
+        else:
+            request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        if is_https:
+            raw_hello, observed, error = _read_and_validate_client_hello(
+                request, expected_hostname=canonical
+            )
+            if error is not None or raw_hello is None:
+                _deny_sni(
+                    gw, source_ip="<install-grant>", hostname=canonical,
+                    port=target_port, reason=EG.REASON_POST_CONNECT_TLS_IDENTITY_DENY,
+                    observed_sni=observed, client=request, upstream=upstream,
+                )
+                upstream = None
+                return True
+            upstream.sendall(raw_hello)
+        RT.relay_bidirectional(
+            request, upstream, cache=gw.cache, cfg=cfg, session=session,
+            revalidate_interval=SESSION_REVALIDATE_INTERVAL,
+            idle_timeout=IDLE_TIMEOUT,
+            authorize_fn=lambda: grant_module.relay_session_active(
+                grant_id, session_id, store_path=grant_store
+            ),
+        )
+        upstream = None
+        return True
+    except OSError:
+        return True
+    finally:
+        if registered:
+            grant_module.unregister_relay_session(grant_id, session_id)
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError as exc:
+                sys.stderr.write("[drlink-egress] install relay upstream close failed: %s\n"
+                                 % type(exc).__name__)
+        gw.bump_active(-1)
+        gw.release_source(source_key)
+        gw.release()
+
+
+def serve_install_connect(gw, request, *, hostname, port, authorization,
+                          grant_module, grant_store, response_upgrade=False):
+    """Validate an Authorization header and dispatch an installer CONNECT."""
+    parsed = grant_module.parse_relay_authorization(authorization)
+    if parsed is None:
+        _send_simple_sock(request, 407, "Proxy Authentication Required", b"grant denied\n")
+        return
+    grant_id, session_secret = parsed
+    handle_install_connect(
+        gw, request, hostname=hostname, port=port, grant_id=grant_id,
+        session_secret=session_secret, grant_module=grant_module,
+        grant_store=grant_store, response_upgrade=response_upgrade,
+    )
 
 
 def _connect_authorized(
@@ -1130,30 +1284,14 @@ def _read_and_validate_client_hello(
 
 
 def _session_still_authorized(gw: GatewayState, session: dict) -> bool:
-    """Option B: re-authorize against current SQLite Internet Access policy only."""
-    if not hasattr(gw.cache, "authorize"):
-        return False
-    decision = gw.cache.authorize(
-        source_ip=session["source_ip"],
-        hostname=session["hostname"],
-        port=int(session["port"]),
-        protocol=session["protocol"],
-        method=session.get("method") or "CONNECT",
-        candidate_ips=session.get("authorized_candidates") or session.get("candidate_ips"),
+    """Option B: re-authorize the connected peer against current policy."""
+    if not session.get("method"):
+        session["method"] = "CONNECT"
+    return RT.session_still_authorized(
+        cache=gw.cache,
+        session=session,
+        update_generation=gw.update_session_generation,
     )
-    if decision.get("decision") == EG.DECISION_ALLOW:
-        prev = list(session.get("authorized_candidates") or [])
-        now = list(decision.get("authorized_candidates") or [])
-        if prev and not set(prev).intersection(now):
-            return False
-        gen = decision.get("policy_generation")
-        if gen is not None:
-            gw.update_session_generation(session["session_id"], int(gen))
-            session["policy_generation"] = int(gen)
-        if now:
-            session["authorized_candidates"] = now
-        return True
-    return False
 
 
 def _relay_bidirectional(
@@ -1352,8 +1490,10 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
         traceback.print_exc(file=sys.stderr)
         try:
             _send_simple_sock(request, 403, "Forbidden", b"authorization unavailable\n")
-        except Exception:
-            pass
+        except OSError:
+            # The client may have disconnected while the fail-closed response
+            # was being written; the original internal failure is logged above.
+            return
     finally:
         gw.bump_active(-1)
         gw.release_source(source_ip)
@@ -1458,6 +1598,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "policy_generation": int(decision.get("policy_generation") or 0),
             "candidate_ips": list(decision.get("candidate_ips") or []),
             "authorized_candidates": list(decision.get("authorized_candidates") or []),
+            "connected_ip": RT.normalize_ip(upstream.getpeername()[0]),
             "start_time": time.time(),
         }
         gw.register_session(session)
@@ -1641,7 +1782,9 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                 pass
             try:
                 _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
-            except Exception:
+            except OSError:
+                # A malformed-request response is best effort after client
+                # framing has already failed.
                 pass
         except OSError:
             try:
@@ -1696,11 +1839,12 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
                     },
                     cfg=cfg,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write("[drlink-egress] resource-limit audit failed: %s\n" % type(exc).__name__)
             try:
                 _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
-            except Exception:
+            except OSError:
+                # The rejected client may have gone away before the response.
                 pass
             try:
                 request.close()
@@ -1717,13 +1861,13 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
                 finally:
                     try:
                         self.shutdown_request(request)
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
             else:
                 try:
                     self.shutdown_request(request)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
             finally:
                 self._slot_sem.release()
 
@@ -1776,8 +1920,14 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
         path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         try:
             os.chmod(path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            # This status snapshot contains no credentials, so a chmod failure
+            # must not stop traffic. Keep the least-privilege failure visible
+            # instead of silently claiming the intended mode was applied.
+            sys.stderr.write(
+                "[drlink-egress] effective snapshot permission update failed error=%s\n"
+                % type(exc).__name__
+            )
     except Exception as exc:
         sys.stderr.write(
             "[drlink-egress] effective snapshot write failed path=%s error=%s\n"

@@ -1,7 +1,7 @@
 # Data Relay Link — Installation
 
 > **Status:** v2.4 development operator guide
-> **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI/AI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
+> **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
 
 ## 1. Installation model
 
@@ -79,6 +79,48 @@ bootstrap_hostname
 If installation allows a domain to be selected as the product public identity, that choice must be used consistently by generated bootstrap/Zero-Touch links and other user-facing URLs according to current implementation.
 
 Changing a friendly Remote Service hostname alias must not silently change management identity.
+
+New or changed aliases must be fully qualified DNS names. `localhost`, `.localhost`,
+`.local`, `.test`, `.invalid`, and `.onion` names are rejected. `.internal` names
+are accepted for private DNS when the operator provides matching DNS and a TLS
+certificate covering the name. Existing stored aliases are preserved during
+unchanged synchronization even if they use a suffix that new input now rejects.
+Upgrade preflight reports legacy `.local` and localhost rows for operator review;
+it does not rewrite or delete them.
+
+Managed Host Async Jobs default to a 3,600-second execution deadline and cannot
+exceed 86,400 seconds. The Server-wide cap is stored as
+`managed_job_timeout_cap_seconds` in `/etc/drlink/config.json` and managed with
+`frp-server-set managed-job-timeout-cap <1..86400>`; when absent, it inherits
+the 86,400-second hard maximum. Each Agent may set its local cap through its
+service environment variable `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default
+86,400). A matching AI Access Rule may set a narrower `job-timeout` cap. A
+request above the minimum configured cap is denied and the audit records the
+requested duration, effective cap and limiting layer. Synchronous `exec`
+continues to use its existing 30-second timeout.
+
+An HTTPS Remote Service hostname is a separate browser origin; keep the
+hostname unique and configure operator-owned DNS and a matching certificate on
+the service backend. In `single443` deployment, shared-443 routing is disabled
+by default and requires `remote_service_sni_enabled: true` in server config plus
+a DNS control hostname. When enabled, the project-owned frontend passes TLS through by exact SNI to the service's allocated FRP port. It does not
+rewrite cookies or terminate service TLS. The prior hostname-plus-port endpoint
+remains available, while `direct` mode continues to require its allocated
+port. Unknown or absent SNI is closed without plaintext fallback. Applications
+that deliberately set a parent-domain cookie still share that cookie across
+sibling service hostnames, and applications with fixed redirects or origins
+must be configured with the assigned hostname.
+For the Control/MCP TLS frontend, the certificate SAN or CN must match the
+configured Control hostname exactly; wildcard certificates are not supported
+for this certificate-validation path. This validation rule applies to the
+Control/MCP frontend certificate. Remote Service certificates are owned and
+terminated by their backends; shared-443 routing passes the service TLS stream
+through unchanged and does not validate or replace the backend certificate.
+Shared-443 stream connections, including Control connections, use the same
+3,600-second idle timeout by default;
+operators may set `remote_service_idle_timeout_seconds` in server
+`config.json` from 60 to 86,400 seconds. The timeout resets while traffic is
+active and does not alter the existing port-based listener behavior.
 
 ### Zero-Touch entry readiness
 
@@ -173,6 +215,14 @@ Enrollment credentials are separate from the eight-character Bootstrap filename,
 
 For manual enrollment, an Enrollment Code is also a one-time authorization for a fresh enrollment operation. After enrollment succeeds, do not reuse that Code for uninstall/reinstall or a later recovery; create a new Enrollment Code instead. If the original `/enroll` response is lost or the installer is interrupted, the Agent resumes from its protected local pending-enrollment state and replays only the original enrollment operation. This crash-recovery replay does not make the consumed Code valid for a new install.
 
+### Mandatory Server-mediated Agent installation (IE/AP roadmap; pending qualification)
+
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+
+Use the existing `sudo drlink set enrollment zero-touch` wizard: select OS and optional customer Proxy (default none), enter URL/port if required. Manual Enrollment must use the same installer route; no new Server command. The generated short command is unchanged for no-proxy hosts; for an explicit proxy it adds only the initial downloader's proxy option (example with trusted HTTPS: `curl -fsS -x http://10.10.10.100:8080 https://remote.isoc.ooo/A3xK9mP2|sudo bash`). Use the actual generated authority/port/locator, and Windows curl.exe/PowerShell equivalent. Credentials use safe local input, never command text. This is an example of proposed behavior, not a currently executable product claim; existing Zero-Touch trust policy remains as documented.
+
+Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. See CLI Reference for planned Agent-only proxy commands. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy. Until E2E qualification, do not advertise this as supported.
+
 ## 6. Agent verification
 
 After successful enrollment, on the Agent Host verify:
@@ -218,6 +268,8 @@ Data Relay Link does not silently create or modify:
 Those prerequisites remain operator/environment responsibility unless an explicitly approved future product feature says otherwise.
 
 ## 9. Installation validation
+
+For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss. This requirement does not describe the currently installed Python Bridge.
 
 A production candidate is not considered installed/qualified merely because bootstrap exits successfully.
 

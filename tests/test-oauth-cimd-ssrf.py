@@ -8,6 +8,7 @@ import ssl
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -289,6 +290,16 @@ class OAuthCimdSsrfTests(unittest.TestCase):
             self.plane._cimd_resolve_validated_ips = lambda host, p=peer: [p]  # type: ignore
             with self.assertRaises(ControlPlaneError, msg=peer):
                 self.plane._fetch_cimd_document(REQUESTED_CIMD_URL)
+
+    def test_malformed_resolver_address_is_skipped_but_valid_candidate_is_kept(self):
+        import socket
+
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 0)),
+        ]
+        with mock.patch.object(socket, "getaddrinfo", return_value=infos):
+            self.assertEqual(self.plane._cimd_resolve_validated_ips("cimd.test"), ["1.1.1.1"])
 
     def test_rejects_3xx_without_following_redirect(self):
         port = self._start_https("redirect")

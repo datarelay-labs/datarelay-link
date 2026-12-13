@@ -26,7 +26,7 @@
 
 ---
 
-> **User E2E:** [docs/FULL_USER_E2E_SCENARIOS.md](docs/FULL_USER_E2E_SCENARIOS.md) — canonical functional FULL_USER_E2E execution contract for real role-based operation, failure/recovery, AI-assisted parity, and performance/concurrency. On `dev-drlink`, resolve the active repository through `/home/aella/datarelay-link-current` rather than the shell's initial working directory.
+> **User E2E:** [docs/FULL_USER_E2E_SCENARIOS.md](docs/FULL_USER_E2E_SCENARIOS.md) — canonical functional FULL_USER_E2E execution contract for real role-based operation, failure/recovery, applicable AI/MCP acceptance, and performance/concurrency. On `dev-drlink`, resolve the active repository through `/home/aella/datarelay-link-current` rather than the shell's initial working directory.
 
 > **License — Source Available:** Data Relay Link is free for personal use and for an organization's own internal commercial operations. Internal source modifications are allowed. Resale, commercial redistribution, OEM/white-label use, competing or derivative commercial products, and SaaS/hosted/managed-service offerings require a separate written commercial license. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
@@ -110,7 +110,7 @@ flowchart LR
 
 No external database service is required. The Server remains Linux-based. macOS and Windows are supported Agent Host platforms according to the validated platform matrix.
 
-Docker Server deployment is not part of the v2.4 target; it is roadmap work for a later release line.
+The Server is installed natively on Linux with systemd. Agent Hosts use native installation on supported operating systems.
 
 ## Key capabilities
 
@@ -214,7 +214,7 @@ Remote Access policy permits the flow
 (or no policy is configured)
 ```
 
-Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI/AI Master for the exact matrix.
+Normal lifecycle operations are designed to preserve identity and public-port reservations. Disable/enable, revoke, uninstall, and release are distinct operations with different identity/port semantics — see the Product Master and CLI Master for the exact matrix.
 
 ## Internet Access and AI Access
 
@@ -239,6 +239,8 @@ Technical capability name: **Controlled Egress**. Normal CLI/resource name: **In
 
 ### AI Access / MCP
 
+The next approved architecture is a Rust-native Universal MCP Bridge & Server with exactly four target clients: ChatGPT Web, Claude Web, Claude Code and Codex. It replaces the Python public MCP server after real-client parity and state-preserving upgrade qualification; the existing Control Plane, Agent and relay contracts remain. See the [roadmap](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). This is planned, not a current support claim.
+
 MCP Bridge is included in the v2.4.0 **target** and must be qualified before any stable release. It is not an already released stable capability. The current release blocker is real ChatGPT owner/UI OAuth/consent acceptance on a currently supported full-MCP plan/surface through the public MCP endpoint; machine-side MCP conformance alone is not sufficient.
 
 ```text
@@ -257,11 +259,13 @@ Managed Host / private target
 
 AI Access source is a verified **AI Identity**. The [AI connection and access guide](docs/AI_ACCESS_MCP.md) separates Managed Host enrollment, MCP Server Settings (`set mcp-server`), AI Identity authentication (`set ai-identity`), and firewall-style authorization (`set ai-access`). Built-in permission profiles avoid custom Object creation for ordinary rules. Authentication alone grants no access; local Server execution requires separate explicit OS-account approval. Installed release qualification is separate.
 
-## ConfigurationBundle / AI-assisted configuration
+## Configuration management
 
 Use direct CLI for one independent resource.
 
-Use ConfigurationBundle for multiple dependent resources. Human Wizard, AI one-shot CLI, and ConfigurationBundle share one Change Plan / mutation engine.
+Use ConfigurationBundle for multiple dependent resources. The guided CLI and ConfigurationBundle share one Change Plan / mutation engine.
+
+An external tool may prepare ordinary public CLI input or a ConfigurationBundle. DRLink has no separate AI configuration control plane.
 
 Atomicity is scoped to the current CLI context:
 
@@ -324,7 +328,7 @@ Start here:
 
 - [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) — authoritative documentation map and status
 - [`docs/PRODUCT_MASTER.md`](docs/PRODUCT_MASTER.md) — product-level decisions
-- [`docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md) — CLI/AI SSOT
+- [`docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md) — canonical CLI specification
 - [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) — target direct grammar
 - [`docs/Data Relay Link CLI Information Architecture.md`](docs/Data%20Relay%20Link%20CLI%20Information%20Architecture.md) — CLI UX
 - [`docs/CONFIGURATION_BUNDLE.md`](docs/CONFIGURATION_BUNDLE.md) — declarative / AI copy-paste contract
@@ -345,7 +349,6 @@ v2.4.0 does not require:
 
 ```text
 Web UI
-Docker Server deployment
 external database server
 central SaaS control plane
 HA database cluster
@@ -361,3 +364,7 @@ automatic firewall / DNS management
 **Data Relay Link is source available, not open source.**
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
+
+## Planned restricted-network Agent deployment
+
+Owner-approved roadmap: mandatory Server-mediated Agent installation, dependency downloads, update and repair in both Direct and Enterprise single-443, regardless of Internet reachability. Reuse existing Controlled Egress under a short-lived enrollment/Agent grant when external dependencies are needed; optional Agent-local customer CONNECT proxy is independent. No external direct-download fallback or new public port. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. Direct and single-443 use configured existing endpoints; no OS-wide settings. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Not yet fully implemented or qualified.

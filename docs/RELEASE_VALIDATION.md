@@ -13,14 +13,11 @@ The canonical role-based real-user execution matrix is:
 
 - docs/FULL_USER_E2E_SCENARIOS.md
 
-An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체 E2E`, `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, or equivalent wording means immediate execution of the `FULL_USER_E2E` profile in `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`. Resolve the active-worktree canonical path first and avoid broad repository search. The profile is `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL`: all mandatory User, Operator, Administrator, functional failure/recovery, real-traffic, AI-assisted parity, platform/topology, concurrency, and performance scenarios. ChatGPT is the executor and final auditor for that profile.
+An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체 E2E`, `FULL_USER_E2E 수행해`, `GitHub에서 FULL_USER_E2E 문서 찾아서 수행해`, or equivalent wording means immediate execution of the `FULL_USER_E2E` profile in `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`. Resolve the active-worktree canonical path first and avoid broad repository search. The profile is `PRODUCT_FUNCTIONAL_PERFORMANCE_OPERATIONAL`: all mandatory User, Operator, Administrator, functional failure/recovery, real-traffic, platform/topology, concurrency, and performance scenarios, plus retained AI Identity/Access, OAuth, and Native MCP scenarios where applicable. Ordinary CLI and ConfigurationBundle workflows do not require an external AI configuration adviser or mirror. ChatGPT is the executor and final auditor for that profile.
 
 Appendix A of the same file retains the v2.4 operator manual runbook. It does not replace FULL_USER_E2E and it is not a second canonical document.
 
-**Test environment:** Do not use LXC/LXD for this release's E2E (owner decision
-2026-11-02). Validate on authorized native Server/Agent hosts; isolated local
-processes and temporary ports are supporting smoke evidence only, never a
-substitute for mandatory installed-host acceptance.
+**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts and actual VMs. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
 
 A targeted subset is valid only when the requested scope is explicitly narrowed. Final release qualification still requires the exact-HEAD double Full Real E2E passes defined later in this document.
 
@@ -296,7 +293,7 @@ Do not treat legacy SSE-only behavior as the target if current clients support m
 
 For each client claimed supported, record exact product/version and transport/auth method.
 
-Target matrix:
+Existing baseline and target matrix (historical SDK PASS applies only to its recorded candidate; not a current UMCP result):
 
 ```text
 MCP_SPEC_VERSION=2026-07-28
@@ -305,12 +302,14 @@ REFERENCE_SDK=Python mcp 2.2.0 Streamable HTTP
 ChatGPT owner/UI=REQUIRED_REAL_USER_ACCEPTANCE (currently supported full-MCP plan/surface; interactive OAuth Authorization Code / consent)
 ChatGPT owner/UI current status=BLOCKED_PENDING_OWNER_UI_AUTH
 Machine-side OAuth/MCP qualification=REQUIRED_BUT_NOT_SUFFICIENT for the ChatGPT owner/UI user-auth gate
-Claude=not claimed unless separately qualified with real host/account evidence
-Cursor=not claimed unless separately qualified with real remote MCP host evidence
+Claude Web=REQUIRED_REAL_CLIENT_ACCEPTANCE for Universal MCP candidate
+Claude Code=REQUIRED_REAL_CLIENT_ACCEPTANCE for Universal MCP candidate
+Codex=REQUIRED_REAL_CLIENT_ACCEPTANCE for Universal MCP candidate
+Other clients=OUT_OF_SCOPE for Universal MCP workstream
 Official SDK E2E=PASS (HTTPS /mcp through product frontend in tests)
 ```
 
-Real ChatGPT owner/UI acceptance is retained as JSON evidence. By default the
+The Universal MCP candidate additionally requires UMCP-6/7 evidence for all four named clients, protocol and tool parity, legacy-path retirement, and state-preserving upgrade/rollback as defined in the [roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Retain one exact-candidate result per client (client/version/surface, negotiated protocol and transport, authentication flow, public endpoint, source and artifact digests, timestamps, allow/deny and lifecycle receipts, upgrade/reconnect results). Record PASS/FAIL/BLOCKED/NOT_RUN independently; a shared SDK fixture, ISOC client result or another client's PASS cannot populate a missing row. The existing ChatGPT owner/UI protected release gate remains mandatory. Real ChatGPT owner/UI acceptance is retained as JSON evidence. By default the
 qualification harness reads `e2e-reports/chatgpt-owner-acceptance.json`; an
 external evidence path may be supplied with `FRP_E2E_CHATGPT_OWNER_EVIDENCE`.
 The evidence is valid only when it binds all of the following to the candidate
@@ -446,7 +445,7 @@ process cleanup
 OS account/sudo boundary
 read-only role with exec=false
 policy change affects next invocation
-running command not implicitly killed by policy edit
+unrelated policy edit does not implicitly kill running command; tracked native Server job cancellation on effective grant/account loss is verified separately
 ```
 
 ## 20. MCP file transfer Real E2E
@@ -502,6 +501,29 @@ Use this order for v2.4 release closure. **Product-quality convergence comes bef
 6. Rerun every exhaustive contract invalidated by those fixes. Product/CLI/documentation changes require a fresh CLI Feature/Scenario reconciliation; behavior/runtime/platform changes require a fresh Full User E2E. If either exhaustive contract finds another defect, return to the applicable remediation/rerun step. **Repeat this loop until both latest complete runs have zero new and zero unresolved in-scope product defects/actionable usability findings.**
 7. Only after product-quality convergence, freeze one final candidate and run the final exact-HEAD confirmation set: CLI Feature/Scenario reconciliation on the frozen content, then Full User E2E PASS1 and PASS2 on the unchanged final HEAD.
 8. Execute A-019 and remaining release-specific qualification.
+
+A-019 additionally requires a retained native installed Agent upgrade cohort
+on Linux, Windows and macOS. Use the deployed 2.4 development artifact commit
+`c97f35eb62d75c2269a18754402a90af0ca0eb97` and the exact candidate manifest artifacts.
+The unused v2.3.0 upgrade lane is retired by the owner (2026-11-30); it is not a release prerequisite. Before starting the existing PASS1
+qualification, retain the native ledger at
+`e2e-reports/release-qualification/native-agent-upgrade.json` (or set
+`FRP_E2E_NATIVE_AGENT_UPGRADE_EVIDENCE`). Each platform records installed
+versions/source identity, artifact SHA256, distinct host identity digest,
+before/after digests of normalized identity, service bindings, reservations,
+CA trust and permissions, actual boot identity change, and retained scenario
+receipts. The validator's `NATIVE_UPGRADE_COMMON_CASES` and
+`NATIVE_UPGRADE_WINDOWS_CASES` define required scenarios. Each receipt has
+status PASS, a relative path and SHA256; keep the original sanitized command,
+runtime and traffic evidence beside the ledger. No fixture/CI substitution.
+The existing qualification runner validates the receipt bytes before the
+matrix, embeds the validated cohort and digest into both PASS summaries,
+and the release attestation checks exact candidate binding. This is an
+additional requirement within A-019, not a replacement for the existing
+current-line Server update or full user E2E gates. A validated ledger does not by itself
+authenticate the source of test observations; protected owner review remains
+required.
+
 9. Run final exact-head CI and automated regression, SBOM, artifact, provenance, governance, attestation, and protected-approval gates.
 10. Perform final release audit, then merge/tag/publish only if every required gate is green.
 
@@ -625,7 +647,7 @@ REPL vs shell hints
 backend command isolation
 ```
 
-## 22.1 ConfigurationBundle / AI-assisted configuration validation
+## 22.1 Direct CLI / ConfigurationBundle validation
 
 Qualification must exercise the actual public CLI and the same installed control-plane engine used by ordinary operators.
 
@@ -647,13 +669,12 @@ CONFIGURATION_SECURITY_IMPACT_CONFIRMATION=PASS
 CONFIGURATION_REDACTED_EXPORT=PASS
 CONFIGURATION_SECRET_EXCLUSION=PASS
 DIRECT_CLI_AND_BUNDLE_SEMANTIC_PARITY=PASS
-AI_COPY_PASTE_REAL_E2E=PASS
 CLIENT_ACTION_REQUIRED_BOUNDARY=PASS
 ```
 
 Semantic parity must compare equivalent changes made through direct CLI and ConfigurationBundle and prove they produce the same authoritative state/effective policy, impact decision, revision/audit semantics, and runtime behavior.
 
-AI copy/paste Real E2E starts from a generated stdin block, applies it through the installed public `drlink` CLI, and verifies real traffic. Direct SQLite, JSON mutation, private helper commands, or hidden compatibility grammar cannot count as PASS.
+ConfigurationBundle acceptance is a direct operator workflow through the installed public `drlink` CLI. Retained AI Identity/Access, OAuth, and Native MCP behavior is qualified in its applicable user scenarios with separate evidence; it does not add an external configuration adviser or AI mirror requirement to ordinary CLI/Bundle work. Direct SQLite, JSON mutation, private helper commands, or hidden compatibility grammar cannot count as PASS.
 
 Zero-Touch qualification:
 
@@ -717,22 +738,22 @@ Final supported upgrade claims are based on actual prior stable releases and exp
 
 ## 26. Multi-host matrix
 
-Final applicable matrix:
+Final applicable matrix (new OS compatibility rows are test targets, not product support claims; record the actual candidate result and scope):
 
 ```text
-Ubuntu 24
-Windows 10
-Rocky Linux 8
-Rocky Linux 9
+Ubuntu 22.04 / 24.04 / 26.04
+Debian 12 / 13
+Rocky Linux 8 / 9
 Amazon Linux 2023
+Windows 10
 macOS Apple Silicon
+Proxmox VE (compatibility, assigned scope)
 ```
 
 Record qualification level honestly:
 
 ```text
 code-only
-container
 system service
 real VM/physical
 field validated
@@ -842,7 +863,6 @@ MCP_INCLUDED_IN_V2_4_0=YES
 CHATGPT_OWNER_UI_USER_AUTH_STATUS=PASS|BLOCKED
 CONFIGURATION_BUNDLE=
 CONFIGURATION_DIRECT_CLI_PARITY=
-CONFIGURATION_AI_COPY_PASTE_REAL_E2E=
 ZERO_TOUCH_BOUNDED_BATCH=
 CLI_PRODUCT_SURFACE_RECONCILIATION=PASS|FAIL
 CLI_PRODUCT_SURFACE_EVIDENCE=
@@ -876,3 +896,9 @@ REAL_ARM_SYSTEMD=NOT_TESTED
 REAL_OPENSSL_1_0_2_TLS_ENROLLMENT=NOT_TESTED
 ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 ```
+
+## Planned IE/AP qualification delta
+
+After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
+
+Integrate the affected criteria into the exact-source candidate gate; keep existing full real E2E requirements and historical evidence unchanged. Pending implementation and actual qualification.

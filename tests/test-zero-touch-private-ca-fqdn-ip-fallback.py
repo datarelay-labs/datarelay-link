@@ -107,10 +107,12 @@ class PrivateCAFallbackTests(unittest.TestCase):
                     urllib.error.HTTPError(
                         INSTALLER, get_code, 'GET failure', {}, io.BytesIO(b'')),
                 ]
-                with mock.patch('urllib.request.build_opener', return_value=opener):
+                with mock.patch('ssl.create_default_context'), \
+                     mock.patch('urllib.request.build_opener', return_value=opener):
                     with self.assertRaises(SystemExit):
                         CLI.preflight_installer_url(
                             INSTALLER, strict_https=True, ca_file=self.ca)
+                self.assertEqual(opener.open.call_count, 2)
 
     def test_invalid_pinned_ca_preflight_refuses_before_network(self):
         import ssl

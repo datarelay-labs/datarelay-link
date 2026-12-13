@@ -169,7 +169,7 @@ frpctl_nav_prompt_id 'Name: '
         self.assertIn("literal destination hostname", internet_help)
 
     def test_server_root_help_discovers_remote_service_owner_guidance(self):
-        for role in ("server", "client", "both"):
+        for role in ("server", "client"):
             root_help = catalog.root_command_overview(role, detailed=True)
             self.assertEqual(root_help.count("help remote-services"), 1)
         server_help = grammar.help_text(["remote-services"], "server")
@@ -192,7 +192,7 @@ frpctl_nav_prompt_id 'Name: '
             "audit": ("system audit", "DRLink Server"),
             "info": ("system info", "Agent Host"),
         }
-        for role in ("client", "server", "both"):
+        for role in ("client", "server"):
             for resource, (command, owner) in replacements.items():
                 for tokens in (["show", resource], ["show", resource, "?"],
                                ["help", "show", resource]):
@@ -433,14 +433,14 @@ frpctl_nav_prompt_id 'Name: '
         self.assertEqual(list(self.plane.conn.iterdump()), before)
 
     def test_master_ai_disabled_scenario_preserves_fail_closed_authorization(self):
-        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text()
+        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text()
         scenario = text.split('# 89.', 1)[1].split('# 90.', 1)[0]
         self.assertIn('Effective Policy : DENY ALL', scenario)
         self.assertNotIn('ALLOW ALL', scenario)
         self.assertIn('still required', scenario)
 
     def test_master_invariants_and_first_use_distinguish_policy_planes(self):
-        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text()
+        text = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text()
         section = text.split('# 104.', 1)[1].split('# 105.', 1)[0]
         for name in ('No Policy', 'Policy Enforcement DISABLED', 'Policy Reset'):
             block = next(b for b in section.split('```text')[1:] if b.lstrip().startswith(name)).split('```', 1)[0]
@@ -462,7 +462,18 @@ frpctl_nav_prompt_id 'Name: '
             path = root / ('run/drlink/' + name + '/effective.json')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{"healthy":true,"policy_generation":3}\n')
-        before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        # SQLite's -shm file is a volatile WAL coordination map. Opening the
+        # database read-only may update it; it is not persisted product state.
+        # Keep checking the database, WAL and every other fixture file byte for
+        # byte so a doctor write or migration still fails this assertion.
+        def persistent_files():
+            return {
+                str(path.relative_to(root)): path.read_bytes()
+                for path in root.rglob('*')
+                if path.is_file() and not path.name.endswith('-shm')
+            }
+
+        before = persistent_files()
         report = doctor.Report()
         doctor.check_egress_control(report, doctor.Paths(self.tmp), {}, {})
         issues = [c for c in report.checks if c['id'] == 'EGRESS_CONFIG_INFO']
@@ -475,7 +486,7 @@ frpctl_nav_prompt_id 'Name: '
             self.assertNotIn('internet-profiles', issue['recommendation'])
         for name in ('EGRESS_UNIT', 'EGRESS_TCP_UNIT', 'EGRESS_EFFECTIVE_CONFIG', 'EGRESS_TCP_EFFECTIVE'):
             self.assertTrue(any(c['id'] == name for c in report.checks), name)
-        self.assertEqual(before, {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()})
+        self.assertEqual(before, persistent_files())
 
     def test_hidden_export_and_audit_variants_reject_every_public_surface(self):
         variants = [
@@ -1239,6 +1250,10 @@ frpctl_nav_workflow manage_host
                 source.mkdir()
                 (source / "release-manifest.json").write_text("{}")
                 (source / "VERSION").write_text("VERSION=2.4.0\n")
+                bytecode = source / "lib/__pycache__/protected.pyc"
+                bytecode.parent.mkdir(parents=True)
+                bytecode.write_bytes(b"unreadable disposable bytecode")
+                bytecode.chmod(0)
                 for name in (".git", "dist", "e2e-reports"):
                     (source / name).mkdir()
                     leaf = source / name / "excluded"
@@ -1253,13 +1268,52 @@ frpctl_nav_workflow manage_host
                                       text=True, capture_output=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual((dest / "VERSION").read_text(), "VERSION=2.4.0\n")
+                self.assertFalse((dest / "lib/__pycache__").exists())
                 for name in (".git", "dist", "e2e-reports"):
                     self.assertFalse((dest / name).exists())
+
+    def test_installers_disable_bytecode_for_privileged_python_children(self):
+        for name in ("install-server.sh", "install-client.sh"):
+            proc = subprocess.run(
+                ["env", "-u", "PYTHONDONTWRITEBYTECODE", "bash", "-c",
+                 'source "$1"; [[ "$PYTHONDONTWRITEBYTECODE" == 1 ]]',
+                 "installer-env", str(ROOT / name)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, name + ": " + proc.stderr)
+        for name in ("uninstall-server.sh", "uninstall-client.sh", "tools/frp-update"):
+            script = (ROOT / name).read_text()
+            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", script, name)
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+            prefix = script[:script.index("export PYTHONDONTWRITEBYTECODE=1")]
+            self.assertNotIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]', prefix,
+                             name + " must also export when streamed to bash")
+        update_sums = (ROOT / "scripts/update-sha256sums.sh").read_text()
+        self.assertIn('if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n  export PYTHONDONTWRITEBYTECODE=1\nfi',
+                      update_sums)
+        self.assertLess(update_sums.index("export PYTHONDONTWRITEBYTECODE=1"),
+                        update_sums.index("python3"))
+        for name in ("install-server.sh", "install-client.sh"):
+            script = (ROOT / name).read_text()
+            self.assertLess(script.index("export PYTHONDONTWRITEBYTECODE=1"), script.index("python3"),
+                            name + " must suppress bytecode before Python children")
+        for name in ("scripts/bootstrap-server-online.sh", "scripts/bootstrap-server-stream.sh"):
+            script = (ROOT / name).read_text()
+            if "python3" in script:
+                self.assertIn("PYTHONDONTWRITEBYTECODE=1", script, name)
 
     def test_remote_service_edit_keeps_disabled_default_until_review(self):
         import drlink_v24_wizard as wizard
         self.plane.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,updated_at) VALUES ('http','this-host','http',0,'2026-10-05T00:00:00Z')")
-        with patch.object(wizard, "_io"), patch.object(wizard, "_ask_text", return_value="this-host"), \
+        def answer_prompt(_io, prompt, **_kwargs):
+            if prompt.startswith("Destination"):
+                return "this-host"
+            if prompt.startswith("Public hostname"):
+                return "none"
+            raise AssertionError("unexpected wizard text prompt: %s" % prompt)
+
+        with patch.object(wizard, "_io"), patch.object(wizard, "_ask_text", side_effect=answer_prompt), \
                 patch.object(wizard, "_ask_choice", return_value="http"), \
                 patch.object(wizard, "_ask_yes_no", return_value=False) as enabled, \
                 patch.object(wizard, "_review_menu", return_value="cancel"), \
@@ -1582,7 +1636,7 @@ frpctl_nav_workflow manage_host
                 self.assertIn("Risk: %s" % risk, str(help_result.get("message") or ""))
 
     def test_canonical_docs_cover_current_server_lifecycle_commands(self):
-        master = (ROOT / "docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md").read_text(encoding="utf-8")
+        master = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text(encoding="utf-8")
         reference = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
         ai = (ROOT / "docs/AI_ACCESS_MCP.md").read_text(encoding="utf-8")
         required_server = (
@@ -1832,11 +1886,12 @@ frpctl_nav_workflow manage_host
             "sudo -n drlink system version",
             "conditional_y_n",
             "Do **not** invent a universal TTY-only rule",
-            "**In `FCS_FULL` only**, independent Direct and AI-assisted User roles",
+            "Retained AI/MCP evidence is required for Permission Objects, AI Identity/Access, MCP TLS/OAuth, and FCS-003/007/008",
+            "NOT_APPLICABLE_WITH_REASON",
+            "RETAINED_AI_MCP_FEATURE_COVERAGE",
             "PRIMARY_PERSONA_EXECUTOR=OWNER_SELECTED_RUNTIME",
             "FCS_CLI_ONLY",
             "FCS-007/008 `EXCLUDED_AI_MCP`",
-            "docs/CODEX_DUAL_ROLE_TEST_PROTOCOL.md",
             "<!-- CLI_FEATURE_SCENARIO_FINAL_START -->",
             "<!-- CLI_FEATURE_SCENARIO_FINAL_END -->",
         ):

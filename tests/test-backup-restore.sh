@@ -108,8 +108,8 @@ with tempfile.TemporaryDirectory() as name:
     if operation.name == "checksum":
         target = root / "payload/etc/frp/server_token"
         target.write_text("tampered-secret\n")
-    elif operation.name == "missing":
-        rel = "etc/frp/server_token"
+    elif operation.name in ("missing", "no_external"):
+        rel = "etc/frp/server_token" if operation.name == "missing" else "etc/drlink/frontend-external-vhosts.json"
         (root / "payload" / rel).unlink()
         manifest["files"] = [item for item in manifest["files"] if item["path"] != rel]
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -126,10 +126,21 @@ PY
 }
 
 seed_state "$TREE" original
+# A configured but inactive MCP TLS hostname is still reserved by the candidate.
+python3 - "$TREE" <<'PYMCP'
+import json, sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(str(Path(sys.argv[1])/'var/lib/drlink/drlink.db')) as conn:
+    conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)",
+                 ("mcp_tls", json.dumps({"hostname":"mcp-backup.example.com","mode":"PRIVATE_CA"})))
+PYMCP
 mkdir -p "$OUTDIR"
 chmod 755 "$OUTDIR"
 export FRP_DEPLOY_TEST_ROOT="$TREE"
 
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
+chmod 600 "$TREE/etc/drlink/frontend-external-vhosts.json"
+EXT_BACKUP_HASH="$(sha256sum "$TREE/etc/drlink/frontend-external-vhosts.json" | awk '{print $1}')"
 BACKUP_STDOUT="$WORKDIR/backup.stdout"
 python3 "$ROOT/tools/frp-backup" "$BACKUP" >"$BACKUP_STDOUT" \
   || fail "backup creation"
@@ -171,6 +182,7 @@ grep -q 'missing required file' "$WORKDIR/missing.stderr" || fail "missing-file 
 pass "RESTORE_MISSING_FILE_REJECTED"
 
 seed_state "$TREE" mutated
+printf '%s\n' '{"schema_version":1,"vhosts":[{"hostname":"changed.example.test","certificate":"/etc/cert.pem","private_key":"/etc/key.pem","backend_port":18544}]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
 printf 'stale\n' >"$TREE/etc/drlink/frontend.conf"
 RESTORE_STDOUT="$WORKDIR/restore.stdout"
 python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" \
@@ -212,8 +224,46 @@ if grep -qE 'token-original-super-secret|private note|original-enrollment' "$RES
 fi
 find "$TREE/var/lib/drlink/backups" -name 'pre-restore-*.tar.gz' -type f \
   | grep -q . || fail "pre-restore snapshot missing"
+[[ "$(sha256sum "$TREE/etc/drlink/frontend-external-vhosts.json" | awk '{print $1}')" == "$EXT_BACKUP_HASH" ]] || fail "external frontend intent restore"
+[[ "$(mode_of "$TREE/etc/drlink/frontend-external-vhosts.json")" == "0o600" ]] || fail "external frontend intent permissions"
 pass "RESTORE_EXACT_STATE_PERMISSIONS_NO_SECRET_LEAK"
 pass "AUDIT_INCLUDED_IN_BACKUP_RESTORE"
+
+# An older archive preserves local extension intent, but must check it against
+# the restored authorities before replacing any live files.
+OLD_EXT="$WORKDIR/no-external.tar.gz"
+archive_variant "$BACKUP" "$OLD_EXT" no_external
+EXT_CONFLICT="$WORKDIR/external-conflict-tree"
+seed_state "$EXT_CONFLICT" conflict
+chmod go-w "$EXT_CONFLICT" "$EXT_CONFLICT/etc" "$EXT_CONFLICT/etc/drlink"
+python3 - "$EXT_CONFLICT" <<'PYEXT'
+import json, sys
+from pathlib import Path
+base=Path(sys.argv[1])
+cfg=base/'etc/drlink/config.json'
+data=json.loads(cfg.read_text()); data['public_hostname']='local.example.test'; cfg.write_text(json.dumps(data))
+manifest=base/'etc/drlink/frontend-external-vhosts.json'
+manifest.write_text(json.dumps({'schema_version':1,'vhosts':[{'hostname':'frp-backup.example.com','certificate':'/etc/external/cert.pem','private_key':'/etc/external/key.pem','backend_port':18544}]}))
+manifest.chmod(0o600)
+PYEXT
+for collision in frp-backup.example.com mcp-backup.example.com; do
+python3 - "$EXT_CONFLICT/etc/drlink/frontend-external-vhosts.json" "$collision" <<'PYEXT2'
+import json, sys
+from pathlib import Path
+p=Path(sys.argv[1]); data=json.loads(p.read_text()); data['vhosts'][0]['hostname']=sys.argv[2]; p.write_text(json.dumps(data))
+PYEXT2
+EXT_BEFORE="$(sha256sum "$EXT_CONFLICT/etc/drlink/config.json" "$EXT_CONFLICT/etc/drlink/frontend-external-vhosts.json")"
+for operation in validate restore; do
+  args=()
+  [[ "$operation" != validate ]] || args+=(--validate)
+  if FRP_DEPLOY_TEST_ROOT="$EXT_CONFLICT" python3 "$ROOT/tools/frp-restore" "${args[@]}" "$OLD_EXT" >"$WORKDIR/ext-conflict.out" 2>&1; then
+    fail "accepted preserved external hostname collision ($operation)"
+  fi
+  grep -q 'external vhost hostname' "$WORKDIR/ext-conflict.out" || fail "external restore conflict diagnostic"
+  [[ "$(sha256sum "$EXT_CONFLICT/etc/drlink/config.json" "$EXT_CONFLICT/etc/drlink/frontend-external-vhosts.json")" == "$EXT_BEFORE" ]] || fail "restore conflict changed intent"
+done
+done
+pass "RESTORE_PRESERVED_EXTERNAL_INTENT_CONFLICT_REJECTED"
 
 # Cross-version restore must fail closed.
 CROSS="$WORKDIR/cross-tree"
@@ -362,7 +412,7 @@ grep -q 'previous state was restored' "$WORKDIR/health.stderr" || fail "health r
 pass "RESTORE_HEALTH_GATE"
 pass "RESTORE_HEALTH_FAILURE_ROLLBACK"
 
-# Dual-role client readiness failure must fail closed and restore the client role.
+# A combined Server/Agent host is refused before restore mutation.
 DUAL="$WORKDIR/dual-tree"
 seed_state "$DUAL" dual
 mkdir -p "$DUAL/etc/systemd/system"
@@ -374,26 +424,16 @@ seed_state "$DUAL" dual-mutated
 mkdir -p "$DUAL/etc/systemd/system"
 echo '[Unit]' >"$DUAL/etc/systemd/system/drlink-client.service"
 printf '{"mid":"machine-dual","hostname":"dual-host"}\n' >"$DUAL/etc/frp/client-state.json"
-if FRP_RESTORE_HOOK_CLIENT_READY_FAIL=1 \
-  python3 "$ROOT/tools/frp-restore" "$WORKDIR/dual.tar.gz" \
+if python3 "$ROOT/tools/frp-restore" "$WORKDIR/dual.tar.gz" \
   >"$WORKDIR/dual.stdout" 2>"$WORKDIR/dual.stderr"; then
-  fail "dual-role client readiness failure should fail restore"
+  fail "conflicting host role should refuse restore"
 fi
-grep -q 'previous state was restored' "$WORKDIR/dual.stderr" || fail "dual-role rollback message"
-grep -q 'token-dual-mutated-super-secret' "$DUAL/etc/frp/server_token" || fail "dual-role token not rolled back"
-[[ -f "$DUAL/etc/systemd/system/drlink-client.service" ]] || fail "dual-role client unit missing after rollback"
-[[ -f "$DUAL/etc/frp/client-state.json" ]] || fail "dual-role client-state missing after rollback"
-pass "DUAL_ROLE_RESTORE_CLIENT_READY_FAIL_ROLLBACK"
-
-if FRP_RESTORE_HOOK_CLIENT_RESTART_FAIL=1 \
-  python3 "$ROOT/tools/frp-restore" "$WORKDIR/dual.tar.gz" \
-  >"$WORKDIR/dual-restart.stdout" 2>"$WORKDIR/dual-restart.stderr"; then
-  fail "dual-role client restart failure should fail restore"
-fi
-grep -q 'previous state was restored' "$WORKDIR/dual-restart.stderr" \
-  || fail "dual-role restart rollback message"
-[[ -f "$DUAL/etc/systemd/system/drlink-client.service" ]] || fail "client unit missing after restart-fail rollback"
-pass "DUAL_ROLE_RESTORE_CLIENT_RESTART_FAIL_ROLLBACK"
+grep -q 'Server and Agent identities conflict' "$WORKDIR/dual.stderr" || fail "conflict refusal reason"
+grep -q 'token-dual-mutated-super-secret' "$DUAL/etc/frp/server_token" || fail "conflict refusal mutated server token"
+[[ -f "$DUAL/etc/systemd/system/drlink-client.service" ]] || fail "conflict refusal removed Agent unit"
+[[ -f "$DUAL/etc/frp/client-state.json" ]] || fail "conflict refusal removed Agent state"
+[[ ! -e "$DUAL/var/lib/drlink/restore-transaction.json" ]] || fail "conflict refusal wrote restore transaction"
+pass "RESTORE_CONFLICT_REFUSED_WITHOUT_MUTATION"
 
 export FRP_DEPLOY_TEST_ROOT="$HEALTH"
 if FRP_RESTORE_HOOK_HEALTH_FAIL=1 FRP_RESTORE_HOOK_ROLLBACK_HEALTH_FAIL=1 \

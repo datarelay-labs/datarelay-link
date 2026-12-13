@@ -28,7 +28,7 @@ if git grep -nF '221.139.249.110' -- ':!scripts/secret-scan.sh' >/dev/null; then
   fail "forbidden production public IP 221.139.249.110 is tracked"
 fi
 if git grep -nF '10.39.163.128' -- ':!scripts/secret-scan.sh' >/dev/null; then
-  fail "forbidden LXD runtime address 10.39.163.128 is tracked"
+  fail "forbidden retired test address 10.39.163.128 is tracked"
 fi
 if git grep -nF 'RickLee-kr/frp-auto-deploy' -- ':!scripts/secret-scan.sh' >/dev/null; then
   fail "stale repository URL RickLee-kr/frp-auto-deploy is tracked"

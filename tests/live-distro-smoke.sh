@@ -63,8 +63,6 @@ fi
 
 if have systemd-detect-virt; then
   echo "VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)"
-elif [[ -f /.dockerenv ]]; then
-  echo "VIRT=docker"
 else
   echo "VIRT=unknown"
 fi

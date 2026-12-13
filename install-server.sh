@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -45,8 +46,16 @@ for f in \
   "$BASE_DIR/lib/frp_cli_final_commands.json" \
   "$BASE_DIR/lib/drlink_control_db.py" \
   "$BASE_DIR/lib/drlink_control_plane.py" \
+  "$BASE_DIR/lib/drlink_transitions.py" \
+  "$BASE_DIR/lib/drlink_references.py" \
+  "$BASE_DIR/lib/drlink_rule_expiry.py" \
+  "$BASE_DIR/lib/drlink_expiry_relay.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
+  "$BASE_DIR/lib/drlink_service_diagnosis.py" \
   "$BASE_DIR/lib/drlink_mgmt_sync.py" \
+  "$BASE_DIR/lib/drlink_agent_proxy.py" \
+  "$BASE_DIR/lib/drlink_install_transport.py" \
+  "$BASE_DIR/lib/drlink_install_grant.py" \
   "$BASE_DIR/lib/drlink_runtime_policy.py" \
   "$BASE_DIR/lib/drlink_ai_agent.py" \
   "$BASE_DIR/lib/drlink_mcp_runtime.py" \
@@ -55,7 +64,6 @@ for f in \
   "$BASE_DIR/lib/drlink_mcp_full_control.py" \
   "$BASE_DIR/lib/drlink_mcp_tls.py" \
   "$BASE_DIR/lib/drlink_mcp_tls_renew.py" \
-  "$BASE_DIR/server/drlink-mcp-bridge.py" \
   "$BASE_DIR/server/drlink-mcp-bridge.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
@@ -338,6 +346,55 @@ frp_nginx_bin() {
   command -v nginx 2>/dev/null || true
 }
 
+frp_nginx_stream_module_path() {
+  local candidate
+  for candidate in "${DRLINK_NGINX_STREAM_MODULE:-}" \
+    /usr/lib/nginx/modules/ngx_stream_module.so \
+    /usr/lib64/nginx/modules/ngx_stream_module.so \
+    /usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    printf '%s' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+frp_ensure_nginx_stream_module() {
+  local module
+  if ! python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    cfg = {}
+raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True else 1)
+PY
+  then
+    return 0
+  fi
+  module="$(frp_nginx_stream_module_path || true)"
+  [[ -n "$module" ]] && return 0
+  if frp_server_test_mode; then
+    return 0
+  fi
+  if [[ -z "${PACKAGE_MANAGER:-}" ]]; then
+    frp_detect_package_manager
+  fi
+  case "${PACKAGE_MANAGER:-}" in
+    apt) install_dependencies_apt libnginx-mod-stream ;;
+    dnf) install_dependencies_dnf nginx-mod-stream ;;
+    yum) install_dependencies_yum nginx-mod-stream ;;
+    *)
+      echo "ERROR: nginx stream module is required for shared-443 Remote Service hostnames" >&2
+      return 1
+      ;;
+  esac
+  if ! frp_nginx_stream_module_path >/dev/null; then
+    echo "ERROR: nginx stream module package installed without a compatible module" >&2
+    return 1
+  fi
+}
+
 frp_nginx_ownership_path() {
   frp_server_fs /var/lib/drlink/nginx-ownership
 }
@@ -556,6 +613,7 @@ frp_ensure_nginx() {
   bin="$(frp_nginx_bin)"
   if [[ -n "$bin" && -x "$bin" ]]; then
     FRP_NGINX_BIN="$bin"
+    frp_ensure_nginx_stream_module
     return 0
   fi
   if frp_server_test_mode; then
@@ -586,6 +644,7 @@ frp_ensure_nginx() {
     return 1
   fi
   FRP_NGINX_BIN="$bin"
+  frp_ensure_nginx_stream_module
 }
 
 frp_valid_public_host() {
@@ -1585,6 +1644,30 @@ EOF2
   fi
 }
 
+# Read-only check of the active MCP TLS intent against proposed Agent roles.
+# The same SNI cannot present distinct public and private CA leaves by HTTP path.
+frp_server_check_endpoint_tls_roles() {
+  [[ "$FRP_DEPLOYMENT_MODE" == single443 ]] || return 0
+  local root
+  root="$(frp_server_fs /)"
+  [[ -f "$root/var/lib/drlink/tls/mcp/active/meta.json" ]] || return 0
+  python3 - "$BASE_DIR/lib" "$root" "$FRP_ALLOCATOR_PUBLIC_URL" "$FRP_PUBLIC_HOST" "$FRP_CONTROL_PUBLIC_PORT" <<'PYROLES'
+import sys
+sys.path.insert(0, sys.argv[1])
+from drlink_mcp_tls import frontend_tls_material
+from frp_frontend import validate_pinned_endpoint_roles
+material = frontend_tls_material(sys.argv[2])
+try:
+    validate_pinned_endpoint_roles(
+        allocator_url=sys.argv[3], control_host=sys.argv[4],
+        frontend_port=int(sys.argv[5]), mcp_hostname=material.get("hostname"),
+        mcp_mode=material.get("mode"))
+except ValueError as exc:
+    print("ERROR: " + str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PYROLES
+}
+
 write_frontend_config() {
   local dest="$1" pki run_dir log_dir temp_root
   local mcp_host="" mcp_cert="" mcp_key="" acme_root=""
@@ -1636,6 +1719,8 @@ PY
     --pid-path "${run_dir}/frontend/nginx.pid" \
     --error-log stderr \
     --temp-root "$temp_root" \
+    --external-root "$(frp_server_fs /)" \
+    --service-routes-root "$(frp_server_fs /)" \
     ${mcp_host:+--mcp-tls-hostname "$mcp_host"} \
     ${mcp_cert:+--mcp-tls-cert "$mcp_cert"} \
     ${mcp_key:+--mcp-tls-key "$mcp_key"} \
@@ -1712,13 +1797,15 @@ frp_server_restore_frps_backup() {
 }
 
 frp_server_lock_path() {
-  frp_server_fs /var/lib/drlink/server-lifecycle.lock
+  frp_host_role_lock_path
 }
 
 frp_acquire_server_lock() {
   local lock pid
   # Fixture installs run sequentially in one shell; skip host flock there.
-  if frp_server_test_mode; then
+  # A test that supplies an explicit temporary shared-role lock exercises the
+  # same cross-process exclusion as a native install without touching /run.
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
@@ -1737,12 +1824,13 @@ frp_acquire_server_lock() {
     chmod 600 "$lock" 2>/dev/null || true
     return 0
   fi
-  # Stale mkdir lock from a dead PID must not block forever.
+  # A PID check followed by recursive deletion is racy: another lifecycle
+  # process can replace the directory between the check and removal. Fail
+  # closed and require operator review of any existing portable lock.
   if [[ -d "${lock}.dir" ]]; then
     pid="$(cat "${lock}.dir/pid" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-      rm -rf "${lock}.dir"
-    fi
+    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+    return 1
   fi
   if ! mkdir "${lock}.dir" 2>/dev/null; then
     echo "ERROR: another server install or lifecycle operation is already running." >&2
@@ -1754,7 +1842,7 @@ frp_acquire_server_lock() {
 
 frp_release_server_lock() {
   local lock
-  if frp_server_test_mode; then
+  if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
   lock="$(frp_server_lock_path)"
@@ -1764,7 +1852,13 @@ frp_release_server_lock() {
     unset FRP_SERVER_LOCK_FD
     rm -f "${lock}.pid"
   fi
-  rm -rf "${lock}.dir"
+  if [[ -d "${lock}.dir" ]]; then
+    local dir_owner
+    dir_owner="$(cat "${lock}.dir/pid" 2>/dev/null || true)"
+    if [[ "$dir_owner" == "$$" ]]; then
+      rm -rf "${lock}.dir"
+    fi
+  fi
 }
 
 frp_server_lock_return_trap() {
@@ -2507,8 +2601,15 @@ frp_server_main() {
     echo "ERROR: run with sudo" >&2
     return 1
   fi
-  # Identity migration for upgrades from pre-rename legacy product installs.
-  frp_migrate_legacy_product_paths || return 1
+  # Enforce the host's single product role before locking or any installer
+  # state change. Recheck under the shared role lock to close the race with an
+  # Agent installer that may complete between this read and lock acquisition.
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
+  frp_txn_validate_role server || return 1
+  frp_txn_require_no_engine_recovery server || return 1
 
   # Server install/reinstall owns the server transaction marker only.
   FRP_TXN_ROLE=server
@@ -2517,6 +2618,13 @@ frp_server_main() {
     return 1
   fi
   trap 'frp_server_lock_return_trap' RETURN
+
+  if ! frp_require_single_host_role server; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
+  # Identity migration for upgrades from pre-rename legacy product installs.
+  frp_migrate_legacy_product_paths || return 1
 
   frp_server_prepare_host
 
@@ -2529,6 +2637,10 @@ frp_server_main() {
 
   load_existing_server_config
   resolve_server_settings
+  if ! frp_server_check_endpoint_tls_roles; then
+    frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
+    return 1
+  fi
 
   if frp_mode_is_single443; then
     if ! frp_nginx_preflight; then
@@ -2597,6 +2709,7 @@ frp_server_main() {
   local hash_unit_tcp_egress_before hash_tcp_egress_before hash_egress_runtime_before
   local hash_frontend_conf_before hash_unit_frontend_before
   local hash_alloc_helpers_before=() alloc_helper_rel
+  local policy_module_rel hash_policy_modules_before=()
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2610,6 +2723,13 @@ frp_server_main() {
   hash_unit_tcp_egress_before="$(frp_file_sha256 "$unit_tcp_egress")"
   hash_tcp_egress_before="$(frp_file_sha256 "${lib_dir}/drlink-tcp-egress.py")"
   hash_egress_runtime_before="$(frp_file_sha256 "${lib_dir}/frp_egress_runtime.py")"
+  # Policy modules imported by the access plugin and both egress gateways. A
+  # running service keeps the code it loaded at start, so a change here must
+  # restart them or an upgraded policy rule would not be enforced.
+
+  for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+    hash_policy_modules_before+=("$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")")
+  done
   # Any Python module imported by the allocator must be listed in FRP_ALLOCATOR_RUNTIME_HELPERS.
   for alloc_helper_rel in frp-port-allocator.py "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     hash_alloc_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${alloc_helper_rel}")")
@@ -2625,7 +2745,7 @@ frp_server_main() {
   frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT"
 
   frp_server_begin_tmp
-  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}"
+  frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
     frp_server_rollback_snapshot
@@ -2756,6 +2876,33 @@ PY
     return 1
   fi
 
+  # The control plane was just created (fresh install) or advanced. The Egress
+  # gateway runs as drlink-egress and reads drlink.db plus the Internet Access
+  # projection, but the files above are created root-only. Re-grant the same
+  # least-privilege read access the update path applies (named-user ACL or
+  # root:drlink-egress 0640); otherwise the gateway cannot open the DB and the
+  # effective Internet Access policy is reported unhealthy.
+  if [[ -f "$BASE_DIR/lib/frp_egress_control.py" ]]; then
+    if ! python3 - "$BASE_DIR/lib/frp_egress_control.py" "$var_lib/drlink.db" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = Path(sys.argv[2])
+mod.reapply_egress_runtime_permissions(
+    control_db_path=db if db.is_file() else None,
+    parents=True,
+)
+print("CONTROL_DB_PERMS_OK")
+PY
+    then
+      frp_server_fail_after_mutation FILE_COMMIT_FAILED "failed to grant drlink-egress read access to drlink.db"
+      return 1
+    fi
+  fi
+
   # Ensure Controlled Egress listen keys exist on upgrades without reintroducing
   # obsolete egress-control.json authority paths.
   if [[ -f "$(frp_server_fs /etc/drlink/config.json)" ]]; then
@@ -2834,7 +2981,15 @@ PY
     "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
     "$(frp_server_fs /etc/systemd/system/drlink-mcp-tls-renew.timer)"
   if frp_mode_is_single443; then
-    write_frontend_config "$frontend_conf"
+    local frontend_candidate
+    frontend_candidate="$(mktemp)"
+    if ! write_frontend_config "$frontend_candidate" || ! frp_frontend_validate_config "$frontend_candidate" ||
+        ! frp_atomic_install "$frontend_candidate" "$frontend_conf" 0600; then
+      rm -f "$frontend_candidate"
+      frp_server_fail_after_mutation STAGING_FAILED "frontend configuration invalid; previous frontend preserved."
+      return 1
+    fi
+    rm -f "$frontend_candidate"
     write_frontend_unit "$unit_frontend"
   else
     rm -f "$unit_frontend" "$frontend_conf"
@@ -2899,6 +3054,15 @@ PY
       need_egress_restart=1
       need_tcp_egress_restart=1
     fi
+    local _policy_idx=0
+    for policy_module_rel in "${FRP_POLICY_RUNTIME_MODULES[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${policy_module_rel}")" != "${hash_policy_modules_before[_policy_idx]}" ]]; then
+        need_access_restart=1
+        need_egress_restart=1
+        need_tcp_egress_restart=1
+      fi
+      _policy_idx=$((_policy_idx + 1))
+    done
     if [[ "${PKI_ACTION:-}" == "reissued-server" || "${PKI_ACTION:-}" == "generated" ]]; then
       need_alloc_restart=1
       if frp_mode_is_single443; then

@@ -1,6 +1,14 @@
-# MCP Bridge dispatch and concurrency — design proposal (AUD-21)
+# Historical Python MCP Bridge dispatch proposal (AUD-21)
 
-> **Status: proposal, non-normative.** Steps 1 and 2 (incl. 2e) are implemented on draft/merged PRs
+> **Retired:** this proposal describes the former Python public listener and its
+> worker configuration. The public MCP endpoint is now the Rust Native MCP
+> server; do not apply the Python listener, `serve(workers=...)`, or service
+> environment instructions below. Current transport and OAuth contract lives
+> in `SERVER_NATIVE_MCP.md`.
+
+> **Status: historical AUD-21 design and measured evidence, non-normative.** The old Python worker design is not the future Server architecture. For new work use [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30); remove superseded public Server dispatch/fallback only after verified parity. Historical statements below describe the evidence date, not live deployment status.
+>
+> **Original proposal status:** Steps 1 and 2 (incl. 2e) are implemented on draft/merged PRs
 > (see section 5); steps 3 and 4 are not. Nothing is deployed. Each further step needs
 > owner approval. It does not override `PRODUCT_MASTER.md`,
 > `SECURITY.md` or `AI_ACCESS_MCP.md`.
@@ -100,10 +108,10 @@ audit write 0.73 ms, one result poll 0.02 ms, about 2 ms in total.
 - **D6 Metrics.** Record `queue_ms`, `run_ms` and `total_ms` per job; keep the
   correlation id from PR #240.
   **Implemented (5e)** as additive `ai_jobs` columns, with the job's `correlation_id`.
-- **D7 Several Bridge worker processes (implemented, default 1; measured in 5c).**
-  `drlink_mcp_bridge.serve(workers=K)` (CLI `--workers K`, environment `DRLINK_MCP_WORKERS`,
-  K <= 32) forks K Bridge workers and one full-control process from a small supervisor; K = 1 is
-  the previous single process and is the rollback. Each worker is today's `MCPBridge` with its
+- **D7 Several Bridge worker processes (historical Python design; retired).**
+  The former Python listener forked multiple Bridge workers and one full-control process from a
+  small supervisor. That listener and selector are retired; this description is historical only.
+  Each worker was an `MCPBridge` with its
   own `ThreadingHTTPServer` on the same port (`SO_REUSEPORT`) and the same SQLite file, warmed
   (pool, imports, one evaluation) before it binds. Authorization is unchanged: every worker
   evaluates every call against the current database, so a revocation is effective on the next
@@ -136,8 +144,9 @@ audit write 0.73 ms, one result poll 0.02 ms, about 2 ms in total.
   - *Database.* WAL with `busy_timeout` 5 s stays. About 120 writes per second (section 4) is a
     tenth of one writer's capacity. The one `database is locked` seen earlier in this work is still
     not analysed; 5c reports the K-worker bursts it was tried against.
-  - *Operation.* `server/drlink-mcp-bridge.service` is unchanged (one process). To enable, add
-    `Environment=DRLINK_MCP_WORKERS=6` (or `--workers 6`) and restart; to roll back, remove it.
+  - *Operation.* The retired Python listener's worker configuration is not a
+    supported service setting. Rust server process configuration is owned by
+    the native service definition.
 
 ## 4. Why SQLite and threads are enough at this scale
 
@@ -235,7 +244,7 @@ used by the evaluation and still evaluate every call against the current revisio
 consumption and principal state stay per call); run the AI-jobs schema check once per database
 file instead of on every new connection; and, if that is not enough, serve the Bridge from several
 processes. The production topology (separate Bridge, allocator and Agent processes) is still not
-measured. `tests/test-mcp-bridge-scale-target.py` stays unregistered in the suites (allowlisted)
+measured. the former Python MCP scale harness was standalone and is now retired
 and reports this one failure; it also has the 30-hosts case.
 
 Known risk: if an Agent exits while it holds a claim, the Server can claim a job and answer a
@@ -275,7 +284,7 @@ micro-optimization.
 
 Setup unless stated: loopback, disposable temp root, 100 real `AgentLoop` workers with held claims,
 a shared 10-core machine (other jobs ran at the same time, load average 2.5-9), 30 simultaneous
-`exec` calls over 30 hosts, 3 rounds (90 calls). `tests/test-mcp-bridge-scale-target.py` has modes
+`exec` calls over 30 hosts, 3 rounds (90 calls). the former Python MCP scale harness had modes
 `SCALE_AGENT_PROCS=N` (Agents in N child processes), `SCALE_SERVER_PROCS=M` (Agent-facing endpoints
 in M extra processes), `SCALE_BRIDGE_PROCS=K` (K Bridge worker processes on one `SO_REUSEPORT` port,
 prototype only) and `SCALE_CALLS=C` (simultaneous calls); every run prints one `SCALE_METRICS`
@@ -344,7 +353,7 @@ hosts with fewer cores (the table needs about one free core per worker).
 ## 5c. D7 results (product code, measured 2026-10-30)
 
 Same harness and machine as 5b, but the K workers are the product code
-(`SCALE_BRIDGE_PROCS=K` runs `drlink_mcp_bridge.serve(workers=K)` in a child process); callers in the
+(`SCALE_BRIDGE_PROCS=K` ran the retired Python listener in child processes); callers in the
 test process, Agents in 5 other processes, client opener warmed, 30 calls over 30 hosts, 3 rounds. Two
 runs each; the machine carried other jobs (load average 2.4-6.6).
 
@@ -372,7 +381,7 @@ undecided, so the service units and the default worker count (1) stay as they ar
 performance only (no D4/D5/D6). Authorization, audit and rate-limit semantics and the SQLite
 durability settings (`synchronous`) were not touched.
 
-**Setup.** `tests/test-mcp-bridge-scale-target.py` with `SCALE_BRIDGE_CPUS=0-3` (the K Bridge workers
+**Historical setup.** The retired Python MCP scale harness used `SCALE_BRIDGE_CPUS=0-3` (the K Bridge workers
 and the full-control process share 4 cores), `SCALE_LOAD_CPUS=4-9` (callers and the 100 real
 Agents in 5 processes on the other cores of the 10-core development server), `SCALE_BRIDGE_PROCS=K`,
 `SCALE_CALLS=30`, `SCALE_ROUNDS=3`, client opener warmed. One run is 30 simultaneous `exec` calls
@@ -455,7 +464,7 @@ plane and of the v24 lock state outlive a request, which needs its own review), 
 `DbChangeWatcher._dispatch_topics`, a stat-validated cache for `canonical_resource` /
 `mcp_public_url` (revocation and permission changes do not depend on it; only the public URL
 setting does), removing the duplicate `get_principal` / `_ai_ref_names_by_id` / `get_ai_job`
-round trips, and `DRLINK_MCP_WORKERS=auto`. Their perf shares (2-5 % each) are small next to the
+round trips, and the former Python automatic worker selector. Their perf shares (2-5 % each) are small next to the
 imbalance below.
 
 ### The remaining bottleneck: uneven spread of connections over the workers
@@ -599,18 +608,17 @@ was not deployed and no production measurement was taken.
 
 ## 6. Verification
 
-- `tests/test-mcp-bridge-concurrent-calls.py` (PR #240): 48 simultaneous calls, RED
-  today, GREEN after step 1.
-- `tests/test-mcp-agent-dispatch-latency.py`: idle pickup, median 1,675 ms today,
-  GREEN after step 2.
-- `tests/test-mcp-bridge-scale-target.py`: 100 Agents; idle claims <= 10 per second
+- Retired Python public-transport characterization suites were removed with the
+  Rust Native MCP replacement. Current HTTP/OAuth, AI Access and held Agent
+  claim regressions run through `tests/test-umcp-rust-server.py`.
+- Retired Python scale-harness result: 100 Agents; idle claims <= 10 per second
   and 30 simultaneous calls with 0 failures and p95 <= 500 ms; RED today.
 - New tests per step: the watcher wakes on a commit made by another process; a held
   claim on the management API returns as soon as another connection enqueues; a held claim
   does not consume a request slot; a lost completion signal falls back to a database
   read; audit write failure after execution returns the result with `audit_status: failed`;
   intent write failure rejects without enqueue; `busy` at a budget limit.
-- The 12 existing MCP and OAuth test files and the derived-artifact closure check stay GREEN.
+- The Rust Native MCP contract and derived-artifact closure checks are the current gates.
 - Each RED test is registered in `run-fast-pr.sh` and `run-all.sh` when its fix lands.
 - D4 and D6: `tests/test-mcp-bridge-intent-audit.py` (5) and `tests/test-mcp-bridge-job-metrics.py`
   (3), sharing `tests/mcp_dispatch_fixture.py` (real Bridge, real enqueue/claim/complete through a
@@ -650,17 +658,13 @@ was not deployed and no production measurement was taken.
 3. Agree to revisit the database only above about 500 sustained writes per second?
 4. The 30-simultaneous-call p95 (<= 500 ms) is not met after step 2. Allow parallel job execution
    (or larger claim batches) on the Agent, or relax the target for 30 calls to a single host?
-5. *Answered (2026-10-30).* The owner asked for every software improvement; D7 is implemented as a
-   draft PR with `DRLINK_MCP_WORKERS` defaulting to 1.
+5. *Superseded.* The Python multi-process listener and its worker selector were
+   removed when the public transport moved to Rust.
 6. *Answered (2026-10-31).* D5 call budget: implemented as defined in 5e (JSON-RPC `-32001 busy` with
    a retry hint, decided after authorization and before the intent row, no audit row for a refusal,
    per Bridge worker, endpoint dispatch only). The default stays 64 per worker.
 6. *Answered.* Server-local full control runs in one process behind a private Unix socket (the
    recommended option).
 7. *Answered.* Rate limits are shared in SQLite; dividing by K was measured to be unsafe.
-8. *Open.* How many cores does the production Server have, and which `DRLINK_MCP_WORKERS` should the
-   service unit set? Recommendation (2026-10-31, from the 4-core measurement in 5d, 30 simultaneous
-   calls): 6 workers (median p95 383 ms, all runs below 500 ms) rather than 4 (median p95 431 ms), if
-   the Server has about one free core per worker; each worker uses 138-213 MB PSS. Neither reached the
-   350 ms goal. The code default stays 1, the unit stays at one process and nothing is deployed until
-   the owner decides.
+8. *Superseded.* The old Python listener worker-count recommendation does not
+   apply to the Rust Native MCP server.

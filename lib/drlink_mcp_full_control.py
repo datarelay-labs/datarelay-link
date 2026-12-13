@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import pwd
@@ -32,7 +33,9 @@ from typing import Any
 LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
-from drlink_ai_agent import execute_local
+from drlink_ai_agent import LocalFileNotFound, execute_local
+
+_LOG = logging.getLogger(__name__)
 from drlink_control_plane import path_allowed
 from drlink_mcp_runtime import (
     capture_process,
@@ -53,6 +56,10 @@ FILE_ACTIONS = frozenset({"read_file", "write_file", "delete_file", "upload_file
 
 class FullControlDenied(Exception):
     pass
+
+
+class FullControlFileNotFound(Exception):
+    """An authorized file operation reached an absent regular-file operand."""
 
 
 def _integer(value: Any, default: int, maximum: int) -> int:
@@ -353,8 +360,8 @@ class Output:
     def __del__(self):
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("native MCP output finalizer failed (%s)", type(exc).__name__)
 
 
 @dataclass
@@ -778,6 +785,9 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
         response = json.loads(raw)
     except (ValueError, UnicodeError):
         raise FullControlDenied("Invalid Native worker response") from None
+    if (isinstance(response, dict) and response.get("status") == "not_found"
+            and action in ("read_file", "download_file", "delete_file")):
+        raise FullControlFileNotFound("File does not exist")
     if not isinstance(response, dict) or response.get("status") != "ok":
         raise FullControlDenied("Native file operation denied by account or path policy")
     return response["payload"]
@@ -796,6 +806,9 @@ def main() -> int:
         payload = execute_local(request["capability"], request["arguments"],
                                 patterns=request["patterns"], timeout=30)
         response = {"status": "ok", "payload": payload}
+    except LocalFileNotFound:
+        # This typed exception is raised only after worker-side path validation.
+        response = {"status": "not_found"}
     except Exception as exc:
         response = {"status": "denied", "error_class": type(exc).__name__}
     sys.stdout.write(json.dumps(response))

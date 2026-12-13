@@ -53,6 +53,10 @@ Sensitive files: ACL for `SYSTEM` + `Administrators` only.
 
 Fixed Windows entry target: `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
 
+### Planned Agent-local proxy and installation egress
+
+Reuse curl.exe/PowerShell downloader, existing Windows settings storage and FRP TOML generation. Optional customer proxy applies to first Bootstrap download, native installer/update downloads to DRLink, management and FRP control. Keep Windows machine/system/WinHTTP proxy and other apps unchanged; persist only this Agent's protected settings, never command/log credentials. Existing Egress engine handles scoped installation/update requests if required, not a new relay. Prove authenticated proxy and WSS/TCP on actual supported Windows before qualification. See Zero-Touch/CLI Reference and roadmap IE/AP.
+
 ## Lifecycle semantics
 
 **ENROLL ONCE / RUN MANY TIMES**

@@ -55,6 +55,61 @@ class RuntimeRenderTests(unittest.TestCase):
             with self.subTest(logs=logs), mock.patch.object(runtime.subprocess, 'check_output', side_effect=[props, logs]):
                 self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
 
+    def test_darwin_runtime_ready_binds_proof_to_the_live_launchd_frpc_process(self):
+        import tempfile
+        import time
+        service = {'web': {'id': 'rs-web', 'enabled': True}}
+        started = time.time() - 600
+        lstart = time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(started))
+
+        def stamp(offset):
+            return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started + offset))
+
+        esc = '\x1b[0m\x1b[1;34m'
+        ok_log = (
+            stamp(-60) + ' [I] [client/service.go:332] [old] login to server success, get run id [old]\n'
+            + esc + stamp(2) + ' [I] [client/service.go:332] [new] login to server success, get run id [new]\n'
+            + esc + stamp(2) + ' [I] [client/control.go:174] [new] [host-rs-web] start proxy success\n')
+        stale_log = (
+            stamp(-60) + ' [I] [client/service.go:332] [old] login to server success, get run id [old]\n'
+            + stamp(-60) + ' [I] [client/control.go:174] [old] [host-rs-web] start proxy success\n')
+        running = 'system/com.datarelay.drlink.frpc = {\n\tstate = running\n\tpid = 4242\n\tsub = {\n\t\tstate = active\n\t}\n}\n'
+        cases = (
+            ('current process proof', running, '/Library/Application Support/drlink/bin/frpc', ok_log, True),
+            ('success only from a previous process', running, '/Library/Application Support/drlink/bin/frpc', stale_log, False),
+            ('pid is not frpc', running, '/bin/sleep', ok_log, False),
+            ('job not running', running.replace('state = running', 'state = waiting'), 'frpc', ok_log, False),
+            ('job without pid', 'system/x = {\n\tstate = running\n}\n', 'frpc', ok_log, False),
+            ('connection closed afterwards', running, 'frpc',
+             ok_log + stamp(9) + ' [W] [client/control.go:1] [new] control worker is closed\n', False),
+        )
+        for name, launchctl, comm, log_text, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                logs = Path(tmp) / 'logs'
+                logs.mkdir()
+                (logs / 'frpc.out.log').write_text(log_text, encoding='utf-8')
+                replies = {'launchctl': launchctl}
+
+                def fake(cmd, **_kwargs):
+                    if cmd[0] == 'launchctl':
+                        return replies['launchctl']
+                    if cmd[:3] == ['ps', '-o', 'comm=']:
+                        return comm + '\n'
+                    if cmd[:3] == ['ps', '-o', 'lstart=']:
+                        return lstart + '    \n'
+                    raise AssertionError(cmd)
+
+                with (mock.patch.object(runtime.sys, 'platform', 'darwin'),
+                      mock.patch.object(runtime, '_frpc_toml_path', return_value=Path(tmp) / 'frpc.toml'),
+                      mock.patch.object(runtime.subprocess, 'check_output', side_effect=fake)):
+                    self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
+
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+                mock.patch.object(runtime.subprocess, 'check_output', side_effect=OSError('launchctl')):
+            self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
+        with mock.patch.object(runtime.sys, 'platform', 'win32'):
+            self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
+
     def test_real_activation_requires_new_generation_success(self):
         from drlink_control_plane import ControlPlaneError
         service = {'rs-web': {'id': 'rs-web', 'enabled': True, 'v24_remote_service': True, 'remote_port': 6010}}
@@ -232,6 +287,25 @@ class FRPAuthenticatedReloadSecurityTests(unittest.TestCase):
 
 
 class RuntimeApplyRemoveTests(unittest.TestCase):
+    def test_unknown_client_state_schema_refuses_runtime_projection(self):
+        path = Path(self.tmp, "etc/frp/client-state.json")
+        toml = Path(self.tmp, "etc/frp/frpc.toml")
+        original = json.loads(path.read_text())
+        toml_before = toml.read_bytes()
+        for version in (2, 99, True, 1.0, "1", None):
+            with self.subTest(version=version):
+                state = dict(original, schema_version=version)
+                _write_json(path, state)
+                before = path.read_bytes()
+                with mock.patch.object(runtime, "_restart_frpc") as restart:
+                    result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("STATE_SCHEMA_UNSUPPORTED", result["error"])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(toml.read_bytes(), toml_before)
+                restart.assert_not_called()
+                self.assertEqual(runtime.load_client_state(self.tmp), {})
+
     def _populate_capacity_projection(self):
         # Distinct canonical services with a shared local target are sufficient
         # to expose projection work growth; no wall-clock/SLO assertion.
@@ -256,6 +330,35 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
             second = runtime.build_desired_runtime_services(self.plane, state, root=self.tmp)
             self.assertEqual(second, first)
             self.assertEqual(identity.call_count, 2)  # no cache across operations
+
+    def test_hsi_agent_cli_hostname_is_sent_and_persisted(self):
+        import drlink_mgmt_sync as mgmt
+        captured = {}
+
+        def upsert(**body):
+            captured.update(body)
+            return {
+                "status": "HEALTHY", "endpoint_host": body["public_hostname"],
+                "public_hostname": body["public_hostname"], "endpoint_port": 6010,
+                "pending_allocation": 0, "reason": "",
+            }
+
+        with mock.patch.object(mgmt, "use_live_mgmt_path", return_value=True), \
+             mock.patch.object(v24, "sync_agent_catalog_from_server"), \
+             mock.patch.object(mgmt, "upsert_remote_service_on_server", side_effect=upsert), \
+             mock.patch.object(runtime, "apply_agent_runtime", return_value={"ok": True}), \
+             mock.patch.object(runtime, "verified_remote_service_status", return_value=("HEALTHY", "")), \
+             mock.patch.object(v24, "_push_agent_remote_service_status"):
+            result = v24.set_remote_service_agent(
+                self.plane, "web", destination="agent-1", service="web",
+                public_hostname="Portal.Example.com.", enabled=True, root=self.tmp,
+            )
+        self.assertEqual(captured["public_hostname"], "portal.example.com")
+        row = self.plane.conn.execute(
+            "SELECT public_hostname, endpoint_host, endpoint_port FROM agent_remote_services WHERE name='web'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("portal.example.com", "portal.example.com", 6010))
+        self.assertIn("Hostname    : portal.example.com", v24.format_remote_service_view(result["view"]))
 
     def test_capacity_single_service_status_only_resolves_its_target(self):
         self._populate_capacity_projection()
@@ -286,6 +389,61 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         config.chmod(0o600)
         self.assertIsNotNone(runtime._trusted_existing_frpc_admin(config, text))
         return config, state
+
+    def test_restrictive_failure_does_not_restore_revoked_proxy(self):
+        from drlink_control_db import ControlPlaneError
+        config = Path(self.tmp, "etc/frp/frpc.toml")
+        self.assertTrue(runtime.apply_agent_runtime(self.plane, root=self.tmp)["ok"])
+        state_path = Path(self.tmp, "etc/frp/client-state.json")
+        old_state = json.loads(state_path.read_text())
+        self.assertIn("rs-web", old_state["services"])
+        for change in ("disabled", "deleted", "endpoint_changed"):
+            with self.subTest(change=change):
+                # Restore isolated test fixture only, not a product rollback.
+                _write_json(state_path, old_state)
+                config.write_text(runtime.render_frpc_toml_text(
+                    server=old_state["frp_server"], server_port=443, token="tok",
+                    host_id=old_state["host_id"], services=old_state["services"]))
+                self.plane.conn.execute(
+                    "UPDATE agent_remote_services SET enabled=1,delete_pending=0,endpoint_port=6010,status='HEALTHY' WHERE name='web'")
+                if change == "disabled":
+                    self.plane.conn.execute("UPDATE agent_remote_services SET enabled=0,status='DISABLED' WHERE name='web'")
+                elif change == "deleted":
+                    self.plane.conn.execute("UPDATE agent_remote_services SET delete_pending=1 WHERE name='web'")
+                else:
+                    self.plane.conn.execute("UPDATE agent_remote_services SET endpoint_port=6011 WHERE name='web'")
+                self.plane.conn.commit()
+                with (mock.patch.object(runtime, "_restart_frpc", side_effect=ControlPlaneError("activation failed")) as restart,
+                      mock.patch.object(runtime, "_stop_frpc_for_recovery") as stop,
+                      mock.patch.object(runtime, "_supervised_invocation", return_value="")):
+                    result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+                restart.assert_called_once()
+                stop.assert_called_once_with(self.tmp)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("RECOVERY_REQUIRED", result["error"])
+                self.assertNotIn("remotePort = 6010", config.read_text())
+                self.assertNotIn("rs-web", json.loads(state_path.read_text())["services"])
+                self.assertIn("remotePort = 6003", config.read_text())
+
+    def test_restrictive_hot_reload_failure_stops_without_old_reload(self):
+        from drlink_control_db import ControlPlaneError
+        config = Path(self.tmp, "etc/frp/frpc.toml")
+        self.assertTrue(runtime.apply_agent_runtime(self.plane, root=self.tmp)["ok"])
+        config, state = self._provision_existing_secure_admin_fixture()
+        self.plane.conn.execute("UPDATE agent_remote_services SET enabled=0,status='DISABLED' WHERE name='web'")
+        self.plane.conn.commit()
+        with (mock.patch.object(runtime, "_reload_frpc_authenticated",
+                                side_effect=ControlPlaneError("reload failed")) as reload,
+              mock.patch.object(runtime, "_restart_frpc") as restart,
+              mock.patch.object(runtime, "_stop_frpc_for_recovery") as stop):
+            result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("RECOVERY_REQUIRED", result["error"])
+        reload.assert_called_once()
+        restart.assert_not_called()
+        stop.assert_called_once_with(self.tmp)
+        self.assertNotIn("remotePort = 6010", config.read_text())
+        self.assertIn("remotePort = 6003", config.read_text())
 
     def test_s021_supervised_restart_fault_returns_immediately_without_sleep(self):
         from drlink_control_db import ControlPlaneError
@@ -547,7 +705,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         _write_json(
             frp / "client-state.json",
             {
-                "schema_version": 2,
+                "schema_version": 1,
                 "allocator_url": "https://example:6099/enroll",
                 "frp_server": "203.0.113.9",
                 "frp_server_port": 443,
@@ -1079,7 +1237,7 @@ class OfflineRuntimeReconcileTests(unittest.TestCase):
         _write_json(
             frp / "client-state.json",
             {
-                "schema_version": 2,
+                "schema_version": 1,
                 "allocator_url": "https://example:6099/enroll",
                 "frp_server": "203.0.113.9",
                 "frp_server_port": 443,

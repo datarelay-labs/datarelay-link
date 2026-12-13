@@ -39,6 +39,7 @@ _spec = importlib.util.spec_from_file_location(
 _gen = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_gen)
 METADATA_PATHS = _gen.METADATA_PATHS
+EVIDENCE_PREFIXES = _gen.EVIDENCE_PREFIXES
 
 sbom_path = Path(os.environ['SBOM_PATH'])
 expected_commit = os.environ['SBOM_EXPECTED_COMMIT'].strip().lower()
@@ -97,6 +98,11 @@ elif str(frp_pkg.get('versionInfo') or '') != frp_version:
         % (frp_pkg.get('versionInfo'), frp_version)
     )
 
+# Declared dependencies (native crates, OS runtime requirements, build
+# toolchain) must all be inventoried; derived from the same declarations by
+# the generator, so there is no second list to drift.
+errors.extend(_gen.dependency_inventory_errors(doc, Path('.')))
+
 # Inventory must equal SHA256SUMS exactly, and must not list derived metadata.
 listed = {}
 for pkg in packages:
@@ -113,6 +119,9 @@ for pkg in packages:
     if name in METADATA_PATHS:
         errors.append('SBOM must not inventory derived release metadata: %s' % name)
         continue
+    if name.startswith(EVIDENCE_PREFIXES):
+        errors.append('SBOM must not inventory run-logs evidence: %s' % name)
+        continue
     if str(pkg.get('comment') or '').startswith('Repository-owned path'):
         listed[name] = digest
 
@@ -120,7 +129,9 @@ sums = {}
 for line in Path('SHA256SUMS').read_text(encoding='utf-8').splitlines():
     parts = line.split(None, 1)
     if len(parts) == 2:
-        sums[parts[1].strip().lstrip('*')] = parts[0].strip().lower()
+        path = parts[1].strip().lstrip('*')
+        if not path.startswith(EVIDENCE_PREFIXES):
+            sums[path] = parts[0].strip().lower()
 
 for path, digest in sorted(sums.items()):
     if path not in listed:
@@ -140,5 +151,8 @@ if errors:
 print('SBOM_SOURCE_COMMIT=%s' % expected_commit)
 print('SBOM_RELEASE_REF=%s' % expected_ref)
 print('SBOM_INVENTORY=%d' % len(listed))
+print('SBOM_DECLARED_DEPENDENCIES=%d' % sum(
+    1 for p in packages if str(p.get('comment') or '').startswith('scope=')
+))
 print('SBOM=PASS')
 PY
