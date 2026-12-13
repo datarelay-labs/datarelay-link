@@ -41,6 +41,11 @@ install -m 0644 "native/drlink-egress/target/$target/release/libdrlink_egress.$e
   "$out/libdrlink_egress.$extension"
 install -m 0644 "native/drlink-mcp-runtime/target/$target/release/libdrlink_mcp_runtime.$extension" \
   "$out/libdrlink_mcp_runtime.$extension"
+if [[ "$target" == *-linux-gnu ]]; then
+  install -m 0755 "native/drlink-egress/target/$target/release/drlink-egress-worker" \
+    "$out/drlink-egress-worker"
+  "${DRLINK_NATIVE_STRIP:-strip}" --strip-unneeded "$out/drlink-egress-worker"
+fi
 if [[ "$target" == *apple-darwin ]]; then
   "${DRLINK_NATIVE_STRIP:-strip}" -S \
     "$out/libdrlink_egress.$extension" "$out/libdrlink_mcp_runtime.$extension"
@@ -79,6 +84,9 @@ payload = {
         "drlink-egress": digest("native/drlink-egress/Cargo.lock"),
         "drlink-mcp-runtime": digest("native/drlink-mcp-runtime/Cargo.lock"),
     },
+    "executables": {
+        "drlink-egress-worker": digest(output.parent / "drlink-egress-worker")
+    } if target.endswith("-linux-gnu") else {},
     "libraries": {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(output.parent.glob("libdrlink_*"))

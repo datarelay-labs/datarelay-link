@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import socketserver
 import sys
@@ -62,8 +63,7 @@ EG = _load_module("frp_egress_control", "frp_egress_control.py")
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
 
 def _open_native_worker(executable, max_sessions):
-    # Load only for explicit development opt-in; keep the installed legacy
-    # startup independent of the not-yet-packaged native worker.
+    # Explicit native selection; legacy startup remains independent.
     _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
@@ -747,6 +747,18 @@ def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) 
                 worker.close()
 
 
+def _select_packaged_worker(mode):
+    if mode == "legacy":
+        return None
+    if mode != "worker":
+        raise ValueError("invalid Egress relay mode")
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.packaged_worker()
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="drlink-tcp-egress")
     parser.add_argument(
@@ -754,11 +766,18 @@ def main(argv=None):
         default="/etc/drlink/config.json",
         help="Path to /etc/drlink/config.json",
     )
+    parser.add_argument("--relay-mode", choices=("legacy", "worker"), default="legacy",
+                        help="Explicit native worker selection; legacy is rollback/default until qualification")
     args = parser.parse_args(argv)
     config_path = Path(ROOT + args.config) if ROOT and args.config.startswith("/") else Path(args.config)
     if not config_path.is_file():
         raise SystemExit("ERROR: missing config %s" % config_path)
-    serve(config_path)
+    executable = _select_packaged_worker(args.relay_mode)
+    stop = threading.Event() if executable is not None else None
+    if stop is not None:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+    serve(config_path, native_worker_executable=executable, stop_event=stop)
 
 
 if __name__ == "__main__":

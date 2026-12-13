@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import socket
 import socketserver
 import sys
@@ -103,8 +104,7 @@ FP = _load_module("frp_policy_fingerprint", "frp_policy_fingerprint.py")
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
 
 def _open_native_worker(executable, max_sessions):
-    # Load only for explicit development opt-in; keep the installed legacy
-    # startup independent of the not-yet-packaged native worker.
+    # Explicit native selection; legacy startup remains independent.
     _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
@@ -2168,6 +2168,18 @@ def serve(
                 worker.close()
 
 
+def _select_packaged_worker(mode):
+    if mode == "legacy":
+        return None
+    if mode != "worker":
+        raise ValueError("invalid Egress relay mode")
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.packaged_worker()
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Data Relay Controlled Egress gateway")
     parser.add_argument(
@@ -2178,14 +2190,23 @@ def main(argv=None):
     parser.add_argument("--listen-addr", default=None)
     parser.add_argument("--listen-port", type=int, default=None)
     parser.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT)
+    parser.add_argument("--relay-mode", choices=("legacy", "worker"), default="legacy",
+                        help="Explicit native worker selection; legacy is rollback/default until qualification")
     args = parser.parse_args(argv)
     config_path = Path(ROOT + args.config if ROOT and args.config.startswith("/") else args.config)
     if ROOT and not str(config_path).startswith(ROOT):
         config_path = Path(ROOT + args.config)
     if not config_path.is_file():
         raise SystemExit("ERROR: missing config %s" % config_path)
+    executable = _select_packaged_worker(args.relay_mode)
+    stop = threading.Event() if executable is not None else None
+    if stop is not None:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
     serve(
         config_path,
+        native_worker_executable=executable,
+        stop_event=stop,
         bind_host=args.listen_addr,
         bind_port=args.listen_port,
         max_concurrent=args.max_concurrent,

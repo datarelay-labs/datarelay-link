@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
 machine = platform.machine().lower()
 if sys.platform.startswith("linux") and machine in ("x86_64", "amd64"):
     TARGET, EXTENSION = "x86_64-unknown-linux-gnu", "so"
@@ -109,7 +110,11 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                               ("libdrlink_mcp_runtime.so", b"mcp library")):
             (target_dir / name).write_bytes(content)
             libraries[name] = hashlib.sha256(content).hexdigest()
+        worker = target_dir / "drlink-egress-worker"
+        worker.write_bytes(b"worker fixture")
+        worker.chmod(0o755)
         record = {
+            "executables": {worker.name: hashlib.sha256(worker.read_bytes()).hexdigest()},
             "target": target,
             "source_head": "a" * 40,
             "cargo_locks": {
@@ -130,6 +135,49 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(verifier.main(), 0)
         self.assertIn("mode=target", output.getvalue())
+
+
+    def test_worker_package_integrity_and_mode(self):
+        from drlink_egress_worker import packaged_worker
+        verifier, fixture, target = self._fresh_target_fixture()
+        directory = fixture / "lib/native" / target
+        record = directory / "runtime-build.json"
+        doc = json.loads(record.read_text())
+        doc["rustc"] = "1.75.0"
+        record.write_text(json.dumps(doc))
+        worker = directory / "drlink-egress-worker"
+        with mock.patch("platform.machine", return_value="x86_64"), \
+                mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(packaged_worker(fixture / "lib", expected_uid=os.geteuid()), worker)
+            worker.chmod(0o777)
+            with self.assertRaisesRegex(OSError, "untrusted"):
+                packaged_worker(fixture / "lib", expected_uid=os.geteuid())
+            worker.chmod(0o755)
+            worker.write_bytes(b"tampered")
+            with self.assertRaisesRegex(OSError, "integrity"):
+                packaged_worker(fixture / "lib", expected_uid=os.geteuid())
+            worker.unlink()
+            worker.symlink_to("/bin/true")
+            with self.assertRaisesRegex(OSError, "untrusted"):
+                packaged_worker(fixture / "lib", expected_uid=os.geteuid())
+
+    def test_provenance_rejects_worker_tamper(self):
+        verifier, fixture, target = self._fresh_target_fixture()
+        worker = fixture / "lib/native" / target / "drlink-egress-worker"
+        worker.write_bytes(b"changed")
+        with mock.patch.object(verifier, "ROOT", fixture), \
+                mock.patch.object(verifier, "git", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                mock.patch.object(sys, "argv", ["verify-native-runtime-assets.py", "--target", target]):
+            with self.assertRaisesRegex(SystemExit, "executable checksum"):
+                verifier.main()
+
+    def test_explicit_worker_selection_has_no_fallback(self):
+        for rel in ("server/frp-egress-gateway.py", "server/drlink-tcp-egress.py"):
+            module = load_runtime("nra_mode_" + Path(rel).stem, rel)
+            with mock.patch.object(module, "_load_module", side_effect=OSError("package unavailable")):
+                self.assertIsNone(module._select_packaged_worker("legacy"))
+                with self.assertRaisesRegex(OSError, "package unavailable"):
+                    module._select_packaged_worker("worker")
 
     def test_full_provenance_verifier_still_requires_every_supported_target(self):
         spec = importlib.util.spec_from_file_location(

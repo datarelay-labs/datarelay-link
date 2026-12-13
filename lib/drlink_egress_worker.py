@@ -5,7 +5,12 @@ not install, discover, download, replace or enable services or artifacts.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import platform
+import stat
+import sys
 from pathlib import Path
 import socket
 import select
@@ -14,6 +19,54 @@ import tempfile
 import threading
 
 from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
+
+
+def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0):
+    """Resolve the fixed installed Linux asset, not a caller-supplied binary.
+
+    The package manifest is trusted only inside a root-owned, non-writable
+    installation tree. This validates local asset integrity, not release
+    signatures or source provenance; the release verifier handles those.
+    """
+    machine = platform.machine().lower()
+    targets = {"x86_64": "x86_64-unknown-linux-gnu",
+               "amd64": "x86_64-unknown-linux-gnu",
+               "aarch64": "aarch64-unknown-linux-gnu",
+               "arm64": "aarch64-unknown-linux-gnu"}
+    target = targets.get(machine)
+    if not sys.platform.startswith("linux") or target is None:
+        raise OSError("unsupported native Egress worker platform")
+    base = Path(lib_root)
+    if not base.is_absolute() or ".." in base.parts:
+        raise OSError("invalid native Egress installation root")
+    directory = base / "native" / target
+    executable = directory / "drlink-egress-worker"
+    manifest = directory / "runtime-build.json"
+    # Production calls use the fixed root and check every ancestor.
+    # The explicit fixture owner checks the fixture subtree only.
+    ancestors = directory.parents if expected_uid == 0 and base == Path("/usr/local/lib/drlink") else (directory.parent, base)
+    for path in (directory, *ancestors):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != expected_uid
+                or info.st_mode & 0o022):
+            raise OSError("untrusted native Egress package directory")
+    for path in (manifest, executable):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
+                or info.st_mode & 0o022):
+            raise OSError("untrusted native Egress package file")
+    if not os.access(executable, os.X_OK):
+        raise OSError("native Egress worker not executable")
+    try:
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        expected = record["executables"]["drlink-egress-worker"]
+        if (record["target"] != target or record["rustc"] != "1.75.0"
+                or not isinstance(expected, str) or len(expected) != 64
+                or hashlib.sha256(executable.read_bytes()).hexdigest() != expected):
+            raise ValueError("package mismatch")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OSError("native Egress package integrity failed") from exc
+    return executable
 
 
 class NativeWorker:

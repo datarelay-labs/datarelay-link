@@ -81,6 +81,15 @@ def main() -> int:
                           "libdrlink_mcp_runtime" + expected_ext}
         if not required_names.issubset(libraries):
             raise SystemExit(f"ERROR: native library inventory incomplete: {target}")
+        executables = record.get("executables", {})
+        expected_executables = {"drlink-egress-worker"} if target.endswith("-linux-gnu") else set()
+        if set(executables) != expected_executables:
+            raise SystemExit(f"ERROR: native executable inventory mismatch: {target}")
+        for name, expected in executables.items():
+            asset = target_dir / name
+            if (not asset.is_file() or asset.is_symlink()
+                    or not asset.stat().st_mode & 0o111 or digest(asset) != expected):
+                raise SystemExit(f"ERROR: native executable checksum or mode mismatch: {asset}")
         for name, expected in libraries.items():
             asset = target_dir / name
             if not asset.is_file() or digest(asset) != expected:

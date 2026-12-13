@@ -231,3 +231,26 @@ production capacity. The -30% target relative to current FFI remains unmet;
 full actual policy/TLS/DNS paths, overload, longer transfers and soak remain
 qualification work. Retain the tested change for the integrated batch.
 
+
+## Native worker packaging and explicit selection
+
+Linux Server target assets now include the executable (0755) and its SHA-256
+in the target runtime-build.json executables inventory. The canonical
+Server project-file manifest owns the three Python worker modules and both
+Linux target worker binaries for install, upgrade, snapshot and rollback.
+The offline and online bootstrap builders include the same files; Agent
+payloads still include only their existing native libraries, not the Server
+worker. macOS runtime records have an empty executable inventory.
+
+Both gateway entry points accept --relay-mode worker (fixed installed
+architecture path, root-owned/non-group-writable package tree, regular file
+and recorded digest checks, no fallback) or --relay-mode legacy (existing
+FFI/Python selection contract). Default remains legacy until the integrated
+candidate qualifies. No installed unit or active service changed. The
+runtime check is local package integrity, not release authentication; the
+build verifier still enforces source ancestry, clean crate source and locked
+build inputs. SIGTERM/SIGINT in worker mode stop the service-owned accept loop.
+Source-only packaging change; all target binaries and derived release bundles
+must be rebuilt and qualified before promotion. Do not substitute a binary
+from another target or old source when a native build is unavailable.
+
