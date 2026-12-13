@@ -377,7 +377,7 @@ b5e52b61abf3782b6a3cbd920afc65e0dadb2956429deb9ff9068fd9730732a8  tests/test-age
 c742ca4b2c5ea1e4380cbd8fd3ccfcb7717fb6c37e63b49873773f40c688cc60  tests/test-agent-upgrade-runtime-preservation.py
 4579008aadb0971339c17f96bce5fdb843088725c960edb8c60dea7adbce9120  tests/test-ai-access-eval-equivalence.py
 3b7feaec9c9d2cb7df2cbd45b73032f4d8d638f1b9da6cf8768c93f1d09fd9bf  tests/test-ai-access-rule-discovery.py
-700ffc89eb9416bf4cf03b3b30b74e1d7a9cfe65e3af3cfe105a74858eea540f  tests/test-ai-agent-unit-lifecycle.sh
+b0daee3be320d434dfa91f55a9069f109049e0f4e6aac616919f610b19d3eea6  tests/test-ai-agent-unit-lifecycle.sh
 7d2031d40354897bb7ea12f2168ea219f195bfbfff2a71826f319ab8da1b5165  tests/test-ai-identity-stage-redirect-validation.py
 712d008e4201dbdae766201f9c49ffd45646288dcd0f0a5b48183bbef676f945  tests/test-ai-jobs-schema-once.py
 f914a16e08ca33883c143502384e777d290e97f9305390c387a3844d3daf3c09  tests/test-allocator-process-cleanup.sh
@@ -434,6 +434,7 @@ edb7dfcbd98eed5f8ec151f62004efc082bf9f090d05eba52e60478ec78281eb  tests/test-cli
 7be8dc741ceffe38a6a0ce2f78ebe25357d295453dae92189707348f95ef73cc  tests/test-client-upgrade-customer-proxy-e2e.sh
 f871c33f6d6f7cca000c21680fda084999dbef2346f8103b000a06c29654997b  tests/test-client-upgrade-customer-proxy.sh
 e454a0829ec28a00f81e6f2db1ea3404354df8a69df9f9b3c9108f28220ce43c  tests/test-client-upgrade-enrolled-state.sh
+118088c80d6f140e6ef28a2d4a5fdcfe19861f6839ba345b8409a27e20e846ab  tests/test-client-upgrade-err-trap-subshell.sh
 587b765273067cdefd978cc34211a1c3c5d45edc0ef0545b62623602424ca74d  tests/test-client-upgrade-legacy-supervisor.sh
 6e77151df8ac8cce72e2e46b673856ea314dfa706085641b7cbe5373abf82455  tests/test-client-upgrade-new-payload-file.sh
 488f3a208c91dd65d12cff47bcfe0312f6834f3c6f90f8fe2ecab7ac76a7b504  tests/test-client-upgrade-provenance.sh

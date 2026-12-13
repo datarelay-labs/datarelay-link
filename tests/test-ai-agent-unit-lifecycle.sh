@@ -430,6 +430,17 @@ pass "CHECK_ONLY_DOES_NOT_MUTATE_CLIENT_UNIT"
 DRIFT="$WORKDIR/service-drift"
 install_tree "$DRIFT"
 write_current "$DRIFT"
+# A healthy installed Agent carries a verified payload manifest
+# (runtime-sha256.json). Converge the fixture once so the check-only run below
+# exercises the AI worker service drift, not the damaged-payload repair path
+# (which correctly reports "available" before any systemd inspection).
+export FRP_CLIENT_TEST_ROOT="$DRIFT"
+export FRP_SYSTEMCTL_BIN="$MOCK"
+export FRP_BUNDLE_SHA256="$BUNDLE"
+if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/drift-prime.out" 2>"$WORKDIR/drift-prime.err"; then
+  cat "$WORKDIR/drift-prime.out" "$WORKDIR/drift-prime.err" >&2
+  fail "converge service-drift fixture"
+fi
 plant_units "$DRIFT"
 AI_BYTES="$(file_sha "$DRIFT/etc/systemd/system/drlink-ai-agent.service")"
 CLIENT_BYTES="$(file_sha "$DRIFT/etc/systemd/system/drlink-client.service")"
