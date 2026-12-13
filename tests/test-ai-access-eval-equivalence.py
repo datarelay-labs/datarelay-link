@@ -209,6 +209,34 @@ class AiAccessEvaluationEquivalence(unittest.TestCase):
             self.plane.conn.set_trace_callback(None)
         return len(seen)
 
+    def test_policy_row_and_version_are_read_together(self):
+        seen = []
+        self.plane.conn.set_trace_callback(seen.append)
+        try:
+            result = v24.evaluate_ai_access_v24(
+                self.plane, identity="bot", destination="n02",
+                permission="host-info", _include_reference_versions=True)
+        finally:
+            self.plane.conn.set_trace_callback(None)
+        self.assertEqual(result["result"], "ALLOW")
+        reads = [sql for sql in seen if sql.startswith("SELECT") and "FROM access_policies" in sql]
+        self.assertEqual(len(reads), 1, reads)
+        self.assertEqual(result["policy_row_version"], self.plane.conn.execute(
+            "SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()[0])
+
+    def test_permission_group_members_are_expanded_in_one_read(self):
+        row = self.plane.conn.execute(
+            "SELECT * FROM ai_policy_rules WHERE name='r-obj-02'").fetchone()
+        self.assertEqual(row["permission_ref_kind"], "permission_group")
+        seen = []
+        self.plane.conn.set_trace_callback(seen.append)
+        try:
+            perms = v24._ai_rule_permissions(self.plane, row)
+        finally:
+            self.plane.conn.set_trace_callback(None)
+        self.assertEqual(perms, {"command-exec", "host-info", "process-read"})
+        self.assertEqual(len(seen), 1, seen)
+
     def test_statement_count_does_not_grow_with_the_number_of_rules(self):
         kwargs = dict(identity="bot", destination="n01", permission="command-exec")
         before = self._count_statements(**kwargs)
