@@ -155,7 +155,7 @@ python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh
 for macos_test in ./tests/test-macos-*.sh; do
-  "$macos_test"
+  bash "$macos_test"
 done
 ./tests/test-portability.sh
 ./tests/test-systemd-runtime-prep.sh
