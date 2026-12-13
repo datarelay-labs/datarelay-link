@@ -706,3 +706,45 @@ No package rebuild, performance measurements or full-suite redispatch.
 I1 selected ingress and HTTP body I/O are wired at source level; integrated
 boundary review remains part of I4. Continue I2 native MCP scheduling/result
 transport/cancellation and I3 executor lifecycle before tuning.
+
+
+### I2 source integration: bounded native MCP control transport
+
+The existing Rust MCP public server now owns four independent private
+transport admission lanes (tool calls 64, general/control 32, Agent claim
+32, Agent completion 32). These are initial bounded transport capacities,
+not an alteration of the AI Access policy or the existing post-authorize
+endpoint dispatch budget. They apply before sending the private frame.
+A saturated tool lane returns the existing retryable busy result before
+dispatch; other transport exhaustion is unavailable, not bad credentials.
+Held claims and tool waits cannot consume completion permits. The one
+Python authority replaces per-request thread creation with a reusable
+160-worker maximum pool and nonblocking admission, with no unbounded
+executor queue. The native lanes are distinct from the signed management
+Agent path. These limits are explicit implementation choices, to be
+qualified and tuned in the consolidated campaign, not proven optimal.
+
+One owned Rust task holds a transport permit until the authority exchange
+finishes even if its HTTP waiter disconnects. No automatic replay occurs
+after a write, invalid reply or disconnect; the existing durable execution,
+job ownership, spool consumption, cancellation policy and audit remain
+Python authority. The change does not add a public MCP cancellation
+notification or equate disconnect with cancellation of an authorized job.
+Private connection/write setup is bounded at five seconds; execution
+retains the actual policy timeout. Python frame ingress and response
+writes have bounded idle timeouts. Both ends retain the 2 MiB frame limit
+including newline; Rust parses directly from bytes, checks the boolean
+reply envelope and moves tool result values rather than cloning them.
+No second policy implementation, bearer cache, permission relaxation,
+new dependency or installed-service activation.
+
+Pinned Rust1.75 compilation and three focused transport tests passed
+(independent admission lanes, dropped waiter retains capacity through
+exactly one exchange, malformed response never replayed). The bounded
+Python pool reuse/refusal contract (1), existing post-authorization call
+budget (6), and actual source-built native HTTP/OAuth/AI Access/Agent
+completion and official SDK interoperability (1) passed. Eleven focused
+tests total; no performance benchmark, full suite or package regeneration.
+I2 selected scheduling/result transport/disconnect lifecycle are wired at
+source level. Continue I3 executor/supervisor integration and I4 whole
+runtime review, canonical package regeneration, then qualification.

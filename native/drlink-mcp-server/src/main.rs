@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
+mod control_transport;
+use control_transport::ControlTransport;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
@@ -29,7 +30,7 @@ const INSTRUCTIONS: &str = "Data Relay Link MCP Bridge. Tools operate on authori
 
 #[derive(Clone)]
 struct AppState {
-    control_socket: PathBuf,
+    control: ControlTransport,
     public_base: String,
     rates: Arc<Mutex<HashMap<String, (u64, u32)>>>,
 }
@@ -335,34 +336,7 @@ fn name_bearing(method: &str) -> Option<&'static str> {
 }
 
 async fn control_call(state: &AppState, request: Value) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(&state.control_socket)
-        .await
-        .map_err(|_| "control plane unavailable".to_string())?;
-    let mut bytes =
-        serde_json::to_vec(&request).map_err(|_| "invalid control request".to_string())?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("control request exceeds limit".to_string());
-    }
-    bytes.push(b'\n');
-    stream
-        .write_all(&bytes)
-        .await
-        .map_err(|_| "control plane write failed".to_string())?;
-    stream
-        .shutdown()
-        .await
-        .map_err(|_| "control plane shutdown failed".to_string())?;
-    let reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .take((2 * 1024 * 1024 + 1) as u64)
-        .read_line(&mut line)
-        .await
-        .map_err(|_| "control plane read failed".to_string())?;
-    if line.len() > 2 * 1024 * 1024 || !line.ends_with('\n') {
-        return Err("invalid control plane response".to_string());
-    }
-    serde_json::from_str(&line).map_err(|_| "invalid control plane response".to_string())
+    state.control.call(request).await
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -1158,6 +1132,12 @@ async fn mcp(
         return unauthorized_response(&state, &id);
     };
     let auth = control_call(&state, json!({"op":"authenticate","bearer":token})).await;
+    if auth.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(rpc_error(&id, -32603, "control plane unavailable", None)),
+        ).into_response();
+    }
     if !matches!(auth, Ok(ref reply) if reply.get("ok") == Some(&Value::Bool(true))) {
         if rate_limited(&state, "authfail", &source, 30, 60) {
             return (
@@ -1230,12 +1210,15 @@ async fn mcp(
             )
             .await
             {
-                Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => Some(rpc_result(
+                Ok(mut reply) if reply.get("ok") == Some(&Value::Bool(true)) => Some(rpc_result(
                     &id,
-                    reply.get("result").cloned().unwrap_or(json!({})),
+                    reply.get_mut("result").map(Value::take).unwrap_or(json!({})),
                 )),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("unauthorized") => {
                     return unauthorized_response(&state, &id)
+                }
+                Err(error) if error == control_transport::BUSY => {
+                    Some(rpc_error(&id,-32001,"busy",Some(json!({"retryable":true,"retry_after_ms":1000}))))
                 }
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("busy") => {
                     Some(rpc_error(
@@ -1408,7 +1391,7 @@ async fn main() {
     };
     let socket_identity = control_socket_identity(&socket);
     let bootstrap = AppState {
-        control_socket: socket.clone(),
+        control: ControlTransport::new(socket.clone()),
         public_base: String::new(),
         rates: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -1461,7 +1444,7 @@ async fn serve(
         .await
         .map_err(|_| "cannot bind MCP listener".to_string())?;
     let state = AppState {
-        control_socket: socket,
+        control: ControlTransport::new(socket),
         public_base,
         rates: Arc::new(Mutex::new(HashMap::new())),
     };
