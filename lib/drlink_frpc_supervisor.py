@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import re
 import selectors
@@ -16,6 +17,8 @@ import subprocess
 import struct
 import time
 from pathlib import Path
+
+LOG = logging.getLogger(__name__)
 
 
 def digest(text):
@@ -119,8 +122,8 @@ class ConfigWatch:
                     self.fd = fd
                 else:
                     os.close(fd)
-        except (AttributeError, OSError):
-            pass
+        except (AttributeError, OSError) as exc:
+            LOG.debug("configuration event watch unavailable; using stat reconciliation (%s)", type(exc).__name__)
 
     def drain(self):
         changed = False
@@ -185,7 +188,8 @@ class Supervisor:
         try:
             self.selector.unregister(fileobj)
         except KeyError:
-            pass
+            return False  # EOF already removed the registration.
+        return True
 
     def reconcile(self):
         # Save the pre-read fingerprint so a racing replacement is detected.
@@ -268,6 +272,7 @@ class Supervisor:
             try:
                 data=os.read(key.fileobj.fileno(),65536)
             except BlockingIOError:
+                LOG.debug("FRP child readiness consumed without data")
                 continue
             if data:
                 child.consume(data)

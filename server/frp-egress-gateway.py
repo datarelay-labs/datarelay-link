@@ -2065,15 +2065,15 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
             )
         except Exception as exc:
             sys.stderr.write("[drlink-egress] resource-limit audit failed: %s\n" % type(exc).__name__)
+        # The helper already treats a disconnected rejected client as a
+        # best-effort response. Close even if a future response helper raises.
         try:
             _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
-        except OSError:
-            # The rejected client may have gone away before the response.
-            pass
-        try:
-            request.close()
-        except OSError:
-            pass
+        finally:
+            try:
+                request.close()
+            except OSError as exc:
+                sys.stderr.write("[drlink-egress] rejected socket close failed: %s\n" % type(exc).__name__)
         return
 
     def finish_request(self, request, client_address):

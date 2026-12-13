@@ -61,7 +61,7 @@
   "S6:lib/drlink_control_plane.py:ControlPlane._cimd_resolve_validated_ips:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 5047,
+   "line": 5058,
    "rule": "S6",
    "step": "3"
   },
@@ -103,14 +103,14 @@
   "S6:lib/drlink_control_plane.py:ControlPlane.complete_ai_job:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 7209,
+   "line": 7220,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_control_plane.py:ControlPlane.recover_ai_job_result_spools:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 6839,
+   "line": 6850,
    "rule": "S6",
    "step": "3"
   },
@@ -124,42 +124,42 @@
   "S6:lib/drlink_control_plane.py:ControlPlane.sweep_ai_job_result_spools:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 6905,
+   "line": 6916,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_db_watch.py:DbChangeWatcher._run:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 314,
+   "line": 345,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_db_watch.py:DbChangeWatcher._run:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 328,
+   "line": 360,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_db_watch.py:DbChangeWatcher._run:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 346,
+   "line": 378,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_db_watch.py:DbChangeWatcher._unregister:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 211,
+   "line": 223,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_db_watch.py:Subscription._signal:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 94,
+   "line": 96,
    "rule": "S6",
    "step": "3"
   },
@@ -170,38 +170,24 @@
    "rule": "S6",
    "step": "3"
   },
-  "S6:lib/drlink_frpc_supervisor.py:Supervisor.run:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 131,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:lib/drlink_frpc_supervisor.py:Supervisor.run:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 134,
-   "rule": "S6",
-   "step": "3"
-  },
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._await_job_result:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1903,
+   "line": 1904,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._native_public_url:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 750,
+   "line": 751,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_bridge.py:MCPBridge.refresh_local_agents._run:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 833,
+   "line": 834,
    "rule": "S6",
    "step": "3"
   },
@@ -257,77 +243,77 @@
   "S6:lib/drlink_mcp_runtime.py:DispatchBudget._load_native:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 586,
+   "line": 628,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:_native_process_drain:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 109,
+   "line": 130,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:_reap_process_after_native_start_failure:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 345,
+   "line": 378,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:_reap_process_after_native_start_failure:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 350,
+   "line": 383,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:_reap_process_after_native_start_failure:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 362,
+   "line": 395,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process.write_input:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 411,
+   "line": 447,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 425,
+   "line": 461,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 432,
+   "line": 468,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 454,
+   "line": 490,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process:3": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 459,
+   "line": 495,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mcp_runtime.py:capture_process:4": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 472,
+   "line": 508,
    "rule": "S6",
    "step": "3"
   },
@@ -425,7 +411,7 @@
   "S6:lib/drlink_runtime_policy.py:sync_enrolled_client:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 739,
+   "line": 743,
    "rule": "S6",
    "step": "3"
   },
@@ -929,56 +915,56 @@
   "S6:lib/frp_egress_control.py:_open_conn_log_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2077,
+   "line": 2094,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:_rotate_conn_log_locked:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2106,
+   "line": 2124,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:_rotate_conn_log_locked:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2125,
+   "line": 2143,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:_tcp_relay_used_ports:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2542,
+   "line": 2561,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:_unlock_close:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2052,
+   "line": 2069,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:_unlock_close:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2056,
+   "line": 2073,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:allocate_tcp_relay_listen_port:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2672,
+   "line": 2691,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:assert_tcp_relay_listen_port_allowed:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2638,
+   "line": 2657,
    "rule": "S6",
    "step": "3"
   },
@@ -1041,28 +1027,28 @@
   "S6:lib/frp_egress_control.py:doctor_issues:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3036,
+   "line": 3055,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:emit_conn_log:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1992,
+   "line": 2002,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:emit_conn_log:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2027,
+   "line": 2037,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:emit_conn_log:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2031,
+   "line": 2041,
    "rule": "S6",
    "step": "3"
   },
@@ -1076,7 +1062,7 @@
   "S6:lib/frp_egress_control.py:list_recipes:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2884,
+   "line": 2903,
    "rule": "S6",
    "step": "3"
   },
@@ -1230,91 +1216,91 @@
   "S6:lib/frp_egress_control.py:resolve_destination:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2482,
+   "line": 2501,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_control.py:resolve_destination:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2495,
+   "line": 2514,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:_native_relay:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 103,
+   "line": 132,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:happy_eyeballs_connect.attempt:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 398,
+   "line": 442,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional._close_all:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 781,
+   "line": 832,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 690,
+   "line": 735,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 729,
+   "line": 778,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 893,
+   "line": 944,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:3": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 903,
+   "line": 954,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:4": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 913,
+   "line": 964,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:5": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 929,
+   "line": 980,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:6": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 940,
+   "line": 991,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_egress_runtime.py:relay_bidirectional:7": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 946,
+   "line": 997,
    "rule": "S6",
    "step": "3"
   },
@@ -1524,35 +1510,35 @@
   "S6:server/drlink-tcp-egress.py:_desired_enabled_relays:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 529,
+   "line": 633,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/drlink-tcp-egress.py:_write_effective:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 613,
+   "line": 720,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/drlink-tcp-egress.py:handle_tcp_client:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 485,
+   "line": 568,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/drlink-tcp-egress.py:handle_tcp_client:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 489,
+   "line": 572,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/drlink-tcp-egress.py:serve:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 638,
+   "line": 749,
    "rule": "S6",
    "step": "3"
   },
@@ -1580,147 +1566,133 @@
   "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1826,
+   "line": 2007,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1846,
+   "line": 2044,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1851,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:3": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1883,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-egress-gateway.py:ThreadedTCPServer.process_request:4": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1887,
+   "line": 2048,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_deny_sni:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1451,
+   "line": 1506,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_deny_sni:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1455,
+   "line": 1510,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_handle_client_inner:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1781,
+   "line": 1962,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_handle_client_inner:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1785,
+   "line": 1966,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_handle_client_inner:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1792,
+   "line": 1973,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_handle_client_inner:3": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1796,
+   "line": 1977,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1371,
+   "line": 1426,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1381,
+   "line": 1436,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:2": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1386,
+   "line": 1441,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:3": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1400,
+   "line": 1455,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:4": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1410,
+   "line": 1465,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_relay_upstream_response:5": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1418,
+   "line": 1473,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:_send_simple_sock:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 277,
+   "line": 290,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:handle_client:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1480,
+   "line": 1535,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:handle_client:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1502,
+   "line": 1569,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-egress-gateway.py:serve:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1982,
+   "line": 2180,
    "rule": "S6",
    "step": "3"
   },

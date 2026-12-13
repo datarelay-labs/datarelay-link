@@ -130,6 +130,7 @@ class BrokerCoordinator:
                 try:
                     receipt = session.receive()
                 except BlockingIOError:
+                    LOG.debug("native control readiness consumed without a record")
                     continue
                 if receipt is not None:
                     break

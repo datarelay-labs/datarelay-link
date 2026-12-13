@@ -112,6 +112,7 @@ def _receive_control(channel: socket.socket) -> bytes:
     # The kernel installs received rights even for an invalid control packet.
     # Own/close every complete descriptor before rejecting unexpected ancillary.
     import os
+    close_error = None
     for level, kind, raw in ancillary:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
             rights = array.array("i")
@@ -119,8 +120,10 @@ def _receive_control(channel: socket.socket) -> bytes:
             for fd in rights:
                 try:
                     os.close(fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    close_error = exc
+    if close_error is not None:
+        raise OSError("native control descriptor cleanup failed") from close_error
     if ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(data) != CONTROL_LEN:
         raise OSError("invalid native egress control record")
     return data
