@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "a989836bba601f0e275ac269c4afba58456f1728",
+  "git_ref": "17cc38a88a59bd26ee3d07ce505b5761dcf10a42",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,22 +66,22 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "eb1e83c4836b3acd489d2781e8adb4525664d301b7a3e7c8975cf5d6d18b8f9b"
+      "sha256": "c981c54462576af8855b4283ef78575ea8cd4a33ad0c523788a0edc7f86d9c9f"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "3976de6f19e61588acf2b8a5095d6388158dcb21e9e2b64a2a69b50164d4ada1"
+      "sha256": "5f9843476108eed058655fa3d14c770b25a48076973aa4d88906440c397169f6"
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "49f338d4f26b660e26c1c826cf86e996f1256cad97372db157a30ac52b47f9e9"
+      "sha256": "4844325664e87b46b4ddcd7dc58de0be6eda4121d8709a90184a9b124c7ed979"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
       "url_path": "dist/uninstall-client.sh",
-      "sha256": "057d7ded4d5c1cbd32a286250ffe608a60c2b4b7a98ed41d3dc2daedaa523ce2"
+      "sha256": "99160f64e1376be60f9627d2dfa4ca18f63483b358937c6a9dec28fdbdef80ee"
     },
     "uninstall-server.sh": {
       "path": "dist/uninstall-server.sh",
@@ -91,17 +91,17 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "20d3a04454a0b9c9d4f4475efa38a627f43aafd7bbc4aa0666b4bd24eae29dad"
+      "sha256": "d3984eaf1bd2f3003f49369e9b005b8d5cb01e5b9c315df04bf0eba45dd49007"
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "77434e7792da35abbd1a2cb94650d2b6da145a024e936162d15331a49ea7180c"
+      "sha256": "910d5c88cdeef69d4e541692c750657a0dcfe8b5359bf1302dc7d67a0738b347"
     }
   },
-  "source_head": "a989836bba601f0e275ac269c4afba58456f1728",
+  "source_head": "17cc38a88a59bd26ee3d07ce505b5761dcf10a42",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "a989836bba601f0e275ac269c4afba58456f1728"
+  "immutable_source_ref": "17cc38a88a59bd26ee3d07ce505b5761dcf10a42"
 }
