@@ -208,3 +208,26 @@ recheck the same workload, then use a real-policy full-path harness before
 installed activation. Benchmark uses the existing authority seam only; do not
 weaken actual DNS/SSRF or peer validation for a benchmark.
 
+
+### Read quantum follow-up
+
+Changed only async relay scratch allocation: lazy 64 KiB on first read,
+matching existing FFI quantum rather than 16 KiB embedded in every task.
+Existing 256 KiB directional buffer bound and per-event authorization/deadline
+checks remain unchanged. Rust 17/17 focused tests passed. Same 32 x 8 MiB
+fixture, two repetitions, each payload/terminal receipt verified:
+
+| Mode | Throughput MiB/s (mean) | CPU seconds/GiB (mean) | Idle active threads | PSS KiB (two samples) |
+|---|---:|---:|---:|---:|
+| Python | 303.85 | 6.2500 | 33 | 20982, 23149 |
+| Rust FFI | 317.30 | 3.5300 | 33 | 15522, 22378 |
+| Async Worker (64 KiB) | 347.38 | 3.5614 | 7 | 17438, 19930 |
+
+Worker CPU/GiB fell ~10.6% compared with its earlier 16 KiB sample, and
+throughput rose ~12.5%. Within the new comparison, CPU/GiB is still ~0.9%
+above FFI and ~43.0% below pure Python. These are two short repetitions on
+one shared development host, not statistically conclusive throughput or
+production capacity. The -30% target relative to current FFI remains unmet;
+full actual policy/TLS/DNS paths, overload, longer transfers and soak remain
+qualification work. Retain the tested change for the integrated batch.
+

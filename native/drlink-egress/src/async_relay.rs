@@ -3,7 +3,7 @@
 //! Owned connected sockets close on every return or task cancellation. A dedicated
 //! authority watch starts true; ANY change or sender loss permanently revokes it.
 //! No forwarding while initial/periodic authorization is pending.
-use super::{Buffer, MAX_BUFFER};
+use super::{Buffer, CHUNK, MAX_BUFFER};
 use std::{future::Future, io, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
@@ -131,7 +131,10 @@ where
     }
     let (mut c2u, mut u2c) = (buffer(), buffer());
     let (mut cr, mut ur, mut cw, mut uw) = (true, true, true, true);
-    let mut scratch = [0u8; 16 * 1024];
+    // Allocate on first read; idle tasks do not carry a 64 KiB scratch.
+    // Match the legacy native read quantum while retaining per-event policy
+    // checks, bounded buffers and fair readiness selection.
+    let mut scratch = Vec::new();
     let mut last_data = now;
     let mut next_check = now; // Initial authorization before touching payload.
     let mut closed = Outcome::ClientClosed;
@@ -211,6 +214,9 @@ where
             Event::Deadline => continue,
             Event::Revoked => break Outcome::PolicyRevoked,
             Event::ClientRead(Ok(())) => {
+                if scratch.is_empty() {
+                    scratch.resize(CHUNK, 0);
+                }
                 let n = scratch.len().min(c2u.available());
                 match client.try_read(&mut scratch[..n]) {
                     Ok(0) => cr = false,
@@ -231,6 +237,9 @@ where
                 }
             }
             Event::UpstreamRead(Ok(())) => {
+                if scratch.is_empty() {
+                    scratch.resize(CHUNK, 0);
+                }
                 let n = scratch.len().min(u2c.available());
                 match upstream.try_read(&mut scratch[..n]) {
                     Ok(0) => {
