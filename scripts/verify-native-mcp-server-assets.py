@@ -9,6 +9,33 @@ SOURCES = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Carg
 def digest(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
 def git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+LINUX_BUILD_INPUTS = ("scripts/build-native-linux-assets.py",
+                      "scripts/native-linux-build-policy.json",
+                      "scripts/check-native-linux-abi.py")
+
+def verify_linux_build(record, target, source_head):
+    policy = json.loads((ROOT / LINUX_BUILD_INPUTS[1]).read_text())
+    host = record.get("linker_host")
+    expected = {
+        "build_script": digest(ROOT / LINUX_BUILD_INPUTS[0]),
+        "build_policy": digest(ROOT / LINUX_BUILD_INPUTS[1]),
+        "abi_audit": digest(ROOT / LINUX_BUILD_INPUTS[2]),
+        "rustc": policy["rustc"], "linker": "zig cc", "linker_version": policy["zig"],
+        "glibc_baseline": policy["glibc"],
+        "linker_target": target.split("-")[0] + "-linux-gnu." + policy["glibc"],
+    }
+    if not isinstance(host, str) or host not in policy["archives"]:
+        raise SystemExit(f"ERROR: unrecognized native linker host: {target}")
+    expected["linker_archive_sha256"] = policy["archives"][host]["sha256"]
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise SystemExit(f"ERROR: native Linux linker/build policy provenance mismatch: {target}")
+    if git("diff", "--quiet", source_head, "HEAD", "--", *LINUX_BUILD_INPUTS).returncode:
+        raise SystemExit(f"ERROR: Linux build recipe changed since build: {target}")
+    dirty = git("status", "--porcelain", "--untracked-files=all", "--", *LINUX_BUILD_INPUTS)
+    if dirty.returncode or dirty.stdout:
+        raise SystemExit(f"ERROR: Linux build recipe has working-tree changes: {target}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=sorted(REQUIRED))
@@ -41,7 +68,8 @@ def main() -> int:
         dirty = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCES)
         if dirty.returncode != 0 or dirty.stdout:
             raise SystemExit(f"ERROR: Rust MCP server build inputs are dirty: {target}")
-        if record.get("build_script") != digest(ROOT / "scripts/build-native-mcp-server.sh") or record.get("cargo_lock") != digest(ROOT / SOURCES[1]):
+        verify_linux_build(record, target, source_head)
+        if record.get("cargo_lock") != digest(ROOT / SOURCES[1]):
             raise SystemExit(f"ERROR: Rust MCP server build inputs changed: {target}")
         if record.get("sources") != {path: digest(ROOT / path) for path in SOURCES}:
             raise SystemExit(f"ERROR: Rust MCP server source checksums mismatch: {target}")

@@ -84,6 +84,23 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "working-tree changes"):
                 verifier.main()
 
+    def _linux_build_fields(self, verifier, fixture, target):
+        import shutil
+        for relative in verifier.LINUX_BUILD_INPUTS:
+            path = fixture / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, path)
+        policy = json.loads((fixture / verifier.LINUX_BUILD_INPUTS[1]).read_text())
+        return {
+            "build_script": verifier.digest(fixture / verifier.LINUX_BUILD_INPUTS[0]),
+            "build_policy": verifier.digest(fixture / verifier.LINUX_BUILD_INPUTS[1]),
+            "abi_audit": verifier.digest(fixture / verifier.LINUX_BUILD_INPUTS[2]),
+            "linker": "zig cc", "linker_version": policy["zig"], "linker_host": "x86_64",
+            "glibc_baseline": policy["glibc"],
+            "linker_target": target.split("-")[0] + "-linux-gnu." + policy["glibc"],
+            "linker_archive_sha256": policy["archives"]["x86_64"]["sha256"],
+        }
+
     def _fresh_target_fixture(self):
         spec = importlib.util.spec_from_file_location(
             "native_runtime_verifier_fixture", ROOT / "scripts/verify-native-runtime-assets.py")
@@ -123,7 +140,7 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                 "drlink-egress": hashlib.sha256(files["native/drlink-egress/Cargo.lock"]).hexdigest(),
                 "drlink-mcp-runtime": hashlib.sha256(files["native/drlink-mcp-runtime/Cargo.lock"]).hexdigest(),
             },
-            "build_script": hashlib.sha256(files["scripts/build-native-runtime-assets.sh"]).hexdigest(),
+            **self._linux_build_fields(verifier, fixture, target),
             "libraries": libraries,
         }
         (target_dir / "runtime-build.json").write_text(json.dumps(record), encoding="utf-8")
@@ -296,7 +313,7 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
         binary.chmod(0o755)
         record = directory / "mcp-server-build.json"
         data = {"schema": 1, "rustc": "1.75.0", "target": target, "source_head": "a"*40,
-                "build_script": verifier.digest(fixture / "scripts/build-native-mcp-server.sh"),
+                **self._linux_build_fields(verifier, fixture, target),
                 "cargo_lock": verifier.digest(fixture / verifier.SOURCES[1]),
                 "sources": {rel: verifier.digest(fixture / rel) for rel in verifier.SOURCES},
                 "binary": verifier.digest(binary)}
@@ -317,6 +334,28 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                                      "python3 ./scripts/verify-native-mcp-server-assets.py")), None)
                 self.assertIsNotNone(verifier)
                 self.assertLess(text.index(verifier), text.index(marker))
+
+    def test_linux_build_provenance_rejects_unpinned_linker_and_recipe(self):
+        verifier, fixture, target = self._fresh_target_fixture()
+        record = fixture / "lib/native" / target / "runtime-build.json"
+        data = json.loads(record.read_text())
+        mcp, mcp_fixture, _, mcp_record, mcp_data, _ = self._fresh_mcp_fixture()
+        for module, root, document, path in (
+            (verifier, fixture, data, record),
+            (mcp, mcp_fixture, mcp_data, mcp_record),
+        ):
+            with mock.patch.object(module, "ROOT", root), \
+                    mock.patch.object(module, "git", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    mock.patch.object(sys, "argv", ["verify-native-assets.py", "--target", target]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(), 0)
+                for key, value in (("glibc_baseline", "2.34"), ("linker", "cc"),
+                                   ("linker_archive_sha256", "0"*64), ("build_policy", "0"*64),
+                                   ("linker_target", "aarch64-linux-gnu.2.28")):
+                    with self.subTest(key=key):
+                        path.write_text(json.dumps(dict(document, **{key: value})))
+                        with self.assertRaisesRegex(SystemExit, "policy provenance mismatch"):
+                            module.main()
 
     def test_mcp_provenance_rejects_invalid_record_and_binary(self):
         verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()

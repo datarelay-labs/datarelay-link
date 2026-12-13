@@ -233,6 +233,7 @@ case "$mcp_target" in
 esac
 python3 scripts/verify-native-mcp-server-assets.py --target "$mcp_target"
 python3 scripts/verify-native-runtime-assets.py --target "$mcp_target"
+python3 scripts/check-native-linux-abi.py --target "$mcp_target"
 DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server" \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so" \
 python3 tests/test-umcp-rust-server.py

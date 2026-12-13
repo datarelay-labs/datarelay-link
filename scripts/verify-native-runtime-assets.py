@@ -31,6 +31,33 @@ def git(*args: str) -> subprocess.CompletedProcess:
                           stderr=subprocess.PIPE, text=True, check=False)
 
 
+LINUX_BUILD_INPUTS = ("scripts/build-native-linux-assets.py",
+                      "scripts/native-linux-build-policy.json",
+                      "scripts/check-native-linux-abi.py")
+
+def verify_linux_build(record, target, source_head):
+    policy = json.loads((ROOT / LINUX_BUILD_INPUTS[1]).read_text())
+    host = record.get("linker_host")
+    expected = {
+        "build_script": digest(ROOT / LINUX_BUILD_INPUTS[0]),
+        "build_policy": digest(ROOT / LINUX_BUILD_INPUTS[1]),
+        "abi_audit": digest(ROOT / LINUX_BUILD_INPUTS[2]),
+        "rustc": policy["rustc"], "linker": "zig cc", "linker_version": policy["zig"],
+        "glibc_baseline": policy["glibc"],
+        "linker_target": target.split("-")[0] + "-linux-gnu." + policy["glibc"],
+    }
+    if not isinstance(host, str) or host not in policy["archives"]:
+        raise SystemExit(f"ERROR: unrecognized native linker host: {target}")
+    expected["linker_archive_sha256"] = policy["archives"][host]["sha256"]
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise SystemExit(f"ERROR: native Linux linker/build policy provenance mismatch: {target}")
+    if git("diff", "--quiet", source_head, "HEAD", "--", *LINUX_BUILD_INPUTS).returncode:
+        raise SystemExit(f"ERROR: Linux build recipe changed since build: {target}")
+    dirty = git("status", "--porcelain", "--untracked-files=all", "--", *LINUX_BUILD_INPUTS)
+    if dirty.returncode or dirty.stdout:
+        raise SystemExit(f"ERROR: Linux build recipe has working-tree changes: {target}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -79,8 +106,9 @@ def main() -> int:
                            ("drlink-mcp-runtime", "native/drlink-mcp-runtime/Cargo.lock")):
             if record.get("cargo_locks", {}).get(crate) != digest(ROOT / rel):
                 raise SystemExit(f"ERROR: Cargo.lock provenance mismatch: {target}/{crate}")
-        script_hash = record.get("build_script")
-        if script_hash != digest(ROOT / "scripts/build-native-runtime-assets.sh"):
+        if target.endswith("-linux-gnu"):
+            verify_linux_build(record, target, source_head)
+        elif record.get("build_script") != digest(ROOT / "scripts/build-native-runtime-assets.sh"):
             raise SystemExit(f"ERROR: native build script provenance mismatch: {target}")
         libraries = record.get("libraries", {})
         expected_ext = ".dylib" if target.endswith("apple-darwin") else ".so"

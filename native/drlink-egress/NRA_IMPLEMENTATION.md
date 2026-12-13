@@ -287,3 +287,16 @@ Short local evaluator-only benchmark, not full gateway throughput or a
 statistically rigorous capacity test. 65.7% fewer SQL statements and 63.0%
 lower wall time in this fixture. Shared-plane implementation remains Python.
 Policy hotpath/canonical/internet parity/group/expiry suites 56 PASS.
+
+## Linux build ABI baseline
+
+Linux x86_64 and ARM64 release assets use
+`python3 scripts/build-native-linux-assets.py --target <linux-target>`.
+The recipe pins Rust 1.75.0, Zig 0.14.1 (per-host archive SHA-256) and GLIBC
+2.28, builds in a fresh private target directory, and checks the ELF imports
+before publishing package files. The two provenance records bind the recipe,
+policy, ABI auditor, actual linker target and toolchain archive digest.
+The existing macOS build script and provenance are unchanged. The earlier
+Linux shell builders do not create qualifying Linux records under this policy.
+A matching ABI baseline is necessary, not sufficient: actual Rocky Linux 8
+and native ARM runtime and install/upgrade/rollback acceptance are separate.

@@ -87,6 +87,20 @@ class LinuxAbiTests(unittest.TestCase):
                 self.assertIn("explicit native", proc.stderr)
                 self.assertIn("test library does not exist", proc.stderr)
 
+    def test_linux_linker_build_dependency_is_in_sbom(self):
+        spec = importlib.util.spec_from_file_location(
+            "linux_build_sbom", ROOT / "scripts/generate-sbom.py")
+        generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(generator)
+        policy = json.loads((ROOT / "scripts/native-linux-build-policy.json").read_text())
+        packages, edges = generator.dependency_inventory(ROOT)
+        zig = next(p for p in packages if p["name"] == "zig")
+        self.assertEqual(zig["versionInfo"], policy["zig"])
+        self.assertTrue(zig["comment"].startswith("scope=build"))
+        self.assertIn({"spdxElementId": zig["SPDXID"],
+                       "relationshipType": "BUILD_DEPENDENCY_OF",
+                       "relatedSpdxElement": "SPDXRef-Package-DataRelayLink"}, edges)
+
     def test_cli_status_codes_and_exact_inventory(self):
         for status, expected in (("ABI_BASELINE_PASS", 0), ("INCOMPATIBLE", 1)):
             row = {"status": status}

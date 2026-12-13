@@ -40,6 +40,7 @@ cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 python3 scripts/verify-native-runtime-assets.py
 python3 scripts/verify-native-mcp-server-assets.py
+python3 scripts/check-native-linux-abi.py
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
