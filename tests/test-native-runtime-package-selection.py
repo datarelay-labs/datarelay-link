@@ -391,6 +391,26 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 verifier.main()
 
+    def test_mcp_provenance_rejects_transport_module_drift_and_unlisted_modules(self):
+        verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
+        module = fixture / "native/drlink-mcp-server/src/control_transport.rs"
+        with mock.patch.object(verifier,"ROOT",fixture), \
+                mock.patch.object(verifier,"git",return_value=subprocess.CompletedProcess([],0,"","")), \
+                mock.patch.object(sys,"argv",["verify-native-mcp-server-assets.py","--target",target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verifier.main(),0)
+            original = module.read_bytes()
+            module.write_bytes(b"modified transport")
+            with self.assertRaises(SystemExit):
+                verifier.main()
+            module.write_bytes(original)
+            extra = module.with_name("additional.rs")
+            extra.write_text("unlisted source")
+            with self.assertRaises(SystemExit):
+                verifier.main()
+            extra.unlink()
+            self.assertEqual(verifier.main(),0)
+
     def test_mcp_provenance_rejects_symlink_and_failed_git_status(self):
         verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
         with mock.patch.object(verifier, "ROOT", fixture), \

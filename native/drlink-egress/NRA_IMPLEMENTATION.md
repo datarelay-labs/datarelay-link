@@ -801,3 +801,35 @@ the complete runtime inventory and boundary audit, fix any integration
 defects and regenerate the canonical assets/provenance/package once.
 Then begin consolidated testing and measured tuning, not another
 isolated performance-first loop.
+
+
+### I4 integrated source inventory and native build provenance
+
+Reviewed I1-I3 runtime entry points and packaging boundary. The selected
+source inventory is wired: Egress shared listener registry, bounded HTTP
+framing/body I/O and async connected-socket relay; native MCP front end
+and bounded authority transport with one durable job authority; POSIX
+native child exit observation, bounded input/output pump and Agent input.
+No second policy engine, new public service, account-selection change,
+database migration, or installed activation. Existing Go FRP, explicit
+legacy Egress/runtime fallback and Python policy/SQLite/metadata remain.
+Windows Job Object execution remains the current implementation;
+conditional full native rewrite awaits actual Windows measurements and
+separate scope. macOS retains bounded NOTE_EXIT checks. The existing
+Python authority's shutdown waits for active requests, as before; final
+long-request shutdown/recovery behavior is a qualification item.
+
+The new MCP control_transport module exposed an incomplete source hash
+inventory in the packaging verifier. Both builders now hash the whole
+Rust source inventory and the verifier checks the complete source tree
+for committed/working-tree drift, required module presence and exact
+source hashes. Focused provenance tests cover changed and unlisted
+modules and existing recipe/binary checks. No provenance relaxation.
+
+Native source build input is frozen for one existing native-assets-only
+matrix run (Linux x86_64, Linux aarch64, macOS arm64). The macOS package
+must be rebuilt too: the all-target runtime verifier rejects stale
+Darwin source provenance. Do not replace its manifest with a fabricated
+source SHA. Import only successful exact-source artifacts, verify all
+assets and rebuild the derived distribution once, then start consolidated
+qualification. Source completion is not product qualification or release.

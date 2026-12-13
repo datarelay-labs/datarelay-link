@@ -125,7 +125,8 @@ def build(target, archive, offline):
                        executables={"drlink-egress-worker": digest(staged / "drlink-egress-worker")},
                        libraries={n: digest(staged / n) for n in ASSETS if n.endswith(".so")})
         mcp_src = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock",
-                   "native/drlink-mcp-server/src/main.rs")
+                   *(p.relative_to(ROOT).as_posix() for p in
+                     sorted((ROOT / "native/drlink-mcp-server/src").rglob("*.rs"))))
         mcp = dict(common, cargo_lock=digest(ROOT / mcp_src[1]),
                    sources={r: digest(ROOT / r) for r in mcp_src},
                    binary=digest(staged / "drlink-mcp-server"))

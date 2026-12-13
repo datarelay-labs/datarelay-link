@@ -5,7 +5,9 @@ import argparse, hashlib, json, re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
-SOURCES = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock", "native/drlink-mcp-server/src/main.rs")
+SOURCES = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock",
+           "native/drlink-mcp-server/src/main.rs", "native/drlink-mcp-server/src/control_transport.rs")
+SOURCE_TREE = (*SOURCES[:2], "native/drlink-mcp-server/src")
 def digest(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
 def git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -63,15 +65,21 @@ def main() -> int:
             raise SystemExit(f"ERROR: invalid Rust MCP server build provenance: {record_path}")
         if git("merge-base", "--is-ancestor", source_head, "HEAD").returncode:
             raise SystemExit(f"ERROR: source HEAD is not an ancestor: {target}")
-        if git("diff", "--quiet", source_head, "HEAD", "--", *SOURCES).returncode:
+        if git("diff", "--quiet", source_head, "HEAD", "--", *SOURCE_TREE).returncode:
             raise SystemExit(f"ERROR: Rust MCP server source changed since build: {target}")
-        dirty = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCES)
+        dirty = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_TREE)
         if dirty.returncode != 0 or dirty.stdout:
             raise SystemExit(f"ERROR: Rust MCP server build inputs are dirty: {target}")
         verify_linux_build(record, target, source_head)
         if record.get("cargo_lock") != digest(ROOT / SOURCES[1]):
             raise SystemExit(f"ERROR: Rust MCP server build inputs changed: {target}")
-        if record.get("sources") != {path: digest(ROOT / path) for path in SOURCES}:
+        expected_sources = set(SOURCES[:2]) | {
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "native/drlink-mcp-server/src").rglob("*.rs")
+        }
+        if not set(SOURCES).issubset(expected_sources) or record.get("sources") != {
+            path: digest(ROOT / path) for path in expected_sources
+        }:
             raise SystemExit(f"ERROR: Rust MCP server source checksums mismatch: {target}")
         binary = record_path.parent / "drlink-mcp-server"
         if (not binary.is_file() or binary.is_symlink()
