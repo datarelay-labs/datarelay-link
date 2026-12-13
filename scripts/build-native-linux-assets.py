@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build the four Linux Rust assets with a pinned GLIBC baseline.
-Uses a fresh private build directory; no host package or container changes.
+Uses a fresh private build directory on the native host; no host package changes.
 """
 from __future__ import annotations
 
