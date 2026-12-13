@@ -6,6 +6,11 @@
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
+
+## Planned Native Runtime boundary (NRA; 2026-12-13)
+
+The existing implementation/schema below remains current until changed and qualified. The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) plans independent Rust Egress and existing Rust MCP transport with Python retaining single policy, identity, durable job, nonce, SQLite, audit and CLI authority. Use authenticated versioned local IPC with bounded requests, policy revision and revalidation, exact connection authorization, cancellation, crash/reconnect handling and fail-closed behavior. No parallel state authority, direct unauthorized native DB mutation, stale grant, or automatic replay of non-idempotent work. Review DB tail/lock contention and audit batching only where measured; no database replacement. Align Supervisor/Executor recovery contracts and qualify the whole admitted batch together under NRA-6.
+
 ## 1. Purpose and authority
 
 This document describes current internal control-plane structure and implementation constraints. It must not redefine the public model.

@@ -368,3 +368,7 @@ See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling term
 ## Planned restricted-network Agent deployment
 
 Owner-approved roadmap: mandatory Server-mediated Agent installation, dependency downloads, update and repair in both Direct and Enterprise single-443, regardless of Internet reachability. Reuse existing Controlled Egress under a short-lived enrollment/Agent grant when external dependencies are needed; optional Agent-local customer CONNECT proxy is independent. No external direct-download fallback or new public port. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. Direct and single-443 use configured existing endpoints; no OS-wide settings. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Not yet fully implemented or qualified.
+
+## Native Runtime architecture roadmap (planned)
+
+The [NRA-0–6 integrated architecture roadmap](docs/DATA_RELAY_ROADMAP.md) evolves the existing Rust relay and Native MCP transport into cohesive, bounded runtime components, while retaining Python control/policy/identity/state authority and official Go FRP. Event-driven Supervisor and Executor lifecycle improvements are integrated with the same development candidate. All admitted improvements are developed together with focused tests, followed by consolidated audit and final integrated qualification. These are planned changes, not installed features or performance claims; existing product and release gates remain unchanged.

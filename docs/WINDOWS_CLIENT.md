@@ -6,6 +6,10 @@ This client reuses the existing Data Relay Link allocator protocol (bootstrap re
 
 FRP pin: **0.71.0** Windows amd64 (`frp_0.71.0_windows_amd64.zip`).
 
+## Planned Native Runtime lifecycle improvement (NRA)
+
+The [integrated architecture roadmap](DATA_RELAY_ROADMAP.md) plans cross-platform executor and supervisor lifecycle improvements, preserving the Windows Agent's existing identity, permissions, install/recovery and Job Object semantics. A full native executor port is conditional on design evidence and separate scope approval; current PowerShell behavior remains supported. Final native Windows qualification is part of the integrated NRA-6 campaign.
+
 ## Install layout
 
 ```text

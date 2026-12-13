@@ -6,6 +6,10 @@
 
 **Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations and authorized actual VMs only. No alternative test infrastructure may replace missing native hosts.
 
+## Owner decision — integrated NRA development and qualification (2026-12-13)
+
+The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) requires all admitted architecture changes to be integrated before the final NRA-6 qualification campaign. During implementation use focused RED/GREEN and affected interface/security tests; consolidate audit/fix before freeze. Do not restart full regression, soak or Full User E2E after each subtask. Preserve active runs and independently selected E2E contracts; this rule does not delay an explicit E2E request or remove required coverage. Once frozen, use one shared exact HEAD and unified evidence ledger. Required two complete same-HEAD PASS runs for release and applicable retest after candidate changes remain mandatory.
+
 ### Test-method documentation proposal — review boundary (2026-11-01)
 
 [E2E_TEST_METHOD_POLICY.md](E2E_TEST_METHOD_POLICY.md) records the proposed three-track schedule, platform/assertion evidence schema, independent-oracle harness, resource locks and owner decision record; [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md) enumerates all 116 canonical IDs for owner applicability review. These are **draft design artifacts**, not permission to reduce this procedure's mandatory tests or to mutate a live RUN_ID. Preserve current per-scenario checkpoints until a versioned cell-events reducer is implemented, validated and approved. Existing AI/Direct actor authenticity, real traffic, 3,600-second Soak and two same-exact-HEAD complete passes remain unaltered.

@@ -7,6 +7,10 @@
 
 **Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations and authorized actual VMs only; no alternative test infrastructure may replace missing native hosts.
 
+## Owner decision — NRA integrated qualification scheduling (2026-12-13)
+
+For the [NRA architecture improvement batch](DATA_RELAY_ROADMAP.md), use one integrated implementation across NRA-0–5, targeted tests and contract/security regressions during development, and consolidated cross-component audit/fix before candidate freeze. Run full affected suites, mixed-load, soak, native-host and applicable user acceptance as one integrated NRA-6 campaign rather than once per subtask. Preserve existing independently requested E2E runs, exact-HEAD evidence, scenario counts, role coverage, real traffic, native-host rules and the two complete same-HEAD Full Real E2E PASS release gate. No test waiver, no synthetic replacement or retroactive PASS. This scheduling decision is not approval of unrelated draft matrix changes.
+
 ## 1. Non-negotiable quality and coexistence rules
 
 1. Preserve all 116 IDs, scenario assertions, genuine Direct/AI roles where required, negative security cases, supported platform and topology claims, real traffic, applicable 3,600-second soak and two complete same-HEAD Full Real E2E PASS runs. A Smoke, Delta or historical result does not replace any qualifying full run.

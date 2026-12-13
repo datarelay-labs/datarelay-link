@@ -3,6 +3,10 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** `VERSION_POLICY.md` is normative for version, channel, tag, and provenance behavior.
 
+## Planned Native Runtime migration/rollback (NRA)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) requires the Egress/MCP runtime boundary and Supervisor/Executor changes to preserve installed identity, public interfaces, policy/SQLite state, trust, job ownership and service reservations. Verify reproducible platform assets, source/artifact provenance, bounded quiesce, state compatibility, rollback to the known-good runtime and no unintended replay or permission widening. Perform focused upgrade/rollback regressions during development and final integrated exact-HEAD qualification after all admitted changes; no change to stable channels or release authority.
+
 ## 1. Product and Relay Engine versions are separate
 
 ```text

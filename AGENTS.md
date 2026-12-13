@@ -3,6 +3,11 @@
 This repository follows the canonical Engineering System:
 https://github.com/datarelay-labs/engineering-system
 
+
+## Integrated Native Runtime architecture execution (owner decision 2026-12-13)
+
+For the Link NRA-0–6 roadmap in `docs/DATA_RELAY_ROADMAP.md` and #302, treat NRA-0–5 as one integrated improvement batch, not separate full-test or release cycles. At a safe checkpoint, reconcile existing #347/#339/#332/#328 work and architecture boundaries once; preserve current workers and frozen candidates. Resolve conditional scope early, implement all admitted improvements, run targeted deterministic tests and affected security/contract regressions during development, and retain incremental commits. Complete one consolidated audit/fix pass before freezing the integrated candidate for NRA-6. Do not rerun whole-product regression, soak or Full User E2E after each NRA subtask. Required exact-HEAD, native-host, security, release and two same-HEAD complete Full Real E2E PASS gates remain mandatory; candidate changes require applicable requalification. No scope/permission/production/release expansion. Existing explicitly requested independent E2E tasks remain governed by their own contracts; this scheduling rule is for NRA development, not a reason to block them.
+
 ## Context budget
 
 Always read:

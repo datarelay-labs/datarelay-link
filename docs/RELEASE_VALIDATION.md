@@ -7,6 +7,10 @@ Current project version **2.4.0** / FRP **0.71.0**
 
 Published tags are immutable.
 
+## Planned NRA integrated qualification boundary (2026-12-13)
+
+For the [integrated Native Runtime Architecture roadmap](DATA_RELAY_ROADMAP.md), use focused deterministic and affected security/contract tests while implementing NRA-0–5; after all admitted changes and consolidated audit/fix are integrated, freeze one exact candidate and run NRA-6 as one coordinated campaign. Include full affected functional regression, shared MCP/Egress load, existing 3600s soak plus planned 24h stability, native real-host lifecycle, authorization/negative tests, packaging, upgrade/rollback and public acceptance as applicable. This is not release authorization or a waiver: required scenario/role coverage, exact-source CI, two full real E2E PASS runs on the same HEAD, and requalification after relevant changes remain intact.
+
 ### User E2E execution matrix
 
 The canonical role-based real-user execution matrix is:

@@ -7,6 +7,11 @@
 `Data Relay Link` **2.4.0**
 Pinned FRP version: **0.71.0**
 
+
+## Native Runtime trust boundary (planned NRA architecture)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) changes runtime ownership, not security authority. Native Egress/MCP transport must enforce bounded, authenticated, versioned local IPC, exact validated destination binding, policy revision/revalidation and revocation; missing or stale authority fails closed. Existing OAuth/AI Identity/AI Access, OS account/root controls, Job Ownership, SQLite/nonce/audit authority, TLS and SSRF/DNS-rebinding defense remain unchanged. Do not bypass denied decisions via fallback, duplicate policy state, or replay mutating work after loss. Run focused negative/security regressions during implementation and full applicable security verification on the final integrated candidate.
+
 ## 1. Security principle
 
 Data Relay Link fails closed on invalid, ambiguous, or unsafe state. Remote Access retains the v2.4 BLACKLIST / WHITELIST compatibility model, while Internet Access and AI Access are WHITELIST-only and deny-by-default.

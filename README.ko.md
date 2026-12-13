@@ -366,3 +366,7 @@ automatic firewall / DNS management
 ## 제한망 Agent 설치 개선 계획 (미구현)
 
 기존 Controlled Egress를 재사용하여 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고, 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 신규 공개 포트는 추가하지 않습니다. Direct 및 Single-443 공통 적용 예정입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
+
+## Native Runtime 아키텍처 개선 로드맵 (계획)
+
+[NRA-0~6 통합 로드맵](docs/DATA_RELAY_ROADMAP.md)은 기존 Rust Relay 및 Native MCP 구현을 재사용하여 독립적인 비동기 Egress 처리 엔진과 MCP Transport를 완성하고, Agent·Executor·FRP Supervisor의 이벤트 기반 수명주기 및 장애 복구를 개선한다. Python은 CLI·인증·정책·SQLite 상태의 단일 권위를 유지하며 공식 FRP(Go)와 Shell/PowerShell 설치·복구를 보존한다. 적용할 개선 사항을 하나의 통합 후보에 구현하고 개발 중에는 집중 테스트를 수행한다. 통합 감사·수정 이후 최종 검증을 일괄 수행하되, 기존 보안·정확한 HEAD·동일 HEAD의 Full Real E2E 2회 규칙은 완화하지 않는다. 향후 계획이며 현재 설치 기능이나 실측 성능을 주장하지 않는다.

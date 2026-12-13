@@ -13,6 +13,13 @@ Development builds must display an identity equivalent to `2.4.0-dev+g<shortsha>
 (with exact Source HEAD shown separately), not plain `2.4.0`.
 Current pinned Relay Engine (FRP): **v0.71.0**
 
+
+## Native Runtime architecture direction (planned; owner decision 2026-12-13)
+
+The product will evolve the bounded Rust acceleration work into an independent asynchronous Egress data plane and reuse the existing Rust Native MCP transport candidate. Python remains the sole CLI, configuration, identity, authorization, policy, durable job and SQLite/audit authority; official FRP remains Go. Shell/PowerShell installation and recovery remain supported. Improve Executor and Agent/FRP Supervisor lifecycle through event-driven design, bounded resources and durable reconciliation; decide native implementation only within admitted scope. This does not change public protocols, supported release scope, security invariants, identity preservation or current installed behavior.
+
+The canonical [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) defines one integrated architecture improvement batch. Use focused tests during implementation, one consolidated audit/fix cycle and integrated exact-HEAD qualification after all admitted changes. No repeated full qualification per subsystem, no relaxation of existing acceptance or two same-HEAD Full Real E2E release gates.
+
 ## 1. Product definition
 
 Data Relay Link is a lightweight secure connectivity gateway for isolated and restricted networks.
