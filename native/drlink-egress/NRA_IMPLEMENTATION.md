@@ -95,3 +95,19 @@ probe exercises a private temporary listener on one Tokio runtime, including
 two live sessions, overload, duplicate ID, incorrect UID and shutdown.
 No systemd unit, production socket provisioning or gateway routing changed.
 
+
+## Implemented bounded Python policy coordinator
+
+One asyncio readiness thread handles the per-session control channels. A fixed
+policy pool admits a callback only after a worker permit is available; the
+permit remains held until the real callback ends, even on timeout. Completion
+callbacks use a separate bounded pool, and the admitted session slot remains
+reserved until terminal cleanup. Transport reads, decision replies and terminal
+receipts are separated; timeout, EOF, ambiguous records or a failed reply close
+the authority channel and report a missing receipt as failure. No retry or
+fallback. Shutdown closes sessions and drains callbacks; the actual policy and
+audit callbacks must be bounded (Python cannot interrupt a running SQLite/DNS
+call). This coordinator is not yet wired into installed services or public
+listeners. Its real local IPC fixture covers concurrent slow/fast policy,
+capacity, timeout, immediate shutdown and exactly-once completion.
+

@@ -1,0 +1,170 @@
+"""Bounded policy-broker coordinator for the private native Egress worker.
+
+One asyncio readiness loop, fixed policy and completion pools. No per-session
+Python threads. Each admitted slot is retained through terminal cleanup.
+Authorization callbacks must use isolated policy snapshots and be bounded;
+Python cannot forcibly cancel an already-running policy callback.
+"""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import logging
+import threading
+
+LOG = logging.getLogger(__name__)
+
+
+class BrokerCoordinator:
+    def __init__(self, *, max_sessions, policy_workers=4, completion_workers=2,
+                 decision_timeout=1.0, control_timeout=4.0):
+        if not (0 < policy_workers <= max_sessions and
+                0 < completion_workers <= max_sessions and
+                0 < decision_timeout < control_timeout):
+            raise ValueError("invalid broker capacity or timeout")
+        self._slots = threading.BoundedSemaphore(max_sessions)
+        self._lock = threading.Lock()
+        self._policy_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=policy_workers, thread_name_prefix="egress-policy")
+        self._completion_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=completion_workers, thread_name_prefix="egress-receipt")
+        self._policy_limit = policy_workers
+        self._decision_timeout = decision_timeout
+        self._control_timeout = control_timeout
+        self._ready = threading.Event()
+        self._closing = False
+        self._thread = threading.Thread(target=self._run, name="egress-broker", daemon=True)
+        self._thread.start()
+        self._ready.wait()
+
+    def _run(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._active = set()
+        self._serving = set()
+        self._policy_slots = asyncio.Semaphore(self._policy_limit)
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    def submit(self, session, complete):
+        """Return True iff coordinator owns session and exactly-once cleanup.
+
+        False leaves ownership with caller, who must close and release.
+        Session is already handed off and must never be retried on rejection.
+        """
+        with self._lock:
+            if self._closing or not self._slots.acquire(blocking=False):
+                return False
+            try:
+                self._loop.call_soon_threadsafe(self._start, session, complete)
+            except BaseException:
+                self._slots.release()
+                raise
+            return True
+
+    def _start(self, session, complete):
+        task = self._loop.create_task(self._serve(session, complete))
+        self._active.add(task)
+        task.add_done_callback(self._active.discard)
+
+    async def _readable(self, channel):
+        future = self._loop.create_future()
+        fd = channel.fileno()
+        def ready():
+            if not future.done():
+                future.set_result(None)
+        self._loop.add_reader(fd, ready)
+        try:
+            await future
+        finally:
+            self._loop.remove_reader(fd)
+
+    async def _authorize(self, session):
+        # Acquire before submitting: no unbounded executor backlog. The
+        # permit is returned only when the underlying callback really ends,
+        # even when its awaiting session has timed out or been cancelled.
+        await self._policy_slots.acquire()
+        try:
+            work = self._loop.run_in_executor(
+                self._policy_pool, session.authorize,
+                session.client_peer, session.upstream_peer, session.revision)
+        except BaseException:
+            self._policy_slots.release()
+            raise
+        def done(future):
+            self._policy_slots.release()
+            if not future.cancelled():
+                future.exception()
+        work.add_done_callback(done)
+        return await asyncio.shield(work)
+
+    async def _decision(self, session):
+        # Watch for broker channel loss or unsolicited records even while a
+        # slow policy callback is running. Treat either as ambiguous failure.
+        policy = self._loop.create_task(self._authorize(session))
+        readable = self._loop.create_task(self._readable(session.channel))
+        try:
+            done, _ = await asyncio.wait(
+                (policy, readable), timeout=self._decision_timeout,
+                return_when=asyncio.FIRST_COMPLETED)
+            if readable in done or policy not in done:
+                raise OSError("native egress authorization interrupted or timed out")
+            session.reply(policy.result())
+        finally:
+            for task in (policy, readable):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(policy, readable, return_exceptions=True)
+
+    async def _serve(self, session, complete):
+        receipt = None
+        task = asyncio.current_task()
+        self._serving.add(task)
+        try:
+            while not self._closing:
+                await asyncio.wait_for(self._readable(session.channel), self._control_timeout)
+                try:
+                    receipt = session.receive()
+                except BlockingIOError:
+                    continue
+                if receipt is not None:
+                    break
+                await self._decision(session)
+        except (Exception, asyncio.CancelledError):
+            # Missing/invalid receipt is failure, not evidence of revocation
+            # or delivery. Closing authority channel prevents continuation.
+            receipt = None
+        finally:
+            self._serving.discard(task)
+            session.close()
+            try:
+                await self._loop.run_in_executor(self._completion_pool, complete, receipt)
+            except Exception:
+                LOG.exception("native egress terminal cleanup failed")
+            finally:
+                self._slots.release()
+
+    async def _drain(self):
+        tasks = tuple(self._active)
+        for task in tuple(self._serving):
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def close(self):
+        """Stop admissions, close active channels and drain terminal callbacks."""
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+        asyncio.run_coroutine_threadsafe(self._drain(), self._loop).result()
+        # Drain the real workers before stopping the loop, including timed-out
+        # callbacks; a caller must not use an unbounded authorization function.
+        self._policy_pool.shutdown(wait=True)
+        self._completion_pool.shutdown(wait=True)
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()

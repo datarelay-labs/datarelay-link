@@ -330,6 +330,97 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(stats["completed"], 0)
         self.assertEqual(stats["failed"], 0)
 
+    def test_coordinator_parallel_policy_and_terminal_cleanup(self):
+        import queue
+        import threading
+        from drlink_egress_broker import BrokerCoordinator
+        path, stop, process = self._listener(4)
+        coordinator = BrokerCoordinator(max_sessions=2, policy_workers=2, completion_workers=1,
+                                        decision_timeout=0.8, control_timeout=3)
+        self.addCleanup(coordinator.close)
+        outcomes = queue.Queue()
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        slow, slow_client, slow_origin = self._listener_broker(path, b"s"*16)
+        def slow_auth(*args):
+            entered.set()
+            if not release.wait(2):
+                return None
+            return args[-1]
+        slow.authorize = slow_auth
+        self.assertTrue(coordinator.submit(slow, lambda r: outcomes.put(("slow", r))))
+        self.assertTrue(entered.wait(2))
+        fast, client, origin = self._listener_broker(path, b"f"*16)
+        self.assertTrue(coordinator.submit(fast, lambda r: outcomes.put(("fast", r))))
+        client.sendall(b"ping")
+        client.shutdown(socket.SHUT_WR)
+        self.assertEqual(origin.recv(4), b"ping")
+        self.assertEqual(origin.recv(1), b"")
+        origin.shutdown(socket.SHUT_WR)
+        self.assertEqual(client.recv(1), b"")
+        name, receipt = outcomes.get(timeout=2)
+        self.assertEqual(name, "fast")
+        self.assertEqual(receipt["upstream_bytes"], 4)
+        release.set()
+        slow_client.sendall(b"slow")
+        slow_client.shutdown(socket.SHUT_WR)
+        self.assertEqual(slow_origin.recv(4), b"slow")
+        self.assertEqual(slow_origin.recv(1), b"")
+        slow_origin.shutdown(socket.SHUT_WR)
+        self.assertEqual(slow_client.recv(1), b"")
+        self.assertEqual(outcomes.get(timeout=2)[0], "slow")
+        coordinator.close()
+        stats = self._listener_result(stop, process)
+        self.assertEqual(stats["completed"], 2)
+
+    def test_coordinator_capacity_timeout_and_shutdown(self):
+        import queue
+        import threading
+        from drlink_egress_broker import BrokerCoordinator
+        path, stop, process = self._listener(4)
+        coordinator = BrokerCoordinator(max_sessions=1, policy_workers=1, completion_workers=1,
+                                        decision_timeout=0.15, control_timeout=3)
+        self.addCleanup(coordinator.close)
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        outcomes = queue.Queue()
+        broker, client, origin = self._listener_broker(path, b"1"*16)
+        def stuck(*args):
+            entered.set()
+            release.wait(2)
+            return args[-1]
+        broker.authorize = stuck
+        self.assertTrue(coordinator.submit(broker, outcomes.put))
+        self.assertTrue(entered.wait(2))
+        other, oc, oo = self._listener_broker(path, b"2"*16)
+        self.assertFalse(coordinator.submit(other, outcomes.put))
+        other.close()
+        self.assertIsNone(outcomes.get(timeout=2))
+        self.assertEqual(origin.recv(1), b"")
+        self.assertEqual(oo.recv(1), b"")
+        release.set()
+        coordinator.close()
+        self.assertTrue(outcomes.empty())
+        stats = self._listener_result(stop, process)
+        self.assertEqual(stats["completed"], 2)
+
+    def test_coordinator_immediate_shutdown_completes_every_admitted_slot(self):
+        import queue
+        from drlink_egress_broker import BrokerCoordinator
+        path, stop, process = self._listener(4)
+        coordinator = BrokerCoordinator(max_sessions=3, policy_workers=1, completion_workers=1)
+        self.addCleanup(coordinator.close)
+        outcomes = queue.Queue()
+        for i in range(1, 4):
+            broker, client, origin = self._listener_broker(path, bytes([i])*16)
+            self.assertTrue(coordinator.submit(broker, outcomes.put))
+        coordinator.close()
+        self.assertEqual(outcomes.qsize(), 3)
+        self.assertFalse(coordinator.submit(broker, outcomes.put))
+        self._listener_result(stop, process)
+
 
 if __name__ == "__main__":
     unittest.main()

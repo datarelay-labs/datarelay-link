@@ -152,10 +152,13 @@ class BrokerSession:
         self.closed = True
         self.channel.close()
 
-    def step(self):
-        """Return None after a decision or a terminal receipt dict on closure."""
+    def receive(self):
+        """Read one CHECK (None) or terminal receipt, without calling policy."""
         if self.closed:
             raise RuntimeError("native egress broker session is closed")
+        if getattr(self, "_pending", False):
+            self.close()
+            raise OSError("unexpected record during authorization")
         try:
             data = _receive_control(self.channel)
         except BlockingIOError:
@@ -168,8 +171,6 @@ class BrokerSession:
             if data[:5] != MAGIC_VERSION or data[6:22] != self.session or revision != self.revision:
                 raise OSError("native egress control identity or revision mismatch")
             if kind == RECEIPT:
-                # The worker can terminate before the first check; a receipt
-                # may also arrive after it timed out waiting for our reply.
                 if sequence != self.sequence or data[38] not in range(5):
                     raise OSError("invalid native egress terminal receipt")
                 if self.denied and data[38] != 3:
@@ -181,7 +182,17 @@ class BrokerSession:
             if kind != CHECK or self.denied or sequence != self.sequence + 1 or any(data[38:]):
                 raise OSError("invalid or replayed native egress authorization check")
             self.sequence = sequence
-            allowed = self.authorize(self.client_peer, self.upstream_peer, self.revision)
+            self._pending = True
+            return None
+        except BaseException:
+            self.close()
+            raise
+
+    def reply(self, allowed):
+        """Reply once to the pending CHECK; close on any ambiguity."""
+        try:
+            if self.closed or not getattr(self, "_pending", False):
+                raise OSError("no pending authorization check")
             if allowed is not None and (type(allowed) is not int or not self.revision <= allowed < 2**64):
                 raise OSError("invalid authorization revision")
             self.denied = allowed is None
@@ -192,7 +203,19 @@ class BrokerSession:
             if self.channel.send(response, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != CONTROL_LEN:
                 raise OSError("incomplete native egress control reply")
             self.revision = response_revision
-            return None
+            self._pending = False
         except BaseException:
             self.close()
             raise
+
+    def step(self):
+        """Compatibility helper for the focused synchronous fixture."""
+        receipt = self.receive()
+        if receipt is not None:
+            return receipt
+        try:
+            self.reply(self.authorize(self.client_peer, self.upstream_peer, self.revision))
+        except BaseException:
+            self.close()
+            raise
+        return None
