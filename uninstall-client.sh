@@ -453,6 +453,28 @@ fi
 # the same cross-role lock before stopping services or deleting any fixture.
 # macOS Agent lifecycle has its own launchd path and does not use the Linux
 # /run lock protocol.
+# Bash 3.2 compatible descriptor allocation (numbered fds only). Linux-only:
+# the Darwin path below never reaches these helpers. Self-contained on purpose:
+# the uninstaller must also work from stdin or without the product lib tree.
+frp_u_open_role_lock_fd() {
+  local lock_file="$1" fd
+  FRP_UNINSTALL_ROLE_LOCK_FD=""
+  [[ -d /proc/self/fd ]] || return 1
+  for ((fd = 10; fd < 256; fd++)); do
+    [[ -e "/proc/self/fd/${fd}" || -L "/proc/self/fd/${fd}" ]] && continue
+    eval "exec $fd>>\"\$lock_file\"" || return 1
+    FRP_UNINSTALL_ROLE_LOCK_FD="$fd"
+    return 0
+  done
+  return 1
+}
+
+frp_u_close_role_lock_fd() {
+  local fd="${1:-}"
+  [[ "$fd" =~ ^[0-9]+$ ]] || return 0
+  eval "exec $fd>&-"
+}
+
 if ! frp_u_is_darwin && [[ -z "${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}" || -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
   role_lock="${DRLINK_HOST_ROLE_LOCK_FILE:-/run/drlink-host-role-install.lock}"
   mkdir -p "$(dirname "$role_lock")"
@@ -466,14 +488,18 @@ if ! frp_u_is_darwin && [[ -z "${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT
     echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
     exit 1
   fi
-  exec {FRP_UNINSTALL_ROLE_LOCK_FD}>>"$role_lock"
+  if ! frp_u_open_role_lock_fd "$role_lock"; then
+    echo "ERROR: unable to open shared host-role lock." >&2
+    echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
+    exit 1
+  fi
   if ! flock -n "$FRP_UNINSTALL_ROLE_LOCK_FD"; then
     echo "ERROR: another Server or Agent lifecycle operation is already running." >&2
     echo "FAILURE_CLASS=LOCK_CONTENTION" >&2
     exit 1
   fi
   chmod 600 "$role_lock" 2>/dev/null || true
-  trap 'flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true; exec {FRP_UNINSTALL_ROLE_LOCK_FD}>&-' EXIT
+  trap 'flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true; frp_u_close_role_lock_fd "$FRP_UNINSTALL_ROLE_LOCK_FD"' EXIT
 fi
 
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then

@@ -451,7 +451,18 @@ frp_apply_candidate() (
   local worker_lock worker_fd
   worker_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
   frp_require_safe_write_path "$worker_lock" || return 1
-  exec {worker_fd}>>"$worker_lock" || return 1
+  # Bash 3.2 (macOS) has no `{var}` descriptor allocation: pick the first free
+  # numbered fd >= 10. `command true` keeps a bad-fd redirection non-fatal.
+  worker_fd=10
+  while ((worker_fd < 256)); do
+    if eval "command true >&${worker_fd}" 2>/dev/null; then
+      worker_fd=$((worker_fd + 1))
+      continue
+    fi
+    break
+  done
+  ((worker_fd < 256)) || return 1
+  eval "exec ${worker_fd}>>\"\$worker_lock\"" || return 1
   chmod 0600 "$worker_lock" || return 1
   if ! python3 - "$worker_fd" <<'PYWORKER'
 import fcntl, sys

@@ -650,7 +650,7 @@ frp_client_upgrade_from_this_tree() {
   local source="${FRP_CLIENT_UPDATE_SOURCE:-${_FRP_INSTALL_CLIENT_DIR}}"
   local check_only=0
   local kind="bundle"
-  local lock_fd lock rc portable_lock=0
+  local lock lock rc portable_lock=0
   if [[ "${FRP_CLIENT_UPDATE_CHECK:-}" == "1" ]]; then
     check_only=1
   fi
@@ -676,10 +676,15 @@ frp_client_upgrade_from_this_tree() {
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       fi
-      exec {lock_fd}>>"$lock"
-      if ! flock -n "$lock_fd"; then
+      if ! frp_open_linux_lock_fd "$lock"; then
+        echo "ERROR: unable to open host role installation lock." >&2
+        frp_emit_failure_class INSTALL_PRECHECK_FAILED
+        return 1
+      fi
+      if ! flock -n "$FRP_LINUX_LOCK_FD"; then
         echo "ERROR: another Server or Agent installation/update is already running." >&2
-        exec {lock_fd}>&-
+        frp_close_linux_lock_fd "$FRP_LINUX_LOCK_FD"
+        FRP_LINUX_LOCK_FD=""
         frp_emit_failure_class CLIENT_LOCK_BUSY
         return 1
       fi
@@ -690,9 +695,10 @@ frp_client_upgrade_from_this_tree() {
   else
     rc=$?
   fi
-  if [[ -n "${lock_fd:-}" ]]; then
-    flock -u "$lock_fd" 2>/dev/null || true
-    exec {lock_fd}>&- 2>/dev/null || true
+  if [[ -n "${FRP_LINUX_LOCK_FD:-}" ]]; then
+    flock -u "$FRP_LINUX_LOCK_FD" 2>/dev/null || true
+    frp_close_linux_lock_fd "$FRP_LINUX_LOCK_FD" 2>/dev/null || true
+    FRP_LINUX_LOCK_FD=""
   fi
   if [[ "$portable_lock" == "1" ]]; then
     frp_release_host_role_directory_lock "$lock"

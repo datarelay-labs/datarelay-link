@@ -3126,6 +3126,27 @@ frp_host_role_lock_path() {
   fi
 }
 
+# Bash 3.2 compatible host-role lock descriptor allocation. Call only on Linux;
+# Darwin uses the directory lock and must never inspect /proc/self/fd.
+frp_open_linux_lock_fd() {
+  local lock_file="$1" fd
+  FRP_LINUX_LOCK_FD=""
+  [[ "$(uname -s)" == Linux && -d /proc/self/fd ]] || return 1
+  for ((fd = 10; fd < 256; fd++)); do
+    [[ -e "/proc/self/fd/${fd}" || -L "/proc/self/fd/${fd}" ]] && continue
+    eval "exec ${fd}>>\"\$lock_file\"" || return 1
+    FRP_LINUX_LOCK_FD="$fd"
+    return 0
+  done
+  return 1
+}
+
+frp_close_linux_lock_fd() {
+  local fd="${1:-}"
+  [[ "$fd" =~ ^[0-9]+$ ]] || return 0
+  eval "exec ${fd}>&-"
+}
+
 frp_acquire_host_role_directory_lock() {
   local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
   if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then

@@ -601,7 +601,7 @@ assert server_upgrade.index("frp_require_single_host_role server") < server_upgr
 server_lock = server.split("frp_server_lock_path() {", 1)[1].split("\n}", 1)[0]
 assert "frp_host_role_lock_path" in server_lock
 assert "frp_host_role_lock_path" in client
-assert "flock -n \"$lock_fd\"" in client_upgrade
+assert 'flock -n "$FRP_LINUX_LOCK_FD"' in client_upgrade
 windows_installer = (root / "windows/install-client.ps1").read_text(encoding="utf-8")
 windows_lock = (root / "windows/lib/FrpLock.ps1").read_text(encoding="utf-8")
 windows_lock_test = (root / "tests/windows/test-client-lock.ps1").read_text(encoding="utf-8")

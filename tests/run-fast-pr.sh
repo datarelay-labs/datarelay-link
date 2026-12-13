@@ -191,6 +191,8 @@ bash tests/test-guided-ux.sh
 bash tests/test-proxy-readiness-session-causality.sh
 bash tests/test-client-proxy-health-wait.sh
 bash tests/test-macos-proxy-wait-cursor.sh
+bash tests/test-macos-bash32-client.sh
+bash tests/test-macos-bash32-host-role-lock.sh
 python3 tests/test-enrollment-public-guidance.py
 python3 tests/test-no-legacy-current-surface.py
 python3 tests/test-canonical-runtime-policy.py
