@@ -254,3 +254,36 @@ Source-only packaging change; all target binaries and derived release bundles
 must be rebuilt and qualified before promotion. Do not substitute a binary
 from another target or old source when a native build is unavailable.
 
+
+## Canonical policy admission and evaluation follow-up
+
+Native HTTP and CONNECT verify the kernel connected peer against the
+approved candidate addresses and port before payload transmission. HTTP
+refreshes authorization after body framing/spooling and DNS resolution,
+before dialing. Native Fixed TCP filters the resolved candidate set through
+the current canonical Internet Access policy and revalidates its exact
+connected candidate and immutable destination. No test-only policy exception.
+Real disposable SQLite policy negative tests and isolated socket handoff
+tests are distinct from a real authorized-origin end-to-end positive test.
+
+The Internet Access evaluator now reuses source/service/rule facts and
+destination match results within one coherent SQLite read transaction only.
+No cross-request cache, no policy/generation/expiry bypass. Existing caller
+transactions remain owned by the caller. The existing explanatory traces,
+candidate order and matching rules are preserved.
+
+Measured on dev-drlink, disposable SQLite fixture, 12 rules (mixed FQDN
+and IP), four candidates, 100 evaluations per version, one pinned snapshot
+per evaluation. tests/run-nra-policy-comparison.py counts SQL statements
+including transaction boundaries and validates authorized candidate results.
+
+| Metric | Before | After |
+|---|---:|---:|
+| SQL statements/evaluation | 922 | 316 |
+| Mean wall ms/evaluation | 23.9333 | 8.8639 |
+| Mean CPU ms/evaluation | 23.8701 | 8.8341 |
+
+Short local evaluator-only benchmark, not full gateway throughput or a
+statistically rigorous capacity test. 65.7% fewer SQL statements and 63.0%
+lower wall time in this fixture. Shared-plane implementation remains Python.
+Policy hotpath/canonical/internet parity/group/expiry suites 56 PASS.

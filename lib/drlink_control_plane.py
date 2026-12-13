@@ -4233,6 +4233,7 @@ class ControlPlane:
         )
         return "\n".join(lines) + "\n"
 
+    @coherent_read
     def evaluate_internet_access(
         self,
         source_ip: str,
@@ -4346,23 +4347,34 @@ class ControlPlane:
                     return True
             return False
 
+        # Reuse only within this evaluation, never across policy revisions or
+        # admission/expiry decisions. Both aggregate explanations and the
+        # candidate decisions consume exactly the same rule facts.
+        facts = [(row, _rule_src_svc(row)) for row in rule_rows]
+        destination_matches = {}
+
+        def matches_destination(row, candidate):
+            key = (row["id"], candidate)
+            if key not in destination_matches:
+                destination_matches[key] = _dest_ok(row, candidate)
+            return destination_matches[key]
+
         # Aggregate traces use hostname-level destination match (any candidate).
         traces = []
         matched = []
         ambiguous_managed_source_rules = []
-        for rule_row in rule_rows:
-            view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+        for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
             if normalized_candidates is None:
-                dst_ok = _dest_ok(rule_row, None)
+                dst_ok = matches_destination(rule_row, None)
             else:
                 dst_ok = False
                 for cand in normalized_candidates:
-                    if _dest_ok(rule_row, cand):
+                    if matches_destination(rule_row, cand):
                         dst_ok = True
                         break
                 # FQDN selectors match hostname without needing a candidate IP.
                 if not dst_ok and not is_ip_literal:
-                    dst_ok = _dest_ok(rule_row, None)
+                    dst_ok = matches_destination(rule_row, None)
             hit = bool(src_ok and dst_ok and svc_ok)
             managed_source_ambiguous = bool(
                 managed_source and not src_ok and dst_ok and svc_ok
@@ -4389,12 +4401,11 @@ class ControlPlane:
             for cand in normalized_candidates:
                 cand_matched = []
                 cand_ambiguous_managed_source = []
-                for rule_row in rule_rows:
-                    view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+                for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
                     # Per-candidate: Host/CIDR vs cand, or FQDN vs hostname (non-literal).
-                    dst_ok = _dest_ok(rule_row, cand)
+                    dst_ok = matches_destination(rule_row, cand)
                     if not dst_ok and not is_ip_literal:
-                        dst_ok = _dest_ok(rule_row, None)
+                        dst_ok = matches_destination(rule_row, None)
                     if src_ok and dst_ok and svc_ok:
                         cand_matched.append(view)
                     elif managed_source and dst_ok and svc_ok:
