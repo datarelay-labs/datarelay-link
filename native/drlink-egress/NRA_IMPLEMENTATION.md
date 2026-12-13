@@ -184,3 +184,27 @@ Access policy decision or a native worker handoff candidate. No new grant
 permission, scope or exposure. Record the measured decision during integrated
 qualification; do not claim Grant Relay Rust conversion.
 
+
+## Measured relay baseline (2026-12-13, dev-drlink)
+
+The isolated `tests/run-nra-relay-comparison.py` fixture uses real loopback TCP
+sockets, exact peer-checked worker handoff, a trivial authority callback, and a
+separate client/origin driver process. CPU includes service startup, equal
+minimum setup/idle hold (2.5 s), transfer and child reaping, but excludes driver
+CPU. No full gateway, TLS, DNS, SQLite policy or production capacity claim.
+Rust 1.75 release worker, existing packaged FFI library, 32 connections x 8 MiB,
+two runs per mode, all bytes and terminal receipts verified:
+
+| Mode | Throughput MiB/s (mean) | CPU seconds/GiB (mean) | Idle active threads | PSS KiB (two samples) |
+|---|---:|---:|---:|---:|
+| Python | 277.78 | 6.6569 | 33 | 20625, 22089 |
+| Rust FFI | 306.83 | 3.8053 | 33 | 15535, 21577 |
+| Async Worker | 308.85 | 3.9841 | 5, 7 | 17771, 19667 |
+
+Worker thread count is materially lower, but CPU/GiB is ~4.7% higher than
+FFI in this short fixture. No claim of the NRA -30% target against current
+FFI. Next: optimize async read/write hot path with bounded lazy buffers and
+recheck the same workload, then use a real-policy full-path harness before
+installed activation. Benchmark uses the existing authority seam only; do not
+weaken actual DNS/SSRF or peer validation for a benchmark.
+
