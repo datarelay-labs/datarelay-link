@@ -393,6 +393,8 @@ class LongJobTests(unittest.TestCase):
     def test_restart_adopts_running_job_and_reports_done(self):
         self.sup.start("j-re", "sleep 1; echo survived", owner="p1", host_id="h1",
                        execution_timeout=30)
+        original = self.sup._procs["j-re"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()
         reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
                                page_limit=1024, max_execution_seconds=60)
@@ -406,6 +408,8 @@ class LongJobTests(unittest.TestCase):
 
     def test_restart_with_unconfirmed_death_is_unknown_never_guessed(self):
         rec = self.sup.start("j-unk", "sleep 300", owner="p1", host_id="h1", execution_timeout=50)
+        original = self.sup._procs["j-unk"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()  # the Agent dies first; nobody reaps or records the outcome
         os.killpg(rec["pgid"], signal.SIGKILL)
         time.sleep(0.3)
@@ -425,6 +429,8 @@ class LongJobTests(unittest.TestCase):
         pgid = meta["pgid"]
         meta["pid_start_ticks"] = "0"
         meta_path.write_text(json.dumps(meta))
+        original = self.sup._procs["j-reuse"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()
         reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
                                page_limit=1024, max_execution_seconds=60)
