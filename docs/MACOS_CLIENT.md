@@ -4,6 +4,11 @@ The current-main client supports Apple Silicon Macs on macOS 11 or newer. It
 uses the same enrollment API and FRP 0.71.0 pin as the Linux client. Intel Macs
 are not supported.
 
+
+## Planned native lifecycle follow-up (NRA-3/4)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses existing Unix Rust I/O helpers and improves event-driven process supervision, bounded streams, timeout/cancel, durable recovery and process-tree cleanup without changing identity, launchd/autostart, account or authorization semantics. Native Apple Silicon lifecycle and upgrade/rollback evidence is required for applicable changes; use focused regressions during development and integrate final qualification with the other NRA changes.
+
 ## Requirements
 
 - Apple Silicon (`arm64`)

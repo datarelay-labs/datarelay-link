@@ -20,6 +20,10 @@
 > **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. In FULL_USER_E2E only, distinct Direct User, AI-assisted User and tool-free Adviser sessions, authentic first AI guidance, full 116-ID coverage (including MCP/AI), real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 100-ID non-AI/MCP test, use `docs/CLI_ONLY_E2E_SCENARIOS.md` instead; full mirror/readiness gates cannot block it.
 
 
+## NRA qualification scheduling
+
+For the planned [NRA-0–6 architecture batch](DATA_RELAY_ROADMAP.md), full User E2E qualification is scheduled after all admitted changes are integrated and the candidate is frozen. This does not change the 116 scenario IDs, persona roles, evidence requirements or separately requested E2E execution. Release still requires two complete Full Real E2E PASS runs on the same exact HEAD.
+
 ### Continuous execution and finding accumulation
 
 A single finding, mismatch, scenario failure, or test failure MUST NOT stop the suite. Record the finding and its evidence, then continue every remaining check that is safe and independent. Exhaust all executable checks before the suite reports its aggregate result.

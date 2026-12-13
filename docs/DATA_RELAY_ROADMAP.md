@@ -4,6 +4,29 @@
 > **Product Master:** `PRODUCT_MASTER.md`
 > **Public model:** `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
 
+
+## Current owner decision — integrated Native Runtime Architecture (NRA-0–6, 2026-12-13 KST)
+
+**Status: PLANNED integrated architecture improvement; not deployed, qualified or released.** Tracker [#302 / NRA-0–6](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146). This is a follow-up to the bounded Rust migration in #304, not a reopening of completed work. At the next safe checkpoint reconcile #347, #339/#342, #331/#332 and #328/#329. Preserve active workers, frozen candidates and existing acceptance evidence.
+
+**One integrated development batch:** NRA-0–5 are dependency/WBS boundaries, not independent release or full-test cycles. Agree the common runtime/IPC/state/lifecycle design and resolve conditional scope early; implement all admitted changes together, with small commits, focused RED/GREEN tests, security/contract regression and necessary CI. Complete cross-component audit and fix findings, then freeze one exact integrated candidate and execute NRA-6 in one qualification campaign. Do not repeat whole-product regression, full soak or Full User E2E after every subtask. Existing release gates, including two complete Full Real E2E PASS runs on the same exact HEAD, remain unchanged. A changed candidate requires the applicable requalification. No separate production/deployment/merge/release authority.
+
+| ID | Priority | Integrated scope and acceptance |
+|---|---|---|
+| NRA-0 | P0 | Reconcile source/installed provenance and existing work; bounded nonsecret native-use/fallback instrumentation; reproducible build and native-host TCP HTTP/CONNECT/Fixed TCP + MCP mixed-load baseline, CPU/GiB, latency, PSS, threads/FD/handles, recovery. 1–50 hosts representative; retain 100-Agent/30-call stress gate. |
+| NRA-1 | P0 | Unified asynchronous Rust Egress data plane, reuse existing relay. Own accept, HTTP/CONNECT/Fixed TCP streaming, half-close, bounded concurrency, backpressure, timeout/cancellation; remove per-connection Python thread dependency. Python policy authority, versioned authenticated local IPC, exact validated IP, revision/revocation/revalidation, fail closed and audit. Tokio is a candidate, not a mandate. Measure full-path CPU/GiB and throughput; 30% CPU reduction is a design target, not a measured claim or adoption/release gate. |
+| NRA-2 | P0 | Reuse existing #331/#332 Rust MCP front end and #347 integration. No second implementation. Reconcile parity, four-client, security, real-host, mixed load, cancellation, job ownership, no replay and package/rollback evidence. Preserve #302 p95 policy (500ms preferred; 550ms and conditional 600ms per existing owner decision). |
+| NRA-3 | P1 | Event-driven Agent/FRP supervisor and job lifecycle; reuse #339 MHJ and #328/#329. Replace unnecessary polling/snapshot writes with process events, bounded backoff and durable state reconciliation; orphan/handle cleanup. Refactor Python where sufficient, use Rust for coherent runtime benefit. Official FRP stays Go, no fork. |
+| NRA-4 | P1 | Common executor lifecycle across Linux/macOS/Windows: account and AI Access boundaries, process groups/Job Objects, bounded streams, timeout/cancel, reattachment, durable metadata and cleanup. Measure Windows startup/working set/handles and long jobs; evaluate persistent native executor early. Full Windows rewrite remains a conditional design decision requiring separate scope approval, not an automatic port. |
+| NRA-5 | P2 | Measured lock/tail, audit batching, DNS and policy-revision optimization; retain Python/SQLite authority. No DB replacement or duplicate policy implementation. |
+| NRA-6 | Mandatory integrated qualification | Exact-HEAD full affected regression, mixed MCP/Egress performance, mandatory 3600s soak and planned 24h stability, overload/FD/handle/reconnect, native OS real-host security, lifecycle, packaging, upgrade/rollback and applicable public acceptance. No container substitution, no historical/synthetic PASS for real-user criteria, retain same-HEAD double E2E release rule. |
+
+**Target separation:** Python CLI/configuration/authentication/AI Identity/AI Access/policy/SQLite/job/audit authority; independent Rust Egress and existing Rust MCP transport; official FRP in Go; Shell/PowerShell installation and recovery. Prefer simple deployment, clear IPC and bounded ownership; no unnecessary infrastructure.
+
+**Evidence boundary:** Claude's 2026-12-13 audit at 17645af6 (supplementary c1e5864b) reported AF_UNIX relay CPU/GiB reductions 26/60/57% and throughput gains 31/71/80% for 1/8/64 streams; these are not TCP/TLS full-path or production measurements. #304 historical 54-wave soak and #331 existing MCP parity/rollback are reusable within their actual scope; #347 integration and outstanding real-host criteria must be reconciled. The 11–13 engineer-week estimate is provisional; re-estimate remaining work once existing implementations and gates are reconciled.
+
+**한국어 실행 원칙:** NRA-0~5는 작업분해 및 의존성 구분이며 개별 릴리즈나 전체 테스트 주기가 아니다. 적용할 구조 개선을 하나의 통합 후보에 구현하고, 개발 중에는 집중 회귀·보안 테스트를 수행한다. 통합 감사와 수정 후 NRA-6을 일괄 수행한다. 기존 진행 중인 작업과 동결 후보를 보존하며, 최종 동일 HEAD 2회 Full Real E2E 및 보안·릴리즈 조건은 완화하지 않는다.
+
 ## 1. Roadmap principle
 
 Finish foundations that would be expensive to replace after stable release. Defer features that can be added later without changing those foundations.
@@ -510,7 +533,7 @@ verify clean stable install/bootstrap/update
 
 ## Cross-release performance track LPERF — MCP multi-host and Internet Access CPU spikes
 
-**Status:** PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304) implementation in progress; integration and exact-candidate qualification outstanding. **Priority:** P0. **Implementation tracker:** [#302](https://github.com/datarelay-labs/datarelay-link/issues/302). No production deployment or release authority is implied. This bounded track covers existing AI Access/MCP and Internet Access planes.
+**Historical bounded implementation:** PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304) is merged (confirmed 2026-12-13). Its scoped qualification does not prove installed-runtime or release readiness. The current structural follow-up is NRA-0–6 above; the following LPERF checkpoints are retained as historical evidence. **Priority:** P0. **Implementation tracker:** [#302](https://github.com/datarelay-labs/datarelay-link/issues/302). No production deployment or release authority is implied. This bounded track covers existing AI Access/MCP and Internet Access planes.
 
 **Operator symptom:** CPU spikes and degraded responsiveness when several Managed Hosts are connected through MCP while the Link Server also handles outbound Internet Access. Actual deployed source HEAD, Bridge worker count, bottleneck, and production capacity have **not** been confirmed. Earlier [AUD-21 MCP dispatch findings](MCP_BRIDGE_DISPATCH_DESIGN.md) are historical evidence only; PR #304 and exact-candidate benchmarks govern current implementation status, not proof of current deployment.
 
@@ -674,6 +697,5 @@ Full User E2E remain **NOT_RUN/BLOCKED**. The owner-approved exception closes
 this Rust workstream's implementation/local qualification only and records the
 residual real-user validation risk. It does not convert unexecuted E2E to PASS,
 weaken any global E2E/security/release requirement, or authorize release.
-PR #304 remains OPEN/DRAFT; merge and release remain subject to their separate
-authorization and global gates. Real-user E2E and release qualification are
+At this historical checkpoint PR #304 remained OPEN/DRAFT; it has since merged. Release remains subject to separate authorization and global gates. Real-user E2E and release qualification are
 deferred.

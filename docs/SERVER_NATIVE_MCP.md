@@ -9,6 +9,11 @@ General command execution grants the chosen OS account's actual authority. Nativ
 
 Every invocation rechecks current AI Access, target-local account eligibility and applicable paths. Job ownership binds identity, target, selected account/UID and cwd; subsequent input/poll/stop never changes account. Deny unauthorized/revoked access and terminate tracked jobs on loss of grant. Detached processes remain outside managed lifecycle.
 
+
+## Native transport integration follow-up (NRA-2, 2026-12-13)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses the existing #331/#332 Rust Native MCP front end in #347; it is not a new implementation or installed-runtime claim. Preserve every tool/account/AI Access/job-ownership boundary below and use the existing Python authority. Reconcile exact-source four-client, parity, security, package/rollback and remaining real-host evidence; qualify with Egress and lifecycle changes in the integrated NRA-6 campaign. No standalone full E2E cycle or deployment/release authorization.
+
 ## Connection renewal
 
 Public tool security schemes and both HTTP/tool authentication challenges request

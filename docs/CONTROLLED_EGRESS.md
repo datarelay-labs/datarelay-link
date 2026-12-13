@@ -5,6 +5,11 @@
 > **Policy model:** deny-by-default WHITELIST Internet Access policy using the shared v2.4 control plane
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`
 
+
+## Planned Unified Native Egress data plane (NRA-1)
+
+The [NRA roadmap](DATA_RELAY_ROADMAP.md) selects a unified asynchronous Rust Egress runtime as a planned structural improvement, reusing the bounded Rust relay rather than duplicating it. HTTP Forward Proxy, HTTPS CONNECT and applicable Fixed TCP retain their distinct policy and protocol semantics; use shared bounded accept/streaming/half-close/backpressure/cancel/timeout lifecycle without one Python thread per connection. Python remains policy and authorization authority; versioned authenticated IPC must bind the exact validated destination IP and revision, enforce revocation/revalidation, preserve fail-closed DNS/SSRF/CONNECT-SNI and TLS passthrough, and correlate audit receipts. No new proxy exposure or protocol scope. Measure actual TCP/TLS full-path CPU/GiB, throughput and latency, not AF_UNIX relay-only gains. Integrate with MCP/Executor/Supervisor changes and qualify on one candidate, not an independent full-test cycle.
+
 ## 1. Purpose
 
 Internet Access is Data Relay Link's controlled outbound connectivity plane.

@@ -3,6 +3,10 @@
 > **Purpose:** Identify the authoritative specification for each product area and prevent historical/internal documents from being mistaken for the current public contract.
 > **Target:** v2.4.0 development; AI Access and MCP Bridge are included in v2.4.0 product scope, even when excluded from an explicitly narrowed CLI-only test.
 
+## Native Runtime improvement roadmap and execution authority
+
+The [Data Relay Link Roadmap](DATA_RELAY_ROADMAP.md), NRA-0–6 and [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), is the canonical future architecture and integrated-development plan. Product Master remains the product authority; Control Plane Architecture, Controlled Egress, Server Native MCP, AI Access MCP, Security, Windows Client Design and platform/lifecycle guides define domain boundaries. AGENTS.md governs the one-batch implementation and focused-test scheduling; E2E Execution Procedure, E2E Test Method Policy, Release Validation and Release Checklist preserve final mandatory qualification. Historical LPERF and AUD-21 evidence does not establish current installed behavior or new full-path performance.
+
 ## Authority order
 
 Separate intended contract from observed implementation. For intended product behavior, use the domain authority below; for what is installed or implemented, use exact candidate source, runtime and evidence. A mismatch is a tracked defect or explicitly marked pending design, not permission to revive an old behavior.
