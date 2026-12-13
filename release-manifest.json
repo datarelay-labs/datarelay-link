@@ -81,7 +81,7 @@
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
       "url_path": "dist/uninstall-client.sh",
-      "sha256": "aaccf8133f4ca2beb7506a4cf94c0b346219602c7fec34be2610e4290e557d19"
+      "sha256": "057d7ded4d5c1cbd32a286250ffe608a60c2b4b7a98ed41d3dc2daedaa523ce2"
     },
     "uninstall-server.sh": {
       "path": "dist/uninstall-server.sh",
