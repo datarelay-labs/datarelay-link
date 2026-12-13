@@ -10,6 +10,7 @@ import argparse
 import base64
 import ipaddress
 import json
+import logging
 import os
 import re
 import select
@@ -23,6 +24,16 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+
+_LOG = logging.getLogger(__name__)
+
+
+def _is_ip_literal(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
@@ -137,11 +148,7 @@ def parse_authority(value, allow_ip=False):
     if port < 1 or port > 65535 or ".." in host or host.endswith("."):
         raise TransportError("package manager requested an invalid CONNECT target")
     if not allow_ip:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
+        if _is_ip_literal(host):
             raise TransportError("package manager CONNECT target must be an approved FQDN")
     return host, port
 
@@ -421,14 +428,14 @@ def make_server(config):
             except Exception:
                 try:
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOG.debug("install relay 502 response not sent (%s)", type(exc).__name__)
             finally:
                 if upstream is not None:
                     try:
                         upstream.close()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug("install relay upstream close failed (%s)", type(exc).__name__)
 
     class Server(socketserver.ThreadingTCPServer):
         allow_reuse_address = False

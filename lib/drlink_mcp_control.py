@@ -278,10 +278,11 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
         server.server_close()
         try:
             now = socket_path.lstat()
-            if stat.S_ISSOCK(now.st_mode) and (now.st_dev, now.st_ino) == (bound.st_dev, bound.st_ino):
-                socket_path.unlink()
         except FileNotFoundError:
-            pass
+            now = None
+        if (now is not None and stat.S_ISSOCK(now.st_mode)
+                and (now.st_dev, now.st_ino) == (bound.st_dev, bound.st_ino)):
+            socket_path.unlink(missing_ok=True)
         bridge.close()
 
 

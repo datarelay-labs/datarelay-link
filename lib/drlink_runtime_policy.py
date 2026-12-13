@@ -720,17 +720,13 @@ def sync_enrolled_client(
     # extension must commit together, with one runtime generation.
     if not plane._batch_mode:
         def write():
-            prior_results = plane._batch_results
-            plane._batch_mode = True
-            plane._batch_results = []
-            try:
+            # The re-entrant batch scope joins the mutation transaction and
+            # restores the previous scope on every path.
+            with plane.batch():
                 return sync_enrolled_client(
                     plane, client_id=client_id, hostname=hostname, label=label,
                     description=description, services=services, addresses=addresses,
                     connected=connected, before_commit=before_commit)
-            finally:
-                plane._batch_mode = False
-                plane._batch_results = prior_results
         return plane._mutate("sync authenticated enrollment " + client_id,
                              "synchronize enrolled client and publications", write)
 

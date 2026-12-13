@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import hmac
+import logging
 import tempfile
 import threading
 import time
@@ -31,6 +32,16 @@ from pathlib import Path
 from typing import Optional
 
 from drlink_control_plane import INSTALL_GRANT_EXPIRY_MARKER, INSTALL_GRANT_RULE_PREFIX
+
+_LOG = logging.getLogger(__name__)
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 STORE_VERSION = 1
 STORE_NAME = "install-grants.json"
@@ -110,12 +121,12 @@ def _terminate_relay_sessions(grant_id: str) -> None:
     for sock in sessions.values():
         try:
             sock.shutdown(2)
-        except (OSError, AttributeError):
-            pass
+        except (OSError, AttributeError) as exc:
+            _LOG.debug("install relay session shutdown failed (%s)", type(exc).__name__)
         try:
             sock.close()
-        except (OSError, AttributeError):
-            pass
+        except (OSError, AttributeError) as exc:
+            _LOG.debug("install relay session close failed (%s)", type(exc).__name__)
 
 
 def authenticate_relay(grant_id, session_secret, *, store_path, now=None) -> Optional[dict]:
@@ -217,11 +228,7 @@ def validate_repository(authority) -> tuple[str, int]:
     if port not in ALLOWED_REPOSITORY_PORTS:
         raise GrantError("repository port must be 80 or 443")
     host = host.strip().lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        pass
-    else:
+    if _is_ip_literal(host.strip("[]")):
         raise GrantError("repository endpoint must be a public FQDN, not an IP address")
     if not _HOST_RE.match(host):
         raise GrantError("repository endpoint must be a public FQDN")
@@ -386,15 +393,15 @@ def _drop_policy(plane, record: dict) -> None:
             continue
         try:
             plane.unset_rule("internet", str(name), confirm=True)
-        except ControlPlaneError:
-            continue
+        except ControlPlaneError as exc:
+            _LOG.warning("install grant rule removal failed (%s)", type(exc).__name__)
     for name in record.get("objects") or ():
         if not str(name).startswith(OBJECT_PREFIX):
             continue
         try:
             plane.unset_object(str(name), confirm=True)
-        except ControlPlaneError:
-            continue
+        except ControlPlaneError as exc:
+            _LOG.warning("install grant object removal failed (%s)", type(exc).__name__)
 
 
 def _close_record(record: dict, now: int, reason: str) -> None:

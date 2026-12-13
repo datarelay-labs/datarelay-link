@@ -195,8 +195,7 @@ def freeze(root, data):
         os.fsync(dir_fd)
     finally:
         if temp_path is not None:
-            try: temp_path.unlink()
-            except FileNotFoundError: pass
+            temp_path.unlink(missing_ok=True)
         os.close(dir_fd)
     return path
 

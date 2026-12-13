@@ -271,6 +271,11 @@ def _open_control_plane(cfg):
         return None
 
 
+def _note_best_effort_failure(action, exc):
+    """Record a failed best-effort step without request data or credentials."""
+    print('allocator %s failed: %s' % (action, type(exc).__name__), flush=True)
+
+
 def _close_control_plane(plane, context):
     """Close a request-owned plane without hiding cleanup failures in logs."""
     try:
@@ -791,9 +796,9 @@ def rollback_paths_or_raise(paths, cause):
 
 def unlink_quiet(path):
     try:
-        Path(path).unlink()
-    except OSError:
-        pass
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        _note_best_effort_failure('file removal', exc)
 
 
 def hash_bootstrap_secret(secret):
@@ -2587,8 +2592,8 @@ class Allocator:
         directory.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(str(directory), 0o700)
-        except OSError:
-            pass
+        except OSError as exc:
+            _note_best_effort_failure('enrollment journal directory permission', exc)
         digest = hashlib.sha256(str(enrollment_id).encode('utf-8')).hexdigest()
         return directory / (digest + '.json')
 
@@ -2596,8 +2601,8 @@ class Allocator:
         atomic_write_json(path, journal, mode=0o600)
         try:
             os.chmod(str(path), 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            _note_best_effort_failure('enrollment journal permission', exc)
 
     def enrollment_control_plane_client_exists(self, machine_id):
         if RP is None:
@@ -2612,10 +2617,7 @@ class Allocator:
             return None
         finally:
             if plane is not None:
-                try:
-                    plane.close()
-                except Exception:
-                    pass
+                _close_control_plane(plane, 'enrollment client lookup')
 
     def recover_initial_enrollment_transaction(self, machine_id, enrollment_id):
         """Reconcile a journaled initial enrollment without guessing authority.
@@ -3416,10 +3418,7 @@ class Allocator:
                 except Exception:
                     return False
                 finally:
-                    try:
-                        plane.close()
-                    except Exception:
-                        pass
+                    _close_control_plane(plane, 'bootstrap completion')
             record['completed_at'] = now_iso
             if not bound:
                 record['bound_machine_id'] = machine_id
@@ -4713,13 +4712,13 @@ def make_handler(allocator):
                         if not chunk:
                             break
                         remaining -= len(chunk)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _note_best_effort_failure('rejected request body drain', exc)
                 finally:
                     try:
                         self.request.settimeout(previous_timeout)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _note_best_effort_failure('socket timeout restore', exc)
             self.send_json(code, data, close=True)
 
         def _drain_rejected_chunked_body(self):
@@ -4783,8 +4782,8 @@ def make_handler(allocator):
             finally:
                 try:
                     self.request.settimeout(previous_timeout)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _note_best_effort_failure('socket timeout restore', exc)
 
         def _send_bootstrap_headers(self, code, content_type, body):
             if isinstance(body, str):
@@ -5115,8 +5114,8 @@ def make_handler(allocator):
                 print('allocator installation relay failed closed', flush=True)
                 try:
                     self.send_error(503, 'Installation transport unavailable')
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _note_best_effort_failure('installation 503 response', exc)
             finally:
                 _INSTALL_RELAY_LIMITER.release(grant_id)
 
@@ -5175,8 +5174,8 @@ def make_handler(allocator):
                 print('allocator installation CONNECT failed closed', flush=True)
                 try:
                     self.send_error(503, 'Installation transport unavailable')
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _note_best_effort_failure('installation 503 response', exc)
             finally:
                 _INSTALL_RELAY_LIMITER.release(grant_id)
 
@@ -5270,10 +5269,7 @@ def make_handler(allocator):
                                 body, peer_host=peer_host, plane=plane)
                             self.send_json(code, result)
                         finally:
-                            try:
-                                plane.close()
-                            except Exception:
-                                pass
+                            _close_control_plane(plane, 'bootstrap install grant')
                         return
                     if path in (
                         '/v1/remote-services',

@@ -1203,10 +1203,7 @@ def _apply_agent_runtime_serialized(
             except Exception:
                 recovery_errors.append("restrictive configuration could not be persisted")
             try:
-                plane_db.conn.execute(
-                    "UPDATE agent_remote_services SET runtime_verified=0, "
-                    "status=CASE WHEN enabled=0 THEN 'DISABLED' ELSE 'DEGRADED' END, "
-                    "reason='Restrictive runtime recovery required' WHERE delete_pending=0")
+                _invalidate_runtime_for_restrictive_recovery(plane_db)
                 plane_db.commit_if_autonomous()
             except Exception:
                 recovery_errors.append("runtime status could not be invalidated")
@@ -1380,6 +1377,20 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
             ).fetchall()
             for row in rows:
                 _transition_runtime_service(plane_db, row["name"], "DEGRADED", brief[:500], now)
+
+
+def _invalidate_runtime_for_restrictive_recovery(plane_db) -> None:
+    """Mark every live Remote Service unverified through the audited transition writer."""
+    now = utc_now_iso()
+    with plane_db.batch():
+        rows = plane_db.conn.execute(
+            "SELECT name, enabled FROM agent_remote_services WHERE delete_pending=0"
+        ).fetchall()
+        for row in rows:
+            _transition_runtime_service(
+                plane_db, row["name"], "DISABLED" if not row["enabled"] else "DEGRADED",
+                "Restrictive runtime recovery required", now,
+                expected={"delete_pending": 0})
 
 
 def _transition_runtime_service(plane_db, name: str, status: str, reason: str, now: str,

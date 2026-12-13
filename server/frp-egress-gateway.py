@@ -999,8 +999,9 @@ def handle_install_connect(
         if upstream is not None:
             try:
                 upstream.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                sys.stderr.write("[drlink-egress] install relay upstream close failed: %s\n"
+                                 % type(exc).__name__)
         gw.bump_active(-1)
         gw.release_source(source_key)
         gw.release()

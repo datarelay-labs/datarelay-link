@@ -956,8 +956,8 @@ def _install_os_family(root=None):
             key, sep, value = line.partition("=")
             if sep and key in ("ID", "ID_LIKE", "VERSION_ID"):
                 values[key] = value.strip().strip('"').strip("'").lower()
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOG.debug("os-release unavailable (%s)", type(exc).__name__)
     aliases = {
         "ubuntu": "ubuntu", "debian": "debian", "rocky": "rocky",
         "almalinux": "almalinux", "amzn": "amzn", "rhel": "rhel",
@@ -2893,8 +2893,8 @@ def _purge_expired_install_grants(plane) -> None:
         store = INSTALL_GRANT.store_path_for(plane)
         if store.is_file():
             INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store)
-    except Exception:  # pragma: no cover - grants must never break management
-        pass
+    except Exception as exc:  # pragma: no cover - grants must never break management
+        _LOG.warning("install grant purge failed (%s)", type(exc).__name__)
 
 
 def handle_allocator_http(

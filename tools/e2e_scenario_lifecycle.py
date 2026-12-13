@@ -133,17 +133,21 @@ def controller_index(register_root=None):
     finally:
         os.close(fd)
 
+def _live_ownership(other, retained):
+    """Return a run's current ownership, or the last known one when its ledger is unavailable."""
+    try:
+        ledger=Path(other)/'ledger/scenario-lifecycle.json'
+        if ledger.is_file() and not ledger.is_symlink():
+            live=json.loads(ledger.read_text())
+            return {k:live[k] for k in ('sessions','quarantine')}
+    except (OSError,ValueError,KeyError,TypeError):
+        return retained
+    return retained
+
 def conflicting_runs(index, root, resources):
     for other, state in index.items():
         if other==str(root):continue
-        try:
-            ledger=Path(other)/'ledger/scenario-lifecycle.json'
-            if ledger.is_file() and not ledger.is_symlink():
-                live=json.loads(ledger.read_text())
-                state={k:live[k] for k in ('sessions','quarantine')}
-        except (OSError,ValueError,KeyError,TypeError):
-            # Retain the last known ownership if its run ledger is unavailable.
-            pass
+        state=_live_ownership(other, state)
         for alias in resources:
             if alias in state.get('quarantine',{}):
                 yield alias,other,'cleanup required'
