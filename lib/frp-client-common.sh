@@ -2688,8 +2688,13 @@ wait_for_proxies() {
   # Preserve the connection/login marker and all proxy announcements.
   local max_log_lines=$(( 500 + ${#names[@]} * 12 ))
   (( max_log_lines > 4096 )) && max_log_lines=4096
-  local wanted
-  wanted="$(printf '%s\n' ${names[@]+"${names[@]}"})"
+  # Join with the ASCII unit separator, never a newline: the one-true-awk on
+  # macOS rejects a newline inside an `awk -v` value ("newline in string"),
+  # which made every readiness check with two or more proxies fail there.
+  local wanted="" wanted_name
+  for wanted_name in ${names[@]+"${names[@]}"}; do
+    wanted="${wanted}${wanted_name}"$'\037'
+  done
   while (( attempt < max_attempts )); do
     attempt=$((attempt + 1))
     if (( sleep_s > 0 )); then
@@ -2701,7 +2706,7 @@ wait_for_proxies() {
     # the current epoch. POSIX awk keeps this compatible with macOS Bash 3.2.
     if printf '%s\n' "$logs" | awk -v required="$wanted" '
       BEGIN {
-        count=split(required, names, "\n")
+        count=split(required, names, "\037")
         for (i=1; i<=count; i++) {
           name=tolower(names[i])
           if (name != "") { expected[name]=1; ready[name]=0 }
