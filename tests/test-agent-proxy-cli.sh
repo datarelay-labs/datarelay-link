@@ -181,7 +181,8 @@ interrupt_set "http://127.0.0.1:$OK_PORT"
 grep -q proxyURL "$TOML" && fail "interrupted first set left proxyURL in frpc.toml"
 [[ ! -e "$TREE/etc/frp/agent-proxy.json.candidate" && ! -e "$TREE/etc/frp/agent-proxy.json.previous" ]] \
   || fail "interrupt left candidate/previous files"
-[[ ! -e "$TREE/etc/frp/client-manage.lock" ]] || fail "interrupt left the management lock"
+# The lock file is a stable inode that release keeps; only its owner marker goes.
+[[ ! -e "$TREE/etc/frp/client-manage.lock.pid" ]] || fail "interrupt left the management lock owner"
 frp_client_proxy_cmd show >/dev/null || fail "lock not reusable after interrupt"
 pass "interrupted first set returns to Direct and frees the lock"
 
