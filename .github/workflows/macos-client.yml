@@ -50,6 +50,10 @@ jobs:
           scripts/build-native-runtime-assets.sh
           python3 scripts/verify-native-runtime-assets.py --target "${{ matrix.target }}"
           python3 tests/test-native-runtime-package-selection.py
+          cargo +1.75.0 build --locked --target "${{ matrix.target }}" --manifest-path native/drlink-egress/Cargo.toml --example ipc_probe
+          DRLINK_NRA_IPC_PROBE="$PWD/native/drlink-egress/target/${{ matrix.target }}/debug/examples/ipc_probe" \
+            DRLINK_NRA_WORKER="$PWD/lib/native/${{ matrix.target }}/drlink-egress-worker" \
+            python3 tests/test-nra-egress-handoff.py
           DRLINK_EGRESS_RUNTIME=rust \
             DRLINK_EGRESS_NATIVE_LIBRARY="$PWD/lib/native/${{ matrix.target }}/libdrlink_egress.so" \
             python3 tests/test-egress-rust-relay.py
