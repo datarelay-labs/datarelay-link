@@ -586,3 +586,47 @@ Evidence directory nra-canonical-performance.A7ZG2K: mcp-unprofiled-periodic,
 mcp-unprofiled-endpoints, mcp-direct-endpoints, mcp-legacy-endpoints-confirm,
 mcp-direct-profile (JSON). Corrected harness sha256
 57dd2a5d71d7e6f9b6aae0fa6f3761bb32dc3a7cd9cc1de77a815909ab921806.
+
+
+## Owner implementation-first sequence (2026-12-14; supersedes the earlier batch order)
+
+The current Rust MCP transport/OAuth front end, asynchronous connected-socket
+Egress relay, native bounded output/process capture, event notifications and
+Python authority remain the foundation. Stop incremental performance tuning
+until the selected conversion inventory is implemented and integrated.
+
+| Implementation tranche | Remaining work and boundary |
+|---|---|
+| I1 Egress native public ingress | Move readiness/accept ownership to Rust; reuse existing private worker and validated TCP descriptor boundary; bind/listener configuration and admission authority stay with Python. Integrate HTTP/CONNECT and dynamically managed Fixed TCP listeners; preserve overload audit, shutdown and no replay/fallback. Move protocol framing/streaming runtime work as feasible without duplicating policy, SNI/SSRF checks or widening request limits. |
+| I2 Native MCP runtime integration | Reuse the existing public Rust listener; finish bounded internal scheduling, result transport and cancellation integration, eliminating avoidable runtime copies/thread churn. Python authenticates and authorizes fresh requests, owns durable job/nonce/audit and result consumption. No second dispatcher or policy implementation. |
+| I3 Executor/supervisor lifecycle | Complete selected event-driven POSIX process and I/O lifecycle helpers in the existing runtime, with cleanup, bounded streams, cancel and reattach contracts. Keep account selection, durable job ownership and policy in Python; use existing Windows Job Object implementation and evaluate the conditional Windows native executor without silently authorizing a full rewrite. Keep official FRP in Go. |
+| I4 Integration freeze | Wire every admitted change, resolve conditional inventory with evidence, audit boundaries and compatibility, regenerate the canonical native assets/package/provenance once after the source batch. No installed activation. |
+
+Then run consolidated functional/security/platform and representative load
+checks, tune measured defects and bottlenecks, and complete NRA-6 exact-head
+qualification (including mixed load, soak and actual User E2E gates). During
+I1–I4, compile and run only minimum deterministic affected contract and
+security regressions; no repeated performance runs or full package cycles.
+Existing CI may finish without duplication. Do not relax 500/550 ms or
+other recorded targets. Grant Relay management TLS stays unchanged absent
+a separately justified TLS-preserving design. All historical measurements
+remain evidence, not a final qualification.
+
+
+### I1 design: native public accept task (source batch)
+
+Use one reusable Tokio task per owner-provisioned TCP listener on the native
+runtime, not a new public protocol or a process per connection. The trusted
+owner retains bind/listener configuration and authoritative policy/setup.
+A private connected Unix SEQPACKET channel authenticates the owner UID; one
+credit permits one native accept and one descriptor response. No read of
+client application bytes, outbound dial, policy decision or replay occurs in
+this task. There is no unbounded descriptor backlog; a failed transfer closes
+the accepted descriptor and ends the task. Stop or owner loss closes the
+listener. The receiver must validate the transferred connected socket and
+listener identity, run existing admission and fresh policy checks, and
+close it on any error. The shared runtime's listener registration/removal,
+Python receiver and actual HTTP/Fixed TCP wiring remain I1 integration work.
+No public CLI/schema/config/privilege change, installed activation or legacy
+rollback removal. Verify exact credit/FD ownership, peer UID, descriptor type,
+shutdown, invalid/truncated control and no second accept without credit.
