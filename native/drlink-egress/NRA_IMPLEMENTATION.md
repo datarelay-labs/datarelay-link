@@ -630,3 +630,45 @@ Python receiver and actual HTTP/Fixed TCP wiring remain I1 integration work.
 No public CLI/schema/config/privilege change, installed activation or legacy
 rollback removal. Verify exact credit/FD ownership, peer UID, descriptor type,
 shutdown, invalid/truncated control and no second accept without credit.
+
+
+### I1 source integration: shared native listener registry and gateway dispatch
+
+The existing Egress worker now optionally receives an inherited private
+SEQPACKET registry descriptor at startup. Its existing Tokio runtime hosts
+the relay listener and dynamically registered public accept tasks together.
+A registration transfers exactly two descriptors (owner-bound TCP listener
+and dedicated credit channel) in one versioned record. The registry validates
+local owner credentials, rejects duplicate socket cookies and caps live
+listener tasks at 4096. Each listener acknowledges readiness only after its
+own TCP type/listen and channel checks. Each credit permits one accepted
+TCP descriptor; no client bytes or policy decisions are handled in this
+registration protocol. Owner half-close revokes the listener, drops the
+native listener reference before channel EOF, and the owner drains any
+raced accepted descriptor under a bounded deadline. The new production-path
+worker readiness record is DRNE3 READY; source-mismatched old workers fail
+closed. The old no-registry launch remains for existing private relay probes.
+
+The Python NativeWorker provisions the private registry and validates each
+accepted descriptor against its registered local address/port, family,
+TCP type, connected peer and non-listening state. The dedicated channel
+binds it to the existing configured listener; no public caller can register
+one. A shared socketserver adapter selects the credit channel instead of
+the TCP listener in native mode. HTTP/CONNECT serve() and dynamically
+managed Fixed TCP RelayServer now use that adapter. Existing Python
+admission limits, overload audit, policy, DNS/SSRF, SNI, setup pool and
+connected-socket relay authorization remain unchanged. A broken native
+channel terminates acceptance without silently falling back; legacy mode
+remains explicitly selectable and unchanged. Fixed TCP retains its existing
+per-listener Python dispatch thread, not a thread per native relay session.
+No new package payload paths or installed-service activation in this batch.
+
+Pinned Rust 1.75 worker compilation and five targeted Python contract tests
+passed: actual two Gateway classes through one worker with Python socket
+accept forbidden, duplicate registration and removal/rebind, mismatched
+accepted descriptor rejection, worker exit and parent-guard revocation,
+and startup failure cleanup. The gateway dispatch seam test substitutes the
+post-accept handler; it is not full policy/data-plane acceptance. No new
+performance benchmark, full regression, package regeneration or release
+qualification is claimed. I1 still needs the selected HTTP framing/body
+runtime migration and an integrated audit of setup/lifecycle boundaries.

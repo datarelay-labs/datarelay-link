@@ -156,7 +156,7 @@ fn peer_uid(fd: RawFd) -> io::Result<libc::uid_t> {
     Ok(value.uid)
 }
 
-fn cookie(fd: RawFd) -> io::Result<u64> {
+pub(crate) fn cookie(fd: RawFd) -> io::Result<u64> {
     let mut value: u64 = 0;
     let mut len = size_of::<u64>() as libc::socklen_t;
     if unsafe {

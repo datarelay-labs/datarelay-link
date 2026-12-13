@@ -844,6 +844,79 @@ class HandoffTests(unittest.TestCase):
             snapshot["handoff_attempted"] = -1
             self.assertEqual(broker.runtime_snapshot()["handoff_attempted"], 1)
 
+    def test_shared_worker_native_accept_in_both_gateway_classes(self):
+        import importlib.util
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from drlink_egress_worker import NativeWorker
+        executable = os.environ.get("DRLINK_NRA_WORKER")
+        if not executable:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        root = Path(__file__).resolve().parents[1]
+        modules = []
+        for filename in ("frp-egress-gateway.py", "drlink-tcp-egress.py"):
+            spec = importlib.util.spec_from_file_location("nra_ingress_"+filename, root / "server" / filename)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            modules.append(module)
+        http, tcp = modules
+        with NativeWorker(executable, max_sessions=4) as worker:
+            state = tcp.TcpEgressState(SimpleNamespace(), native_worker=worker,
+                                       native_broker=worker.broker)
+            with http.ThreadedTCPServer(("127.0.0.1",0), SimpleNamespace(max_concurrent=2)) as first:
+                first.enable_native_accept(worker)
+                with tcp.RelayServer(("127.0.0.1",0), state, "fixture") as second:
+                    self.assertNotEqual(first.fileno(),first.socket.fileno())
+                    self.assertNotEqual(second.fileno(),second.socket.fileno())
+                    self.assertNotEqual(first.fileno(),second.fileno())
+                    with self.assertRaises(OSError):
+                        worker.register_listener(first.socket)
+                    # Test the actual gateway socketserver get_request seam.
+                    # Neither Python listener may accept; the Rust worker must.
+                    for server, payload in ((first,b"http"),(second,b"fixed")):
+                        server.timeout = 3
+                        with socket.create_connection(server.server_address,timeout=3) as client:
+                            client.sendall(payload)
+                            seen = []
+                            def admitted(sock, peer):
+                                with sock:
+                                    sock.settimeout(3)
+                                    seen.append((sock.recv(16),peer,sock.getsockname()))
+                            with patch.object(socket.socket,"accept",side_effect=AssertionError("Python accept forbidden")), \
+                                    patch.object(server,"process_request",side_effect=admitted):
+                                server.handle_request()
+                            self.assertEqual(seen,[(payload,client.getsockname(),server.server_address)])
+                    removed = second.server_address
+                # Removal acknowledges native listener closure before rebind.
+                with tcp.RelayServer(removed,state,"replacement") as replacement:
+                    with socket.create_connection(replacement.server_address,timeout=3) as client:
+                        client.sendall(b"new")
+                        accepted, peer = replacement.get_request()
+                        with accepted:
+                            accepted.settimeout(3)
+                            self.assertEqual(accepted.recv(3),b"new")
+                            self.assertEqual(peer,client.getsockname())
+                self.assertTrue(worker.healthy())
+                self.assertGreaterEqual(first.fileno(),0)
+
+    def test_native_ingress_rejects_descriptor_from_another_listener(self):
+        import array
+        from drlink_egress_worker import NativeIngress, _ACCEPT_READY, _ACCEPTED
+        owner, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, sender, socket.socket() as expected:
+            expected.bind(("127.0.0.1",0))
+            expected.listen(1)
+            sender.sendall(_ACCEPT_READY)
+            ingress = NativeIngress(owner,expected)
+            client, wrong = tcp_pair()
+            with client, wrong:
+                self.assertNotEqual(wrong.getsockname(),expected.getsockname())
+                sender.sendmsg([_ACCEPTED],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array("i",[wrong.fileno()]))])
+                with self.assertRaisesRegex(RuntimeError,"refusing fallback"):
+                    ingress.take()
+            sender.close()
+            ingress.close()
+
     def test_worker_startup_rejects_nonready_executable(self):
         import tempfile
         from drlink_egress_worker import NativeWorker

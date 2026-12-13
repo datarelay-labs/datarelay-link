@@ -55,6 +55,33 @@ _RELAY_METRICS = dict.fromkeys((
 ), 0)
 
 
+class NativeAcceptServerMixin:
+    """Socketserver adapter; Rust owns accept, Python retains admission/setup."""
+    _native_ingress = None
+
+    def enable_native_accept(self, worker):
+        if self._native_ingress is not None:
+            raise RuntimeError("native listener already registered")
+        self._native_ingress = worker.register_listener(self.socket)
+
+    def fileno(self):
+        if self._native_ingress is not None:
+            return self._native_ingress.fileno()
+        return super().fileno()
+
+    def get_request(self):
+        if self._native_ingress is not None:
+            return self._native_ingress.take()
+        return super().get_request()
+
+    def server_close(self):
+        try:
+            if self._native_ingress is not None:
+                self._native_ingress.close()
+        finally:
+            super().server_close()
+
+
 def relay_runtime_snapshot() -> dict[str, int]:
     """Return a detached cumulative snapshot; reset only at process restart.
 

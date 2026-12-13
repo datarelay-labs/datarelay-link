@@ -2,12 +2,13 @@
 //! authenticated local credit permits exactly one descriptor transfer. The
 //! receiver remains the sole admission, protocol and policy authority.
 use crate::{ipc, listener, session};
+use std::time::Duration;
 use std::{
     io,
     mem::{size_of, zeroed},
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
 };
-use tokio::{io::unix::AsyncFd, sync::watch};
+use tokio::{io::unix::AsyncFd, sync::watch, task::JoinSet};
 
 const CREDIT: [u8; 6] = *b"DRNA\x01\x01";
 const ACCEPTED: [u8; 6] = *b"DRNA\x01\x02";
@@ -107,8 +108,10 @@ pub async fn serve(
     ipc::authenticate(channel.as_fd(), owner_uid)?;
     nonblocking(raw)?;
     nonblocking(channel.as_raw_fd())?;
-    let tcp_listener = AsyncFd::new(tcp_listener)?;
+    // Drop the listener before closing the credit channel, so EOF is an
+    // observable removal acknowledgement to the owner.
     let channel = AsyncFd::new(channel)?;
+    let tcp_listener = AsyncFd::new(tcp_listener)?;
     ready()?;
     let mut completed = 0u64;
     loop {
@@ -131,6 +134,98 @@ pub async fn serve(
         deliver(channel.as_raw_fd(), &accepted)?;
         completed = completed.saturating_add(1);
     }
+}
+
+const REGISTER: [u8; 6] = *b"DRNA\x01\x03";
+const READY: [u8; 6] = *b"DRNA\x01\x04";
+
+fn registration_ready(raw: RawFd) -> io::Result<()> {
+    let n = unsafe {
+        libc::send(
+            raw,
+            READY.as_ptr().cast(),
+            READY.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n as usize != READY.len() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn registration(channel: &AsyncFd<OwnedFd>) -> io::Result<Vec<OwnedFd>> {
+    loop {
+        let mut ready = channel.readable().await?;
+        match ready.try_io(|fd| ipc::receive_packet::<6>(fd.as_raw_fd(), 2)) {
+            Ok(Ok((record, rights))) if record == REGISTER => return Ok(rights),
+            Ok(Ok(_)) => return Err(invalid()),
+            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Shared registry on the relay worker's existing Tokio runtime. The owner
+/// transfers a configured listener and a dedicated credit channel per task.
+/// A failed registration closes only its descriptors. Registry corruption or
+/// loss of its owner is terminal for the worker. No unbounded task queue.
+pub async fn serve_registry(
+    channel: OwnedFd,
+    owner_uid: libc::uid_t,
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    ipc::authenticate(channel.as_fd(), owner_uid)?;
+    nonblocking(channel.as_raw_fd())?;
+    let channel = AsyncFd::new(channel)?;
+    let mut tasks = JoinSet::new();
+    let mut listeners = std::collections::HashSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = session::stopped(&mut stop) => break Ok(()),
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                match joined {
+                    Some(Ok(cookie)) => { listeners.remove(&cookie); },
+                    Some(Err(_)) => break Err(invalid()),
+                    None => {},
+                }
+            },
+            record = registration(&channel) => {
+                let mut rights = match record { Ok(r) => r, Err(e) => break Err(e) };
+                let credit = rights.pop().unwrap();
+                let tcp = rights.pop().unwrap();
+                let cookie = match ipc::cookie(tcp.as_raw_fd()) {
+                    Ok(c) => c, Err(_) => continue,
+                };
+                if tasks.len() >= 4096 || !listeners.insert(cookie) { continue; }
+                let raw = credit.as_raw_fd();
+                let stop = stop.clone();
+                tasks.spawn(async move {
+                    let _ = serve(tcp, credit, owner_uid, stop, || registration_ready(raw)).await;
+                    cookie
+                });
+            },
+        }
+    };
+    drop(channel);
+    if result.is_err() {
+        tasks.abort_all();
+    }
+    if tokio::time::timeout(Duration::from_secs(2), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    result
 }
 
 #[cfg(test)]
@@ -231,10 +326,25 @@ mod tests {
                 grant(b.as_raw_fd());
                 grant(b.as_raw_fd());
             } else {
-                assert_eq!(unsafe { libc::send(b.as_raw_fd(), CREDIT.as_ptr().cast(), 5, libc::MSG_NOSIGNAL) }, 5);
+                assert_eq!(
+                    unsafe {
+                        libc::send(b.as_raw_fd(), CREDIT.as_ptr().cast(), 5, libc::MSG_NOSIGNAL)
+                    },
+                    5
+                );
             }
-            let result = tokio::time::timeout(Duration::from_secs(2),
-                serve(listener.into(), a, unsafe { libc::geteuid() }, rx, || Ok(()))).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                serve(
+                    listener.into(),
+                    a,
+                    unsafe { libc::geteuid() },
+                    rx,
+                    || Ok(()),
+                ),
+            )
+            .await
+            .unwrap();
             assert!(result.is_err());
         }
     }

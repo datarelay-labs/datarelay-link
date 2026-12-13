@@ -5,7 +5,10 @@ not install, discover, download, replace or enable services or artifacts.
 """
 from __future__ import annotations
 
+import array
+import errno
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -17,6 +20,7 @@ import select
 import subprocess
 import tempfile
 import threading
+import time
 
 from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
 
@@ -69,6 +73,122 @@ def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0):
     return executable
 
 
+_ACCEPT_CREDIT = b"DRNA\x01\x01"
+_ACCEPTED = b"DRNA\x01\x02"
+_REGISTER = b"DRNA\x01\x03"
+_ACCEPT_READY = b"DRNA\x01\x04"
+
+
+def _accept_record(channel, expected, count):
+    """Receive exact versioned record; own/close all rights on any error."""
+    data, ancillary, flags, _ = channel.recvmsg(
+        6, socket.CMSG_SPACE(8 * array.array("i").itemsize),
+        socket.MSG_CMSG_CLOEXEC)
+    rights = []
+    valid = True
+    try:
+        for level, kind, raw in ancillary:
+            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+                valid = False
+                continue
+            received = array.array("i")
+            size = received.itemsize
+            received.frombytes(raw[:len(raw) - len(raw) % size])
+            rights.extend(received)
+            if len(raw) % size:
+                valid = False
+        if (not valid or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                or data != expected or len(rights) != count):
+            raise OSError("invalid native public accept record")
+        result, rights = rights, []
+        return result
+    finally:
+        for fd in rights:
+            os.close(fd)
+
+
+class NativeIngress:
+    """One private credit channel for a single owner-bound listener."""
+    def __init__(self, channel, listener):
+        self.channel = channel
+        self.family = listener.family
+        self.address = listener.getsockname()
+        self.closed = False
+        channel.settimeout(3.0)
+        _accept_record(channel, _ACCEPT_READY, 0)
+        self._credit()
+
+    def _credit(self):
+        if self.channel.send(_ACCEPT_CREDIT, socket.MSG_NOSIGNAL) != len(_ACCEPT_CREDIT):
+            raise OSError("incomplete native public accept credit")
+
+    def fileno(self):
+        return self.channel.fileno()
+
+    def take(self):
+        accepted = None
+        fd = None
+        try:
+            fd, = _accept_record(self.channel, _ACCEPTED, 1)
+            accepted = socket.socket(fileno=fd)
+            fd = None
+            local = accepted.getsockname()
+            bound = ipaddress.ip_address(self.address[0])
+            if (accepted.family != self.family
+                    or accepted.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                    or accepted.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL) != socket.IPPROTO_TCP
+                    or accepted.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 0
+                    or local[1] != self.address[1]
+                    or (not bound.is_unspecified and local != self.address)):
+                raise OSError("native accept listener identity mismatch")
+            peer = accepted.getpeername()
+            accepted.setblocking(True)
+            self._credit()
+            result, accepted = accepted, None
+            return result, peer
+        except (OSError, ValueError) as exc:
+            # socketserver normally swallows OSError from get_request; a
+            # broken native accept channel must instead stop acceptance.
+            raise RuntimeError("native Egress ingress failed; refusing fallback") from exc
+        finally:
+            if accepted is not None:
+                accepted.close()
+            if fd is not None:
+                os.close(fd)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            # Owner EOF revokes the Rust listener even with outstanding credit.
+            # Drain any raced accepted FD until the native task closes its end.
+            self.channel.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 3.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("native listener removal acknowledgement timeout")
+                self.channel.settimeout(remaining)
+                data, ancillary, flags, _ = self.channel.recvmsg(
+                    6, socket.CMSG_SPACE(8 * array.array("i").itemsize),
+                    socket.MSG_CMSG_CLOEXEC)
+                for level, kind, raw in ancillary:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        rights = array.array("i")
+                        rights.frombytes(raw[:len(raw) - len(raw) % rights.itemsize])
+                        for fd in rights:
+                            os.close(fd)
+                if not data:
+                    break
+        except OSError as exc:
+            if exc.errno not in (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN):
+                raise
+            # The native endpoint is already closed.
+        finally:
+            self.channel.close()
+
+
 class NativeWorker:
     def __init__(self, executable, *, max_sessions, setup_workers=8,
                  policy_workers=4, completion_workers=2, revalidate_ms=2000,
@@ -84,8 +204,8 @@ class NativeWorker:
         self._closed = False
         self._dir = tempfile.TemporaryDirectory(prefix="drlink-egress-", dir=parent_dir)
         self.path = str(Path(self._dir.name) / "worker.sock")
-        self.process = self._guard = self.broker = None
-        listener = child_guard = None
+        self.process = self._guard = self.broker = self._registry = None
+        listener = child_guard = child_registry = None
         ready_read = ready_write = None
         coordinator = None
         try:
@@ -95,19 +215,21 @@ class NativeWorker:
             listener.listen(min(max_sessions, 128))
             self._guard, child_guard = socket.socketpair()
             child_guard.setblocking(False)
+            self._registry, child_registry = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self._registry.settimeout(3.0)
             ready_read, ready_write = os.pipe()
             self.process = subprocess.Popen(
                 [str(path), str(listener.fileno()), str(os.geteuid()),
                  str(max_sessions), str(revalidate_ms), str(idle_ms),
-                 str(child_guard.fileno()), str(ready_write)],
-                pass_fds=(listener.fileno(), child_guard.fileno(), ready_write),
+                 str(child_guard.fileno()), str(ready_write), str(child_registry.fileno())],
+                pass_fds=(listener.fileno(), child_guard.fileno(), ready_write, child_registry.fileno()),
                 stdin=subprocess.DEVNULL, env={"LANG": "C"},
             )
             os.close(ready_write)
             ready_write = None
             if not select.select([ready_read], [], [], 3.0)[0]:
                 raise OSError("native egress worker readiness timeout")
-            if os.read(ready_read, 32) != b"DRNE2 READY\n" or self.process.poll() is not None:
+            if os.read(ready_read, 32) != b"DRNE3 READY\n" or self.process.poll() is not None:
                 raise OSError("native egress worker readiness failed")
             coordinator = BrokerCoordinator(
                 max_sessions=max_sessions,
@@ -131,6 +253,33 @@ class NativeWorker:
                 listener.close()
             if child_guard is not None:
                 child_guard.close()
+            if child_registry is not None:
+                child_registry.close()
+
+    def register_listener(self, listener):
+        from drlink_egress_handoff import _verify_channel
+        with self._lock:
+            if self._closed or self.process is None or self.process.poll() is not None:
+                raise OSError("native Egress worker unavailable")
+            if listener.family not in (socket.AF_INET, socket.AF_INET6):
+                raise OSError("invalid native public listener family")
+            owner, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            try:
+                _verify_channel(self._registry, os.geteuid())
+                _verify_channel(owner, os.geteuid())
+                rights = array.array("i", (listener.fileno(), child.fileno()))
+                sent = self._registry.sendmsg([_REGISTER],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)], socket.MSG_NOSIGNAL)
+                if sent != len(_REGISTER):
+                    raise OSError("incomplete native listener registration")
+                child.close()
+                ingress = NativeIngress(owner, listener)
+                owner = None
+                return ingress
+            finally:
+                child.close()
+                if owner is not None:
+                    owner.close()
 
     def healthy(self):
         with self._lock:
@@ -173,6 +322,8 @@ class NativeWorker:
                             self.process.kill()
                             self.process.wait(timeout=3)
             finally:
+                if self._registry is not None:
+                    self._registry.close()
                 self._dir.cleanup()
 
     def __enter__(self):

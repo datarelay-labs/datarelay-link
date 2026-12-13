@@ -21,7 +21,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let idle_ms: u64 = args.next().ok_or("missing idle ms")?.parse()?;
     let parent_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     let ready_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
+    let registry_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     if args.next().is_some()
+        || registry_fd.is_some_and(|value| {
+            value < 3 || value == fd || Some(value) == parent_fd || Some(value) == ready_fd
+        })
         || ready_fd.is_some_and(|value| value < 3 || value == fd || Some(value) == parent_fd)
         || parent_fd.is_some_and(|value| value < 3 || value == fd)
         || fd < 3
@@ -55,6 +59,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    let registry = match registry_fd {
+        Some(raw) => {
+            if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Some(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+        None => None,
+    };
+    let has_registry = registry.is_some();
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -77,7 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let _ = tx.send(true);
         });
-        let result = listener::serve_ready(fd, Config {
+        let registry_stop = rx.clone();
+        let relay = listener::serve_ready(fd, Config {
             broker_uid: uid,
             max_sessions: limit,
             revalidate: Duration::from_millis(revalidate_ms),
@@ -85,10 +100,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, rx, move || {
             if let Some(fd) = ready {
                 use std::io::Write;
-                std::fs::File::from(fd).write_all(b"DRNE2 READY\n")?;
+                std::fs::File::from(fd).write_all(if has_registry { b"DRNE3 READY\n" } else { b"DRNE2 READY\n" })?;
             }
             Ok(())
-        }).await;
+        });
+        let result = match registry {
+            Some(channel) => tokio::try_join!(
+                drlink_egress::public_accept::serve_registry(channel, uid, registry_stop), relay
+            ).map(|(_, stats)| stats),
+            None => relay.await,
+        };
         watcher.abort();
         let stats = result?;
         eprintln!("NRA_WORKER_STOP accepted={} rejected_peer={} rejected_capacity={} completed={} receipts_queued={} failed={}",

@@ -89,9 +89,12 @@ class TcpEgressState:
         dns_pending_limit: int = DEFAULT_DNS_PENDING_LIMIT,
         dns_worker_limit: int = DEFAULT_DNS_WORKERS,
         native_broker=None,
+        native_worker=None,
     ):
         self.cache = cache
         self.native_broker = native_broker
+        self.native_worker = native_worker
+        self.native_ingress_failed = threading.Event()
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -151,7 +154,7 @@ class TcpEgressState:
                 sess["policy_generation"] = int(generation)
 
 
-class RelayServer(socketserver.ThreadingTCPServer):
+class RelayServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     # TCPServer.__init__ calls server_activate()/listen() before returning.
@@ -161,6 +164,12 @@ class RelayServer(socketserver.ThreadingTCPServer):
         self.state = state
         self.relay_id = relay_id
         super().__init__(server_address, _RelayHandler)
+        if state.native_worker is not None:
+            try:
+                self.enable_native_accept(state.native_worker)
+            except BaseException:
+                self.server_close()
+                raise
 
     def process_request(self, request, client_address):
         """Reserve concurrency slots in the accept loop, before any worker.
@@ -637,6 +646,8 @@ def _desired_enabled_relays(plane) -> dict[str, tuple[str, int]]:
 
 
 def sync_listeners(state: TcpEgressState) -> None:
+    if state.native_ingress_failed.is_set():
+        raise RuntimeError("native Egress ingress failed; refusing fallback")
     # Reload can invalidate the shared plane concurrently with an active
     # admission. Keep listener inventory on a private, pinned SQLite snapshot.
     plane = None
@@ -672,12 +683,24 @@ def sync_listeners(state: TcpEgressState) -> None:
             continue
         try:
             server = RelayServer((addr, port), state, rid)
+            def run_listener(server=server):
+                try:
+                    server.serve_forever()
+                except Exception:
+                    if state.native_worker is not None:
+                        state.native_ingress_failed.set()
+                    raise
             thread = threading.Thread(
-                target=server.serve_forever,
+                target=run_listener,
                 name="drlink-tcp-egress-%s" % rid[:16],
                 daemon=True,
             )
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                # No dispatcher owns the listener if Thread.start fails.
+                server.server_close()
+                raise
             state._servers[rid] = server
         except OSError as exc:
             sys.stderr.write(
@@ -728,7 +751,8 @@ def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) 
     state = thread = None
     stop = stop_event if stop_event is not None else threading.Event()
     try:
-        state = TcpEgressState(cache, native_broker=worker.broker if worker is not None else None)
+        state = TcpEgressState(cache, native_broker=worker.broker if worker is not None else None,
+                               native_worker=worker)
 
         def health_loop():
             while not stop.wait(1.0):
@@ -744,7 +768,7 @@ def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) 
         thread = threading.Thread(target=health_loop, name="drlink-tcp-egress-sync", daemon=True)
         thread.start()
         while not stop.wait(0.5 if worker is not None else 1.0):
-            if worker is not None and not worker.healthy():
+            if worker is not None and (not worker.healthy() or state.native_ingress_failed.is_set()):
                 raise RuntimeError("native Egress worker stopped; refusing fallback")
     except KeyboardInterrupt:
         pass

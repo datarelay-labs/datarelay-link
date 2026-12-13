@@ -1985,7 +1985,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             gw.release_spool(source_ip, spool_reserved)
 
 
-class ThreadedTCPServer(socketserver.ThreadingTCPServer):
+class ThreadedTCPServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
@@ -2158,6 +2158,8 @@ def serve(
                           max_concurrent=max_concurrent, per_source_limit=per_source_limit,
                           native_broker=worker.broker if worker is not None else None)
         server = ThreadedTCPServer((host, port), gw)
+        if worker is not None:
+            server.enable_native_accept(worker)
         _write_effective_config(host, server.server_address[1], gw)
 
         def health_thread():
