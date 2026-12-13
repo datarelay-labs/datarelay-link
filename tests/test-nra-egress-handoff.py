@@ -807,6 +807,42 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(outcomes.empty())
         self.assertFalse(path.parent.exists())
 
+    def test_native_broker_counts_only_admitted_sessions_and_terminal_receipts(self):
+        import queue
+        from drlink_egress_worker import NativeWorker
+        worker = os.environ.get("DRLINK_NRA_WORKER")
+        if not worker:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        outcomes = queue.Queue()
+        with NativeWorker(worker, max_sessions=1, setup_workers=1,
+                          policy_workers=1, completion_workers=1) as owned:
+            broker = owned.broker
+            client, a = tcp_pair()
+            b, origin = tcp_pair()
+            with client, a, b, origin:
+                self.assertTrue(broker.handoff(
+                    a, b, client_peer=a.getpeername(), upstream_peer=b.getpeername(),
+                    revision=42, authorize=lambda *args: args[-1], complete=outcomes.put))
+                client.sendall(b"ping")
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(origin.recv(4), b"ping")
+                self.assertEqual(origin.recv(1), b"")
+                origin.sendall(b"pong")
+                origin.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(4), b"pong")
+                self.assertEqual(client.recv(1), b"")
+                self.assertIsNotNone(outcomes.get(timeout=3))
+            owned.close()
+            snapshot = broker.runtime_snapshot()
+            self.assertEqual(snapshot["handoff_attempted"], 1)
+            self.assertEqual(snapshot["handoff_admitted"], 1)
+            self.assertEqual(snapshot["terminal_receipts"], 1)
+            self.assertEqual(snapshot["terminal_missing"], 0)
+            self.assertEqual(snapshot["relay_upstream_bytes"], 4)
+            self.assertEqual(snapshot["relay_downstream_bytes"], 4)
+            snapshot["handoff_attempted"] = -1
+            self.assertEqual(broker.runtime_snapshot()["handoff_attempted"], 1)
+
     def test_worker_startup_rejects_nonready_executable(self):
         import tempfile
         from drlink_egress_worker import NativeWorker

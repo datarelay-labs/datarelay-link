@@ -686,6 +686,8 @@ def _write_effective(state: TcpEgressState) -> None:
         "listeners": listeners,
         "active_sessions": len(state._sessions),
         "relay_runtime": RT.relay_runtime_snapshot(),
+        "native_worker_runtime": (state.native_broker.runtime_snapshot()
+            if state.native_broker is not None else None),
     }
     path = run_dir / "effective.json"
     tmp = path.with_suffix(".tmp")

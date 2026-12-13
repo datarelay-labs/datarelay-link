@@ -218,6 +218,21 @@ class NativeRelayBroker:
         self.connect_control = connect_control
         self.worker_uid = worker_uid
         self.setup = SetupPool(setup_workers)
+        self._metrics_lock = threading.Lock()
+        self._metrics = dict.fromkeys((
+            "handoff_attempted", "handoff_admitted", "handoff_rejected",
+            "terminal_receipts", "terminal_missing", "relay_upstream_bytes",
+            "relay_downstream_bytes", "http_response_attempted",
+        ), 0)
+
+    def runtime_snapshot(self):
+        with self._metrics_lock:
+            return dict(self._metrics)
+
+    def _metric(self, **increments):
+        with self._metrics_lock:
+            for key, value in increments.items():
+                self._metrics[key] += value
 
     def handoff(self, client, upstream, *, client_peer, upstream_peer,
                 revision, authorize, complete, mode=0):
@@ -226,6 +241,17 @@ class NativeRelayBroker:
         channel = None
         broker = None
         owned = False
+        self._metric(handoff_attempted=1, http_response_attempted=int(mode == 1))
+
+        def measured_complete(receipt):
+            if receipt is None:
+                self._metric(terminal_missing=1)
+            else:
+                self._metric(terminal_receipts=1,
+                    relay_upstream_bytes=receipt["upstream_bytes"],
+                    relay_downstream_bytes=receipt["downstream_bytes"])
+            complete(receipt)
+
         try:
             session_id = secrets.token_bytes(16)
             channel = self.connect_control()
@@ -236,12 +262,13 @@ class NativeRelayBroker:
             transfer(channel, client, upstream, worker_uid=self.worker_uid,
                 session=session_id, revision=revision,
                 client_peer=client_peer, upstream_peer=upstream_peer, mode=mode)
-            owned = self.coordinator.submit(broker, complete)
+            owned = self.coordinator.submit(broker, measured_complete)
             return owned
         except Exception:
             LOG.warning("native egress handoff failed closed")
             return False
         finally:
+            self._metric(**{"handoff_admitted" if owned else "handoff_rejected": 1})
             if not owned:
                 try:
                     if broker is not None:
