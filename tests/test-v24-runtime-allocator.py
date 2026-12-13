@@ -55,6 +55,61 @@ class RuntimeRenderTests(unittest.TestCase):
             with self.subTest(logs=logs), mock.patch.object(runtime.subprocess, 'check_output', side_effect=[props, logs]):
                 self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
 
+    def test_darwin_runtime_ready_binds_proof_to_the_live_launchd_frpc_process(self):
+        import tempfile
+        import time
+        service = {'web': {'id': 'rs-web', 'enabled': True}}
+        started = time.time() - 600
+        lstart = time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(started))
+
+        def stamp(offset):
+            return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started + offset))
+
+        esc = '\x1b[0m\x1b[1;34m'
+        ok_log = (
+            stamp(-60) + ' [I] [client/service.go:332] [old] login to server success, get run id [old]\n'
+            + esc + stamp(2) + ' [I] [client/service.go:332] [new] login to server success, get run id [new]\n'
+            + esc + stamp(2) + ' [I] [client/control.go:174] [new] [host-rs-web] start proxy success\n')
+        stale_log = (
+            stamp(-60) + ' [I] [client/service.go:332] [old] login to server success, get run id [old]\n'
+            + stamp(-60) + ' [I] [client/control.go:174] [old] [host-rs-web] start proxy success\n')
+        running = 'system/com.datarelay.drlink.frpc = {\n\tstate = running\n\tpid = 4242\n\tsub = {\n\t\tstate = active\n\t}\n}\n'
+        cases = (
+            ('current process proof', running, '/Library/Application Support/drlink/bin/frpc', ok_log, True),
+            ('success only from a previous process', running, '/Library/Application Support/drlink/bin/frpc', stale_log, False),
+            ('pid is not frpc', running, '/bin/sleep', ok_log, False),
+            ('job not running', running.replace('state = running', 'state = waiting'), 'frpc', ok_log, False),
+            ('job without pid', 'system/x = {\n\tstate = running\n}\n', 'frpc', ok_log, False),
+            ('connection closed afterwards', running, 'frpc',
+             ok_log + stamp(9) + ' [W] [client/control.go:1] [new] control worker is closed\n', False),
+        )
+        for name, launchctl, comm, log_text, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                logs = Path(tmp) / 'logs'
+                logs.mkdir()
+                (logs / 'frpc.out.log').write_text(log_text, encoding='utf-8')
+                replies = {'launchctl': launchctl}
+
+                def fake(cmd, **_kwargs):
+                    if cmd[0] == 'launchctl':
+                        return replies['launchctl']
+                    if cmd[:3] == ['ps', '-o', 'comm=']:
+                        return comm + '\n'
+                    if cmd[:3] == ['ps', '-o', 'lstart=']:
+                        return lstart + '    \n'
+                    raise AssertionError(cmd)
+
+                with (mock.patch.object(runtime.sys, 'platform', 'darwin'),
+                      mock.patch.object(runtime, '_frpc_toml_path', return_value=Path(tmp) / 'frpc.toml'),
+                      mock.patch.object(runtime.subprocess, 'check_output', side_effect=fake)):
+                    self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
+
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+                mock.patch.object(runtime.subprocess, 'check_output', side_effect=OSError('launchctl')):
+            self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
+        with mock.patch.object(runtime.sys, 'platform', 'win32'):
+            self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
+
     def test_real_activation_requires_new_generation_success(self):
         from drlink_control_plane import ControlPlaneError
         service = {'rs-web': {'id': 'rs-web', 'enabled': True, 'v24_remote_service': True, 'remote_port': 6010}}

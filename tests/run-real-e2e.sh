@@ -554,7 +554,7 @@ discover_client_identity_windows() {
   if [[ "$rc" -eq 0 && -n "$CLIENT_MID" ]]; then
     CLIENT_MID_PREFIX="${CLIENT_MID:0:8}"
     SSH_PUBLIC_PORT="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" \
-      "powershell.exe -NoProfile -Command \"\$j=Get-Content 'C:\\ProgramData\\drlink\\state\\client-state.json' -Raw | ConvertFrom-Json; Write-Output ([string]\$j.services.ssh.remote_port)\"" \
+      "powershell.exe -NoProfile -Command \"\$j=Get-Content 'C:\\ProgramData\\drlink\\state\\client-state.json' -Raw | ConvertFrom-Json; \$s=\$j.services.'rs-ssh'; if (-not \$s) { \$s=\$j.services.ssh }; Write-Output ([string]\$s.remote_port)\"" \
       2>>"$OUT_DIR/discover-mid.err" | tr -d '\r' | tr -d '\n')"
     rc=$?
   fi
@@ -588,7 +588,7 @@ discover_client_identity_macos() {
   if [[ "$rc" -eq 0 && -n "$CLIENT_MID" ]]; then
     CLIENT_MID_PREFIX="${CLIENT_MID:0:8}"
     SSH_PUBLIC_PORT="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" \
-      "sudo python3 -c \"import json; d=json.load(open('$state_json')); print(((d.get('services') or {}).get('ssh') or {}).get('remote_port') or '')\"" \
+      "sudo python3 -c \"import json; d=json.load(open('$state_json')); s=d.get('services') or {}; print((s.get('rs-ssh') or s.get('ssh') or {}).get('remote_port') or '')\"" \
       2>>"$OUT_DIR/discover-mid.err" | tr -d '\r' | tr -d '\n')"
     rc=$?
   fi
@@ -640,7 +640,7 @@ scenario_windows_full() {
   wait_external_ssh 09b-external-ssh || { fail_stop; return 1; }
   MATRIX_ENROLL=PASS
 
-  run_client 10-client-info "powershell.exe -NoProfile -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' info\"" || { fail_stop; return 1; }
+  run_client 10-client-info "powershell.exe -NoProfile -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' show status\"" || { fail_stop; return 1; }
   run_server 11-remote-service-inventory "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services | tee /tmp/windows-e2e-remote-services.txt; grep -qi 'ssh' /tmp/windows-e2e-remote-services.txt; grep -Eq 'ssh.*[0-9]+|[0-9]+.*(HEALTHY|DEGRADED|DISABLED)' /tmp/windows-e2e-remote-services.txt" || { fail_stop; return 1; }
   MATRIX_SERVICE=PASS
   MATRIX_REBOOT=SKIP
@@ -652,7 +652,7 @@ scenario_windows_full() {
     MATRIX_UNINSTALL=SKIP
     return 0
   fi
-  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\frp-client.cmd' uninstall; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
+  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
   # Local uninstall preserves server reservations by design; release so matrix fleet
   # DNS does not probe a dead Windows proxy after the profile completes.
   run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
@@ -681,7 +681,7 @@ scenario_macos_full() {
 
   run_client 10-client-doctor "sudo /usr/local/bin/drlink system diagnostics" || { fail_stop; return 1; }
   # Verify current Remote Access policy semantics through the public CLI.
-  run_server 11-remote-policy-probe "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object real-e2e-loopback >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set network-object real-e2e-loopback type ip value 127.0.0.1; sudo /usr/local/bin/drlink test remote-access source real-e2e-loopback destination '$CLIENT_LABEL' service ssh | tee /tmp/real-e2e-remote-policy.txt; grep -q 'Effective Result.*ALLOW' /tmp/real-e2e-remote-policy.txt; sudo /usr/local/bin/drlink unset network-object real-e2e-loopback" || { fail_stop; return 1; }
+  run_server 11-remote-policy-probe "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object real-e2e-loopback >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set network-object real-e2e-loopback type ip value 127.0.0.1; sudo /usr/local/bin/drlink test remote-access source real-e2e-loopback destination '$CLIENT_LABEL' service ssh | tee /tmp/real-e2e-remote-policy.txt; grep -q 'Effective Result.*ALLOW' /tmp/real-e2e-remote-policy.txt; printf 'y\n' | sudo /usr/local/bin/drlink unset network-object real-e2e-loopback" || { fail_stop; return 1; }
 
   HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
   run_client 12-http-fixtures "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/web\"; printf 'macos-web\n' >\"\$d/web/index.html\"; nohup python3 -m http.server 18080 --bind 127.0.0.1 -d \"\$d/web\" >\"\$d/http.log\" 2>&1 </dev/null & echo \$! >\"\$d/http.pid\"; sleep 1; curl -fsS http://127.0.0.1:18080" || { fail_stop; return 1; }
@@ -827,16 +827,46 @@ scenario_services() {
   MATRIX_SERVICE=PASS
 }
 
+wait_boot_changed() {
+  local alias="$1" before="$2" label="$3" start now cur
+  start="$(date +%s)"
+  if [[ -z "$before" ]]; then
+    record "$label" FAIL 1 0
+    return 1
+  fi
+  while :; do
+    cur="$(ssh "${SSH_OPTS[@]}" "$alias" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r\n')" || true
+    now="$(date +%s)"
+    if [[ -n "$cur" && "$cur" != "$before" ]]; then
+      record "$label" PASS 0 "$((now - start))"
+      return 0
+    fi
+    if (( now - start >= ${BOOT_CHANGE_TIMEOUT:-300} )); then
+      record "$label" FAIL 1 "$((now - start))"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+read_boot_id() {
+  ssh "${SSH_OPTS[@]}" "$1" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r\n' || true
+}
+
 scenario_reboots() {
-  local i
+  local i boot_before
   for i in $(seq 1 "$CLIENT_REBOOT_REPEAT"); do
+    boot_before="$(read_boot_id "$CLIENT_ALIAS")"
     run_local "30-client-reboot-$i" bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo reboot' || true"
+    wait_boot_changed "$CLIENT_ALIAS" "$boot_before" "30b-client-boot-changed-$i" || { fail_stop; return 1; }
     wait_host "$CLIENT_ALIAS" "31-client-reconnect-$i" || { fail_stop; return 1; }
     wait_external_ssh "32-client-reboot-ssh-$i" || { fail_stop; return 1; }
     run_client "33-client-id-after-reboot-$i" "sudo python3 -c \"import json; d=json.load(open('/etc/frp/client-state.json')); print(d.get('machine_id')); print(list((d.get('services') or {}).keys()))\"" || { fail_stop; return 1; }
   done
   for i in $(seq 1 "$SERVER_REBOOT_REPEAT"); do
+    boot_before="$(read_boot_id "$SERVER_ALIAS")"
     run_local "34-server-reboot-$i" bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo reboot' || true"
+    wait_boot_changed "$SERVER_ALIAS" "$boot_before" "34b-server-boot-changed-$i" || { fail_stop; return 1; }
     wait_host "$SERVER_ALIAS" "35-server-reconnect-$i" || { fail_stop; return 1; }
     wait_external_ssh "36-server-reboot-ssh-$i" || { fail_stop; return 1; }
     run_server "37-server-registry-after-reboot-$i" "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics" || { fail_stop; return 1; }

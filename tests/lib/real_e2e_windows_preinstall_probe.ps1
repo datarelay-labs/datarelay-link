@@ -17,9 +17,11 @@ if ($legacyEnrolled) {
     exit 1
 }
 
-$tool = Join-Path $canonical 'tools/frp-client.cmd'
+$tool = Join-Path $canonical 'tools/drlink.cmd'
 if (Test-Path -LiteralPath $tool) {
-    & $tool uninstall
+    & $tool system uninstall --yes
+    # The product removes its own running launcher through a deferred, best-effort cleanup.
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $canonical); $i++) { Start-Sleep -Seconds 1 }
     if (Test-Path -LiteralPath $canonical) { exit 1 }
     Write-Output 'UNINSTALL_OK'
 } else {
