@@ -19,7 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limit: usize = args.next().ok_or("missing session limit")?.parse()?;
     let revalidate_ms: u64 = args.next().ok_or("missing revalidation ms")?.parse()?;
     let idle_ms: u64 = args.next().ok_or("missing idle ms")?.parse()?;
+    let parent_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     if args.next().is_some()
+        || parent_fd.is_some_and(|value| value < 3 || value == fd)
         || fd < 3
         || uid == u32::MAX
         || !(1..=4096).contains(&limit)
@@ -33,6 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    let parent = match parent_fd {
+        Some(raw) => {
+            if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Some(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+        None => None,
+    };
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -40,9 +51,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(async move {
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
+        let parent = parent.map(tokio::io::unix::AsyncFd::new).transpose()?;
         let (tx, rx) = watch::channel(false);
         let watcher = tokio::spawn(async move {
-            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = interrupt.recv() => {},
+                _ = async {
+                    match parent {
+                        Some(fd) => { let _ = fd.readable().await; },
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {},
+            }
             let _ = tx.send(true);
         });
         let result = listener::serve(fd, Config {

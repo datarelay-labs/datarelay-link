@@ -147,3 +147,18 @@ bytes. Existing framing, SNI, policy and spool budgets are preserved. Public
 listener migration, installer-grant lifecycle and deployment provisioning
 remain incomplete.
 
+
+## Owned native worker lifecycle (source-only)
+
+NativeWorker provisions a private same-UID Unix SEQPACKET listener in a
+mode-0700 temporary directory (socket 0600), starts the explicitly selected
+trusted executable with only its listener and parent-lifetime descriptors,
+and owns the bounded setup/broker pools. The child terminates its sessions
+on parent guard loss or SIGTERM/SIGINT. New handoffs fail closed after worker
+exit; no automatic retry or legacy fallback. Close drains the broker, waits
+for the owned worker, and removes the private directory. This is an isolated
+same-UID development launcher, not installed-service provisioning or a
+separate-UID security qualification. The trusted binary selection, durable
+runtime mode/provenance, service startup integration, installer-grant relay,
+full public accept migration and cross-platform packaging remain open.
+

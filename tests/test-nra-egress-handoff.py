@@ -764,6 +764,49 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual([row["outcome"] for row in records], [gw.EG.AUDIT_UPSTREAM_CLOSED])
         self.assertEqual(self._listener_result(stop, process)["completed"], 1)
 
+    def test_owned_native_worker_revokes_on_parent_guard_loss(self):
+        import queue
+        import stat
+        from drlink_egress_worker import NativeWorker
+        worker = os.environ.get("DRLINK_NRA_WORKER")
+        if not worker:
+            self.skipTest("set DRLINK_NRA_WORKER to the built worker executable")
+        outcomes = queue.Queue()
+        with NativeWorker(worker, max_sessions=2, setup_workers=1,
+                          policy_workers=1, completion_workers=1) as owned:
+            path = Path(owned.path)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            client, a = tcp_pair()
+            b, origin = tcp_pair()
+            with client, a, b, origin:
+                self.assertTrue(owned.broker.handoff(
+                    a, b, client_peer=a.getpeername(), upstream_peer=b.getpeername(),
+                    revision=42, authorize=lambda *args: args[-1], complete=outcomes.put))
+                client.sendall(b"live")
+                self.assertEqual(origin.recv(4), b"live")
+                # The parent's guard FD is the only lifetime authority. Closing
+                # it emulates parent death without killing the test runner.
+                owned._guard.close()
+                receipt = outcomes.get(timeout=3)
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt["outcome"], 3)
+                self.assertEqual(receipt["upstream_bytes"], 4)
+                self.assertEqual(origin.recv(1), b"")
+                self.assertEqual(owned.process.wait(timeout=3), 0)
+                with self.assertRaises(OSError):
+                    owned._connect()
+            client, a = tcp_pair()
+            b, origin = tcp_pair()
+            with client, a, b, origin:
+                self.assertFalse(owned.broker.handoff(
+                    a, b, client_peer=a.getpeername(), upstream_peer=b.getpeername(),
+                    revision=42, authorize=lambda *args: args[-1], complete=outcomes.put))
+                self.assertEqual(origin.recv(1), b"")
+                self.assertEqual(client.recv(1), b"")
+                self.assertTrue(outcomes.empty())
+        self.assertFalse(path.parent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
