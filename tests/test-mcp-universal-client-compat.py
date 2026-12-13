@@ -20,7 +20,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 from drlink_mcp_bridge import (  # noqa: E402
-    HANDSHAKE_PROTOCOL_VERSIONS,
     MCPBridge,
 )
 
@@ -164,45 +163,8 @@ class PrivateUseSchemeRedirect(_Base):
                 self.plane._validate_oauth_redirect_uri(bad)
 
 
-class ProtocolNegotiation(_Base):
-    def setUp(self):
-        super().setUp()
-        self.bridge = MCPBridge(root=self.tmp, plane=self.plane, auto_agents=False)
-
-    def _initialize(self, version):
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
-        }
-        headers = {"Mcp-Method": "initialize"}
-        return self.bridge.handle_rpc(body, headers, None)
-
-    def test_every_supported_version_is_echoed(self):
-        for version in HANDSHAKE_PROTOCOL_VERSIONS:
-            status, payload = self._initialize(version)
-            self.assertEqual(status, 200, version)
-            self.assertEqual(payload["result"]["protocolVersion"], version)
-
-    def test_unknown_newer_version_negotiates_down_to_the_latest_supported(self):
-        status, payload = self._initialize("2099-01-01")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["result"]["protocolVersion"], HANDSHAKE_PROTOCOL_VERSIONS[-1])
-
-    def test_unknown_older_version_negotiates_to_the_latest_supported(self):
-        status, payload = self._initialize("2023-01-01")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["result"]["protocolVersion"], HANDSHAKE_PROTOCOL_VERSIONS[-1])
-
-    def test_validate_headers_lets_unknown_initialize_version_through(self):
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2099-01-01", "capabilities": {}},
-        }
-        self.assertIsNone(self.bridge.validate_headers(body, {"Mcp-Method": "initialize"}))
+# initialize protocol negotiation moved to the Rust native MCP server with #332; its
+# HANDSHAKE_VERSIONS fallback is covered in native/drlink-mcp-server/src/main.rs tests.
 
 
 class DiscoveryMetadata(_Base):

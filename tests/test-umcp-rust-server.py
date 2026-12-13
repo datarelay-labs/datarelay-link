@@ -255,7 +255,10 @@ class RustNativeMcpE2E(unittest.TestCase):
 
                 status, listed = mcp_call("tools/list", {}, bearer)
                 self.assertEqual(status, 200)
-                self.assertEqual(len(listed["result"]["tools"]), 20)
+                listed_names = {tool["name"] for tool in listed["result"]["tools"]}
+                # 20 host/server tools plus the four Agent-managed job tools.
+                self.assertEqual(len(listed["result"]["tools"]), 24)
+                self.assertLessEqual({"job_start", "job_poll", "job_input", "job_stop"}, listed_names)
                 status, unknown = mcp_call("unknown/method", {}, bearer)
                 self.assertEqual(status, 200, unknown)
                 self.assertEqual(unknown["error"]["code"], -32601)
@@ -458,7 +461,7 @@ class RustNativeMcpE2E(unittest.TestCase):
                 cimd_token = json.loads(cimd_token_body)["access_token"]
                 status, listed = mcp_call("tools/list", {}, cimd_token)
                 self.assertEqual(status, 200)
-                self.assertGreaterEqual(len(listed["result"]["tools"]), 20)
+                self.assertGreaterEqual(len(listed["result"]["tools"]), 24)
                 status, cimd_allowed = mcp_call(
                     "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
                     cimd_token, "server_read_file",

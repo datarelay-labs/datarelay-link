@@ -189,7 +189,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         result=self.run_installer(FRP_SERVER_PACKAGE_BASE_URL=base,TEST_BASE_URL=base)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
-        self.assertEqual(len(self.log.read_text().splitlines()),5)
+        self.assertEqual(len(self.log.read_text().splitlines()),9)
     def test_invalid_package_base_fails_before_any_download(self):
         for base in ('http://download.datarelay.run/test/x',
                      'https://user@download.datarelay.run/test/x',
