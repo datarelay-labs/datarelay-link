@@ -193,6 +193,7 @@ bash tests/test-client-proxy-health-wait.sh
 bash tests/test-macos-proxy-wait-cursor.sh
 bash tests/test-wait-for-proxies-portable-awk.sh
 bash tests/test-uninstall-darwin-partial-install.sh
+bash tests/test-apply-pending-legacy-recovery.sh
 bash tests/test-macos-bash32-client.sh
 bash tests/test-macos-bash32-host-role-lock.sh
 python3 tests/test-enrollment-public-guidance.py

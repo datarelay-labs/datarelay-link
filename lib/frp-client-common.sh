@@ -4665,6 +4665,63 @@ except (OSError, ValueError, TypeError) as exc:
 PYPENDING
 }
 
+# Automatic recovery for an apply-pending journal written by an older release.
+# Such a journal carries no original candidate and no intent digest, so the
+# authenticated Apply recovery can never resume it. The only state that local
+# evidence proves complete is: Server mutation acknowledged, local commit phase,
+# and client-state.json already byte-identical to the recorded candidate. The
+# journal is then purely redundant and is removed. Every other state (including
+# any journal that carries its own intent) is left untouched and fail closed.
+# The caller holds the Agent management lock. Prints exactly one status line.
+frp_pending_recover_legacy() {
+  local path state verdict
+  path="$(frp_client_pending_path)" || return 1
+  state="$(frp_client_state_path)"
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    echo "PENDING_JOURNAL_NONE"
+    return 0
+  fi
+  frp_pending_validate || return 1
+  verdict="$(python3 - "$path" "$state" <<'PYLEGACY'
+import hashlib, json, re, sys
+from pathlib import Path
+try:
+    marker = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    if "intent_sha256" in marker or "original_candidate" in marker:
+        print("NOT_LEGACY")
+        raise SystemExit(0)
+    if marker.get("phase") != "local_commit" or marker.get("server_mutation") != "ok":
+        print("PRESERVE:phase_" + str(marker.get("phase")))
+        raise SystemExit(0)
+    candidate = marker.get("candidate_state_sha256")
+    if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{64}", candidate):
+        print("PRESERVE:candidate_digest_unverifiable")
+        raise SystemExit(0)
+    state = Path(sys.argv[2])
+    if not state.is_file():
+        print("PRESERVE:local_state_missing")
+        raise SystemExit(0)
+    current = hashlib.sha256(state.read_bytes()).hexdigest()
+    print("RECOVER" if current == candidate else "PRESERVE:local_state_not_at_candidate")
+except (OSError, ValueError, TypeError, AttributeError):
+    print("PRESERVE:unreadable")
+PYLEGACY
+)" || verdict="PRESERVE:evaluation_failed"
+  case "$verdict" in
+    RECOVER)
+      frp_pending_clear || return 1
+      echo "PENDING_JOURNAL_RECOVERED=LEGACY_LOCAL_COMMIT"
+      ;;
+    NOT_LEGACY)
+      echo "PENDING_JOURNAL_NOT_LEGACY"
+      ;;
+    *)
+      echo "PENDING_JOURNAL_PRESERVED=${verdict#PRESERVE:}"
+      ;;
+  esac
+  return 0
+}
+
 frp_pending_resume() {
   frp_pending_validate || return 1
   local marker
@@ -7234,7 +7291,7 @@ frp_client_apply_upgrade() {
   local previous target staged backup ident_before ident_after
   local installed_bundle target_bundle update_needed=1 agent_files_damaged=0
   local state_before toml_before access_before key_before pub_before mac_before
-  local frp_before frp_after
+  local frp_before frp_after legacy_journal_status
 
   if [[ -z "$source" || ! -d "$source" ]]; then
     echo "ERROR: update source directory is required" >&2
@@ -7283,6 +7340,10 @@ frp_client_apply_upgrade() {
   frp_txn_require_no_engine_recovery client || return 1
   frp_client_upgrade_validate_existing || return 1
   if [[ "$check_only" != 1 ]]; then
+    # A journal from the release being replaced cannot be resumed by the new
+    # one; clear it only when local evidence proves it complete.
+    legacy_journal_status="$(frp_pending_recover_legacy)" || return 1
+    [[ "$legacy_journal_status" == PENDING_JOURNAL_NONE ]] || echo "$legacy_journal_status" >&2
     frp_txn_adopt_legacy_marker client || return 1
   fi
   if [[ "$check_only" == 1 ]] && { [[ -f "$(frp_txn_marker_path client)" ]] ||
