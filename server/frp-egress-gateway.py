@@ -102,6 +102,17 @@ FP = _load_module("frp_policy_fingerprint", "frp_policy_fingerprint.py")
 
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
 
+def _open_native_worker(executable, max_sessions):
+    # Load only for explicit development opt-in; keep the installed legacy
+    # startup independent of the not-yet-packaged native worker.
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.NativeWorker(executable, max_sessions=max_sessions,
+        revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
+        idle_ms=int(RT.IDLE_TIMEOUT * 1000))
+
+
 # Re-export shared runtime primitives (tests mutate gateway module globals).
 audit_safe_hostname = RT.audit_safe_hostname
 default_resolve = RT.default_resolve
@@ -2096,6 +2107,8 @@ def serve(
     connect_fn=default_connect,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     per_source_limit: int = DEFAULT_PER_SOURCE_LIMIT,
+    native_worker_executable=None,
+    stop_event=None,
 ):
     cache = PolicyCache(config_path)
     host, port = EG.listen_bind(cache.cfg)
@@ -2104,38 +2117,53 @@ def serve(
     if bind_port is not None:
         port = bind_port
     if host in ("0.0.0.0", "::"):
-        sys.stderr.write(
-            "[drlink-egress] WARN: listening on %s (prefer an internal address)\n" % host
-        )
-    gw = GatewayState(
-        cache,
-        resolve_fn=resolve_fn,
-        connect_fn=connect_fn,
-        max_concurrent=max_concurrent,
-        per_source_limit=per_source_limit,
-    )
-    server = ThreadedTCPServer((host, port), gw)
-    _write_effective_config(host, port, gw)
-
-    def health_thread():
-        while not gw.shutting_down:
-            cache.reload(force=False)
-            _write_effective_config(host, port, gw)
-            time.sleep(2)
-
-    threading.Thread(target=health_thread, name="egress-policy-reload", daemon=True).start()
-    sys.stderr.write(
-        "[drlink-egress] listening on %s:%d policy=%s generation=%s\n"
-        % (host, port, cache.path, cache.engine.generation)
-    )
+        sys.stderr.write("[drlink-egress] WARN: listening on %s (prefer an internal address)\n" % host)
+    # The explicit executable argument is an internal development seam, not a
+    # network/config-file supplied executable or an installed-service default.
+    worker = (_open_native_worker(native_worker_executable, max_concurrent)
+              if native_worker_executable is not None else None)
+    gw = server = health = None
+    stop = stop_event if stop_event is not None else threading.Event()
     try:
-        server.serve_forever(poll_interval=0.5)
+        gw = GatewayState(cache, resolve_fn=resolve_fn, connect_fn=connect_fn,
+                          max_concurrent=max_concurrent, per_source_limit=per_source_limit,
+                          native_broker=worker.broker if worker is not None else None)
+        server = ThreadedTCPServer((host, port), gw)
+        _write_effective_config(host, server.server_address[1], gw)
+
+        def health_thread():
+            while not stop.wait(2):
+                cache.reload(force=False)
+                _write_effective_config(host, server.server_address[1], gw)
+
+        health = threading.Thread(target=health_thread, name="egress-policy-reload", daemon=True)
+        health.start()
+        sys.stderr.write("[drlink-egress] listening on %s:%d policy=%s generation=%s\n"
+            % (host, server.server_address[1], cache.path, cache.engine.generation))
+        if worker is None and stop_event is None:
+            server.serve_forever(poll_interval=0.5)
+        else:
+            server.timeout = 0.5
+            while not stop.is_set():
+                if worker is not None and not worker.healthy():
+                    raise RuntimeError("native Egress worker stopped; refusing fallback")
+                server.handle_request()
     except KeyboardInterrupt:
         pass
     finally:
-        gw.shutting_down = True
-        server.shutdown()
-        server.server_close()
+        stop.set()
+        if gw is not None:
+            gw.shutting_down = True
+        try:
+            if server is not None:
+                # This thread owns the accept loop; shutdown() would wait on
+                # itself when using handle_request or before serve_forever.
+                server.server_close()
+            if health is not None:
+                health.join()
+        finally:
+            if worker is not None:
+                worker.close()
 
 
 def main(argv=None):

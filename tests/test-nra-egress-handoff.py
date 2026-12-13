@@ -807,6 +807,107 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(outcomes.empty())
         self.assertFalse(path.parent.exists())
 
+    def test_worker_startup_rejects_nonready_executable(self):
+        import tempfile
+        from drlink_egress_worker import NativeWorker
+        with tempfile.TemporaryDirectory(prefix="nra-readiness-") as directory:
+            with self.assertRaisesRegex(OSError, "readiness failed"):
+                NativeWorker("/bin/true", max_sessions=1, parent_dir=directory)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_service_entry_points_close_owned_worker_on_startup_failure(self):
+        import importlib.util
+        from unittest.mock import MagicMock, patch
+        root = Path(__file__).resolve().parents[1]
+        for filename in ("frp-egress-gateway.py", "drlink-tcp-egress.py"):
+            with self.subTest(service=filename):
+                spec = importlib.util.spec_from_file_location("nra_service_failure", root / "server" / filename)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                worker = MagicMock()
+                cache = MagicMock()
+                cache.cfg = {}
+                if filename.startswith("frp"):
+                    with patch.object(module, "PolicyCache", return_value=cache), \
+                            patch.object(module, "_open_native_worker", return_value=worker), \
+                            patch.object(module.EG, "listen_bind", return_value=("127.0.0.1", 0)), \
+                            patch.object(module, "ThreadedTCPServer", side_effect=OSError("fixture bind failure")):
+                        with self.assertRaisesRegex(OSError, "fixture bind failure"):
+                            module.serve(Path("/unused"), native_worker_executable="/unused")
+                else:
+                    with patch.object(module.RT, "PolicyCache", return_value=cache), \
+                            patch.object(module, "_open_native_worker", return_value=worker), \
+                            patch.object(module, "sync_listeners", side_effect=OSError("fixture sync failure")):
+                        with self.assertRaisesRegex(OSError, "fixture sync failure"):
+                            module.serve(Path("/unused"), native_worker_executable="/unused")
+                worker.close.assert_called_once()
+
+    def test_service_entry_points_terminate_on_native_worker_exit(self):
+        import importlib.util
+        import threading
+        import queue
+        from unittest.mock import MagicMock, patch
+        root = Path(__file__).resolve().parents[1]
+        executable = os.environ.get("DRLINK_NRA_WORKER")
+        if not executable:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        for filename in ("frp-egress-gateway.py", "drlink-tcp-egress.py"):
+            with self.subTest(service=filename):
+                spec = importlib.util.spec_from_file_location("nra_service_lifecycle", root / "server" / filename)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                stop = threading.Event()
+                ready = threading.Event()
+                workers = []
+                results = queue.Queue()
+                cache = MagicMock()
+                cache.cfg = {}
+                opener = module._open_native_worker
+                def open_worker(*args):
+                    worker = opener(*args)
+                    workers.append(worker)
+                    return worker
+                def snapshot(*args):
+                    ready.set()
+                def invoke():
+                    try:
+                        module.serve(Path("/unused"), native_worker_executable=executable,
+                                     stop_event=stop)
+                    except BaseException as exc:
+                        results.put(exc)
+                    else:
+                        results.put(None)
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(module, "_open_native_worker", side_effect=open_worker))
+                    if filename.startswith("frp"):
+                        stack.enter_context(patch.object(module, "PolicyCache", return_value=cache))
+                        stack.enter_context(patch.object(module.EG, "listen_bind", return_value=("127.0.0.1", 0)))
+                        stack.enter_context(patch.object(module, "_write_effective_config", side_effect=snapshot))
+                    else:
+                        stack.enter_context(patch.object(module.RT, "PolicyCache", return_value=cache))
+                        stack.enter_context(patch.object(module, "sync_listeners"))
+                        stack.enter_context(patch.object(module, "_write_effective", side_effect=snapshot))
+                    thread = threading.Thread(target=invoke, daemon=True)
+                    thread.start()
+                    try:
+                        self.assertTrue(ready.wait(5))
+                        worker = workers[0]
+                        self.assertTrue(worker.healthy())
+                        path = Path(worker.path)
+                        worker.process.terminate()
+                        worker.process.wait(timeout=3)
+                        result = results.get(timeout=5)
+                        self.assertIsInstance(result, RuntimeError)
+                        self.assertIn("refusing fallback", str(result))
+                    finally:
+                        stop.set()
+                        thread.join(5)
+                        for worker in workers:
+                            worker.close()
+                    self.assertFalse(thread.is_alive())
+                    self.assertFalse(path.parent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

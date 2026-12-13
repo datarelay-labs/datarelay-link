@@ -74,10 +74,16 @@ async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
 /// remains responsible for globally unique session IDs and durable replay
 /// prevention across worker restarts. Stop/revocation closes all live streams;
 /// a missing receipt must be reconciled as failure, not replayed.
-pub async fn serve(
+pub async fn serve(fd: OwnedFd, config: Config, stop: watch::Receiver<bool>) -> io::Result<Stats> {
+    serve_ready(fd, config, stop, || Ok(())).await
+}
+
+/// Readiness is signaled only after validating and registering the listener.
+pub async fn serve_ready(
     fd: OwnedFd,
     config: Config,
     mut stop: watch::Receiver<bool>,
+    ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Stats> {
     let raw = fd.as_raw_fd();
     if config.max_sessions == 0
@@ -101,6 +107,7 @@ pub async fn serve(
         return Err(io::Error::last_os_error());
     }
     let listener = AsyncFd::new(fd)?;
+    ready()?;
     let active = Arc::new(Mutex::new(HashSet::new()));
     let mut tasks = JoinSet::new();
     let mut stats = Stats::default();

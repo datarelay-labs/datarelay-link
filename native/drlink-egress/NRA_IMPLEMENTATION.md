@@ -162,3 +162,25 @@ separate-UID security qualification. The trusted binary selection, durable
 runtime mode/provenance, service startup integration, installer-grant relay,
 full public accept migration and cross-platform packaging remain open.
 
+
+## Service lifetime and management-TLS Grant boundary
+
+The native worker now acknowledges readiness over a dedicated inherited pipe
+only after validating and registering its private listener on the runtime.
+The owner rejects missing/wrong readiness, early exit and startup timeout;
+no default fallback. The two gateway serve() functions accept an internal,
+explicit native_worker_executable argument for isolated development. The
+installed CLI and service units do not enable it. They own the worker through
+startup, bind/sync failures, normal shutdown and unexpected worker exit, and
+stop public acceptance rather than silently switching to a legacy relay.
+
+The installation Grant relay in frp-port-allocator.py is different: it
+operates on an already-established management TLS SSLSocket, and the allocator
+retains its separate grant limiter until the synchronous handler returns.
+Passing its raw fd would lose TLS session state and immediate grant revocation
+semantics. Keep that path unchanged in this batch unless profiling justifies a
+separately designed TLS-preserving adapter. This is not a general Internet
+Access policy decision or a native worker handoff candidate. No new grant
+permission, scope or exposure. Record the measured decision during integrated
+qualification; do not claim Grant Relay Rust conversion.
+

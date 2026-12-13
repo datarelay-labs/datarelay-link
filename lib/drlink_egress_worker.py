@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import socket
+import select
 import subprocess
 import tempfile
 import threading
@@ -32,6 +33,7 @@ class NativeWorker:
         self.path = str(Path(self._dir.name) / "worker.sock")
         self.process = self._guard = self.broker = None
         listener = child_guard = None
+        ready_read = ready_write = None
         coordinator = None
         try:
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -40,13 +42,20 @@ class NativeWorker:
             listener.listen(min(max_sessions, 128))
             self._guard, child_guard = socket.socketpair()
             child_guard.setblocking(False)
+            ready_read, ready_write = os.pipe()
             self.process = subprocess.Popen(
                 [str(path), str(listener.fileno()), str(os.geteuid()),
                  str(max_sessions), str(revalidate_ms), str(idle_ms),
-                 str(child_guard.fileno())],
-                pass_fds=(listener.fileno(), child_guard.fileno()),
+                 str(child_guard.fileno()), str(ready_write)],
+                pass_fds=(listener.fileno(), child_guard.fileno(), ready_write),
                 stdin=subprocess.DEVNULL, env={"LANG": "C"},
             )
+            os.close(ready_write)
+            ready_write = None
+            if not select.select([ready_read], [], [], 3.0)[0]:
+                raise OSError("native egress worker readiness timeout")
+            if os.read(ready_read, 32) != b"DRNE2 READY\n" or self.process.poll() is not None:
+                raise OSError("native egress worker readiness failed")
             coordinator = BrokerCoordinator(
                 max_sessions=max_sessions,
                 policy_workers=min(policy_workers, max_sessions),
@@ -62,10 +71,17 @@ class NativeWorker:
             self.close()
             raise
         finally:
+            for fd in (ready_read, ready_write):
+                if fd is not None:
+                    os.close(fd)
             if listener is not None:
                 listener.close()
             if child_guard is not None:
                 child_guard.close()
+
+    def healthy(self):
+        with self._lock:
+            return not self._closed and self.process is not None and self.process.poll() is None
 
     def _connect(self):
         with self._lock:

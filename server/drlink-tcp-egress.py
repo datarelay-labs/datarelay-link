@@ -60,6 +60,17 @@ def _load_module(name: str, rel: str):
 
 EG = _load_module("frp_egress_control", "frp_egress_control.py")
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
+
+def _open_native_worker(executable, max_sessions):
+    # Load only for explicit development opt-in; keep the installed legacy
+    # startup independent of the not-yet-packaged native worker.
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.NativeWorker(executable, max_sessions=max_sessions,
+        revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
+        idle_ms=int(RT.IDLE_TIMEOUT * 1000))
+
 try:
     RP = _load_module("drlink_runtime_policy", "drlink_runtime_policy.py")
 except SystemExit:
@@ -685,41 +696,53 @@ def _write_effective(state: TcpEgressState) -> None:
         pass
 
 
-def serve(config_path: Path) -> None:
+def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) -> None:
     cache = RT.PolicyCache(config_path)
-    state = TcpEgressState(cache)
-    stop = threading.Event()
-
-    def health_loop():
-        while not stop.wait(1.0):
-            try:
-                cache.reload(force=False)
-                sync_listeners(state)
-                _write_effective(state)
-            except Exception as exc:
-                sys.stderr.write("tcp-egress sync error: %s\n" % exc)
-
-    sync_listeners(state)
-    _write_effective(state)
-    thread = threading.Thread(target=health_loop, name="drlink-tcp-egress-sync", daemon=True)
-    thread.start()
+    worker = (_open_native_worker(native_worker_executable, DEFAULT_MAX_CONCURRENT)
+              if native_worker_executable is not None else None)
+    state = thread = None
+    stop = stop_event if stop_event is not None else threading.Event()
     try:
-        while True:
-            time.sleep(3600)
+        state = TcpEgressState(cache, native_broker=worker.broker if worker is not None else None)
+
+        def health_loop():
+            while not stop.wait(1.0):
+                try:
+                    cache.reload(force=False)
+                    sync_listeners(state)
+                    _write_effective(state)
+                except Exception as exc:
+                    sys.stderr.write("tcp-egress sync error: %s\n" % exc)
+
+        sync_listeners(state)
+        _write_effective(state)
+        thread = threading.Thread(target=health_loop, name="drlink-tcp-egress-sync", daemon=True)
+        thread.start()
+        while not stop.wait(0.5 if worker is not None else 1.0):
+            if worker is not None and not worker.healthy():
+                raise RuntimeError("native Egress worker stopped; refusing fallback")
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
-        state.shutting_down = True
-        for server in list(state._servers.values()):
-            try:
-                server.shutdown()
-            except Exception as exc:
-                _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
-            try:
-                server.server_close()
-            except OSError as exc:
-                _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
+        if state is not None:
+            state.shutting_down = True
+        try:
+            if thread is not None:
+                thread.join()
+            if state is not None:
+                for server in list(state._servers.values()):
+                    try:
+                        server.shutdown()
+                    except Exception as exc:
+                        _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
+                    try:
+                        server.server_close()
+                    except OSError as exc:
+                        _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
+        finally:
+            if worker is not None:
+                worker.close()
 
 
 def main(argv=None):
