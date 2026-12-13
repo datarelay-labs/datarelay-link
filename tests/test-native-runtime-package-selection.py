@@ -186,6 +186,23 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                 packaged_worker(fixture / "lib", expected_uid=os.geteuid())
 
 
+    def test_http_worker_package_verifies_companion_library(self):
+        from drlink_egress_worker import packaged_worker
+        _, fixture, target = self._fresh_target_fixture()
+        directory = fixture / "lib/native" / target
+        library = directory / "libdrlink_egress.so"
+        for parent in (fixture / "lib", directory.parent, directory):
+            parent.chmod(0o755)
+        (directory/"runtime-build.json").chmod(0o644)
+        library.chmod(0o644)
+        with mock.patch("platform.machine",return_value="x86_64"), \
+                mock.patch.object(sys,"platform","linux"):
+            self.assertEqual(packaged_worker(fixture/"lib",expected_uid=os.geteuid(),require_http_io=True),
+                             directory/"drlink-egress-worker")
+            library.write_bytes(b"tampered library")
+            with self.assertRaisesRegex(OSError,"integrity"):
+                packaged_worker(fixture/"lib",expected_uid=os.geteuid(),require_http_io=True)
+
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
                          "restricted-user fixture requires native Linux root test runner")
     def test_worker_runs_under_existing_restricted_service_identity(self):

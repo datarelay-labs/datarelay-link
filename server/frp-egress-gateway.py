@@ -173,9 +173,11 @@ class GatewayState:
         spool_budget_bytes: int = DEFAULT_SPOOL_BUDGET_BYTES,
         per_source_spool_bytes: int = DEFAULT_PER_SOURCE_SPOOL_BYTES,
         native_broker=None,
+        native_http_io=None,
     ):
         self.cache = cache
         self.native_broker = native_broker
+        self.native_http_io = native_http_io
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -562,12 +564,13 @@ class _BodySpool:
     but RSS stays bounded for large uploads via disk spooling.
     """
 
-    __slots__ = ("_mem", "_file", "size")
+    __slots__ = ("_mem", "_file", "size", "_native_io")
 
     def __init__(self):
         self._mem: Optional[bytes] = None
         self._file = None
         self.size = 0
+        self._native_io = None
 
     def close(self) -> None:
         self._mem = None
@@ -585,6 +588,9 @@ class _BodySpool:
                 offset += STREAM_BUF
             return
         assert self._file is not None
+        if self._native_io is not None:
+            self._native_io.send_spool(upstream, self._file, self.size)
+            return
         self._file.seek(0)
         while True:
             chunk = self._file.read(STREAM_BUF)
@@ -594,7 +600,7 @@ class _BodySpool:
 
 
 def _spool_exact_body(
-    sock: socket.socket, body_prefix: bytes, content_length: int
+    sock: socket.socket, body_prefix: bytes, content_length: int, *, native_io=None
 ) -> _BodySpool:
     """Receive exactly content_length bytes before any upstream connect."""
     if content_length < 0:
@@ -603,12 +609,26 @@ def _spool_exact_body(
         raise EG.EgressError("request body exceeds Content-Length")
     spool = _BodySpool()
     spool.size = content_length
+    spool._native_io = native_io
     if content_length == 0:
         spool._mem = b""
         return spool
     use_disk = content_length > BODY_MEMORY_THRESHOLD
     sock.settimeout(CLIENT_BODY_TIMEOUT)
     try:
+        if native_io is not None:
+            remaining = content_length - len(body_prefix)
+            if not use_disk:
+                spool._mem = body_prefix + native_io.read_body(sock, remaining, CLIENT_BODY_TIMEOUT)
+            else:
+                # An unbuffered anonymous file keeps the Python prefix write
+                # and Rust descriptor position coherent.
+                spool._file = tempfile.TemporaryFile(mode="w+b", buffering=0)
+                if body_prefix and spool._file.write(body_prefix) != len(body_prefix):
+                    raise OSError("incomplete request spool prefix")
+                native_io.spool_body(sock, spool._file, remaining, CLIENT_BODY_TIMEOUT)
+                spool._file.seek(0)
+            return spool
         if not use_disk:
             if len(body_prefix) == content_length:
                 spool._mem = body_prefix
@@ -1574,7 +1594,13 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
     source_ip = str(client_address[0])
     connection_id, _ = _new_ids()
     try:
-        raw = _read_until_double_crlf(request, MAX_HEADER_BYTES)
+        if gw.native_http_io is not None:
+            try:
+                raw = gw.native_http_io.read_head(request, MAX_HEADER_BYTES, CLIENT_HEADER_TIMEOUT)
+            except ValueError as exc:
+                raise EG.EgressError("request headers too large") from exc
+        else:
+            raw = _read_until_double_crlf(request, MAX_HEADER_BYTES)
         method, target, version, headers, body_prefix = _parse_request(raw)
     except EG.EgressError:
         _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
@@ -1826,7 +1852,8 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
     spool_reserved = content_length
     try:
         try:
-            spool = _spool_exact_body(request, body_prefix, content_length)
+            spool = _spool_exact_body(request, body_prefix, content_length,
+                                      native_io=gw.native_http_io)
         except EG.EgressError:
             state, load_error, cfg2, _snap = gw.cache.snapshot()
             del state, load_error, _snap
@@ -2159,6 +2186,7 @@ def serve(
                           native_broker=worker.broker if worker is not None else None)
         server = ThreadedTCPServer((host, port), gw)
         if worker is not None:
+            gw.native_http_io = worker.http_io()
             server.enable_native_accept(worker)
         _write_effective_config(host, server.server_address[1], gw)
 
@@ -2205,7 +2233,7 @@ def _select_packaged_worker(mode):
     _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
-    return module.packaged_worker()
+    return module.packaged_worker(require_http_io=True)
 
 
 

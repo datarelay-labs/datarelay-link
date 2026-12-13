@@ -917,6 +917,100 @@ class HandoffTests(unittest.TestCase):
             sender.close()
             ingress.close()
 
+    def test_native_http_framing_and_exact_body_boundaries(self):
+        from drlink_egress_worker import NativeHttpIO
+        executable = os.environ.get("DRLINK_NRA_WORKER")
+        if not executable:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        native = NativeHttpIO(Path(executable).with_name("libdrlink_egress.so"))
+        import threading
+        header = b"POST http://allowed.test/ HTTP/1.1\r\nContent-Length: 7\r\n\r\n"
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            sent = threading.Event()
+            def feed():
+                writer.sendall(header[:-2])
+                sent.set()
+                writer.sendall(header[-2:] + b"abc")
+            thread = threading.Thread(target=feed)
+            thread.start()
+            try:
+                self.assertTrue(sent.wait(2))
+                captured = native.read_head(reader,65536,2)
+                self.assertTrue(captured.startswith(header))
+                prefix = captured[len(header):]
+                writer.sendall(b"defgNEXT")
+                remaining = native.read_body(reader,7-len(prefix),2)
+                self.assertEqual(prefix+remaining,b"abcdefg")
+                self.assertEqual(reader.recv(4),b"NEXT")
+            finally:
+                thread.join(2)
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.sendall(b"x"*65)
+            with self.assertRaises(ValueError):
+                native.read_head(reader,64,2)
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.sendall(b"short")
+            writer.shutdown(socket.SHUT_WR)
+            with self.assertRaises(TimeoutError):
+                native.read_body(reader,6,2)
+            self.assertGreaterEqual(reader.fileno(),0)
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            with self.assertRaises(TimeoutError):
+                native.read_head(reader,65536,.02)
+
+    def test_native_http_large_body_spool_and_transmit_exact_bytes(self):
+        import importlib.util
+        import threading
+        import stat
+        from drlink_egress_worker import NativeHttpIO
+        executable = os.environ.get("DRLINK_NRA_WORKER")
+        if not executable:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        native = NativeHttpIO(Path(executable).with_name("libdrlink_egress.so"))
+        path = Path(__file__).resolve().parents[1]/"server/frp-egress-gateway.py"
+        spec = importlib.util.spec_from_file_location("nra_http_io_gateway",path)
+        gw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw)
+        payload = bytes(range(256))*2048
+        prefix = payload[:93]
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.settimeout(3)
+            thread = threading.Thread(target=writer.sendall,args=(payload[len(prefix):]+b"NEXT",))
+            thread.start()
+            try:
+                spool = gw._spool_exact_body(reader,prefix,len(payload),native_io=native)
+                self.addCleanup(spool.close)
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                metadata = os.fstat(spool._file.fileno())
+                self.assertEqual(metadata.st_nlink,0)
+                self.assertEqual(stat.S_IMODE(metadata.st_mode),0o600)
+                self.assertEqual(metadata.st_size,len(payload))
+                self.assertEqual(reader.recv(4),b"NEXT")
+                upstream, peer = socket.socketpair()
+                with upstream, peer:
+                    upstream.settimeout(3)
+                    peer.settimeout(3)
+                    received = bytearray()
+                    def receive():
+                        while len(received)<len(payload):
+                            part = peer.recv(65536)
+                            if not part: break
+                            received.extend(part)
+                    drain = threading.Thread(target=receive)
+                    drain.start()
+                    spool.send_to(upstream)
+                    drain.join(3)
+                    self.assertFalse(drain.is_alive())
+                    self.assertEqual(received,payload)
+            finally:
+                thread.join(3)
+
     def test_worker_startup_rejects_nonready_executable(self):
         import tempfile
         from drlink_egress_worker import NativeWorker
@@ -1041,6 +1135,8 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(owned.close)
         state = fixture.gw_state if name == "http" else fixture.state
         state.native_broker = owned.broker
+        if name == "http":
+            state.native_http_io = owned.http_io()
         return module, fixture, owned
 
     def test_actual_sqlite_policy_native_connect_rejects_wrong_kernel_peer_before_payload(self):
@@ -1085,6 +1181,23 @@ class HandoffTests(unittest.TestCase):
             b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n"))
         self.assertFalse(fixture.connect_calls)
         self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+
+    def test_actual_sqlite_native_http_body_rejects_before_dial(self):
+        from unittest.mock import patch
+        module, fixture, owned = self._real_policy_fixture("http")
+        native = fixture.gw_state.native_http_io
+        # Denied uploads must never enter the native body-spool path.
+        with patch.object(native,"read_body",side_effect=AssertionError("denied body read")), \
+                patch.object(native,"spool_body",side_effect=AssertionError("denied spool")):
+            response = fixture._raw(b"POST http://denied.test/ HTTP/1.1\r\nHost: denied.test\r\nContent-Length: 7\r\n\r\n")
+            self.assertIn(b"403 Forbidden",response)
+        response = fixture._raw(b"POST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 7\r\n\r\nshort")
+        self.assertIn(b"400 Bad Request",response)
+        response = fixture._raw(b"POST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nX")
+        self.assertIn(b"400 Bad Request",response)
+        self.assertFalse(fixture.connect_calls)
+        self.assertEqual(fixture.gw_state._spool_used,0)
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"],0)
 
     def test_actual_sqlite_policy_native_http_reauthorizes_before_dial(self):
         from drlink_control_plane import ControlPlane

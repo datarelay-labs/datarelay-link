@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import array
 import errno
+import ctypes
+import math
 import hashlib
 import ipaddress
 import json
@@ -25,7 +27,7 @@ import time
 from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
 
 
-def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0):
+def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0, require_http_io=False):
     """Resolve the fixed installed Linux asset, not a caller-supplied binary.
 
     The package manifest is trusted only inside a root-owned, non-writable
@@ -54,7 +56,8 @@ def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0):
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != expected_uid
                 or info.st_mode & 0o022):
             raise OSError("untrusted native Egress package directory")
-    for path in (manifest, executable):
+    library = directory / "libdrlink_egress.so"
+    for path in (manifest, executable, *([library] if require_http_io else [])):
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
                 or info.st_mode & 0o022):
@@ -68,6 +71,11 @@ def packaged_worker(lib_root=Path("/usr/local/lib/drlink"), *, expected_uid=0):
                 or not isinstance(expected, str) or len(expected) != 64
                 or hashlib.sha256(executable.read_bytes()).hexdigest() != expected):
             raise ValueError("package mismatch")
+        if require_http_io:
+            expected_lib = record["libraries"][library.name]
+            if (not isinstance(expected_lib, str) or len(expected_lib) != 64
+                    or hashlib.sha256(library.read_bytes()).hexdigest() != expected_lib):
+                raise ValueError("HTTP I/O library mismatch")
     except (KeyError, TypeError, ValueError) as exc:
         raise OSError("native Egress package integrity failed") from exc
     return executable
@@ -189,6 +197,72 @@ class NativeIngress:
             self.channel.close()
 
 
+class NativeHttpIO:
+    """Bounded Rust framing and exact-body I/O, with caller-owned FDs.
+
+    The canonical Python parser, policy and spool reservation precede body
+    ingestion. A native failure never retries the partially consumed stream.
+    """
+    def __init__(self, library):
+        self.library = ctypes.CDLL(str(library))
+        for name, args in (
+            ("read_head", [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]),
+            ("read_body", [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]),
+            ("spool_body", [ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_uint64]),
+            ("send_spool", [ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_uint64]),
+        ):
+            function = getattr(self.library, "drlink_http_" + name + "_v1")
+            function.argtypes = args
+            function.restype = ctypes.c_int
+            setattr(self, "_" + name, function)
+
+    @staticmethod
+    def _milliseconds(timeout):
+        if timeout is None or not 0 < timeout <= 60:
+            raise OSError("unsupported native HTTP I/O timeout")
+        return max(1, math.ceil(timeout * 1000))
+
+    @staticmethod
+    def _status(result):
+        if result == -2:
+            raise TimeoutError("incomplete native HTTP I/O")
+        if result == -3:
+            raise ValueError("native HTTP I/O limit")
+        if result != 0:
+            raise OSError("native HTTP I/O failed")
+
+    def read_head(self, sock, limit, timeout):
+        if not 0 < limit <= 65536:
+            raise ValueError("native HTTP header limit")
+        out = ctypes.create_string_buffer(limit)
+        sock.settimeout(timeout)
+        result = self._read_head(sock.fileno(), out, limit, self._milliseconds(timeout))
+        if result < 0:
+            self._status(result)
+        if result > limit:
+            raise OSError("invalid native HTTP header length")
+        return out.raw[:result]
+
+    def read_body(self, sock, length, timeout):
+        if not 0 <= length <= 256 * 1024:
+            raise ValueError("native HTTP memory limit")
+        if not length:
+            return b""
+        out = ctypes.create_string_buffer(length)
+        self._status(self._read_body(sock.fileno(), out, length, self._milliseconds(timeout)))
+        return out.raw
+
+    def spool_body(self, sock, spool, length, timeout):
+        if not 0 <= length <= 64 * 1024 * 1024:
+            raise ValueError("native HTTP spool limit")
+        self._status(self._spool_body(sock.fileno(), spool.fileno(), length,
+                                      self._milliseconds(timeout)))
+
+    def send_spool(self, upstream, spool, length):
+        self._status(self._send_spool(upstream.fileno(), spool.fileno(), length,
+                                      self._milliseconds(upstream.gettimeout())))
+
+
 class NativeWorker:
     def __init__(self, executable, *, max_sessions, setup_workers=8,
                  policy_workers=4, completion_workers=2, revalidate_ms=2000,
@@ -200,6 +274,7 @@ class NativeWorker:
             or type(revalidate_ms) is not int or not 10 <= revalidate_ms <= 60000
             or type(idle_ms) is not int or not 1 <= idle_ms <= 3600000):
             raise ValueError("invalid native worker limits")
+        self.executable = path
         self._lock = threading.Lock()
         self._closed = False
         self._dir = tempfile.TemporaryDirectory(prefix="drlink-egress-", dir=parent_dir)
@@ -255,6 +330,16 @@ class NativeWorker:
                 child_guard.close()
             if child_registry is not None:
                 child_registry.close()
+
+    def http_io(self):
+        # Production selection uses the fixed root-owned asset pair and the
+        # same manifest. Explicit development executable selection is already
+        # a trusted internal seam; load its sibling only, not ambient paths.
+        root = Path("/usr/local/lib/drlink")
+        if root in self.executable.parents:
+            if self.executable != packaged_worker(root, require_http_io=True):
+                raise OSError("invalid installed HTTP worker path")
+        return NativeHttpIO(self.executable.with_name("libdrlink_egress.so"))
 
     def register_listener(self, listener):
         from drlink_egress_handoff import _verify_channel

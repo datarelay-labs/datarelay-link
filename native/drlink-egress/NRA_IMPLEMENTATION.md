@@ -672,3 +672,37 @@ post-accept handler; it is not full policy/data-plane acceptance. No new
 performance benchmark, full regression, package regeneration or release
 qualification is claimed. I1 still needs the selected HTTP framing/body
 runtime migration and an integrated audit of setup/lifecycle boundaries.
+
+
+### I1 source integration: bounded native HTTP I/O
+
+Linux Egress worker mode now loads the existing companion Rust cdylib
+from the selected executable's sibling path. Installed selection validates
+both files and manifest in the same trusted root-owned tree, without
+ambient library search or fallback. The versioned narrow ABI borrows the
+owner's descriptors; it never binds, dials, closes descriptors or selects
+policy. Rust receives the header boundary in the existing 4096-byte read
+increments and 65536-byte captured limit, retaining the body/CONNECT prefix.
+Exact remaining Content-Length bytes are received in bounded chunks into
+memory or the existing owner-created anonymous spool descriptor. Disk spool
+transmission uses bounded native pread/send to the previously authorized
+upstream. Existing per-read timeouts and body limits are maintained; no
+additional request bytes are read by the exact-body operation. Explicit
+native failure does not retry partially consumed data. Small already-spooled
+memory sends retain the existing socket.sendall path. Canonical Python
+HTTP parsing, header/CL/TE/Connection validation, authorization before
+body spooling, aggregate and per-source spool budget, DNS/SSRF, exact-peer
+revalidation, CONNECT ClientHello/SNI and audit stay authoritative. The
+native I/O executes through the existing bounded setup pool rather than
+introducing a separate public dispatcher. Legacy mode remains explicit.
+
+Source-built pinned Rust1.75 compilation and five focused tests passed:
+fragmented header/prefix, capture limits, exact body/next-byte boundary,
+EOF/timeout, anonymous 512KiB spool and exact transmission, actual SQLite
+policy denial/incomplete/duplicate Content-Length before dial and spool
+release, worker lifecycle and companion library integrity. These are
+implementation contracts, not final positive policy-path/load qualification.
+No package rebuild, performance measurements or full-suite redispatch.
+I1 selected ingress and HTTP body I/O are wired at source level; integrated
+boundary review remains part of I4. Continue I2 native MCP scheduling/result
+transport/cancellation and I3 executor lifecycle before tuning.
