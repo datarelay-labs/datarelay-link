@@ -1849,11 +1849,11 @@ PY
     if [[ "$perf_rc" -ne 0 ]]; then byte_ok=1; fi
 
     # Disable must close the endpoint; re-enable must retain the same allocation.
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled disabled" >>"$evidence" 2>&1
+    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled" >>"$evidence" 2>&1
     local disable_cmd_rc=$?
     pq_ssh "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/" >>"$evidence" 2>&1
     local disabled_traffic_rc=$?
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled enabled" >>"$evidence" 2>&1
+    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled" >>"$evidence" 2>&1
     local enable_cmd_rc=$?
     local fixed_port_after
     fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"

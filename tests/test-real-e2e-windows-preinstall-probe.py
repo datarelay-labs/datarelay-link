@@ -125,8 +125,14 @@ class HarnessWiringTests(unittest.TestCase):
     def test_matrix_isolation_uses_one_enabled_flag_per_command(self):
         """`set remote-service ssh enabled disabled` is rejected by the CLI as
         contradictory flags, which failed CROSS_CLIENT_ISOLATION every run."""
+        for runner in sorted((ROOT / "tests").glob("run-*.sh")):
+            body = runner.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                body,
+                r"set remote-service \S+ (enabled|disabled) (enabled|disabled)",
+                runner.name,
+            )
         text = (ROOT / "tests/run-real-e2e-matrix.sh").read_text(encoding="utf-8")
-        self.assertNotRegex(text, r"set remote-service \S+ (enabled|disabled) (enabled|disabled)")
         self.assertIn("set remote-service ssh disabled'", text)
         self.assertIn("set remote-service ssh enabled'", text)
 
