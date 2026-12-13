@@ -7129,7 +7129,11 @@ frp_client_upgrade_install_staged() {
       echo "ERROR: simulated tool install failure" >&2
       return 1
     fi
-  done < <(frp_client_upgrade_destinations)
+  # The install list must come from the staged (new) payload manifest. The live
+  # manifest is the previous release's and omits files the new release adds;
+  # reading it here would skip them, and verify (after the manifest is replaced)
+  # would then fail and roll back every update across such a release boundary.
+  done < <(frp_client_upgrade_destinations "${staged}/usr/local/lib/drlink")
   return 0
 }
 
