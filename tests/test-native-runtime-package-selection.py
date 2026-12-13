@@ -161,6 +161,84 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "untrusted"):
                 packaged_worker(fixture / "lib", expected_uid=os.geteuid())
 
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
+                         "restricted-user fixture requires native Linux root test runner")
+    def test_worker_runs_under_existing_restricted_service_identity(self):
+        import pwd
+        import shutil
+        import textwrap
+        try:
+            account = pwd.getpwnam("drlink-egress")
+        except KeyError:
+            self.skipTest("existing service account unavailable")
+        self.assertNotEqual(account.pw_uid, 0)
+        if not (NATIVE / "drlink-egress-worker").is_file():
+            self.skipTest("native worker artifact unavailable")
+        with tempfile.TemporaryDirectory(prefix="nra-restricted-") as tmp:
+            base = Path(tmp)
+            base.chmod(0o711)
+            lib = base / "lib"
+            target = lib / "native" / TARGET
+            target.mkdir(parents=True)
+            for name in ("drlink_egress_handoff.py", "drlink_egress_broker.py", "drlink_egress_worker.py"):
+                shutil.copyfile(ROOT / "lib" / name, lib / name)
+                (lib / name).chmod(0o644)
+            for name in ("runtime-build.json", "drlink-egress-worker"):
+                shutil.copyfile(NATIVE / name, target / name)
+                (target / name).chmod(0o755 if name.endswith("worker") else 0o644)
+            for directory in (lib, lib / "native", target):
+                os.chown(directory, 0, account.pw_gid)
+                directory.chmod(0o710)
+            runner = textwrap.dedent("""
+                import importlib.util, os, queue, socket, sys
+                from pathlib import Path
+                lib = Path(sys.argv[1])
+                assert os.geteuid() != 0
+                assert not os.access(lib, os.R_OK)
+                for name in ("drlink_egress_handoff", "drlink_egress_broker", "drlink_egress_worker"):
+                    spec = importlib.util.spec_from_file_location(name, lib / (name + ".py"))
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = module
+                    spec.loader.exec_module(module)
+                from drlink_egress_worker import NativeWorker, packaged_worker
+                def pair():
+                    with socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        listener.listen(1)
+                        a = socket.create_connection(listener.getsockname(), timeout=3)
+                        b, _ = listener.accept()
+                        b.settimeout(3)
+                        return a, b
+                done = queue.Queue()
+                with NativeWorker(packaged_worker(lib), max_sessions=1,
+                                  setup_workers=1, policy_workers=1, completion_workers=1) as worker:
+                    client, a = pair()
+                    b, origin = pair()
+                    with client, a, b, origin:
+                        assert worker.broker.handoff(a, b, client_peer=a.getpeername(),
+                            upstream_peer=b.getpeername(), revision=1,
+                            authorize=lambda *args: args[-1], complete=done.put)
+                        client.sendall(b"probe")
+                        client.shutdown(socket.SHUT_WR)
+                        assert origin.recv(5) == b"probe"
+                        assert origin.recv(1) == b""
+                        origin.sendall(b"ok")
+                        origin.shutdown(socket.SHUT_WR)
+                        assert client.recv(2) == b"ok"
+                        assert client.recv(1) == b""
+                        receipt = done.get(timeout=3)
+                        assert receipt["upstream_bytes"] == 5 and receipt["downstream_bytes"] == 2
+                assert not Path(worker.path).parent.exists()
+                print("RESTRICTED_WORKER_FIXTURE=PASS")
+            """)
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", runner, str(lib)],
+                user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                env={"PATH": "/usr/bin:/bin", "LANG": "C"}, cwd=base,
+                capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("RESTRICTED_WORKER_FIXTURE=PASS", result.stdout)
+
     def test_provenance_rejects_worker_tamper(self):
         verifier, fixture, target = self._fresh_target_fixture()
         worker = fixture / "lib/native" / target / "drlink-egress-worker"
