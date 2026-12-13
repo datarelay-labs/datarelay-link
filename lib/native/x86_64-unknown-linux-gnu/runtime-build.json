@@ -5,16 +5,16 @@
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
   },
   "executables": {
-    "drlink-egress-worker": "37f3465639e5fe5af7bd3698e971ad3571f99bf7f91770d9bac70dae25056fb8"
+    "drlink-egress-worker": "c68266852915f2b6487853698f3d5a037d823dc9eae4924759f4ac054338c1fb"
   },
   "libraries": {
-    "libdrlink_egress.so": "648fc4c051b934898af6c9fc832d3c1b374306c24e2399c92cee453ded94d237",
-    "libdrlink_mcp_runtime.so": "7384fe2dd663bde8763d4b6fb251e1f30b1a6298eb62e313a3424c5b853c4100"
+    "libdrlink_egress.so": "7c2230eea4a402a789be4240bbd7db8339c42591f08d692d863b22ad76cf9729",
+    "libdrlink_mcp_runtime.so": "4aad38af7212459cefa34d60303a895440fe610ae15dce6df2cdeee23814adfb"
   },
   "linker": "cc",
-  "linker_version": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "linker_version": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "a74aa9aa068407651d262b6bb3770bd80eef2094",
+  "source_head": "3ff2d9b0ab757abfc77ab1ba94810ddc27c7cefa",
   "target": "x86_64-unknown-linux-gnu"
 }
