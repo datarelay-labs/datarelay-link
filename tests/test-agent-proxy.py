@@ -452,6 +452,9 @@ class ServerInstalledModuleClosure(unittest.TestCase):
                 self.assertIn("drlink_install_transport.py", block)
         bundles = (ROOT / "scripts/build-bundles.py").read_text(encoding="utf-8")
         self.assertIn("'lib/drlink_install_transport.py'", bundles)
+        manifest = (ROOT / "lib/server-project-files.manifest").read_text(encoding="utf-8").split()
+        self.assertIn("lib/drlink_agent_proxy.py", manifest)
+        self.assertIn("lib/drlink_install_transport.py", manifest)
 
     def test_agent_proxy_loads_by_path_without_lib_on_sys_path(self):
         with tempfile.TemporaryDirectory() as d:
