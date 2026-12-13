@@ -3,6 +3,8 @@
 //!
 //! The caller owns and closes both descriptors. `reauthorize` is invoked on a
 //! fixed interval; false or a callback failure closes the stream fail-closed.
+pub mod async_relay;
+
 use libc::{c_int, c_void, pollfd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;

@@ -1,0 +1,294 @@
+//! Async transport foundation: no public listener, DNS, policy store or dialer.
+//! The future control-plane adapter owns admission, peer binding and audit.
+//! Owned connected sockets close on every return or task cancellation. A dedicated
+//! authority watch starts true; ANY change or sender loss permanently revokes it.
+//! No forwarding while initial/periodic authorization is pending.
+use super::{Buffer, MAX_BUFFER};
+use std::{future::Future, io, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpStream,
+    sync::watch,
+    time::{self, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    ClientClosed,
+    UpstreamClosed,
+    IdleTimeout,
+    PolicyRevoked,
+    IoError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Receipt {
+    pub outcome: Outcome,
+    pub upstream_bytes: u64,
+    pub downstream_bytes: u64,
+}
+
+fn revoked(authority: &watch::Receiver<bool>) -> bool {
+    !*authority.borrow() || !matches!(authority.has_changed(), Ok(false))
+}
+
+fn buffer() -> Buffer {
+    Buffer {
+        bytes: Vec::new(),
+        offset: 0,
+    }
+}
+
+fn append(buffer: &mut Buffer, bytes: &[u8]) {
+    debug_assert!(bytes.len() <= buffer.available());
+    if buffer.bytes.capacity() == 0 {
+        buffer.bytes.reserve_exact(MAX_BUFFER);
+    }
+    buffer.push(bytes);
+}
+
+fn retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+enum Event {
+    ClientRead(io::Result<()>),
+    UpstreamRead(io::Result<()>),
+    ClientWrite(io::Result<()>),
+    UpstreamWrite(io::Result<()>),
+    Deadline,
+    Revoked,
+}
+
+/// Run one admitted connection as an async task, not a dedicated OS thread.
+/// The caller must supply a bounded task admission policy and an authority
+/// callback tied to the exact connected peer and current policy revision.
+/// The authority channel is one-shot: any change, including a repeated allow,
+/// revokes; it must never be reused for a new session. Callback timeout or
+/// authority loss fails closed. A task panic/abort closes both owned sockets;
+/// the caller must record a failed receipt for such a join error.
+pub async fn run<F, Fut>(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    interval: Duration,
+    idle: Duration,
+    mut authority: watch::Receiver<bool>,
+    mut authorize: F,
+) -> Receipt
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut result = Receipt {
+        outcome: Outcome::ClientClosed,
+        upstream_bytes: 0,
+        downstream_bytes: 0,
+    };
+    let now = Instant::now();
+    if interval.is_zero()
+        || idle.is_zero()
+        || now.checked_add(interval).is_none()
+        || now.checked_add(idle).is_none()
+    {
+        result.outcome = Outcome::IoError;
+        return result;
+    }
+    let (mut c2u, mut u2c) = (buffer(), buffer());
+    let (mut cr, mut ur, mut cw, mut uw) = (true, true, true, true);
+    let mut scratch = [0u8; 16 * 1024];
+    let mut last_data = now;
+    let mut next_check = now; // Initial authorization before touching payload.
+    let mut closed = Outcome::ClientClosed;
+
+    result.outcome = loop {
+        if revoked(&authority) {
+            break Outcome::PolicyRevoked;
+        }
+        let now = Instant::now();
+        let Some(idle_at) = last_data.checked_add(idle) else {
+            break Outcome::IoError;
+        };
+        if now >= idle_at {
+            break Outcome::IdleTimeout;
+        }
+
+        if now >= next_check {
+            let Some(check_at) = now.checked_add(interval) else {
+                break Outcome::IoError;
+            };
+            let allowed = tokio::select! {
+                biased;
+                _ = authority.changed() => break Outcome::PolicyRevoked,
+                _ = time::sleep_until(idle_at) => break Outcome::IdleTimeout,
+                _ = time::sleep_until(check_at) => break Outcome::PolicyRevoked,
+                allowed = authorize() => allowed,
+            };
+            if !allowed || revoked(&authority) {
+                break Outcome::PolicyRevoked;
+            }
+            let Some(deadline) = Instant::now().checked_add(interval) else {
+                break Outcome::IoError;
+            };
+            next_check = deadline;
+            continue;
+        }
+
+        if !cr && c2u.is_empty() && uw {
+            if upstream.shutdown().await.is_err() {
+                break Outcome::IoError;
+            }
+            uw = false;
+        }
+        if !ur && u2c.is_empty() && cw {
+            if client.shutdown().await.is_err() {
+                break Outcome::IoError;
+            }
+            cw = false;
+        }
+        if !cr && !ur && c2u.is_empty() && u2c.is_empty() {
+            break closed;
+        }
+
+        // Fair readiness selection; authority and timers are rechecked before
+        // the nonblocking syscall, so a ready fd cannot starve revalidation.
+        let event = tokio::select! {
+            _ = authority.changed() => Event::Revoked,
+            _ = time::sleep_until(next_check.min(idle_at)) => Event::Deadline,
+            r = client.readable(), if cr && c2u.available() > 0 => Event::ClientRead(r),
+            r = upstream.readable(), if ur && u2c.available() > 0 => Event::UpstreamRead(r),
+            r = client.writable(), if cw && !u2c.is_empty() => Event::ClientWrite(r),
+            r = upstream.writable(), if uw && !c2u.is_empty() => Event::UpstreamWrite(r),
+        };
+        if matches!(event, Event::Revoked) || revoked(&authority) {
+            break Outcome::PolicyRevoked;
+        }
+        let now = Instant::now();
+        if now >= idle_at {
+            break Outcome::IdleTimeout;
+        }
+        if now >= next_check {
+            continue;
+        }
+
+        match event {
+            Event::Deadline => continue,
+            Event::Revoked => break Outcome::PolicyRevoked,
+            Event::ClientRead(Ok(())) => {
+                let n = scratch.len().min(c2u.available());
+                match client.try_read(&mut scratch[..n]) {
+                    Ok(0) => cr = false,
+                    Ok(n) => {
+                        append(&mut c2u, &scratch[..n]);
+                        last_data = Instant::now();
+                    }
+                    Err(e) if retryable(&e) => continue,
+                    Err(_) => break Outcome::IoError,
+                }
+            }
+            Event::UpstreamRead(Ok(())) => {
+                let n = scratch.len().min(u2c.available());
+                match upstream.try_read(&mut scratch[..n]) {
+                    Ok(0) => {
+                        ur = false;
+                        closed = Outcome::UpstreamClosed;
+                    }
+                    Ok(n) => {
+                        append(&mut u2c, &scratch[..n]);
+                        last_data = Instant::now();
+                    }
+                    Err(e) if retryable(&e) => continue,
+                    Err(_) => break Outcome::IoError,
+                }
+            }
+            Event::ClientWrite(Ok(())) => match client.try_write(u2c.pending()) {
+                Ok(0) => break Outcome::IoError,
+                Ok(n) => {
+                    u2c.consume(n);
+                    result.downstream_bytes = result.downstream_bytes.saturating_add(n as u64);
+                    last_data = Instant::now();
+                }
+                Err(e) if retryable(&e) => continue,
+                Err(_) => break Outcome::IoError,
+            },
+            Event::UpstreamWrite(Ok(())) => match upstream.try_write(c2u.pending()) {
+                Ok(0) => break Outcome::IoError,
+                Ok(n) => {
+                    c2u.consume(n);
+                    result.upstream_bytes = result.upstream_bytes.saturating_add(n as u64);
+                    last_data = Instant::now();
+                }
+                Err(e) if retryable(&e) => continue,
+                Err(_) => break Outcome::IoError,
+            },
+            _ => break Outcome::IoError,
+        }
+    };
+    result
+}
+
+#[cfg(test)]
+#[path = "async_relay_tests.rs"]
+mod tests;
+
+/// Admission for the async data plane. A slot is acquired before spawning and
+/// held for the entire socket lifetime, including authorization and cleanup.
+/// Overload rejects instead of queueing unbounded connected sockets.
+#[derive(Clone)]
+pub struct RelayPool {
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionError {
+    InvalidLimit,
+    AtCapacity,
+    NoRuntime,
+}
+
+impl RelayPool {
+    pub fn new(limit: usize) -> Result<Self, AdmissionError> {
+        if limit == 0 || limit > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(AdmissionError::InvalidLimit);
+        }
+        Ok(Self {
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(limit)),
+            limit,
+        })
+    }
+
+    pub fn active(&self) -> usize {
+        self.limit - self.slots.available_permits()
+    }
+
+    /// On error both owned sockets close. There is no retry or fallback here;
+    /// the caller records the rejection and applies the existing policy.
+    pub fn try_start<F, Fut>(
+        &self,
+        client: TcpStream,
+        upstream: TcpStream,
+        interval: Duration,
+        idle: Duration,
+        authority: watch::Receiver<bool>,
+        authorize: F,
+    ) -> Result<tokio::task::JoinHandle<Receipt>, AdmissionError>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| AdmissionError::NoRuntime)?;
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AdmissionError::AtCapacity)?;
+        Ok(runtime.spawn(async move {
+            let _permit = permit;
+            run(client, upstream, interval, idle, authority, authorize).await
+        }))
+    }
+}
