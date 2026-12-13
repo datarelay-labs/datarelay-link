@@ -5,8 +5,10 @@ use crate::{
     ipc,
 };
 use std::{
+    collections::HashSet,
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -163,6 +165,37 @@ async fn control_loop(
     }
 }
 
+pub(crate) type ActiveSessions = Arc<Mutex<HashSet<[u8; 16]>>>;
+
+struct ActiveGuard {
+    sessions: ActiveSessions,
+    id: [u8; 16],
+}
+impl ActiveGuard {
+    fn acquire(sessions: ActiveSessions, id: [u8; 16]) -> io::Result<Self> {
+        let inserted = sessions.lock().map_err(|_| invalid())?.insert(id);
+        if !inserted {
+            return Err(invalid());
+        }
+        Ok(Self { sessions, id })
+    }
+}
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(&self.id);
+        }
+    }
+}
+
+/// Stop is one-shot: true, any change, or loss of the sender.
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if *stop.borrow() || !matches!(stop.has_changed(), Ok(false)) {
+        return;
+    }
+    let _ = stop.changed().await;
+}
+
 /// Own one already connected private channel for exactly one session.
 /// Admission/task limits must be enforced before calling. The UID is local
 /// configuration, not request data. A trusted broker must freshly authorize
@@ -175,6 +208,18 @@ pub async fn serve(
     interval: Duration,
     idle: Duration,
 ) -> io::Result<SessionResult> {
+    let (_keep, stop) = watch::channel(false);
+    serve_managed(fd, broker_uid, interval, idle, stop, None).await
+}
+
+pub(crate) async fn serve_managed(
+    fd: OwnedFd,
+    broker_uid: libc::uid_t,
+    interval: Duration,
+    idle: Duration,
+    mut stop: watch::Receiver<bool>,
+    active: Option<ActiveSessions>,
+) -> io::Result<SessionResult> {
     if interval.is_zero() || idle.is_zero() {
         return Err(invalid());
     }
@@ -186,12 +231,15 @@ pub async fn serve(
         return Err(io::Error::last_os_error());
     }
     let channel = AsyncFd::new(fd)?;
-    let received = tokio::time::timeout(
-        interval.min(Duration::from_secs(5)),
-        receive_handoff(&channel, broker_uid),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "egress handoff timeout"))??;
+    let received = tokio::select! {
+        biased;
+        _ = stopped(&mut stop) => return Err(io::Error::new(io::ErrorKind::Interrupted, "egress runtime stopping")),
+        result = tokio::time::timeout(interval.min(Duration::from_secs(5)), receive_handoff(&channel, broker_uid)) =>
+            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "egress handoff timeout"))??,
+    };
+    let _active = active
+        .map(|sessions| ActiveGuard::acquire(sessions, received.handoff.session))
+        .transpose()?;
     received.client.set_nonblocking(true)?;
     received.upstream.set_nonblocking(true)?;
     let client = TcpStream::from_std(received.client)?;
@@ -219,6 +267,10 @@ pub async fn serve(
         tokio::pin!(control);
         tokio::select! {
             biased;
+            _ = stopped(&mut stop) => {
+                let _ = tx.send(false);
+                relay.await
+            }
             _ = &mut control => {
                 let _ = tx.send(false);
                 relay.await
@@ -226,7 +278,7 @@ pub async fn serve(
             receipt = &mut relay => receipt,
         }
     };
-    let delivered = matches!(
+    let queued = matches!(
         tokio::time::timeout(
             interval.min(Duration::from_secs(1)),
             send_control(&channel, &state.receipt(receipt))
@@ -236,7 +288,7 @@ pub async fn serve(
     );
     Ok(SessionResult {
         receipt,
-        receipt_queued: delivered,
+        receipt_queued: queued,
     })
 }
 

@@ -104,7 +104,7 @@ impl Handoff {
 
 // Safety: only fixed-size integer or kernel ucred structures are passed to
 // getsockopt; the exact returned length is checked before reading the value.
-fn get_int(fd: RawFd, name: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn get_int(fd: RawFd, name: libc::c_int) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     if unsafe {
@@ -184,14 +184,7 @@ fn connected_tcp(fd: OwnedFd, peer: SocketAddr) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// Receive a single record without blocking. Kernel peer credentials are
-/// checked before consuming the packet. The accepted channel must not be
-/// shared with other readers. All delivered descriptor rights are immediately
-/// owned, including on truncation/malformed input, and closed on rejection.
-/// Linux closes any excess rights discarded by ancillary truncation.
-/// Caller must close the channel on a terminal protocol error, enforce a
-/// one-shot session/revision and fresh authorization before using the sockets.
-pub fn receive(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<Received> {
+pub(crate) fn authenticate(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<()> {
     let raw = channel.as_raw_fd();
     if get_int(raw, libc::SO_DOMAIN)? != libc::AF_UNIX
         || get_int(raw, libc::SO_TYPE)? != libc::SOCK_SEQPACKET
@@ -204,6 +197,20 @@ pub fn receive(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<R
             "unexpected native egress broker UID",
         ));
     }
+
+    Ok(())
+}
+
+/// Receive a single record without blocking. Kernel peer credentials are
+/// checked before consuming the packet. The accepted channel must not be
+/// shared with other readers. All delivered descriptor rights are immediately
+/// owned, including on truncation/malformed input, and closed on rejection.
+/// Linux closes any excess rights discarded by ancillary truncation.
+/// Caller must close the channel on a terminal protocol error, enforce a
+/// one-shot session/revision and fresh authorization before using the sockets.
+pub fn receive(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<Received> {
+    let raw = channel.as_raw_fd();
+    authenticate(channel, broker_uid)?;
 
     let (data, mut rights) = receive_packet::<FRAME_LEN>(raw, 2)?;
     let handoff = Handoff::decode(&data)?;

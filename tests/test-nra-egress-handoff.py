@@ -228,6 +228,108 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(origin.recv(1), b"")
         self.assertIn("PolicyRevoked", self._result(process))
 
+    def _listener(self, limit, worker_uid=None):
+        import tempfile
+        probe = os.environ.get("DRLINK_NRA_IPC_PROBE")
+        if not probe:
+            self.skipTest("set DRLINK_NRA_IPC_PROBE to built Rust test example")
+        directory = tempfile.TemporaryDirectory(prefix="nra-ipc-")
+        self.addCleanup(directory.cleanup)
+        path = str(Path(directory.name) / "worker.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        listener.bind(path)
+        listener.listen(8)
+        stop, stop_child = socket.socketpair()
+        stop_child.setblocking(False)
+        for sock in (listener, stop, stop_child):
+            self.addCleanup(sock.close)
+        uid = os.geteuid() if worker_uid is None else worker_uid
+        process = subprocess.Popen(
+            [probe, str(listener.fileno()), str(uid), "listener",
+             str(stop_child.fileno()), str(limit)],
+            pass_fds=(listener.fileno(), stop_child.fileno()),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        listener.close()
+        stop_child.close()
+        def cleanup():
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=3)
+        self.addCleanup(cleanup)
+        return path, stop, process
+
+    def _listener_broker(self, path, session):
+        sender = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(sender.close)
+        sender.settimeout(3)
+        sender.connect(path)
+        client_peer, client = tcp_pair()
+        upstream, upstream_peer = tcp_pair()
+        for sock in (client_peer, client, upstream, upstream_peer):
+            self.addCleanup(sock.close)
+        cp, up = client.getpeername(), upstream.getpeername()
+        broker = handoff.BrokerSession(sender, worker_uid=os.geteuid(),
+            session=session, revision=42, client_peer=cp, upstream_peer=up,
+            authorize=lambda *args: args[-1])
+        handoff.transfer(sender, client, upstream, worker_uid=os.geteuid(),
+            session=session, revision=42, client_peer=cp, upstream_peer=up)
+        return broker, client_peer, upstream_peer
+
+    def _listener_result(self, stop, process):
+        stop.sendall(b"s")
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertTrue(stdout.startswith("NRA_LISTENER "), stdout)
+        return dict((k, int(v)) for k, v in
+                    (item.split("=", 1) for item in stdout.split()[1:]))
+
+    def test_listener_two_sessions_capacity_and_graceful_stop(self):
+        path, stop, process = self._listener(2)
+        sessions = [self._listener_broker(path, bytes([i])*16) for i in (1, 2)]
+        for broker, client, origin in sessions:
+            self.assertIsNone(self._step(broker))
+            client.sendall(b"ping")
+            self.assertEqual(origin.recv(4), b"ping")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as excess:
+            excess.settimeout(3)
+            excess.connect(path)
+            self.assertEqual(excess.recv(1), b"")
+        stats = self._listener_result(stop, process)
+        for broker, client, origin in sessions:
+            self.assertEqual(origin.recv(1), b"")
+            receipt = self._step(broker)
+            self.assertEqual(receipt["outcome"], 3)
+            self.assertEqual(receipt["upstream_bytes"], 4)
+        self.assertEqual(stats, dict(accepted=3, rejected_peer=0,
+            rejected_capacity=1, completed=2, receipts_queued=2, failed=0))
+
+    def test_listener_duplicate_live_session_rejected(self):
+        path, stop, process = self._listener(2)
+        broker, client, origin = self._listener_broker(path, b"a"*16)
+        self.assertIsNone(self._step(broker))
+        duplicate, dup_client, dup_origin = self._listener_broker(path, b"a"*16)
+        self.assertEqual(dup_origin.recv(1), b"")
+        self.assertEqual(dup_client.recv(1), b"")
+        client.sendall(b"good")
+        self.assertEqual(origin.recv(4), b"good")
+        stats = self._listener_result(stop, process)
+        self.assertEqual(self._step(broker)["outcome"], 3)
+        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["accepted"], 2)
+
+    def test_listener_wrong_broker_uid_rejected_before_handoff(self):
+        path, stop, process = self._listener(1, worker_uid=os.geteuid()+1)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bad:
+            bad.settimeout(3)
+            bad.connect(path)
+            self.assertEqual(bad.recv(1), b"")
+        stats = self._listener_result(stop, process)
+        self.assertEqual(stats["rejected_peer"], 1)
+        self.assertEqual(stats["completed"], 0)
+        self.assertEqual(stats["failed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

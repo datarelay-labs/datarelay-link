@@ -77,3 +77,21 @@ not grounds to replay a handoff. The integration still needs bounded accept,
 cross-session replay protection, trusted UID/filesystem provisioning, actual
 policy callback, audit persistence and public listener/protocol migration.
 
+
+## Implemented bounded worker listener
+
+The worker accept loop consumes an already-provisioned private Linux
+SEQPACKET listening descriptor (no path creation or unlink). Verify
+SO_DOMAIN, SO_TYPE and SO_ACCEPTCONN before accepting; verify the connected
+broker UID immediately, accept with CLOEXEC/nonblocking, and bound the task
+set to the configured number of active sessions. At capacity reject the new
+channel. Reject duplicate live session IDs using a bounded RAII registry;
+durable cross-restart replay prevention remains a broker responsibility.
+A one-shot shutdown signal closes the listener, revokes active streams and
+drains terminal receipts for a bounded interval, then aborts lingering tasks.
+Aggregate counts describe acceptance, peer/capacity rejection, completion,
+queued receipt and failures; no per-session sensitive labels. The test-only
+probe exercises a private temporary listener on one Tokio runtime, including
+two live sessions, overload, duplicate ID, incorrect UID and shutdown.
+No systemd unit, production socket provisioning or gateway routing changed.
+
