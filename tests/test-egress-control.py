@@ -1743,6 +1743,20 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         ips = dns.resolve_validated("hang.dns")
         self.assertEqual(ips, ["1.2.3.4"])
 
+    def test_dns_worker_start_failure_releases_reservations(self):
+        from unittest.mock import patch
+        dns = self.GW.DnsResolver(resolve_fn=lambda _: ["1.2.3.4"],
+                                  pending_limit=1, worker_limit=1)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("fixture exhausted")):
+            with self.assertRaisesRegex(Exception, "worker unavailable"):
+                dns.resolve_validated("failed.test")
+        self.assertEqual(dns.pending_count, 0)
+        self.assertEqual(dns.workers_busy, 0)
+        self.assertFalse(dns._inflight)
+        self.assertFalse(dns._queue)
+        self.assertEqual(dns.resolve_validated("healthy.test"), ["1.2.3.4"])
+        self.assertEqual(dns.pending_count, 0)
+
     def test_dns_worker_pool_bound(self):
         gate = threading.Event()
         started = threading.Event()

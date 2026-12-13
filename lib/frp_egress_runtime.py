@@ -322,12 +322,30 @@ class DnsResolver:
         while self._queue and self._workers_busy < self.worker_limit:
             host = self._queue.popleft()
             self._workers_busy += 1
-            threading.Thread(
-                target=self._run_job,
-                args=(host,),
-                name=f"drlink-dns-{host[:48]}",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._run_job,
+                    args=(host,),
+                    name=f"drlink-dns-{host[:48]}",
+                    daemon=True,
+                ).start()
+            except (RuntimeError, OSError):
+                # Thread creation can fail under OS resource pressure.
+                # Release the reservation and wake every coalesced waiter
+                # with a bounded negative result; never leave a dead slot.
+                self._workers_busy -= 1
+                self._pending -= 1
+                self._cache_negative_unlocked(host, "DNS worker unavailable")
+                self._inflight_result.pop(host, None)
+                event = self._inflight.pop(host, None)
+                if event is not None:
+                    event.set()
+
+    def _cache_negative_unlocked(self, host, reason):
+        self._neg[host] = (time.monotonic() + self.negative_ttl, reason)
+        if len(self._neg) > 256:
+            for k, _ in sorted(self._neg.items(), key=lambda kv: kv[1][0])[:64]:
+                self._neg.pop(k, None)
 
     def _run_job(self, host: str) -> None:
         err: Optional[BaseException] = None
@@ -342,10 +360,7 @@ class DnsResolver:
             self._pending = max(0, self._pending - 1)
             ev = self._inflight.pop(host, None)
             if err is not None:
-                self._neg[host] = (time.monotonic() + self.negative_ttl, str(err))
-                if len(self._neg) > 256:
-                    for k, _ in sorted(self._neg.items(), key=lambda kv: kv[1][0])[:64]:
-                        self._neg.pop(k, None)
+                self._cache_negative_unlocked(host, str(err))
             else:
                 ips = list(validated or [])
                 self._pos[host] = (time.monotonic() + self.positive_ttl, ips)
