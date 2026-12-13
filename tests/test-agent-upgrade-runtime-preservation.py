@@ -38,10 +38,14 @@ def worker(root, mode=""):
             v24.project_enrolled_services_into_agent_catalog(plane, root=str(root))
             result = runtime.apply_agent_runtime(plane, root=str(root), force_reapply=True)
             assert result['ok'], result
-            # A valid committed disable with a failed runtime apply: desired
-            # state survives, while the prior rendered generation is restored.
+            # Model interruption after the desired disable is committed but
+            # before the runtime projection begins. The separate restrictive
+            # rollback regressions exercise real activation failure and require
+            # the withdrawn proxy to remain absent; this fixture must not
+            # depend on an insecure rollback to create pending worker intent.
             row = plane.conn.execute("SELECT * FROM agent_remote_services WHERE name='service01'").fetchone()
-            with patch.dict(os.environ, {'DRLINK_FAULT_RUNTIME_CONFIG': '1'}):
+            with patch.object(runtime, 'apply_agent_runtime',
+                              return_value={'ok': False, 'error': 'interrupted before projection'}) as interrupted:
                 try:
                     v24.set_remote_service_agent(plane, 'service01', destination=row['destination'],
                         service=row['service_object'], enabled=False, root=str(root), server_reachable=False)
@@ -49,6 +53,7 @@ def worker(root, mode=""):
                     assert 'deactivation could not be verified' in str(exc), str(exc)
                 else:
                     raise AssertionError('failed runtime apply must be reported')
+            assert interrupted.call_count == 1
             row = plane.conn.execute("SELECT * FROM agent_remote_services WHERE name='service01'").fetchone()
             assert not row['enabled'] and row['endpoint_port']==6202, dict(row)
             assert 'rs-service01' in runtime.load_client_state(str(root))['services']

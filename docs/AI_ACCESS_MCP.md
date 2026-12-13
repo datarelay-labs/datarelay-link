@@ -321,6 +321,16 @@ the configured MCP SNI hostname. Certificate and frontend configuration are
 restored together on failure. Clearing MCP TLS intent removes its SNI route;
 purging secrets happens only after that route has been removed and reloaded.
 The distinct control hostname retains its private-CA certificate and WSS route.
+The Agent allocator/management authority and FRP control authority retain
+the enrolled Private CA trust contract. A public MCP certificate
+(AUTO_ACME or USER_CERTIFICATE) must use a separate TLS authority from these
+pinned endpoints on the same listener. TLS certificate selection precedes
+HTTP routing. An incompatible configuration fails with
+`ENDPOINT_TLS_ROLE_CONFLICT` before publishing new certificate material or
+committing an upgrade; correct the allocator/control authority and SAN
+using the existing CA, rather than switching trust or re-enrolling Agents.
+The short Bootstrap entry authority can still be distinct; its downstream
+authenticated installer continues to use the pinned allocator.
 HTTP-01 is enabled only for AUTO_ACME; an imported certificate does not require
 a new listener on port 80. On **first** AUTO_ACME issuance there is not yet
 an active public MCP certificate: the issuer must first stage a challenge-only

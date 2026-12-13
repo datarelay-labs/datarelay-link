@@ -100,6 +100,8 @@ function Get-FrpLogMaxBytes {
     return 8388608
 }
 function Get-FrpVersionPath { Join-Path (Get-FrpWindowsRoot) 'version' }
+function Get-FrpEngineUpdateJournalPath { Join-Path (Get-FrpStateDir) 'engine-update-transaction.json' }
+function Get-FrpRuntimeReconcileJournalPath { Join-Path (Get-FrpStateDir) 'runtime-reconcile-transaction.json' }
 
 function Get-FrpProjectVersion {
     if ($env:PROJECT_VERSION -and $env:PROJECT_VERSION.Trim().Length -gt 0) {

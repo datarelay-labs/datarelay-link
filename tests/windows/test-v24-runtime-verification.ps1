@@ -50,6 +50,23 @@ try {
     function Invoke-FrpV24MgmtRequest { return [pscustomobject]@{services=@([pscustomobject]@{name='ssh';status='HEALTHY';runtime_verified=$true;endpoint_port=6099})} }
     Assert-FrpTrue (-not (Update-FrpV24RuntimeStatus)) 'different endpoint ACK rejected'
     Assert-FrpEqual 'DEGRADED' $script:Saved.ssh.status 'endpoint mismatch never leaves stale healthy'
+    $map.ssh['publication_id']='fixture-publication'
+    $map.ssh['publication_generation']=3
+    $script:ackGeneration=4
+    function Invoke-FrpV24MgmtRequest {
+        param($Method,$Path,$Body)
+        Assert-FrpEqual 'fixture-publication' $Body.services[0].publication_id 'claim binds publication'
+        Assert-FrpEqual 3 $Body.services[0].publication_generation 'claim binds generation'
+        return [pscustomobject]@{services=@([pscustomobject]@{
+            name='ssh';status='HEALTHY';runtime_verified=$true;endpoint_port=6002
+            publication_id='fixture-publication';publication_generation=$script:ackGeneration
+        })}
+    }
+    Assert-FrpTrue (-not (Update-FrpV24RuntimeStatus)) 'different generation ACK rejected even with same endpoint'
+    Assert-FrpEqual 'DEGRADED' $script:Saved.ssh.status 'stale generation cannot verify current publication'
+    Assert-FrpEqual 3 $script:Saved.ssh.publication_generation 'health ACK cannot silently advance desired-state version'
+    $script:ackGeneration=3
+    Assert-FrpTrue (Update-FrpV24RuntimeStatus) 'matching publication generation accepted'
     function Invoke-FrpV24MgmtRequest { throw 'tampered signed response' }
     $rejected = $false
     try { Update-FrpV24RuntimeStatus | Out-Null } catch { $rejected = $_.Exception.Message -eq 'tampered signed response' }

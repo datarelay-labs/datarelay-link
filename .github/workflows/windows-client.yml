@@ -119,6 +119,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & .\tests\windows\run-all.ps1
 
+      - name: UR-08 isolated Rust process supervisor experiment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = 'experiments/ur08-windows-supervisor-poc/Cargo.toml'
+          rustc --version
+          cargo test --locked --offline --manifest-path $manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --manifest-path $manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path 'experiments/ur08-windows-supervisor-poc/target/release/ur08-windows-supervisor-poc.exe').Path
+          & $exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./experiments/ur08-windows-supervisor-poc/compare-probe.ps1 -Executable $exe
+
   linux-pwsh-cross:
     name: Linux pwsh cross-language
     runs-on: ubuntu-latest

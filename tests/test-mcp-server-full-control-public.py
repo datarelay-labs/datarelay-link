@@ -486,6 +486,47 @@ class NativeFullControlPublicTests(unittest.TestCase):
             v24.set_ai_policy_path_scopes(self.plane, self.rule("owner"), [])
             self.denied("server_exec", args)
 
+    def test_public_missing_file_is_not_permission_denial(self):
+        path = self.root / "missing-file.txt"
+        for name in ("server_read_file", "server_delete_file"):
+            result = self.call(name, {"path": str(path)})
+            self.assertTrue(result.get("isError"), result)
+            self.assertIn("NOT_FOUND: File does not exist", json.dumps(result))
+            self.assertNotIn("DENY:", json.dumps(result))
+            self.assert_activity(name, "NOT_FOUND")
+        self.allowed("server_write_file", {"path": str(path), "content": "created"})
+        self.assertEqual(base64.b64decode(self.allowed("server_read_file", {"path": str(path)})["content_b64"]), b"created")
+        self.allowed("server_delete_file", {"path": str(path)})
+        outside = self.root.parent / "outside-drlink-file-not-found-fixture"
+        for name in ("server_read_file", "server_delete_file"):
+            result = self.denied(name, {"path": str(outside)})
+            self.assertNotIn("NOT_FOUND", json.dumps(result))
+            self.assert_activity(name, "DENY")
+        alias = self.root / "missing-alias"
+        alias.symlink_to(path)
+        self.denied("server_read_file", {"path": str(alias)})
+        self.denied("server_delete_file", {"path": str(alias)})
+        self.assertTrue(alias.is_symlink())
+        missing_parent = self.root / "absent-dir" / "file.txt"
+        result = self.call("server_read_file", {"path": str(missing_parent)})
+        self.assertIn("NOT_FOUND: File does not exist", json.dumps(result))
+        directory = self.root / "directory-not-file"
+        directory.mkdir()
+        self.denied("server_read_file", {"path": str(directory)})
+        self.denied("server_delete_file", {"path": str(directory)})
+        if os.geteuid() != 0:
+            blocked = self.root / "blocked-parent"
+            blocked.mkdir()
+            (blocked / "existing.txt").write_text("private fixture")
+            blocked.chmod(0)
+            try:
+                for leaf in ("existing.txt", "absent.txt"):
+                    for name in ("server_read_file", "server_delete_file"):
+                        result = self.denied(name, {"path": str(blocked / leaf)})
+                        self.assertNotIn("NOT_FOUND", json.dumps(result))
+            finally:
+                blocked.chmod(0o700)
+
     def test_public_file_create_read_update_delete(self):
         path = self.root / "public-file.txt"
         for content in ("created\n", "updated\n"):

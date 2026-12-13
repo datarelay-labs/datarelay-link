@@ -1361,6 +1361,9 @@ class MCPBridge:
                 options.pop("run_as", None)
                 payload = full.execute_file_action(operation, options, patterns, account_name=account.name)
             result = "ALLOW"
+        except full.FullControlFileNotFound:
+            result = "NOT_FOUND"
+            failure = "File does not exist"
         except (full.FullControlDenied, OSError, ValueError, TypeError, KeyError,
                 ControlPlaneError) as exc:
             failure = str(exc)
@@ -1374,7 +1377,7 @@ class MCPBridge:
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         if result != "ALLOW":
-            return _text_result("DENY: " + failure, is_error=True)
+            return _text_result(result + ": " + failure, is_error=True)
         return _structured_result(payload)
 
     def _native_execution_context(self, principal, target: str) -> dict:

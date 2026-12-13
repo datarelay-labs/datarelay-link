@@ -151,6 +151,53 @@ fi
 rm -f "$TREE/var/lib/drlink/update-pending.json"
 pass "LEGACY_TXN_MARKER_HANDLING"
 
+# Unknown journal formats must never be consumed by an older updater.
+for platform in Linux Darwin; do
+  (
+    export FRP_TEST_UNAME_S="$platform"
+    export FRP_MACOS_STATE_ROOT="$WORK/mac-state"
+    export FRP_MACOS_PREFIX="$WORK/mac-prefix"
+    export FRP_UPDATE_ROOT="$WORK/journal-$platform"
+    for role in server client; do
+      export FRP_TXN_ROLE="$role"
+      operation=project-update
+      [[ "$role" != client ]] || operation=client-update
+      marker="$(frp_txn_marker_path "$role")"
+      legacy="$(frp_txn_legacy_marker_path)"
+      mkdir -p "$(dirname "$marker")"
+      for path in "$marker" "$legacy"; do
+        for raw in \
+          '{"schema_version":99,"operation":"OP","phase":"commit"}' \
+          '{"schema_version":true,"operation":"OP","phase":"commit"}' \
+          '{"schema_version":2,"operation":"OP","phase":"future"}' \
+          '[]' 'not-json'; do
+          printf '%s\n' "${raw/OP/$operation}" >"$path"
+          cp "$path" "$WORK/journal-before"
+          if frp_txn_adopt_legacy_marker "$role" >/dev/null 2>&1; then fail "accepted unknown $platform journal"; fi
+          if frp_txn_write "$operation" commit 2.4.0 2.4.0 >/dev/null 2>&1; then fail "overwrote unknown $platform journal"; fi
+          if frp_txn_clear "$role" >/dev/null 2>&1; then fail "cleared unknown $platform journal"; fi
+          cmp "$path" "$WORK/journal-before" || fail "journal changed"
+          rm -f "$path"
+        done
+      done
+      printf '{"operation":"%s","phase":"commit","source_ref":"main"}\n' "$operation" >"$legacy"
+      [[ "$(frp_txn_field source_ref)" == main ]] || fail "legacy read"
+      [[ -f "$legacy" && ! -e "$marker" ]] || fail "read moved legacy marker"
+      frp_txn_adopt_legacy_marker "$role"
+      frp_txn_clear "$role"
+      [[ ! -e "$marker" ]] || fail "known legacy marker not cleared"
+      if [[ "$role" == server ]]; then
+        for raw in '{"operation":"update","phase":"commit"}' '{"operation":"install","phase":"systemd-apply"}'; do
+          printf '%s\n' "$raw" >"$marker"
+          frp_txn_validate_role server
+          frp_txn_clear server
+        done
+      fi
+    done
+  )
+done
+pass "UPDATE_JOURNAL_SCHEMA_COMPATIBILITY"
+
 # Client uninstall preserves server marker
 mkdir -p "$TREE/var/lib/drlink"
 echo '{"operation":"project-update","phase":"commit"}' \

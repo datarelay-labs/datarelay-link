@@ -364,6 +364,149 @@ def main():
             fail('replay after successful nonce commit', result)
         pass_('nonce persist failure rolls back mutation')
 
+        # Failed SQLite projection must not produce a signed success or leave
+        # the allocator inventory advanced. The DB sync has its own transaction.
+        before = env.registry.read_bytes()
+        original_sync = MOD.RP.sync_enrolled_client
+        def fail_sync(*args, **kwargs):
+            raise RuntimeError('injected SQLite publication failure')
+        MOD.RP.sync_enrolled_client = fail_sync
+        try:
+            (code, result), _, _ = env.enroll_signed(edit_body)
+        finally:
+            MOD.RP.sync_enrolled_client = original_sync
+        if code == 200 or env.registry.read_bytes() != before:
+            fail('SQLite projection failure reported success or changed registry', result)
+        pass_('SQLITE_SYNC_FAILURE_NOT_ACKNOWLEDGED')
+
+        # Obtain a real signed receipt of the committed inventory, then
+        # mutate SQLite without touching its derived registry.
+        original_request = json.loads(edit_body)
+        original_request['operation_id'] = '0123456789abcdef0123456789abcdef'
+        (code, receipt), _, _ = env.enroll_signed(json.dumps(original_request).encode())
+        if code != 200 or not receipt.get('apply_authority_sha256'):
+            fail('missing signed Apply authority receipt', receipt)
+        before = env.registry.read_bytes()
+        # The inventory can be stale even when its signature is valid.
+        # Mutate only the authoritative SQLite publication through ControlPlane.
+        plane = MOD.RP.open_plane(env.allocator.cfg)
+        try:
+            client = env.load_client()
+            row = plane.conn.execute(
+                "SELECT * FROM published_services WHERE client_id=? AND name='ssh'",
+                ('machine-id-p23',)).fetchone()
+            plane.set_published_service('machine-id-p23', 'ssh', target_port=2223)
+            requested = [dict(rec, id=sid) for sid, rec in client['services'].items()
+                         if rec.get('enabled') is True]
+            recovery = env.body(include_pub=False, services=requested, extra={
+                'operation_id': '0123456789abcdef0123456789abcdef',
+                'apply_recovery': {'schema_version': 1, 'expected_ports': {
+                    sid: rec['remote_port'] for sid, rec in client['services'].items()}}
+            })
+            headers, ts, _, _ = env.signed_headers(recovery)
+            headers['X-Mgmt-Reconcile'] = '1'
+            code, result = env.allocator.enroll('', str(ts), '', recovery, headers=headers)
+            if code != 409 or result.get('error_class') != 'RECOVERY_REQUIRED':
+                fail('recovery ignored SQLite-only publication drift', result)
+            if env.registry.read_bytes() != before:
+                fail('read-only recovery mutated registry')
+            compensation = json.loads(recovery)
+            compensation['apply_compensation'] = {
+                'schema_version': 1, 'authority_sha256': receipt['apply_authority_sha256'],
+                'expected_ports': compensation.pop('apply_recovery')['expected_ports'],
+            }
+            body = json.dumps(compensation).encode()
+            headers, ts, _, _ = env.signed_headers(body)
+            code, result = env.allocator.enroll('', str(ts), '', body, headers=headers,
+                                                compensation_only=True)
+            if code != 409 or result.get('error_class') != 'RECOVERY_REQUIRED':
+                fail('compensation ignored SQLite-only publication drift', result)
+            if env.registry.read_bytes() != before:
+                fail('rejected compensation mutated registry')
+            actual = plane.conn.execute(
+                "SELECT target_port FROM published_services WHERE client_id=? AND name='ssh'",
+                ('machine-id-p23',)).fetchone()
+            if actual['target_port'] != 2223:
+                fail('rejected compensation overwrote SQLite authority')
+            pass_('SQLITE_ONLY_DRIFT_REJECTED_BY_COMPENSATION')
+            plane.set_published_service('machine-id-p23', 'ssh', target_port=row['target_port'])
+            headers, ts, _, _ = env.signed_headers(recovery)
+            headers['X-Mgmt-Reconcile'] = '1'
+            code, result = env.allocator.enroll('', str(ts), '', recovery, headers=headers)
+            if code != 200 or result.get('apply_recovery_verified') is not True:
+                fail('consistent SQLite recovery rejected', result)
+        finally:
+            plane.close()
+        pass_('SQLITE_ONLY_DRIFT_REJECTED_BY_RECOVERY')
+
+        # Apply prepare captures a signed prior-authority digest. A stale CAS
+        # is rejected before mutation; a lost pre-send retry can first prove
+        # that exact prior generation, then apply only under that CAS.
+        current = env.load_client()['services']
+        requested = [dict(rec, id=sid) for sid, rec in current.items()
+                     if rec.get('enabled') is True]
+        prior_digest = hashlib.sha256(
+            MOD.canonical_json(current).encode('utf-8')
+        ).hexdigest()
+        operation_id = 'abcdef0123456789abcdef0123456789'
+        preflight_body = env.body(include_pub=False, extra={
+            'operation_id': operation_id,
+            'apply_preflight': {'schema_version': 1},
+        })
+        headers, ts, _, _ = env.signed_headers(preflight_body)
+        headers['X-Mgmt-Reconcile'] = '1'
+        before = env.registry.read_bytes()
+        code, preflight = env.allocator.enroll('', str(ts), '', preflight_body, headers=headers)
+        if (code != 200 or preflight.get('apply_preflight_verified') is not True
+                or preflight.get('services_sha256') != prior_digest):
+            fail('Apply preflight digest', preflight)
+        if env.registry.read_bytes() != before:
+            fail('Apply preflight mutated registry')
+        pass_('APPLY_PREFLIGHT_RETURNS_SIGNED_CANONICAL_AUTHORITY')
+        candidate_services = json.loads(json.dumps(requested))
+        candidate_services[0]['local_port'] = 2223
+        expected_ports = {sid: rec['remote_port'] for sid, rec in current.items()
+                          if rec.get('remote_port') is not None}
+        recovery_body = env.body(include_pub=False, services=candidate_services, extra={
+            'operation_id': operation_id,
+            'apply_recovery': {
+                'schema_version': 1,
+                'expected_ports': expected_ports,
+                'expected_prior_services_sha256': prior_digest,
+            },
+        })
+        headers, ts, _, _ = env.signed_headers(recovery_body)
+        headers['X-Mgmt-Reconcile'] = '1'
+        before = env.registry.read_bytes()
+        code, proof = env.allocator.enroll('', str(ts), '', recovery_body, headers=headers)
+        if (code != 200 or proof.get('apply_prior_authority_verified') is not True
+                or proof.get('operation_id') != operation_id):
+            fail('prior Apply authority proof', proof)
+        if env.registry.read_bytes() != before:
+            fail('prior Apply proof mutated registry')
+        pass_('PREPARE_RETRY_PROVES_PRIOR_AUTHORITY_READ_ONLY')
+
+        mutation = json.loads(recovery_body)
+        mutation.pop('apply_recovery')
+        mutation['expected_services_sha256'] = prior_digest
+        mutation_body = json.dumps(mutation, separators=(',', ':')).encode()
+        (code, result), _, _ = env.enroll_signed(mutation_body)
+        if code != 200 or not result.get('apply_authority_sha256'):
+            fail('Apply CAS mutation', result)
+        after = env.registry.read_bytes()
+        stale = json.loads(json.dumps(mutation))
+        stale['services'][0]['local_port'] = 2224
+        stale_body = json.dumps(stale, separators=(',', ':')).encode()
+        stale_headers, stale_ts, _, _ = env.signed_headers(stale_body)
+        code, result = env.allocator.enroll(
+            '', str(stale_ts), '', stale_body, headers=stale_headers,
+        )
+        if code != 409 or result.get('error_class') != 'RECOVERY_REQUIRED':
+            fail('stale Apply CAS was not rejected', result)
+        if env.registry.read_bytes() != after:
+            fail('stale Apply CAS mutated registry')
+        pass_('APPLY_CAS_REJECTS_STALE_SERVER_AUTHORITY')
+
         env.allocator.load_registry()
         state = json.loads(env.registry.read_text())
         state['clients']['machine-id-p23']['mgmt_status'] = 'revoked'

@@ -632,16 +632,17 @@ def test_bootstrap_completion_fail_closed():
         if ecode == 200:
             fail('enroll succeeded despite bootstrap save failure', eresult)
             return
-        if eresult.get('error_class') != 'SERVER_MUTATION_FAILED':
+        if eresult.get('error_class') != 'RECOVERY_REQUIRED':
             fail('unexpected enroll error class', eresult)
             return
 
         state = env.allocator.load_registry()
-        if 'machine-fail' in (state.get('clients') or {}):
-            fail('client left behind after bootstrap completion failure')
+        if 'machine-fail' not in (state.get('clients') or {}):
+            fail('committed registry generation missing after ticket completion failure')
             return
 
-        # Ticket remains usable for retry; must not create duplicates on success.
+        # Same-machine redemption remains recoverable while the durable
+        # transaction journal owns the pending ticket completion.
         code2, _result2 = env.redeem(ticket, 'machine-fail')
         if code2 != 200:
             fail('ticket not reusable after failed enroll', code2)
@@ -656,6 +657,9 @@ def test_bootstrap_completion_fail_closed():
         ecode2, eresult2 = env.allocator.enroll(enroll['id'], ts2, sig2, body)
         if ecode2 != 200:
             fail('retry enroll after injected failure', eresult2)
+            return
+        if env.allocator.enrollment_transaction_path(enroll['id']).exists():
+            fail('journal remained after successful ticket recovery')
             return
         state2 = env.allocator.load_registry()
         clients = state2.get('clients') or {}

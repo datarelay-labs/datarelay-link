@@ -53,14 +53,20 @@ def _bound(data: bytes, limit: int) -> tuple[bytes, bool]:
     return data[:limit], True
 
 
-def _is_unsafe_file(path: Path) -> bool:
+class LocalFileNotFound(ControlPlaneError):
+    """An already-authorized local file operand is absent, not denied."""
+
+
+def _regular_file_stat(path: Path):
+    # Call only after path authorization. Never classify permission errors,
+    # directories, special files or symlinks as absent.
     try:
-        mode = path.lstat().st_mode
-    except OSError:
-        return False
-    if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
-        return False
-    return True
+        info = path.lstat()
+    except FileNotFoundError:
+        raise LocalFileNotFound("File does not exist") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ControlPlaneError("not a regular file")
+    return info
 
 
 def _b64(data: bytes) -> str:
@@ -73,14 +79,13 @@ def read_file(path: str, patterns: list[str]) -> dict:
     resolved = validate_safe_path(path, patterns)
     if resolved.is_symlink() or Path(path).is_symlink():
         raise ControlPlaneError("symlink escape denied")
-    if _is_unsafe_file(resolved):
-        raise ControlPlaneError("special file denied")
-    if not resolved.is_file():
-        raise ControlPlaneError("not a regular file")
-    size = resolved.stat().st_size
+    size = _regular_file_stat(resolved).st_size
     if size > MAX_FILE_BYTES:
         raise ControlPlaneError("file too large")
-    data = resolved.read_bytes()
+    try:
+        data = resolved.read_bytes()
+    except FileNotFoundError:
+        raise LocalFileNotFound("File does not exist") from None
     text, truncated = _bound(data, MAX_FILE_BYTES)
     return {"path": str(resolved), "bytes": len(text), "truncated": truncated, "content_b64": _b64(text)}
 
@@ -128,13 +133,15 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
 
 
 def delete_file(path: str, patterns: list[str]) -> dict:
-    resolved = validate_safe_path(path, patterns, must_exist=True)
+    resolved = validate_safe_path(path, patterns)
     raw = Path(path)
     if raw.is_symlink() or resolved.is_symlink():
         raise ControlPlaneError("symlink escape denied")
-    if _is_unsafe_file(resolved) or not resolved.is_file():
-        raise ControlPlaneError("not a regular file")
-    resolved.unlink()
+    _regular_file_stat(resolved)
+    try:
+        resolved.unlink()
+    except FileNotFoundError:
+        raise LocalFileNotFound("File does not exist") from None
     return {"path": str(resolved), "deleted": True}
 
 
