@@ -34,6 +34,84 @@ class PythonDispatchBudgetTests(unittest.TestCase):
         self.assertTrue(budget.try_acquire())
         self.assertEqual(budget.inflight, 2)
 
+
+    def test_metrics_distinguish_explicit_and_auto_fallback(self):
+        before = runtime.runtime_metrics_snapshot()
+        with mock.patch.object(runtime, "_native_library_candidates", return_value=[]):
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "python"}):
+                budget = runtime.DispatchBudget(1)
+                self.assertTrue(budget.try_acquire())
+                self.assertFalse(budget.try_acquire())
+                self.assertIsNone(budget.new_signal())
+                self.assertIsNone(runtime.native_output_new(32))
+                self.assertIsNone(runtime.drain_process(None, on_stdout=None, on_stderr=None))
+                budget.release()
+                budget.close()
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "auto"}), \
+                    mock.patch.object(runtime, "_native_process_drain", return_value=None), \
+                    mock.patch.object(runtime, "_native_output_api", return_value=None):
+                budget = runtime.DispatchBudget(1)
+                self.assertTrue(budget.try_acquire())
+                self.assertIsNone(budget.new_signal())
+                self.assertIsNone(runtime.native_output_new(32))
+                self.assertIsNone(runtime.drain_process(None, on_stdout=None, on_stderr=None))
+                budget.release()
+                budget.close()
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "rust"}):
+                with self.assertRaises(RuntimeError):
+                    runtime.DispatchBudget(1)
+        after = runtime.runtime_metrics_snapshot()
+        delta = {key: after[key] - before[key] for key in before}
+        self.assertEqual(delta["dispatch_python_explicit"], 2)
+        self.assertEqual(delta["dispatch_python_auto_fallback"], 1)
+        self.assertEqual(delta["dispatch_rust_required_unavailable"], 1)
+        for op in ("signal", "output", "drain"):
+            self.assertEqual(delta[op+"_python_explicit"], 1)
+            self.assertEqual(delta[op+"_python_auto_fallback"], 1)
+        after["dispatch_rust"] = -1
+        self.assertGreaterEqual(runtime.runtime_metrics_snapshot()["dispatch_rust"], 0)
+
+    def test_private_control_metrics_has_fixed_nonsecret_keys(self):
+        from drlink_mcp_control import _dispatch
+        reply = _dispatch(None, {"op": "runtime_metrics"})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(set(reply["runtime_metrics"]), set(runtime.runtime_metrics_snapshot()))
+        self.assertTrue(all(type(v) is int and v >= 0 for v in reply["runtime_metrics"].values()))
+
+    def test_actual_native_dispatch_and_output_metrics(self):
+        library = ROOT / "lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so"
+        if not library.is_file() or not sys.platform.startswith("linux") or __import__("platform").machine() != "x86_64":
+            self.skipTest("packaged Linux x86_64 native helper not available")
+        before = runtime.runtime_metrics_snapshot()
+        with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "rust", "DRLINK_MCP_NATIVE_LIBRARY": str(library)}):
+            budget = runtime.DispatchBudget(1)
+            self.assertTrue(budget.try_acquire())
+            signal = budget.new_signal()
+            self.assertIsNotNone(signal)
+            handle = runtime.native_output_new(32)
+            self.assertTrue(handle)
+            runtime.native_output_free(handle)
+            process = subprocess.Popen([sys.executable, "-c", "print('fixture')"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                result = runtime.drain_process(process, on_stdout=lambda _: None,
+                    on_stderr=lambda _: None, timeout_seconds=2)
+                self.assertEqual(result, 0)
+                self.assertEqual(process.wait(timeout=2), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=2)
+                runtime.free_process_watch(process)
+                process.stdout.close()
+                process.stderr.close()
+            signal.close()
+            budget.release()
+            budget.close()
+        after = runtime.runtime_metrics_snapshot()
+        for op in ("dispatch", "signal", "output", "drain"):
+            self.assertEqual(after[op+"_rust"] - before[op+"_rust"], 1)
+
 @unittest.skipUnless(LIBRARY.is_file(), "build the locked Rust MCP runtime library first")
 class RustDispatchBudgetTests(unittest.TestCase):
     def test_rust_wait_signal_wakes_on_topic_change_and_times_out(self):

@@ -13,6 +13,27 @@ from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
 
+# Process-local, fixed cardinality counters. Count dispatches/allocations,
+# not bytes, identity, job IDs or arguments; do not expose on public health.
+_METRICS_LOCK = threading.Lock()
+_OPERATIONS = ("capture", "drain", "output", "dispatch", "signal")
+_SELECTIONS = ("rust", "python_explicit", "python_auto_fallback", "rust_required_unavailable")
+_METRICS = {op + "_" + kind: 0 for op in _OPERATIONS for kind in _SELECTIONS}
+
+
+def runtime_metrics_snapshot() -> dict[str, int]:
+    with _METRICS_LOCK:
+        return dict(_METRICS)
+
+
+def _record_selection(operation: str, native: bool, *, mode=None, unavailable=False):
+    mode = os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() if mode is None else mode
+    kind = ("rust_required_unavailable" if unavailable else "rust" if native
+            else "python_explicit" if mode == "python" else "python_auto_fallback")
+    with _METRICS_LOCK:
+        _METRICS[operation + "_" + kind] += 1
+
+
 _PROCESS_LOCK = threading.Lock()
 _PROCESS_LIBRARY = None
 _PROCESS_DRAIN = None
@@ -155,7 +176,13 @@ def _native_output_api():
 
 
 def native_output_new(capacity: int):
-    create = _native_output_api()
+    try:
+        create = _native_output_api()
+    except RuntimeError:
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            _record_selection("output", False, unavailable=True)
+        raise
+    _record_selection("output", create is not None)
     if create is None:
         return None
     handle = create(max(1, int(capacity)))
@@ -205,7 +232,13 @@ def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
     or None when Python fallback is active.
     The child remains waitable; callers still enforce process-group policy and reap.
     """
-    native = _native_process_drain()
+    try:
+        native = _native_process_drain()
+    except RuntimeError:
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            _record_selection("drain", False, unavailable=True)
+        raise
+    _record_selection("drain", native is not None)
     if native is None:
         return None
     streams = (process.stdout, process.stderr)
@@ -378,9 +411,12 @@ def capture_process(process, *, input_data: bytes | None, timeout_seconds: float
     """
     try:
         native_available = native_process_io_available()
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, RuntimeError) and os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            _record_selection("capture", False, unavailable=True)
         _reap_process_after_native_start_failure(process)
         raise
+    _record_selection("capture", native_available)
     if not native_available:
         return None
     limits = (max(0, int(stdout_limit)), max(0, int(stderr_limit)))
@@ -556,8 +592,14 @@ class DispatchBudget:
         if mode not in ("auto", "python", "rust"):
             raise ValueError("DRLINK_MCP_RUNTIME must be auto, python or rust")
         self._required = mode == "rust"
+        self._mode = mode
         if mode != "python":
-            self._load_native(required=self._required)
+            try:
+                self._load_native(required=self._required)
+            except RuntimeError:
+                if self._required:
+                    _record_selection("dispatch", False, mode=mode, unavailable=True)
+                raise
 
     def _load_native(self, *, required: bool) -> None:
         here = Path(__file__).resolve().parent.parent
@@ -594,6 +636,7 @@ class DispatchBudget:
             return self._inflight
 
     def try_acquire(self) -> bool:
+        _record_selection("dispatch", bool(self._handle), mode=self._mode)
         if self._handle:
             if not self._library.drlink_mcp_budget_try_acquire(self._handle):
                 return False
@@ -637,6 +680,7 @@ class DispatchBudget:
     def new_signal(self) -> NativeWaitSignal | None:
         """Create a native topic signal when the selected library supports it."""
         if self._handle is None:
+            _record_selection("signal", False, mode=self._mode)
             return None
         required = (
             "drlink_mcp_wait_signal_new",
@@ -649,11 +693,16 @@ class DispatchBudget:
         )
         if any(not hasattr(self._library, name) for name in required):
             if self._required:
+                _record_selection("signal", False, mode=self._mode, unavailable=True)
                 raise RuntimeError("Rust MCP runtime lacks bounded wait signal support")
+            _record_selection("signal", False, mode=self._mode)
             return None
         try:
-            return NativeWaitSignal(self._library)
+            signal = NativeWaitSignal(self._library)
+            _record_selection("signal", True, mode=self._mode)
+            return signal
         except RuntimeError:
+            _record_selection("signal", False, mode=self._mode, unavailable=self._required)
             if self._required:
                 raise
             return None

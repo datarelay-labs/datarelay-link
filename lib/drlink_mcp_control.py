@@ -65,6 +65,9 @@ def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
 
 def _dispatch(bridge, request: dict) -> dict:
     op = request.get("op")
+    if op == "runtime_metrics":
+        from drlink_mcp_runtime import runtime_metrics_snapshot
+        return {"ok": True, "runtime_metrics": runtime_metrics_snapshot()}
     if op == "health":
         status = bridge.plane.status()
         return {"ok": True, "status": status}
