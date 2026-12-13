@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_mcp_control as adapter
 from drlink_control_plane import ControlPlane
 from drlink_mcp_bridge import MCPBridge
+from drlink_control_db import MarkableConnection
+import drlink_v24 as v24
 
 local = threading.local()
 write_lock = threading.Lock()
@@ -82,6 +84,29 @@ def main():
         ):
             for name in names:
                 observe(owner,name)
+        for name in ("authorize_ai_capability_v24", "evaluate_ai_access_v24",
+                     "_ai_rule_permissions", "_matched_ai_rule_rows", "_path_scopes_for_rules",
+                     "ai_authorization_references", "ai_authorization_valid_until"):
+            observe(v24, name)
+        execute = MarkableConnection.execute
+
+        def observed_execute(conn, sql, *args, **kwargs):
+            if not hasattr(local, "spans"):
+                return execute(conn, sql, *args, **kwargs)
+            stage = getattr(local, "stage", "other")
+            verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else "OTHER"
+            if verb not in ("SELECT", "UPDATE", "INSERT", "DELETE", "BEGIN",
+                            "COMMIT", "ROLLBACK", "PRAGMA"):
+                verb = "OTHER"
+            start = time.perf_counter_ns()
+            cpu = time.thread_time_ns()
+            try:
+                return execute(conn, sql, *args, **kwargs)
+            finally:
+                record("sql_" + stage + "_" + verb,
+                       time.perf_counter_ns()-start, time.thread_time_ns()-cpu)
+
+        MarkableConnection.execute = observed_execute
         init = MCPBridge.__init__
 
         @functools.wraps(init)

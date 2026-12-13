@@ -503,3 +503,41 @@ policy evaluator and DB contention in representative conditions before
 further changes. Evidence in nra-canonical-performance.A7ZG2K on dev-drlink:
 `mcp-lock-profile-baseline.json`, `mcp-lock-profile-owned-enqueue.json`,
 `mcp-lock-profile-touch-coalesce.json` (exact wrapper/source hashes inside).
+
+
+### Policy SQL reduction and decision equivalence
+
+The fixture profiler records SQL execution count and wall/thread CPU time by
+verb and function stage (no SQL text, bound values, credentials or content).
+It times MarkableConnection.execute, not subsequent row materialization or
+all SQLite work. Nested stage measurements overlap. All measurements are
+from the actual signed 30-Agent loopback fixture, not production throughput.
+
+Policy mode, enforcement and row version are now read in one statement;
+SQL limits candidate rules to the authenticated Identity; permission group
+membership expands through one join instead of one query per member. Every
+request reads the current policy. Reference capture and claim-time version,
+expiry, credential and scope revalidation are unchanged. The two SQL-count
+regressions fail on the predecessor (policy 2 reads, two-member group 3 reads)
+and pass with one read each. The 920-case legacy evaluator equivalence test,
+remaining evaluation tests (5 total), claim revalidation (28), reference
+integrity (11) and native HTTP/official SDK interop passed.
+
+| Metric | Baseline | Reduced SQL |
+|---|---:|---:|
+| Core evaluator direct SELECT count (median) | 7 | 6 |
+| Core evaluator wall median (ms) | 73.10 | 166.52 |
+| Full authorization wall median (ms) | 110.76 | 206.90 |
+| Full authorization thread CPU median (ms) | 18.43 | 25.12 |
+| HTTP p95 at 30 concurrent (two waves, ms) | 3413/3150 | 3873/3075 |
+| Verified signed reads / durable consumption | 82/82 | 82/82 |
+
+Both runs completed cleanly with all nine fixture process exits zero. The
+query savings and coherent policy/version read are deterministic; the wall
+and CPU observations do not establish a performance improvement. Retained
+as a bounded query reduction and policy consistency change, not a latency
+qualification. The shared host is not a reserved benchmark system. Continue
+per-function CPU/contention investigation; no cross-request authorization
+cache, weakened references or changed thresholds. Evidence in
+nra-canonical-performance.A7ZG2K: mcp-policy-profile-baseline.json and
+mcp-policy-profile-sql-reduced.json, including exact source hashes.
