@@ -15,6 +15,7 @@ python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-e2e-isolated-env.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
 # Rust endpoint tests replace the retired Python public HTTP/OAuth suite.
 
 echo "=== structural ratchet and retro-detection manifest ==="

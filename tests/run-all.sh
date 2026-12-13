@@ -225,6 +225,7 @@ python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
 # Exercise the packaged Rust executable, not an unbuilt Cargo target.
 mcp_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
 case "$mcp_target" in

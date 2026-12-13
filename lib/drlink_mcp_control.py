@@ -194,7 +194,9 @@ def _dispatch(bridge, request: dict) -> dict:
         try:
             result = body.get("result") or {}
             with bridge._lock:
-                bridge._job_results[str(body.get("id") or "")] = result
+                # The durable job/spool transition validates the current owner,
+                # claim and attempt before making output available. The waiter
+                # consumes only the verified spool, never an unverified cache.
                 bridge.plane.complete_ai_job(
                     str(body.get("id") or ""), client_id, result,
                     claim_token=body.get("claim_token"), attempt_id=body.get("attempt_id"),

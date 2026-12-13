@@ -95,6 +95,14 @@ class RustNativeMcpE2E(unittest.TestCase):
                 plane.upsert_client(agent_id, label="umcp-rust-agent")
                 agent_bearer = plane.issue_agent_credential(agent_id, rotate=True)
                 self.assertTrue(agent_bearer)
+                v24.set_permission_object(
+                    plane, "umcp-managed-info-only", permissions=["host-info"], oneshot=True,
+                )
+                v24.set_ai_access_rule(
+                    plane, "umcp-managed-fixture", mode="whitelist", source=identity,
+                    destination="umcp-rust-agent", permission="umcp-managed-info-only",
+                    enabled=True, oneshot=True,
+                )
             finally:
                 plane.close()
 
@@ -268,6 +276,50 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, allowed = mcp_call("tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server")
                 self.assertEqual(status, 200)
                 self.assertEqual(allowed["result"]["structuredContent"]["target"], "server:self")
+                # A real HTTP tools/call waits on the durable job produced
+                # for this disposable Agent identity. Rejected completion
+                # must not poison the result returned to the active caller.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(
+                        mcp_call, "tools/call",
+                        {"name": "get_system_info", "arguments": {"endpoint": "umcp-rust-agent"}},
+                        bearer, "get_system_info",
+                    )
+                    agent_headers = {"Content-Type": "application/json",
+                                     "Authorization": "Bearer " + agent_bearer}
+                    code, _, claimed = open_request(
+                        "/agent/v1/claim", data=b'{"limit":4,"wait_ms":3000}',
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 200)
+                    jobs = json.loads(claimed)["jobs"]
+                    self.assertEqual(len(jobs), 1)
+                    job = jobs[0]
+                    payload = {"id": job["id"], "claim_token": job["claim_token"],
+                               "attempt_id": job["attempt_id"],
+                               "result": {"result": "ALLOW", "fixture": "verified-result"}}
+                    denied_payload = dict(payload, claim_token="invalid-fixture-token",
+                                          result={"result":"ALLOW","fixture":"rejected-result"})
+                    code, _, _ = open_request(
+                        "/agent/v1/complete", data=json.dumps(denied_payload).encode(),
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 403)
+                    code, _, _ = open_request(
+                        "/agent/v1/complete", data=json.dumps(payload).encode(),
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 200)
+                    code, response = pending.result(timeout=8)
+                    self.assertEqual(code, 200)
+                    self.assertFalse(response["result"].get("isError"))
+                    self.assertEqual(response["result"]["structuredContent"]["fixture"], "verified-result")
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.get_ai_job(job["id"])["output_state"], "consumed")
+                finally:
+                    plane.close()
+
                 public_file = str(Path(root) / "rust-public-contract.txt")
                 status, written = mcp_call(
                     "tools/call",
