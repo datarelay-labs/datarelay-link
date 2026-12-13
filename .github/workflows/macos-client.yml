@@ -7,6 +7,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      native_assets_only:
+        description: 'Build and test native target assets only (not release qualification)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +74,7 @@ jobs:
           retention-days: 14
 
   portable:
+    if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -127,6 +133,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Verify client port
+        if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only
         run: |
           # The native package built and exercised above is bound to this
           # checkout's HEAD. The committed dist closure is bound to the
@@ -148,6 +155,7 @@ jobs:
           python3 scripts/build-bundles.py
           git diff --exit-code dist/
       - name: Verify pinned FRP binary
+        if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only
         run: |
           version=0.71.0
           archive="$RUNNER_TEMP/frp.tar.gz"

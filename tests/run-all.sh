@@ -405,6 +405,20 @@ python3 tests/test-v24-managed-remote-service-wizard.py
 python3 tests/test-v24-wizard-supported-service-choices.py
 python3 tests/test-v24-wizard-group-and-noop.py
 python3 tests/test-egress-session-peer-reauth.py
+# Native Linux IPC requires the real packaged worker and freshly built probe.
+# This is a regression gate, not a replacement for installed User E2E.
+if [[ "$(uname -s)" == Linux ]]; then
+  nra_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+  case "$nra_target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    *) echo "ERROR: unsupported native Egress qualification target: $nra_target" >&2; exit 1 ;;
+  esac
+  cargo +1.75.0 build --locked --target "$nra_target" --manifest-path native/drlink-egress/Cargo.toml --example ipc_probe
+  nra_probe="$ROOT/native/drlink-egress/target/$nra_target/debug/examples/ipc_probe"
+  nra_worker="$ROOT/lib/native/$nra_target/drlink-egress-worker"
+  test -x "$nra_probe" && test -x "$nra_worker"
+  DRLINK_NRA_IPC_PROBE="$nra_probe" DRLINK_NRA_WORKER="$nra_worker" python3 tests/test-nra-egress-handoff.py
+fi
 python3 tests/test-mcp-universal-client-compat.py
 python3 tests/test-session-expiry-admission-only.py
 python3 tests/test-v24-ai-claim-revalidation.py
