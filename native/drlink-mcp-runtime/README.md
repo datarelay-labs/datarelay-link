@@ -84,10 +84,24 @@ passed native process lifecycle, client-port, and pinned FRP checks; the Linux
 x86_64/ARM64 native matrix passed in workflow `46065075057`. Required
 process-group cleanup denials remain failures.
 
-Build and unit test with the pinned Rust 1.75 toolchain:
+Build and unit test with the pinned Rust 1.75.0 toolchain:
 
 ```sh
-cargo test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
-cargo build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
-scripts/build-native-runtime-assets.sh
+cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
+cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 ```
+
+For Linux packages, build all four target-native assets with the pinned GLIBC
+2.28/Zig recipe and verify the package (replace the target with
+`aarch64-unknown-linux-gnu` for ARM64):
+
+```sh
+python3 scripts/build-native-linux-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/verify-native-runtime-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/verify-native-mcp-server-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/check-native-linux-abi.py --target x86_64-unknown-linux-gnu
+```
+
+On native macOS, use the existing `scripts/build-native-runtime-assets.sh`.
+Host-default Linux Cargo builds are useful for unit tests but are not the
+qualified distribution assets.
