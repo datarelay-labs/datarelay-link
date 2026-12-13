@@ -414,3 +414,56 @@ workload, 500 ms standalone target, 550 ms mixed ceiling and 3600 s/24h
 soak remain unqualified; no threshold relaxation or release claim. Evidence:
 `mcp-managed-30.json`, `mcp-managed-100.json`, `mcp-managed-30-drain.json`
 in the existing dev-drlink nra-canonical-performance.A7ZG2K directory.
+
+
+## Remaining integrated work batches (owner continuation 2026-12-14)
+
+1. Integration stabilization and performance: consolidated CI fixes, actual
+   MCP stage profiling and safe contention/CPU improvements, with the existing
+   500 ms standalone and 550 ms mixed ceilings and unchanged security gates.
+2. Native platform and install lifecycle: actual supported Linux/ARM/macOS/
+   Windows and Rocky 8 install, upgrade and rollback. ABI alone is not acceptance.
+3. Integrated load and endurance: actual policy-valid Egress origin with MCP
+   representative fleet workload, failure recovery, 3600-second and 24-hour soak.
+4. Final product acceptance: authorized real hosts, actual four MCP clients,
+   Surface Reconciliation and two complete same-HEAD Full User E2E passes
+   (owner lane). No merge, production or release approval implied.
+
+Batch 1 is active. Completed checks are not replayed merely to change batches.
+
+### MCP stage profiling and result-cache lock isolation
+
+`tests/run-nra-mcp-performance.py --profile` selects a fixture-only timing
+wrapper around the unchanged private control adapter entry point. It records
+monotonic and thread CPU timings for nested functions, no credential, path,
+request argument or response content. It refuses non-disposable roots and
+root execution. Production does not import or launch the wrapper.
+
+Thirty Agent identities, 82 signed managed reads and matched durable receipts
+passed before and after isolating the hermetic result-cache lock from the
+bridge-wide lock. A deterministic regression held the unrelated bridge lock
+while consuming an already verified durable result: old code timed out;
+new code completes without waiting on that lock. The hermetic-only cache
+publication retains the existing complete critical section. No changes to
+fresh bearer validation, authorization, audit, rate limits, job ownership,
+spool expiry or digest checks.
+
+| Stage (all calls, inclusive wall ms) | Before median | After median |
+|---|---:|---:|
+| First authenticate | 31.6 | 17.1 |
+| Tool-side authenticate | 76.6 | 29.6 |
+| Authorize | 24.6 | 52.4 |
+| Dispatch endpoint | 575.6 | 294.4 |
+| Await result | 341.2 | 196.9 |
+| Consume durable result | 26.1 | 17.3 |
+| Enqueue | 7.1 | 9.9 |
+
+30-concurrent HTTP p95 before 2855/2454 ms, after 2431/2133 ms. These
+instrumented runs are diagnostic, not a controlled causal comparison: the
+after run overlapped a separate managed-job regression. Nested timings overlap;
+do not add them or subtract aggregate percentiles to infer exact stage costs.
+All 82 calls passed in each run. The 500 ms goal remains unmet. The confirmed
+lock dependency is removed; continued profiling under an otherwise idle host
+and optimization of remaining latency and Egress CPU are required. Evidence:
+`mcp-profile-30.json` and `mcp-profile-cache-lock.json` in the existing
+nra-canonical-performance.A7ZG2K dev-drlink evidence directory.

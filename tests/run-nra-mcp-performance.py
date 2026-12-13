@@ -254,7 +254,7 @@ def sample(pid, database):
     return total
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -335,6 +335,10 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000):
                    DRLINK_MCP_NATIVE_PUBLIC_URL="https://nra-perf.example.invalid/mcp",
                    DRLINK_MCP_RUNTIME="rust", DRLINK_MCP_NATIVE_LIBRARY=str(library),
                    PYTHONDONTWRITEBYTECODE="1")
+        if profile:
+            env["DRLINK_MCP_CONTROL_PROGRAM"] = str(ROOT/"tests/nra-mcp-profile-adapter.py")
+            report["profile_wrapper_sha256"] = hashlib.sha256(
+                Path(env["DRLINK_MCP_CONTROL_PROGRAM"]).read_bytes()).hexdigest()
         base = f"http://127.0.0.1:{port}"
         def request(path, data=None, headers=None):
             req = urllib.request.Request(base+path, data=data, headers=headers or {})
@@ -530,6 +534,9 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000):
                     raise RuntimeError("native listener shutdown timed out")
                 if control.exists():
                     raise RuntimeError("native listener left its control socket")
+                if profile:
+                    profile_path = root/"control-profile.jsonl"
+                    report["control_profile"] = [json.loads(line) for line in profile_path.read_text().splitlines()]
     report["status"] = "PASS_LOCAL"
     print("NRA_MCP_PERFORMANCE=PASS_LOCAL report="+str(output),flush=True)
 
@@ -541,6 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("--agents",type=int,choices=(2,30,100),default=2)
     parser.add_argument("--agent-groups",type=int,default=None)
     parser.add_argument("--claim-hold-ms",type=int,choices=(1000,25000),default=1000)
+    parser.add_argument("--profile",action="store_true",help="fixture-only control stage timings")
     args = parser.parse_args()
     groups = args.agent_groups or min(8,args.agents)
     if not 1 <= groups <= min(8,args.agents):
@@ -551,7 +559,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__
