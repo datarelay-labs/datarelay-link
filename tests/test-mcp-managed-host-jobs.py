@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_dispatch_fixture import HOST, MACHINE, DispatchFixture
+from mcp_dispatch_fixture import HOST, MACHINE, DispatchFixture, rpc_call
 
 import drlink_ai_agent as agent  # noqa: E402
 import drlink_agent_jobs as job_runtime  # noqa: E402
@@ -79,10 +79,11 @@ class _JobFixture(DispatchFixture):
             agent_plane.close()
 
     def call(self, tool, principal=None, **arguments):
-        body = {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                "params": {"name": tool, "arguments": arguments}}
-        status, reply = self.bridge.handle_rpc(body, {}, principal or self.principal)
+        # The Rust listener owns JSON-RPC; tool calls go through the production
+        # Control Plane mapping (drlink_mcp_control.invoke_tool).
+        status, reply = rpc_call(self.bridge, principal or self.principal, tool, arguments, req_id=5)
         self.assertEqual(status, 200, reply)
+        self.assertIn("result", reply, reply)
         result = reply["result"]
         text = result["content"][0]["text"]
         try:
@@ -663,12 +664,11 @@ class OldAgentTests(DispatchFixture):
     """Default fixture Agent = an Agent that predates the job API (plain exec result)."""
 
     def test_start_on_old_agent_is_explicitly_unsupported(self):
-        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "job_start",
-                           "arguments": {"endpoint": HOST, "command": "touch /tmp/must-not-exist-mhj",
-                                         "execution_timeout": 30}}}
-        status, reply = self.bridge.handle_rpc(body, {}, self.principal)
+        arguments = {"endpoint": HOST, "command": "touch /tmp/must-not-exist-mhj",
+                     "execution_timeout": 30}
+        status, reply = rpc_call(self.bridge, self.principal, "job_start", arguments, req_id=1)
         self.assertEqual(status, 200)
+        self.assertIn("result", reply, reply)
         result = reply["result"]
         self.assertTrue(result.get("isError"))
         self.assertIn("unsupported", result["content"][0]["text"].lower())

@@ -22,6 +22,7 @@ import sqlite3
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 

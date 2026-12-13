@@ -2,6 +2,7 @@
 """AP-1: Agent management API calls use the saved customer proxy."""
 import http.server
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -55,6 +56,10 @@ class MgmtViaProxy(unittest.TestCase):
         self.url = "https://127.0.0.1:%d/v1/catalog" % self.web.server_address[1]
         self.client_ctx = ssl.create_default_context(cafile=str(d / "c.pem"))
         self.root = str(d)
+        # Hermetic fixture without an enrolled response key (see _verify_response_mac):
+        # this test covers proxy routing, response integrity has its own test.
+        p = mock.patch.dict(os.environ, {"DRLINK_TEST_ROOT": self.root})
+        p.start(); self.addCleanup(p.stop)
         p = mock.patch.object(MS, "_sign_request_headers", return_value={})
         p.start(); self.addCleanup(p.stop)
         p = mock.patch.object(MS, "_tls_context", return_value=self.client_ctx)
