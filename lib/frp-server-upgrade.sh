@@ -86,6 +86,9 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -126,6 +129,18 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
+  drlink_egress_broker.py
+  drlink_egress_handoff.py
+  drlink_egress_worker.py
+  native/x86_64-unknown-linux-gnu/drlink-egress-worker
+  native/x86_64-unknown-linux-gnu/libdrlink_egress.so
+  native/x86_64-unknown-linux-gnu/runtime-build.json
+  native/aarch64-unknown-linux-gnu/drlink-egress-worker
+  native/aarch64-unknown-linux-gnu/libdrlink_egress.so
+  native/aarch64-unknown-linux-gnu/runtime-build.json
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
@@ -179,6 +194,16 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   frp_public_suffix.py
   frp_version_identity.py
   frp_hostname.py
+  drlink-mcp-server
+  drlink_mcp_control.py
+  native/x86_64-unknown-linux-gnu/drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/x86_64-unknown-linux-gnu/mcp-server-build.json
+  native/x86_64-unknown-linux-gnu/runtime-build.json
+  native/aarch64-unknown-linux-gnu/drlink-mcp-server
+  native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/aarch64-unknown-linux-gnu/mcp-server-build.json
+  native/aarch64-unknown-linux-gnu/runtime-build.json
 )
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0

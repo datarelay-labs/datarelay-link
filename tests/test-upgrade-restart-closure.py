@@ -90,6 +90,26 @@ class RestartClosureTests(unittest.TestCase):
     def test_mcp_bridge_restarts_for_its_whole_import_closure(self):
         self._assert_covered("lib/drlink_mcp_bridge.py", "FRP_MCP_BRIDGE_RUNTIME_HELPERS")
 
+    def test_native_runtime_assets_trigger_service_restart(self):
+        # The service launcher and native binaries are not Python imports.
+        # Derive the required paths from the installed Server inventory.
+        manifest = (ROOT / "lib/server-project-files.manifest").read_text()
+        assets = {line.split()[1][len("usr/local/lib/drlink/"): ]
+                  for line in manifest.splitlines()
+                  if line.startswith("project usr/local/lib/drlink/native/")}
+        self.assertTrue(assets)
+        egress = {name for name in assets if name.endswith(
+            ("/drlink-egress-worker", "/libdrlink_egress.so", "/runtime-build.json"))}
+        mcp = {name for name in assets if name.endswith(
+            ("/drlink-mcp-server", "/libdrlink_mcp_runtime.so",
+             "/mcp-server-build.json", "/runtime-build.json"))}
+        self.assertEqual(sum(name.endswith("/drlink-egress-worker") for name in egress), 2)
+        self.assertEqual(sum(name.endswith("/drlink-mcp-server") for name in mcp), 2)
+        self.assertEqual(sorted(egress - shell_array(self.text, "FRP_EGRESS_RUNTIME_HELPERS")), [])
+        mcp.update(("drlink-mcp-server", "drlink_mcp_control.py"))
+        self.assertEqual(sorted(mcp - shell_array(self.text, "FRP_MCP_BRIDGE_RUNTIME_HELPERS")), [])
+        self._assert_covered("lib/drlink_mcp_control.py", "FRP_MCP_BRIDGE_RUNTIME_HELPERS")
+
     def test_named_audit_gaps_are_restart_triggers(self):
         # A-09 / IA-18: the exact gaps the independent audit named.
         access = shell_array(self.text, "FRP_ACCESS_RUNTIME_HELPERS")
@@ -121,8 +141,10 @@ class RestartClosureTests(unittest.TestCase):
             rel_dir = "usr/local/lib/drlink"
             for base in (staged, live):
                 (base / rel_dir).mkdir(parents=True)
-                for name in ("a.py", "b.py"):
-                    (base / rel_dir / name).write_text("same\n")
+                for name in ("a.py", "b.py", "native/x86_64-unknown-linux-gnu/drlink-egress-worker"):
+                    path = base / rel_dir / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("same\n")
             script = r'''
 set -u
 frp_file_sha256() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
@@ -132,6 +154,10 @@ if frp_server_upgrade_any_helper_changed "$STAGED" a.py b.py; then echo UNEXPECT
 printf 'new\n' > "$STAGED/usr/local/lib/drlink/b.py"
 if frp_server_upgrade_any_helper_changed "$STAGED" a.py b.py; then echo CHANGED; else echo UNEXPECTED_UNCHANGED; fi
 if frp_server_upgrade_any_helper_changed "$STAGED" a.py; then echo UNEXPECTED_CHANGED_A; else echo A_UNCHANGED; fi
+rel=native/x86_64-unknown-linux-gnu/drlink-egress-worker
+if frp_server_upgrade_any_helper_changed "$STAGED" "$rel"; then echo UNEXPECTED_NATIVE_CHANGED; else echo NATIVE_UNCHANGED; fi
+printf 'new native\n' > "$STAGED/usr/local/lib/drlink/$rel"
+if frp_server_upgrade_any_helper_changed "$STAGED" "$rel"; then echo NATIVE_CHANGED; else echo UNEXPECTED_NATIVE_UNCHANGED; fi
 '''
             result = subprocess.run(
                 ["bash", "-c", script],
@@ -139,7 +165,8 @@ if frp_server_upgrade_any_helper_changed "$STAGED" a.py; then echo UNEXPECTED_CH
                      "UPGRADE_SH": str(UPGRADE_SH)},
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.split(), ["UNCHANGED", "CHANGED", "A_UNCHANGED"], result.stderr)
+            self.assertEqual(result.stdout.split(), ["UNCHANGED", "CHANGED", "A_UNCHANGED",
+                                                     "NATIVE_UNCHANGED", "NATIVE_CHANGED"], result.stderr)
 
 
 if __name__ == "__main__":
