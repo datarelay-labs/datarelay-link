@@ -6,6 +6,8 @@
 pub mod async_relay;
 #[cfg(target_os = "linux")]
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod session;
 
 use libc::{c_int, c_void, pollfd};
 use std::panic::{catch_unwind, AssertUnwindSafe};

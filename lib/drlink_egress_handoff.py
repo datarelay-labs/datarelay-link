@@ -94,3 +94,105 @@ def transfer(
             client.close()
         finally:
             upstream.close()
+
+
+# The session control channel carries only bounded metadata, never payload.
+CONTROL_LEN = 55
+CHECK, ALLOW, DENY, RECEIPT = 1, 2, 3, 4
+
+
+def _receive_control(channel: socket.socket) -> bytes:
+    data, ancillary, flags, _ = channel.recvmsg(
+        CONTROL_LEN, socket.CMSG_SPACE(8 * array.array("i").itemsize),
+        socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+    )
+    # The kernel installs received rights even for an invalid control packet.
+    # Own/close every complete descriptor before rejecting unexpected ancillary.
+    import os
+    for level, kind, raw in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            rights = array.array("i")
+            rights.frombytes(raw[:len(raw) - len(raw) % rights.itemsize])
+            for fd in rights:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(data) != CONTROL_LEN:
+        raise OSError("invalid native egress control record")
+    return data
+
+
+class BrokerSession:
+    """Single-session, nonblocking broker step; no policy or session storage.
+
+    The caller retains the authenticated channel and immutable approved peers.
+    authorize(client_peer, upstream_peer, revision) must freshly validate the
+    exact connected peer and return the currently allowed revision (int), or
+    None on denial. Callback must be bounded by the caller's policy contract.
+    Readiness scheduling is the caller's responsibility. A would-block read
+    is retryable; every other failure closes the channel, revoking the relay.
+    A would-block write is terminal (no replay/fallback after handoff).
+    """
+    def __init__(self, channel, *, worker_uid, session, revision,
+                 client_peer, upstream_peer, authorize):
+        frame(session, revision, client_peer, upstream_peer)
+        _verify_channel(channel, worker_uid)
+        self.channel = channel
+        self.session = session
+        self.revision = revision
+        self.client_peer = client_peer
+        self.upstream_peer = upstream_peer
+        self.authorize = authorize
+        self.sequence = 0
+        self.denied = False
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        self.channel.close()
+
+    def step(self):
+        """Return None after a decision or a terminal receipt dict on closure."""
+        if self.closed:
+            raise RuntimeError("native egress broker session is closed")
+        try:
+            data = _receive_control(self.channel)
+        except BlockingIOError:
+            raise
+        except BaseException:
+            self.close()
+            raise
+        try:
+            kind, sequence, revision = data[5], *struct.unpack("!QQ", data[22:38])
+            if data[:5] != MAGIC_VERSION or data[6:22] != self.session or revision != self.revision:
+                raise OSError("native egress control identity or revision mismatch")
+            if kind == RECEIPT:
+                # The worker can terminate before the first check; a receipt
+                # may also arrive after it timed out waiting for our reply.
+                if sequence != self.sequence or data[38] not in range(5):
+                    raise OSError("invalid native egress terminal receipt")
+                if self.denied and data[38] != 3:
+                    raise OSError("denied native egress session did not revoke")
+                up, down = struct.unpack("!QQ", data[39:55])
+                self.close()
+                return {"outcome": data[38], "upstream_bytes": up, "downstream_bytes": down,
+                        "sequence": sequence, "revision": revision}
+            if kind != CHECK or self.denied or sequence != self.sequence + 1 or any(data[38:]):
+                raise OSError("invalid or replayed native egress authorization check")
+            self.sequence = sequence
+            allowed = self.authorize(self.client_peer, self.upstream_peer, self.revision)
+            if allowed is not None and (type(allowed) is not int or not self.revision <= allowed < 2**64):
+                raise OSError("invalid authorization revision")
+            self.denied = allowed is None
+            response_revision = self.revision if self.denied else allowed
+            response = (MAGIC_VERSION + bytes([DENY if self.denied else ALLOW])
+                        + self.session + struct.pack("!QQ", self.sequence, response_revision)
+                        + bytes(17))
+            if self.channel.send(response, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != CONTROL_LEN:
+                raise OSError("incomplete native egress control reply")
+            self.revision = response_revision
+            return None
+        except BaseException:
+            self.close()
+            raise

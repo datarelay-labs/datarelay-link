@@ -205,7 +205,28 @@ pub fn receive(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<R
         ));
     }
 
-    let mut data = [0u8; FRAME_LEN];
+    let (data, mut rights) = receive_packet::<FRAME_LEN>(raw, 2)?;
+    let handoff = Handoff::decode(&data)?;
+    let upstream_fd = rights.pop().unwrap();
+    let client_fd = rights.pop().unwrap();
+    if cookie(client_fd.as_raw_fd())? == cookie(upstream_fd.as_raw_fd())? {
+        return Err(invalid());
+    }
+    let client = connected_tcp(client_fd, handoff.client_peer)?;
+    let upstream = connected_tcp(upstream_fd, handoff.upstream_peer)?;
+    Ok(Received {
+        handoff,
+        client,
+        upstream,
+    })
+}
+
+/// Shared bounded record receiver; control records require zero rights.
+pub(crate) fn receive_packet<const N: usize>(
+    raw: RawFd,
+    expected_rights: usize,
+) -> io::Result<([u8; N], Vec<OwnedFd>)> {
+    let mut data = [0u8; N];
     // usize gives cmsghdr alignment; fixed buffer bounds ancillary allocation.
     let mut control = [0usize; 8];
     let mut iov = libc::iovec {
@@ -269,24 +290,12 @@ pub fn receive(channel: BorrowedFd<'_>, broker_uid: libc::uid_t) -> io::Result<R
     }
     if malformed
         || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-        || n as usize != FRAME_LEN
-        || rights.len() != 2
+        || n as usize != N
+        || rights.len() != expected_rights
     {
         return Err(invalid());
     }
-    let handoff = Handoff::decode(&data)?;
-    let upstream_fd = rights.pop().unwrap();
-    let client_fd = rights.pop().unwrap();
-    if cookie(client_fd.as_raw_fd())? == cookie(upstream_fd.as_raw_fd())? {
-        return Err(invalid());
-    }
-    let client = connected_tcp(client_fd, handoff.client_peer)?;
-    let upstream = connected_tcp(upstream_fd, handoff.upstream_peer)?;
-    Ok(Received {
-        handoff,
-        client,
-        upstream,
-    })
+    Ok((data, rights))
 }
 
 #[cfg(test)]

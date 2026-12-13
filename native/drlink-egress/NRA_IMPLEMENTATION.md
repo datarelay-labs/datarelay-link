@@ -56,3 +56,24 @@ The eventual one-session control channel must remain open through a terminal
 receipt, reject replay, revalidate exact peer and revision, and revoke on
 authority loss. Test example ipc_probe is never an installed service.
 
+
+## Implemented per-session authority protocol
+
+The worker consumes exactly one handoff on the authenticated connected
+SEQPACKET channel. Control records are fixed 55 bytes: DRNE/version, kind
+(CHECK=1, ALLOW=2, DENY=3, RECEIPT=4), session ID, sequence u64, policy
+revision u64, outcome u8 and upstream/downstream byte counts u64 each. Nonreceipt
+trailing fields must be zero. Each check must be freshly authorized against the
+same approved peers by the broker callback; an ALLOW may advance (never lower)
+the revision. A unique increasing sequence and exact session ID reject stale
+or duplicate responses. The worker pauses forwarding while waiting for a
+decision; authority timeout, denial, malformed/unsolicited records or control
+channel EOF revoke and close the two sockets. Unexpected ancillary rights are
+closed. Receipt delivery is best effort; a successful send means queued in the
+kernel, not a confirmed audit write. The Python broker step is nonblocking
+for transport, requires a bounded policy callback and has no policy DB access
+of its own. Receipt mismatch or ambiguous completion is a failure to reconcile,
+not grounds to replay a handoff. The integration still needs bounded accept,
+cross-session replay protection, trusted UID/filesystem provisioning, actual
+policy callback, audit persistence and public listener/protocol migration.
+
