@@ -34,3 +34,25 @@ full E2E reruns. Native asset provenance must be regenerated for every
 supported target at the integrated packaging checkpoint, not marked PASS from
 the prebuilt library while Rust sources differ.
 
+
+## Implemented handoff seam
+
+Linux private SOCK_SEQPACKET record v1 (75 bytes, network byte order): magic
+DRNE, version u8, session ID 16 nonzero bytes, policy revision u64, client
+peer and upstream peer (each 23 bytes: family 4/6, 16 address bytes with
+zero padding for IPv4, port u16, scope u32). No hostnames or paths. Two
+SCM_RIGHTS descriptors in client/upstream order, kernel peer UID on both
+ends, close-on-exec on received rights, connected TCP family/protocol and
+exact peer comparison, duplicate socket-cookie rejection. No blocking receive
+or unbounded ancillary buffers. Python consumes the two socket references
+even on failure; it must not retry/fallback after handoff. The receiver
+owns all received descriptors before validation and closes them on rejection.
+IPv6 flowinfo must be zero; scope is carried explicitly. Socketpair tests
+exercise the same-UID local seam and do not qualify the future service UID,
+filesystem socket permissions or listener lifecycle.
+
+The handoff is not itself an authorization or evidence of a live session.
+The eventual one-session control channel must remain open through a terminal
+receipt, reject replay, revalidate exact peer and revision, and revoke on
+authority loss. Test example ipc_probe is never an installed service.
+
