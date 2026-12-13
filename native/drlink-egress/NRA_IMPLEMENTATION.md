@@ -377,3 +377,40 @@ the historical 500/550 ms latency target, and no 600 ms relaxation is adopted.
 The test evidence is retained under nra-canonical-performance.A7ZG2K on the
 development host; the harness SHA256 is
 c1ab6e49b9a855ba9b05cbd2bf9735aa7bb7038f5135f2bd0e21a912fb748058.
+
+
+### Distributed 30-target and 100-Agent signed fixture
+
+The harness accepts `--agents 30` or `--agents 100` (up to eight
+Agent process groups) with `--claim-hold-ms 25000`. Each identity uses
+its own generated enrollment keys and scoped read-only Rule. Readiness
+requires a verified signed management request for every identity. The
+first 30 targets are used in two waves each of 1/10/30 calls; the other
+70 identities in the 100-Agent case remain authenticated idle pollers.
+No production settings or rate limits are altered.
+
+| Fleet | Authenticated | Completed/consumed | 30-call p95 (ms) | 30-call throughput/s | Job total p95 (ms, all waves) |
+|---|---:|---:|---|---|---:|
+| 30 (initial) | 30 | 82/82 | 2255 / 1847 | 13.10 / 15.90 | 248 |
+| 100 | 100 | 82/82 | 2559 / 2862 | 11.36 / 10.03 | 290 |
+| 30 (drain correction) | 30 | 82/82 | 2394 / 2181 | 11.91 / 12.89 | 353 |
+
+The initial 30-Agent run failed the harness shutdown assertion; retained
+as FAILED even though all payloads and audits matched. The 100-Agent run
+passed functional and shutdown checks. The corrected 30-Agent harness
+signals groups once, drains under a shared bounded deadline, records all
+nine management/Agent group exit codes (all zero), and passed the repeated
+82-call workload. Its audit duration p95 was 819 ms across all 82 calls.
+These aggregate intervals have different start/end boundaries; their
+percentiles must not be subtracted to assert an exact causal latency.
+They identify non-Agent processing as a priority for per-request profiling.
+The native listener's duplicate authentication and serialized database
+operations remain candidates; no authentication or policy shortcut adopted.
+
+All data are short, same-host isolated fixture observations (not 100 actual
+hosts). The lightweight management listener and in-memory enrollment store
+are not the production allocator topology. The historical 90-job mixed
+workload, 500 ms standalone target, 550 ms mixed ceiling and 3600 s/24h
+soak remain unqualified; no threshold relaxation or release claim. Evidence:
+`mcp-managed-30.json`, `mcp-managed-100.json`, `mcp-managed-30-drain.json`
+in the existing dev-drlink nra-canonical-performance.A7ZG2K directory.

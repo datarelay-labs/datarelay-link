@@ -3,7 +3,7 @@
 
 No installed daemon, real host credentials, external endpoints or auth stubs.
 Measures the actual Rust listener and its Python control adapter. Managed mode
-uses two isolated signed Agent workers and a disposable management listener.
+uses isolated signed Agent workers and a disposable management listener.
 No public TLS, OAuth registration or production capacity qualification.
 """
 from __future__ import annotations
@@ -33,30 +33,45 @@ import drlink_v24 as v24
 
 TARGET = "x86_64-unknown-linux-gnu"
 IDENTITY = "nra-mcp-perf-local"
-MANAGED_NAMES = ("nra-perf-agent-a", "nra-perf-agent-b")
+def managed_names(count):
+    return tuple(f"nra-perf-agent-{i+1:03d}" for i in range(count))
 
 
-def stop_process(proc):
-    if proc.poll() is not None:
-        raise RuntimeError("fixture subprocess exited early")
-    proc.terminate()
-    try:
-        proc.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
-        raise RuntimeError("fixture subprocess shutdown timeout")
-    if proc.returncode:
-        raise RuntimeError("fixture subprocess shutdown failed")
+def stop_processes(processes, report):
+    """One stop signal per child, one shared bounded drain deadline."""
+    deadline = time.monotonic()+40
+    receipts = report.setdefault("fixture_shutdown", {})
+    for name, proc in processes.items():
+        running = proc.poll() is None
+        receipts[name] = {"pid":proc.pid,"running_before_stop":running}
+        if running:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+    for name, proc in processes.items():
+        row = receipts[name]
+        try:
+            proc.wait(timeout=max(0,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:
+            row["forced_kill"] = True
+            proc.kill()
+            proc.wait(timeout=5)
+        row["returncode"] = proc.returncode
+    if any(not receipts[n]["running_before_stop"] or receipts[n]["returncode"] != 0
+           or receipts[n].get("forced_kill") for n in processes):
+        raise RuntimeError("fixture subprocess shutdown failed: "+str(
+            {n:receipts[n] for n in processes if receipts[n]["returncode"] != 0
+             or not receipts[n]["running_before_stop"]}))
 
 
-def start_signed_fixtures(root, plane):
+def start_signed_fixtures(root, plane, names):
     # These identities exist only inside this temporary fixture; signing and
     # response MAC verification use the actual Agent and management code.
     import frp_mgmt_auth as auth
     registry = []
     roots = []
-    for i, name in enumerate(MANAGED_NAMES):
+    for i, name in enumerate(names):
         agent_root = root / name
         state = agent_root / "etc/frp"
         state.mkdir(parents=True)
@@ -86,7 +101,7 @@ def start_signed_fixtures(root, plane):
     return roots, record
 
 
-def launch_signed_fixtures(root, roots, record, env, stack):
+def launch_signed_fixtures(root, roots, record, env, stack, names, groups, hold_ms, report):
     # Separate processes allow MCP, management and Agent CPU accounting.
     management_code = '''
 import json, signal, sys, threading
@@ -97,7 +112,16 @@ root, record = map(Path, sys.argv[1:])
 stop = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stop.set())
 plane = ControlPlane(str(root))
-verifier = mgmt.InMemoryMgmtVerifier()
+class ObservedVerifier(mgmt.InMemoryMgmtVerifier):
+    def commit_nonce(self, machine_id, nonce, now):
+        error = super().commit_nonce(machine_id, nonce, now)
+        if error is None:
+            marker = root / "signed-ready" / machine_id
+            if not marker.exists():
+                marker.touch()
+        return error
+(root / "signed-ready").mkdir()
+verifier = ObservedVerifier()
 for machine, pub, mac, name in json.loads(record.read_text()):
     verifier.enroll(machine, pub, mac_key=mac, hostname=name)
 server, url, thread = mgmt.start_mgmt_server(plane, verifier=verifier)
@@ -114,7 +138,19 @@ import signal, sys, threading
 from drlink_ai_agent import AgentLoop
 stop = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stop.set())
-AgentLoop(agent_root=sys.argv[1], stop_event=stop, wait_ms=1000).run()
+hold_ms = int(sys.argv[1])
+workers = []
+for agent_root in sys.argv[2:]:
+    worker = threading.Thread(target=AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=hold_ms).run)
+    worker.start()
+    workers.append(worker)
+    if stop.wait(.08):
+        break
+stop.wait()
+for worker in workers:
+    worker.join(timeout=35)
+if any(worker.is_alive() for worker in workers):
+    raise RuntimeError("Agent worker shutdown failed")
 '''
     child_env = dict(env, PYTHONPATH=str(ROOT / "lib"),
                      NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
@@ -123,9 +159,9 @@ AgentLoop(agent_root=sys.argv[1], stop_event=stop, wait_ms=1000).run()
         proc = subprocess.Popen([sys.executable,"-B","-c",code,*map(str,args)],
                                 cwd=ROOT,env=child_env,stdin=subprocess.DEVNULL,
                                 stdout=log,stderr=log)
-        stack.callback(stop_process,proc)
         return proc
     management = launch("management",management_code,[root,record])
+    stack.callback(stop_processes,{"management":management},report)
     ready = root / "management-ready"
     for _ in range(100):
         if management.poll() is not None:
@@ -136,11 +172,25 @@ AgentLoop(agent_root=sys.argv[1], stop_event=stop, wait_ms=1000).run()
     else:
         raise RuntimeError("fixture management readiness timeout")
     url = ready.read_text()
-    agents = []
-    for name, agent_root in zip(MANAGED_NAMES,roots):
+    for agent_root in roots:
         (agent_root/"etc/frp/server-endpoint.json").write_text(json.dumps({"mgmt_url":url}))
-        agents.append(launch(name,agent_code,[agent_root]))
-    return {"management":management, **dict(zip(MANAGED_NAMES,agents))}
+    agents = {}
+    stack.callback(stop_processes,agents,report)
+    # Start bounded groups, distributing the first 30 target identities evenly.
+    # Stop all groups before waiting for their held claims to drain.
+    for i in range(groups):
+        name = f"agent-group-{i+1:02d}"
+        agents[name] = launch(name,agent_code,[hold_ms,*roots[i::groups]])
+        time.sleep(.15)
+    for _ in range(600):
+        if any(proc.poll() is not None for proc in agents.values()):
+            raise RuntimeError("signed Agent group exited before readiness")
+        if len(list((root/"signed-ready").iterdir())) == len(names):
+            break
+        time.sleep(.1)
+    else:
+        raise RuntimeError("not all enrolled identities sent authenticated management requests")
+    return {"management":management, **agents}
 
 
 
@@ -204,7 +254,7 @@ def sample(pid, database):
     return total
 
 
-def run(output, operation, report):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -222,7 +272,13 @@ def run(output, operation, report):
               "scope": "isolated native MCP server:self HTTP read-only policy fixture",
               "release_qualified": False, "real_user_e2e": "NOT_RUN", "waves": []})
     managed = operation == "managed_read_file"
+    names = managed_names(agent_count)
+    target_count = min(30,agent_count)
     if managed:
+        report["agent_count"] = agent_count
+        report["agent_process_groups"] = groups
+        report["active_target_count"] = target_count
+        report["claim_hold_ms"] = hold_ms
         report["scope"] = "native MCP plus signed management Agent dispatch, same-host isolated fixture"
         report["management_verifier"] = "test-only enrolled identity store; actual signature, nonce and response MAC"
     with tempfile.TemporaryDirectory(prefix="drlink-nra-mcp-") as tmp, contextlib.ExitStack() as stack:
@@ -250,11 +306,14 @@ def run(output, operation, report):
                                   paths=[str(allowed)+"/**"], enabled=True, oneshot=True)
             token = plane.rotate_ai_credential(IDENTITY)["token"]
             if managed:
-                agent_roots, enrollment = start_signed_fixtures(root,plane)
+                # One configuration revision instead of rebuilding a snapshot
+                # for every enrolled fixture identity.
+                with plane.batch():
+                    agent_roots, enrollment = start_signed_fixtures(root,plane,names)
                 paths = []
                 for i in range(30):
                     data = hashlib.sha256(f"managed-fixture-{i}".encode()).digest()*2048
-                    path = agent_roots[i%2]/"workspace"/f"payload-{i}.bin"
+                    path = agent_roots[i%target_count]/"workspace"/f"payload-{i}.bin"
                     path.write_bytes(data)
                     paths.append((path,base64.b64encode(data).decode()))
         finally:
@@ -303,7 +362,9 @@ def run(output, operation, report):
             if message.get("id") != i or "result" not in message:
                 raise RuntimeError("MCP correlation or result contract failure")
             return status, message["result"], latency
-        extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack) if managed else {}
+        extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report) if managed else {}
+        if managed:
+            report["authenticated_agent_count"] = len(list((root/"signed-ready").iterdir()))
         proc = None
         try:
             with (root/"listener.log").open("wb") as log:
@@ -331,7 +392,7 @@ def run(output, operation, report):
                     raise RuntimeError("out-of-scope file was not denied")
                 if managed:
                     # Wrong enrolled endpoint must deny without dispatching.
-                    code, result, _ = call(3,"read_file",{"endpoint":MANAGED_NAMES[1],"path":str(paths[0][0])})
+                    code, result, _ = call(3,"read_file",{"endpoint":names[1],"path":str(paths[0][0])})
                     if code != 200 or not result.get("isError"):
                         raise RuntimeError("managed endpoint path isolation failed")
                 def measure():
@@ -358,7 +419,7 @@ def run(output, operation, report):
                             name = operation
                             if managed:
                                 name = "read_file"
-                                args = {"endpoint":MANAGED_NAMES[i%2],"path":str(path)}
+                                args = {"endpoint":names[i%target_count],"path":str(path)}
                             code, result, latency = call(repeat*1000+count*40+i, name, args)
                             payload = result.get("structuredContent",{})
                             valid = (payload.get("content_b64") == expected if operation in ("server_read_file","managed_read_file")
@@ -430,10 +491,22 @@ def run(output, operation, report):
                         if len(jobs)!=82 or any(j["status"]!="done" or j["output_state"]!="consumed" for j in jobs):
                             raise RuntimeError("managed job durable completion mismatch")
                         counts = {client:sum(j["client_id"]==client for j in jobs) for client in
-                                  ("%032x"%1,"%032x"%2)}
-                        if sorted(counts.values()) != [40,42]:
+                                  ("%032x"%(i+1) for i in range(agent_count))}
+                        expected_counts = {"%032x"%(i+1):sum(1 for _ in range(2)
+                                           for wave in (1,10,30) for j in range(wave)
+                                           if j%target_count == i) for i in range(agent_count)}
+                        if counts != expected_counts:
                             raise RuntimeError("managed endpoint job count mismatch")
                         report["managed_job_counts"] = counts
+                        report["standalone_preferred_500ms_met"] = all(
+                            w["p95_ms"] <= 500 for w in report["waves"] if w["concurrency"]==30)
+                        report["mixed_load_ceiling_evaluated"] = False
+                        completed_durations = [r[0] for r in plane.conn.execute(
+                            "SELECT duration_ms FROM ai_activity WHERE principal_name=? AND capability='read_file' AND result='ALLOW'",(IDENTITY,))]
+                        if len(completed_durations)!=82 or any(v is None for v in completed_durations):
+                            raise RuntimeError("missing managed completion duration")
+                        report["managed_completion_audit_ms"] = {
+                            "p50":percentile(completed_durations,.5),"p95":percentile(completed_durations,.95)}
                         report["managed_job_ms"] = {k:{"p50":percentile([j[k] for j in jobs],.5),
                                                        "p95":percentile([j[k] for j in jobs],.95)}
                                                     for k in ("queue_ms","run_ms","total_ms")}
@@ -465,12 +538,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--operation", choices=("get_server", "server_read_file", "managed_read_file"), default="server_read_file")
+    parser.add_argument("--agents",type=int,choices=(2,30,100),default=2)
+    parser.add_argument("--agent-groups",type=int,default=None)
+    parser.add_argument("--claim-hold-ms",type=int,choices=(1000,25000),default=1000)
     args = parser.parse_args()
+    groups = args.agent_groups or min(8,args.agents)
+    if not 1 <= groups <= min(8,args.agents):
+        parser.error("agent groups must be bounded to 1..8 and not exceed identity count")
+    if args.operation != "managed_read_file" and args.agents != 2:
+        parser.error("agent scale applies only to managed_read_file")
     # Exclusive output preserves previous evidence and partial failed results.
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__
