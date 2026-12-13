@@ -13,6 +13,12 @@ use tokio::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Duplex,
+    HttpResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     ClientClosed,
     UpstreamClosed,
@@ -71,11 +77,38 @@ enum Event {
 /// authority loss fails closed. A task panic/abort closes both owned sockets;
 /// the caller must record a failed receipt for such a join error.
 pub async fn run<F, Fut>(
+    client: TcpStream,
+    upstream: TcpStream,
+    interval: Duration,
+    idle: Duration,
+    authority: watch::Receiver<bool>,
+    authorize: F,
+) -> Receipt
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    run_mode(
+        client,
+        upstream,
+        interval,
+        idle,
+        authority,
+        Mode::Duplex,
+        authorize,
+    )
+    .await
+}
+
+/// HTTP response mode never forwards client bytes after the request has
+/// already been framed, authorized and sent by the broker.
+pub async fn run_mode<F, Fut>(
     mut client: TcpStream,
     mut upstream: TcpStream,
     interval: Duration,
     idle: Duration,
     mut authority: watch::Receiver<bool>,
+    mode: Mode,
     mut authorize: F,
 ) -> Receipt
 where
@@ -102,6 +135,7 @@ where
     let mut last_data = now;
     let mut next_check = now; // Initial authorization before touching payload.
     let mut closed = Outcome::ClientClosed;
+    let response_only = mode == Mode::HttpResponse;
 
     result.outcome = loop {
         if revoked(&authority) {
@@ -136,7 +170,7 @@ where
             continue;
         }
 
-        if !cr && c2u.is_empty() && uw {
+        if !response_only && !cr && c2u.is_empty() && uw {
             if upstream.shutdown().await.is_err() {
                 break Outcome::IoError;
             }
@@ -148,7 +182,7 @@ where
             }
             cw = false;
         }
-        if !cr && !ur && c2u.is_empty() && u2c.is_empty() {
+        if (response_only || !cr) && !ur && c2u.is_empty() && u2c.is_empty() {
             break closed;
         }
 
@@ -160,7 +194,7 @@ where
             r = client.readable(), if cr && c2u.available() > 0 => Event::ClientRead(r),
             r = upstream.readable(), if ur && u2c.available() > 0 => Event::UpstreamRead(r),
             r = client.writable(), if cw && !u2c.is_empty() => Event::ClientWrite(r),
-            r = upstream.writable(), if uw && !c2u.is_empty() => Event::UpstreamWrite(r),
+            r = upstream.writable(), if !response_only && uw && !c2u.is_empty() => Event::UpstreamWrite(r),
         };
         if matches!(event, Event::Revoked) || revoked(&authority) {
             break Outcome::PolicyRevoked;
@@ -180,6 +214,14 @@ where
                 let n = scratch.len().min(c2u.available());
                 match client.try_read(&mut scratch[..n]) {
                     Ok(0) => cr = false,
+                    Ok(_) if response_only => {
+                        // Extra/pipelined request bytes are discarded. Never
+                        // refresh the response idle deadline with client input.
+                        if uw {
+                            let _ = upstream.shutdown().await;
+                            uw = false;
+                        }
+                    }
                     Ok(n) => {
                         append(&mut c2u, &scratch[..n]);
                         last_data = Instant::now();

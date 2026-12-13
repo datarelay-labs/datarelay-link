@@ -11,9 +11,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"DRNE";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const ADDR_LEN: usize = 23;
-pub const FRAME_LEN: usize = 29 + 2 * ADDR_LEN;
+pub const FRAME_LEN: usize = 29 + 2 * ADDR_LEN + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handoff {
@@ -21,6 +21,7 @@ pub struct Handoff {
     pub revision: u64,
     pub client_peer: SocketAddr,
     pub upstream_peer: SocketAddr,
+    pub mode: crate::async_relay::Mode,
 }
 
 #[derive(Debug)]
@@ -81,7 +82,11 @@ impl Handoff {
         out[5..21].copy_from_slice(&self.session);
         out[21..29].copy_from_slice(&self.revision.to_be_bytes());
         encode_addr(self.client_peer, &mut out[29..29 + ADDR_LEN]);
-        encode_addr(self.upstream_peer, &mut out[29 + ADDR_LEN..]);
+        encode_addr(self.upstream_peer, &mut out[29 + ADDR_LEN..75]);
+        out[75] = match self.mode {
+            crate::async_relay::Mode::Duplex => 0,
+            crate::async_relay::Mode::HttpResponse => 1,
+        };
         out
     }
 
@@ -97,7 +102,12 @@ impl Handoff {
             session,
             revision: u64::from_be_bytes(data[21..29].try_into().unwrap()),
             client_peer: decode_addr(&data[29..29 + ADDR_LEN])?,
-            upstream_peer: decode_addr(&data[29 + ADDR_LEN..])?,
+            upstream_peer: decode_addr(&data[29 + ADDR_LEN..75])?,
+            mode: match data[75] {
+                0 => crate::async_relay::Mode::Duplex,
+                1 => crate::async_relay::Mode::HttpResponse,
+                _ => return Err(invalid()),
+            },
         })
     }
 }

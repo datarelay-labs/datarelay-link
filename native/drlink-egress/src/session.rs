@@ -45,7 +45,7 @@ struct State {
 impl State {
     fn record(&self, kind: u8) -> [u8; CONTROL_LEN] {
         let mut data = [0; CONTROL_LEN];
-        data[..5].copy_from_slice(b"DRNE\x01");
+        data[..5].copy_from_slice(b"DRNE\x02");
         data[5] = kind;
         data[6..22].copy_from_slice(&self.session);
         data[22..30].copy_from_slice(&self.sequence.to_be_bytes());
@@ -53,7 +53,7 @@ impl State {
         data
     }
     fn decision(&mut self, bytes: &[u8; CONTROL_LEN]) -> io::Result<bool> {
-        if &bytes[..5] != b"DRNE\x01"
+        if &bytes[..5] != b"DRNE\x02"
             || bytes[6..22] != self.session
             || bytes[22..30] != self.sequence.to_be_bytes()
             || bytes[38..].iter().any(|&b| b != 0)
@@ -252,16 +252,24 @@ pub(crate) async fn serve_managed(
     let (tx, rx) = watch::channel(true);
     let (request_tx, mut request_rx) = mpsc::channel::<oneshot::Sender<bool>>(1);
     let receipt = {
-        let relay = async_relay::run(client, upstream, interval, idle, rx, move || {
-            let request_tx = request_tx.clone();
-            async move {
-                let (reply, response) = oneshot::channel();
-                if request_tx.send(reply).await.is_err() {
-                    return false;
+        let relay = async_relay::run_mode(
+            client,
+            upstream,
+            interval,
+            idle,
+            rx,
+            received.handoff.mode,
+            move || {
+                let request_tx = request_tx.clone();
+                async move {
+                    let (reply, response) = oneshot::channel();
+                    if request_tx.send(reply).await.is_err() {
+                        return false;
+                    }
+                    response.await.unwrap_or(false)
                 }
-                response.await.unwrap_or(false)
-            }
-        });
+            },
+        );
         let control = control_loop(&channel, &mut state, &mut request_rx);
         tokio::pin!(relay);
         tokio::pin!(control);

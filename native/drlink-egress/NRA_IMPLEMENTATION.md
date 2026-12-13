@@ -127,3 +127,23 @@ The default installed gateway path is unchanged. Ordinary HTTP and the install
 grant path still use existing protocol-specific handling; connection setup is
 still threaded. Packaging and activation are deferred to integrated qualification.
 
+
+## Bounded setup and HTTP response mode
+
+The native gateway path submits connection setup through a fixed-size shared
+pool; the pool has no extra accepted-connection backlog. Existing global and
+per-source admission stays reserved until terminal cleanup, and saturation
+returns the existing resource-limit response. The legacy path is unchanged.
+HTTP still frames and spools one request under its existing budgets and
+revalidates the exact connected peer before transmitting that request. After
+sending the one request, it transfers the sockets in HTTP_RESPONSE mode.
+The Rust response-only relay discards all additional client bytes, never
+forwards them upstream, and closes after the buffered response completes.
+The private, not-yet-shipped protocol is now v2: the handoff is 76 bytes,
+with the final byte selecting duplex (0) or HTTP response only (1); the
+55-byte control records also carry version 2. Both sides reject unknown
+versions and modes; HTTP response receipts must report zero relayed upstream
+bytes. Existing framing, SNI, policy and spool budgets are preserved. Public
+listener migration, installer-grant lifecycle and deployment provisioning
+remain incomplete.
+

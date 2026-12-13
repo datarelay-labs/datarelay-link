@@ -59,6 +59,7 @@ fn meta(a: &TcpStream, b: &TcpStream) -> Handoff {
         revision: 42,
         client_peer: a.peer_addr().unwrap(),
         upstream_peer: b.peer_addr().unwrap(),
+        mode: crate::async_relay::Mode::Duplex,
     }
 }
 

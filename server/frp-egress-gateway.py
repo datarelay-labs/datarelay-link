@@ -1826,6 +1826,35 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             _send_simple_sock(request, code, label, b"denied\n")
             return
 
+        native_session = None
+        if gw.native_broker is not None:
+            # The HTTP request body was completely framed and spooled. Before
+            # sending any bytes, reauthorize the actual connected peer.
+            try:
+                cp, up = request.getpeername(), upstream.getpeername()
+                native_session = {
+                    "session_id": _new_ids()[1], "connection_id": connection_id,
+                    "source_ip": source_ip, "hostname": host, "port": port,
+                    "protocol": EG.PROTOCOL_HTTP, "method": method,
+                    "profile_id": decision.get("profile_id"),
+                    "policy_generation": int(decision.get("policy_generation") or 0),
+                    "connected_ip": RT.normalize_ip(up[0]),
+                    "start_time": time.time(),
+                }
+                generation = _native_connect_revision(
+                    gw, native_session, cp, up, native_session["policy_generation"])
+                if generation is None or release_native is None:
+                    RT.native_relay_outcome(
+                        {"outcome": 3, "revision": native_session["policy_generation"]},
+                        cache=gw.cache, session=native_session, cfg=cfg)
+                    upstream.close()
+                    _send_simple_sock(request, 403, "Forbidden", b"denied\n")
+                    return False
+                native_session["policy_generation"] = generation
+            except Exception:
+                upstream.close()
+                raise
+
         hop_by_hop = _connection_hop_headers(headers)
         out_headers = []
         for key, value in headers.items():
@@ -1842,6 +1871,52 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             upstream.sendall(req.encode("ascii", errors="strict"))
             assert spool is not None
             spool.send_to(upstream)
+            if native_session is not None:
+                from drlink_egress_handoff import HTTP_RESPONSE
+                # Release all request-spool resources before ownership transfer.
+                spool.close()
+                spool = None
+                gw.release_spool(source_ip, spool_reserved)
+                spool_reserved = 0
+                sid = native_session["session_id"]
+                gw.register_session(native_session)
+                deferred = False
+
+                def authorize(client_peer, upstream_peer, revision):
+                    return _native_connect_revision(
+                        gw, native_session, client_peer, upstream_peer, revision)
+
+                def complete(receipt):
+                    try:
+                        outcome = RT.native_relay_outcome(
+                            receipt, cache=gw.cache, session=native_session, cfg=cfg)
+                        if outcome not in (EG.AUDIT_POLICY_REVOKED, EG.AUDIT_RELAY_FAILURE):
+                            EG.emit_conn_log({
+                                "timestamp": EG.utc_now_iso(),
+                                **{key: native_session.get(key) for key in (
+                                    "session_id", "connection_id", "source_ip", "hostname",
+                                    "port", "protocol", "method", "profile_id", "policy_generation")},
+                                "decision": EG.DECISION_ALLOW, "reason": decision.get("reason"),
+                                "outcome": outcome,
+                            }, cfg=cfg)
+                    finally:
+                        try:
+                            gw.unregister_session(sid)
+                        finally:
+                            release_native()
+
+                try:
+                    deferred = gw.native_broker.handoff(
+                        request, upstream, client_peer=cp, upstream_peer=up,
+                        revision=native_session["policy_generation"],
+                        authorize=authorize, complete=complete, mode=HTTP_RESPONSE)
+                    if not deferred:
+                        RT._emit_native_relay_failure(native_session, cfg)
+                    return deferred
+                finally:
+                    if not deferred:
+                        gw.unregister_session(sid)
+                        upstream.close()
             _relay_upstream_response(request, upstream)
         except EG.EgressError:
             try:
@@ -1894,30 +1969,7 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
         except (OSError, AttributeError):
             pass
         if not self._slot_sem.acquire(blocking=False):
-            try:
-                # Best-effort RESOURCE_LIMIT audit (no secrets).
-                _state, _err, cfg, _snap = self.gw.cache.snapshot()
-                EG.emit_conn_log(
-                    {
-                        "timestamp": EG.utc_now_iso(),
-                        "source_ip": str(client_address[0]),
-                        "decision": EG.DECISION_DENY,
-                        "reason": EG.REASON_RESOURCE_LIMIT,
-                        "outcome": EG.AUDIT_RESOURCE_LIMIT,
-                    },
-                    cfg=cfg,
-                )
-            except Exception as exc:
-                sys.stderr.write("[drlink-egress] resource-limit audit failed: %s\n" % type(exc).__name__)
-            try:
-                _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
-            except OSError:
-                # The rejected client may have gone away before the response.
-                pass
-            try:
-                request.close()
-            except OSError:
-                pass
+            self._reject_busy(request, client_address)
             return
 
         def run():
@@ -1935,6 +1987,13 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
                     finally:
                         self._slot_sem.release()
 
+        if self.gw.native_broker is not None:
+            if self.gw.native_broker.setup.submit(run):
+                return
+            self._slot_sem.release()
+            self._reject_busy(request, client_address)
+            return
+
         t = threading.Thread(target=run)
         t.daemon = self.daemon_threads
         try:
@@ -1951,6 +2010,33 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
             except OSError:
                 pass
             return
+
+    def _reject_busy(self, request, client_address):
+        try:
+            # Best-effort RESOURCE_LIMIT audit (no secrets).
+            _state, _err, cfg, _snap = self.gw.cache.snapshot()
+            EG.emit_conn_log(
+                {
+                    "timestamp": EG.utc_now_iso(),
+                    "source_ip": str(client_address[0]),
+                    "decision": EG.DECISION_DENY,
+                    "reason": EG.REASON_RESOURCE_LIMIT,
+                    "outcome": EG.AUDIT_RESOURCE_LIMIT,
+                },
+                cfg=cfg,
+            )
+        except Exception as exc:
+            sys.stderr.write("[drlink-egress] resource-limit audit failed: %s\n" % type(exc).__name__)
+        try:
+            _send_simple_sock(request, 503, "Service Unavailable", b"server busy\n")
+        except OSError:
+            # The rejected client may have gone away before the response.
+            pass
+        try:
+            request.close()
+        except OSError:
+            pass
+        return
 
     def finish_request(self, request, client_address):
         return handle_client(self.gw, request, client_address, release_slot=self._slot_sem.release)

@@ -25,8 +25,9 @@ def tcp_pair():
 class HandoffTests(unittest.TestCase):
     def test_canonical_frame(self):
         data = handoff.frame(bytes(range(1, 17)), 42, ("127.0.0.1", 1234), ("::1", 443, 0, 0))
-        self.assertEqual(len(data), 75)
-        self.assertEqual(data[:5], b"DRNE\x01")
+        self.assertEqual(len(data), 76)
+        self.assertEqual(data[75], handoff.DUPLEX)
+        self.assertEqual(data[:5], b"DRNE\x02")
         self.assertEqual(data[21:29], (42).to_bytes(8, "big"))
         self.assertEqual(data[29:34], b"\x04\x7f\x00\x00\x01")
         self.assertEqual(data[52:69], b"\x06" + bytes(15) + b"\x01")
@@ -446,6 +447,7 @@ class HandoffTests(unittest.TestCase):
                 raise
 
         broker = NativeRelayBroker(coordinator, connect_control, os.geteuid())
+        self.addCleanup(broker.close)
         client, request = tcp_pair()
         upstream, origin = tcp_pair()
         for sock in (client, request, upstream, origin):
@@ -521,6 +523,7 @@ class HandoffTests(unittest.TestCase):
                 raise
 
         broker = NativeRelayBroker(coordinator, connect_control, os.geteuid())
+        self.addCleanup(broker.close)
         upstream, origin = tcp_pair()
         self.addCleanup(upstream.close)
         self.addCleanup(origin.close)
@@ -616,6 +619,150 @@ class HandoffTests(unittest.TestCase):
                     if process.poll() is None:
                         process.kill()
                     process.communicate(timeout=3)
+
+    def test_setup_pool_does_not_queue_or_create_unbounded_workers(self):
+        import threading
+        from drlink_egress_broker import SetupPool
+        pool = SetupPool(1)
+        self.addCleanup(pool.close)
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        self.addCleanup(release.set)
+        names = []
+        def work():
+            names.append(threading.current_thread().name)
+            entered.set()
+            release.wait(3)
+            finished.set()
+        self.assertTrue(pool.submit(work))
+        self.assertTrue(entered.wait(2))
+        for _ in range(32):
+            self.assertFalse(pool.submit(work))
+        release.set()
+        self.assertTrue(finished.wait(2))
+        pool.close()
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith("egress-setup"))
+        self.assertFalse(pool.submit(work))
+
+    def test_connect_setup_pool_saturation_releases_global_slot(self):
+        import importlib.util
+        import threading
+        from unittest.mock import patch, MagicMock
+        from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("nra_gateway_pool", root / "server/frp-egress-gateway.py")
+        gw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw)
+        coordinator = BrokerCoordinator(max_sessions=2, policy_workers=1, completion_workers=1)
+        broker = NativeRelayBroker(coordinator, lambda: None, os.geteuid(), setup_workers=1)
+        self.addCleanup(broker.close)
+        release = threading.Event()
+        entered = threading.Event()
+        self.addCleanup(release.set)
+        def occupied():
+            entered.set()
+            release.wait(3)
+        self.assertTrue(broker.setup.submit(occupied))
+        self.assertTrue(entered.wait(2))
+        cache = MagicMock()
+        cache.snapshot.return_value = (None, None, {}, None)
+        state = gw.GatewayState(cache, max_concurrent=2, native_broker=broker)
+        with gw.ThreadedTCPServer(("127.0.0.1", 0), state) as server:
+            client, accepted = tcp_pair()
+            with client, accepted, patch.object(gw.EG, "emit_conn_log"):
+                server.process_request(accepted, accepted.getpeername())
+                self.assertIn(b"503 Service Unavailable", client.recv(1024))
+                self.assertTrue(server._slot_sem.acquire(blocking=False))
+                self.assertTrue(server._slot_sem.acquire(blocking=False))
+                server._slot_sem.release()
+                server._slot_sem.release()
+        release.set()
+        broker.close()
+
+    def test_native_http_response_never_forwards_second_request(self):
+        import importlib.util
+        import threading
+        from unittest.mock import patch, MagicMock
+        from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("nra_http_gateway", root / "server/frp-egress-gateway.py")
+        gw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw)
+        path, stop, process = self._listener(2)
+        coordinator = BrokerCoordinator(max_sessions=1, policy_workers=1, completion_workers=1)
+        self.addCleanup(coordinator.close)
+        def control():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            try:
+                sock.settimeout(1)
+                sock.connect(path)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        broker = NativeRelayBroker(coordinator, control, os.geteuid(), setup_workers=1)
+        self.addCleanup(broker.close)
+        upstream, origin = tcp_pair()
+        self.addCleanup(upstream.close)
+        self.addCleanup(origin.close)
+        port = upstream.getpeername()[1]
+        cache = MagicMock()
+        cache.snapshot.return_value = (None, None, {}, None)
+        cache.engine.snapshot.return_value.generation = 42
+        decision = {"decision": gw.EG.DECISION_ALLOW, "authorized_candidates": ["127.0.0.1"],
+                    "profile_id": "profile", "policy_generation": 42}
+        cache.authorize.return_value = dict(decision)
+        state = gw.GatewayState(cache, max_concurrent=1, per_source_limit=1, native_broker=broker)
+        server = gw.ThreadedTCPServer(("127.0.0.1", 0), state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+        self.addCleanup(cleanup)
+        records = []
+        with patch.object(gw, "_authorize_policy_only", return_value=(dict(decision), {})), \
+                patch.object(gw, "_connect_after_authorize", return_value=(upstream, dict(decision))), \
+                patch.object(gw, "_relay_upstream_response", side_effect=AssertionError("legacy response relay")), \
+                patch.object(gw.EG, "emit_conn_log", side_effect=lambda row, **kw: records.append(row)):
+            with socket.create_connection(server.server_address, timeout=3) as client:
+                client.sendall(("GET http://example.test:%d/one HTTP/1.1\r\nHost: example.test:%d\r\n\r\n" %
+                                (port, port)).encode())
+                request = b""
+                while not request.endswith(b"\r\n\r\n"):
+                    part = origin.recv(1)
+                    self.assertTrue(part)
+                    request += part
+                self.assertTrue(request.startswith(b"GET /one HTTP/1.1\r\n"))
+                self.assertIn(b"Connection: close", request)
+                client.sendall(b"GET /two HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                self.assertEqual(origin.recv(1), b"")
+                response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong"
+                origin.sendall(response)
+                origin.shutdown(socket.SHUT_WR)
+                received = b""
+                while True:
+                    part = client.recv(4096)
+                    if not part:
+                        break
+                    received += part
+                self.assertEqual(received, response)
+            # Terminal cleanup is asynchronous; broker close drains it.
+            import time
+            end = time.monotonic() + 2
+            while state._sessions and time.monotonic() < end:
+                time.sleep(0.01)
+            broker.close()
+            self.assertFalse(state._sessions)
+            self.assertEqual(state._active, 0)
+            self.assertEqual(state._spool_used, 0)
+            self.assertTrue(server._slot_sem.acquire(blocking=False))
+            server._slot_sem.release()
+            self.assertEqual([row["outcome"] for row in records], [gw.EG.AUDIT_UPSTREAM_CLOSED])
+        self.assertEqual(self._listener_result(stop, process)["completed"], 1)
 
 
 if __name__ == "__main__":

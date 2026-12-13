@@ -167,6 +167,13 @@ class RelayServer(socketserver.ThreadingTCPServer):
             state.release()
             self._reject(request, source_ip)
             return
+        if state.native_broker is not None:
+            if state.native_broker.setup.submit(self._serve_admitted, request, client_address):
+                return
+            state.release_source(source_ip)
+            state.release()
+            self._reject(request, source_ip)
+            return
         try:
             thread = threading.Thread(
                 target=self._serve_admitted, args=(request, client_address)

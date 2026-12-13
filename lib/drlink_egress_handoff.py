@@ -14,8 +14,9 @@ import ipaddress
 import socket
 import struct
 
-MAGIC_VERSION = b"DRNE\x01"
-FRAME_LEN = 75
+MAGIC_VERSION = b"DRNE\x02"
+FRAME_LEN = 76
+DUPLEX, HTTP_RESPONSE = 0, 1
 
 
 def _address(peer: tuple) -> bytes:
@@ -37,12 +38,14 @@ def _address(peer: tuple) -> bytes:
     raise ValueError("socket address family mismatch")
 
 
-def frame(session: bytes, revision: int, client_peer: tuple, upstream_peer: tuple) -> bytes:
+def frame(session: bytes, revision: int, client_peer: tuple, upstream_peer: tuple, *, mode=DUPLEX) -> bytes:
     if not isinstance(session, bytes) or len(session) != 16 or not any(session):
         raise ValueError("invalid session identity")
     if type(revision) is not int or not 0 <= revision < 2**64:
         raise ValueError("invalid policy revision")
-    return MAGIC_VERSION + session + struct.pack("!Q", revision) + _address(client_peer) + _address(upstream_peer)
+    if type(mode) is not int or mode not in (DUPLEX, HTTP_RESPONSE):
+        raise ValueError("invalid native relay mode")
+    return MAGIC_VERSION + session + struct.pack("!Q", revision) + _address(client_peer) + _address(upstream_peer) + bytes([mode])
 
 
 def _verify_channel(channel: socket.socket, worker_uid: int) -> None:
@@ -70,11 +73,11 @@ def _verify_tcp(sock: socket.socket, expected: bytes) -> None:
 def transfer(
     channel: socket.socket, client: socket.socket, upstream: socket.socket, *,
     worker_uid: int, session: bytes, revision: int,
-    client_peer: tuple, upstream_peer: tuple,
+    client_peer: tuple, upstream_peer: tuple, mode=DUPLEX,
 ) -> None:
     """Nonblocking one-shot handoff. Always consumes the two owned sockets."""
     try:
-        data = frame(session, revision, client_peer, upstream_peer)
+        data = frame(session, revision, client_peer, upstream_peer, mode=mode)
         _verify_channel(channel, worker_uid)
         _verify_tcp(client, data[29:52])
         _verify_tcp(upstream, data[52:75])
@@ -135,8 +138,8 @@ class BrokerSession:
     A would-block write is terminal (no replay/fallback after handoff).
     """
     def __init__(self, channel, *, worker_uid, session, revision,
-                 client_peer, upstream_peer, authorize):
-        frame(session, revision, client_peer, upstream_peer)
+                 client_peer, upstream_peer, authorize, mode=DUPLEX):
+        frame(session, revision, client_peer, upstream_peer, mode=mode)
         _verify_channel(channel, worker_uid)
         self.channel = channel
         self.session = session
@@ -144,6 +147,7 @@ class BrokerSession:
         self.client_peer = client_peer
         self.upstream_peer = upstream_peer
         self.authorize = authorize
+        self.mode = mode
         self.sequence = 0
         self.denied = False
         self.closed = False
@@ -176,6 +180,8 @@ class BrokerSession:
                 if self.denied and data[38] != 3:
                     raise OSError("denied native egress session did not revoke")
                 up, down = struct.unpack("!QQ", data[39:55])
+                if self.mode == HTTP_RESPONSE and up != 0:
+                    raise OSError("unexpected upstream payload in HTTP response receipt")
                 self.close()
                 return {"outcome": data[38], "upstream_bytes": up, "downstream_bytes": down,
                         "sequence": sequence, "revision": revision}

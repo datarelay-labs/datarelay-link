@@ -262,3 +262,41 @@ async fn revoke_active_stream_before_forwarding_new_payload() {
     origin.read_to_end(&mut extra).await.unwrap();
     assert!(extra.is_empty());
 }
+
+#[tokio::test]
+async fn http_response_mode_discards_pipeline_and_closes_after_response() {
+    let (mut client, a) = pair().await;
+    let (b, mut origin) = pair().await;
+    let (_tx, rx) = tokio::sync::watch::channel(true);
+    let worker = tokio::spawn(run_mode(
+        a,
+        b,
+        Duration::from_secs(1),
+        Duration::from_secs(3),
+        rx,
+        Mode::HttpResponse,
+        || async { true },
+    ));
+    client
+        .write_all(b"second request must never reach origin")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), origin.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received.is_empty());
+    origin.write_all(b"HTTP response").await.unwrap();
+    origin.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response, b"HTTP response");
+    let receipt = worker.await.unwrap();
+    assert_eq!(receipt.outcome, Outcome::UpstreamClosed);
+    assert_eq!(receipt.upstream_bytes, 0);
+    assert_eq!(receipt.downstream_bytes, 13);
+}

@@ -170,19 +170,57 @@ class BrokerCoordinator:
         self._thread.join()
 
 
+class SetupPool:
+    """Bounded connection setup workers, with no queued accepted sockets.
+
+    A successful submission owns the worker permit until actual completion.
+    A rejection leaves all socket and admission cleanup with the caller.
+    """
+    def __init__(self, workers):
+        if type(workers) is not int or not 1 <= workers <= 4096:
+            raise ValueError("invalid setup worker count")
+        self._slots = threading.BoundedSemaphore(workers)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="egress-setup")
+
+    def submit(self, prepare, *args):
+        with self._lock:
+            if self._closed or not self._slots.acquire(blocking=False):
+                return False
+            def run():
+                try:
+                    prepare(*args)
+                finally:
+                    self._slots.release()
+            try:
+                self._pool.submit(run)
+            except Exception:
+                self._slots.release()
+                return False
+            return True
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+        self._pool.shutdown(wait=True)
+
+
 class NativeRelayBroker:
     """Source-level adapter; caller provisions the private worker channel.
 
     A False result means the caller retains terminal cleanup, but TCP socket
     ownership is always consumed. Never retry through a legacy relay.
     """
-    def __init__(self, coordinator, connect_control, worker_uid):
+    def __init__(self, coordinator, connect_control, worker_uid, *, setup_workers=8):
         self.coordinator = coordinator
         self.connect_control = connect_control
         self.worker_uid = worker_uid
+        self.setup = SetupPool(setup_workers)
 
     def handoff(self, client, upstream, *, client_peer, upstream_peer,
-                revision, authorize, complete):
+                revision, authorize, complete, mode=0):
         import secrets
         from drlink_egress_handoff import BrokerSession, transfer
         channel = None
@@ -194,10 +232,10 @@ class NativeRelayBroker:
             broker = BrokerSession(channel, worker_uid=self.worker_uid,
                 session=session_id, revision=revision,
                 client_peer=client_peer, upstream_peer=upstream_peer,
-                authorize=authorize)
+                authorize=authorize, mode=mode)
             transfer(channel, client, upstream, worker_uid=self.worker_uid,
                 session=session_id, revision=revision,
-                client_peer=client_peer, upstream_peer=upstream_peer)
+                client_peer=client_peer, upstream_peer=upstream_peer, mode=mode)
             owned = self.coordinator.submit(broker, complete)
             return owned
         except Exception:
@@ -217,4 +255,7 @@ class NativeRelayBroker:
                         upstream.close()
 
     def close(self):
-        self.coordinator.close()
+        try:
+            self.setup.close()
+        finally:
+            self.coordinator.close()
