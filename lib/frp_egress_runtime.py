@@ -46,6 +46,35 @@ AUDIT_HOSTNAME_REDACTED = "<invalid-or-redacted>"
 _NATIVE_RELAY = None
 _NATIVE_RELAY_CHECKED = False
 _NATIVE_RELAY_LOCK = threading.Lock()
+# Fixed-cardinality, per-process counters. No session IDs, addresses or payloads.
+_RELAY_METRICS_LOCK = threading.Lock()
+_RELAY_METRICS = dict.fromkeys((
+    "rust_started", "rust_finished", "rust_failed",
+    "python_explicit_started", "python_auto_fallback_started",
+    "rust_required_unavailable",
+), 0)
+
+
+def relay_runtime_snapshot() -> dict[str, int]:
+    """Return a detached cumulative snapshot; reset only at process restart.
+
+    rust_finished includes rust_failed; Python counters count dispatches.
+    An explicit native load failure is never counted as Python fallback.
+    """
+    with _RELAY_METRICS_LOCK:
+        return dict(_RELAY_METRICS)
+
+
+def _relay_metric(key: str) -> None:
+    with _RELAY_METRICS_LOCK:
+        _RELAY_METRICS[key] += 1
+
+
+def _relay_native_finished(code: int) -> None:
+    with _RELAY_METRICS_LOCK:
+        _RELAY_METRICS["rust_finished"] += 1
+        if code == 4:
+            _RELAY_METRICS["rust_failed"] += 1
 
 
 def _native_relay():
@@ -679,7 +708,8 @@ def relay_bidirectional(
     Returns an audit outcome token.
     """
     native = _native_relay()
-    native_requested = os.environ.get("DRLINK_EGRESS_RUNTIME", "auto").strip().lower() == "rust"
+    mode = os.environ.get("DRLINK_EGRESS_RUNTIME", "auto").strip().lower()
+    native_requested = mode == "rust"
     if native is not None or native_requested:
         if native is None:
             # An explicitly selected native runtime must never silently become
@@ -689,6 +719,7 @@ def relay_bidirectional(
                     sock.close()
                 except OSError:
                     pass
+            _relay_metric("rust_required_unavailable")
             _emit_native_relay_failure(session, cfg)
             return EG.AUDIT_RELAY_FAILURE
         client.setblocking(False)
@@ -713,6 +744,8 @@ def relay_bidirectional(
         callback = callback_type(still_authorized)
         up_bytes = ctypes.c_uint64(0)
         down_bytes = ctypes.c_uint64(0)
+        _relay_metric("rust_started")
+        code = 4
         try:
             code = native(
                 client.fileno(), upstream.fileno(),
@@ -723,6 +756,7 @@ def relay_bidirectional(
         except Exception:
             code = 4
         finally:
+            _relay_native_finished(code)
             for sock in (client, upstream):
                 try:
                     sock.close()
@@ -764,6 +798,8 @@ def relay_bidirectional(
 
     client.setblocking(False)
     upstream.setblocking(False)
+    _relay_metric("python_explicit_started" if mode == "python"
+                  else "python_auto_fallback_started")
     c2u = bytearray()
     u2c = bytearray()
     client_open_r = True

@@ -1912,6 +1912,7 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
             "dns_worker_limit": gw.dns_worker_limit,
             "dns_workers_busy": gw.dns.workers_busy,
             "dns_pending": gw.dns.pending_count,
+            "relay_runtime": RT.relay_runtime_snapshot(),
             "egress_control_file": str(gw.cache.path or ""),
             "policy_generation": gw.cache.engine.generation,
             "policy_healthy": bool(snap and snap.healthy),

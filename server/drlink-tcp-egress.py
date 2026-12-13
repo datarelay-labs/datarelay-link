@@ -604,6 +604,7 @@ def _write_effective(state: TcpEgressState) -> None:
         "schema_version": int(snap.schema_version) if snap else None,
         "listeners": listeners,
         "active_sessions": len(state._sessions),
+        "relay_runtime": RT.relay_runtime_snapshot(),
     }
     path = run_dir / "effective.json"
     tmp = path.with_suffix(".tmp")
