@@ -4815,10 +4815,16 @@ class ControlPlane:
         self.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (principal_id,))
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (principal_id,))
 
-    def _touch_principal(self, principal_id: str) -> None:
+    def _touch_principal(self, principal_id: str, observed_last_seen=None) -> None:
+        # Authentication has already read the current credential row. Do not
+        # compete for a SQLite writer to repeat the exact same second-resolution
+        # activity value. This is metadata, never a cached auth decision.
+        stamp = utc_now_iso()
+        if observed_last_seen == stamp:
+            return
         self.conn.execute(
-            "UPDATE ai_principals SET last_seen = ? WHERE id = ?",
-            (utc_now_iso(), principal_id),
+            "UPDATE ai_principals SET last_seen = ? WHERE id = ? AND last_seen IS NOT ?",
+            (stamp, principal_id, stamp),
         )
 
     def _iso_plus_seconds(self, seconds: int) -> str:
@@ -6082,7 +6088,7 @@ class ControlPlane:
             if row is None and not text.startswith("drk_"):
                 row = self.authenticate_oauth_token(text, resource=resource)
         if row is not None:
-            self._touch_principal(row["id"])
+            self._touch_principal(row["id"], row["last_seen"])
         return row
 
     def _ai_agent_credential_key(self, client_id: str) -> str:

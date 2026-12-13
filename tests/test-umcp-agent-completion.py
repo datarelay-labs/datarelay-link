@@ -110,6 +110,33 @@ class AgentCompletionTests(unittest.TestCase):
                 self.assertEqual(pending.result(timeout=2), payload)
         self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
 
+    def test_repeated_authentication_keeps_second_resolution_activity_without_duplicate_write(self):
+        token = self.plane.rotate_ai_credential("completion-fixture")["token"]
+        first = "2026-12-14T12:00:00Z"
+        second = "2026-12-14T12:00:01Z"
+        statements = []
+        def updates():
+            return [sql for sql in statements if sql.startswith("UPDATE ai_principals SET last_seen")]
+        self.plane.conn.set_trace_callback(statements.append)
+        try:
+            with mock.patch.object(cp, "utc_now_iso", return_value=first):
+                self.assertIsNotNone(self.plane.authenticate_principal(token))
+                self.assertIsNotNone(self.plane.authenticate_principal(token))
+                self.assertIsNone(self.plane.authenticate_principal("invalid-fixture-bearer"))
+            self.assertEqual(len(updates()), 1)
+            self.assertEqual(self.plane.get_principal("completion-fixture")["last_seen"], first)
+            with mock.patch.object(cp, "utc_now_iso", return_value=second):
+                self.assertIsNotNone(self.plane.authenticate_principal(token))
+                self.assertIsNotNone(self.plane.authenticate_principal(token))
+            self.assertEqual(len(updates()), 2)
+            self.assertEqual(self.plane.get_principal("completion-fixture")["last_seen"], second)
+            self.plane.set_ai_principal("completion-fixture", enabled=False)
+            with mock.patch.object(cp, "utc_now_iso", return_value=second):
+                self.assertIsNone(self.plane.authenticate_principal(token))
+            self.assertEqual(len(updates()), 2)
+        finally:
+            self.plane.conn.set_trace_callback(None)
+
     def test_corrupt_spool_fails_closed(self):
         job_id, job = self.claimed_job()
         payload = {"result":"ALLOW","fixture":"verified"}
