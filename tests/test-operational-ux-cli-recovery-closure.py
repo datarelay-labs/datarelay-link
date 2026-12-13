@@ -209,10 +209,15 @@ class OperationalUxClosureTests(unittest.TestCase):
 
     def test_pretag_upgrade_url_uses_source_ref(self):
         text = (ROOT / "install-client.sh").read_text(encoding="utf-8")
-        self.assertIn("frp_client_installed_source_ref", text)
+        common = (LIB / "frp-client-common.sh").read_text(encoding="utf-8")
+        # The installer delegates the upgrade to the shared implementation.
+        self.assertIn('frp_client_apply_upgrade "$source" "$check_only"', text)
+        body = common.split("frp_client_apply_upgrade() {", 1)[1]
+        self.assertIn('installed_ref="$(frp_client_installed_source_ref)"', body)
+        self.assertIn('frp_validate_release_source_metadata "$source"', body)
         self.assertNotIn(
             'v${PROJECT_VERSION}/dist/bootstrap-client.sh | sudo bash -s -- --upgrade',
-            text,
+            text + common,
         )
 
     def test_partial_install_installs_management_before_runtime(self):
