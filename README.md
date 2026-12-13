@@ -361,3 +361,7 @@ automatic firewall / DNS management
 **Data Relay Link is source available, not open source.**
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
+
+## Native Runtime architecture roadmap (planned)
+
+The [NRA-0–6 integrated architecture roadmap](docs/DATA_RELAY_ROADMAP.md) evolves the existing Rust relay and Native MCP transport into cohesive, bounded runtime components, while retaining Python control/policy/identity/state authority and official Go FRP. Event-driven Supervisor and Executor lifecycle improvements are integrated with the same development candidate. All admitted improvements are developed together with focused tests, followed by consolidated audit and final integrated qualification. These are planned changes, not installed features or performance claims; existing product and release gates remain unchanged.

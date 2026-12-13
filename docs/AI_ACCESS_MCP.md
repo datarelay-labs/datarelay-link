@@ -3,6 +3,11 @@
 > **Status:** owner direction 2026-11-28: centralized Managed Host authorization; native Server multi-account execution. Installed-runtime qualification pending.
 > **Authority:** Public CLI semantics come from the CLI/AI Master; security and transport boundaries come from `SECURITY.md`.
 
+
+## Planned Native MCP integration boundary (NRA-2)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses #331/#332 rather than implementing another MCP transport. Transport/lifecycle changes must preserve current public tools, OAuth, AI Identity, AI Access, account selection, per-operation ownership, cancellation/revocation, audit, fail-closed state and no automatic replay. Python remains the single policy/durable-state authority. Run affected security and protocol regressions during integration, then qualify the full admitted architecture batch together. No new authorization or installed-runtime claim.
+
 ## 1. Model
 
 ### MCP Server Settings and AI Access workflow

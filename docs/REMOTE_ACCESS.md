@@ -3,6 +3,11 @@
 > **Status:** v2.4 operator/developer guide
 > **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`.
 
+
+## Planned Supervisor lifecycle improvement (NRA-3)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) improves Agent/FRP supervision through process/state events, bounded backoff, durable recovery and safe reconciliation. Official FRP stays Go without a fork. Preserve distinct Remote Access and Internet Access policy semantics, identities, service/port reservations, TLS and existing runtime continuity. Qualify the admitted changes together with the other Native Runtime improvements.
+
 ## 1. Two separate concepts
 
 ```text

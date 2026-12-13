@@ -12,6 +12,11 @@
 > Section 5e (2026-10-31): the remaining part of D5 (the per-worker call budget with an explicit
 > `busy`) is implemented on a further draft PR stacked on the D4/D6 PR. Nothing is deployed.
 
+
+## Current follow-up boundary (2026-12-13; historical AUD-21 evidence retained)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) supersedes historical scheduling recommendations for new Native Runtime work, not the evidence recorded below. Reuse #331/#332 Native MCP transport and #347 integration; do not build a second Rust transport or repeat completed parity/rollback tests without changed source or conditions. Python retains authorization, durable jobs, SQLite and audit authority. Reconcile bounded async dispatch, wait/output, cancellation, reconnect and mixed Egress load; preserve no-replay and revocation semantics. Perform targeted regressions during integration and final full tests in NRA-6 only after all admitted architecture changes are integrated.
+
 ## 1. Target and where main stands
 
 Owner target (2026-10-30): up to **100 managed hosts (Agents)** and about **30

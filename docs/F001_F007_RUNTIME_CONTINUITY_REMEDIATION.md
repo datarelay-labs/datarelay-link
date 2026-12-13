@@ -47,3 +47,7 @@ Acceptance requires deterministic process-lifetime/epoch/privacy regression plus
 - `F001=PARTIALLY_MITIGATED; CURRENT_GENERATION_LIVE_RETEST_REQUIRED`
 - `F007=PARTIALLY_MITIGATED_FOR_METADATA_ONLY; DYNAMIC_PROXY_CHANGES_OPEN`
 - `PASS1=0`, `PASS2=0`, `RELEASE=HOLD`.
+
+## Native Runtime follow-up (NRA-3/4, planned)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses the verified runtime continuity remedies and existing process supervisors. Plan event-driven lifecycle, bounded restart/recovery and generation reconciliation without invalidating prior receipts or changing the canonical state/trust authority. Use targeted continuity regressions while implementing the full admitted batch, followed by one integrated NRA-6 qualification campaign. These historical findings remain evidence only.

@@ -326,7 +326,7 @@ unauthorized job/upstream connect는 0건, fixture FD는 계속 38개였습니�
 Reconciliation 및 Direct/AI-assisted Full User E2E는 NOT_RUN 상태입니다. 실제
 production, merge, release 또는 permission/auth 변경은 수행하지 않았습니다.
 
-### 2026-11-28 Rust workstream closeout exception
+### 2026-11-28 Rust workstream closeout exception (historical; PR #304 merged as confirmed 2026-12-13)
 
 Issue #302의 최신 owner decision 및 PR #304 comment `7231534607`에 따라
 현재 Rust workstream qualification에서는 사용할 수 없는 `final-e2e-rocky9-pass2`를
@@ -504,3 +504,7 @@ automatic firewall / DNS management
 **Data Relay Link는 source available이며 open source가 아닙니다.**
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
+
+## Native Runtime 아키텍처 개선 로드맵 (계획)
+
+[NRA-0~6 통합 로드맵](docs/DATA_RELAY_ROADMAP.md)은 기존 Rust Relay 및 Native MCP 구현을 재사용하여 독립적인 비동기 Egress 처리 엔진과 MCP Transport를 완성하고, Agent·Executor·FRP Supervisor의 이벤트 기반 수명주기 및 장애 복구를 개선한다. Python은 CLI·인증·정책·SQLite 상태의 단일 권위를 유지하며 공식 FRP(Go)와 Shell/PowerShell 설치·복구를 보존한다. 적용할 개선 사항을 하나의 통합 후보에 구현하고 개발 중에는 집중 테스트를 수행한다. 통합 감사·수정 이후 최종 검증을 일괄 수행하되, 기존 보안·정확한 HEAD·동일 HEAD의 Full Real E2E 2회 규칙은 완화하지 않는다. 향후 계획이며 현재 설치 기능이나 실측 성능을 주장하지 않는다.
