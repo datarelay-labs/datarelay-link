@@ -225,6 +225,16 @@ python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+# Exercise the packaged Rust executable, not an unbuilt Cargo target.
+mcp_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+case "$mcp_target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+  *) echo "ERROR: unsupported native Server qualification target: $mcp_target" >&2; exit 1 ;;
+esac
+python3 scripts/verify-native-mcp-server-assets.py --target "$mcp_target"
+python3 scripts/verify-native-runtime-assets.py --target "$mcp_target"
+DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server" \
+DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so" \
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py

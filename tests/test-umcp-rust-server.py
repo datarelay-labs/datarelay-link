@@ -142,7 +142,10 @@ class RustNativeMcpE2E(unittest.TestCase):
                 "DRLINK_MCP_SERVER_DEFAULT_CWD": root,
                 "DRLINK_MCP_NATIVE_PUBLIC_URL": "https://umcp-test.example.invalid/mcp",
                 "DRLINK_MCP_RUNTIME": "rust",
-                "DRLINK_MCP_NATIVE_LIBRARY": str(ROOT / "native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so"),
+                "DRLINK_MCP_NATIVE_LIBRARY": os.environ.get(
+                    "DRLINK_MCP_NATIVE_LIBRARY",
+                    str(ROOT / "native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so"),
+                ),
             })
             proc = subprocess.Popen(
                 [str(binary)], cwd=ROOT, env=env,
@@ -305,6 +308,38 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, classic = mcp_call("initialize", {"protocolVersion": "2025-11-25"}, bearer, protocol="")
                 self.assertEqual(status, 200)
                 self.assertEqual(classic["result"]["protocolVersion"], "2025-11-25")
+
+                # Full regression provisions the official SDK. Its real handshake,
+                # discovery and authorized/denied calls must reach the Rust listener.
+                # The fast PR/native build matrix exercises the raw HTTP contract
+                # without provisioning the separate SDK dependency.
+                sdk_python = os.environ.get("DRLINK_MCP_SDK_PYTHON")
+                if sdk_python:
+                    with tempfile.TemporaryDirectory(prefix="drlink-sdk-outside-") as outside:
+                        denied_path = Path(outside) / "fixture.txt"
+                        denied_path.write_text("outside fixture", encoding="utf-8")
+                        sdk = subprocess.run(
+                            [sdk_python, str(ROOT / "tests/mcp_sdk_interop_client.py"),
+                             "--url", base + "/mcp", "--token", bearer,
+                             "--endpoint", "server:self", "--path", str(target),
+                             "--denied-path", str(denied_path)],
+                            capture_output=True, text=True, timeout=90,
+                        )
+                    self.assertEqual(sdk.returncode, 0, "official MCP SDK interop failed")
+                    payload = json.loads(sdk.stdout.splitlines()[-1])
+                    self.assertEqual(payload["initialize_protocol"], "2025-11-25")
+                    self.assertEqual(payload["initialize_server"]["name"], "data-relay-link")
+                    self.assertEqual(payload["protocol"], "2026-07-28")
+                    self.assertEqual(set(payload["tools"]), listed_names)
+                    meta = {item["name"]: item for item in payload["tool_meta"]}
+                    self.assertTrue(meta["server_read_file"]["readOnlyHint"])
+                    self.assertTrue(meta["server_write_file"]["destructiveHint"])
+                    self.assertFalse(payload["read_error"])
+                    self.assertTrue(payload["denied_error"])
+                    self.assertEqual(payload["system_structured"]["target"], "server:self")
+                    self.assertEqual(payload["read_structured"]["content_b64"],
+                                     base64.b64encode(b"isolated").decode())
+                    print("OFFICIAL_MCP_SDK_RUST_INTEROP=PASS")
 
                 registration = {
                     "client_name": "UMCP isolated native test",

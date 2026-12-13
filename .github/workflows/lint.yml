@@ -111,6 +111,8 @@ jobs:
           SDK_PY="$(./tests/ensure-mcp-sdk-venv.sh | tail -n 1)"
           test -x "$SDK_PY"
           echo "DRLINK_MCP_SDK_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
+      - name: Install pinned Rust runtime toolchain
+        run: rustup toolchain install 1.75.0 --profile minimal --no-self-update
       - name: Run complete functional suite
         run: bash tests/run-all.sh
       - name: Check product artifacts, provenance and public metadata
