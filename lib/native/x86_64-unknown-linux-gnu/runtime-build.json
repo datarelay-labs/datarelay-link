@@ -1,7 +1,7 @@
 {
   "abi_audit": "c2dcfcef744be2bb5e6b6f2bccb43611b43da0b85bc4a5bb72a1d8bf7ef4ce5b",
   "build_policy": "7ebf25843822306a07677b7b0a75e403ddef7446e3fd9cf8c67b4497ba9f709d",
-  "build_script": "50fced24e99bacd416fae1742072b18167bd022138558d558425f23793d19423",
+  "build_script": "4926a36caca59e368262bcf47e480de63cdbbd114dba380a5d98a5d1cf1f566d",
   "cargo_locks": {
     "drlink-egress": "cf11def1f362bab5cda9c37736c3b4b88260c1a40c3c0ad4f103394d4f5683a5",
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
@@ -21,6 +21,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "c3ceb158c6e4a2a0647251586ac6e048f460ec35",
+  "source_head": "baf5287d89763d67c59222cef15c3608ffd8edae",
   "target": "x86_64-unknown-linux-gnu"
 }

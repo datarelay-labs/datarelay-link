@@ -2,7 +2,7 @@
   "abi_audit": "c2dcfcef744be2bb5e6b6f2bccb43611b43da0b85bc4a5bb72a1d8bf7ef4ce5b",
   "binary": "4b22038c8682783f2c58c67d3a335fa5231e80da1d9b30226e6bbfa6d35cf38e",
   "build_policy": "7ebf25843822306a07677b7b0a75e403ddef7446e3fd9cf8c67b4497ba9f709d",
-  "build_script": "50fced24e99bacd416fae1742072b18167bd022138558d558425f23793d19423",
+  "build_script": "4926a36caca59e368262bcf47e480de63cdbbd114dba380a5d98a5d1cf1f566d",
   "cargo_lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
   "glibc_baseline": "2.28",
   "linker": "zig cc",
@@ -12,7 +12,7 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "c3ceb158c6e4a2a0647251586ac6e048f460ec35",
+  "source_head": "baf5287d89763d67c59222cef15c3608ffd8edae",
   "sources": {
     "native/drlink-mcp-server/Cargo.lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
     "native/drlink-mcp-server/Cargo.toml": "706f223ffca8c32d083942929713326ba906193ee0fbdb876ff3cfb6c593a194",
