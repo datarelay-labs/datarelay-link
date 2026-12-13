@@ -8,6 +8,7 @@ import subprocess
 import select
 import time
 import tempfile
+import tarfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,17 +152,33 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertEqual(sorted(p.name for p in (ROOT / 'dist').glob('bootstrap-server-core*')),
                          ['bootstrap-server-core.tar'])
         core = ROOT / 'dist/bootstrap-server-core.tar'
-        # The installer body minus every downloadable binary is shared by both
-        # CPUs; it must not carry either target's MCP binary or any FRP archive.
-        data = core.read_bytes()
-        lines = OFFLINE.read_bytes().split(b'\n')
-        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
-            for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker'):
-                start = ("base64 -d >\"$TMP/lib/native/%s/%s\" <<'B64'" % (target, name)).encode()
-                first_data_line = lines[lines.index(start) + 1]
-                self.assertGreater(len(first_data_line), 60)
-                self.assertIn(start, data)               # part boundary is kept
-                self.assertNotIn(first_data_line, data)  # payload is downloaded, not embedded
+        # Validate the exact byte boundaries, not the presence of a single
+        # base64 line: two unrelated JSON records or ELF headers can share
+        # a prefix even when the excluded payload is absent.
+        rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$',
+                          ONLINE.read_text(), re.M)
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), len(set(rows)))
+        offline = OFFLINE.read_bytes()
+        offset = 0
+        with tarfile.open(core, 'r:') as archive:
+            self.assertEqual(archive.getnames(), [f'part-{i}' for i in range(len(rows)+1)])
+            for i, rel in enumerate(rows):
+                header = (f"base64 -d >\"$TMP/{rel}\" <<'B64'\n").encode()
+                start = offline.index(header, offset)
+                payload = start + len(header)
+                end = offline.index(b'\nB64\n', payload) + 1
+                segment = archive.extractfile(f'part-{i}').read()
+                expected = offline[offset:payload]
+                self.assertEqual(len(segment), len(expected), rel)
+                self.assertEqual(hashlib.sha256(segment).digest(),
+                                 hashlib.sha256(expected).digest(), rel)
+                self.assertGreater(end, payload, rel)
+                offset = end
+            tail = archive.extractfile(f'part-{len(rows)}').read()
+            self.assertEqual(len(tail), len(offline)-offset)
+            self.assertEqual(hashlib.sha256(tail).digest(),
+                             hashlib.sha256(offline[offset:]).digest())
         self.assertLess(core.stat().st_size, OFFLINE.stat().st_size * 0.25)
     def assert_downloads(self, arch, native):
         requests = self.log.read_text().splitlines()
