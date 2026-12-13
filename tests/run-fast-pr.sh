@@ -44,6 +44,7 @@ cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-native-runtime-package-selection.py
+python3 tests/test-native-linux-abi.py
 DRLINK_EGRESS_RUNTIME=rust \
 DRLINK_EGRESS_NATIVE_LIBRARY="$ROOT/native/drlink-egress/target/release/libdrlink_egress.so" \
 python3 tests/test-egress-rust-relay.py

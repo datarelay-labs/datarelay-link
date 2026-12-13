@@ -16,7 +16,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY_NAME = "libdrlink_mcp_runtime.dylib" if sys.platform == "darwin" else "libdrlink_mcp_runtime.so"
-LIBRARY = ROOT / "native/drlink-mcp-runtime/target/release" / LIBRARY_NAME
+EXPLICIT_LIBRARY = os.environ.get("DRLINK_MCP_NATIVE_LIBRARY")
+LIBRARY = (Path(EXPLICIT_LIBRARY) if EXPLICIT_LIBRARY else
+           ROOT / "native/drlink-mcp-runtime/target/release" / LIBRARY_NAME)
+if EXPLICIT_LIBRARY and not LIBRARY.is_file():
+    raise SystemExit("explicit native MCP test library does not exist")
 sys.path.insert(0, str(ROOT / "lib"))
 spec = importlib.util.spec_from_file_location("drlink_mcp_runtime_test", ROOT / "lib/drlink_mcp_runtime.py")
 runtime = importlib.util.module_from_spec(spec)
@@ -79,7 +83,8 @@ class PythonDispatchBudgetTests(unittest.TestCase):
         self.assertTrue(all(type(v) is int and v >= 0 for v in reply["runtime_metrics"].values()))
 
     def test_actual_native_dispatch_and_output_metrics(self):
-        library = ROOT / "lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so"
+        library = (LIBRARY if EXPLICIT_LIBRARY else
+                   ROOT / "lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so")
         if not library.is_file() or not sys.platform.startswith("linux") or __import__("platform").machine() != "x86_64":
             self.skipTest("packaged Linux x86_64 native helper not available")
         before = runtime.runtime_metrics_snapshot()

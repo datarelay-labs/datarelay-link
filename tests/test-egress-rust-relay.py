@@ -20,7 +20,11 @@ elif sys.platform.startswith("linux") and platform.machine() in ("aarch64", "arm
     NATIVE_TARGET, NATIVE_EXTENSION = "aarch64-unknown-linux-gnu", "so"
 else:
     NATIVE_TARGET, NATIVE_EXTENSION = "x86_64-unknown-linux-gnu", "so"
-LIBRARY = ROOT / f"lib/native/{NATIVE_TARGET}/libdrlink_egress.{NATIVE_EXTENSION}"
+EXPLICIT_LIBRARY = os.environ.get("DRLINK_EGRESS_NATIVE_LIBRARY")
+LIBRARY = (Path(EXPLICIT_LIBRARY) if EXPLICIT_LIBRARY else
+           ROOT / f"lib/native/{NATIVE_TARGET}/libdrlink_egress.{NATIVE_EXTENSION}")
+if EXPLICIT_LIBRARY and not LIBRARY.is_file():
+    raise SystemExit("explicit native Egress test library does not exist")
 os.environ["DRLINK_EGRESS_RUNTIME"] = "rust"
 os.environ["DRLINK_EGRESS_NATIVE_LIBRARY"] = str(LIBRARY)
 spec = importlib.util.spec_from_file_location(
