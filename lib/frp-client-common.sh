@@ -3108,6 +3108,8 @@ if d.get('error'):
     if cls not in ('BOOTSTRAP_TICKET_INVALID','BOOTSTRAP_RATE_LIMIT','SERVER_MUTATION_FAILED'):
         cls='BOOTSTRAP_REDEEM_FAILED'
     print('ERROR: Bootstrap registration rejected (%s). Check the active one-time command or request a new one.' % cls,file=sys.stderr)
+    if cls == 'BOOTSTRAP_TICKET_INVALID':
+        print('If this machine was enrolled before, ask the administrator to remove its previous Managed Host on the Server (unset managed-host) and issue a new one-time command.', file=sys.stderr)
     raise SystemExit(1)
 if d.get('fingerprint') != sys.argv[1] or d.get('status') != 'approved':
     raise SystemExit(1)
@@ -3237,6 +3239,7 @@ PY
         ;;
       BOOTSTRAP_TICKET_INVALID)
         echo "The one-time setup command is not valid." >&2
+        echo "If this machine was enrolled before, ask the administrator to remove its previous Managed Host on the Server (unset managed-host) and issue a new one-time command." >&2
         ;;
     esac
     frp_emit_failure_class "$error_class"

@@ -261,6 +261,8 @@ if run_client "$T1_AGAIN" "$T1_TICKET" 'ffff1111222233334444555566667777' "$WORK
 fi
 grep -qE 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/t1-c.out" "$WORKDIR/t1-c.err" \
   || fail "expected ticket-used/bound rejection after full completion"
+grep -q 'unset managed-host' "$WORKDIR/t1-c.err" \
+  || fail "invalid ticket should include prior Managed Host hint"
 pass "TICKET_SINGLE_USE_PRESERVED_AFTER_RECOVERY"
 
 # ---------------------------------------------------------------------------

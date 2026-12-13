@@ -922,6 +922,8 @@ if run_zero_touch "$RETRY" "$RETRY_TICKET" 'ccddeeff00112233445566778899aa' "$WO
 fi
 grep -q 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/retry2.out" "$WORKDIR/retry2.err" \
   || fail "post-success reuse class"
+grep -q 'unset managed-host' "$WORKDIR/retry2.err" \
+  || { cat "$WORKDIR/retry2.out" "$WORKDIR/retry2.err" >&2; fail "invalid ticket should include prior Managed Host hint"; }
 PORT_AFTER="$(python3 -c 'import json; print(json.load(open("'"$LIVE_REGISTRY"'"))["clients"]["ccddeeff00112233445566778899aa"]["services"]["ssh"]["remote_port"])')"
 [[ "$PORT_BEFORE" == "$PORT_AFTER" ]] || fail "failed reuse mutated port"
 pass "REDEEM_AFTER_SUCCESS_REJECTED"
@@ -934,6 +936,8 @@ if run_zero_touch "$OTHER" "$RETRY_TICKET" 'ffffffffffffffffffffffffffffffff' "$
 fi
 grep -qE 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/other.out" "$WORKDIR/other.err" \
   || fail "second-machine reject class"
+grep -q 'unset managed-host' "$WORKDIR/other.err" \
+  || fail "invalid ticket should include prior Managed Host hint"
 python3 - "$LIVE_REGISTRY" <<'PY' || fail "second machine created client"
 import json, sys
 from pathlib import Path
@@ -1191,6 +1195,23 @@ set -e
 [[ "$exp_rc" -ne 0 ]] || fail "expired ticket should fail"
 grep -q 'BOOTSTRAP_TICKET_INVALID' "$WORKDIR/exp.out" "$WORKDIR/exp.err" || fail "expired class"
 pass "COMMAND_AFTER_EXPIRY"
+
+# The static re-enrollment hint belongs only to the generic INVALID client
+# branch. The Server intentionally maps expired/used/bound causes to INVALID.
+python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "ticket hint branch scope"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text(encoding='utf-8')
+start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_ticket()'))
+end = text.index('    esac', start)
+case = text[start:end]
+invalid = case.split('      BOOTSTRAP_TICKET_INVALID)', 1)[1]
+assert 'unset managed-host' in invalid, case
+for other in ('BOOTSTRAP_TICKET_EXPIRED', 'BOOTSTRAP_TICKET_USED', 'BOOTSTRAP_TICKET_BOUND'):
+    branch = case.split('      ' + other + ')', 1)[1].split('      ', 1)[0]
+    assert 'unset managed-host' not in branch, (other, branch)
+PY
+pass "INVALID_TICKET_HINT_BRANCH_SCOPE"
 
 # Redeem uses verified HTTPS: source review.
 python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "redeem https source"
