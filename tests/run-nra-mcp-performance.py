@@ -2,14 +2,16 @@
 """Bounded native MCP HTTP load against a disposable, read-only AI Access fixture.
 
 No installed daemon, real host credentials, external endpoints or auth stubs.
-Measures the actual Rust listener and its Python control adapter, not managed
-Agent execution, public TLS, OAuth registration or production capacity.
+Measures the actual Rust listener and its Python control adapter. Managed mode
+uses two isolated signed Agent workers and a disposable management listener.
+No public TLS, OAuth registration or production capacity qualification.
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
@@ -31,6 +33,115 @@ import drlink_v24 as v24
 
 TARGET = "x86_64-unknown-linux-gnu"
 IDENTITY = "nra-mcp-perf-local"
+MANAGED_NAMES = ("nra-perf-agent-a", "nra-perf-agent-b")
+
+
+def stop_process(proc):
+    if proc.poll() is not None:
+        raise RuntimeError("fixture subprocess exited early")
+    proc.terminate()
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        raise RuntimeError("fixture subprocess shutdown timeout")
+    if proc.returncode:
+        raise RuntimeError("fixture subprocess shutdown failed")
+
+
+def start_signed_fixtures(root, plane):
+    # These identities exist only inside this temporary fixture; signing and
+    # response MAC verification use the actual Agent and management code.
+    import frp_mgmt_auth as auth
+    registry = []
+    roots = []
+    for i, name in enumerate(MANAGED_NAMES):
+        agent_root = root / name
+        state = agent_root / "etc/frp"
+        state.mkdir(parents=True)
+        machine = ("%032x" % (i + 1))
+        key = state / "client-identity.key"
+        pub = state / "client-identity.pub"
+        auth.generate_keypair(key, pub)
+        key.chmod(0o600)
+        mac = auth.new_mac_key()
+        macfile = state / "client-identity.mac"
+        macfile.write_text(mac)
+        macfile.chmod(0o600)
+        (state / "client-state.json").write_text(json.dumps(
+            {"machine_id":machine,"hostname":name,"label":name}))
+        plane.upsert_client(machine, label=name, hostname=name)
+        work = agent_root / "workspace"
+        work.mkdir()
+        v24.set_ai_access_rule(plane, "perf-managed-"+str(i), mode="whitelist",
+                              source=IDENTITY, destination=name,
+                              permission="perf-read-only", paths=[str(work)+"/**"],
+                              enabled=True, oneshot=True)
+        registry.append([machine, pub.read_text(), mac, name])
+        roots.append(agent_root)
+    record = root / "fixture-enrollment.json"
+    record.write_text(json.dumps(registry))
+    record.chmod(0o600)
+    return roots, record
+
+
+def launch_signed_fixtures(root, roots, record, env, stack):
+    # Separate processes allow MCP, management and Agent CPU accounting.
+    management_code = '''
+import json, signal, sys, threading
+from pathlib import Path
+from drlink_control_plane import ControlPlane
+import drlink_mgmt_sync as mgmt
+root, record = map(Path, sys.argv[1:])
+stop = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stop.set())
+plane = ControlPlane(str(root))
+verifier = mgmt.InMemoryMgmtVerifier()
+for machine, pub, mac, name in json.loads(record.read_text()):
+    verifier.enroll(machine, pub, mac_key=mac, hostname=name)
+server, url, thread = mgmt.start_mgmt_server(plane, verifier=verifier)
+try:
+    (root / "management-ready").write_text(url)
+    stop.wait()
+finally:
+    mgmt.stop_mgmt_server(server)
+    thread.join(timeout=5)
+    plane.close()
+'''
+    agent_code = '''
+import signal, sys, threading
+from drlink_ai_agent import AgentLoop
+stop = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stop.set())
+AgentLoop(agent_root=sys.argv[1], stop_event=stop, wait_ms=1000).run()
+'''
+    child_env = dict(env, PYTHONPATH=str(ROOT / "lib"),
+                     NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+    def launch(name, code, args):
+        log = stack.enter_context((root / (name+".log")).open("wb"))
+        proc = subprocess.Popen([sys.executable,"-B","-c",code,*map(str,args)],
+                                cwd=ROOT,env=child_env,stdin=subprocess.DEVNULL,
+                                stdout=log,stderr=log)
+        stack.callback(stop_process,proc)
+        return proc
+    management = launch("management",management_code,[root,record])
+    ready = root / "management-ready"
+    for _ in range(100):
+        if management.poll() is not None:
+            raise RuntimeError("fixture management startup failed")
+        if ready.exists() and ready.read_text().startswith("http://127.0.0.1:"):
+            break
+        time.sleep(.05)
+    else:
+        raise RuntimeError("fixture management readiness timeout")
+    url = ready.read_text()
+    agents = []
+    for name, agent_root in zip(MANAGED_NAMES,roots):
+        (agent_root/"etc/frp/server-endpoint.json").write_text(json.dumps({"mgmt_url":url}))
+        agents.append(launch(name,agent_code,[agent_root]))
+    return {"management":management, **dict(zip(MANAGED_NAMES,agents))}
+
 
 
 def percentile(values, p):
@@ -110,7 +221,11 @@ def run(output, operation, report):
                                 for p in (binary, library)},
               "scope": "isolated native MCP server:self HTTP read-only policy fixture",
               "release_qualified": False, "real_user_e2e": "NOT_RUN", "waves": []})
-    with tempfile.TemporaryDirectory(prefix="drlink-nra-mcp-") as tmp:
+    managed = operation == "managed_read_file"
+    if managed:
+        report["scope"] = "native MCP plus signed management Agent dispatch, same-host isolated fixture"
+        report["management_verifier"] = "test-only enrolled identity store; actual signature, nonce and response MAC"
+    with tempfile.TemporaryDirectory(prefix="drlink-nra-mcp-") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
         allowed = root / "allowed"
         allowed.mkdir()
@@ -134,6 +249,14 @@ def run(output, operation, report):
                                   destination="server:self", permission="perf-read-only",
                                   paths=[str(allowed)+"/**"], enabled=True, oneshot=True)
             token = plane.rotate_ai_credential(IDENTITY)["token"]
+            if managed:
+                agent_roots, enrollment = start_signed_fixtures(root,plane)
+                paths = []
+                for i in range(30):
+                    data = hashlib.sha256(f"managed-fixture-{i}".encode()).digest()*2048
+                    path = agent_roots[i%2]/"workspace"/f"payload-{i}.bin"
+                    path.write_bytes(data)
+                    paths.append((path,base64.b64encode(data).decode()))
         finally:
             plane.close()
         with socket.socket() as probe:
@@ -180,6 +303,7 @@ def run(output, operation, report):
             if message.get("id") != i or "result" not in message:
                 raise RuntimeError("MCP correlation or result contract failure")
             return status, message["result"], latency
+        extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack) if managed else {}
         proc = None
         try:
             with (root/"listener.log").open("wb") as log:
@@ -205,6 +329,15 @@ def run(output, operation, report):
                 status, result, _ = call(2,"server_read_file",{"path":str(denied)})
                 if status != 200 or not result.get("isError"):
                     raise RuntimeError("out-of-scope file was not denied")
+                if managed:
+                    # Wrong enrolled endpoint must deny without dispatching.
+                    code, result, _ = call(3,"read_file",{"endpoint":MANAGED_NAMES[1],"path":str(paths[0][0])})
+                    if code != 200 or not result.get("isError"):
+                        raise RuntimeError("managed endpoint path isolation failed")
+                def measure():
+                    if any(p.poll() is not None for p in extra.values()):
+                        raise RuntimeError("signed fixture process exited")
+                    return sample(proc.pid,database)
                 for repeat in (1,2):
                     for count in (1,10,30):
                         barrier = threading.Barrier(count+1)
@@ -214,7 +347,7 @@ def run(output, operation, report):
                         def collect():
                             try:
                                 while not stop.is_set():
-                                    samples.append(sample(proc.pid, database))
+                                    samples.append(measure())
                                     stop.wait(.02)
                             except Exception as exc:
                                 sample_errors.append(type(exc).__name__)
@@ -222,14 +355,21 @@ def run(output, operation, report):
                             barrier.wait(timeout=10)
                             path, expected = paths[i]
                             args = {"path":str(path)} if operation == "server_read_file" else {}
-                            code, result, latency = call(repeat*1000+count*40+i, operation, args)
+                            name = operation
+                            if managed:
+                                name = "read_file"
+                                args = {"endpoint":MANAGED_NAMES[i%2],"path":str(path)}
+                            code, result, latency = call(repeat*1000+count*40+i, name, args)
                             payload = result.get("structuredContent",{})
-                            valid = (payload.get("content_b64") == expected if operation == "server_read_file"
+                            valid = (payload.get("content_b64") == expected if operation in ("server_read_file","managed_read_file")
                                      else payload.get("target") == "server:self")
                             if code != 200 or result.get("isError") or not valid:
-                                raise RuntimeError(f"allowed payload failed: HTTP {code}")
-                            return latency
-                        before = sample(proc.pid, database)
+                                # Only disposable fixture responses, never real host content.
+                                detail = str((result.get("content") or [{}])[0].get("text",""))[:300] if result.get("isError") else "unexpected payload"
+                                return {"latency":latency,"http":code,"failure":detail,"index":i}
+                            return {"latency":latency,"http":code,"failure":None,"index":i}
+                        before = measure()
+                        extra_before = {k:sample(p.pid,database) for k,p in extra.items()}
                         watcher = threading.Thread(target=collect)
                         watcher.start()
                         try:
@@ -237,16 +377,28 @@ def run(output, operation, report):
                                 futures = [pool.submit(one,i) for i in range(count)]
                                 start = time.monotonic()
                                 barrier.wait(timeout=10)
-                                values = [f.result(timeout=25) for f in futures]
+                                outcomes = [f.result(timeout=25) for f in futures]
+                                values = [v["latency"] for v in outcomes if v["failure"] is None]
                                 elapsed = time.monotonic()-start
                         finally:
                             stop.set()
                             watcher.join(timeout=5)
-                        after = sample(proc.pid, database)
+                        after = measure()
+                        extra_after = {k:sample(p.pid,database) for k,p in extra.items()}
                         if watcher.is_alive() or sample_errors or not samples or before["processes"] < 2 or after["processes"] < 2:
                             raise RuntimeError("incomplete process-tree resource measurement")
+                        failures = [v for v in outcomes if v["failure"] is not None]
+                        if failures:
+                            report["failed_wave"] = {"repeat":repeat,"concurrency":count,"success":len(values),"failures":failures}
+                            import sqlite3
+                            with contextlib.closing(sqlite3.connect("file:"+database+"?mode=ro",uri=True)) as db:
+                                report["job_states_on_failure"] = db.execute("SELECT client_id,status,output_state,count(*) FROM ai_jobs GROUP BY client_id,status,output_state").fetchall()
+                                report["audit_states_on_failure"] = db.execute("SELECT capability,result,count(*) FROM ai_activity GROUP BY capability,result").fetchall()
+                            report["fixture_log_tails"] = {f.name:f.read_text(errors="replace")[-4000:] for f in root.glob("*.log")}
+                            print(json.dumps(report["failed_wave"]),flush=True)
+                            raise RuntimeError("managed fixture wave failed")
                         row = {"operation":operation,"repeat":repeat,"concurrency":count,"success":len(values),
-                               "payload_bytes":len(values)*65536 if operation == "server_read_file" else None,
+                               "payload_bytes":len(values)*65536 if operation in ("server_read_file","managed_read_file") else None,
                                "p50_ms":percentile(values,.5),"p95_ms":percentile(values,.95),
                                "p99_ms":percentile(values,.99),"wall_s":round(elapsed,4),
                                "calls_per_second":round(count/elapsed,2),
@@ -255,6 +407,10 @@ def run(output, operation, report):
                                "peak_sample":{k:max(s[k] for s in [before,after,*samples])
                                               for k in ("pss_kib","threads","fds","processes","sqlite_fds")},
                                "resource_samples":len(samples)}
+                        if managed:
+                            row["signed_workers"] = {
+                                k:{"cpu_s":round(extra_after[k]["cpu_seconds"]-b["cpu_seconds"],4),
+                                   "before":b,"after":extra_after[k]} for k,b in extra_before.items()}
                         report["waves"].append(row)
                         print(json.dumps(row,sort_keys=True),flush=True)
                 plane = ControlPlane(str(root))
@@ -266,6 +422,21 @@ def run(output, operation, report):
                                 ("server_read_file","DENY"): 1}
                     if operation == "server_read_file":
                         expected[("server_read_file","ALLOW")] = 82
+                    if managed:
+                        expected.update({("read_file","DISPATCHING"):82,("read_file","ALLOW"):82,("read_file","DENY"):1})
+                        jobs = plane.conn.execute(
+                            "SELECT status,output_state,client_id,queue_ms,run_ms,total_ms FROM ai_jobs"
+                        ).fetchall()
+                        if len(jobs)!=82 or any(j["status"]!="done" or j["output_state"]!="consumed" for j in jobs):
+                            raise RuntimeError("managed job durable completion mismatch")
+                        counts = {client:sum(j["client_id"]==client for j in jobs) for client in
+                                  ("%032x"%1,"%032x"%2)}
+                        if sorted(counts.values()) != [40,42]:
+                            raise RuntimeError("managed endpoint job count mismatch")
+                        report["managed_job_counts"] = counts
+                        report["managed_job_ms"] = {k:{"p50":percentile([j[k] for j in jobs],.5),
+                                                       "p95":percentile([j[k] for j in jobs],.95)}
+                                                    for k in ("queue_ms","run_ms","total_ms")}
                     if actual != expected:
                         raise RuntimeError("AI activity receipt count mismatch")
                     plane.set_ai_principal(IDENTITY,enabled=False)
@@ -293,7 +464,7 @@ def run(output, operation, report):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--operation", choices=("get_server", "server_read_file"), default="server_read_file")
+    parser.add_argument("--operation", choices=("get_server", "server_read_file", "managed_read_file"), default="server_read_file")
     args = parser.parse_args()
     # Exclusive output preserves previous evidence and partial failed results.
     with args.output.open("x") as output:

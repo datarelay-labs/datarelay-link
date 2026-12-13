@@ -344,3 +344,36 @@ not the existing managed-Agent p95 target or full production qualification.
 Next compare actual native MCP managed-agent dispatch and Egress mixed load;
 actual policy-valid reachable origins and real hosts remain required for
 full-path and long-soak acceptance.
+
+
+### Signed managed Agent dispatch fixture
+
+The same performance harness now supports `--operation managed_read_file`.
+It launches two disposable nonroot AgentLoop processes and a separate
+management listener against the same isolated Control DB as the actual
+packaged Rust MCP listener. The test enrollment store is in-memory, while
+signed requests, nonces, response MACs, claim/completion, path authorization,
+result-spool consumption and audit are real product paths. No installed
+host or external management listener is used. The test-only five-second
+wait cap is unchanged; this is not production timing qualification.
+
+Initial runs reproduced managed call timeouts (one diagnostic wave 7/10,
+49/52 total dispatched completed). Separate SQLite connections still shared
+ControlPlane batch mode/results and deferred SNI state; a deterministic
+interleaving regression proved that one request inherited another request's
+batch mode. Request-scoped transaction state now follows the borrowed
+connection, preserving primary/nested semantics, rollback and committed SNI
+refresh retry. No authorization or timeout changes were made.
+
+The corrected fixture completed 82/82 reads with exact payloads and 82/82
+job results durably consumed (42/40 split), paired intent and completion
+activity, one cross-endpoint denial, and HTTP 401 after principal disable.
+For 30 simultaneous calls across two Agent processes, p95 was 2217/2434 ms,
+throughput 13.08/11.77 calls/s, MCP process-tree CPU 1.14/1.02 s and signed
+management+Agent CPU 2.58/2.78 s per wave. Persisted job queue/run/total p95
+was 632/267/758 ms over all 82 calls. This is a same-host, two-Agent fixture;
+not the 30-host distributed or 100-Agent mixed-load gate. It does not meet
+the historical 500/550 ms latency target, and no 600 ms relaxation is adopted.
+The test evidence is retained under nra-canonical-performance.A7ZG2K on the
+development host; the harness SHA256 is
+c1ab6e49b9a855ba9b05cbd2bf9735aa7bb7038f5135f2bd0e21a912fb748058.
