@@ -13,6 +13,7 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import pwd
@@ -254,7 +255,22 @@ def sample(pid, database):
     return total
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False):
+def host_pressure():
+    """Host-wide diagnostic counters, not attribution to this fixture."""
+    result = {}
+    for resource in ("cpu", "io", "memory"):
+        path = Path("/proc/pressure") / resource
+        if not path.is_file():
+            continue
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            total = next((x for x in fields[1:] if x.startswith("total=")), None)
+            if total:
+                result[resource+"_"+fields[0]] = int(total.split("=",1)[1])
+    return result
+
+
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -267,6 +283,10 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
               "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()),
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "operation": operation,
+              "profile_enabled": profile,
+              "http_driver": "legacy_urllib" if legacy_http_driver else "direct_http_connection",
+              "sampling_mode": "endpoints_only" if endpoint_samples else "periodic_20ms",
+              "host_logical_cpus": os.cpu_count(),
               "assets_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in (binary, library)},
               "scope": "isolated native MCP server:self HTTP read-only policy fixture",
@@ -346,14 +366,27 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                 Path(env["DRLINK_MCP_CONTROL_PROGRAM"]).read_bytes()).hexdigest()
         base = f"http://127.0.0.1:{port}"
         def request(path, data=None, headers=None):
-            req = urllib.request.Request(base+path, data=data, headers=headers or {})
-            # Local loopback only, never route through an ambient HTTP proxy.
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            # Historical comparison only. Building an opener per call also
+            # constructs an unused HTTPSHandler and loads system trust roots.
+            if legacy_http_driver:
+                req = urllib.request.Request(base+path, data=data, headers=headers or {})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    with opener.open(req, timeout=15) as response:
+                        return response.status, response.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.read()
+            # The fixture is strictly loopback HTTP, never public TLS. Preserve
+            # a fresh connection per call, request body, bearer and timeout.
+            # Do not follow redirects or inherit environment proxies.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             try:
-                with opener.open(req, timeout=15) as response:
+                conn.request("POST" if data is not None else "GET", path, body=data,
+                             headers={**(headers or {}), "Connection": "close"})
+                with conn.getresponse() as response:
                     return response.status, response.read()
-            except urllib.error.HTTPError as exc:
-                return exc.code, exc.read()
+            finally:
+                conn.close()
         def call(i, name, arguments):
             protocol = "2026-07-28"
             body = {"jsonrpc":"2.0","id":i,"method":"tools/call",
@@ -440,8 +473,12 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                             return {"latency":latency,"http":code,"failure":None,"index":i}
                         before = measure()
                         extra_before = {k:sample(p.pid,database) for k,p in extra.items()}
-                        watcher = threading.Thread(target=collect)
-                        watcher.start()
+                        watcher = None
+                        if not endpoint_samples:
+                            watcher = threading.Thread(target=collect)
+                            watcher.start()
+                        pressure_before = host_pressure()
+                        driver_cpu_before = time.process_time()
                         try:
                             with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
                                 futures = [pool.submit(one,i) for i in range(count)]
@@ -451,11 +488,15 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                                 values = [v["latency"] for v in outcomes if v["failure"] is None]
                                 elapsed = time.monotonic()-start
                         finally:
+                            driver_cpu = time.process_time()-driver_cpu_before
+                            pressure_after = host_pressure()
                             stop.set()
-                            watcher.join(timeout=5)
+                            if watcher is not None:
+                                watcher.join(timeout=5)
                         after = measure()
                         extra_after = {k:sample(p.pid,database) for k,p in extra.items()}
-                        if watcher.is_alive() or sample_errors or not samples or before["processes"] < 2 or after["processes"] < 2:
+                        if ((watcher is not None and (watcher.is_alive() or not samples))
+                                or sample_errors or before["processes"] < 2 or after["processes"] < 2):
                             raise RuntimeError("incomplete process-tree resource measurement")
                         failures = [v for v in outcomes if v["failure"] is not None]
                         if failures:
@@ -473,9 +514,14 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                                "p99_ms":percentile(values,.99),"wall_s":round(elapsed,4),
                                "calls_per_second":round(count/elapsed,2),
                                "service_cpu_s":round(after["cpu_seconds"]-before["cpu_seconds"],4),
+                               "driver_cpu_s":round(driver_cpu,4),
+                               "host_pressure_delta_us":{k:pressure_after[k]-v for k,v in pressure_before.items()
+                                                         if k in pressure_after},
+                               "sampling_mode":"endpoints_only" if endpoint_samples else "periodic_20ms",
                                "before":before,"after":after,
-                               "peak_sample":{k:max(s[k] for s in [before,after,*samples])
-                                              for k in ("pss_kib","threads","fds","processes","sqlite_fds")},
+                               "peak_sample":None if endpoint_samples else {
+                                   k:max(s[k] for s in [before,after,*samples])
+                                   for k in ("pss_kib","threads","fds","processes","sqlite_fds")},
                                "resource_samples":len(samples)}
                         if managed:
                             row["signed_workers"] = {
@@ -554,6 +600,10 @@ if __name__ == "__main__":
     parser.add_argument("--agent-groups",type=int,default=None)
     parser.add_argument("--claim-hold-ms",type=int,choices=(1000,25000),default=1000)
     parser.add_argument("--profile",action="store_true",help="fixture-only control stage timings")
+    parser.add_argument("--endpoint-samples",action="store_true",
+                        help="no periodic /proc sampler during measured waves; no peak claim")
+    parser.add_argument("--legacy-http-driver",action="store_true",
+                        help="historical urllib opener construction for comparison only")
     args = parser.parse_args()
     groups = args.agent_groups or min(8,args.agents)
     if not 1 <= groups <= min(8,args.agents):
@@ -564,7 +614,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__

@@ -541,3 +541,48 @@ per-function CPU/contention investigation; no cross-request authorization
 cache, weakened references or changed thresholds. Evidence in
 nra-canonical-performance.A7ZG2K: mcp-policy-profile-baseline.json and
 mcp-policy-profile-sql-reduced.json, including exact source hashes.
+
+
+### Corrected load driver and low-interference timing baseline
+
+The old HTTP fixture created a urllib opener per request. Python 3.12
+constructs a default HTTPSHandler and loads system CA roots even for these
+plain loopback HTTP calls. This is driver work, not MCP server work.
+The corrected fixture defaults to a fresh direct HTTPConnection per call
+with the same request bytes, bearer, correlation/content checks and timeout;
+no redirects, ambient proxy or public TLS change. The legacy driver remains
+an explicit historical comparison option. `--endpoint-samples` removes
+periodic procfs scans from timed waves and reports no peak resource values;
+endpoint resource snapshots, driver CPU and host-wide PSI deltas remain.
+
+All five sequential 30-Agent, 82-read fixtures passed exact data, durable
+job consumption, access denial, audit and shutdown (nine group/listener
+receipts each). No deliberate overlapping test; shared host had unrelated
+work, so these are diagnostic rather than reserved-host qualification.
+
+| Driver/sampling | 30-call p95 (ms, two waves) | Driver CPU (s, two waves) | MCP tree CPU (s, two waves) |
+|---|---|---|---|
+| urllib, periodic | 3105/2952 | 12.364/10.288 | 1.89/1.69 |
+| urllib, endpoints | 2369/2642 | 9.544/8.744 | 1.43/1.61 |
+| direct HTTP, endpoints | 2362/1824 | 0.128/0.122 | 2.75/2.34 |
+| same harness urllib confirmation, endpoints | 2993/2562 | 13.187/12.459 | 1.57/1.08 |
+| direct HTTP, endpoints, stage profiler | 2154/1978 | 0.114/0.099 | 2.30/2.47 |
+
+The direct driver eliminates most measurement-side CPU; it does not claim
+product CPU improvement. Host CPU pressure was lower in direct unprofiled
+waves (0.365/0.305s of host-wide some stall vs legacy confirmation
+1.505/1.337s). Pressure is host-wide, not per-service attribution. Current
+corrected stage profile still shows authorization wall/thread CPU medians
+439.44/38.72 ms, evaluator 374.21/32.74 ms, tool authentication lock wait
+80.80/0.11 ms, dispatch lock wait 52.08/0.09 ms, enqueue 10.39/1.62 ms,
+await result 210.45/5.11 ms. Nested spans overlap; wall minus thread CPU
+is not an isolated GIL or SQLite wait measurement. Prior profile records
+remain historical observations, not the new matched baseline. The 500ms
+standalone target remains unmet. Next isolate bounded authorization-stage
+scheduling in the corrected fixture (no held-result slot coupling), then
+adopt only evidence-backed safe improvements; retain all fresh policy and
+audit gates. No product transport or authorization change in this batch.
+Evidence directory nra-canonical-performance.A7ZG2K: mcp-unprofiled-periodic,
+mcp-unprofiled-endpoints, mcp-direct-endpoints, mcp-legacy-endpoints-confirm,
+mcp-direct-profile (JSON). Corrected harness sha256
+57dd2a5d71d7e6f9b6aae0fa6f3761bb32dc3a7cd9cc1de77a815909ab921806.
