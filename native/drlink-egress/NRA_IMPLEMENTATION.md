@@ -467,3 +467,39 @@ lock dependency is removed; continued profiling under an otherwise idle host
 and optimization of remaining latency and Egress CPU are required. Evidence:
 `mcp-profile-30.json` and `mcp-profile-cache-lock.json` in the existing
 nra-canonical-performance.A7ZG2K dev-drlink evidence directory.
+
+
+### Direct bridge lock profiling and redundant activity writes
+
+The fixture profiler now times actual bridge lock acquisition by stage and
+records exact source hashes. Three sequential same-host 30-Agent profiles
+(each 82/82 signed reads, durable receipts and all nine fixture process exits
+zero) characterize two changes. No other regression suite was deliberately
+run during the measured waves; host load is not an exclusive reservation.
+
+| Metric (wall ms) | Baseline | Request-owned enqueue experiment | Retained same-second activity coalescing |
+|---|---:|---:|---:|
+| Initial authentication lock wait median/p95 | 18.70/210.87 | 42.85/378.35 | 10.49/144.73 |
+| Tool authentication lock wait median/p95 | 47.65/303.13 | 73.48/448.00 | 21.18/205.54 |
+| Dispatch lock wait median/p95 | 127.70/555.75 | absent | 56.98/339.22 |
+| Tool last_seen record median/p95 | 1.55/21.22 | 1.99/37.93 | 0.05/0.08 |
+| Dispatch endpoint median | 404.95 | 254.81 | 314.87 |
+| Authorization median | 59.95 | 95.16 | 109.16 |
+| HTTP p95, 30 concurrent (two waves) | 2977/2350 | 3070/2857 | 2867/2696 |
+
+Removing the enqueue lock only on request-owned connections passed focused
+regressions but increased contention elsewhere and worsened both paired
+HTTP observations. The experimental product and test edits were restored;
+no such lock removal ships. The retained change skips an identical
+second-resolution last_seen write using the freshly authenticated row; the
+conditional SQL also avoids repeating an already identical value. Every
+authentication still validates current credential state, resource, and
+revocation, with unchanged authorization, job and audit rules. Regression
+proves one write per distinct observed second, no write for invalid or
+now-disabled identity. This removes deterministic redundant work; the two
+HTTP wave results do not establish an end-to-end speedup. The 500 ms target
+and 550 ms mixed ceiling remain unmet/unqualified. Next profile the current
+policy evaluator and DB contention in representative conditions before
+further changes. Evidence in nra-canonical-performance.A7ZG2K on dev-drlink:
+`mcp-lock-profile-baseline.json`, `mcp-lock-profile-owned-enqueue.json`,
+`mcp-lock-profile-touch-coalesce.json` (exact wrapper/source hashes inside).

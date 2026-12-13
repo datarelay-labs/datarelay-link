@@ -337,6 +337,11 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                    PYTHONDONTWRITEBYTECODE="1")
         if profile:
             env["DRLINK_MCP_CONTROL_PROGRAM"] = str(ROOT/"tests/nra-mcp-profile-adapter.py")
+            report["profile_sources_sha256"] = {
+                name: hashlib.sha256((ROOT / "lib" / name).read_bytes()).hexdigest()
+                for name in ("drlink_mcp_bridge.py", "drlink_mcp_control.py",
+                             "drlink_control_plane.py", "drlink_v24.py", "drlink_control_db.py")
+            }
             report["profile_wrapper_sha256"] = hashlib.sha256(
                 Path(env["DRLINK_MCP_CONTROL_PROGRAM"]).read_bytes()).hexdigest()
         base = f"http://127.0.0.1:{port}"

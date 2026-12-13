@@ -18,6 +18,32 @@ local = threading.local()
 write_lock = threading.Lock()
 
 
+def record(name, wall_ns, cpu_ns):
+    row = local.spans.setdefault(name, {"count": 0, "wall_ns": 0, "cpu_ns": 0})
+    row["count"] += 1
+    row["wall_ns"] += wall_ns
+    row["cpu_ns"] += cpu_ns
+
+
+class ObservedLock:
+    """Measure the real lock without changing its admission or release."""
+    def __init__(self, lock):
+        self.lock = lock
+
+    def __enter__(self):
+        active = hasattr(local, "spans")
+        start = time.perf_counter_ns()
+        cpu = time.thread_time_ns()
+        result = self.lock.__enter__()
+        if active:
+            record("bridge_lock_wait_" + getattr(local, "stage", "other"),
+                   time.perf_counter_ns() - start, time.thread_time_ns() - cpu)
+        return result
+
+    def __exit__(self, *args):
+        return self.lock.__exit__(*args)
+
+
 def observe(owner, name):
     original = getattr(owner, name)
 
@@ -27,13 +53,13 @@ def observe(owner, name):
             return original(*args, **kwargs)
         start = time.perf_counter_ns()
         cpu = time.thread_time_ns()
+        previous = getattr(local, "stage", "other")
+        local.stage = name
         try:
             return original(*args, **kwargs)
         finally:
-            row = local.spans.setdefault(name, {"count":0,"wall_ns":0,"cpu_ns":0})
-            row["count"] += 1
-            row["wall_ns"] += time.perf_counter_ns()-start
-            row["cpu_ns"] += time.thread_time_ns()-cpu
+            record(name, time.perf_counter_ns()-start, time.thread_time_ns()-cpu)
+            local.stage = previous
 
     setattr(owner, name, measured)
 
@@ -56,6 +82,14 @@ def main():
         ):
             for name in names:
                 observe(owner,name)
+        init = MCPBridge.__init__
+
+        @functools.wraps(init)
+        def observed_init(bridge, *args, **kwargs):
+            init(bridge, *args, **kwargs)
+            bridge._lock = ObservedLock(bridge._lock)
+
+        MCPBridge.__init__ = observed_init
         original = adapter._dispatch
 
         def dispatch(bridge, request):
