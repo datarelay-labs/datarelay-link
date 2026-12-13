@@ -23,20 +23,20 @@ printf '{"services":{"ssh":{"enabled":true}}}\n' >"$STATE"
 STATE_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$STATE")"
 OTHER_SHA="$(printf '%064d' 7)"
 
-# write_journal <phase> <server_mutation> <candidate_sha> <new_format:0|1>
+# write_journal <phase> <server_mutation> <candidate_sha> <new_format:0|1> [prior_sha]
 write_journal() {
   rm -f "$PENDING"
-  python3 - "$PENDING" "$1" "$2" "$3" "$4" <<'PY'
+  python3 - "$PENDING" "$1" "$2" "$3" "$4" "${5:-$(printf '%064d' 0)}" <<'PY'
 import json, sys
 from pathlib import Path
-path, phase, outcome, candidate, new_format = sys.argv[1:6]
+path, phase, outcome, candidate, new_format, prior = sys.argv[1:7]
 marker = {
     'schema_version': 1,
     'operation_id': 'deadbeefdeadbeef',
     'phase': phase,
     'server_mutation': outcome,
     'service_ids': ['ssh'],
-    'prior_state_sha256': '0' * 64,
+    'prior_state_sha256': prior,
     'candidate_state_sha256': candidate,
 }
 if new_format == '1':
@@ -114,6 +114,25 @@ chmod 666 "$PENDING"
 run_recover
 [[ "$RECOVER_RC" != 0 && -e "$PENDING" ]] || fail "unsafe journal was handled: rc=$RECOVER_RC"
 pass "UNSAFE_JOURNAL_PRESERVED"
+
+# A candidate identical to the prior state proves nothing about the earlier
+# steps (the state file is written last), so that journal is preserved.
+write_journal local_commit ok "$STATE_SHA" 0 "$STATE_SHA"
+run_recover
+[[ "$RECOVER_RC" == 0 ]] || fail "no-state-change journal: rc=$RECOVER_RC"
+[[ "$RECOVER_OUT" == "PENDING_JOURNAL_PRESERVED=no_state_change" ]] || fail "no-state-change journal: out=$RECOVER_OUT"
+[[ -e "$PENDING" ]] || fail "no-state-change journal must stay preserved"
+pass "NO_STATE_CHANGE_JOURNAL_PRESERVED"
+
+# An unsafe journal must not stop an upgrade from installing the new release.
+python3 - "$ROOT" <<'PYUP'
+import re, sys
+text = open(sys.argv[1] + "/lib/frp-client-common.sh", encoding="utf-8").read()
+m = re.search(r'legacy_journal_status="\$\(frp_pending_recover_legacy\)"([^\n]*)\n', text)
+assert m, "upgrade recovery call missing"
+assert "return 1" not in m.group(1), "upgrade must not abort on an unsafe journal"
+PYUP
+pass "UPGRADE_NOT_BLOCKED_BY_UNSAFE_JOURNAL"
 
 # 6. No journal is a no-op.
 rm -f "$PENDING"

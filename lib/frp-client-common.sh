@@ -4697,6 +4697,11 @@ try:
     if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{64}", candidate):
         print("PRESERVE:candidate_digest_unverifiable")
         raise SystemExit(0)
+    if marker.get("prior_state_sha256") == candidate:
+        # The state file is written last. When the candidate equals the prior
+        # state, a matching digest proves nothing about the earlier steps.
+        print("PRESERVE:no_state_change")
+        raise SystemExit(0)
     state = Path(sys.argv[2])
     if not state.is_file():
         print("PRESERVE:local_state_missing")
@@ -7342,7 +7347,9 @@ frp_client_apply_upgrade() {
   if [[ "$check_only" != 1 ]]; then
     # A journal from the release being replaced cannot be resumed by the new
     # one; clear it only when local evidence proves it complete.
-    legacy_journal_status="$(frp_pending_recover_legacy)" || return 1
+    # An unsafe or unsupported journal keeps blocking Apply, but it never
+    # blocked an upgrade and must not now: the new release has to be installable.
+    legacy_journal_status="$(frp_pending_recover_legacy)" || legacy_journal_status="PENDING_JOURNAL_PRESERVED=unsafe_or_unsupported"
     [[ "$legacy_journal_status" == PENDING_JOURNAL_NONE ]] || echo "$legacy_journal_status" >&2
     frp_txn_adopt_legacy_marker client || return 1
   fi
