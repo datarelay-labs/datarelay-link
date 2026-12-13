@@ -300,3 +300,47 @@ The existing macOS build script and provenance are unchanged. The earlier
 Linux shell builders do not create qualifying Linux records under this policy.
 A matching ABI baseline is necessary, not sufficient: actual Rocky Linux 8
 and native ARM runtime and install/upgrade/rollback acceptance are separate.
+
+
+## Native MCP performance fixture (2026-12-14 KST)
+
+Run on nonroot native x86_64 Linux, using the canonical packaged Rust MCP
+listener and runtime library, a fresh disposable Control Plane database and
+read-only AI Access fixture. No installed service, real account permission,
+public TLS, managed-host dispatch or Egress destination change:
+
+```sh
+python3 tests/run-nra-mcp-performance.py --operation get_server --output /tmp/nra-mcp-info.json
+python3 tests/run-nra-mcp-performance.py --operation server_read_file --output /tmp/nra-mcp-read.json
+```
+
+Each operation runs two waves each of 1, 10 and 30 simultaneous requests
+(82 measured calls), verifies exact reply ID/content, durable AI activity
+counts, one out-of-scope read denial and disabled principal rejection. Each
+fixture stays below the unchanged per-source 120 POST/minute limit. Resource
+samples include the listener and its descendants, excluding the HTTP driver.
+CPU is sampled at wave endpoints including reaped children; peak PSS/FDs and
+processes are sampled, not continuous high-water marks.
+
+On dev-drlink, canonical assets from `2ba67518` (same bytes at `7bb1d64a`),
+30-call waves measured:
+
+| Operation | p95 ms (two runs) | service CPU s per wave | idle FDs after wave | SQLite FDs | peak sampled processes |
+|---|---|---|---|---|---|
+| get_server | 1619, 1337 | 0.73, 0.44 | 51, 51 | 37, 37 | 2, 2 |
+| server_read_file (64 KiB) | 2759, 2598 | 13.31, 12.50 | 77, 77 | 63, 63 | 23, 18 |
+
+Both operations completed 82/82, exact audit counts and HTTP 401 after
+principal disable. The additional idle descriptors in these short runs are
+SQLite descriptors; the non-SQLite count remains 14. They plateaued in the
+second wave, not proof of long-duration leak freedom. The file operation
+launches one account-bound Python child per request; get_server does not.
+The current Rust HTTP path also invokes serialized bearer authentication twice
+for a valid tool call, each touching last_seen. These are code-observed
+performance candidates, not isolated causal latency measurements. Do not
+remove account isolation, authorization or audit, or relax rate limits to
+improve benchmark numbers. Evidence is short loopback fixture performance,
+not the existing managed-Agent p95 target or full production qualification.
+Next compare actual native MCP managed-agent dispatch and Egress mixed load;
+actual policy-valid reachable origins and real hosts remain required for
+full-path and long-soak acceptance.
