@@ -242,7 +242,7 @@ run_case
             root=Path(temp)/'cli'; root.mkdir(mode=0o700)
             cli.initialize(root,text,'a'*40,host_inventory=data)
             rows=cli.read_ledger(root); self.assertEqual(len(rows),116)
-            self.assertEqual(sum(r['RESULT']=='NOT_RUN' for r in rows),100)
+            self.assertEqual(sum(r['RESULT']=='NOT_RUN' for r in rows),102)
             c=next(r for r in rows if r['SCENARIO_ID']=='C-001')
             self.assertEqual(set(c['TARGET_HOSTS'].split(';')),set(inventory.targets(data,'C').split(';')))
             path=root/'ledger/host-inventory.json'; meta=json.loads((root/'ledger/contract-source.json').read_text())

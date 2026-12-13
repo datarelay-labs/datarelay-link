@@ -38,9 +38,11 @@ class Grammar(unittest.TestCase):
             self.assertEqual(result.get("status"), "role", result)
             self.assertEqual(result.get("need"), "client", result)
 
-    def test_dual_role_host_can_set_its_own_proxy(self):
+    def test_combined_role_host_is_refused(self):
+        # A host supports one installed role; combined role state is rejected
+        # before dispatch, so the Agent-only proxy command is not offered.
         result = grammar.match(["set", "proxy", PROXY_URL], "both")
-        self.assertEqual(result.get("status"), "ok", result)
+        self.assertNotEqual(result.get("status"), "ok", result)
 
     def test_missing_or_extra_arguments_are_rejected(self):
         for tokens in (["set", "proxy"],
@@ -77,12 +79,12 @@ class Catalog(unittest.TestCase):
         self.assertNotIn("://user", detail)
 
     def test_help_expose_proxy_on_agent_roles_only(self):
-        for role in ("client", "both"):
-            for verb in ("set", "show", "unset"):
-                self.assertIn("%s proxy" % verb, catalog.resource_help(verb, role) or "")
-            self.assertIn("set proxy", catalog.commands_help(role) or "")
         for verb in ("set", "show", "unset"):
-            self.assertNotIn("proxy", catalog.resource_help(verb, "server") or "")
+            self.assertIn("%s proxy" % verb, catalog.resource_help(verb, "client") or "")
+        self.assertIn("set proxy", catalog.commands_help("client") or "")
+        for role in ("server", "both"):
+            for verb in ("set", "show", "unset"):
+                self.assertNotIn("proxy", catalog.resource_help(verb, role) or "")
 
 
 class Dispatch(unittest.TestCase):

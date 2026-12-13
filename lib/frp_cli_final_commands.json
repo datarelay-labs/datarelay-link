@@ -3687,7 +3687,7 @@
     "args": [
       {
         "name": "<URL>",
-        "complete": [],
+        "complete": null,
         "required": true
       }
     ],
