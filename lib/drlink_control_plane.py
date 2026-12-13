@@ -6560,6 +6560,18 @@ class ControlPlane:
                         server_line = 'Management reachable; Agent transport unverified'
                 elif identity:
                     server_line = "Disconnected"
+                    try:
+                        import drlink_install_transport as install_transport
+                    except ImportError:
+                        install_transport = None
+                    try:
+                        if install_transport is not None:
+                            install_transport.load_customer_proxy(self.root)
+                    except install_transport.ProxyConfigError as exc:
+                        # A malformed saved proxy is an actionable cause of
+                        # the failed reachability check; the exception text is
+                        # fixed and never contains proxy credentials.
+                        server_line += " — %s" % exc
             except Exception:
                 server_line = "Unknown"
             extra.append("Server          : %s" % server_line)

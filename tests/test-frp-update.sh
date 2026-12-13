@@ -599,6 +599,79 @@ if any(p.name == "frpc" for p in Path(sys.argv[1]).rglob("*")):
 PY
 pass "missing Relay Engine repaired from Server"
 
+# Exercise the actual Server-artifact helper used by engine repair without
+# opening sockets. The adapter shim inspects the private config passed by the
+# production helper, verifies the saved customer proxy is the first hop, and
+# supplies the qualified fixture archive as if the authenticated tunnel had
+# returned it.
+for module in "$ROOT"/lib/*.py; do
+  name="$(basename "$module")"
+  [[ "$name" == "drlink_agent_proxy.py" ]] && continue
+  [[ -e "$L/usr/local/lib/drlink/$name" ]] || ln -s "$module" "$L/usr/local/lib/drlink/$name"
+done
+cat >"$WORKDIR/install-transport-adapter-shim" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "$IEAP_TEST_TRANSPORT_MODULE" ]]; then
+  shift
+  [[ "${1:-}" == "--config" ]] || exit 91
+  config="$2"
+  shift 2
+  [[ "${1:-}" == "--" ]] || exit 92
+  shift
+  [[ "${1:-}" == "curl" ]] || exit 93
+  shift
+  "$IEAP_TEST_REAL_PYTHON" - "$config" "$IEAP_TEST_PROXY_LOG" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1], encoding="utf-8"))
+proxy = config.get("customer_proxy")
+assert proxy and (proxy.get("host"), proxy.get("port")) == ("proxy.example.test", 3128)
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    stream.write("proxy.example.test:3128\n")
+PY
+  output=""
+  for ((i=1; i<=$#; i++)); do
+    if [[ "${!i}" == "-o" ]]; then
+      j=$((i + 1))
+      output="${!j}"
+    fi
+  done
+  [[ -n "$output" ]] || exit 94
+  cp "$IEAP_TEST_FRP_FIXTURE" "$output"
+  printf '%s\n' "${!#}" >>"$IEAP_TEST_URL_LOG"
+  exit 0
+fi
+exec "$IEAP_TEST_REAL_PYTHON" "$@"
+SH
+chmod 0700 "$WORKDIR/install-transport-adapter-shim"
+rm -f "$L/usr/local/bin/frpc"
+L_PROXY_LOG="$WORKDIR/client-engine-proxy.log"
+L_URL_LOG="$WORKDIR/client-engine-transport-url.log"
+: >"$L_PROXY_LOG"
+: >"$L_URL_LOG"
+env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$L" FRP_CLIENT_TEST_ROOT="$L" FRP_UPDATE_ROOT="$L" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_HEALTH_CHECK_PY="$L/usr/local/lib/drlink/frp_health_check.py" \
+  FRP_CLIENT_LIB="$ROOT/lib/frp-client-common.sh" \
+  _FRP_SERVER_ARTIFACT_ORIGIN="https://allocator.example.test:443" \
+  _FRP_SERVER_ARTIFACT_CA="$L/etc/drlink/allocator-ca.crt" \
+  IEAP_TEST_TRANSPORT_MODULE="$L/usr/local/lib/drlink/drlink_install_transport.py" \
+  IEAP_TEST_REAL_PYTHON="$(command -v python3)" IEAP_TEST_PROXY_LOG="$L_PROXY_LOG" \
+  IEAP_TEST_URL_LOG="$L_URL_LOG" IEAP_TEST_FRP_FIXTURE="$FRP_FIXTURE" \
+  IEAP_TEST_ADAPTER="$WORKDIR/install-transport-adapter-shim" \
+  bash -c 'source "$1/lib/frp-client-common.sh"; \
+    frp_client_install_grant_python() { printf "%s\n" "$IEAP_TEST_ADAPTER"; }; \
+    source "$1/tools/frp-update" --role client' _ "$ROOT" \
+    >"$WORKDIR/client-proxy-engine.out"
+grep -qx 'proxy.example.test:3128' "$L_PROXY_LOG" || fail "engine repair did not pass the saved customer proxy to Server transport"
+grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$L_URL_LOG" \
+  || fail "proxy engine repair did not request the Server-local qualified artifact"
+[[ "$(frp_parse_binary_version "$L/usr/local/bin/frpc")" == "$FRP_VERSION" ]] \
+  || fail "engine repair through the configured proxy adapter failed"
+grep -q 'Relay Engine repaired from DRLink Server' "$WORKDIR/client-proxy-engine.out" \
+  || fail "engine repair through the configured proxy adapter message missing"
+pass "engine repair sends Server artifact request through saved customer proxy"
+
 M="$WORKDIR/client-corrupt-engine"
 setup_client_tree "$M"
 printf '#!/bin/sh\nexit 9\n' >"$M/usr/local/bin/frpc"

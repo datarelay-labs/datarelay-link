@@ -129,6 +129,30 @@ class ReachabilityProxyRouting(unittest.TestCase):
              mock.patch.object(self.v24, "_probe_tcp", side_effect=AssertionError("direct fallback")):
             self.assertFalse(self.v24.detect_server_reachable(root=str(self.root)))
 
+    def test_show_status_explains_unreadable_proxy_store(self):
+        from unittest import mock
+        from drlink_control_plane import ControlPlane
+
+        class _Row:
+            def fetchone(self):
+                return (0,)
+
+        plane = object.__new__(ControlPlane)
+        plane.root = str(self.root)
+        plane.status = lambda: {
+            "db_healthy": True, "mismatch": False, "revision": 1,
+            "clients": 0, "services": 0,
+        }
+        plane.conn = type("_Conn", (), {"execute": lambda *_args, **_kwargs: _Row()})()
+        (self.root / "etc/frp/agent-proxy.json").write_text("invalid")
+        with mock.patch.object(self.v24, "detect_cli_role", return_value="agent"), \
+             mock.patch.object(self.v24, "format_show_status", return_value="Data Relay Link\n"), \
+             mock.patch.object(self.v24, "probe_agent_runtime_unit", return_value={"level": "Healthy", "runtime_required": False}), \
+             mock.patch.object(self.v24, "load_agent_identity", return_value={"machine_id": "fixture"}), \
+             mock.patch.object(self.v24, "detect_server_reachable", return_value=False):
+            status = plane.format_status()
+        self.assertIn("Server          : Disconnected — Customer proxy setting is unreadable.", status)
+
     def test_management_recovery_reads_saved_proxy_without_agent_proxy_module(self):
         from unittest import mock
         import drlink_mgmt_sync as mgmt
