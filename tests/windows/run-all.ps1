@@ -31,6 +31,7 @@ $tests = @(
     'test-backup-acl.ps1',
     'test-client-id-recovery.ps1',
     'test-client-id-reinstall.ps1',
+    'test-uninstall-defers-running-launcher.ps1',
     'test-zero-touch-lock.ps1',
     'test-path-shim.ps1',
     'test-runtime-log.ps1',

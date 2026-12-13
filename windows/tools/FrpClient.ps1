@@ -1089,9 +1089,11 @@ function Invoke-FrpClientUninstallLocked {
     # The management lock is an open exclusive handle on a file inside $root, and Windows cannot
     # delete an open file. Close the handle (the lock stays logically held until the caller exits).
     Close-FrpClientLockHandle
-    if (Test-Path -LiteralPath $root) {
-        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    # On a real host this process was started through drlink.cmd. Keep the running
+    # launcher until its batch exits (deferred cleanup) so a successful uninstall
+    # does not end with a cmd.exe "path not found" error and exit code 1.
+    $deferLaunchers = ((Test-FrpIsWindowsHost) -and -not $env:FRP_WINDOWS_ROOT)
+    Remove-FrpProductRoot -Root $root -DeferLaunchers:$deferLaunchers | Out-Null
     Write-Host ("Removed: {0}" -f $root)
     return 0
 }

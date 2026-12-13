@@ -17,6 +17,64 @@ function Test-FrpIsWindowsHost {
     return ($env:OS -match 'Windows_NT')
 }
 
+function Get-FrpLauncherFiles {
+    # Launchers (*.cmd) in <root>\tools. The one that started this process is a
+    # running batch file; cmd.exe re-opens it to read its next line, so it must
+    # not be deleted until that batch has exited.
+    param([Parameter(Mandatory)][string]$Root)
+    $tools = Join-Path $Root 'tools'
+    if (-not (Test-Path -LiteralPath $tools -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $tools -Filter '*.cmd' -File -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName })
+}
+
+function New-FrpDeferredRemovalCommandLine {
+    # Delay (~3 s), delete the launchers, then remove the directories only if
+    # they are empty. Never recursive: a reinstall that races this cleanup keeps
+    # its files.
+    param([Parameter(Mandatory)][string]$Root, [string[]]$Launchers = @())
+    $tools = Join-Path $Root 'tools'
+    $parts = New-Object System.Collections.Generic.List[string]
+    [void]$parts.Add('ping -n 4 127.0.0.1 >nul')
+    foreach ($f in $Launchers) { [void]$parts.Add(('del /f /q "{0}"' -f $f)) }
+    [void]$parts.Add(('rmdir "{0}"' -f $tools))
+    [void]$parts.Add(('rmdir "{0}"' -f $Root))
+    return ($parts -join ' & ')
+}
+
+function Remove-FrpProductRoot {
+    # Returns the deferred cleanup command line when launchers were kept, else $null.
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [switch]$DeferLaunchers,
+        [switch]$NoSpawn
+    )
+    if (-not (Test-Path -LiteralPath $Root)) { return $null }
+    $keep = @()
+    if ($DeferLaunchers) { $keep = @(Get-FrpLauncherFiles -Root $Root) }
+    if ($keep.Count -eq 0) {
+        Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    $tools = Join-Path $Root 'tools'
+    foreach ($item in @(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue)) {
+        if ($item.FullName -eq $tools) {
+            foreach ($inner in @(Get-ChildItem -LiteralPath $tools -Force -ErrorAction SilentlyContinue)) {
+                if ($keep -notcontains $inner.FullName) {
+                    Remove-Item -LiteralPath $inner.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } else {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $cmdline = New-FrpDeferredRemovalCommandLine -Root $Root -Launchers $keep
+    if (-not $NoSpawn) {
+        Start-Process -FilePath ($env:ComSpec) -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmdline)) | Out-Null
+    }
+    return $cmdline
+}
+
 function Get-FrpWindowsRoot {
     if ($env:FRP_WINDOWS_ROOT -and $env:FRP_WINDOWS_ROOT.Trim().Length -gt 0) {
         return $env:FRP_WINDOWS_ROOT.Trim().TrimEnd('\', '/')
