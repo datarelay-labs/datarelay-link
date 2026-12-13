@@ -2710,6 +2710,8 @@ frp_server_main() {
   local hash_frontend_conf_before hash_unit_frontend_before
   local hash_alloc_helpers_before=() alloc_helper_rel
   local policy_module_rel hash_policy_modules_before=()
+  local access_helper_rel egress_helper_rel
+  local hash_access_helpers_before=() hash_egress_helpers_before=()
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2733,6 +2735,13 @@ frp_server_main() {
   # Any Python module imported by the allocator must be listed in FRP_ALLOCATOR_RUNTIME_HELPERS.
   for alloc_helper_rel in frp-port-allocator.py "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     hash_alloc_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${alloc_helper_rel}")")
+  done
+  # Direct reinstall must use the same import/asset closure as project-update.
+  for access_helper_rel in "${FRP_ACCESS_RUNTIME_HELPERS[@]}"; do
+    hash_access_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${access_helper_rel}")")
+  done
+  for egress_helper_rel in "${FRP_EGRESS_RUNTIME_HELPERS[@]}"; do
+    hash_egress_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${egress_helper_rel}")")
   done
   hash_frontend_conf_before="$(frp_file_sha256 "$frontend_conf")"
   hash_unit_frontend_before="$(frp_file_sha256 "$unit_frontend")"
@@ -3062,6 +3071,20 @@ PY
         need_tcp_egress_restart=1
       fi
       _policy_idx=$((_policy_idx + 1))
+    done
+    local _access_idx=0 _egress_idx=0
+    for access_helper_rel in "${FRP_ACCESS_RUNTIME_HELPERS[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${access_helper_rel}")" != "${hash_access_helpers_before[_access_idx]}" ]]; then
+        need_access_restart=1
+      fi
+      _access_idx=$((_access_idx + 1))
+    done
+    for egress_helper_rel in "${FRP_EGRESS_RUNTIME_HELPERS[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${egress_helper_rel}")" != "${hash_egress_helpers_before[_egress_idx]}" ]]; then
+        need_egress_restart=1
+        need_tcp_egress_restart=1
+      fi
+      _egress_idx=$((_egress_idx + 1))
     done
     if [[ "${PKI_ACTION:-}" == "reissued-server" || "${PKI_ACTION:-}" == "generated" ]]; then
       need_alloc_restart=1

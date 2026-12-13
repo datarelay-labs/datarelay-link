@@ -134,6 +134,51 @@ class RestartClosureTests(unittest.TestCase):
             self.assertTrue(re.search(call, self.text) or re.search(loop, self.text),
                             "%s is not what triggers %s" % (array_name, flag))
 
+    def test_direct_reinstall_restarts_for_changed_native_asset_and_helper(self):
+        install = (ROOT / "install-server.sh").read_text()
+        # Execute the actual before/after loops in a disposable library tree.
+        capture = []
+        compare = []
+        for name, var in (("ACCESS", "access"), ("EGRESS", "egress")):
+            loop = r'for ' + var + r'_helper_rel in "\$\{FRP_' + name + r'_RUNTIME_HELPERS\[@\]\}"; do\n'
+            matches = list(re.finditer(loop, install))
+            self.assertEqual(len(matches), 2)
+            for dst, match in zip((capture, compare), matches):
+                body = install[match.start():]
+                finish = re.search(r"^\s*done$", body, re.M)
+                self.assertIsNotNone(finish)
+                dst.append(body[:finish.end()])
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            script = r"""
+set -euo pipefail
+source "$UPGRADE_SH"
+lib_dir="$LIB_DIR"
+frp_file_sha256() { if [[ -f "$1" ]]; then sha256sum "$1" | cut -d' ' -f1; fi; }
+hash_access_helpers_before=()
+hash_egress_helpers_before=()
+need_access_restart=0 need_egress_restart=0 need_tcp_egress_restart=0
+_access_idx=0 _egress_idx=0
+"""
+            script += "\n" + "\n".join(capture) + "\n"
+            script += "check_changes() {\n"
+            script += "need_access_restart=0 need_egress_restart=0 need_tcp_egress_restart=0\n"
+            script += "_access_idx=0 _egress_idx=0\n" + "\n".join(compare) + "\n"
+            script += 'printf "%s %s %s\\n" "$need_access_restart" "$need_egress_restart" "$need_tcp_egress_restart"\n}\n'
+            script += r"""
+check_changes
+mkdir -p "$lib_dir/native/x86_64-unknown-linux-gnu"
+printf 'changed worker' > "$lib_dir/native/x86_64-unknown-linux-gnu/drlink-egress-worker"
+check_changes
+printf 'changed access helper' > "$lib_dir/drlink_transitions.py"
+check_changes
+"""
+            result = subprocess.run(["bash", "-c", script],
+                env={**os.environ, "UPGRADE_SH": str(UPGRADE_SH), "LIB_DIR": str(lib)},
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["0 0 0", "0 1 1", "1 1 1"])
+
     def test_any_helper_changed_detects_a_changed_helper_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "staged"
