@@ -65,8 +65,8 @@ def read_ledger(root: Path) -> tuple[list[dict], str]:
     if any(r["SCENARIO_ID"] not in canonical or
            r["SCOPE"] != canonical[r["SCENARIO_ID"]]["SCOPE"] for r in rows):
         raise ValueError("original ID/scope changed relative to canonical 116-ID contract")
-    if sum(r["SCOPE"] == "EXCLUDED_AI_MCP" for r in rows) != 16:
-        raise ValueError("only the explicit 16 AI/MCP scenarios may be excluded")
+    if sum(r["SCOPE"] == "EXCLUDED_AI_MCP" for r in rows) != 14:
+        raise ValueError("only the explicit 14 AI/MCP scenarios may be excluded")
     if any(r["RESULT"] not in LEDGER_RESULTS for r in rows):
         raise ValueError("unknown ledger disposition")
     return rows, hashlib.sha256(raw).hexdigest()

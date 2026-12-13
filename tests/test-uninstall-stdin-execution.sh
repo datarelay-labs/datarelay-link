@@ -23,6 +23,9 @@ for arg in "$@"; do
   esac
 done
 state_dir="${FRP_MOCK_UNIT_DIR:-}"
+if [[ -n "${FRP_MOCK_SYSTEMCTL_LOG:-}" ]]; then
+  printf '%s\n' "$cmd $*" >>"$FRP_MOCK_SYSTEMCTL_LOG"
+fi
 unit_state() {
   if [[ -f "${state_dir}/${1}.active" ]]; then
     echo active
@@ -80,8 +83,8 @@ seed_server() {
   printf '{}\n' >"$tree/var/lib/drlink/registry.json"
   : >"$tree/usr/local/bin/frpctl"
   : >"$tree/usr/local/bin/drlink"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/frp-role-ownership.sh"
   cp "$ROOT/lib/frp_project_files.py" "$tree/usr/local/lib/drlink/frp_project_files.py"
+  cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   mkdir -p "$tree/usr/local/lib/drlink/data/egress-recipes"
   : >"$tree/etc/systemd/system/drlink-server.service"
 }
@@ -95,10 +98,10 @@ seed_client() {
     "$tree/usr/local/bin" \
     "$tree/usr/local/lib/drlink" \
     "$tree/etc/systemd/system"
+  cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   printf '{}\n' >"$tree/etc/frp/client-state.json"
   : >"$tree/usr/local/bin/frp-client"
   : >"$tree/usr/local/bin/drlink"
-  cp "$ROOT/lib/frp-role-ownership.sh" "$tree/usr/local/lib/drlink/frp-role-ownership.sh"
   : >"$tree/etc/systemd/system/drlink-client.service"
 }
 
@@ -145,6 +148,79 @@ assert_no_bash_source_error "$WORKDIR/server-file.err"
 pass "SERVER_FILE_EXECUTION"
 
 # --- server: stdin execution ---
+TREE="$WORKDIR/server-stdin-no-doctor"
+UNIT="$WORKDIR/units-server-stdin-no-doctor"
+seed_server "$TREE"
+rm -f "$TREE/usr/local/lib/drlink/frp_doctor.py"
+mkdir -p "$UNIT"
+: >"$UNIT/drlink-server.loaded"
+export FRP_UNINSTALL_TEST_ROOT="$TREE"
+export FRP_MOCK_UNIT_DIR="$UNIT"
+cd "$WORKDIR"
+if cat "$ROOT/dist/uninstall-server.sh" | bash -s -- --purge --yes \
+  >"$WORKDIR/server-no-doctor.out" 2>"$WORKDIR/server-no-doctor.err"; then
+  fail "server stdin uninstall accepted missing role diagnostics"
+fi
+[[ -f "$TREE/etc/frp/server_token" ]] || fail "missing doctor case deleted server token"
+pass "SERVER_STDIN_MISSING_DOCTOR_FAILS_CLOSED"
+
+# A pristine host with no product state is a successful no-op even when the
+# role doctor is not installed yet. It must not query or mutate systemd.
+TREE="$WORKDIR/server-clean-room"
+mkdir -p "$TREE"
+UNIT="$WORKDIR/units-server-clean-room"
+mkdir -p "$UNIT"
+SYSTEMCTL_LOG="$WORKDIR/server-clean-room-systemctl.log"
+export FRP_UNINSTALL_TEST_ROOT="$TREE"
+export FRP_MOCK_UNIT_DIR="$UNIT"
+export FRP_MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG"
+cd "$WORKDIR"
+if ! cat "$ROOT/dist/uninstall-server.sh" | bash -s -- --purge --yes \
+  >"$WORKDIR/server-clean-room.out" 2>"$WORKDIR/server-clean-room.err"; then
+  fail "server stdin clean-room purge should be a no-op: $(cat "$WORKDIR/server-clean-room.err")"
+fi
+grep -q 'Nothing to uninstall' "$WORKDIR/server-clean-room.out" || fail "server clean-room no-op message"
+[[ ! -s "$SYSTEMCTL_LOG" ]] || fail "server clean-room no-op queried systemd"
+[[ ! -e "$TREE/etc" && ! -e "$TREE/var" && ! -e "$TREE/usr" ]] || fail "server clean-room no-op created product paths"
+pass "SERVER_STDIN_CLEAN_ROOM_NOOP"
+
+# A client with identity state but no doctor remains fail-closed.
+TREE="$WORKDIR/client-stdin-no-doctor"
+UNIT="$WORKDIR/units-client-stdin-no-doctor"
+seed_client "$TREE"
+rm -f "$TREE/usr/local/lib/drlink/frp_doctor.py"
+mkdir -p "$UNIT"
+: >"$UNIT/drlink-client.loaded"
+unset FRP_MOCK_SYSTEMCTL_LOG
+export FRP_UNINSTALL_TEST_ROOT="$TREE"
+export FRP_MOCK_UNIT_DIR="$UNIT"
+cd "$WORKDIR"
+if cat "$ROOT/dist/uninstall-client.sh" | bash -s -- \
+  >"$WORKDIR/client-no-doctor.out" 2>"$WORKDIR/client-no-doctor.err"; then
+  fail "client stdin uninstall accepted missing role diagnostics with state"
+fi
+[[ -f "$TREE/etc/frp/client-state.json" ]] || fail "client missing-doctor case deleted identity state"
+grep -q 'role diagnostics unavailable; refusing uninstall' "$WORKDIR/client-no-doctor.err" || \
+  fail "client missing-doctor rejection reason"
+pass "CLIENT_STDIN_MISSING_DOCTOR_FAILS_CLOSED"
+
+# A pristine Agent host follows the same safe no-op path as the Server.
+TREE="$WORKDIR/client-clean-room"
+UNIT="$WORKDIR/units-client-clean-room"
+mkdir -p "$TREE" "$UNIT"
+SYSTEMCTL_LOG="$WORKDIR/client-clean-room-systemctl.log"
+export FRP_UNINSTALL_TEST_ROOT="$TREE"
+export FRP_MOCK_UNIT_DIR="$UNIT"
+export FRP_MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG"
+if ! cat "$ROOT/dist/uninstall-client.sh" | bash -s -- \
+  >"$WORKDIR/client-clean-room.out" 2>"$WORKDIR/client-clean-room.err"; then
+  fail "client stdin clean-room uninstall should be a no-op: $(cat "$WORKDIR/client-clean-room.err")"
+fi
+grep -q 'Nothing to uninstall' "$WORKDIR/client-clean-room.out" || fail "client clean-room no-op message"
+[[ ! -s "$SYSTEMCTL_LOG" ]] || fail "client clean-room no-op queried systemd"
+[[ ! -e "$TREE/etc" && ! -e "$TREE/var" && ! -e "$TREE/usr" ]] || fail "client clean-room no-op created product paths"
+pass "CLIENT_STDIN_CLEAN_ROOM_NOOP"
+
 TREE="$WORKDIR/server-stdin"
 UNIT="$WORKDIR/units-server-stdin"
 seed_server "$TREE"

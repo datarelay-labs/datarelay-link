@@ -36,7 +36,7 @@ def discovery_blob(role):
                 )
     return "\n".join(chunks)
 
-for role in ("server", "client", "both"):
+for role in ("server", "client"):
     blob = discovery_blob(role)
     for path in catalog.parity_paths(role):
         parts = path.split()
@@ -73,6 +73,13 @@ assert catalog.find(["set", "remote-service"]) is not None or catalog.find(["sho
 assert catalog.find(["set", "service-object"]) is not None
 assert catalog.find(["show", "managed-hosts"]) is not None
 
+# Public export help describes direct operator editing, not an AI configuration
+# adviser product surface.
+export_command = catalog.find(["system", "export", "configuration"])
+assert export_command is not None
+assert "direct operator editing" in export_command["detail"].lower()
+assert "ai-assisted editing" not in export_command["detail"].lower()
+
 assert catalog.strict_error(["system", "diagnostics", "--json", "true"]) == "flag --json does not take a value"
 
 # Grammar rejects obsolete commands instead of rewriting them.
@@ -87,12 +94,14 @@ assert hasattr(catalog, "NAVIGATION_TREE")
 assert hasattr(catalog, "GUIDED_MENU")
 assert hasattr(catalog, "render_guided_menu")
 assert hasattr(catalog, "guided_menu_action")
-for role in ("server", "client", "both"):
+for role in ("server", "client"):
     text = catalog.render_guided_menu(role)
     entries = catalog.guided_menu_entries(role)
     assert entries and text
     assert catalog.guided_menu_action(role, "1") == entries[0][1]
     assert catalog.guided_menu_action(role, str(len(entries))) == "exit"
+assert catalog.guided_menu_entries("both") == []
+assert catalog.render_guided_menu("both") == ""
 # Server guided menu follows product-domain IA (not parser verbs / old roots).
 server_menu = catalog.render_guided_menu("server")
 for label in ("Managed Hosts", "Network Objects", "Service Objects", "Remote Access", "Internet Access", "AI Access", "System"):

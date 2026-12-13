@@ -29,6 +29,15 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_cli_catalog as catalog  # noqa: E402
 import drlink_v24_wizard as wiz  # noqa: E402
+from frp_ctl_grammar import (  # noqa: E402
+    ParseError,
+    _catalog_next_path_tokens,
+    _role_argument_completion,
+    completion_candidates,
+    context_help,
+    match,
+    tokenize,
+)
 
 CTL = ROOT / "tools" / "frpctl"
 
@@ -108,10 +117,11 @@ class NavigationSemantics(unittest.TestCase):
             self.assertEqual(entry[3], "back", key)
 
     def test_zero_is_not_exit_at_top_menu(self):
-        for key in ("client", "server", "both"):
+        for key in ("client", "server"):
             kind, entry = catalog.navigation_classify(key, "0")
             self.assertEqual(kind, "top", key)
             self.assertIsNone(entry, key)
+        self.assertEqual(catalog.navigation_classify("both", "0"), ("invalid", None))
 
     def test_digits_and_garbage(self):
         kind, entry = catalog.navigation_classify("server", "7")
@@ -161,6 +171,300 @@ class NavigationSemantics(unittest.TestCase):
         sub = catalog.navigation_invalid_message("server.system", "show status")
         self.assertIn("0", sub)
         self.assertNotIn("Back/Cancel", sub)
+
+
+class PublicCommandInventory(unittest.TestCase):
+    def test_help_commands_matches_role_and_hidden_catalog_inventory(self):
+        for role in ("server", "client"):
+            text = catalog.commands_help(role)
+            for row in catalog.COMMANDS:
+                usage = catalog.usage_line(row)
+                with self.subTest(role=role, path=row["path"]):
+                    allowed = catalog.role_allows(row["roles"], role)
+                    advertised = usage in text
+                    self.assertEqual(
+                        advertised,
+                        allowed and not row.get("hidden"),
+                        "role-visible help mismatch for %s: %s" % (role, usage),
+                    )
+
+    def test_every_public_command_path_token_is_reachable_by_tab_for_its_role(self):
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            path = row["path"]
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                for index, token in enumerate(path):
+                    prefix = " ".join(path[:index]) + (" " if index else "")
+                    candidates = completion_candidates(
+                        prefix, role, [], {}, [], trailing=True
+                    )
+                    checked += 1
+                    with self.subTest(role=role, path=path, stage=index):
+                        self.assertIn(token, candidates, prefix)
+        self.assertEqual(checked, 293)
+
+    def test_question_help_exposes_every_public_path_and_role_argument_choice(self):
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                path = row["path"]
+                for index in range(1, len(path) + 1):
+                    prefix = path[:index]
+                    rendered = context_help(prefix, role, [], {})
+                    if index < len(path):
+                        expected = _catalog_next_path_tokens(prefix, role)
+                    else:
+                        expected = []
+                        if row.get("args"):
+                            choices = _role_argument_completion(row, row["args"][0], role)
+                            if isinstance(choices, (list, tuple)):
+                                expected.extend(str(choice) for choice in choices)
+                    with self.subTest(role=role, path=path, stage=index):
+                        self.assertTrue(
+                            rendered.strip(),
+                            "empty ? help at %s" % " ".join(prefix),
+                        )
+                        for choice in expected:
+                            self.assertIn(choice, rendered, (role, prefix, choice))
+                    checked += 1
+        self.assertEqual(checked, 293)
+
+    def test_question_help_exposes_every_tail_field_and_enum_for_role(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        services = {sample["clients"]: ["sample-client-service"]}
+        clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden") or not row.get("tail_fields"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                tokens = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT:
+                        value = sample["clients"]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = services[sample["clients"]][0]
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    tokens.append(value)
+                else:
+                    rendered = context_help(tokens, role, [sample["clients"]], clients)
+                    for field, values in row["tail_fields"].items():
+                        with self.subTest(role=role, path=row["path"], field=field):
+                            self.assertIn(field, rendered)
+                            if isinstance(values, list):
+                                for value in values:
+                                    self.assertIn(str(value), rendered)
+                        checked += 1
+        self.assertEqual(checked, 35)
+
+    def test_question_help_exposes_every_positional_argument_stage(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                tokens = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    rendered = context_help(tokens, role, [sample["clients"]], clients)
+                    with self.subTest(role=role, path=row["path"], arg=arg["name"]):
+                        self.assertTrue(rendered.strip())
+                        if isinstance(choices, (list, tuple)):
+                            for choice in choices:
+                                self.assertIn(str(choice), rendered)
+                        elif choices == catalog.C_CLIENT:
+                            self.assertIn(sample["clients"], rendered)
+                        else:
+                            self.assertTrue(
+                                "Usage:" in rendered or "Additional form:" in rendered,
+                                rendered,
+                            )
+                    checked += 1
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT:
+                        value = sample["clients"]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = "sample-client-service"
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    tokens.append(value)
+        self.assertEqual(checked, 78)
+
+    def test_public_positional_selector_candidates_match_role_and_acceptance(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        inventory = {
+            catalog.C_AI_RULE: [sample["ai-access-rules"]],
+            catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
+            catalog.C_OBJECT: [sample["objects"]],
+            catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+        }
+        services = {sample["clients"]: ["sample-client-service"]}
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                prefix_tokens = list(row["path"])
+                for index, arg in enumerate(row.get("args", ())):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        # Path candidates are filesystem-dependent and have their
+                        # own completion behavior; do not manufacture file state here.
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        expected = choices[0]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        expected = services[sample["clients"]][0]
+                    elif choices in sample:
+                        expected = sample[choices]
+                    else:
+                        expected = "fresh-selector"
+                    line = " ".join(prefix_tokens) + " "
+                    candidates = completion_candidates(
+                        line,
+                        role,
+                        [sample["clients"]],
+                        services,
+                        [sample["local-services"]],
+                        trailing=True,
+                        groups=[sample["groups"]],
+                        inventory=inventory,
+                    )
+                    tokens = prefix_tokens + [expected]
+                    with self.subTest(role=role, path=row["path"], arg=index):
+                        if choices is not None:
+                            self.assertIn(expected, candidates, line)
+                        parsed = match(tokens, role)
+                        self.assertNotEqual(parsed.get("status"), "error", parsed)
+                    checked += 1
+                    prefix_tokens.append(expected)
+        self.assertGreater(checked, 25)
+
+    def test_tail_fields_and_enumerated_values_are_reachable_by_tab(self):
+        sample = {
+            "ai-access-rules": "sample-ai-rule",
+            "ai-principals": "sample-identity",
+            "clients": "sample-host",
+            "groups": "sample-group",
+            "local-services": "sample-service",
+            "object-groups": "sample-object-group",
+            "objects": "sample-object",
+        }
+        inventory = {
+            catalog.C_AI_RULE: [sample["ai-access-rules"]],
+            catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
+            catalog.C_OBJECT: [sample["objects"]],
+            catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+        }
+        names = [sample["clients"]]
+        services = {sample["clients"]: ["sample-client-service"]}
+        checked = 0
+        for row in catalog.COMMANDS:
+            if row.get("hidden") or not row.get("tail_fields"):
+                continue
+            for role in ("server", "client"):
+                if not catalog.role_allows(row["roles"], role):
+                    continue
+                prefix = list(row["path"])
+                for arg in row.get("args", ()):
+                    choices = _role_argument_completion(row, arg, role)
+                    if choices == "path":
+                        break
+                    if isinstance(choices, (list, tuple)):
+                        value = choices[0]
+                    elif choices == catalog.C_CLIENT_SERVICE:
+                        value = services[names[0]][0]
+                    elif choices in sample:
+                        value = sample[choices]
+                    else:
+                        value = "fresh-selector"
+                    prefix.append(value)
+                else:
+                    line = " ".join(prefix)
+                    fields = completion_candidates(
+                        line + " ", role, names, services, [sample["local-services"]],
+                        trailing=True, groups=[sample["groups"]], inventory=inventory,
+                    )
+                    for field, values in row["tail_fields"].items():
+                        with self.subTest(role=role, path=row["path"], field=field):
+                            self.assertIn(field, fields, line)
+                            checked += 1
+                            if isinstance(values, list):
+                                enum = completion_candidates(
+                                    line + " " + field + " ", role, names, services,
+                                    [sample["local-services"]], trailing=True,
+                                    groups=[sample["groups"]], inventory=inventory,
+                                )
+                                for value in values:
+                                    self.assertIn(value, enum, (line, field))
+        self.assertEqual(checked, 35)
+
+    def test_quoted_paths_with_spaces_remain_one_argument_and_bad_quotes_fail_closed(self):
+        cases = (
+            ('test configuration "Bundle Drafts/current bundle.json"', "server"),
+            ('system apply configuration "Bundle Drafts/current bundle.json"', "client"),
+            ('system backup "Backup Files/nightly copy.tar.gz"', "server"),
+        )
+        for line, role in cases:
+            with self.subTest(line=line):
+                tokens = tokenize(line)
+                self.assertEqual(tokens[-1], line.split('"', 1)[1].rsplit('"', 1)[0])
+                self.assertNotEqual(match(tokens, role).get("status"), "error")
+        with self.assertRaises(ParseError):
+            tokenize('test configuration "Bundle Drafts/current bundle.json')
 
 
 class WizardSemantics(unittest.TestCase):
@@ -326,9 +630,107 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertIn("Exit", out)
 
     def test_client_menu_uses_same_semantics(self):
-        rc, out = _run_repl(self.client, ["menu", "2", "0", "?", "6", "exit"], self.home)
+        rc, out = _run_repl(self.client, ["menu", "1", "0", "?", "6", "exit"], self.home)
         self.assertIn("Menu help", out)
+        self.assertIn("Create a new Agent-owned service", out)
+        self.assertIn("Review or change an existing service", out)
         self.assertEqual(len(re.findall(r"^1\) Remote Services$", out, re.M)), 3, out)  # initial, after 0 (back), after ? (stay)
+
+    def test_remote_services_menu_explains_create_and_manage_choices(self):
+        text = catalog.render_navigation_menu("client.remote_services")
+        self.assertIn("View configured services and their activation status", text)
+        self.assertIn("Create a new Agent-owned service", text)
+        self.assertIn("Review or change an existing service", text)
+
+    def test_agent_and_system_menus_explain_lifecycle_and_diagnostic_actions(self):
+        agent = catalog.render_navigation_menu("client.agent")
+        system = catalog.render_navigation_menu("client.system")
+        for phrase in (
+            "Show Agent state and version",
+            "Pause the Agent runtime",
+            "Restore automatic startup and start the Agent",
+            "Restart the Agent runtime",
+            "Enable or disable Agent startup after the next boot",
+            "Pull the current Server Remote Service catalog",
+        ):
+            self.assertIn(phrase, agent)
+        for phrase in (
+            "Show overall product and connection state",
+            "Show the configured Server endpoint and connection details",
+            "Diagnose local configuration and service health",
+            "Collect diagnostic information for support",
+            "Show installed product and Relay Engine versions",
+            "Update Data Relay Link or Relay Engine",
+            "Remove Data Relay Link from this host",
+        ):
+            self.assertIn(phrase, system)
+
+    def test_autostart_menu_explains_next_boot_effect_without_stopping_runtime(self):
+        text = catalog.render_navigation_menu("client.agent.autostart")
+        self.assertIn("Show the current startup setting", text)
+        self.assertIn("Start the Agent automatically after the next boot", text)
+        self.assertIn("Prevent automatic startup after the next boot; the current runtime keeps running", text)
+
+    def test_configuration_menu_explains_bundle_review_apply_and_export(self):
+        text = catalog.render_navigation_menu("client.configuration")
+        for phrase in (
+            "Validate a ConfigurationBundle without applying it",
+            "Compare a bundle with the current Agent configuration",
+            "Review and apply a validated ConfigurationBundle",
+            "Export the current configuration as a ConfigurationBundle",
+        ):
+            self.assertIn(phrase, text)
+
+    def test_server_access_menus_distinguish_rule_edits_from_global_enforcement(self):
+        cases = (
+            ("server.remote", "Disable global Remote Access enforcement; this means ALLOW ALL", "Create or edit one Remote Access Rule"),
+            ("server.internet", "Disable global Internet Access enforcement; this means DENY ALL", "Create or edit one Internet Access Rule"),
+            ("server.ai", "global AI Access enforcement", "Create or edit one AI Access Rule"),
+        )
+        for key, global_scope, rule_scope in cases:
+            with self.subTest(menu=key):
+                text = catalog.render_navigation_menu(key)
+                self.assertIn(global_scope, text)
+                self.assertIn(rule_scope, text)
+
+    def test_server_inventory_and_system_menus_describe_every_action(self):
+        for key in ("server.hosts", "server.network_objects", "server.service_objects", "server.system"):
+            with self.subTest(menu=key):
+                for _action, label, description, kind, _target in catalog.navigation_entries(key):
+                    if kind in ("back", "help", "exit"):
+                        continue
+                    self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
+
+    def test_server_lifecycle_and_recovery_child_menus_describe_every_action(self):
+        for key in (
+            "server.hosts.groups", "server.clients.enrollments", "server.system.settings",
+            "server.system.backup", "server.system.updates", "server.system.diagnostics",
+            "server.system.revisions", "server.system.certificates",
+        ):
+            with self.subTest(menu=key):
+                for _action, label, description, kind, _target in catalog.navigation_entries(key):
+                    if kind in ("back", "help", "exit"):
+                        continue
+                    self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
+
+    def test_every_navigation_action_has_a_purpose_description(self):
+        for key in catalog.NAVIGATION_TREE:
+            with self.subTest(menu=key):
+                for _action, label, description, kind, _target in catalog.navigation_entries(key):
+                    if kind in ("back", "help", "exit"):
+                        continue
+                    self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
+
+    def test_navigation_commands_and_workflows_resolve_to_implementations(self):
+        dispatcher = (ROOT / "tools" / "frpctl").read_text()
+        for key, rows in catalog.NAVIGATION_TREE.items():
+            role = "client" if key.startswith("client") else "server"
+            for _action, label, _description, kind, target in rows:
+                with self.subTest(menu=key, label=label):
+                    if kind == "command":
+                        self.assertIsNotNone(catalog.find(target.split(), role), target)
+                    elif kind == "workflow":
+                        self.assertRegex(dispatcher, r"(?m)^\s*%s\)" % re.escape(target))
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)

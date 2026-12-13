@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 import sys
@@ -48,6 +49,54 @@ def _extract_db_and_meta(archive: Path) -> tuple[bytes, dict]:
 
 
 class RestoreAtomicCutover(unittest.TestCase):
+    def test_quiet_connection_close_logs_sqlite_failure(self):
+        class BrokenConnection:
+            def close(self):
+                raise sqlite3.OperationalError("injected close failure")
+
+        with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+            ControlPlane._close_quietly(BrokenConnection())
+        self.assertTrue(any("connection close failed" in line for line in logs.output))
+
+    def test_checkpoint_cleanup_failure_is_logged_without_masking_backup_error(self):
+        import drlink_control_plane as cp_module
+
+        fd, backup_path = tempfile.mkstemp(prefix="checkpoint-cleanup-")
+        real_unlink = os.unlink
+
+        def fail_checkpoint_unlink(path, *args, **kwargs):
+            if str(path) == backup_path:
+                raise PermissionError("injected checkpoint cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(cp_module.tempfile, "mkstemp", return_value=(fd, backup_path)), \
+                    mock.patch.object(self.plane, "backup", side_effect=RuntimeError("backup failed")), \
+                    mock.patch.object(cp_module.os, "unlink", side_effect=fail_checkpoint_unlink):
+                with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                    with self.assertRaisesRegex(RuntimeError, "backup failed"):
+                        self.plane._pre_activation_checkpoint()
+            self.assertTrue(any("checkpoint temp cleanup failed" in line for line in logs.output))
+        finally:
+            real_unlink(backup_path)
+
+    def test_restore_tolerates_absent_wal_and_shm_sidecars(self):
+        archive = self.outdir / "restore-no-sidecars.tar"
+        self.plane.backup(str(archive))
+        revision = self.plane.current_revision()
+        db_file = Path(self.plane.db_file)
+        absent_sidecars = {str(db_file) + "-wal", str(db_file) + "-shm"}
+        real_unlink = Path.unlink
+
+        def missing_sidecar(path, *args, **kwargs):
+            if str(path) in absent_sidecars:
+                raise FileNotFoundError(str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=missing_sidecar):
+            self.plane._restore_db_only(str(archive))
+        self.assertEqual(self.plane.current_revision(), revision)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-restore-atom-")
         _server_root(self.tmp)
@@ -135,6 +184,40 @@ class RestoreAtomicCutover(unittest.TestCase):
         self.assertTrue(st["db_healthy"])
         for generation in st["generations"].values():
             self.assertEqual(int(generation["db_revision"]), expected_revision)
+
+    def test_backup_validation_does_not_report_success_when_temp_db_cleanup_fails(self):
+        import drlink_control_plane as cp_module
+
+        archive = self.outdir / "cleanup-check.tar"
+        self.plane.backup(str(archive))
+        real_unlink = os.unlink
+        blocked = []
+
+        def fail_validation_db_unlink(path, *args, **kwargs):
+            if str(path).endswith(".db"):
+                blocked.append(str(path))
+                raise PermissionError("injected temporary database cleanup denial")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(cp_module.os, "unlink", side_effect=fail_validation_db_unlink):
+                with self.assertRaises(ControlPlaneError):
+                    self.plane.backup_validate(str(archive))
+        finally:
+            for path in blocked:
+                try:
+                    real_unlink(path)
+                except FileNotFoundError:
+                    pass
+
+    def test_activation_checkpoint_cleanup_failure_is_reported(self):
+        import drlink_control_plane as cp_module
+
+        checkpoint_path = str(self.outdir / "activation-checkpoint.tar")
+        with mock.patch.object(cp_module.os, "unlink", side_effect=PermissionError("denied")):
+            with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
+                self.plane._cleanup_activation_checkpoint({"backup": checkpoint_path})
+        self.assertTrue(any(checkpoint_path in line for line in logs.output))
 
     def test_newer_backup_and_repeated_restore_keep_tokens_fresh(self):
         self.plane.upsert_client(MID, label="snapshot", hostname="snapshot")

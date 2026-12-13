@@ -219,6 +219,45 @@ echo MACOS_MANAGED_RUNTIME_NATIVE=PASS
             self.assertEqual(list((base/'runtime').glob('.python-install.*')), [])
             print(run.stdout.strip())
 
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')
+    def test_macos_runtime_test_override_is_exact_and_no_redirect(self):
+        with tempfile.TemporaryDirectory(prefix='drlink-macos-runtime-url-') as temp:
+            root = Path(temp)
+            base = root / 'state'
+            scratch = root / 'scratch'
+            scratch.mkdir(mode=0o700)
+            curl_log = root / 'curl-args'
+            script = r'''uname() { case "$1" in -s) echo Darwin;; -m) echo arm64;; *) command uname "$@";; esac; }
+stat() { printf '%s 755' "$(id -u)"; }
+''' + zt._entry_posix_runtime_setup() + r'''
+curl() { printf '%s\n' "$@" > "$CURL_LOG"; return 77; }
+entry_macos_install_python "$TEST_STATE" "$TEST_SCRATCH"
+'''
+            valid = ('https://download.datarelay.run/test/pr-339/' + 'a' * 40 +
+                     '/12345/r2-package-runtime/macos-python-runtime.tar.gz')
+            env = dict(os.environ, TEST_STATE=str(base), TEST_SCRATCH=str(scratch),
+                       CURL_LOG=str(curl_log), PATH='/usr/bin:/bin:/usr/sbin:/sbin',
+                       FRP_TEST_UNAME_S='Darwin', FRP_MACOS_STATE_ROOT='/state',
+                       FRP_MACOS_RUNTIME_URL=valid)
+            result = subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', script],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            args = curl_log.read_text().splitlines()
+            self.assertIn('--max-redirs', args)
+            self.assertEqual(args[args.index('--max-redirs') + 1], '0')
+            self.assertEqual(args[args.index('--max-time') + 2], valid)
+            for invalid in (valid.replace('https://', 'http://'),
+                            valid.replace('download.datarelay.run', 'evil.example'),
+                            valid + '?redirect=1',
+                            valid.replace('/test/pr-339/', '/stable/')):
+                curl_log.unlink(missing_ok=True)
+                bad_env = dict(env, FRP_MACOS_RUNTIME_URL=invalid)
+                failed = subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', script],
+                                        env=bad_env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('invalid TEST macOS runtime URL', failed.stderr)
+                self.assertFalse(curl_log.exists())
+
     def test_candidate_generation_skips_reserved(self):
         with patch.object(zt.secrets, "choice", side_effect=list("zt000000A3xK9mP2")):
             self.assertEqual(zt.new_bootstrap_locator(), "A3xK9mP2")

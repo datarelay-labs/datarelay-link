@@ -73,6 +73,21 @@ try {
         Assert-FrpTrue (-not (Test-Path -LiteralPath (Join-Path $dir 'sample.txt'))) 'expired job has no effect'
         Write-FrpTestPass 'native AI Windows filesystem and execution'
     } else { Write-Host 'NATIVE_OS_TESTS=NOT_RUN (non-Windows compile/path checks only)' }
+    # Async Managed Host jobs use a different Agent protocol. The native
+    # Windows executor must reject them explicitly and must never fall through
+    # to its synchronous 30-second shell path.
+    $script:unsupportedNativeCommandCalls=0
+    function Invoke-FrpNativeAiCommand {
+        param($Command,$TimeoutMs,$Profile)
+        $script:unsupportedNativeCommandCalls++
+        throw 'Async job was incorrectly sent to synchronous executor'
+    }
+    $unsupportedProfile=[pscustomobject]@{Patterns=@();AllowCommandExec=$true}
+    $unsupportedJob=@{capability='exec';arguments=@{op='job_start';job_command='must-not-run';command='must-not-run'};
+        timeout=30;deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(30).ToString('o')}
+    $unsupportedResult=Invoke-FrpNativeAiJob $unsupportedJob $unsupportedProfile
+    Assert-FrpEqual 'UNSUPPORTED' $unsupportedResult.result 'async Managed Host jobs are explicit on Windows'
+    Assert-FrpEqual 0 $script:unsupportedNativeCommandCalls 'async job never enters synchronous executor'
     # The worker never claims without opt-in. Once a signed job is claimed,
     # revoke local authority before execution and acknowledge the DENY once.
     $script:profileCalls=0; $script:claims=0; $script:completions=0

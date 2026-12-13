@@ -41,7 +41,7 @@ class CLIOnlyGeneratedContractRegression(unittest.TestCase):
         source_ids = {m.group(1): m.group(2) for m in pattern.finditer(parent)}
         direct_ids = {m.group(1): m.group(2) for m in pattern.finditer(derived)}
         self.assertEqual(len(source_ids), 116)
-        self.assertEqual(len(direct_ids), 100)
+        self.assertEqual(len(direct_ids), 102)
         self.assertEqual(set(source_ids) - set(direct_ids), generator.EXCLUDED)
         self.assertTrue(generator.MIXED.issubset(direct_ids))
         for sid, heading in direct_ids.items():

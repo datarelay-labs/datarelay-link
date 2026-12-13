@@ -130,6 +130,19 @@ try {
     Assert-FrpTrue (-not $script:running) 'recovered files are not proof of live readiness'
     Assert-FrpEqual 'paused' ((Get-Content -LiteralPath (Join-Path (Get-FrpStateDir) 'runtime-intent.json') -Raw | ConvertFrom-Json).intent) 'newer pause intent preserved'
     Assert-FrpEqual 'ORIGINAL_BINARY' ((Get-Content -LiteralPath (Get-FrpFrpcPath) -Raw).Trim()) 'recovered prior engine'
+    # F-14: a file that did not exist before the update (no frpc.exe yet) must be removed again by
+    # the rollback; restoring only snapshotted files would leave the failed replacement behind.
+    # The recovered engine above is removed to model a host whose engine file did not exist;
+    # force the post-replacement failure again so the rollback path runs.
+    $env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE = '1'
+    Remove-Item -LiteralPath (Get-FrpFrpcPath) -Force
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'precondition: frpc.exe absent before the update'
+    $rc = Invoke-FrpClientUpdate
+    Assert-FrpEqual 1 $rc 'update on a host without an engine returns failure'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'rollback removes the engine file that did not exist before'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath))) 'rollback of an absent engine clears the journal'
+    $env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE = '0'
+
     Write-FrpTestPass 'test-update-rollback'
 } finally {
     Remove-Item Env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE -ErrorAction SilentlyContinue

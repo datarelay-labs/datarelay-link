@@ -706,8 +706,10 @@ def load_audit_emit():
                 audit = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(audit)
                 return audit.try_emit
-    except Exception:
-        pass
+    except (ImportError, OSError, AttributeError, SyntaxError, ValueError):
+        # Audit emission is an optional integration; lifecycle state remains
+        # authoritative and can operate without the helper module.
+        return None
     return None
 
 

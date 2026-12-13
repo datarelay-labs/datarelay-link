@@ -369,6 +369,9 @@ cat >"$MOCKBIN/curl" <<'EOF'
 set -euo pipefail
 out=""
 url=""
+if [[ -n "${FRP_TEST_CURL_LOG:-}" ]]; then
+  printf '%s\n' "$*" >>"$FRP_TEST_CURL_LOG"
+fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -387,7 +390,9 @@ chmod 0755 "$MOCKBIN/curl"
 REMOTE="$WORKDIR/remote"
 setup_tree "$REMOTE"
 REMOTE_BEFORE="$(state_digest "$REMOTE")"
-env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_SERVER_TEST_ROOT="$REMOTE" \
+CURL_LOG="$WORKDIR/curl-args.log"
+: >"$CURL_LOG"
+env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_TEST_CURL_LOG="$CURL_LOG" FRP_SERVER_TEST_ROOT="$REMOTE" \
   FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \
   FRP_SERVER_PROJECT_SHA256SUMS_URL=https://fixture.invalid/SHA256SUMS \
   FRP_SERVER_PROJECT_UPDATE_URL=https://fixture.invalid/bootstrap-server.sh \
@@ -396,6 +401,15 @@ env PATH="$MOCKBIN:$PATH" FRP_TEST_FIXTURE="$FIX" FRP_SERVER_TEST_ROOT="$REMOTE"
 grep -q 'Server project update completed successfully' "$WORKDIR/remote.out" ||
   fail "remote simulated HTTPS update"
 pass "REMOTE_SIMULATED_HTTPS_SHA256"
+
+# Both downloads must refuse non-HTTPS protocols and HTTPS->HTTP redirects: the
+# HTTPS-only URL gate is meaningless if curl -L follows a downgrade redirect.
+[[ "$(wc -l <"$CURL_LOG")" -eq 2 ]] || fail "expected exactly two curl invocations"
+while IFS= read -r curl_line; do
+  [[ "$curl_line" == *"--proto =https"* ]] || fail "curl missing --proto =https: $curl_line"
+  [[ "$curl_line" == *"--proto-redir =https"* ]] || fail "curl missing --proto-redir =https: $curl_line"
+done <"$CURL_LOG"
+pass "CURL_PROTOCOL_PINNED_HTTPS"
 
 # Tamper, HTTP, and missing checksum metadata are rejected before execution.
 printf '\n# tampered\n' >>"$FIX/bootstrap-server.sh"

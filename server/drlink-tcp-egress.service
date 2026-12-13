@@ -5,6 +5,7 @@ Wants=network-online.target
 # Isolated from inbound FRP: failure must not stop drlink-server.
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
 Type=simple
 RuntimeDirectory=drlink/tcp-egress
 RuntimeDirectoryMode=0700

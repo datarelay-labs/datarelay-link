@@ -25,12 +25,14 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
 from drlink_control_plane import ControlPlane
+import drlink_transitions as _transitions
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 THIS_HOST = {"this-host", "this_host", "self"}
@@ -281,10 +283,11 @@ def _apply_legacy_client_metadata(plane: ControlPlane, plan: dict) -> None:
             ).fetchone()
             if member is None:
                 plane.set_client_group_member(group_name, cid)
-    plane.conn.execute(
-        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
-        (LEGACY_CLIENT_METADATA_MARKER,),
-    )
+    with plane.batch():
+        plane.conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
+            (LEGACY_CLIENT_METADATA_MARKER,),
+        )
 
 
 def _managed_host_row(plane: ControlPlane, client_id: str):
@@ -765,11 +768,12 @@ def rematerialize_fixed_tcp_for_object(plane: ControlPlane, object_id: str) -> i
     if not vals:
         return 0
     host = vals[0]
-    cur = plane.conn.execute(
-        "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, updated_at = ? "
-        "WHERE destination_object_id = ? AND (dest_host IS NULL OR dest_host != ?)",
-        (host, utc_now_iso(), object_id, host),
-    )
+    with plane.batch():
+        cur = plane.conn.execute(
+            "UPDATE fixed_tcp SET dest_host = ?, row_version = row_version + 1, updated_at = ? "
+            "WHERE destination_object_id = ? AND (dest_host IS NULL OR dest_host != ?)",
+            (host, utc_now_iso(), object_id, host),
+        )
     return int(cur.rowcount or 0)
 
 
@@ -794,10 +798,11 @@ def rematerialize_published_targets_for_service_object(plane: ControlPlane, sobj
             current = 0
         if current == port:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_port = ?, updated_at = ? WHERE id = ?",
-            (port, utc_now_iso(), row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_port = ?, updated_at = ? WHERE id = ?",
+                (port, utc_now_iso(), row["id"]),
+            )
         changed += 1
     return changed
 
@@ -852,10 +857,8 @@ def rematerialize_published_targets_for_destination_name(
         try:
             expected = _resolve_published_authoritative_target(plane, row)
         except ControlPlaneError:
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', reason = ? WHERE service_id = ?",
-                ("Authoritative destination projection is inconsistent.", row["id"]),
-            )
+            _transition_server_service(plane, row["id"], "DEGRADED",
+                                       "Authoritative destination projection is inconsistent.")
             changed += 1
             continue
         expect_cid = expected.get("destination_client_id")
@@ -870,21 +873,17 @@ def rematerialize_published_targets_for_destination_name(
         )
         if same_target and same_bind:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
-            "updated_at = ? WHERE id = ?",
-            (
-                expected["target_host"],
-                int(expected["target_port"]),
-                expected["target_mode"],
-                utc_now_iso(),
-                row["id"],
-            ),
-        )
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
-            (expect_cid, row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
+                "updated_at = ? WHERE id = ?",
+                (expected["target_host"], int(expected["target_port"]),
+                 expected["target_mode"], utc_now_iso(), row["id"]),
+            )
+            plane.conn.execute(
+                "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
+                (expect_cid, row["id"]),
+            )
         changed += 1
     return changed
 
@@ -907,10 +906,7 @@ def rematerialize_published_targets_for_managed_host(
         try:
             expected = _resolve_published_authoritative_target(plane, row)
         except ControlPlaneError as exc:
-            plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', reason = ? WHERE service_id = ?",
-                (str(exc), row["id"]),
-            )
+            _transition_server_service(plane, row["id"], "DEGRADED", str(exc))
             changed += 1
             continue
         expect_cid = expected.get("destination_client_id")
@@ -925,21 +921,17 @@ def rematerialize_published_targets_for_managed_host(
         )
         if same_target and same_bind:
             continue
-        plane.conn.execute(
-            "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
-            "updated_at = ? WHERE id = ?",
-            (
-                expected["target_host"],
-                int(expected["target_port"]),
-                expected["target_mode"],
-                utc_now_iso(),
-                row["id"],
-            ),
-        )
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
-            (expect_cid, row["id"]),
-        )
+        with plane.batch():
+            plane.conn.execute(
+                "UPDATE published_services SET target_host = ?, target_port = ?, target_mode = ?, "
+                "updated_at = ? WHERE id = ?",
+                (expected["target_host"], int(expected["target_port"]),
+                 expected["target_mode"], utc_now_iso(), row["id"]),
+            )
+            plane.conn.execute(
+                "UPDATE remote_service_meta SET destination_client_id = ? WHERE service_id = ?",
+                (expect_cid, row["id"]),
+            )
         changed += 1
     return changed
 
@@ -1223,30 +1215,30 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
     if remote_port is not None:
         pub = _published_for(plane, client_id, str(sid).strip().lower())
         if pub is not None:
-            plane.conn.execute(
-                "INSERT OR REPLACE INTO port_reservations"
-                "(public_port, client_id, service_id, service_name, released, created_at) "
-                "VALUES (?, ?, ?, ?, 0, ?)",
-                (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
-            )
+            with plane.batch():
+                plane.conn.execute(
+                    "INSERT OR REPLACE INTO port_reservations"
+                    "(public_port, client_id, service_id, service_name, released, created_at) "
+                    "VALUES (?, ?, ?, ?, 0, ?)",
+                    (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
+                )
 
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
-    plane.conn.execute(
-        "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
-        (port,),
-    )
-    if pub is not None:
+    with plane.batch():
         plane.conn.execute(
-            "UPDATE published_services SET public_port = NULL, updated_at = ? WHERE id = ?",
-            (utc_now_iso(), pub["id"]),
+            "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
+            (port,),
         )
-        if meta is not None:
+        if pub is not None:
             plane.conn.execute(
-                "UPDATE remote_service_meta SET status = 'DEGRADED', pending_allocation = 1, "
-                "runtime_verified = 0, reason = ? WHERE service_id = ?",
-                (reason or "Stale endpoint reservation released.", pub["id"]),
+                "UPDATE published_services SET public_port = NULL, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), pub["id"]),
             )
+            if meta is not None:
+                _transition_server_service(
+                    plane, pub["id"], "DEGRADED", reason or "Stale endpoint reservation released.",
+                    updates={"pending_allocation": 1, "runtime_verified": 0})
 
 
 def _apply_health(plane: ControlPlane, pub, meta, status: str, reason: str) -> None:
@@ -1267,11 +1259,34 @@ def _apply_health(plane: ControlPlane, pub, meta, status: str, reason: str) -> N
         and current_verified == verified
     ):
         return
-    plane.conn.execute(
-        "UPDATE remote_service_meta SET status = ?, reason = ?, pending_allocation = ?, "
-        "runtime_verified = ? WHERE service_id = ?",
-        (status, reason or "", pending, verified, pub["id"]),
-    )
+    _transition_server_service(
+        plane, pub["id"], status, reason or "",
+        updates={"pending_allocation": pending, "runtime_verified": verified},
+        expected_status=current, expected_reason=current_reason)
+
+
+def _transition_server_service(plane: ControlPlane, service_id: str, status: str, reason: str,
+                               updates: Optional[dict] = None,
+                               expected_status: Optional[str] = None,
+                               expected_reason: Optional[str] = None) -> bool:
+    """CAS one Server Remote Service status under the registry's legal edges."""
+    with plane.batch():
+        row = plane.conn.execute(
+            "SELECT status,reason FROM remote_service_meta WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        current = str(row["status"] or "").upper()
+        current_reason = str(row["reason"] or "")
+        if expected_status is not None and current != str(expected_status).upper():
+            return False
+        if expected_reason is not None and current_reason != expected_reason:
+            return False
+        _transitions.transition(
+            plane.conn, "remote_service_meta", service_id,
+            frm=current, frm_reason=current_reason, to=str(status).upper(),
+            reason=reason or "", updates=updates or {})
+    return True
 
 
 def _checkpoint(stage: str) -> None:
@@ -1865,16 +1880,25 @@ def apply_legacy_enrolled_lan_projection_repairs(
             or plane._object_values(obj["id"]) != [normalized]
         ):
             raise ControlPlaneError("Legacy bootstrap target name collision; no repair applied")
-        plane.conn.execute(
-            "UPDATE remote_service_meta SET destination_name=?, "
-            "destination_client_id=NULL, status='DEGRADED', runtime_verified=0, "
-            "reason='Reverify routed enrollment after upgrade.' WHERE service_id=?",
-            (target_ref, service_id),
-        )
-        plane.conn.execute(
-            "UPDATE published_services SET target_mode='routed', updated_at=? "
-            "WHERE id=?", (utc_now_iso(), service_id),
-        )
+        with plane.batch():
+            meta = plane.conn.execute(
+                "SELECT status, reason FROM remote_service_meta WHERE service_id=?",
+                (service_id,),
+            ).fetchone()
+            if meta is None:
+                raise ControlPlaneError("Remote Service metadata disappeared during upgrade repair")
+            _transitions.transition(
+                plane.conn, "remote_service_meta", service_id,
+                frm=str(meta["status"] or "").upper(),
+                frm_reason=str(meta["reason"] or ""),
+                to="DEGRADED", reason="Reverify routed enrollment after upgrade.",
+                updates={"destination_name": target_ref,
+                         "destination_client_id": None, "runtime_verified": 0},
+            )
+            plane.conn.execute(
+                "UPDATE published_services SET target_mode='routed', updated_at=? "
+                "WHERE id=?", (utc_now_iso(), service_id),
+            )
         repaired += 1
     return repaired
 
@@ -1898,9 +1922,7 @@ def apply_upgrade_reconciliation(
         return {"ok": True, "applied": False, "skipped": True, "plan": plan}
 
     def write():
-        nested = getattr(plane, "_batch_mode", False)
-        plane._batch_mode = True
-        try:
+        with plane.batch():
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():
@@ -2083,8 +2105,6 @@ def apply_upgrade_reconciliation(
                 "entity": {"type": "upgrade-reconcile", "id": "control-plane", "name": "control-plane"},
                 "operation": "reconcile",
             }
-        finally:
-            plane._batch_mode = nested
 
     result = plane._mutate(
         "system upgrade reconcile",
@@ -2150,7 +2170,8 @@ def reconcile_from_allocator(allocator) -> dict:
     finally:
         try:
             plane.close()
-        except Exception:
+        except sqlite3.Error:
+            # Cleanup failure must not replace the reconciliation result.
             pass
 
 
@@ -2526,7 +2547,8 @@ def validate_restore_mgmt_identity_consistency(
     finally:
         try:
             plane.close()
-        except Exception:
+        except sqlite3.Error:
+            # Cleanup failure must not replace the validation result.
             pass
 
 

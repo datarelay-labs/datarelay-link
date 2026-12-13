@@ -17,22 +17,32 @@ else
   echo "ERROR: missing lib/frp-common.sh" >&2
   exit 1
 fi
+if [[ -f "${_SCRIPT_DIR}/../lib/frp-client-common.sh" ]]; then
+  # shellcheck source=../lib/frp-client-common.sh
+  . "${_SCRIPT_DIR}/../lib/frp-client-common.sh"
+elif [[ -f /usr/local/lib/drlink/frp-client-common.sh ]]; then
+  # shellcheck disable=SC1091
+  . /usr/local/lib/drlink/frp-client-common.sh
+fi
 
 usage() {
   cat <<'EOF'
-Usage: frp-update [--check] [--role server|client|both]
+Usage: frp-update [--check] [--role server|client]
 
 Upgrade the local FRP binary (frps on server, frpc on client) to the version
-tested by Data Relay Link. Dual-role hosts update both binaries by default.
+tested by Data Relay Link. The detected single host role is updated.
 If the new binary fails health checks, the previous binary is restored
 automatically.
 
   --check, --dry-run   report current/target versions without changing anything
-  --role ROLE          override detected role (server, client, or both)
+  --role ROLE          confirm the detected single role (server or client)
   -h, --help           show this help
 
 Upstream latest FRP releases are not installed. This command only installs the
-tested/pinned FRP version from this Data Relay Link release.
+tested/pinned FRP version from this Data Relay Link release. Server upgrades
+use the installed qualified package; Agent upgrades use the paired Server's
+qualified artifact endpoint. Legacy direct upstream download requires the
+explicit FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1 operator setting.
 EOF
 }
 
@@ -55,9 +65,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$ROLE_OVERRIDE" in
-  ""|server|client|both) ;;
+  ""|server|client) ;;
   *)
-    echo "ERROR: invalid --role value: ${ROLE_OVERRIDE} (use server, client, or both)" >&2
+    echo "ERROR: invalid --role value: ${ROLE_OVERRIDE} (use server or client)" >&2
     exit 2
     ;;
 esac
@@ -99,6 +109,18 @@ CLIENT_REPAIR=0
 PREVIOUS_FRPC_VERSION="unknown"
 
 cleanup() {
+  if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_FD:-}" ]]; then
+    flock -u "$FRP_UPDATE_HOST_ROLE_LOCK_FD" 2>/dev/null || true
+    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>&- 2>/dev/null || true
+    unset FRP_UPDATE_HOST_ROLE_LOCK_FD
+  fi
+  if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_DIR:-}" ]]; then
+    _frp_lock_owner="$(cat "$FRP_UPDATE_HOST_ROLE_LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ "$_frp_lock_owner" == "$$" ]]; then
+      rm -rf "$FRP_UPDATE_HOST_ROLE_LOCK_DIR"
+    fi
+    unset FRP_UPDATE_HOST_ROLE_LOCK_DIR
+  fi
   if [[ -n "$TMPDIR" && -d "$TMPDIR" ]]; then
     rm -rf "$TMPDIR"
   fi
@@ -116,19 +138,13 @@ require_cmd() {
 }
 
 token_preservation_fingerprint() {
-  local server_hash client_hash
   # Agent authentication is embedded in frpc.toml. Preserving its complete
   # bytes proves the embedded token is unchanged; Agents have no server_token.
-  case "$UPDATE_ROLE" in
-    client) frp_file_sha256 "$FRPC_CONFIG" ;;
-    both)
-      server_hash="$(frp_file_sha256 "$TOKEN_FILE")"
-      client_hash="$(frp_file_sha256 "$FRPC_CONFIG")"
-      [[ -n "$server_hash" && -n "$client_hash" ]] || return 0
-      printf '%s:%s' "$server_hash" "$client_hash"
-      ;;
-    *) frp_file_sha256 "$TOKEN_FILE" ;;
-  esac
+  if [[ "$UPDATE_ROLE" == "client" ]]; then
+    frp_file_sha256 "$FRPC_CONFIG"
+  else
+    frp_file_sha256 "$TOKEN_FILE"
+  fi
 }
 
 snapshot_preservation() {
@@ -237,14 +253,11 @@ health_check_client() {
 }
 
 health_check() {
-  case "${UPDATE_ROLE:-server}" in
-    client) health_check_client ;;
-    both)
-      health_check_server || return 1
-      health_check_client
-      ;;
-    *) health_check_server ;;
-  esac
+  if [[ "${UPDATE_ROLE:-server}" == "client" ]]; then
+    health_check_client
+  else
+    health_check_server
+  fi
 }
 
 create_backup() {
@@ -265,19 +278,6 @@ create_backup() {
       if [[ -f "$cfg" ]]; then
         cp "$cfg" "${BACKUP_DIR}/$(basename "$cfg")" || return 1
         chmod 600 "${BACKUP_DIR}/$(basename "$cfg")" || return 1
-      fi
-      ;;
-    both)
-      cp "$FRPS_BIN" "${BACKUP_DIR}/frps" || return 1
-      cp "$FRPC_BIN" "${BACKUP_DIR}/frpc" || return 1
-      chmod 0755 "${BACKUP_DIR}/frps" "${BACKUP_DIR}/frpc" || return 1
-      if [[ -f "$FRPS_CONFIG" ]]; then
-        cp "$FRPS_CONFIG" "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")" || return 1
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPS_CONFIG")" || return 1
-      fi
-      if [[ -f "$FRPC_CONFIG" ]]; then
-        cp "$FRPC_CONFIG" "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")" || return 1
-        chmod 600 "${BACKUP_DIR}/$(basename "$FRPC_CONFIG")" || return 1
       fi
       ;;
     *)
@@ -305,7 +305,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 role = sys.argv[2]
 repair = sys.argv[3] == "1"
-names = {"server": ["frps"], "client": ["frpc"], "both": ["frps", "frpc"]}[role]
+names = {"server": ["frps"], "client": ["frpc"]}[role]
 receipt = {"schema_version": 1, "role": role, "files": {}}
 for name in names:
     if role == "client" and repair and not os.path.lexists(root / name):
@@ -362,7 +362,7 @@ try:
     if sha(receipt) != digest:
         raise ValueError("snapshot receipt digest mismatch")
     data = json.loads(receipt.read_text(encoding="utf-8"))
-    names = {"server": {"frps"}, "client": {"frpc"}, "both": {"frps", "frpc"}}[role]
+    names = {"server": {"frps"}, "client": {"frpc"}}[role]
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1 or data.get("role") != role or set(data["files"]) != names:
         raise ValueError("snapshot role/schema mismatch")
     for name in names:
@@ -396,7 +396,7 @@ recover_pending_engine() {
   marker="$(frp_txn_marker_path "$FRP_TXN_ROLE")" || return 1
   legacy="$(frp_txn_legacy_marker_path)"
   if [[ -f "$marker" && -f "$legacy" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: ambiguous update journals; preserve both." >&2
+    echo "ERROR: RECOVERY_REQUIRED: ambiguous update journals; preserve the role and legacy journals." >&2
     return 1
   fi
   [[ -f "$marker" ]] || marker="$legacy"
@@ -427,10 +427,6 @@ PYJOURNAL
     if [[ "$PREVIOUS_VERSION" != "$previous" ]]; then
       echo "ERROR: RECOVERY_REQUIRED: engine changed during staging." >&2
       return 1
-    fi
-    if [[ "$UPDATE_ROLE" == both ]]; then
-      saved_client="$(frp_txn_field previous_client_version)" || return 1
-      [[ -n "$saved_client" && "$PREVIOUS_FRPC_VERSION" == "$saved_client" ]] || return 1
     fi
     frp_txn_clear "$FRP_TXN_ROLE" || return 1
     echo "ENGINE_RECOVERY=PASS (uncommitted stage abandoned)"
@@ -485,20 +481,6 @@ do_rollback() {
       fi
       frp_atomic_install "${BACKUP_DIR}/${name}" "$dest" 0755 || {
         echo "ERROR: rollback restore failed" >&2
-        return 1
-      }
-      ;;
-    both)
-      if [[ -z "$BACKUP_DIR" || ! -x "${BACKUP_DIR}/frps" || ! -x "${BACKUP_DIR}/frpc" ]]; then
-        echo "ERROR: rollback backup is missing" >&2
-        return 1
-      fi
-      frp_atomic_install "${BACKUP_DIR}/frps" "$FRPS_BIN" 0755 || {
-        echo "ERROR: rollback restore failed for frps" >&2
-        return 1
-      }
-      frp_atomic_install "${BACKUP_DIR}/frpc" "$FRPC_BIN" 0755 || {
-        echo "ERROR: rollback restore failed for frpc" >&2
         return 1
       }
       ;;
@@ -582,45 +564,44 @@ precheck() {
   # Enrollment state and config identify the Agent even when its engine is
   # missing or broken; that is the recovery case this command must handle.
   [[ -f "$CLIENT_STATE" && -f "$FRPC_CONFIG" ]] && HAS_CLIENT=1
-  if [[ -n "$ROLE_OVERRIDE" ]]; then
-    UPDATE_ROLE="$ROLE_OVERRIDE"
-  elif [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]]; then
-    UPDATE_ROLE=both
-  elif [[ "$HAS_CLIENT" == "1" ]]; then
-    UPDATE_ROLE=client
-  elif [[ "$HAS_SERVER" == "1" ]]; then
-    UPDATE_ROLE=server
-  else
-    echo "ERROR: no installed FRP server or client was detected" >&2
+  frp_detect_host_role
+  case "$FRP_HOST_ROLE" in
+    server|partial_server) detected_role=server ;;
+    client|partial_client) detected_role=client ;;
+    conflict)
+      echo "ERROR: Server and Agent identity state conflicts; refusing FRP update." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+      ;;
+    *)
+      echo "ERROR: host role is ${FRP_HOST_ROLE}; refusing FRP update." >&2
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      return 1
+      ;;
+  esac
+  if [[ -n "$ROLE_OVERRIDE" && "$ROLE_OVERRIDE" != "$detected_role" ]]; then
+    echo "ERROR: --role ${ROLE_OVERRIDE} does not match detected ${detected_role} role." >&2
     frp_emit_failure_class INSTALL_PRECHECK_FAILED
     return 1
   fi
+  UPDATE_ROLE="$detected_role"
   case "$UPDATE_ROLE" in
     server)
       [[ "$HAS_SERVER" == "1" ]] || {
-        echo "ERROR: --role server requested but frps is not installed" >&2
+        echo "ERROR: detected Server role is missing the FRP server binary or config" >&2
+        frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
       ;;
     client)
       [[ "$HAS_CLIENT" == "1" ]] || {
-        echo "ERROR: --role client requested but frpc is not installed" >&2
-        return 1
-      }
-      [[ -f "$FRPC_CONFIG" ]] || {
-        echo "ERROR: missing FRP client config: ${FRPC_CONFIG}" >&2
+        echo "ERROR: detected Agent role is missing the FRP client binary or state" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
       if [[ ! -x "$FRPC_BIN" ]] || ! "$FRPC_BIN" --version >/dev/null 2>&1; then
         CLIENT_REPAIR=1
       fi
-      ;;
-    both)
-      [[ "$HAS_SERVER" == "1" && "$HAS_CLIENT" == "1" ]] || {
-        echo "ERROR: --role both requested but dual-role installation was not detected" >&2
-        return 1
-      }
       [[ -f "$FRPC_CONFIG" ]] || {
         echo "ERROR: missing FRP client config: ${FRPC_CONFIG}" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
@@ -643,11 +624,7 @@ precheck() {
     echo "ERROR: not enough disk space to install FRP" >&2
     return 1
   fi
-  if [[ "$UPDATE_ROLE" == "both" ]] && ! frp_has_disk_kb "$(dirname "$FRPC_BIN")" 65536; then
-    echo "ERROR: not enough disk space to install FRP client binary" >&2
-    return 1
-  fi
-  if ! frp_has_disk_kb "$BACKUP_ROOT" 65536; then
+    if ! frp_has_disk_kb "$BACKUP_ROOT" 65536; then
     echo "ERROR: not enough disk space for an FRP rollback backup" >&2
     return 1
   fi
@@ -655,6 +632,7 @@ precheck() {
 
 prepare_new_binary() {
   local archive extracted expected url member dest fixture fixture_client
+  local local_archive local_info origin ca sums_url sums_file sums_path
   EXTRACTED_FRPS="${TMPDIR}/frps.new"
   EXTRACTED_FRPC="${TMPDIR}/frpc.new"
   if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
@@ -674,11 +652,6 @@ prepare_new_binary() {
       client)
         cp "$fixture_client" "$EXTRACTED_FRPC"
         chmod 0755 "$EXTRACTED_FRPC"
-        ;;
-      both)
-        cp "$fixture" "$EXTRACTED_FRPS"
-        cp "$fixture_client" "$EXTRACTED_FRPC"
-        chmod 0755 "$EXTRACTED_FRPS" "$EXTRACTED_FRPC"
         ;;
       *)
         cp "$fixture" "$EXTRACTED_FRPS"
@@ -700,52 +673,98 @@ prepare_new_binary() {
 
   archive="${TMPDIR}/frp.tar.gz"
   expected="$(frp_checksum_for "$TARGET_VERSION" "$FRP_ARCH")"
-  if [[ "${UPDATE_ROLE:-server}" == client ]]; then
-    local allocator_url server_url ca
-    allocator_url="$(python3 - "$CLIENT_STATE" <<'PY'
-import json,sys
-try:
-    print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("allocator_url") or ""))
-except Exception:
-    raise SystemExit(1)
-PY
-    )" || allocator_url=""
-    if [[ -z "$allocator_url" ]] || { ! declare -F frp_client_server_artifact_curl >/dev/null 2>&1 && \
-       !(frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_SERVER_ARTIFACT:-}" ]]); }; then
+  local_archive="$(frp_path "/usr/local/share/drlink/artifacts/frp/${TARGET_VERSION}/frp_${TARGET_VERSION}_$(frp_os)_${FRP_ARCH}.tar.gz")"
+  if [[ "$UPDATE_ROLE" == "client" ]]; then
+    # An enrolled Agent installs only qualified artifacts published by its
+    # paired DRLink Server. There is no external or GitHub fallback here.
+    local local_info="" origin="" ca="" url="" sums_url="" sums_file="" sums_path=""
+    if ! declare -F frp_client_server_local_update_origin >/dev/null 2>&1 \
+        || ! local_info="$(frp_client_server_local_update_origin 2>/dev/null)" \
+        || [[ -z "$local_info" ]]; then
       echo "ERROR: enrolled Agent cannot resolve authenticated Server-local FRP artifacts; no external download was attempted." >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     fi
-    server_url="$(frp_server_local_frp_url "$allocator_url" "$(frp_os)" "$FRP_ARCH")" || {
-      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
-      return 1
-    }
-    ca="$(frp_allocator_ca_path)"
-    [[ -f "$ca" ]] || ca="$(frp_client_path /etc/frp/allocator-ca.crt)"
-    [[ -f "$ca" ]] || {
+    IFS=$'\t' read -r origin ca <<<"$local_info"
+    [[ -n "$ca" && -f "$ca" ]] || {
       echo "ERROR: pinned DRLink Server CA is unavailable; no external download was attempted." >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     }
-    if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_SERVER_ARTIFACT:-}" ]]; then
-      printf '%s\n' "$server_url" >>"${FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG:?}"
-      cp "$FRP_UPDATE_HOOK_SERVER_ARTIFACT" "$archive"
-    elif frp_client_server_artifact_curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
-      --cacert "$ca" -o "$archive" "$server_url"; then
-      :
-    else
-      echo "ERROR: failed to download qualified FRP artifact from the DRLink Server" >&2
+    url="$(frp_server_local_frp_url "$origin" "$(frp_os)" "$FRP_ARCH")" || {
+      echo "ERROR: paired Server qualified FRP URL is unavailable; no external download was attempted." >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
+    }
+    if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_SERVER_ARTIFACT:-}" ]]; then
+      printf '%s\n' "$url" >>"${FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG:?}"
+      cp "$FRP_UPDATE_HOOK_SERVER_ARTIFACT" "$archive"
+    else
+      if ! declare -F frp_client_server_artifact_curl >/dev/null 2>&1; then
+        echo "ERROR: authenticated DRLink artifact transport is unavailable; no external download was attempted." >&2
+        UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+        return 1
+      fi
+      sums_url="$(frp_server_local_sha256sums_url "$origin")" || {
+        echo "ERROR: paired Server integrity metadata URL is unavailable" >&2
+        UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+        return 1
+      }
+      sums_file="${TMPDIR}/SHA256SUMS"
+      _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
+        frp_client_server_artifact_curl --fail --silent --show-error \
+        --proto '=https' --proto-redir '=https' \
+        --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$sums_file" "$sums_url" || {
+        echo "ERROR: paired Server integrity metadata is unavailable; no external download was attempted." >&2
+        UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+        return 1
+      }
+      sums_path="frp/${TARGET_VERSION}/frp_${TARGET_VERSION}_$(frp_os)_${FRP_ARCH}.tar.gz"
+      expected="$(python3 - "$sums_file" "$sums_path" <<'PY'
+import re, sys
+from pathlib import Path
+matches=[]
+for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
+    fields=line.split()
+    if len(fields)==2 and fields[1].lstrip('*')==sys.argv[2]:
+        matches.append(fields[0].lower())
+if len(matches)!=1 or not re.fullmatch(r'[0-9a-f]{64}',matches[0]):
+    raise SystemExit(1)
+print(matches[0])
+PY
+)" || {
+        echo "ERROR: paired Server FRP checksum is missing or invalid" >&2
+        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
+        return 1
+      }
+      _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
+        frp_client_server_artifact_curl --fail --silent --show-error \
+        --proto '=https' --proto-redir '=https' --retry 3 \
+        --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
+        echo "ERROR: failed to download qualified FRP archive from the DRLink Server; no external download was attempted." >&2
+        UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+        return 1
+      }
     fi
-  else
+  elif [[ -f "$local_archive" ]]; then
+    cp "$local_archive" "$archive" || {
+      echo "ERROR: failed to stage qualified Server-local FRP archive" >&2
+      UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+      return 1
+    }
+  elif [[ "${FRP_UPDATE_ALLOW_GITHUB_FALLBACK:-}" == "1" ]]; then
     local upstream_url
     upstream_url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
-    curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$archive" "$upstream_url" || {
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+      -o "$archive" "$upstream_url" || {
       echo "ERROR: failed to download FRP archive" >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     }
+  else
+    echo "ERROR: qualified FRP package is unavailable; refusing upstream download" >&2
+    UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
+    return 1
   fi
   frp_verify_sha256 "$expected" "$archive" || {
     UPDATE_FAIL_CLASS=INTEGRITY_FAILED
@@ -753,20 +772,6 @@ PY
   }
   case "${UPDATE_ROLE:-server}" in
     client)
-      extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frpc)" || {
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      cp "$extracted" "$EXTRACTED_FRPC"
-      chmod 0755 "$EXTRACTED_FRPC"
-      ;;
-    both)
-      extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frps)" || {
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      cp "$extracted" "$EXTRACTED_FRPS"
-      chmod 0755 "$EXTRACTED_FRPS"
       extracted="$(frp_extract_frp_member "$archive" "$TMPDIR" frpc)" || {
         UPDATE_FAIL_CLASS=STAGING_FAILED
         return 1
@@ -797,26 +802,6 @@ validate_new_binary() {
         UPDATE_FAIL_CLASS=INTEGRITY_FAILED
         return 1
       fi
-      "$EXTRACTED_FRPC" verify -c "$FRPC_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
-      ;;
-    both)
-      if ! frp_validate_frp_binary "$EXTRACTED_FRPS" "$TARGET_VERSION" "$FRP_ARCH"; then
-        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
-        return 1
-      fi
-      if ! frp_validate_frp_binary "$EXTRACTED_FRPC" "$TARGET_VERSION" "$FRP_ARCH"; then
-        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
-        return 1
-      fi
-      "$EXTRACTED_FRPS" verify -c "$FRPS_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
-        UPDATE_FAIL_CLASS=STAGING_FAILED
-        return 1
-      }
       "$EXTRACTED_FRPC" verify -c "$FRPC_CONFIG" || {
         echo "ERROR: configuration is not valid for the target FRP version" >&2
         UPDATE_FAIL_CLASS=STAGING_FAILED
@@ -856,20 +841,59 @@ restart_frp_client_unit() {
 }
 
 restart_frp_unit() {
-  case "${UPDATE_ROLE:-server}" in
-    client) restart_frp_client_unit ;;
-    both)
-      restart_frps || return 1
-      restart_frp_client_unit
-      ;;
-    *) restart_frps ;;
-  esac
+  if [[ "${UPDATE_ROLE:-server}" == "client" ]]; then
+    restart_frp_client_unit
+  else
+    restart_frps
+  fi
 }
 
 # --- main ---
 UPDATE_ROLE=server
 UPDATE_FAIL_CLASS=""
 TXN_OPERATION=frp-update
+# Acquire the same cross-role lock as installers and restore before role
+# detection. This closes the window where a concurrent install could change
+# the host identity after update precheck but before upgrade mutation.
+_frp_update_force_directory_lock=0
+if frp_test_harness_enabled && \
+   [[ "${FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK:-}" == "1" ]]; then
+  _frp_update_force_directory_lock=1
+fi
+if [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || \
+      -n "${DRLINK_HOST_ROLE_LOCK_FILE:-}" || \
+      "$_frp_update_force_directory_lock" == "1" ]]; then
+  _frp_update_host_role_lock="$(frp_host_role_lock_path)"
+  mkdir -p "$(dirname "$_frp_update_host_role_lock")"
+  if [[ -L "$_frp_update_host_role_lock" || \
+        ( -e "$_frp_update_host_role_lock" && ! -f "$_frp_update_host_role_lock" ) ]]; then
+    echo "ERROR: unsafe host role installation lock path." >&2
+    exit 1
+  fi
+  if command -v flock >/dev/null 2>&1 && \
+     [[ "$_frp_update_force_directory_lock" != "1" ]]; then
+    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>>"$_frp_update_host_role_lock"
+    if ! flock -n "$FRP_UPDATE_HOST_ROLE_LOCK_FD"; then
+      echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
+      exit 1
+    fi
+    chmod 600 "$_frp_update_host_role_lock" 2>/dev/null || true
+  else
+    _frp_update_host_role_lock_dir="${_frp_update_host_role_lock}.dir"
+    if [[ -d "$_frp_update_host_role_lock_dir" ]]; then
+      _frp_update_lock_pid="$(cat "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true)"
+      echo "ERROR: shared host-role directory lock exists (owner PID ${_frp_update_lock_pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+      exit 1
+    fi
+    if ! mkdir -m 700 "$_frp_update_host_role_lock_dir" 2>/dev/null; then
+      echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
+      exit 1
+    fi
+    printf '%s\n' "$$" >"$_frp_update_host_role_lock_dir/pid"
+    chmod 600 "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true
+    FRP_UPDATE_HOST_ROLE_LOCK_DIR="$_frp_update_host_role_lock_dir"
+  fi
+fi
 precheck || exit 1
 # Role-correct transaction markers: client frpc update must not use server txn.
 if [[ "$UPDATE_ROLE" == "client" ]]; then
@@ -881,8 +905,9 @@ else
 fi
 export FRP_TXN_ROLE
 
-# On a dual-role host the Server lifecycle lock also protects the shared
-# backup root. Take it before the Agent management lock, never the reverse.
+# Serialize against other lifecycle mutations for the single detected role.
+# The Server lifecycle lock protects the Server backup root; the Agent takes
+# its management lock and then the engine-worker lock.
 CLIENT_LOCK_ACQUIRED=0
 release_update_locks() {
   if [[ -n "${FRP_ENGINE_WORKER_LOCK_FD:-}" ]]; then
@@ -899,7 +924,7 @@ release_update_locks() {
 }
 trap release_update_locks EXIT
 
-if [[ "$HAS_SERVER" == 1 ]]; then
+if [[ "$UPDATE_ROLE" == server ]]; then
   _frp_update_server_lock="$(frp_path /var/lib/drlink/server-lifecycle.lock)"
   mkdir -p "$(dirname "$_frp_update_server_lock")"
   require_cmd flock || exit 1
@@ -909,7 +934,7 @@ if [[ "$HAS_SERVER" == 1 ]]; then
     exit 1
   fi
 fi
-if [[ "$UPDATE_ROLE" != server ]]; then
+if [[ "$UPDATE_ROLE" == client ]]; then
   # Source the matching code first in a checkout; installed paths are the
   # fallback. The test root must be the verified engine harness root.
   if frp_test_harness_enabled; then
@@ -953,9 +978,6 @@ PYWORKERLOCK
 fi
 
 frp_txn_validate_role "$FRP_TXN_ROLE" || exit 1
-if [[ "$UPDATE_ROLE" == both ]]; then
-  frp_txn_validate_role client || exit 1
-fi
 
 PREVIOUS_VERSION="$(frp_parse_binary_version "$FRPS_BIN")"
 PREVIOUS_FRPC_VERSION="$(frp_parse_binary_version "$FRPC_BIN")"
@@ -1000,17 +1022,12 @@ PYINTENT
     *) echo "ERROR: RECOVERY_REQUIRED: Agent runtime state is not verified." >&2; exit 1 ;;
   esac
 fi
-if [[ "$UPDATE_ROLE" == both ]]; then
-  other_operation="$(FRP_TXN_ROLE=client frp_txn_field operation)" || exit 1
-  if [[ -n "$other_operation" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: separate Agent transaction must be resolved first." >&2
-    exit 1
-  fi
-elif [[ "$UPDATE_ROLE" == client ]]; then
-  # A Server engine journal can own both binaries on a dual-role host.
+if [[ "$UPDATE_ROLE" == client ]]; then
+  # A legacy multi-role Server engine journal can still own the Agent engine;
+  # it must be recovered before this single-role Agent update proceeds.
   other_role="$(FRP_TXN_ROLE=server frp_txn_field engine_role)" || exit 1
-  if [[ "$other_role" == both ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: dual-role engine transaction owns this Agent." >&2
+  if [[ -n "$other_role" && "$other_role" != server ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: a legacy multi-role engine transaction owns this Agent." >&2
     exit 1
   fi
 fi
@@ -1021,29 +1038,18 @@ if [[ -n "$pending_operation" ]]; then
 fi
 
 echo "Update role : ${UPDATE_ROLE}"
-if [[ "$UPDATE_ROLE" == "both" ]]; then
-  echo "Current frps: ${PREVIOUS_VERSION}"
-  echo "Current frpc: ${PREVIOUS_FRPC_VERSION}"
-else
-  echo "Current FRP : ${PREVIOUS_VERSION}"
-fi
+echo "Current FRP : ${PREVIOUS_VERSION}"
 echo "Target FRP  : ${TARGET_VERSION}"
 if [[ "$UPDATE_ROLE" == client && "$CLIENT_REPAIR" == 1 ]]; then
   echo "Repair mode : enrolled Agent Relay Engine"
 fi
 
 update_needed=0
-case "$UPDATE_ROLE" in
-  both)
-    [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" || "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
-    ;;
-  client)
-    [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" || "$CLIENT_REPAIR" == "1" ]] && update_needed=1
-    ;;
-  *)
-    [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
-    ;;
-esac
+if [[ "$UPDATE_ROLE" == "client" ]]; then
+  [[ "$PREVIOUS_FRPC_VERSION" != "$TARGET_VERSION" || "$CLIENT_REPAIR" == "1" ]] && update_needed=1
+else
+  [[ "$PREVIOUS_VERSION" != "$TARGET_VERSION" ]] && update_needed=1
+fi
 
 if [[ "$CHECK_ONLY" == "1" ]]; then
   if [[ "$update_needed" == "0" ]]; then
@@ -1089,25 +1095,22 @@ FRP_TXN_MUTATION_STARTED=true \
   frp_txn_write "$TXN_OPERATION" commit "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
 echo "Installing FRP v${TARGET_VERSION}..."
-# A replacement may mutate the destination before returning an error. In a
-# dual-role update, the second replacement may fail after the first succeeds.
+# A replacement may mutate the destination before returning an error.
 # From the first commit attempt onward, every failure must restore the snapshot.
 INSTALLED_NEW=1
 case "$UPDATE_ROLE" in
   client)
     frp_atomic_install "$EXTRACTED_FRPC" "$FRPC_BIN" 0755 || fail_update FILE_COMMIT_FAILED
     ;;
-  both)
-    frp_atomic_install "$EXTRACTED_FRPS" "$FRPS_BIN" 0755 || fail_update FILE_COMMIT_FAILED
-    if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY:-}" == 1 ]]; then
-      fail_update FILE_COMMIT_FAILED
-    fi
-    frp_atomic_install "$EXTRACTED_FRPC" "$FRPC_BIN" 0755 || fail_update FILE_COMMIT_FAILED
-    ;;
   *)
     frp_atomic_install "$EXTRACTED_FRPS" "$FRPS_BIN" 0755 || fail_update FILE_COMMIT_FAILED
     ;;
 esac
+# Test hook: fail after the binary was committed so the snapshot rollback of
+# a partially committed engine update is exercised.
+if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY:-}" == 1 ]]; then
+  fail_update FILE_COMMIT_FAILED
+fi
 
 # The commit receipt must survive restart, a disconnected management session,
 # and failed rollback. A version on disk is not a successful live update.
@@ -1128,12 +1131,7 @@ if [[ "$UPDATE_ROLE" != server && "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
   echo "Agent engine files updated; runtime remains inactive, live relay not verified."
 fi
 echo
-if [[ "$UPDATE_ROLE" == "both" ]]; then
-  echo "Previous frps: ${PREVIOUS_VERSION}"
-  echo "Previous frpc: ${PREVIOUS_FRPC_VERSION}"
-  echo "Current frps : $(frp_parse_binary_version "$FRPS_BIN")"
-  echo "Current frpc : $(frp_parse_binary_version "$FRPC_BIN")"
-elif [[ "$UPDATE_ROLE" == "client" ]]; then
+if [[ "$UPDATE_ROLE" == "client" ]]; then
   echo "Previous : ${PREVIOUS_FRPC_VERSION}"
   echo "Current  : $(frp_parse_binary_version "$FRPC_BIN")"
 else

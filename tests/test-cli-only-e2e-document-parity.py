@@ -14,7 +14,7 @@ FCS = ROOT / "docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md"
 MASTER = ROOT / "docs/PRODUCT_MASTER.md"
 GEN = ROOT / "tools/generate_cli_only_e2e_contract.py"
 PATTERN = re.compile(r"^## ((?:U|O|A|S|C|P|X)-\d{3})\s+[—:-]", re.M)
-EXCLUDED = {"U-007","U-011","O-013","O-014","A-006","C-006","P-011",
+EXCLUDED = {"U-007","U-011","A-006","C-006","P-011",
             "X-001","X-002","X-003","X-004","X-005","X-007","X-008","X-009","X-010"}
 
 def module():
@@ -25,15 +25,59 @@ def module():
     return value
 
 class CLIDerivationContractTest(unittest.TestCase):
-    def test_original_116_preserved_and_direct_100(self):
+    def test_original_116_preserved_and_direct_102(self):
         parent=PATTERN.findall(SOURCE.read_text(encoding="utf-8"))
         direct=PATTERN.findall(CLI.read_text(encoding="utf-8"))
         self.assertEqual(len(parent),116)
         self.assertEqual(len(set(parent)),116)
-        self.assertEqual(len(direct),100)
-        self.assertEqual(len(set(direct)),100)
+        self.assertEqual(len(direct),102)
+        self.assertEqual(len(set(direct)),102)
         self.assertEqual(set(parent)-set(direct),EXCLUDED)
         self.assertEqual(set(direct),set(parent)-EXCLUDED)
+        self.assertIn("## O-013 — Direct one-resource CLI workflow", CLI.read_text(encoding="utf-8"))
+        self.assertIn("## O-014 — Direct multi-resource ConfigurationBundle workflow", CLI.read_text(encoding="utf-8"))
+
+    def test_configuration_workflow_does_not_require_ai_configuration_adviser(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        self.assertIn("direct operator editing, atomicity", source)
+        self.assertIn("exercise the supported direct CLI and ConfigurationBundle workflows", source)
+        self.assertNotIn("Export->AI->Reapply", source)
+        self.assertNotIn("Export -> AI -> Reapply", source)
+        self.assertNotIn("AI ConfigurationBundle", source)
+        # Retain the distinct AI/MCP product acceptance and applicable mirrors.
+        self.assertIn("separate actual AI/MCP user evidence only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior", source)
+        self.assertIn("only for scenarios that exercise AI Identity, AI Access, OAuth, or Native MCP behavior", source)
+        section=source.split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertIn("RETAINED_AI_MCP_RESULT/EVIDENCE|NOT_APPLICABLE_WITH_REASON", section)
+        self.assertIn("Do not require an external AI configuration adviser or mirror", section)
+        self.assertNotIn("one AI-assisted use-case record", section)
+
+    def test_full_user_e2e_requires_ai_mcp_evidence_only_where_applicable(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        dimension_b = source.split("### Dimension B —", 1)[1].split("### Dimension C —", 1)[0]
+        self.assertIn("actual AI/MCP user evidence only for scenarios that exercise", dimension_b)
+        self.assertIn("O-013 and O-014 are direct CLI/Bundle scenarios", dimension_b)
+        self.assertNotIn("For **every applicable Direct CLI semantic intent", dimension_b)
+
+        section = source.split("### 6.8 Use-case-driven functional completeness", 1)[1].split("# 7. User scenarios", 1)[0]
+        self.assertIn("do not repeat every ordinary cli use case through an external adviser", section.lower())
+        self.assertIn("required AI/MCP scenarios cannot use N/A", section)
+        self.assertNotIn("Every applicable use case above must be executed twice", section)
+        self.assertNotIn("PUBLIC_COMMANDS_WITHOUT_AI_ASSISTED_USE", source)
+        self.assertNotIn("USE_CASES_WITHOUT_AI_MIRROR", source)
+
+    def test_a016_maps_retained_ai_mcp_and_direct_bundle_scenarios(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        section=source.split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertIn("Retained AI/MCP workflow", section)
+        self.assertIn("AI Identity/AI Access", section)
+        self.assertIn("retained Native MCP/AI Access", section)
+        self.assertIn("direct export, edit, test, diff, apply, and reapply", section)
+        self.assertNotIn("AI one-shot", section)
+        self.assertNotIn("Export -> AI -> Reapply", section)
+        cli_section=CLI.read_text(encoding="utf-8").split("## A-016 —",1)[1].split("## A-017 —",1)[0]
+        self.assertNotIn("RETAINED_AI_MCP_RESULT/EVIDENCE", cli_section)
+        self.assertIn("This direct-only profile does not require external AI configuration adviser or mirror evidence", cli_section)
 
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()

@@ -5,6 +5,8 @@
 **Draft inventory:** [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md).
 **Date:** 2026-11-01. This document concerns test-method improvements, not product changes, feature de-scoping, or release approval.
 
+**Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations and authorized actual VMs only; no alternative test infrastructure may replace missing native hosts.
+
 ## 1. Non-negotiable quality and coexistence rules
 
 1. Preserve all 116 IDs, scenario assertions, genuine Direct/AI roles where required, negative security cases, supported platform and topology claims, real traffic, applicable 3,600-second soak and two complete same-HEAD Full Real E2E PASS runs. A Smoke, Delta or historical result does not replace any qualifying full run.

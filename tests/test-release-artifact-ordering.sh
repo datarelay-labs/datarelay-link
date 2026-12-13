@@ -13,6 +13,8 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 HEAD_COMMIT="$(git rev-parse HEAD)"
+TMPDIR_SBOM="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_SBOM"' EXIT
 
 # --- Derived metadata must stay out of SHA256SUMS ----------------------------
 for meta in SHA256SUMS release-manifest.json dist/sbom.spdx.json; do
@@ -22,6 +24,49 @@ for meta in SHA256SUMS release-manifest.json dist/sbom.spdx.json; do
 done
 pass "SHA256SUMS_EXCLUDES_METADATA"
 
+# Evidence-only updates must not change the product checksum set, while a
+# product-file edit must still be detected. Exercise the real checksum scripts
+# in a disposable Git repository so the test never edits this worktree.
+EVIDENCE_FIXTURE="$TMPDIR_SBOM/evidence-fixture"
+mkdir -p "$EVIDENCE_FIXTURE/scripts" "$EVIDENCE_FIXTURE/run-logs"
+cp scripts/update-sha256sums.sh scripts/verify-sha256sums.sh \
+  scripts/verify-release-manifest-artifacts.sh "$EVIDENCE_FIXTURE/scripts/"
+cp scripts/generate-evidence-manifest.py "$EVIDENCE_FIXTURE/scripts/"
+printf 'product-v1\n' >"$EVIDENCE_FIXTURE/product.txt"
+printf '{"artifacts":{}}\n' >"$EVIDENCE_FIXTURE/release-manifest.json"
+(
+  cd "$EVIDENCE_FIXTURE"
+  git init -q
+  git config user.name 'Artifact test'
+  git config user.email 'artifact-test@example.invalid'
+  git add scripts product.txt release-manifest.json
+  git -c commit.gpgsign=false commit -qm fixture
+  candidate="$(git rev-parse HEAD)"
+  ./scripts/update-sha256sums.sh >/dev/null
+  cp SHA256SUMS checksums.before
+  printf 'receipt-one\n' >run-logs/receipt.md
+  git add run-logs/receipt.md
+  ./scripts/update-sha256sums.sh >/dev/null
+  cmp -s checksums.before SHA256SUMS || exit 20
+  first_manifest="$(python3 ./scripts/generate-evidence-manifest.py --candidate-sha "$candidate")"
+  first_digest="${first_manifest#EVIDENCE_MANIFEST_SHA256=}"
+  first_digest="${first_digest%%$'\n'*}"
+  printf 'receipt-two\n' >run-logs/receipt.md
+  second_manifest="$(python3 ./scripts/generate-evidence-manifest.py --candidate-sha "$candidate")"
+  second_digest="${second_manifest#EVIDENCE_MANIFEST_SHA256=}"
+  second_digest="${second_digest%%$'\n'*}"
+  [[ "$first_digest" != "$second_digest" ]] || exit 22
+  [[ "$second_manifest" == *"EVIDENCE_CANDIDATE_SHA=$candidate"* ]] || exit 24
+  cmp -s checksums.before SHA256SUMS || exit 23
+  ./scripts/verify-sha256sums.sh >/dev/null
+  printf '{"artifacts":{"evidence":{"path":"run-logs/receipt.md","sha256":"%064d"}}}\n' 0 >release-manifest.json
+  if ./scripts/verify-release-manifest-artifacts.sh >/dev/null 2>&1; then exit 25; fi
+  printf '{"artifacts":{}}\n' >release-manifest.json
+  printf 'product-v2\n' >product.txt
+  if ./scripts/verify-sha256sums.sh >/dev/null 2>&1; then exit 21; fi
+) || fail "EVIDENCE_EXCLUDED_PRODUCT_INTEGRITY_RETAINED"
+pass "EVIDENCE_EXCLUDED_PRODUCT_INTEGRITY_RETAINED"
+
 # The SBOM cannot be tracked: a committed file cannot record the hash of the
 # commit that contains it, so a tracked SBOM can never bind to its own release.
 if git ls-files --error-unmatch dist/sbom.spdx.json >/dev/null 2>&1; then
@@ -30,9 +75,6 @@ fi
 pass "SBOM_NOT_TRACKED"
 
 # --- SBOM generation is deterministic for a fixed commit ---------------------
-TMPDIR_SBOM="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_SBOM"' EXIT
-
 python3 ./scripts/generate-sbom.py -o "$TMPDIR_SBOM/a.json" --source-commit "$HEAD_COMMIT" >/dev/null
 python3 ./scripts/generate-sbom.py -o "$TMPDIR_SBOM/b.json" --source-commit "$HEAD_COMMIT" >/dev/null
 cmp -s "$TMPDIR_SBOM/a.json" "$TMPDIR_SBOM/b.json" ||
@@ -59,9 +101,13 @@ for meta in ('SHA256SUMS', 'release-manifest.json', 'dist/sbom.spdx.json'):
     if meta in names:
         print('FAIL SBOM_SELF_REFERENCE: inventory lists %s' % meta)
         raise SystemExit(1)
+if any((p.get('name') or '').startswith('run-logs/') for p in doc['packages']):
+    print('FAIL SBOM_EVIDENCE_EXCLUSION: run-logs path is in product inventory')
+    raise SystemExit(1)
 PY
 pass "SBOM_COMMIT_BINDING"
 pass "SBOM_SELF_REFERENCE"
+pass "SBOM_EVIDENCE_EXCLUSION"
 
 WRONG_COMMIT="0000000000000000000000000000000000000000"
 if python3 ./scripts/generate-sbom.py -o "$TMPDIR_SBOM/c.json" \

@@ -31,8 +31,8 @@ PROFILE_ALIASES = {'baseline-linux':'ubuntu-24.04','linux':'ubuntu-24.04','ubunt
  'al2023':'amazon-linux-2023','aws':'amazon-linux-2023','macos':'macos-arm64','windows':'windows-10'}
 # Compatibility with existing callers that have no owner-local assignment file.
 LEGACY_PROFILES = ('ubuntu-24.04','amazon-linux-2023','rocky-linux-8.10','rocky-linux-9.4','macos-arm64','windows-10')
-LEGACY_READINESS = frozenset({'frp-e2e-server','frp-e2e-client','frp-e2e-aws','frp-e2e-rocky8','frp-e2e-rocky9-rescue','frp-e2e-windows'})
-LEGACY_EXCLUDED = frozenset({'frp-e2e-linux114','frp-e2e-macos'})
+LEGACY_READINESS = frozenset({'frp-e2e-server','frp-e2e-client','frp-e2e-aws','frp-e2e-rocky8','frp-e2e-rocky9','frp-e2e-rocky9-rescue','frp-e2e-linux114','frp-e2e-windows'})
+LEGACY_EXCLUDED = frozenset({'frp-e2e-macos'})
 
 
 def validate(data):

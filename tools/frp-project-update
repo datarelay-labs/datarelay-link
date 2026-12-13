@@ -93,7 +93,7 @@ for url in "$sums_url" "$bundle_url"; do
 done
 
 echo "Downloading release checksum metadata..."
-curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$sums" "$sums_url" || {
+curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$sums" "$sums_url" || {
   echo "ERROR: release checksum metadata is unavailable for channel ${FRP_RESOLVED_RELEASE_CHANNEL}, source ${FRP_RESOLVED_SOURCE_REF}." >&2
   echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
   exit 1
@@ -105,7 +105,7 @@ if [[ -z "$expected" ]]; then
 fi
 
 echo "Downloading server project update bundle..."
-curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$bundle" "$bundle_url" || {
+curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$bundle" "$bundle_url" || {
   echo "ERROR: the verified product update artifact is unavailable for channel ${FRP_RESOLVED_RELEASE_CHANNEL}, source ${FRP_RESOLVED_SOURCE_REF}." >&2
   echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
   exit 1

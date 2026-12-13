@@ -25,7 +25,10 @@ drlink_online_install() (
   trap 'rm -rf -- "$work"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  base="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$ref"
+  base="${FRP_SERVER_PACKAGE_BASE_URL:-https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$ref}"
+  [[ "$base" == https://* && "$base" != *'?'* && "$base" != *'#'* && "$base" != *@* ]] ||
+    fail 'Package base URL must be HTTPS and must not contain credentials, a query, or a fragment.'
+  base="${base%/}"
   fetch() {
     local rel="$1" digest="$2" size="$3" dest="$4"
     printf '\nDownloading %s (%s bytes)...\n' "${rel##*/}" "$size" >&2

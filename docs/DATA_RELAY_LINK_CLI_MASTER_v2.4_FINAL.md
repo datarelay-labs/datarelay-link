@@ -1,7 +1,7 @@
-# Data Relay Link v2.4 — CLI & AI Configuration Master
+# Data Relay Link v2.4 — CLI Master
 
 **Status:** Canonical Source of Truth — Final Implementation Freeze
-**Scope:** DRLink CLI, Server/Agent roles, Objects/Groups, Access Policy, Remote Service, Relay Host, Fixed TCP, AI Identity, AI-generated CLI, ConfigurationBundle, validation/error/rollback semantics, and end-to-end operator scenarios
+**Scope:** DRLink CLI, Server/Agent roles, Objects/Groups, Access Policy, Remote Service, Relay Host, Fixed TCP, AI Identity and Access, ConfigurationBundle, validation/error/rollback semantics, and end-to-end operator scenarios
 **Version line:** v2.4
 **Last updated:** 2026-09-18
 **Revision:** FINAL — implementation-ready simulation PASS
@@ -10,14 +10,14 @@
 
 ## 0. Purpose and authority
 
-This document is the single authoritative specification for Data Relay Link (DRLink) CLI and AI-assisted configuration behavior.
+This document is the single authoritative specification for Data Relay Link (DRLink)'s public CLI behavior.
 
 If another implementation, help text, example, test, or document disagrees with this document, this document defines the intended CLI/UX behavior.
 
 The goals are:
 
 - a small and consistent mental model;
-- the same semantics for human Wizard, AI one-shot CLI, and ConfigurationBundle;
+- the same semantics for human Wizard, one-shot CLI CLI, and ConfigurationBundle;
 - safe copy/paste workflows;
 - no partial configuration on validation failure;
 - clear separation between DRLink Server configuration and Agent Host local configuration;
@@ -96,7 +96,7 @@ AI Access Log
 Server-side configuration/revision/audit operations
 ```
 
-The Server may inspect Agent and Remote Service state, but it does not perform Agent lifecycle operations.
+The Server may inspect Agent and Remote Service state and request an owning Agent to create, edit or delete a Remote Service; it does not perform Agent lifecycle operations.
 
 ---
 
@@ -114,7 +114,14 @@ Agent-local diagnostics
 Agent-local ConfigurationBundle
 ```
 
-Remote Service mutation happens on the Agent Host that owns the Remote Service.
+Remote Service mutation happens on the Agent Host that owns the Remote Service, including authenticated, typed Server-operator requests.
+
+An Agent operator may assign an optional public service hostname when creating
+or editing a Remote Service. The hostname is a fully qualified DNS name owned
+by that service; configure DNS and a matching backend certificate yourself.
+The Server continues to allocate the public port and relay the TLS stream
+without terminating or rewriting it. Apps that set parent-domain cookies or
+redirect to a fixed origin may need their own base-URL configuration.
 
 If the Remote Service destination is another host, the current Agent Host acts as the Relay Host.
 
@@ -328,7 +335,7 @@ Value : github.com
 3) Cancel
 ```
 
-AI one-shot creation:
+one-shot CLI creation:
 
 ```text
 set network-object github type fqdn value github.com
@@ -361,7 +368,7 @@ Human creation:
 set network-group approved-admins
 ```
 
-AI one-shot example:
+one-shot CLI example:
 
 ```text
 set network-group approved-admins members office-admin,vpn-admin,partner-admin
@@ -517,7 +524,7 @@ UDP is not offered in the normal public Service Object Wizard. v2.4 Remote Servi
 consumers are TCP / Fixed TCP only. UDP remains creatable via explicit AI/one-shot
 commands where a non-Remote-Service consumer still needs it.
 
-AI one-shot:
+one-shot CLI:
 
 ```text
 set service-object postgres type tcp port 5432
@@ -625,7 +632,7 @@ Port     : 1521
 3) Cancel
 ```
 
-AI one-shot:
+one-shot CLI:
 
 ```text
 set service-object legacy-db type fixed-tcp port 1521
@@ -668,7 +675,7 @@ Human creation:
 set service-group web-services
 ```
 
-AI one-shot:
+one-shot CLI:
 
 ```text
 set service-group web-services members http,https
@@ -728,7 +735,7 @@ Human creation:
 set permission-object read-only
 ```
 
-AI one-shot:
+one-shot CLI:
 
 ```text
 set permission-object read-only permissions host-info,process-read,file-read
@@ -746,7 +753,7 @@ Human creation:
 set permission-group operations
 ```
 
-AI one-shot example:
+one-shot CLI example:
 
 ```text
 set permission-group operations members read-only,operator
@@ -1022,9 +1029,9 @@ The selected mode is saved with the policy.
 
 ---
 
-# 19. AI one-shot first Rule and Policy Mode
+# 19. one-shot CLI first Rule and Policy Mode
 
-AI one-shot commands are non-interactive.
+one-shot CLI commands are non-interactive.
 
 If no Policy Mode exists yet, the first Remote Access or Internet Access one-shot Rule must include mode. Internet Access accepts whitelist only; Remote Access accepts blacklist or whitelist. AI Access has no mode parameter and initializes WHITELIST with its first valid Rule.
 
@@ -1149,6 +1156,26 @@ enabled / disabled
 One reviewed wizard selects the default OS user, additional users and explicit root where appropriate. Read-only has no general shell. The normative workflow, runtime selection and migration are defined in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract).
 
 ---
+
+## 20.4 Optional Rule expiry
+
+Only an enabled WHITELIST allow Rule of Remote Access, Internet Access or AI Access can carry an expiry.
+It is an optional property of the existing Rule, set with the one-shot tail field
+`expires 24h | expires <RFC3339 with offset> | expires never` and shown in the Wizard review and in
+`show ... <RULE>` as the absolute time plus remaining time.
+
+- New Rules are permanent and an edit that omits `expires` preserves the stored value.
+- The value is stored in UTC. A relative duration is resolved once at the committed mutation and never on
+  preview, replay, restart or restore.
+- `expired` and `disabled` are distinct states. Expired Rules are retained; a reviewed later `expires` or
+  `never` reactivates an enabled expired Rule. No timer deletes or disables anything.
+- Evaluation reads the clock for every new authorization, including a queued AI job before it starts, and
+  fails closed on an unreadable value. When the last Rule expires the WHITELIST still denies; Remote Access
+  does not fall back to the no-policy ALLOW.
+- Expiry is admission-only: connections, sessions and jobs already admitted are not terminated. The Wizard
+  review and `help` say so.
+- A live Internet Access or Fixed TCP session is re-authorized against the address it is actually connected to.
+  Disabling, removing or changing the Rule ends it; a lapsed expiry does not.
 
 # 21. Human Rule Wizard
 
@@ -1577,7 +1604,7 @@ Connection:
   ssh -p 6101 user@drlink.example
 ```
 
-AI one-shot in Agent context:
+one-shot CLI in Agent context:
 
 ```text
 set remote-service ssh-access destination this-host service ssh enabled
@@ -1585,6 +1612,8 @@ set remote-service ssh-access destination this-host service ssh enabled
 ```
 
 `SERVICE` is a Server-defined TCP or Fixed TCP Service Object. The Server owns endpoint allocation/reservation; the Agent does not choose the public endpoint port.
+
+The Agent Host accepts `this-host` or a registered Network Object / supported Managed Host name as the destination. A literal IP or FQDN must first be registered as a Network Object on the Server, then synchronized to the Agent; the Agent never creates Server-owned objects. A new Remote Service name creates a service; an existing name opens its edit Wizard and Review shows Before / After.
 
 ---
 
@@ -1633,7 +1662,7 @@ The Relay Host is implied by the Agent Host on which the command is executed.
 
 There is no need for a separate Relay-host mutation command.
 
-AI one-shot on `branch-gateway`:
+one-shot CLI on `branch-gateway`:
 
 ```text
 set remote-service internal-db-postgres destination internal-db service postgres enabled
@@ -2140,11 +2169,9 @@ This is ordinary validation and prevents duplicate public endpoints for an ident
 
 ---
 
-# 43. Server visibility of Remote Services
+# 43. Server management of Remote Services
 
-Remote Service mutation is Agent-local.
-
-The Server can inspect Remote Service state.
+Remote Service mutation remains Agent-local. The Server can inspect Remote Service state and queue a host-bound typed request for a compatible Agent to apply using its existing local operation.
 
 Example:
 
@@ -2171,7 +2198,34 @@ NAME                  DESTINATION   SERVICE    ENDPOINT                 STATUS
 internal-db-postgres  internal-db   postgres   drlink.example:6102      DEGRADED
 ```
 
-The Server does not use these read commands to mutate Agent-local Remote Service configuration.
+The read commands remain read-only. Server-side operator mutations use:
+
+~~~text
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
+set managed-host <HOST> remote-service <NAME> destination this-host service https hostname app.example.com enabled
+set managed-host <HOST> remote-service <NAME> hostname none
+set managed-host <HOST> remote-service <NAME> disabled
+unset managed-host <HOST> remote-service <NAME>
+~~~
+
+The named form opens a reviewed wizard; deletion requires confirmation. Tab
+after the host selector offers group and remote-service. Requests are durable
+and host-bound, authenticated by the existing management channel, and
+acknowledged with publication evidence. PENDING never means active. An old
+receipt must not reapply an operation; a conflicting local definition fails
+rather than being overwritten. The Agent remains the local configuration
+authority, and the Server remains the endpoint and access-policy authority.
+An optional `hostname <FQDN|none>` assigns or clears the per-service public
+hostname through the same reviewed Agent request and publication receipt.
+The same-pool endpoint is preserved. No policy grant is created by this
+command. The Linux/macOS Python lifecycle worker and the Windows PowerShell
+Agent apply the request through the same local `set`/`unset remote-service`
+path under the client lock. Linux behavior is covered by automated tests;
+native Windows/macOS execution and the real-network E2E are separate
+verification items that have not been run for this change. The wizard offers
+only TCP/Fixed TCP Service Objects and Groups, may create a missing Service
+Object inline, and an Apply that changes nothing writes no revision.
 
 ---
 
@@ -2744,9 +2798,9 @@ domains.
 The initial screen and `show status` should identify the role clearly.
 ---
 
-# 52. AI-assisted configuration principles
+# 52. Direct CLI and ConfigurationBundle
 
-AI is a configuration assistant, not a separate configuration plane.
+The public configuration interfaces are the canonical CLI and ConfigurationBundle.
 
 Two workflows exist.
 
@@ -2761,13 +2815,13 @@ B. Multiple dependent Resources
 → test / diff / apply
 ```
 
-Human Wizard, AI one-shot, and ConfigurationBundle must converge to the same Change Plan and final authoritative state.
+The guided CLI and ConfigurationBundle converge to the same Change Plan and final authoritative state. An external tool may prepare ordinary public CLI input or a Bundle, but DRLink does not provide a separate AI configuration control plane.
 
 ---
 
-# 53. AI one-shot: complete command rule
+# 53. Complete one-shot command rule
 
-AI should not generate a chain of incomplete mutation commands.
+Do not split one new Resource across incomplete mutation commands.
 
 For a new Resource, required fields must be complete in one command.
 
@@ -2805,7 +2859,7 @@ changes only the Rule enabled state.
 
 ---
 
-# 54. One-shot new Resource completeness
+# 54. New Resource completeness
 
 A new Resource must not be partially created.
 
@@ -2833,7 +2887,7 @@ When no Policy Mode exists, Remote Access requires `mode blacklist|whitelist` an
 
 # 55. Missing dependency handling
 
-AI one-shot must not silently create missing dependencies.
+One-shot commands must not silently create missing dependencies.
 
 Example:
 
@@ -2857,7 +2911,7 @@ or use a ConfigurationBundle to create the dependencies and Rule together.
 
 # 56. Public names, not hidden IDs
 
-AI and users operate with public names.
+Operators use public names.
 
 Example:
 
@@ -2916,7 +2970,7 @@ Example request:
 
 > Create SSH Remote Service on ubuntu-prod and allow office-admin to access it.
 
-AI should split this into:
+Split this request into:
 
 ```text
 Agent Host operation / Agent ConfigurationBundle
@@ -3539,9 +3593,9 @@ configurationBundle:
 
 ---
 
-# 66. AI output for ConfigurationBundle
+# 66. ConfigurationBundle input format
 
-When a user asks AI for a ConfigurationBundle intended for direct paste, AI should output raw Bundle YAML only.
+When pasting a ConfigurationBundle, provide raw Bundle YAML only.
 
 It should not include prose inside the pasted block.
 
@@ -3605,7 +3659,7 @@ Remote Service endpoint ports remain unchanged.
 
 ---
 
-# 69. Export → AI → Reapply
+# 69. Export, review, and reapply
 
 Server export:
 
@@ -3618,8 +3672,7 @@ Workflow:
 ```text
 DRLink
 → export
-→ user gives exported configuration to AI
-→ AI modifies public configuration
+→ operator reviews or edits public configuration
 → test
 → diff
 → review
@@ -4509,9 +4562,9 @@ Saved Rules become effective again.
 
 ---
 
-# 90. Scenario — AI one-shot first Rule
+# 90. Scenario — one-shot CLI first Rule
 
-User asks AI:
+Operator request:
 
 > Create a DRLink command that allows only office-network to access github over HTTPS.
 
@@ -4535,7 +4588,7 @@ No partial Resource is created.
 
 ---
 
-# 91. Scenario — AI one-shot missing Object
+# 91. Scenario — one-shot CLI missing Object
 
 AI generates:
 
@@ -4563,7 +4616,7 @@ The user can paste this error back to AI to regenerate a valid configuration.
 
 # 92. Scenario — Server ConfigurationBundle multi-resource
 
-User asks AI:
+Operator request:
 
 > From office-network, allow only github.com over HTTPS.
 
@@ -4676,15 +4729,15 @@ Endpoint reservation retained
 
 ---
 
-# 94. Scenario — cross-context AI request
+# 94. Scenario — cross-context request
 
-User asks AI:
+Operator request:
 
 > On ubuntu-prod create SSH Remote Service and allow only office-admin to use it.
 
-AI must not pretend this is one distributed atomic Bundle.
+This is not one distributed atomic Bundle.
 
-AI produces two context-specific operations.
+Use two context-specific operations.
 
 Agent Host (`ubuntu-prod`):
 
@@ -4783,7 +4836,7 @@ A previous successful test of Bundle A has no authority over Bundle B.
 
 ---
 
-# 98. Scenario — Export → AI → Reapply
+# 98. Scenario — Export, review, and reapply
 
 User:
 
@@ -4793,11 +4846,11 @@ system export configuration current.yaml
 
 The export contains no real authentication secrets.
 
-User asks AI:
+Operator request:
 
 > Add a Remote Access blocking Rule for partner-office.
 
-AI edits only public configuration.
+The operator reviews and edits only public configuration.
 
 User:
 
@@ -5017,7 +5070,7 @@ No changes were applied.
 
 # 104. Operational invariants
 
-The following invariants must hold across Human Wizard, AI one-shot, and ConfigurationBundle.
+The following invariants must hold across Human Wizard, one-shot CLI, and ConfigurationBundle.
 
 ```text
 Same intent
@@ -5225,6 +5278,23 @@ On `ubuntu-prod`:
 set remote-service ssh-access destination this-host service ssh enabled
 ```
 
+Optional unique HTTPS origin:
+
+```text
+set remote-service portal destination this-host service https hostname portal.example.net enabled
+```
+
+Enter `hostname none` to clear an assignment. The hostname-plus-allocated-port
+endpoint remains available. In `single443` mode, shared-443 routing is disabled
+by default and requires `remote_service_sni_enabled: true` plus a DNS control
+hostname. When enabled, the project-owned frontend routes the assigned hostname
+on shared TCP/443 by exact TLS SNI, preserving
+end-to-end TLS to the Remote Service. DNS and the service certificate are
+operator-managed. Unknown or absent SNI closes without HTTP fallback. In
+`direct` mode the service uses its allocated public port. Applications that
+set parent-domain cookies or redirect to a fixed origin still need their own
+base-URL configuration.
+
 ---
 
 ## Create relayed PostgreSQL Remote Service
@@ -5283,7 +5353,7 @@ unset remote-access policy
 
 ---
 
-## AI one-shot partial edit of existing Rule
+## one-shot CLI partial edit of existing Rule
 
 ```text
 set remote-access block-partner-ssh disabled
@@ -5293,7 +5363,7 @@ Only the enabled state changes.
 
 ---
 
-## Test AI-generated Bundle from stdin
+## Test ConfigurationBundle from stdin
 
 ```text
 test configuration -
@@ -5307,7 +5377,7 @@ Paste raw YAML and finish with:
 
 ---
 
-## Diff AI-generated Bundle
+## Diff ConfigurationBundle
 
 ```text
 system diff configuration -
@@ -5315,7 +5385,7 @@ system diff configuration -
 
 ---
 
-## Apply AI-generated Bundle
+## Apply ConfigurationBundle
 
 ```text
 system apply configuration -

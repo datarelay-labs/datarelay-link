@@ -1,7 +1,7 @@
 # Data Relay Link — Remote Services and Remote Access
 
 > **Status:** v2.4 operator/developer guide
-> **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`.
+> **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`.
 
 ## 1. Two separate concepts
 

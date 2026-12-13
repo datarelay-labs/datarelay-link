@@ -171,6 +171,11 @@ for path in root.rglob("*"):
     # governance to fail.
     if "e2e-reports" in path.parts:
         continue
+    # run-all.sh installs its pinned MCP SDK in the ignored repository-local
+    # .venv tree. Third-party package text is not product source and must not
+    # participate in product-default consistency checks.
+    if ".venv" in path.parts:
+        continue
     if not path.is_file() or ".git" in path.parts or "frp_" in path.name and path.suffix == "":
         continue
     if any(p.startswith(".") for p in path.parts if p not in (".",)):

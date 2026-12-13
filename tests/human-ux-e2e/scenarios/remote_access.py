@@ -46,28 +46,22 @@ def hux_ra_001(env: ScenarioEnv) -> None:
 
     h = env.ensure_server()
     _seed_objects(h.server_plane)
-    out: list[str] = []
-    # Typical wizard: mode, source, destination, service, enabled/apply — tolerate Cancel-safe path
-    # Use oneshot path via CLI for deterministic create if wizard prompts vary.
-    set_wizard_io(None)
-    s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
-    r = s.run(
-        "set",
-        "remote-access",
-        "office-ssh",
-        "mode",
-        "whitelist",
-        "source",
-        "office-admin",
-        "destination",
-        "lab-host",
-        "service",
-        "ssh",
-        "enabled",
-    )
-    expect_true(r.rc == 0, "Remote Access create failed", evidence=r.combined)
-    row = v24.get_access_rule(h.server_plane, "remote", "office-ssh") if hasattr(v24, "get_access_rule") else True
-    expect_true(row is not None, "Rule missing after create")
+    # Drive the real Wizard (ScriptedIO answers) rather than a one-shot CLI create: the first
+    # Rule also asks the Policy Mode, then Source, Destination, Service, Enabled and Review (1 = Apply).
+    scripted = ScriptedIO(["whitelist", "office-admin", "lab-host", "ssh", "", "1"])
+    set_wizard_io(scripted)
+    try:
+        rc = run_access_rule_wizard(h.server_plane, "remote-access", "office-ssh")
+    finally:
+        set_wizard_io(None)
+    transcript = "".join(scripted.out)
+    expect_true(rc == 0, "Remote Access Wizard did not finish", evidence=transcript)
+    expect_contains(transcript, "Review", "Wizard review step was not shown")
+    row = h.server_plane._get_rule("remote", "office-ssh")
+    expect_true(row is not None, "Rule missing after the Wizard applied", evidence=transcript)
+    expect_true(row["enabled"] == 1, "Wizard stored a different Enabled value than reviewed", evidence=transcript)
+    expect_contains(transcript, "Source      : office-admin", "Review did not show the chosen Source")
+    expect_contains(transcript, "Destination : lab-host", "Review did not show the chosen Destination")
 
 
 @scenario(

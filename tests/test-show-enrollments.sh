@@ -23,6 +23,7 @@ root = Path(sys.argv[1])
   'bootstrap_dir': '/var/lib/drlink/bootstrap',
   'tls_ca_cert': '/etc/drlink/pki/ca.crt',
   'deployment_mode': 'direct',
+  'enrollment_retention_days': 90,
   'public_ip': '203.0.113.10',
   'frp_control_public_port': 8443,
   'allocator_public_url': 'https://203.0.113.10:8443/enroll',
@@ -64,6 +65,31 @@ pass "CREATE_ENROLLMENT_TRACKING_ID"
 
 python3 "$ENROLL" >"$WORK/list1.out"
 grep -q 'ID.*TYPE.*LABEL.*CREATED.*EXPIRES.*STATE' "$WORK/list1.out" || fail "header"
+grep -q 'Terminal records are automatically retained for 90 days\.' "$WORK/list1.out" \
+  || fail "SHOW_ENROLLMENTS_CONFIGURED_RETENTION"
+pass "SHOW_ENROLLMENTS_CONFIGURED_RETENTION"
+python3 - "$TREE/etc/drlink/config.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+cfg = json.loads(path.read_text())
+cfg['enrollment_retention_days'] = 'invalid'
+path.write_text(json.dumps(cfg) + '\n')
+PY
+python3 "$ENROLL" >"$WORK/list-invalid-retention.out"
+grep -q 'Terminal records are automatically retained for unavailable (ERROR: enrollment_retention_days must be an integer' \
+  "$WORK/list-invalid-retention.out" || fail "SHOW_ENROLLMENTS_INVALID_RETENTION_VISIBLE"
+! grep -q 'automatically retained for 30 days' "$WORK/list-invalid-retention.out" \
+  || fail "SHOW_ENROLLMENTS_INVALID_RETENTION_NOT_SILENTLY_DEFAULTED"
+pass "SHOW_ENROLLMENTS_INVALID_RETENTION_VISIBLE"
+python3 - "$TREE/etc/drlink/config.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+cfg = json.loads(path.read_text())
+cfg['enrollment_retention_days'] = 90
+path.write_text(json.dumps(cfg) + '\n')
+PY
 grep -E "^${MANUAL_ID}[[:space:]]+manual[[:space:]]+manual-a" "$WORK/list1.out" | grep -q 'pending' \
   || fail "MANUAL_ENROLLMENT_VISIBLE_IN_SHOW / MANUAL_PENDING_STATE"
 pass "MANUAL_ENROLLMENT_VISIBLE_IN_SHOW"

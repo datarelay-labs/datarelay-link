@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""File executor safety shared by the Agent and the Server-local executor.
+
+IA-25 (hardlink alias read), IA-27 (a rejected write must not touch any file),
+IA-35 (special files must not block, content must be real text/bytes).
+Every test drives the real executor against real files in a temp directory.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_ai_agent as agent  # noqa: E402
+import drlink_mcp_server_executor as server_exec  # noqa: E402
+from drlink_control_plane import ControlPlaneError  # noqa: E402
+from drlink_mcp_server_executor import ExecutorDenied, worker_dispatch  # noqa: E402
+
+
+def _run_bounded(fn, seconds=3.0):
+    """Run fn in a daemon thread; return (finished, value_or_exception)."""
+    box: dict = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - the test inspects it
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        return False, None
+    return True, box.get("error", box.get("value"))
+
+
+class _TempTree(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="drlink-file-safety-")).resolve()
+        self.scope = self.base / "scope"
+        self.outside = self.base / "outside"
+        self.scope.mkdir()
+        self.outside.mkdir()
+        self.fifos: list[Path] = []
+
+    def tearDown(self):
+        # Unblock any reader that is still parked on a FIFO before cleanup.
+        for fifo in self.fifos:
+            try:
+                fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def make_fifo(self, path: Path) -> Path:
+        os.mkfifo(str(path))
+        self.fifos.append(path)
+        return path
+
+
+class AgentFileExecutorTests(_TempTree):
+    def patterns(self):
+        return [str(self.scope) + "/**"]
+
+    def test_read_regular_single_link_file_still_works(self):
+        target = self.scope / "ok.txt"
+        target.write_text("hello")
+        result = agent.read_file(str(target), self.patterns())
+        self.assertEqual(base64.b64decode(result["content_b64"]), b"hello")
+
+    def test_read_denies_in_scope_hardlink_to_out_of_scope_file(self):
+        secret = self.outside / "secret.txt"
+        secret.write_text("outside-data")
+        alias = self.scope / "alias.txt"
+        os.link(str(secret), str(alias))
+        self.assertEqual(alias.stat().st_nlink, 2)
+        with self.assertRaises(ControlPlaneError):
+            agent.read_file(str(alias), self.patterns())
+
+    def test_read_does_not_block_when_a_fifo_replaces_the_file(self):
+        fifo = self.make_fifo(self.scope / "swapped.txt")
+        # Simulate the file being swapped for a FIFO after the lstat/is_file
+        # checks: the open itself must still refuse to block.
+        with patch.object(agent, "_is_unsafe_file", return_value=False), \
+                patch.object(Path, "is_file", return_value=True):
+            finished, outcome = _run_bounded(
+                lambda: agent.read_file(str(fifo), self.patterns()))
+        self.assertTrue(finished, "read_file blocked on a FIFO")
+        self.assertIsInstance(outcome, ControlPlaneError)
+
+    def test_rejected_write_leaves_existing_child_untouched(self):
+        child = self.scope / "child.txt"
+        child.write_text("original")
+        # Exact-directory scope: the directory is allowed, its child is not.
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(child), b"replacement", [str(self.scope)])
+        self.assertTrue(child.exists(), "rejected write removed the file")
+        self.assertEqual(child.read_text(), "original")
+        self.assertEqual(sorted(p.name for p in self.scope.iterdir()), ["child.txt"])
+
+    def test_rejected_write_creates_no_file_or_directory(self):
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(self.scope / "new.txt"), b"x", [str(self.scope)])
+        self.assertEqual(list(self.scope.iterdir()), [])
+        nested = self.outside / "deep" / "dir" / "f.txt"
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(nested), b"x", self.patterns())
+        self.assertFalse((self.outside / "deep").exists())
+
+    def test_write_through_symlinked_parent_creates_nothing(self):
+        (self.scope / "link").symlink_to(self.outside)
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(self.scope / "link" / "f.txt"), b"x", self.patterns())
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_write_inside_scope_still_works_and_overwrites_single_link_file(self):
+        target = self.scope / "new.txt"
+        agent.write_file(str(target), b"first", self.patterns())
+        agent.write_file(str(target), b"second", self.patterns())
+        self.assertEqual(target.read_bytes(), b"second")
+        self.assertEqual([p.name for p in self.scope.iterdir()], ["new.txt"])
+
+    def test_write_denies_multiply_linked_destination(self):
+        original = self.scope / "a.txt"
+        original.write_text("keep")
+        os.link(str(original), str(self.scope / "b.txt"))
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(original), b"new", self.patterns())
+        self.assertEqual((self.scope / "b.txt").read_text(), "keep")
+        self.assertEqual(original.read_text(), "keep")
+
+    def test_write_content_must_be_text_or_bytes(self):
+        target = self.scope / "typed.txt"
+        for bad in ({"a": 1}, 123, ["x"], None):
+            with self.subTest(content=bad):
+                with self.assertRaises(ControlPlaneError):
+                    agent.execute_local("write_file",
+                                        {"path": str(target), "content": bad},
+                                        patterns=self.patterns(), timeout=None)
+                self.assertFalse(target.exists())
+
+    def test_write_accepts_text_and_valid_base64_and_empty_text(self):
+        target = self.scope / "ok.bin"
+        agent.execute_local("write_file", {"path": str(target), "content": "text"},
+                            patterns=self.patterns(), timeout=None)
+        self.assertEqual(target.read_bytes(), b"text")
+        agent.execute_local("write_file", {"path": str(target), "content": ""},
+                            patterns=self.patterns(), timeout=None)
+        self.assertEqual(target.read_bytes(), b"")
+        encoded = base64.b64encode(b"\x00\x01").decode()
+        agent.execute_local("write_file",
+                            {"path": str(target), "content": encoded, "encoding": "base64"},
+                            patterns=self.patterns(), timeout=None)
+        self.assertEqual(target.read_bytes(), b"\x00\x01")
+
+    def test_write_rejects_malformed_base64(self):
+        target = self.scope / "bad.bin"
+        with self.assertRaises(ControlPlaneError):
+            agent.execute_local("write_file",
+                                {"path": str(target), "content": "@@not base64@@",
+                                 "encoding": "base64"},
+                                patterns=self.patterns(), timeout=None)
+        self.assertFalse(target.exists())
+
+
+class ServerLocalExecutorTests(_TempTree):
+    def setUp(self):
+        super().setUp()
+        self.env = patch.dict(os.environ,
+                              {"DRLINK_MCP_SERVER_ALLOWED_ROOTS": str(self.scope)})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        super().tearDown()
+
+    def run_worker(self, action, **kwargs):
+        return worker_dispatch({"action": action, **kwargs})
+
+    def test_read_denies_hardlink_to_file_outside_the_root(self):
+        secret = self.outside / "secret.txt"
+        secret.write_text("outside-data")
+        alias = self.scope / "alias.txt"
+        os.link(str(secret), str(alias))
+        with self.assertRaises(ExecutorDenied):
+            self.run_worker("read_file", path=str(alias))
+
+    def test_read_single_link_file_still_works(self):
+        target = self.scope / "ok.txt"
+        target.write_text("hello")
+        result = self.run_worker("read_file", path=str(target))
+        self.assertEqual(base64.b64decode(result["content_b64"]), b"hello")
+
+    def test_read_fifo_is_denied_without_blocking(self):
+        fifo = self.make_fifo(self.scope / "pipe.txt")
+        finished, outcome = _run_bounded(
+            lambda: self.run_worker("read_file", path=str(fifo)))
+        self.assertTrue(finished, "read_file blocked on a FIFO")
+        self.assertIsInstance(outcome, ExecutorDenied)
+
+    def test_write_over_fifo_is_denied_without_blocking(self):
+        fifo = self.make_fifo(self.scope / "pipe.txt")
+        finished, outcome = _run_bounded(
+            lambda: self.run_worker("write_file", path=str(fifo), content="x"))
+        self.assertTrue(finished, "write_file blocked on a FIFO")
+        self.assertIsInstance(outcome, ExecutorDenied)
+
+    def test_write_content_must_be_text(self):
+        target = self.scope / "typed.txt"
+        for bad in ({"a": 1}, 123, ["x"], None):
+            with self.subTest(content=bad):
+                with self.assertRaises(ExecutorDenied):
+                    self.run_worker("write_file", path=str(target), content=bad)
+                self.assertFalse(target.exists())
+
+    def test_write_empty_text_still_creates_an_empty_file(self):
+        target = self.scope / "empty.txt"
+        self.run_worker("write_file", path=str(target), content="")
+        self.assertEqual(target.read_bytes(), b"")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

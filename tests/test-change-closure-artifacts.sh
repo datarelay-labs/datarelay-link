@@ -16,12 +16,12 @@ TMP="$(mktemp -d)"
 WT="$TMP/repo"
 
 cleanup() {
-  git worktree remove --force "$WT" >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-git worktree add --detach "$WT" "$HEAD_COMMIT" >/dev/null
+git clone --shared --no-checkout "$ROOT" "$WT" >/dev/null
+git -C "$WT" checkout --detach "$HEAD_COMMIT" >/dev/null
 cd "$WT"
 
 python3 scripts/build-bundles.py >/dev/null

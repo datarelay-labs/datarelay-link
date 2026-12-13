@@ -3,6 +3,21 @@
 # alias, public hostname, and IP identify that same host.
 # Previously excluded functional lab targets may be explicitly reassigned in
 # the owner-private inventory. Retired hosts remain excluded; no implicit defaults.
+# Without an owner-private inventory, the readiness module is the canonical
+# assigned/excluded alias inventory. Keep this shell guard closed-world without
+# duplicating lab addresses here.
+frp_release_target_alias_is_allowed() {
+  local alias="$1"
+  local repo_root
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || return 1
+  python3 - "$repo_root" "$alias" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import e2e_lab_readiness as lab
+alias = sys.argv[2]
+raise SystemExit(0 if alias in lab.ALLOWED_ALIASES and alias not in lab.EXCLUDED_ALIASES else 1)
+PY
+}
 frp_release_target_name_ips() {
   local name="$1"
   if [[ "$name" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -74,6 +89,9 @@ frp_require_release_target() {
     python3 "$inventory_tool" server-target "$alias" --server-ip "$ip" --public-hostname "$host" || return 1
   elif [[ "$ip" == 221.139.249.113 || "$host" == *221.139.249.113* || "$alias" == frp-e2e-server ]]; then
     echo "ERROR: functional lab server requires explicit owner-private target assignment" >&2
+    return 1
+  elif ! frp_release_target_alias_is_allowed "$alias"; then
+    echo "ERROR: FRP_E2E_SERVER_ALIAS $alias is not in the assigned E2E host inventory" >&2
     return 1
   fi
   host_ips="$(frp_release_target_name_ips "$host" || true)"

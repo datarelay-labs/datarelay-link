@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import platform
 import signal
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+
+_LOG = logging.getLogger(__name__)
 
 _PROCESS_LOCK = threading.Lock()
 _PROCESS_LIBRARY = None
@@ -493,10 +496,10 @@ def _reap_process_after_native_start_failure(process) -> None:
                     pass
         try:
             free_process_watch(process)
-        except Exception:
+        except Exception as exc:
             # Preserve the native-selection error while still attempting all
             # process, pipe, and watcher cleanup owned by this call.
-            pass
+            _LOG.warning("native process watcher cleanup failed (%s)", type(exc).__name__)
 
 
 def capture_process(process, *, input_data: bytes | None, timeout_seconds: float,

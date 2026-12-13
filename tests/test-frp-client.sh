@@ -734,15 +734,24 @@ flock -u "$LOCKFD"
 exec {LOCKFD}>&-
 pass "draft mutation lock; read-only status unlocked"
 
-# flock-based release keeps the inode; deleting it can split waiters.
+# flock-based release keeps the lock inode (peers may already hold it open) but
+# leaves no owner marker and no held lock; doctor judges the lock by flock.
 rm -f "$TREE/etc/frp/client-manage.lock" "$TREE/etc/frp/client-manage.lock.pid"
 rm -rf "$TREE/etc/frp/client-manage.lock"
 unset FRP_CLIENT_LOCK_FD || true
 frp_acquire_client_lock
 lock_path="$(frp_client_lock_dir)"
+[[ -e "$lock_path" && -f "${lock_path}.pid" ]] || fail "acquire did not create a lock"
 lock_inode="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")"
 frp_release_client_lock
-[[ -f "$lock_path" && ! -e "${lock_path}.pid" ]] || fail "stable lock inode or PID cleanup"
+[[ ! -e "${lock_path}.pid" ]] || fail "lock release left the owner marker"
+[[ -f "$lock_path" ]] || fail "lock release removed the stable lock inode"
+python3 - "$lock_path" <<'PY' || fail "released lock is still held"
+import fcntl, sys
+with open(sys.argv[1], 'a') as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+pass "lock release keeps the inode without holding it"
 frp_acquire_client_lock
 [[ "$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$lock_path")" == "$lock_inode" ]] || fail "management lock inode changed"
 frp_release_client_lock

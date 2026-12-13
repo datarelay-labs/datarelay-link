@@ -130,7 +130,9 @@ class ClientGrantCalls(unittest.TestCase):
              mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener) as build, \
              mock.patch.object(mgmt, "_tls_context", return_value=object()), \
-             mock.patch.object(mgmt, "_sign_request_headers", return_value={}):
+             mock.patch.object(mgmt, "_sign_request_headers", return_value={}), \
+             mock.patch.object(mgmt, "_verify_response_mac",
+                               side_effect=lambda data, **_kw: data):
             self._request("GET", self.base + "/v1/health", root="/tmp/none")
         proxy = build.call_args.args[0]
         self.assertEqual((proxy.host, proxy.port), ("zt-proxy.example.test", 8080))
@@ -149,7 +151,9 @@ class ClientGrantCalls(unittest.TestCase):
              mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=Opener()) as build, \
              mock.patch.object(mgmt, "_tls_context", return_value=object()), \
-             mock.patch.object(mgmt, "_sign_request_headers", return_value={}):
+             mock.patch.object(mgmt, "_sign_request_headers", return_value={}), \
+             mock.patch.object(mgmt, "_verify_response_mac",
+                               side_effect=lambda data, **_kw: data):
             self._request("GET", self.base + "/v1/health", root="/tmp/none")
         self.assertIsNone(build.call_args.args[0])
 

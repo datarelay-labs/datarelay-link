@@ -53,8 +53,6 @@ class NavigationTargetParityTests(unittest.TestCase):
             role = "client"
             if key == "server" or key.startswith("server."):
                 role = "server"
-            elif key == "both" or key.startswith("both."):
-                role = "both"
             for entry in entries:
                 if len(entry) < 5:
                     continue
@@ -72,19 +70,10 @@ class NavigationTargetParityTests(unittest.TestCase):
                 if cmd.get("hidden"):
                     failures.append("%s: hidden target %r" % (key, target))
                     continue
-                check_role = "server" if role == "both" else role
-                if not CATALOG.role_allows(cmd["roles"], check_role):
-                    # dual-role menus mix server and client leaves.
-                    if not (
-                        role == "both"
-                        and (
-                            CATALOG.role_allows(cmd["roles"], "server")
-                            or CATALOG.role_allows(cmd["roles"], "client")
-                        )
-                    ):
-                        failures.append(
-                            "%s: role mismatch for %r (role=%s)" % (key, target, role)
-                        )
+                if not CATALOG.role_allows(cmd["roles"], role):
+                    failures.append(
+                        "%s: role mismatch for %r (role=%s)" % (key, target, role)
+                    )
         self.assertFalse(failures, "\n".join(failures))
 
     def test_system_menu_status_targets(self):
@@ -97,17 +86,10 @@ class NavigationTargetParityTests(unittest.TestCase):
             "system status",
         )
         self.assertEqual(
-            _command_target("both.system", "both_sys_status"),
-            "system status",
-        )
-        self.assertEqual(
             _command_target("client.system", "client_sys_status"),
             "show status",
         )
-        for menu, entry_id in (
-            ("server.system", "server_sys_status"),
-            ("both.system", "both_sys_status"),
-        ):
+        for menu, entry_id in (("server.system", "server_sys_status"),):
             target = _command_target(menu, entry_id)
             cmd = CATALOG.find(target.split())
             self.assertIsNotNone(cmd, target)

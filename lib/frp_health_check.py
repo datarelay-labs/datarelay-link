@@ -273,7 +273,8 @@ def probe_target(local_ip: Any, local_port: Any, hc: Any) -> str:
         # A blocked redirect surfaces here as the original 30x response.
         try:
             exc.close()
-        except Exception:
+        except OSError:
+            # The remote peer may have closed while urllib releases the error response.
             pass
         if 200 <= int(exc.code) < 300:
             return STATUS_HEALTHY

@@ -475,7 +475,7 @@ assert r3.get('status') != 'ok', r3
 r4 = g.match(g.tokenize('create support-bundle --output /tmp/x.tar.gz'), 'server')
 assert r4.get('status') != 'ok', r4
 
-for role in ('server', 'client', 'both'):
+for role in ('server', 'client'):
     help_txt = g.help_text([], role)
     assert 'system' in help_txt, (role, help_txt)
     sys_help = g.help_text(['system'], role)

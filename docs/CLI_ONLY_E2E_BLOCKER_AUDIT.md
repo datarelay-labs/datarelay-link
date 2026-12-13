@@ -2,7 +2,7 @@
 
 **Audit date:** 2026-11-25 (historical October findings retained)
 **Source contract:** `docs/FULL_USER_E2E_SCENARIOS.md` (116 original IDs)
-**Derived executable contract:** `docs/CLI_ONLY_E2E_SCENARIOS.md` (100 in-scope IDs, 16 `EXCLUDED_AI_MCP`)
+**Derived executable contract:** `docs/CLI_ONLY_E2E_SCENARIOS.md` (102 in-scope IDs, 14 `EXCLUDED_AI_MCP`)
 **Generation guard:** `python3 tools/generate_cli_only_e2e_contract.py --check`
 **Repository execution authority:** current explicit user instruction > ACTIVE Work Packet > execution profile > repository rules. Default `CHATGPT_CHAT`.
 **Product scope:** Data Relay Link **v2.4.0 includes MCP Bridge/AI Access**. Their exclusion is limited to this separate CLI-only test, and the original Full User E2E remains mandatory for release.

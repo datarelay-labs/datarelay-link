@@ -219,6 +219,36 @@ class InternetRuntimeParityTests(unittest.TestCase):
             )
             self.assertEqual(decision["decision"], RP.DECISION_DENY, msg=bad)
 
+    def test_corrupt_stored_ip_and_network_values_never_authorize(self):
+        # A malformed persisted selector is ignored fail closed. It must not
+        # turn an unparseable value into a match or broader destination grant.
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-an-ip"]):
+            self.assertFalse(self.plane._object_matches_internet_destination(
+                {"type": "host", "id": "corrupt-host"}, PUBLIC_A,
+                is_ip_literal=True, candidate_ip=PUBLIC_A,
+            ))
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-a-network"]):
+            self.assertFalse(self.plane._object_matches_internet_destination(
+                {"type": "network", "id": "corrupt-network"}, PUBLIC_A,
+                is_ip_literal=True, candidate_ip=PUBLIC_A,
+            ))
+
+    def test_corrupt_stored_network_value_never_matches_ip(self):
+        with mock.patch.object(self.plane, "_object_values", return_value=["not-a-network"]):
+            self.assertFalse(self.plane._object_matches_ip(
+                {"type": "network", "id": "corrupt-network"}, PUBLIC_A, role="internet"
+            ))
+
+    def test_invalid_reported_endpoint_address_is_not_persisted(self):
+        object_id = "corrupt-endpoint-address-fixture"
+        self.plane._replace_addresses(
+            object_id, [{"address": "not-an-ip", "active": True}], "2026-12-07T00:00:00Z"
+        )
+        rows = self.plane.conn.execute(
+            "SELECT address FROM endpoint_addresses WHERE endpoint_object_id = ?", (object_id,)
+        ).fetchall()
+        self.assertEqual(rows, [])
+
     def test_04_cidr_via_hostname_allow(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
         decision = RP.authorize_internet(

@@ -211,7 +211,7 @@ Remote Access policy permits the flow
 (or no policy is configured)
 ```
 
-정상 lifecycle은 identity와 public-port reservation을 보존하도록 설계되어 있습니다. disable/enable, revoke, uninstall, release는 서로 다른 의미입니다. 정확한 matrix는 Product Master와 CLI/AI Master를 참고하십시오.
+정상 lifecycle은 identity와 public-port reservation을 보존하도록 설계되어 있습니다. disable/enable, revoke, uninstall, release는 서로 다른 의미입니다. 정확한 matrix는 Product Master와 CLI Master를 참고하십시오.
 
 ## Internet Access와 AI Access
 
@@ -402,11 +402,13 @@ Managed Host / private target
 
 AI Access의 Source는 검증된 **AI Identity**입니다. [AI 연결 및 권한 가이드](docs/AI_ACCESS_MCP.md)는 Managed Host 등록, MCP Server Settings (`set mcp-server`), AI Identity 연결·인증 (`set ai-identity`), AI Access Rule (`set ai-access`)을 구분합니다. 일반 Rule은 기본 권한 프로필을 선택하고 필요 시 사용자 정의 Object/Group을 사용합니다. 인증 자체는 권한을 부여하지 않으며 Server 실행은 로컬 OS 계정의 명시적 승인이 필요합니다. 설치된 릴리즈 검증은 별도입니다.
 
-## ConfigurationBundle / AI-assisted configuration
+## Configuration 관리
 
 독립적인 단일 resource에는 direct CLI를 사용하십시오.
 
-서로 의존하는 여러 resource에는 ConfigurationBundle을 사용하십시오. Human Wizard, AI one-shot CLI, ConfigurationBundle은 하나의 Change Plan / mutation engine을 공유합니다.
+서로 의존하는 여러 resource에는 ConfigurationBundle을 사용하십시오. Guided CLI와 ConfigurationBundle은 하나의 Change Plan / mutation engine을 공유합니다.
+
+외부 도구는 일반 public CLI 입력이나 ConfigurationBundle을 준비할 수 있습니다. DRLink에는 별도의 AI configuration control plane이 없습니다.
 
 원자성 범위는 현재 CLI context입니다:
 
@@ -467,7 +469,7 @@ Stable release는 동일 final exact HEAD에서 세 access plane과 해당 lifec
 
 - [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) — 문서 권위/상태 인덱스
 - [`docs/PRODUCT_MASTER.md`](docs/PRODUCT_MASTER.md) — 제품 수준 결정
-- [`docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_AI_MASTER_v2.4_FINAL.md) — CLI/AI SSOT
+- [`docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`](docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md) — canonical CLI specification
 - [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) — target direct grammar
 - [`docs/Data Relay Link CLI Information Architecture.md`](docs/Data%20Relay%20Link%20CLI%20Information%20Architecture.md) — CLI UX
 - [`docs/CONFIGURATION_BUNDLE.md`](docs/CONFIGURATION_BUNDLE.md) — declarative / AI copy-paste contract

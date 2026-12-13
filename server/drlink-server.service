@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
 Type=simple
 ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
 Restart=always
