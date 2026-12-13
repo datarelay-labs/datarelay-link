@@ -5,8 +5,9 @@
 # `$(frp_macos_managed_python)` reporting "no managed runtime") used to run the
 # rollback inside the subshell: the rollback status lines were captured as the
 # substituted value (a corrupt launchd plist ProgramArguments[0]) and the staged
-# update tree was deleted. Linux bash 5 does not fire the trap there, so the test
-# executes the armed trap action inside a command substitution explicitly.
+# update tree was deleted. bash 5 fires the trap in a substitution only for a failing
+# simple command, not for a function's non-zero return, so the test executes the
+# armed trap action inside a command substitution explicitly.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
@@ -42,7 +43,7 @@ action="${action//\'\\\'\'/\'}"
 
 # Run the armed action the way bash does when the trap fires: inside a function,
 # first inside a command substitution (subshell), then in the arming shell.
-fire() { local rc=1; false || rc=$?; eval "$action"; }
+fire() { local rc=1; false || rc=$?; (exit 1); eval "$action"; }
 set +e
 out="$(fire 2>&1)"
 set -e

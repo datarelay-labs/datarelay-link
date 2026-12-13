@@ -7059,9 +7059,11 @@ _frp_client_upgrade_err() {
 # ProgramArguments entry) and the staged tree would be deleted. The action only
 # runs in the shell that armed the trap.
 frp_client_upgrade_arm_err_trap() {
-  local staged="$1"
+  # The staged path is kept in a global and expanded only when the trap fires,
+  # so it is never spliced into the trap string (no quoting/injection surface).
+  _FRP_CLIENT_UPGRADE_STAGED="$1"
   _FRP_CLIENT_UPGRADE_TRAP_SUBSHELL="${BASH_SUBSHELL:-0}"
-  trap '_frp_ec=$?; if [[ "${BASH_SUBSHELL:-0}" == "${_FRP_CLIENT_UPGRADE_TRAP_SUBSHELL:-0}" ]]; then _frp_client_upgrade_err "$_frp_ec"; rm -rf "'"$staged"'"; return 1; fi' ERR
+  trap '_frp_ec=$?; if [[ "${BASH_SUBSHELL:-0}" == "${_FRP_CLIENT_UPGRADE_TRAP_SUBSHELL:-0}" ]]; then _frp_client_upgrade_err "$_frp_ec"; if [[ -n "${_FRP_CLIENT_UPGRADE_STAGED:-}" ]]; then rm -rf "$_FRP_CLIENT_UPGRADE_STAGED"; fi; return 1; fi' ERR
 }
 
 frp_client_upgrade_rollback() {

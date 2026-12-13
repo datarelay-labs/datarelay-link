@@ -58,7 +58,7 @@ function Remove-FrpProductRoot {
     }
     $tools = Join-Path $Root 'tools'
     foreach ($item in @(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue)) {
-        if ($item.FullName -eq $tools) {
+        if ([string]::Equals([IO.Path]::GetFullPath($item.FullName), [IO.Path]::GetFullPath($tools), [StringComparison]::OrdinalIgnoreCase)) {
             foreach ($inner in @(Get-ChildItem -LiteralPath $tools -Force -ErrorAction SilentlyContinue)) {
                 if ($keep -notcontains $inner.FullName) {
                     Remove-Item -LiteralPath $inner.FullName -Recurse -Force -ErrorAction SilentlyContinue
@@ -70,7 +70,11 @@ function Remove-FrpProductRoot {
     }
     $cmdline = New-FrpDeferredRemovalCommandLine -Root $Root -Launchers $keep
     if (-not $NoSpawn) {
-        Start-Process -FilePath ($env:ComSpec) -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmdline)) | Out-Null
+        try {
+            Start-Process -FilePath ($env:ComSpec) -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmdline)) | Out-Null
+        } catch {
+            Write-Warning ('Deferred launcher cleanup could not be started; remove "{0}" manually. {1}' -f $Root, $_.Exception.Message)
+        }
     }
     return $cmdline
 }
