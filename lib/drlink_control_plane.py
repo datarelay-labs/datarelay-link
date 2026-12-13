@@ -507,6 +507,14 @@ def _is_operation_result(result) -> bool:
     return isinstance(result, dict) and result.get("kind") == "operation"
 
 
+class _BatchState:
+    """Transaction bookkeeping follows the same owner as the SQLite connection."""
+    def __init__(self):
+        self.mode = False
+        self.results = []
+        self.sni_refresh_pending = False
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -542,15 +550,14 @@ class ControlPlane:
             else open_control_db(root)
         )
         self._db_ident = self._db_file_ident()
-        self._batch_mode = False
-        self._batch_results: list = []
+        self._primary_batch_state = _BatchState()
+        self._sni_refresh_retry = threading.Event()
         self._public_revision_guard_consumed = False
         # Serialize threaded MCP Bridge access to the shared SQLite connection.
         self._db_lock = threading.RLock()
         # Agent Bundle / nested Apply: Server-side Remote Service creates to
         # reverse if the local transaction rolls back. Not a distributed txn.
         self._agent_mgmt_side_effects: list = []
-        self._service_sni_refresh_pending = False
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
         if not self._read_only and self.conn is not None and self._ai_spool_retention_valid():
@@ -606,6 +613,33 @@ class ControlPlane:
     @conn.setter
     def conn(self, value) -> None:
         self.__dict__["_primary_conn"] = value
+
+    def _current_batch_state(self):
+        return getattr(self._tls, "batch_state", None) or self._primary_batch_state
+
+    @property
+    def _batch_mode(self):
+        return self._current_batch_state().mode
+
+    @_batch_mode.setter
+    def _batch_mode(self, value):
+        self._current_batch_state().mode = value
+
+    @property
+    def _batch_results(self):
+        return self._current_batch_state().results
+
+    @_batch_results.setter
+    def _batch_results(self, value):
+        self._current_batch_state().results = value
+
+    @property
+    def _service_sni_refresh_pending(self):
+        return self._current_batch_state().sni_refresh_pending
+
+    @_service_sni_refresh_pending.setter
+    def _service_sni_refresh_pending(self, value):
+        self._current_batch_state().sni_refresh_pending = value
 
     @staticmethod
     def _close_quietly(conn) -> None:
@@ -689,6 +723,7 @@ class ControlPlane:
         conn, generation = self._borrow_worker_conn()
         tls.conn = conn
         tls.generation = generation
+        tls.batch_state = _BatchState()
         try:
             yield self
         finally:
@@ -697,6 +732,7 @@ class ControlPlane:
             generation_now = getattr(tls, "generation", generation)
             tls.conn = None
             tls.generation = None
+            tls.batch_state = None
             self._return_worker_conn(conn_now, generation_now)
 
     def close(self) -> None:
@@ -1306,13 +1342,19 @@ class ControlPlane:
             ) from exc
 
     def _flush_service_sni_refresh(self) -> None:
-        if not self._service_sni_refresh_pending or self._batch_mode or self.conn.in_transaction:
+        if self._batch_mode or self.conn.in_transaction:
+            return
+        if not (self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()):
             return
         self._service_sni_refresh_pending = False
+        self._sni_refresh_retry.clear()
         try:
             self._refresh_service_sni_routes()
         except BaseException:
+            # A committed route refresh failure must remain retryable even
+            # after the request-local transaction context is discarded.
             self._service_sni_refresh_pending = True
+            self._sni_refresh_retry.set()
             raise
 
     @contextlib.contextmanager
