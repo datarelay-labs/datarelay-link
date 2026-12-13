@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
+from mcp_dispatch_fixture import rpc_call  # noqa: E402
 
 LOGGER = "drlink.mcp_bridge"
 SECRET_ARG = "drk_SECRET_ARGUMENT_VALUE"
@@ -69,7 +70,8 @@ class InternalErrorLoggingTests(unittest.TestCase):
             },
         }
         with patch.object(MCPBridge, "call_tool", side_effect=side_effect):
-            return self.bridge.handle_rpc(body, {}, {"name": "tester", "id": "p1"})
+            return rpc_call(self.bridge, {"name": "tester", "id": "p1"}, name,
+                            body["params"]["arguments"], req_id=7)
 
     def _errors(self):
         return [r for r in self.capture.records if r.levelno >= logging.ERROR]
@@ -84,7 +86,7 @@ class InternalErrorLoggingTests(unittest.TestCase):
         records = self._errors()
         self.assertEqual(len(records), 1)
         text = records[0].getMessage()
-        for needle in (cid, "tool=exec", "sqlite3.InterfaceError", "bad parameter", "handle_rpc"):
+        for needle in (cid, "tool=exec", "sqlite3.InterfaceError", "bad parameter", "invoke_tool"):
             self.assertIn(needle, text)
 
     def test_response_never_carries_exception_text(self):

@@ -24,8 +24,10 @@ class NativeDirectUpgradeTests(unittest.TestCase):
         current = upgrade._upgraded_unit(pinned)
         self.assertIn("DRLINK_MCP_NATIVE_PUBLIC_URL=https://mcp.xdr.ooo/access/mcp", current)
         self.assertIn("DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0", current)
-        self.assertIn("127.0.0.1 --port 16106", current)
-        self.assertNotIn("127.0.0.1 --port 6103", current)
+        self.assertIn("DRLINK_MCP_LISTEN=127.0.0.1", current)
+        self.assertIn("DRLINK_MCP_PORT=16106", current)
+        self.assertIn("DRLINK_MCP_RUNTIME=rust", current)
+        self.assertIn("drlink-mcp-server", current)
         self.assertEqual(upgrade._unit_sha(current), "a" * 40)
         self.assertNotEqual(current, old)
 
@@ -33,6 +35,7 @@ class NativeDirectUpgradeTests(unittest.TestCase):
         for content in (
             "ExecStart=/usr/bin/python3 /tmp/untrusted.py --listen 0.0.0.0 --port 16106",
             "ExecStart=/usr/bin/python3 /opt/drlink-native-mcp-preview/releases/garbage/lib/drlink_mcp_bridge.py --listen 127.0.0.1 --port 16106",
+            "ExecStart=/opt/drlink-native-mcp-preview/releases/garbage/lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server",
             "",
         ):
             with self.assertRaisesRegex(RuntimeError, "not pinned"):

@@ -96,6 +96,8 @@ Public inbound: **TCP/443** (allocator HTTPS + FRP control over WSS) and
 **TCP/6000-6098** (Remote Services). The allocator backend (default 6099)
 and FRP control backend (default 7000) must not be published.
 
+For AI Access, the single443 frontend also routes the configured public MCP TLS hostname to the MCP Server on loopback; see [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Direct mode cannot expose public MCP through its FRP control listener. The planned Rust-native MCP service changes the loopback backend only, not public hostname, certificate lifecycle, FRP/WSS, allocator or unrelated virtual hosts. Verify those paths and certificate selection together during UMCP upgrade and rollback.
+
 Non-interactive:
 
 ```bash

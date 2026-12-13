@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""LPERF source-bound local benchmark runner. No installed services are modified.
+"""LPERF local Egress benchmark runner. No installed services are modified.
 
-MCP exercises 100 synthetic AgentLoop identities with a separate bridge supervisor,
-agent-facing server processes and Agent processes. Egress exercises a disposable
-loopback gateway and origin with compiled temporary Internet Access rules.
-
-"mixed" shares host CPU, NOT one product Server process: it is an early contention
-screen, not acceptance evidence for LPERF-3 or a Real User E2E substitute.
+The former Python MCP listener benchmark was retired with the Rust Native MCP
+replacement. Current MCP performance receipts are collected against Rust
+separately; this runner measures isolated Egress behavior only.
 """
 from __future__ import annotations
 
@@ -22,7 +19,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MCP = ROOT / "tests" / "test-mcp-bridge-scale-target.py"
 EGRESS = ROOT / "tests" / "run-egress-benchmark.py"
 
 
@@ -51,14 +47,6 @@ def _mem_total_kib() -> int | None:
         return None
 
 
-def _kv(text: str, marker: str) -> dict[str, str]:
-    lines = [line for line in text.splitlines() if marker in line]
-    if not lines:
-        return {}
-    line = lines[-1].split(marker, 1)[-1] if marker in ("SCALE_METRICS", "SCALE_JOB_METRICS") else lines[-1]
-    return dict(re.findall(r"([A-Za-z][A-Za-z_0-9]*)=([^\s]+)", line))
-
-
 def _execute(name: str, command: list[str], env: dict[str, str], dest: Path, timeout: int) -> dict:
     start = time.monotonic()
     outcome = {"name": name, "argv": command, "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
@@ -75,45 +63,24 @@ def _execute(name: str, command: list[str], env: dict[str, str], dest: Path, tim
     (dest / (name + ".stdout.log")).write_text(stdout)
     (dest / (name + ".stderr.log")).write_text(stderr)
     output = stdout + "\n" + stderr
-    if name.startswith("mcp_"):
-        outcome["metrics"] = _kv(output, "SCALE_METRICS")
-        outcome["job_metrics"] = _kv(output, "SCALE_JOB_METRICS")
-        outcome["negative_metrics"] = _kv(output, "SCALE_NEGATIVE_METRICS")
-        p95 = outcome["metrics"].get("p95_ms")
-        if outcome["returncode"] == 0:
-            outcome["status"] = "PASS_LOCAL"
-        elif p95 and float(p95) > 500:
-            outcome["status"] = "SLO_UNMET"
-        else:
-            outcome["status"] = "FAILED"
-        outcome["topology"] = "100 synthetic AgentLoop hosts; local separate Agent/Bridge processes"
-    else:
-        outcome["metrics"] = dict(re.findall(r"^([A-Z0-9_]+)=(.+)$", output, re.M))
-        outcome["status"] = "PASS_LOCAL" if outcome["returncode"] == 0 and "PERFORMANCE_BENCHMARK=PASS" in output else "FAILED"
-        outcome["topology"] = "disposable loopback gateway+origin; stub DNS/connect"
+    outcome["metrics"] = dict(re.findall(r"^([A-Z0-9_]+)=(.+)$", output, re.M))
+    outcome["status"] = "PASS_LOCAL" if outcome["returncode"] == 0 and "PERFORMANCE_BENCHMARK=PASS" in output else "FAILED"
+    outcome["topology"] = "disposable loopback gateway+origin; stub DNS/connect"
     return outcome
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("mcp", "egress", "both", "mixed"), default="both")
-    parser.add_argument("--mcp-calls", type=lambda x: _integers(x, 30), default=[1, 10, 30])
+    parser.add_argument("--mode", choices=("egress",), default="egress")
     parser.add_argument("--egress-connections", type=lambda x: _integers(x, 100), default=[10, 50, 100])
     parser.add_argument("--egress-protocols", choices=("connect", "http", "both"), default="both")
-    parser.add_argument("--workers", type=int, default=1, help="isolated Bridge worker process count")
-    parser.add_argument("--agent-procs", type=int, default=5)
-    parser.add_argument("--agent-server-procs", type=int, default=2)
-    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--transfer-kib", type=int, default=128)
-    parser.add_argument("--mcp-target", choices=("one", "spread"), default="spread")
-    parser.add_argument("--negative-during-load", action="store_true", help="concurrent denied MCP/egress request, with audit proof")
+    parser.add_argument("--negative-during-load", action="store_true", help="include a denied Egress request during load")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
-    if not (1 <= args.workers <= 12 and 1 <= args.agent_procs <= 10
-            and 1 <= args.agent_server_procs <= 6 and 1 <= args.rounds <= 10
-            and 0 <= args.transfer_kib <= 8192 and 10 <= args.timeout <= 900):
-        parser.error("worker/process/round/transfer/timeout outside bounded safety range")
+    if not (0 <= args.transfer_kib <= 8192 and 10 <= args.timeout <= 900):
+        parser.error("transfer/timeout outside bounded safety range")
     dest = args.output_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     if any(dest.iterdir()):
@@ -129,18 +96,9 @@ def main() -> int:
         "mode": args.mode,
         "release_qualified": False,
         "real_user_e2e": "NOT_RUN",
-        "mixed_same_link_server": False,
         "results": [],
     }
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    def make_mcp(calls: int) -> tuple[list[str], dict[str, str]]:
-        env_case = dict(env, SCALE_AGENT_PROCS=str(args.agent_procs),
-                        SCALE_SERVER_PROCS=str(args.agent_server_procs),
-                        SCALE_BRIDGE_PROCS=str(args.workers), SCALE_CALLS=str(calls),
-                        SCALE_ROUNDS=str(args.rounds),
-                        SCALE_NEGATIVE_DURING_LOAD="1" if args.negative_during_load else "0")
-        case = "test_thirty_calls_spread_over_thirty_hosts_all_succeed_quickly" if args.mcp_target == "spread" else "test_thirty_simultaneous_calls_all_succeed_quickly"
-        return [sys.executable, str(MCP), "MCPBridgeScaleTargetTests." + case], env_case
     def make_egress(conns: int, protocol: str) -> tuple[list[str], dict[str, str]]:
         cmd = [sys.executable, str(EGRESS), "--concurrency", str(conns),
                "--transfer-kib", str(args.transfer_kib), "--hold-ms", "200",
@@ -148,29 +106,13 @@ def main() -> int:
         if args.negative_during_load:
             cmd.append("--negative-during-load")
         return cmd, env
-    # Mixed is intentionally a same-host smoke screen only, not an independent
-    # completion claim about shared Server/allocator/Bridge dispatch.
-    if args.mode == "mixed":
-        from concurrent.futures import ThreadPoolExecutor
-        mcp_cmd, mcp_env = make_mcp(args.mcp_calls[-1])
-        eg_cmd, eg_env = make_egress(args.egress_connections[-1], "connect")
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            future_m = pool.submit(_execute, "mcp_mixed", mcp_cmd, mcp_env, dest, args.timeout)
-            future_e = pool.submit(_execute, "egress_mixed", eg_cmd, eg_env, dest, args.timeout)
-            report["results"].extend((future_m.result(), future_e.result()))
-    else:
-        if args.mode in ("mcp", "both"):
-            for n in args.mcp_calls:
-                cmd, runenv = make_mcp(n)
-                report["results"].append(_execute("mcp_%02d" % n, cmd, runenv, dest, args.timeout))
-        if args.mode in ("egress", "both"):
-            protocols = ("connect", "http") if args.egress_protocols == "both" else (args.egress_protocols,)
-            for protocol in protocols:
-                for n in args.egress_connections:
-                    cmd, runenv = make_egress(n, protocol)
-                    report["results"].append(
-                        _execute("egress_%s_%03d" % (protocol, n), cmd, runenv, dest, args.timeout)
-                    )
+    protocols = ("connect", "http") if args.egress_protocols == "both" else (args.egress_protocols,)
+    for protocol in protocols:
+        for n in args.egress_connections:
+            cmd, runenv = make_egress(n, protocol)
+            report["results"].append(
+                _execute("egress_%s_%03d" % (protocol, n), cmd, runenv, dest, args.timeout)
+            )
     report["all_local_tests_passed"] = all(x["status"] == "PASS_LOCAL" for x in report["results"])
     report_path = dest / "report.json"
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

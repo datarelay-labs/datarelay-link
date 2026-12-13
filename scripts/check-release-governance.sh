@@ -146,9 +146,9 @@ if [[ "$PROJECT_VERSION" == 2.4.* ]]; then
     lib/drlink_control_cli.py \
     lib/drlink_ai_agent.py \
     lib/drlink_agent_jobs.py \
-    server/drlink-mcp-bridge.py \
+    native/drlink-mcp-server/src/main.rs \
     server/drlink-mcp-bridge.service \
-    tests/test-ai-access-mcp-e2e.py
+    tests/test-umcp-rust-server.py
   do
     if [[ ! -f "$req" ]]; then
       echo "missing $req" >&2
@@ -156,7 +156,7 @@ if [[ "$PROJECT_VERSION" == 2.4.* ]]; then
     fi
   done
   if grep -q 'CREATE TABLE ai_principals' lib/drlink_control_db.py &&
-     grep -q 'MCP_PROTOCOL_VERSION = "2026-07-28"' lib/drlink_mcp_bridge.py &&
+     grep -q 'const MCP_VERSION: &str = "2026-07-28"' native/drlink-mcp-server/src/main.rs &&
      [[ "$missing" -eq 0 ]]; then
     pass "MCP_SURFACE_PRESENT"
   else

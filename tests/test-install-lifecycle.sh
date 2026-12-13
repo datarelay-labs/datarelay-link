@@ -334,7 +334,8 @@ if grep -q 'bindAddr' "$SRV/etc/frp/frps.toml"; then
 fi
 [[ ! -f "$SRV/etc/drlink/frontend.conf" ]] || fail "direct mode wrote frontend.conf"
 [[ -f "$SRV/etc/systemd/system/drlink-mcp-bridge.service" ]] || fail "mcp bridge unit missing after fresh install"
-[[ -x "$SRV/usr/local/lib/drlink/drlink-mcp-bridge.py" ]] || fail "mcp bridge launcher missing after fresh install"
+[[ ! -e "$SRV/usr/local/lib/drlink/drlink-mcp-bridge.py" ]] || fail "retired Python MCP launcher was installed"
+grep -q '^ExecStart=/usr/local/lib/drlink/drlink-mcp-server$' "$SRV/etc/systemd/system/drlink-mcp-bridge.service" || fail "MCP unit does not launch Rust server"
 [[ -f "$SRV/usr/local/lib/drlink/drlink_mcp_bridge.py" ]] || fail "mcp bridge library missing after fresh install"
 grep -q 'enable .*drlink-mcp-bridge' "$SRV/var/lib/drlink/install-actions.log" || fail "mcp bridge not enabled"
 grep -q 'restart drlink-mcp-bridge' "$SRV/var/lib/drlink/install-actions.log" || fail "mcp bridge not restarted"

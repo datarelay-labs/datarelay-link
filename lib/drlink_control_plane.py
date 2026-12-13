@@ -4880,16 +4880,27 @@ class ControlPlane:
 
         try:
             req = urlparse(requested)
-            if req.scheme != "http" or not self._oauth_loopback_http_host(req.hostname or ""):
+            req.port  # a malformed or out-of-range port raises ValueError
+            if (
+                req.scheme != "http"
+                or req.username is not None
+                or req.password is not None
+                or not self._oauth_loopback_http_host(req.hostname or "")
+            ):
                 return False
             for item in registered:
+                if self._oauth_redirect_uri_matches(item, requested):
+                    return True
                 reg = urlparse(item)
                 if (
                     reg.scheme == "http"
+                    and reg.username is None
+                    and reg.password is None
                     and (reg.hostname or "").lower() == (req.hostname or "").lower()
                     and reg.path == req.path
                     and reg.query == req.query
                     and reg.params == req.params
+                    and reg.fragment == req.fragment
                 ):
                     return True
         except ValueError:
@@ -4905,6 +4916,44 @@ class ControlPlane:
         return self.conn.execute(
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
+
+    def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
+        """Match exact redirects, plus RFC 8252 dynamic loopback ports.
+
+        Native clients such as Claude Code reserve an ephemeral localhost port
+        for the OAuth callback. Permit only that port to vary when the
+        registered callback is an unported loopback HTTP URI; host, path,
+        query, and fragment must still match exactly.
+        """
+        if registered_uri == requested_uri:
+            return True
+        from urllib.parse import urlparse
+
+        try:
+            registered = urlparse(registered_uri)
+            requested = urlparse(requested_uri)
+            registered_port = registered.port
+            requested_port = requested.port
+        except ValueError:
+            return False
+        if (
+            registered.scheme != "http"
+            or requested.scheme != "http"
+            or registered.username is not None
+            or registered.password is not None
+            or requested.username is not None
+            or requested.password is not None
+            or registered_port is not None
+            or requested_port is None
+            or not self._oauth_loopback_http_host(registered.hostname or "")
+            or (registered.hostname or "").lower() != (requested.hostname or "").lower()
+            or registered.path != requested.path
+            or registered.params != requested.params
+            or registered.query != requested.query
+            or registered.fragment != requested.fragment
+        ):
+            return False
+        return True
 
     def _cimd_exact_identifier(self, url: str) -> str:
         """Return the Client Identifier URL unchanged.

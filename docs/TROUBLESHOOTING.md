@@ -285,3 +285,7 @@ Distinguish product failure from environment prerequisites before weakening prod
 ## Planned installation/Agent proxy diagnostics (IE/AP)
 
 Use existing `show status` and `system diagnostics` after implementation. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use planned Agent `show proxy`, `set proxy <URL>`, `unset proxy`; no re-enrollment for a proxy change. See roadmap and Deployment Modes. Not yet supported.
+
+## Planned Rust Native Universal MCP diagnostics
+
+For the Universal MCP candidate only, use the existing MCP Server Settings and diagnostics entry point to distinguish HTTPS routing/certificate, OAuth metadata/redirect, operator consent, identity verification, AI Access denial, and execution failures. Validate the actual negotiated client version and canonical issuer/resource; do not disable TLS, broaden permissions, reset credentials or switch to a retired Python public server to mask a failure. Follow [UMCP-5–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).

@@ -40,7 +40,10 @@ class NativeDomainTests(unittest.TestCase):
         self.assertIn(domain.ENV_PREFIX + domain.RESOURCE, new)
         self.assertEqual(new.replace(domain.RESOURCE, domain.PREVIOUS_RESOURCE), old)
         self.assertIn("DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0", new)
-        self.assertIn("127.0.0.1 --port 16106", new)
+        self.assertIn("DRLINK_MCP_PORT=16106", new)
+        self.assertIn("DRLINK_MCP_RUNTIME=rust", new)
+        self.assertIn("drlink-mcp-server", new)
+        self.assertNotIn("ExecStart=/usr/bin/python3", new)
         self.assertNotIn("ExecStart=/usr/bin/frps", new)
 
     def test_accepts_only_pinned_managed_root_owned_unit(self):

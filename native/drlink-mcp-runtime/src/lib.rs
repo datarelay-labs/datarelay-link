@@ -14,8 +14,6 @@ pub struct DispatchBudget {
 }
 
 type OutputChunk = extern "C" fn(i32, *const u8, usize, *mut std::ffi::c_void) -> bool;
-type WriteChunk = extern "C" fn(*const u8, usize, *mut std::ffi::c_void) -> isize;
-type ReadChunk = extern "C" fn(*mut u8, usize, *mut std::ffi::c_void) -> isize;
 
 pub struct WaitSignal {
     generation: Mutex<u64>,
@@ -120,46 +118,6 @@ pub unsafe extern "C" fn drlink_mcp_wait_signal_ticket_free(
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_wait_signal_free(handle: *mut Arc<WaitSignal>) {
     if !handle.is_null() { drop(Box::from_raw(handle)); }
-}
-
-/// Accept one connection from a Python-owned, already-ready listener.
-/// The listener bind/backlog and connection/TLS authority stay in Python.
-/// Returns an accepted close-on-exec fd or the negated errno.
-#[no_mangle]
-pub extern "C" fn drlink_mcp_accept(listener_fd: libc::c_int) -> libc::c_int {
-    if listener_fd < 0 {
-        return -libc::EBADF;
-    }
-    #[cfg(target_os = "linux")]
-    let accepted = unsafe {
-        libc::accept4(
-            listener_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libc::SOCK_CLOEXEC,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let accepted = unsafe {
-        let fd = libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut());
-        if fd >= 0 && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-            let error = *libc::__error();
-            libc::close(fd);
-            return -error;
-        }
-        fd
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let accepted = { let _ = listener_fd; return -libc::ENOSYS; };
-    if accepted >= 0 {
-        accepted
-    } else {
-        #[cfg(target_os = "macos")]
-        let error = unsafe { *libc::__error() };
-        #[cfg(not(target_os = "macos"))]
-        let error = unsafe { *libc::__errno_location() };
-        -error
-    }
 }
 
 /// Create a persistent macOS process-exit watcher. Python owns its lifetime
@@ -381,73 +339,6 @@ pub unsafe extern "C" fn drlink_mcp_output_free(output: *mut BoundedOutput) {
     if !output.is_null() {
         drop(Box::from_raw(output));
     }
-}
-
-/// Write an already-framed MCP response body in bounded chunks through the
-/// caller's socket/TLS writer. The callback owns the actual connection and
-/// may return short writes; zero, negative, or over-reported writes fail.
-///
-/// # Safety
-/// `data` must reference `len` readable bytes and `callback` must remain valid
-/// for the duration of this call. `context` is passed through unchanged.
-#[no_mangle]
-pub unsafe extern "C" fn drlink_mcp_write_chunks(
-    data: *const u8,
-    len: usize,
-    chunk_limit: usize,
-    callback: Option<WriteChunk>,
-    context: *mut std::ffi::c_void,
-) -> i32 {
-    if (len > 0 && data.is_null()) || chunk_limit == 0 || chunk_limit > 64 * 1024 {
-        return 0;
-    }
-    let Some(callback) = callback else { return 0 };
-    let mut offset = 0usize;
-    while offset < len {
-        let end = offset.saturating_add(chunk_limit).min(len);
-        let mut written = offset;
-        while written < end {
-            let remaining = end - written;
-            let count = callback(data.add(written), remaining, context);
-            if count <= 0 || count as usize > remaining {
-                return 0;
-            }
-            written += count as usize;
-        }
-        offset = end;
-    }
-    1
-}
-
-/// Read exactly one bounded HTTP request body through the caller-owned reader.
-/// Python retains socket/TLS ownership; this helper limits native read chunks
-/// and refuses bodies above the public 2 MB request limit.
-#[no_mangle]
-pub unsafe extern "C" fn drlink_mcp_read_request_body(
-    output: *mut u8,
-    len: usize,
-    callback: Option<ReadChunk>,
-    context: *mut std::ffi::c_void,
-) -> i32 {
-    const BODY_LIMIT: usize = 2_000_000;
-    const CHUNK_LIMIT: usize = 64 * 1024;
-    if len > BODY_LIMIT || (len > 0 && output.is_null()) {
-        return 0;
-    }
-    if len == 0 {
-        return 1;
-    }
-    let Some(callback) = callback else { return 0 };
-    let mut offset = 0usize;
-    while offset < len {
-        let capacity = (len - offset).min(CHUNK_LIMIT);
-        let count = callback(output.add(offset), capacity, context);
-        if count <= 0 || count as usize > capacity {
-            return 0;
-        }
-        offset += count as usize;
-    }
-    1
 }
 
 /// Drain a spawned child's stdout/stderr while observing its exit without
@@ -684,84 +575,6 @@ mod tests {
             assert_eq!(&buffer[..written], b"LMNO");
             assert_eq!((next, total, dropped, evicted), (15, 15, 7, false));
             drlink_mcp_output_free(output);
-        }
-    }
-
-    #[test]
-    fn response_writer_bounds_chunks_and_retries_short_writes() {
-        struct Sink {
-            bytes: Vec<u8>,
-            largest_chunk: usize,
-        }
-        extern "C" fn write_short(data: *const u8, len: usize, context: *mut std::ffi::c_void) -> isize {
-            let sink = unsafe { &mut *(context as *mut Sink) };
-            let count = len.min(7);
-            sink.largest_chunk = sink.largest_chunk.max(len);
-            sink.bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, count) });
-            count as isize
-        }
-
-        let input: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
-        let mut sink = Sink { bytes: Vec::new(), largest_chunk: 0 };
-        unsafe {
-            assert_eq!(drlink_mcp_write_chunks(
-                input.as_ptr(), input.len(), 64 * 1024, Some(write_short),
-                (&mut sink as *mut Sink).cast(),
-            ), 1);
-        }
-        assert_eq!(sink.bytes, input);
-        assert_eq!(sink.largest_chunk, 64 * 1024);
-    }
-
-    #[test]
-    fn response_writer_rejects_invalid_bounds_and_stalled_writes() {
-        extern "C" fn stalled(_data: *const u8, _len: usize, _context: *mut std::ffi::c_void) -> isize { 0 }
-        let input = b"response";
-        unsafe {
-            assert_eq!(drlink_mcp_write_chunks(input.as_ptr(), input.len(), 0, Some(stalled), std::ptr::null_mut()), 0);
-            assert_eq!(drlink_mcp_write_chunks(input.as_ptr(), input.len(), 64 * 1024 + 1, Some(stalled), std::ptr::null_mut()), 0);
-            assert_eq!(drlink_mcp_write_chunks(input.as_ptr(), input.len(), 8, Some(stalled), std::ptr::null_mut()), 0);
-        }
-    }
-
-    #[test]
-    fn request_reader_bounds_chunks_and_retries_short_reads() {
-        struct Source { bytes: Vec<u8>, offset: usize, largest_chunk: usize }
-        extern "C" fn read_short(target: *mut u8, capacity: usize, context: *mut std::ffi::c_void) -> isize {
-            let source = unsafe { &mut *(context as *mut Source) };
-            source.largest_chunk = source.largest_chunk.max(capacity);
-            let count = capacity.min(7).min(source.bytes.len().saturating_sub(source.offset));
-            if count == 0 { return 0; }
-            unsafe { std::ptr::copy_nonoverlapping(source.bytes.as_ptr().add(source.offset), target, count); }
-            source.offset += count;
-            count as isize
-        }
-
-        let input: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
-        let mut output = vec![0; input.len()];
-        let mut source = Source { bytes: input.clone(), offset: 0, largest_chunk: 0 };
-        unsafe {
-            assert_eq!(drlink_mcp_read_request_body(
-                output.as_mut_ptr(), output.len(), Some(read_short),
-                (&mut source as *mut Source).cast(),
-            ), 1);
-        }
-        assert_eq!(output, input);
-        assert_eq!(source.offset, input.len());
-        assert_eq!(source.largest_chunk, 64 * 1024);
-    }
-
-    #[test]
-    fn request_reader_fails_closed_on_oversize_or_early_eof() {
-        extern "C" fn empty(_target: *mut u8, _capacity: usize, _context: *mut std::ffi::c_void) -> isize { 0 }
-        let mut output = [0u8; 4];
-        unsafe {
-            assert_eq!(drlink_mcp_read_request_body(
-                output.as_mut_ptr(), 4, Some(empty), std::ptr::null_mut(),
-            ), 0);
-            assert_eq!(drlink_mcp_read_request_body(
-                output.as_mut_ptr(), 2_000_001, Some(empty), std::ptr::null_mut(),
-            ), 0);
         }
     }
 }
