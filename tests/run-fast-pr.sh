@@ -215,6 +215,7 @@ python3 tests/test-zero-touch-command-exit.py
 bash tests/test-client-rollback-absent-unit.sh
 bash tests/test-client-upgrade-enrolled-state.sh
 bash tests/test-client-upgrade-new-payload-file.sh
+bash tests/test-client-upgrade-err-trap-subshell.sh
 bash tests/test-client-upgrade-legacy-supervisor.sh
 python3 tests/test-agent-bundle-fresh-catalog.py
 python3 tests/test-short-url-qualified-provenance.py

@@ -7041,7 +7041,7 @@ frp_client_upgrade_post_mutation_guard() {
 }
 
 _frp_client_upgrade_err() {
-  local ec=$?
+  local ec="${1:-$?}"
   if [[ "${_FRP_CLIENT_UPGRADE_MUTATION_STARTED:-0}" == "1" && \
         "${_FRP_CLIENT_UPGRADE_IN_ROLLBACK:-0}" != "1" && \
         "${_FRP_CLIENT_UPGRADE_ROLLBACK_DONE:-0}" != "1" && \
@@ -7049,6 +7049,19 @@ _frp_client_upgrade_err() {
     frp_client_upgrade_rollback "$_FRP_CLIENT_UPGRADE_BACKUP" FILE_COMMIT_FAILED || true
   fi
   return "$ec"
+}
+
+# Arm the update ERR trap. With `set -E` bash (notably macOS bash 3.2) also runs
+# ERR traps inside command substitutions and other subshells. A legitimate
+# non-zero return there (for example `$(frp_macos_managed_python)` reporting "no
+# managed runtime") must not roll back inside that subshell: the rollback status
+# would be captured into the substituted value (a corrupt launchd plist
+# ProgramArguments entry) and the staged tree would be deleted. The action only
+# runs in the shell that armed the trap.
+frp_client_upgrade_arm_err_trap() {
+  local staged="$1"
+  _FRP_CLIENT_UPGRADE_TRAP_SUBSHELL="${BASH_SUBSHELL:-0}"
+  trap '_frp_ec=$?; if [[ "${BASH_SUBSHELL:-0}" == "${_FRP_CLIENT_UPGRADE_TRAP_SUBSHELL:-0}" ]]; then _frp_client_upgrade_err "$_frp_ec"; rm -rf "'"$staged"'"; return 1; fi' ERR
 }
 
 frp_client_upgrade_rollback() {
@@ -7503,7 +7516,7 @@ PY
     frp_txn_write client-update commit "$previous" "$target" || return 1
   _FRP_CLIENT_UPGRADE_MUTATION_STARTED=1
   _FRP_CLIENT_UPGRADE_BACKUP="$backup"
-  trap '_frp_client_upgrade_err; rm -rf "'"$staged"'"; return 1' ERR
+  frp_client_upgrade_arm_err_trap "$staged"
   if [[ "$-" != *E* ]]; then
     set -E
     _FRP_CLIENT_UPGRADE_SET_E=1
