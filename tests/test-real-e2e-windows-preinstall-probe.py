@@ -109,6 +109,27 @@ class HarnessWiringTests(unittest.TestCase):
         self.assertIn("30b-client-boot-changed", self.text)
         self.assertIn("34b-server-boot-changed", self.text)
 
+    def test_matrix_fleet_port_snapshot_python_is_not_backslash_escaped(self):
+        """The fleet reboot check ran `python3 -c` with backslash-escaped single
+        quotes, which reached Python as a SyntaxError and failed the check on
+        every run regardless of product behavior."""
+        text = (ROOT / "tests/run-real-e2e-matrix.sh").read_text(encoding="utf-8")
+        self.assertNotIn("\\'SELECT", text)
+        snapshots = [line for line in text.splitlines() if "FROM published_services" in line]
+        self.assertEqual(len(snapshots), 2)
+        for line in snapshots:
+            start = line.index("import json")
+            end = line.index("print(json.dumps(rows))") + len("print(json.dumps(rows))")
+            compile(line[start:end], "fleet-port-snapshot", "exec")
+
+    def test_matrix_isolation_uses_one_enabled_flag_per_command(self):
+        """`set remote-service ssh enabled disabled` is rejected by the CLI as
+        contradictory flags, which failed CROSS_CLIENT_ISOLATION every run."""
+        text = (ROOT / "tests/run-real-e2e-matrix.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"set remote-service \S+ (enabled|disabled) (enabled|disabled)")
+        self.assertIn("set remote-service ssh disabled'", text)
+        self.assertIn("set remote-service ssh enabled'", text)
+
     def test_every_interactive_unset_supplies_confirmation(self):
         # `drlink unset ...` asks [y/N]; an unanswered prompt hangs the step until it times out.
         for line in self.text.splitlines():
