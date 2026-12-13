@@ -43,7 +43,7 @@ impl Stats {
     }
 }
 
-async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
+pub(crate) async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
     loop {
         let mut ready = listener.readable().await?;
         match ready.try_io(|fd| {

@@ -10,6 +10,8 @@ pub mod ipc;
 pub mod session;
 #[cfg(target_os = "linux")]
 pub mod listener;
+#[cfg(target_os = "linux")]
+pub mod public_accept;
 
 use libc::{c_int, c_void, pollfd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
