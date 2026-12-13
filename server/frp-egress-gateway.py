@@ -1049,6 +1049,17 @@ def _connect_authorized(
         sock = happy_eyeballs_connect(
             gw.connect_fn, connect_ips, port, hostname, total_timeout=CONNECT_TIMEOUT
         )
+        if gw.native_broker is not None:
+            # Do not send HTTP or TLS bytes to a socket whose kernel peer
+            # differs from the authorized candidate set, even before handoff.
+            try:
+                peer = sock.getpeername()
+                if (RT.normalize_ip(peer[0]) not in {RT.normalize_ip(ip) for ip in connect_ips}
+                        or peer[1] != port):
+                    raise OSError("native Egress connected peer mismatch")
+            except (OSError, ValueError, IndexError):
+                sock.close()
+                raise OSError("native Egress connected peer mismatch")
         decision["outcome"] = EG.AUDIT_CONNECTED
         EG.emit_conn_log(decision, cfg=cfg)
         return sock, decision
@@ -1072,7 +1083,7 @@ def _connect_after_authorize(
 ) -> tuple[Optional[socket.socket], dict]:
     """Compatibility wrapper: resolve then filter by authorized candidates if present."""
     authorized = list(decision.get("authorized_candidates") or [])
-    if authorized:
+    if authorized and gw.native_broker is None:
         return _connect_authorized(
             gw, decision, hostname=hostname, port=port, connect_ips=authorized, cfg=cfg
         )
@@ -1106,6 +1117,22 @@ def _connect_after_authorize(
         EG.emit_conn_log(decision, cfg=cfg)
         return None, decision
 
+    if gw.native_broker is not None:
+        # HTTP's initial authorization deliberately occurs before body
+        # spooling and DNS. Evaluate the resolved candidates on the current
+        # canonical policy before dialing, rather than treating a hostname
+        # admission as authorization of every IP.
+        decision, cfg = _authorize_policy_only(
+            gw, source_ip=decision["source_ip"], hostname=hostname,
+            port=port, method=decision.get("method"), protocol=EG.PROTOCOL_HTTP,
+            connection_id=decision.get("connection_id"), candidate_ips=validated,
+        )
+        validated = list(decision.get("authorized_candidates") or [])
+        if decision.get("decision") != EG.DECISION_ALLOW or not validated:
+            decision["decision"] = EG.DECISION_DENY
+            decision["outcome"] = EG.AUDIT_POLICY_DENY
+            EG.emit_conn_log(decision, cfg=cfg)
+            return None, decision
     return _connect_authorized(
         gw, decision, hostname=hostname, port=port, connect_ips=validated, cfg=cfg
     )

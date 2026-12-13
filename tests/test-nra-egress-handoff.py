@@ -462,7 +462,8 @@ class HandoffTests(unittest.TestCase):
         state.dns.resolve_validated = lambda host: ["127.0.0.1"]
         state.connect_fn = lambda *args: upstream
         allowed = {"decision": tcp.EG.DECISION_ALLOW, "hostname": "fixed.test",
-                   "port": port, "profile_id": "profile", "policy_generation": 42}
+                   "port": port, "profile_id": "profile", "policy_generation": 42,
+                   "authorized_candidates": ["127.0.0.1"]}
         current = dict(allowed)
         changed = threading.Event()
         records = []
@@ -943,6 +944,116 @@ class HandoffTests(unittest.TestCase):
                             worker.close()
                     self.assertFalse(thread.is_alive())
                     self.assertFalse(path.parent.exists())
+
+    def _real_policy_fixture(self, name):
+        """Use existing disposable SQLite fixture; no mocked policy or peers."""
+        import importlib.util
+        from drlink_egress_worker import NativeWorker
+        worker = os.environ.get("DRLINK_NRA_WORKER")
+        if not worker:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        root = Path(__file__).resolve().parents[1]
+        filename, cls = {
+            "http": ("test-egress-control.py", "EgressProxyFunctionalTests"),
+            "tcp": ("test-fixed-tcp-egress.py", "SQLiteFixedTcpRuntimeTests"),
+        }[name]
+        spec = importlib.util.spec_from_file_location("nra_policy_" + name, root / "tests" / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = getattr(module, cls)()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        owned = NativeWorker(worker, max_sessions=4, setup_workers=2,
+                             policy_workers=2, completion_workers=1)
+        self.addCleanup(owned.close)
+        state = fixture.gw_state if name == "http" else fixture.state
+        state.native_broker = owned.broker
+        return module, fixture, owned
+
+    def test_actual_sqlite_policy_native_connect_rejects_wrong_kernel_peer_before_payload(self):
+        import time
+        module, fixture, owned = self._real_policy_fixture("http")
+        # The legacy fixture deliberately maps a public DNS answer to its
+        # local origin. Native mode MUST reject this mapping. No forged peer.
+        result = fixture._raw(b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n"
+                              + module.build_client_hello("allowed.test"))
+        self.assertIn(b"502 Bad Gateway", result)
+        self.assertEqual(len(fixture.connect_calls), 1)
+        deadline = time.monotonic() + 2
+        while fixture.origin.session_count() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(fixture.origin.session_count(), 1)
+        self.assertEqual(fixture.origin.total_bytes(), b"")
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+        self.assertFalse(fixture.gw_state._sessions)
+
+    def test_actual_sqlite_policy_native_http_rejects_wrong_kernel_peer_before_payload(self):
+        import time
+        module, fixture, owned = self._real_policy_fixture("http")
+        result = fixture._raw(b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+        self.assertIn(b"502 Bad Gateway", result)
+        self.assertEqual(len(fixture.connect_calls), 1)
+        deadline = time.monotonic() + 2
+        while fixture.origin.session_count() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(fixture.origin.session_count(), 1)
+        self.assertEqual(fixture.origin.total_bytes(), b"")
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+        self.assertEqual(fixture.gw_state._spool_used, 0)
+
+    def test_actual_sqlite_policy_native_denies_unapproved_and_unsafe_targets(self):
+        module, fixture, owned = self._real_policy_fixture("http")
+        self.assertIn(b"403 Forbidden", fixture._raw(
+            b"CONNECT denied.test:443 HTTP/1.1\r\nHost: denied.test:443\r\n\r\n"))
+        # Allowed hostname, genuinely unsafe resolved IP. The production
+        # DnsResolver still validates all addresses and rejects loopback.
+        fixture.gw_state.dns.resolve_fn = lambda host: ["127.0.0.1"]
+        self.assertIn(b"403 Forbidden", fixture._raw(
+            b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n"))
+        self.assertFalse(fixture.connect_calls)
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+
+    def test_actual_sqlite_policy_native_http_reauthorizes_before_dial(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+        module, fixture, owned = self._real_policy_fixture("http")
+        gw = fixture.GW
+        state = fixture.gw_state
+        decision, cfg = gw._authorize_policy_only(
+            state, source_ip="127.0.0.1", hostname="allowed.test", port=80,
+            method="GET", protocol=gw.EG.PROTOCOL_HTTP, connection_id="fixture")
+        self.assertEqual(decision["decision"], gw.EG.DECISION_ALLOW)
+        writer = ControlPlane(str(fixture.root))
+        try:
+            v24.set_access_rule(writer, "internet", "allow-http", mode="whitelist",
+                source="proxy-src", destination="allowed-host", service="http",
+                enabled=False, oneshot=True)
+            writer.compile_runtime()
+        finally:
+            writer.close()
+        upstream, current = gw._connect_after_authorize(
+            state, decision, hostname="allowed.test", port=80, cfg=cfg)
+        self.assertIsNone(upstream)
+        self.assertEqual(current["decision"], gw.EG.DECISION_DENY)
+        self.assertFalse(fixture.connect_calls)
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+
+    def test_actual_sqlite_policy_native_fixed_tcp_rejects_wrong_kernel_peer(self):
+        module, fixture, owned = self._real_policy_fixture("tcp")
+        attempts = []
+        def connect(ip, port, hostname, timeout):
+            attempts.append((ip, port, hostname))
+            return socket.create_connection(("127.0.0.1", fixture.echo_port), timeout=timeout)
+        fixture.state.connect_fn = connect
+        with socket.create_connection(("127.0.0.1", fixture.listen_port), timeout=3) as client:
+            client.sendall(b"must not be relayed")
+            try:
+                self.assertEqual(client.recv(128), b"")
+            except ConnectionResetError:
+                pass
+        self.assertEqual(attempts, [("8.8.8.8", 443, "fixed.test")])
+        self.assertEqual(owned.broker.runtime_snapshot()["handoff_attempted"], 0)
+        self.assertFalse(fixture.state._sessions)
 
 
 if __name__ == "__main__":

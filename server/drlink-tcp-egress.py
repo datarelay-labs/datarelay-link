@@ -251,7 +251,8 @@ def _new_ids() -> tuple[str, str]:
 
 
 def _authorize_fixed_tcp_isolated(
-    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False
+    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False,
+    candidate_ips=None,
 ) -> tuple[dict, dict]:
     """Return the decision and audit config from one isolated authorization.
 
@@ -286,7 +287,7 @@ def _authorize_fixed_tcp_isolated(
         result = RP.authorize_fixed_tcp(
             plane, relay_id=relay_id, source_ip=source_ip,
             validated_revision=plane._validated_revision,
-            admitted=admitted,
+            admitted=admitted, candidate_ips=candidate_ips,
         )
         return result, cfg
     except Exception:
@@ -379,6 +380,25 @@ def handle_tcp_client(
         port = int(decision.get("port"))
         try:
             validated = state.dns.resolve_validated(hostname)
+            if state.native_broker is not None:
+                current, cfg = _authorize_fixed_tcp_isolated(
+                    state, relay_id, source_ip, candidate_ips=validated)
+                approved = list(current.get("authorized_candidates") or [])
+                if (current.get("decision") != EG.DECISION_ALLOW
+                        or current.get("hostname") != hostname
+                        or current.get("port") != port or not approved):
+                    EG.emit_conn_log({
+                        "timestamp": EG.utc_now_iso(),
+                        "connection_id": connection_id, "source_ip": source_ip,
+                        "hostname": hostname, "port": port, "protocol": EG.PROTOCOL_TCP,
+                        "relay_id": relay_id, "decision": EG.DECISION_DENY,
+                        "reason": EG.REASON_DESTINATION_NOT_ALLOWED,
+                        "outcome": EG.AUDIT_POLICY_DENY,
+                        "policy_generation": current.get("policy_generation"),
+                    }, cfg=cfg)
+                    return
+                validated = approved
+                decision = current
             upstream = RT.happy_eyeballs_connect(
                 state.connect_fn,
                 validated,
@@ -590,10 +610,13 @@ def _native_fixed_tcp_revision(state, session, client_peer, upstream_peer, revis
         or upstream_peer[1] != session["port"]):
         return None
     decision, _cfg = _authorize_fixed_tcp_isolated(
-        state, session["relay_id"], session["source_ip"], admitted=True)
+        state, session["relay_id"], session["source_ip"], admitted=True,
+        candidate_ips=[session["connected_ip"]])
     if (decision.get("decision") != EG.DECISION_ALLOW
         or decision.get("hostname") != session["hostname"]
-        or decision.get("port") != session["port"]):
+        or decision.get("port") != session["port"]
+        or session["connected_ip"] not in {
+            RT.normalize_ip(ip) for ip in decision.get("authorized_candidates") or []}):
         return None
     generation = decision.get("policy_generation")
     return generation if type(generation) is int and generation >= revision else None
