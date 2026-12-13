@@ -158,6 +158,8 @@ class JobSupervisor:
         self.page_limit = int(page_limit)
         self.max_execution_seconds = int(max_execution_seconds)
         self._lock = threading.RLock()
+        # One condition per currently observed job, shared by its long polls.
+        self._poll_waiters = {}
         self._procs: Dict[str, subprocess.Popen] = {}
         self._stdin_open: Dict[str, bool] = {}
         self._stop_evt = threading.Event()
@@ -187,6 +189,30 @@ class JobSupervisor:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp), str(path))
+        with self._lock:
+            self._notify_pollers(meta["job_key"])
+
+    def _notify_pollers(self, key):
+        waiter = self._poll_waiters.get(key)
+        if waiter is not None:
+            waiter["condition"].notify_all()
+
+    def _notify_output_change(self, key):
+        # Only observe jobs with waiting consumers. Output is still persisted
+        # and read via canonical cursors; no secondary data cache.
+        waiter = self._poll_waiters.get(key)
+        if waiter is None:
+            return
+        try:
+            sizes = tuple(min((self._dir(key) / name).stat().st_size, self.output_limit)
+                          for name in ("stdout", "stderr"))
+        except OSError:
+            self._notify_pollers(key)
+            return
+        if sizes != waiter["sizes"]:
+            waiter["sizes"] = sizes
+            self._notify_pollers(key)
+
 
     @staticmethod
     def _check_key(key) -> str:
@@ -423,11 +449,16 @@ class JobSupervisor:
                 with self._lock:
                     keys = [m["job_key"] for m in self._all_meta() if m.get("state") in ACTIVE_STATES]
                 for key in keys:
-                    self._refresh(key)
+                    with self._lock:
+                        self._refresh(key)
+                        self._notify_output_change(key)
             except Exception as exc:  # noqa: BLE001 - monitor must survive a bad job; keep it visible
                 self.monitor_errors += 1
                 self.last_monitor_error = "%s: %s" % (type(exc).__name__, exc)
                 _LOG.error("job monitor iteration failed: %s", self.last_monitor_error)
+                with self._lock:
+                    for key in self._poll_waiters:
+                        self._notify_pollers(key)
 
     # ---- poll / input / stop -----------------------------------------
     def _page(self, key: str, name: str, cursor) -> dict:
@@ -448,19 +479,39 @@ class JobSupervisor:
 
     def poll(self, job_key, owner, *, stdout_cursor=0, stderr_cursor=0, wait_ms=0) -> dict:
         key = self._check_key(job_key)
-        self._owned(key, owner)
         wait = max(0, min(int(wait_ms or 0), MAX_POLL_WAIT_MS)) / 1000.0
         end = time.monotonic() + wait
-        while True:
-            with self._lock:
-                self._refresh(key)
-                meta = self._owned(key, owner)
-                out = self._page(key, "stdout", stdout_cursor)
-                err = self._page(key, "stderr", stderr_cursor)
-            fresh = out["data_b64"] or err["data_b64"]
-            if meta["state"] in TERMINAL_STATES or fresh or time.monotonic() >= end:
-                break
-            time.sleep(0.05)
+        waiter = None
+        with self._lock:
+            self._owned(key, owner)
+            try:
+                while True:
+                    self._refresh(key)
+                    meta = self._owned(key, owner)
+                    out = self._page(key, "stdout", stdout_cursor)
+                    err = self._page(key, "stderr", stderr_cursor)
+                    remaining = end - time.monotonic()
+                    if (meta["state"] in TERMINAL_STATES or out["data_b64"]
+                            or err["data_b64"] or remaining <= 0):
+                        break
+                    if waiter is None:
+                        waiter = self._poll_waiters.get(key)
+                        if waiter is None:
+                            waiter = {"condition": threading.Condition(self._lock),
+                                      "count": 0, "sizes": (out["size"], err["size"])}
+                            self._poll_waiters[key] = waiter
+                        waiter["count"] += 1
+                    # Monitor already enforces deadline/output limits. It
+                    # signals output changes; durable state transitions
+                    # signal in _save. Keep a bounded deadline and a fallback
+                    # for a detached monitor, and recheck ownership on wake.
+                    waiter["condition"].wait(
+                        min(remaining, 0.05) if self._stop_evt.is_set() else remaining)
+            finally:
+                if waiter is not None:
+                    waiter["count"] -= 1
+                    if not waiter["count"]:
+                        self._poll_waiters.pop(key, None)
         res = self._public(meta)
         res.update(stdout=out, stderr=err)
         return res
@@ -560,6 +611,9 @@ class JobSupervisor:
     def detach(self) -> None:
         """Simulate/perform Agent exit: stop supervising without killing jobs."""
         self._stop_evt.set()
+        with self._lock:
+            for key in self._poll_waiters:
+                self._notify_pollers(key)
         if self._monitor.is_alive():
             self._monitor.join(timeout=2)
         with self._lock:
@@ -570,6 +624,9 @@ class JobSupervisor:
     def shutdown_children(self) -> None:
         """Kill every still-active job of this root (tests/service shutdown) and stop monitoring."""
         self._stop_evt.set()
+        with self._lock:
+            for key in self._poll_waiters:
+                self._notify_pollers(key)
         if self._monitor.is_alive():
             self._monitor.join(timeout=2)
         with self._lock:

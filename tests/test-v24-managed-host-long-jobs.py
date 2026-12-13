@@ -118,6 +118,55 @@ class LongJobTests(unittest.TestCase):
         self.assertLessEqual(len(base64.b64decode(first["stdout"]["data_b64"])), 1024)
         self.assertEqual(first["stdout"]["next_cursor"], 1024)
 
+
+    def test_long_poll_waits_on_shared_job_notification(self):
+        import threading
+        import queue
+        self.sup.start("j-notify", "read line; printf '%s' \"$line\"; sleep 2",
+                       owner="p1", host_id="h1", execution_timeout=20)
+        outcomes = queue.Queue()
+        def poll():
+            try:
+                outcomes.put(self.sup.poll("j-notify", "p1", wait_ms=3000))
+            except BaseException as exc:
+                outcomes.put(exc)
+        threads = [threading.Thread(target=poll) for _ in range(2)]
+        with mock.patch.object(self.sup, "_page", wraps=self.sup._page) as pages:
+            for thread in threads:
+                thread.start()
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    with self.sup._lock:
+                        waiter = self.sup._poll_waiters.get("j-notify")
+                        if waiter is not None and waiter["count"] == 2:
+                            break
+                    time.sleep(0.01)
+                else:
+                    self.fail("long polls did not register")
+                time.sleep(0.25)
+                self.assertEqual(pages.call_count, 4)
+                self.sup.input("j-notify", "p1", data=b"hello\n")
+                for _ in threads:
+                    response = outcomes.get(timeout=2)
+                    if isinstance(response, BaseException):
+                        raise response
+                    self.assertEqual(base64.b64decode(response["stdout"]["data_b64"]), b"hello")
+            finally:
+                for thread in threads:
+                    thread.join(timeout=4)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertNotIn("j-notify", self.sup._poll_waiters)
+
+    def test_long_poll_timeout_releases_waiter(self):
+        self.sup.start("j-poll-timeout", "sleep 3", owner="p1", host_id="h1",
+                       execution_timeout=20)
+        start = time.monotonic()
+        response = self.sup.poll("j-poll-timeout", "p1", wait_ms=180)
+        self.assertEqual(response["state"], "RUNNING")
+        self.assertGreaterEqual(time.monotonic() - start, 0.16)
+        self.assertNotIn("j-poll-timeout", self.sup._poll_waiters)
+
     def test_start_is_idempotent_by_job_key(self):
         marker = self.root.parent / "count"
         cmd = "echo run >> %s; sleep 1" % marker
