@@ -14,6 +14,7 @@ removed after a retention TTL. Windows ConPTY/PTY are not implemented here.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -554,7 +555,13 @@ class JobSupervisor:
                         if ready:
                             try:
                                 n = os.write(fd, raw[written:written+4096])
-                            except BlockingIOError:
+                            except BlockingIOError as exc:
+                                # Readiness can change before a nonblocking
+                                # write. Retry only an explicit would-block.
+                                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    raise
+                                n = None
+                            if n is None:
                                 continue
                             if not n:
                                 status = 2

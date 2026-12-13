@@ -375,6 +375,28 @@ class LongJobTests(unittest.TestCase):
             self.sup.input("j-in", "p1", data=b"late", eof=False)
         self.assertEqual(ctx.exception.code, "closed")
 
+    def test_python_input_retries_only_would_block_and_accounts_bytes(self):
+        import errno
+        import drlink_agent_jobs
+        self.sup.start("j-backpressure","cat",owner="p1",host_id="h1",execution_timeout=20)
+        original_write = os.write
+        input_fd = self.sup._procs["j-backpressure"].stdin.fileno()
+        attempted = []
+        def write(fd,data):
+            if fd == input_fd:
+                attempted.append(bytes(data))
+                if len(attempted) == 1:
+                    raise BlockingIOError(errno.EAGAIN,"fixture pipe backpressure")
+            return original_write(fd,data)
+        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",return_value=None), \
+                mock.patch.object(drlink_agent_jobs.os,"write",side_effect=write):
+            self.sup.input("j-backpressure","p1",data=b"hello",eof=True)
+        self.assertEqual(attempted,[b"hello",b"hello"])
+        self.assertEqual(self.sup._load("j-backpressure")["input_total"],5)
+        res,out,_=drain(self.sup,"j-backpressure","p1")
+        self.assertEqual(res["state"],"DONE")
+        self.assertEqual(out,b"hello")
+
     def test_partial_native_input_is_accounted_and_never_replayed(self):
         import drlink_agent_jobs
         self.sup.start("j-partial","cat",owner="p1",host_id="h1",execution_timeout=20)
