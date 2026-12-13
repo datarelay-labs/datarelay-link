@@ -817,9 +817,16 @@ PY
         server_rollback="FAIL"
       fi
       rm -rf "$work"
-      unset enroll_secret
+      unset enroll_secret FRP_CLIENT_OPERATION_ID
       echo "LOCAL_ROLLBACK=PASS"
       echo "SERVER_ROLLBACK=${server_rollback}"
+      if [[ "$server_rollback" != "PASS" ]]; then
+        echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
+        frp_emit_failure_class RECOVERY_REQUIRED
+      else
+        frp_pending_clear
+        frp_emit_failure_class CONFIG_GENERATION_FAILED
+      fi
       return 1
     fi
   fi

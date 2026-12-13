@@ -522,6 +522,28 @@ grep -q 'LOCAL_ROLLBACK=PASS' "$WORKDIR/cfg.out" "$WORKDIR/cfg.err" || fail "con
 grep -q 'FAILURE_CLASS=CONFIG_GENERATION_FAILED' "$WORKDIR/cfg.out" "$WORKDIR/cfg.err" || fail "config class"
 pass "config generation failure rolls back locally"
 
+# --- missing existing FRP token: a successful Server compensation must clear
+# the journal and report a failure class (parity with the decrypt-failure path).
+python3 - "$STATE" "$CAND" <<'PY'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+d['services']['grafana']['local_ip']='10.10.20.44'
+Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
+PY
+cp "$TREE/etc/frp/frpc.toml" "$WORKDIR/toml.with-token"
+grep -v '^[[:space:]]*auth\.token' "$WORKDIR/toml.with-token" >"$WORKDIR/toml.no-token" || true
+cat "$WORKDIR/toml.no-token" >"$TREE/etc/frp/frpc.toml"
+echo 0 >"$FRP_CLIENT_ENROLL_COUNT_FILE"
+if apply_cand "$CAND" >"$WORKDIR/notok.out" 2>"$WORKDIR/notok.err"; then
+  fail "missing existing token should fail apply"
+fi
+cat "$WORKDIR/toml.with-token" >"$TREE/etc/frp/frpc.toml"
+grep -q 'SERVER_ROLLBACK=PASS' "$WORKDIR/notok.out" "$WORKDIR/notok.err" || fail "missing-token server rollback"
+[[ ! -e "$PENDING" ]] || fail "missing-token compensation left a stuck journal"
+grep -q 'FAILURE_CLASS=CONFIG_GENERATION_FAILED' "$WORKDIR/notok.out" "$WORKDIR/notok.err" || fail "missing-token class"
+pass "missing existing token compensates the Server and clears the journal"
+
 # --- restart failure rollback ---
 python3 - "$STATE" "$CAND" <<'PY'
 import json,sys
