@@ -986,6 +986,32 @@ def relay_bidirectional(
         _close_all()
 
 
+def native_relay_outcome(receipt, *, cache, session, cfg):
+    """Map an authenticated terminal receipt to the existing audit contract."""
+    if receipt is None or receipt.get("outcome") == 4:
+        _emit_native_relay_failure(session, cfg)
+        return EG.AUDIT_RELAY_FAILURE
+    code = receipt.get("outcome")
+    if code not in (0, 1, 2, 3):
+        _emit_native_relay_failure(session, cfg)
+        return EG.AUDIT_RELAY_FAILURE
+    session["policy_generation"] = int(receipt["revision"])
+    if code == 3:
+        snap = cache.engine.snapshot()
+        EG.emit_conn_log({
+            "timestamp": EG.utc_now_iso(),
+            **{key: session.get(key) for key in (
+                "connection_id", "session_id", "source_ip", "hostname",
+                "port", "protocol", "method", "profile_id", "relay_id")},
+            "decision": EG.DECISION_DENY,
+            "reason": EG.REASON_POLICY_REVOKED,
+            "outcome": EG.AUDIT_POLICY_REVOKED,
+            "policy_generation": int(snap.generation) if snap is not None else -1,
+        }, cfg=cfg)
+        return EG.AUDIT_POLICY_REVOKED
+    return (EG.AUDIT_CLIENT_CLOSED, EG.AUDIT_UPSTREAM_CLOSED, EG.AUDIT_IDLE_TIMEOUT)[code]
+
+
 def _emit_native_relay_failure(session, cfg):
     if not isinstance(session, dict) or cfg is None:
         return

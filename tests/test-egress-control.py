@@ -554,6 +554,7 @@ class EgressProxyFunctionalTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self.origin.stop()
         except Exception:
@@ -1392,6 +1393,7 @@ class EgressRelayTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self._origin_sock.close()
         except Exception:

@@ -77,8 +77,10 @@ class TcpEgressState:
         per_source_limit: int = DEFAULT_PER_SOURCE_LIMIT,
         dns_pending_limit: int = DEFAULT_DNS_PENDING_LIMIT,
         dns_worker_limit: int = DEFAULT_DNS_WORKERS,
+        native_broker=None,
     ):
         self.cache = cache
+        self.native_broker = native_broker
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -179,12 +181,18 @@ class RelayServer(socketserver.ThreadingTCPServer):
             self.shutdown_request(request)
 
     def _serve_admitted(self, request, client_address):
+        deferred = False
         try:
-            self.finish_request(request, client_address)
+            if self.state.native_broker is not None:
+                deferred = handle_tcp_client(
+                    self.state, request, client_address, self.relay_id, admitted=True)
+            else:
+                self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
-            self.shutdown_request(request)
+            if not deferred:
+                self.shutdown_request(request)
 
     def _reject(self, request, source_ip: str) -> None:
         # Last-loaded cfg only: a rejection must not trigger a policy reload in
@@ -290,6 +298,7 @@ def handle_tcp_client(
     upstream = None
     acquired = bool(admitted)
     source_acquired = bool(admitted)
+    deferred = False
     try:
         if not admitted:
             if not state.try_acquire():
@@ -423,6 +432,7 @@ def handle_tcp_client(
             "profile_id": decision.get("profile_id"),
             "relay_id": relay_id,
             "policy_generation": decision.get("policy_generation"),
+            "connected_ip": RT.normalize_ip(connected_ip),
         }
         state.register_session(session)
         EG.emit_conn_log(
@@ -445,18 +455,7 @@ def handle_tcp_client(
             },
             cfg=cfg,
         )
-        try:
-            outcome = RT.relay_bidirectional(
-                request,
-                upstream,
-                cache=state.cache,
-                session=session,
-                cfg=cfg,
-                update_generation=state.update_session_generation,
-                revalidate_interval=RT.SESSION_REVALIDATE_INTERVAL,
-                idle_timeout=RT.IDLE_TIMEOUT,
-                authorize_fn=lambda: _session_still_authorized(state, session),
-            )
+        def emit_terminal(outcome):
             if outcome not in (EG.AUDIT_POLICY_REVOKED, EG.AUDIT_RELAY_FAILURE):
                 EG.emit_conn_log(
                     {
@@ -476,22 +475,68 @@ def handle_tcp_client(
                     },
                     cfg=cfg,
                 )
+
+        try:
+            if state.native_broker is not None:
+                # The peer must be the exact validated TCP target, including port.
+                # Never derive a new destination or re-resolve during handoff.
+                client_peer = request.getpeername()
+                upstream_peer = upstream.getpeername()
+                if (RT.normalize_ip(client_peer[0]) != RT.normalize_ip(source_ip)
+                    or RT.normalize_ip(upstream_peer[0]) != session["connected_ip"]
+                    or upstream_peer[1] != port):
+                    RT._emit_native_relay_failure(session, cfg)
+                    return False
+
+                def authorize(cp, up, revision):
+                    return _native_fixed_tcp_revision(state, session, cp, up, revision)
+
+                def complete(receipt):
+                    try:
+                        emit_terminal(RT.native_relay_outcome(
+                            receipt, cache=state.cache, session=session, cfg=cfg))
+                    finally:
+                        state.unregister_session(session_id)
+                        state.release_source(source_ip)
+                        state.release()
+
+                deferred = state.native_broker.handoff(
+                    request, upstream, client_peer=client_peer, upstream_peer=upstream_peer,
+                    revision=session["policy_generation"], authorize=authorize, complete=complete)
+                if not deferred:
+                    RT._emit_native_relay_failure(session, cfg)
+                return deferred
+
+            outcome = RT.relay_bidirectional(
+                request,
+                upstream,
+                cache=state.cache,
+                session=session,
+                cfg=cfg,
+                update_generation=state.update_session_generation,
+                revalidate_interval=RT.SESSION_REVALIDATE_INTERVAL,
+                idle_timeout=RT.IDLE_TIMEOUT,
+                authorize_fn=lambda: _session_still_authorized(state, session),
+            )
+            emit_terminal(outcome)
         finally:
-            state.unregister_session(session_id)
+            if not deferred:
+                state.unregister_session(session_id)
     finally:
-        if upstream is not None:
+        if not deferred:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
             try:
-                upstream.close()
+                request.close()
             except OSError:
                 pass
-        try:
-            request.close()
-        except OSError:
-            pass
-        if source_acquired:
-            state.release_source(source_ip)
-        if acquired:
-            state.release()
+            if source_acquired:
+                state.release_source(source_ip)
+            if acquired:
+                state.release()
 
 
 def ipaddress_compress(ip: str) -> str:
@@ -516,6 +561,24 @@ def _session_still_authorized(state: TcpEgressState, session: dict) -> bool:
         state.update_session_generation(session["session_id"], int(gen))
         session["policy_generation"] = int(gen)
     return True
+
+
+def _native_fixed_tcp_revision(state, session, client_peer, upstream_peer, revision):
+    """Revalidate the immutable connected target; never allow a changed relay
+    destination to keep an old socket alive. Preserve admission-only expiry.
+    """
+    if (RT.normalize_ip(client_peer[0]) != RT.normalize_ip(session["source_ip"])
+        or RT.normalize_ip(upstream_peer[0]) != session.get("connected_ip")
+        or upstream_peer[1] != session["port"]):
+        return None
+    decision, _cfg = _authorize_fixed_tcp_isolated(
+        state, session["relay_id"], session["source_ip"], admitted=True)
+    if (decision.get("decision") != EG.DECISION_ALLOW
+        or decision.get("hostname") != session["hostname"]
+        or decision.get("port") != session["port"]):
+        return None
+    generation = decision.get("policy_generation")
+    return generation if type(generation) is int and generation >= revision else None
 
 
 def _desired_enabled_relays(plane) -> dict[str, tuple[str, int]]:

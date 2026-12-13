@@ -111,3 +111,19 @@ call). This coordinator is not yet wired into installed services or public
 listeners. Its real local IPC fixture covers concurrent slow/fast policy,
 capacity, timeout, immediate shutdown and exactly-once completion.
 
+
+## Native Fixed TCP and CONNECT gateway adapter
+
+Both existing gateway states accept an explicitly injected NativeRelayBroker.
+After canonical admission, DNS pinning, and CONNECT SNI validation, transfer
+only the connected descriptors, retaining existing global/per-source/session
+reservations until terminal audit and cleanup. No fallback after handoff.
+Fixed TCP revalidation rejects changed relay destination host/port; CONNECT
+uses the current authoritative policy for the exact connected peer. Revalidation
+callbacks do not mutate an already completed session. Missing receipt is a
+relay failure, never a success. A Linux worker binary accepts a provisioned
+private listening descriptor and drains active sessions on SIGTERM/SIGINT.
+The default installed gateway path is unchanged. Ordinary HTTP and the install
+grant path still use existing protocol-specific handling; connection setup is
+still threaded. Packaging and activation are deferred to integrated qualification.
+

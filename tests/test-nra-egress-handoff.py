@@ -421,6 +421,202 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(coordinator.submit(broker, outcomes.put))
         self._listener_result(stop, process)
 
+    def test_fixed_tcp_native_handoff_holds_slots_and_revokes_changed_target(self):
+        import importlib.util
+        import threading
+        import time
+        from unittest.mock import patch, MagicMock
+        from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("nra_fixed_tcp", root / "server/drlink-tcp-egress.py")
+        tcp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tcp)
+        path, stop, process = self._listener(2)
+        coordinator = BrokerCoordinator(max_sessions=1, policy_workers=1, completion_workers=1)
+        self.addCleanup(coordinator.close)
+
+        def connect_control():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            try:
+                sock.settimeout(1)
+                sock.connect(path)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+
+        broker = NativeRelayBroker(coordinator, connect_control, os.geteuid())
+        client, request = tcp_pair()
+        upstream, origin = tcp_pair()
+        for sock in (client, request, upstream, origin):
+            self.addCleanup(sock.close)
+        port = upstream.getpeername()[1]
+        cache = MagicMock()
+        cache.engine.snapshot.return_value.generation = 43
+        state = tcp.TcpEgressState(cache, max_concurrent=1, per_source_limit=1,
+                                   native_broker=broker)
+        # Isolated fixture injects policy and DNS/connector; no real destination
+        # validation is bypassed in product code. Kernel peers are real.
+        state.dns.resolve_validated = lambda host: ["127.0.0.1"]
+        state.connect_fn = lambda *args: upstream
+        allowed = {"decision": tcp.EG.DECISION_ALLOW, "hostname": "fixed.test",
+                   "port": port, "profile_id": "profile", "policy_generation": 42}
+        current = dict(allowed)
+        changed = threading.Event()
+        records = []
+        def policy(*args, **kwargs):
+            return dict(current if changed.is_set() else allowed), {}
+        with patch.object(tcp, "_authorize_fixed_tcp_isolated", side_effect=policy), \
+                patch.object(tcp.RT, "happy_eyeballs_connect", return_value=upstream), \
+                patch.object(tcp.RT, "relay_bidirectional", side_effect=AssertionError("legacy fallback")), \
+                patch.object(tcp.EG, "emit_conn_log", side_effect=lambda row, **kw: records.append(row)):
+            self.assertTrue(tcp.handle_tcp_client(state, request, request.getpeername(), "relay"))
+            self.assertFalse(state.try_acquire())
+            self.assertFalse(state.try_acquire_source("127.0.0.1"))
+            client.sendall(b"ping")
+            self.assertEqual(origin.recv(4), b"ping")
+            current["hostname"] = "different.test"
+            current["policy_generation"] = 43
+            changed.set()
+            origin.settimeout(5)
+            self.assertEqual(origin.recv(1), b"")
+            end = time.monotonic() + 2
+            while state._sessions and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertFalse(state._sessions)
+            coordinator.close()
+            self.assertTrue(state.try_acquire())
+            state.release()
+            self.assertTrue(state.try_acquire_source("127.0.0.1"))
+            state.release_source("127.0.0.1")
+            self.assertEqual([r["outcome"] for r in records],
+                             [tcp.EG.AUDIT_CONNECTED, tcp.EG.AUDIT_POLICY_REVOKED])
+        self.assertEqual(self._listener_result(stop, process)["completed"], 1)
+
+    def test_connect_native_handoff_keeps_sni_and_global_slot(self):
+        import importlib.util
+        import threading
+        import time
+        from unittest.mock import patch, MagicMock
+        from drlink_egress_broker import BrokerCoordinator, NativeRelayBroker
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("nra_gateway", root / "server/frp-egress-gateway.py")
+        gw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw)
+        fixture_spec = importlib.util.spec_from_file_location("nra_tls_fixture", root / "tests/run-egress-benchmark-worker.py")
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        path, stop, process = self._listener(2)
+        coordinator = BrokerCoordinator(max_sessions=1, policy_workers=1, completion_workers=1)
+        self.addCleanup(coordinator.close)
+
+        def connect_control():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            try:
+                sock.settimeout(1)
+                sock.connect(path)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+
+        broker = NativeRelayBroker(coordinator, connect_control, os.geteuid())
+        upstream, origin = tcp_pair()
+        self.addCleanup(upstream.close)
+        self.addCleanup(origin.close)
+        port = upstream.getpeername()[1]
+        cache = MagicMock()
+        cache.snapshot.return_value = (None, None, {}, None)
+        cache.engine.snapshot.return_value.generation = 43
+        current = {"decision": gw.EG.DECISION_ALLOW, "authorized_candidates": ["127.0.0.1"],
+                   "candidate_ips": ["127.0.0.1"], "profile_id": "profile", "policy_generation": 42}
+        cache.authorize.side_effect = lambda **kwargs: dict(current)
+        state = gw.GatewayState(cache, max_concurrent=1, per_source_limit=1, native_broker=broker)
+        server = gw.ThreadedTCPServer(("127.0.0.1", 0), state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+        self.addCleanup(cleanup)
+        records = []
+        with patch.object(gw, "_authorize_and_connect", return_value=(upstream, dict(current))), \
+                patch.object(gw.RT, "relay_bidirectional", side_effect=AssertionError("legacy fallback")), \
+                patch.object(gw.EG, "emit_conn_log", side_effect=lambda row, **kw: records.append(row)):
+            with socket.create_connection(server.server_address, timeout=3) as client:
+                client.sendall(("CONNECT example.test:%d HTTP/1.1\r\nHost: example.test:%d\r\n\r\n" %
+                               (port, port)).encode())
+                response = b""
+                while not response.endswith(b"\r\n\r\n"):
+                    response += client.recv(1)
+                self.assertIn(b"200 Connection Established", response)
+                hello = fixture.build_client_hello("example.test")
+                client.sendall(hello)
+                got = bytearray()
+                while len(got) < len(hello):
+                    part = origin.recv(len(hello)-len(got))
+                    self.assertTrue(part)
+                    got.extend(part)
+                self.assertEqual(got, hello)
+                client.sendall(b"ping")
+                self.assertEqual(origin.recv(4), b"ping")
+                self.assertFalse(server._slot_sem.acquire(blocking=False))
+                self.assertFalse(state.try_acquire_source("127.0.0.1"))
+                self.assertEqual(state._active, 1)
+                self.assertTrue(state._sessions)
+                current["decision"] = gw.EG.DECISION_DENY
+                current["policy_generation"] = 43
+                origin.settimeout(5)
+                self.assertEqual(origin.recv(1), b"")
+                self.assertEqual(client.recv(1), b"")
+            end = time.monotonic() + 2
+            while state._sessions and time.monotonic() < end:
+                time.sleep(0.01)
+            coordinator.close()
+            self.assertFalse(state._sessions)
+            self.assertEqual(state._active, 0)
+            self.assertTrue(server._slot_sem.acquire(blocking=False))
+            server._slot_sem.release()
+            self.assertTrue(state.try_acquire_source("127.0.0.1"))
+            state.release_source("127.0.0.1")
+            self.assertEqual([row["outcome"] for row in records], [gw.EG.AUDIT_POLICY_REVOKED])
+        self.assertEqual(self._listener_result(stop, process)["completed"], 1)
+
+    def test_worker_binary_signal_shutdown(self):
+        import tempfile
+        import signal
+        worker = os.environ.get("DRLINK_NRA_WORKER")
+        if not worker:
+            self.skipTest("set DRLINK_NRA_WORKER to the built worker executable")
+        with tempfile.TemporaryDirectory(prefix="nra-worker-") as directory:
+            path = str(Path(directory) / "worker.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+                listener.bind(path)
+                listener.listen(4)
+                process = subprocess.Popen(
+                    [worker, str(listener.fileno()), str(os.geteuid()), "2", "2000", "5000"],
+                    pass_fds=(listener.fileno(),), stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                listener.close()
+                try:
+                    broker, client, origin = self._listener_broker(path, b"w"*16)
+                    self.assertIsNone(self._step(broker))
+                    client.sendall(b"ping")
+                    self.assertEqual(origin.recv(4), b"ping")
+                    process.send_signal(signal.SIGTERM)
+                    receipt = self._step(broker)
+                    self.assertEqual(receipt["outcome"], 3)
+                    self.assertEqual(receipt["upstream_bytes"], 4)
+                    self.assertEqual(origin.recv(1), b"")
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 0, stderr)
+                    self.assertIn("NRA_WORKER_STOP accepted=1", stderr)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

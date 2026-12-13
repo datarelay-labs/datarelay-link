@@ -744,6 +744,22 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         finally:
             self.state.unregister_session(session["session_id"])
 
+    def test_native_fixed_tcp_revalidates_pinned_target_against_real_policy(self):
+        session = {"session_id": "native-fixture", "relay_id": self.relay_id,
+                   "source_ip": "127.0.0.1", "hostname": "fixed.test",
+                   "port": 443, "connected_ip": "8.8.8.8"}
+        cp, up = ("127.0.0.1", 12345), ("8.8.8.8", 443)
+        generation = TCP._native_fixed_tcp_revision(self.state, session, cp, up, 0)
+        self.assertIsInstance(generation, int)
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, session, cp, ("8.8.4.4", 443), generation))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, session, cp, up, generation + 1))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, dict(session, hostname="different.test"), cp, up, generation))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, dict(session, port=444), cp, ("8.8.8.8", 444), generation))
+
     def test_fixed_tcp_admitted_session_survives_rule_expiry(self):
         """Expiry is admission-only: it blocks new admissions, not a live session."""
         from datetime import datetime, timedelta, timezone

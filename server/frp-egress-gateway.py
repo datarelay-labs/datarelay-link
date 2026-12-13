@@ -161,8 +161,10 @@ class GatewayState:
         dns_worker_limit: int = DEFAULT_DNS_WORKERS,
         spool_budget_bytes: int = DEFAULT_SPOOL_BUDGET_BYTES,
         per_source_spool_bytes: int = DEFAULT_PER_SOURCE_SPOOL_BYTES,
+        native_broker=None,
     ):
         self.cache = cache
+        self.native_broker = native_broker
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -1294,6 +1296,21 @@ def _session_still_authorized(gw: GatewayState, session: dict) -> bool:
     )
 
 
+def _native_connect_revision(gw, session, client_peer, upstream_peer, revision):
+    """Fresh canonical policy decision for the exact connected TLS peer."""
+    if (RT.normalize_ip(client_peer[0]) != RT.normalize_ip(session["source_ip"])
+        or RT.normalize_ip(upstream_peer[0]) != session.get("connected_ip")
+        or upstream_peer[1] != session["port"]):
+        return None
+    # Work on a private snapshot: a timed-out policy worker must not mutate
+    # an already completed session or its recorded audit generation.
+    candidate = dict(session)
+    if not RT.session_still_authorized(cache=gw.cache, session=candidate):
+        return None
+    generation = candidate.get("policy_generation")
+    return generation if type(generation) is int and generation >= revision else None
+
+
 def _relay_bidirectional(
     client: socket.socket,
     upstream: socket.socket,
@@ -1456,7 +1473,7 @@ def _deny_sni(
         pass
 
 
-def handle_client(gw: GatewayState, request: socket.socket, client_address) -> None:
+def handle_client(gw: GatewayState, request: socket.socket, client_address, *, release_slot=None):
     # Concurrency is bounded in ThreadedTCPServer.process_request before the
     # worker thread is created. Do not re-acquire gw._sem here (deadlock).
     source_ip = str(client_address[0])
@@ -1481,8 +1498,19 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
                 pass
         return
     gw.bump_active(1)
+    deferred = False
+
+    def release_native():
+        try:
+            gw.bump_active(-1)
+            gw.release_source(source_ip)
+        finally:
+            if release_slot is not None:
+                release_slot()
+
     try:
-        _handle_client_inner(gw, request, client_address)
+        deferred = _handle_client_inner(gw, request, client_address, release_native=release_native)
+        return deferred
     except Exception:
         # Internal faults are fail-closed. A SQLite/runtime error is not a
         # client syntax error; swallowing it as HTTP 400 hides the cause.
@@ -1495,15 +1523,16 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
             # was being written; the original internal failure is logged above.
             return
     finally:
-        gw.bump_active(-1)
-        gw.release_source(source_ip)
-        try:
-            request.close()
-        except OSError:
-            pass
+        if not deferred:
+            gw.bump_active(-1)
+            gw.release_source(source_ip)
+            try:
+                request.close()
+            except OSError:
+                pass
 
 
-def _handle_client_inner(gw: GatewayState, request: socket.socket, client_address) -> None:
+def _handle_client_inner(gw: GatewayState, request: socket.socket, client_address, *, release_native=None):
     source_ip = str(client_address[0])
     connection_id, _ = _new_ids()
     try:
@@ -1602,34 +1631,73 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "start_time": time.time(),
         }
         gw.register_session(session)
+        deferred = False
         try:
             _state, _err, cfg, _snap = gw.cache.snapshot()
+            def emit_terminal(outcome):
+                # POLICY_REVOKED already emitted a correlated deny record inside relay.
+                if outcome not in (EG.AUDIT_POLICY_REVOKED, EG.AUDIT_RELAY_FAILURE) and cfg is not None:
+                    EG.emit_conn_log(
+                        {
+                            "timestamp": EG.utc_now_iso(),
+                            "connection_id": connection_id,
+                            "session_id": session_id,
+                            "source_ip": source_ip,
+                            "hostname": host,
+                            "port": port,
+                            "protocol": EG.PROTOCOL_HTTPS,
+                            "method": "CONNECT",
+                            "profile_id": decision.get("profile_id"),
+                            "decision": EG.DECISION_ALLOW,
+                            "reason": decision.get("reason"),
+                            "outcome": outcome,
+                            "policy_generation": session.get("policy_generation"),
+                            "session_duration_ms": int(
+                                max(0.0, (time.time() - float(session["start_time"])) * 1000.0)
+                            ),
+                        },
+                        cfg=cfg,
+                    )
+            if gw.native_broker is not None:
+                client_peer = request.getpeername()
+                upstream_peer = upstream.getpeername()
+                if (release_native is None
+                    or RT.normalize_ip(client_peer[0]) != RT.normalize_ip(source_ip)
+                    or RT.normalize_ip(upstream_peer[0]) != session["connected_ip"]
+                    or upstream_peer[1] != port
+                    or session["connected_ip"] not in {
+                        RT.normalize_ip(ip) for ip in session["authorized_candidates"]}):
+                    upstream.close()
+                    RT._emit_native_relay_failure(session, cfg)
+                    return False
+
+                def authorize(cp, up, revision):
+                    return _native_connect_revision(gw, session, cp, up, revision)
+
+                def complete(receipt):
+                    try:
+                        emit_terminal(RT.native_relay_outcome(
+                            receipt, cache=gw.cache, session=session, cfg=cfg))
+                    finally:
+                        try:
+                            gw.unregister_session(session_id)
+                        finally:
+                            release_native()
+
+                deferred = gw.native_broker.handoff(
+                    request, upstream, client_peer=client_peer, upstream_peer=upstream_peer,
+                    revision=session["policy_generation"], authorize=authorize, complete=complete)
+                if not deferred:
+                    RT._emit_native_relay_failure(session, cfg)
+                return deferred
+
             outcome = _relay_bidirectional(request, upstream, gw=gw, session=session, cfg=cfg)
-            # POLICY_REVOKED already emitted a correlated deny record inside relay.
-            if outcome not in (EG.AUDIT_POLICY_REVOKED, EG.AUDIT_RELAY_FAILURE) and cfg is not None:
-                EG.emit_conn_log(
-                    {
-                        "timestamp": EG.utc_now_iso(),
-                        "connection_id": connection_id,
-                        "session_id": session_id,
-                        "source_ip": source_ip,
-                        "hostname": host,
-                        "port": port,
-                        "protocol": EG.PROTOCOL_HTTPS,
-                        "method": "CONNECT",
-                        "profile_id": decision.get("profile_id"),
-                        "decision": EG.DECISION_ALLOW,
-                        "reason": decision.get("reason"),
-                        "outcome": outcome,
-                        "policy_generation": session.get("policy_generation"),
-                        "session_duration_ms": int(
-                            max(0.0, (time.time() - float(session["start_time"])) * 1000.0)
-                        ),
-                    },
-                    cfg=cfg,
-                )
+            emit_terminal(outcome)
         finally:
-            gw.unregister_session(session_id)
+            if not deferred:
+                gw.unregister_session(session_id)
+                if gw.native_broker is not None:
+                    upstream.close()
         return
 
     # HTTP forward proxy methods
@@ -1853,23 +1921,19 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
             return
 
         def run():
+            deferred = False
             try:
-                self.finish_request(request, client_address)
+                deferred = self.finish_request(request, client_address)
             except Exception:
-                try:
-                    self.handle_error(request, client_address)
-                finally:
+                self.handle_error(request, client_address)
+            finally:
+                if not deferred:
                     try:
                         self.shutdown_request(request)
                     except OSError as exc:
                         sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
-            else:
-                try:
-                    self.shutdown_request(request)
-                except OSError as exc:
-                    sys.stderr.write("[drlink-egress] request shutdown failed: %s\n" % type(exc).__name__)
-            finally:
-                self._slot_sem.release()
+                    finally:
+                        self._slot_sem.release()
 
         t = threading.Thread(target=run)
         t.daemon = self.daemon_threads
@@ -1889,7 +1953,7 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
             return
 
     def finish_request(self, request, client_address):
-        handle_client(self.gw, request, client_address)
+        return handle_client(self.gw, request, client_address, release_slot=self._slot_sem.release)
 
     def server_bind(self):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

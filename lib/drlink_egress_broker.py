@@ -168,3 +168,53 @@ class BrokerCoordinator:
         self._completion_pool.shutdown(wait=True)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join()
+
+
+class NativeRelayBroker:
+    """Source-level adapter; caller provisions the private worker channel.
+
+    A False result means the caller retains terminal cleanup, but TCP socket
+    ownership is always consumed. Never retry through a legacy relay.
+    """
+    def __init__(self, coordinator, connect_control, worker_uid):
+        self.coordinator = coordinator
+        self.connect_control = connect_control
+        self.worker_uid = worker_uid
+
+    def handoff(self, client, upstream, *, client_peer, upstream_peer,
+                revision, authorize, complete):
+        import secrets
+        from drlink_egress_handoff import BrokerSession, transfer
+        channel = None
+        broker = None
+        owned = False
+        try:
+            session_id = secrets.token_bytes(16)
+            channel = self.connect_control()
+            broker = BrokerSession(channel, worker_uid=self.worker_uid,
+                session=session_id, revision=revision,
+                client_peer=client_peer, upstream_peer=upstream_peer,
+                authorize=authorize)
+            transfer(channel, client, upstream, worker_uid=self.worker_uid,
+                session=session_id, revision=revision,
+                client_peer=client_peer, upstream_peer=upstream_peer)
+            owned = self.coordinator.submit(broker, complete)
+            return owned
+        except Exception:
+            LOG.warning("native egress handoff failed closed")
+            return False
+        finally:
+            if not owned:
+                try:
+                    if broker is not None:
+                        broker.close()
+                    elif channel is not None:
+                        channel.close()
+                finally:
+                    try:
+                        client.close()
+                    finally:
+                        upstream.close()
+
+    def close(self):
+        self.coordinator.close()
