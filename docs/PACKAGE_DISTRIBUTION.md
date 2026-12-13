@@ -2,6 +2,20 @@
 
 DataRelay Link packages are being moved from GitHub file delivery to a verified HTTPS object store. GitHub remains the source and provenance system. The current R2 automation is TEST-only; it does not publish a stable channel or alter the default URL used by installed systems.
 
+## Native runtime candidate assets (NRA)
+
+The Linux Server candidate adds the architecture-specific Egress Worker and
+its SHA-256 to the existing native runtime provenance record. Server core,
+online and offline bootstrap, upgrade and rollback use the canonical managed
+file manifest; the Worker is not part of the Agent payload. A build-only
+native matrix produces target-bound artifacts before bundle regeneration.
+Verify exact source ancestry, unchanged Rust inputs, Cargo.lock and build
+script hashes, file inventory and executable modes before incorporating the
+artifacts. Then regenerate and verify the complete bundle/manifest/SHA256/SBOM
+closure. The native asset preparation run alone is not product qualification,
+R2 publication or release authorization. The existing HTTPS and pinned digest
+requirements remain unchanged.
+
 ## Test namespace
 
 The `Package distribution R2 test namespace` workflow runs on pushes to the structural-hardening branch in the `datarelay-labs/datarelay-link` repository. It builds and verifies the checked-in bundles, creates a manifest bound to the pushed source SHA, and uploads objects under:

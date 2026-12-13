@@ -3,6 +3,17 @@
 Long-running commands on a Managed Host run as durable Agent-owned jobs instead of one
 synchronous `exec`. `exec` itself is unchanged (same schema, same 30 s behaviour).
 
+## NRA lifecycle follow-up (development candidate)
+
+The POSIX Agent supervisor now shares a per-job condition for waiting poll
+requests. Output-size changes and durable metadata transitions notify waiters;
+the existing monitor still enforces deadlines, output limits and process
+lifecycle. The public tool, cursor, timeout and ownership contracts below stay
+unchanged. Windows retains its existing Job Object executor. Actual native
+host restart, cancellation, handle and working-set qualification remains
+required; the Python and PowerShell fixture results do not establish installed
+Windows or macOS behavior.
+
 ## MCP tools (Managed Hosts only)
 
 | Tool | Purpose | Notes |
