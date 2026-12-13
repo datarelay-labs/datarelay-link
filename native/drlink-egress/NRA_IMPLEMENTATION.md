@@ -748,3 +748,56 @@ tests total; no performance benchmark, full suite or package regeneration.
 I2 selected scheduling/result transport/disconnect lifecycle are wired at
 source level. Continue I3 executor/supervisor integration and I4 whole
 runtime review, canonical package regeneration, then qualification.
+
+
+### I3 source integration: process exit and bounded stdin lifecycle
+
+The existing native MCP runtime now uses Linux pidfd_open and polls the
+child exit descriptor together with stdout/stderr, while preserving the
+existing waitid(WNOWAIT) observation and Python-owned reaping. Older
+kernels retain bounded waitid checks; the existing macOS NOTE_EXIT
+watcher retains its bounded checks and receives CLOEXEC. Actual macOS
+lifecycle qualification remains outstanding; no claim of a new macOS
+event-driven path. The native drain's existing post-leader-exit bounds,
+timeout, final EOF and process-group cleanup contracts remain intact.
+
+A versioned Rust pump ABI extends the same drain implementation to
+nonblocking stdin plus both output streams for one-shot captures. The
+caller provides the existing authorized input buffer and owns descriptor
+closure; the callback closes stdin at complete input or incomplete/failed
+input. No Python stdin writer thread is created on this path. Existing
+account-bound file executor, isolated server-local executor and Agent
+capture callers reuse capture_process; legacy native libraries retain
+the old writer compatibility path. No new process launcher, job owner,
+credential selection, signal authority or command policy.
+
+The durable POSIX Agent supervisor now uses the native bounded input
+writer with a deadline and exact partial-byte receipt. Python retains
+the 64KiB chunk / 1MiB cumulative quota, identity, ownership, metadata,
+process group, restart recovery and exit receipt. Partial failure is
+persistently accounted and logically revokes stdin; no retry through
+another path or successful EOF claim after closure failure. Explicit
+Python/legacy auto fallback uses the same bounded partial accounting.
+A native selection failure also closes the already-spawned stdin.
+The native write/pump requires the embedding Python process's ignored
+SIGPIPE disposition. No ownership/policy or signal boundary is relaxed.
+
+Linux source-built Rust1.75 and 19 distinct focused tests passed across
+the I3 checks (one initial capacity-dependent test skip corrected by
+filling the pipe and rerun). Actual pidfd and forced old-kernel path,
+child exit without reaping, descendant-held pipe bounds, partial input
+deadline and closed pipe, native 1MiB input with both outputs without
+a Python writer, timeout/reap and final-drain errors, durable Agent
+stdin/EOF, partial replay refusal and restart/PID reuse, plus native
+HTTP/official MCP SDK interop. No full regression, performance test or
+canonical build during I3. Existing Windows FrpAiExecutor.ps1 uses
+CreateJobObject/AssignProcessToJobObject and KILL_ON_JOB_CLOSE. Keep that
+implementation; full native Windows rewrite is conditional on the
+integrated actual Windows resource/lifecycle measurements and separately
+authorized scope. Actual Windows/macOS/Rocky8 tests remain unqualified.
+
+I3 selected native source integration is complete; I4 must reconcile
+the complete runtime inventory and boundary audit, fix any integration
+defects and regenerate the canonical assets/provenance/package once.
+Then begin consolidated testing and measured tuning, not another
+isolated performance-first loop.

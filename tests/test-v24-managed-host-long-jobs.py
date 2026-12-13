@@ -375,6 +375,26 @@ class LongJobTests(unittest.TestCase):
             self.sup.input("j-in", "p1", data=b"late", eof=False)
         self.assertEqual(ctx.exception.code, "closed")
 
+    def test_partial_native_input_is_accounted_and_never_replayed(self):
+        import drlink_agent_jobs
+        self.sup.start("j-partial","cat",owner="p1",host_id="h1",execution_timeout=20)
+        def partial(fd,data):
+            self.assertEqual(os.write(fd,data[:3]),3)
+            return 1,3
+        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",side_effect=partial):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.input("j-partial","p1",data=b"abcdef")
+        self.assertEqual(ctx.exception.code,"timeout")
+        meta = self.sup._load("j-partial")
+        self.assertEqual(meta["input_total"],3)
+        self.assertFalse(meta["stdin_open"])
+        with self.assertRaises(JobError) as ctx:
+            self.sup.input("j-partial","p1",data=b"abcdef")
+        self.assertEqual(ctx.exception.code,"closed")
+        res,out,_=drain(self.sup,"j-partial","p1")
+        self.assertEqual(res["state"],"DONE")
+        self.assertEqual(out,b"abc")
+
     def test_stdin_eof_close_failure_is_not_acknowledged(self):
         from unittest import mock
 

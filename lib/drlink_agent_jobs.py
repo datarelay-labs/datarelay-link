@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Dict, Optional
 
+from drlink_mcp_runtime import write_bounded_input
+
 _LOG = logging.getLogger("drlink.agent.jobs")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ACTIVE_STATES = ("STARTING", "RUNNING")
@@ -531,24 +533,71 @@ class JobSupervisor:
             if len(data) > MAX_INPUT_CHUNK or meta["input_total"] + len(data) > MAX_INPUT_TOTAL:
                 raise JobError("too_large", "input exceeds the bounded stdin quota")
             fd = proc.stdin.fileno()
-            view = memoryview(bytes(data))
-            deadline = time.monotonic() + 5
+            raw = bytes(data)
+            os.set_blocking(fd, False)
+            # Use one bounded native write when available; the compatibility
+            # path has the same deadline and exact partial-byte accounting.
+            written = 0
+            status = 0
             try:
-                while view:
-                    _, ready, _ = select.select([], [fd], [], 0.2)
-                    if ready:
-                        n = os.write(fd, view[:4096])
-                        view = view[n:]
-                    elif time.monotonic() > deadline:
-                        raise JobError("timeout", "job stdin is not draining")
-            except BrokenPipeError as exc:
-                self._close_stdin(key)
-                raise JobError("closed", "job closed its stdin") from exc
-            meta["input_total"] += len(data)
+                receipt = write_bounded_input(fd, raw)
+                if receipt is not None:
+                    status, written = receipt
+                else:
+                    deadline = time.monotonic() + 5
+                    while written < len(raw):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            status = 1
+                            break
+                        _, ready, _ = select.select([], [fd], [], min(.2, remaining))
+                        if ready:
+                            try:
+                                n = os.write(fd, raw[written:written+4096])
+                            except BlockingIOError:
+                                continue
+                            if not n:
+                                status = 2
+                                break
+                            written += n
+            except BrokenPipeError:
+                status = 3
+            except (OSError, RuntimeError):
+                # No fallback after an uncertain or failed native exchange.
+                status = 2
+            meta["input_total"] += written
+            if status != 0:
+                # A failed input must never invite blind replay or evade the
+                # cumulative quota. Persist the accepted count and revoke
+                # this stdin stream before returning the existing error.
+                self._stdin_open[key] = False
+                try:
+                    self._close_stdin(key)
+                finally:
+                    # Logical revocation even if physical closure fails.
+                    meta["stdin_open"] = False
+                    self._save(meta)
+                if status == 1:
+                    raise JobError("timeout", "job stdin is not draining")
+                if status == 3:
+                    raise JobError("closed", "job closed its stdin")
+                raise JobError("recovery_required", "job stdin write could not be confirmed")
             if eof:
-                self._close_stdin(key)
+                try:
+                    self._close_stdin(key)
+                except JobError:
+                    # Preserve accepted input accounting, but do not claim
+                    # that an unconfirmed EOF succeeded.
+                    self._stdin_open[key] = False
+                    self._save(meta)
+                    raise
                 meta["stdin_open"] = False
-            self._save(meta)
+            try:
+                self._save(meta)
+            except BaseException:
+                self._stdin_open[key] = False
+                self._close_stdin(key)
+                raise
             return self._public(meta)
 
     def stop(self, job_key, owner, *, grace_seconds: float = 5.0) -> dict:

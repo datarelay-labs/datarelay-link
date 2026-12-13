@@ -120,7 +120,7 @@ pub unsafe extern "C" fn drlink_mcp_wait_signal_free(handle: *mut Arc<WaitSignal
     if !handle.is_null() { drop(Box::from_raw(handle)); }
 }
 
-/// Create a persistent macOS process-exit watcher. Python owns its lifetime
+/// Create a persistent Linux/macOS process-exit watcher. Python owns its lifetime
 /// across timeout/retry drain calls and closes it after final EOF or failure.
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_process_watch_new(pid: libc::pid_t) -> libc::c_int {
@@ -129,6 +129,10 @@ pub unsafe extern "C" fn drlink_mcp_process_watch_new(pid: libc::pid_t) -> libc:
         if pid <= 0 { return -1; }
         let queue = libc::kqueue();
         if queue < 0 { return -1; }
+        if libc::fcntl(queue, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            libc::close(queue);
+            return -1;
+        }
         let mut change: libc::kevent = std::mem::zeroed();
         change.ident = pid as libc::uintptr_t;
         change.filter = libc::EVFILT_PROC;
@@ -142,15 +146,22 @@ pub unsafe extern "C" fn drlink_mcp_process_watch_new(pid: libc::pid_t) -> libc:
         }
         queue
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        // The child is still owned and unreaped by the caller. pidfd_open
+        // pins its identity without transferring signal or reap authority.
+        if pid <= 0 { return -1; }
+        libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     { let _ = pid; -1 }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn drlink_mcp_process_watch_free(queue: libc::c_int) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if queue >= 0 { libc::close(queue); }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = queue;
 }
 
@@ -363,6 +374,77 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
     callback: Option<OutputChunk>,
     context: *mut std::ffi::c_void,
 ) -> i32 {
+    drain_child(
+        pid, stdout_fd, stderr_fd, _process_watch_fd, timeout_ms, wait_for_eof,
+        leader_exited, callback, context, None,
+    )
+}
+
+struct InputPump {
+    fd: libc::c_int,
+    data: *const u8,
+    len: usize,
+    written: usize,
+    open: bool,
+}
+
+impl InputPump {
+    // The caller closes its own Python stream on this event. Rust must
+    // never close an fd still owned by a Python file object.
+    fn finish(&mut self, failed: bool, callback: OutputChunk,
+              context: *mut std::ffi::c_void) -> bool {
+        self.open = false;
+        callback(3, std::ptr::null(), usize::from(failed), context)
+    }
+}
+
+/// Simultaneously pump caller-owned stdin and output pipes. Same exit and
+/// timeout statuses as drain_child_stateful. Callback 3 requests that the
+/// caller close stdin (size 0 success, size 1 incomplete/error); no data.
+/// The embedding process must ignore SIGPIPE or block it on this thread.
+///
+/// # Safety
+/// The input buffer and all descriptors remain valid until return, except
+/// stdin may be closed by callback 3. No other thread may write stdin.
+#[no_mangle]
+pub unsafe extern "C" fn drlink_mcp_pump_child_v1(
+    pid: libc::pid_t,
+    stdout_fd: libc::c_int,
+    stderr_fd: libc::c_int,
+    process_watch_fd: libc::c_int,
+    timeout_ms: u64,
+    leader_exited: *mut bool,
+    stdin_fd: libc::c_int,
+    data: *const u8,
+    len: usize,
+    callback: Option<OutputChunk>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    if stdin_fd < 0 || stdin_fd == stdout_fd || stdin_fd == stderr_fd
+        || data.is_null() || len > isize::MAX as usize {
+        return 2;
+    }
+    let flags = libc::fcntl(stdin_fd, libc::F_GETFL);
+    if flags < 0 || flags & libc::O_NONBLOCK == 0 { return 2; }
+    drain_child(
+        pid, stdout_fd, stderr_fd, process_watch_fd, timeout_ms, false,
+        leader_exited, callback, context,
+        Some(InputPump { fd: stdin_fd, data, len, written: 0, open: true }),
+    )
+}
+
+unsafe fn drain_child(
+    pid: libc::pid_t,
+    stdout_fd: libc::c_int,
+    stderr_fd: libc::c_int,
+    _process_watch_fd: libc::c_int,
+    timeout_ms: u64,
+    wait_for_eof: bool,
+    leader_exited: *mut bool,
+    callback: Option<OutputChunk>,
+    context: *mut std::ffi::c_void,
+    mut input: Option<InputPump>,
+) -> i32 {
     if pid <= 0 || stdout_fd < 0 || stderr_fd < 0 || callback.is_none() {
         return 2;
     }
@@ -432,6 +514,11 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
                 }
             }
         }
+        if let Some(pump) = input.as_mut() {
+            if pump.open && (exited || pump.written == pump.len) {
+                if !pump.finish(pump.written != pump.len, callback, context) { return 3; }
+            }
+        }
         if exited && !stdout_open && !stderr_open {
             return 0;
         }
@@ -445,6 +532,13 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
             }
         }
 
+        // Only Linux pidfds have been qualified for inclusion in poll here.
+        // Keep macOS NOTE_EXIT and its existing bounded check until the
+        // integrated native macOS lifecycle campaign verifies its event path.
+        #[cfg(target_os = "linux")]
+        let poll_watch_fd = _process_watch_fd;
+        #[cfg(not(target_os = "linux"))]
+        let poll_watch_fd = -1;
         let mut fds = [
             libc::pollfd {
                 fd: if stdout_open { stdout_fd } else { -1 },
@@ -456,12 +550,35 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
                 events: (libc::POLLIN | libc::POLLHUP) as i16,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: if exited { -1 } else { poll_watch_fd },
+                events: libc::POLLIN as i16,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: input.as_ref().filter(|p| p.open).map_or(-1, |p| p.fd),
+                events: libc::POLLOUT,
+                revents: 0,
+            },
         ];
-        let result = libc::poll(
-            fds.as_mut_ptr(),
-            fds.len() as libc::nfds_t,
-            if exited && !wait_for_eof { 0 } else { 10 },
-        );
+        // Linux with pidfd waits on child exit and pipes together.
+        // Older Linux and the existing macOS NOTE_EXIT path retain bounded
+        // checks. An observed exit is never consumed/reaped here.
+        let mut wait_ms = if timeout_ms == 0 {
+            -1
+        } else {
+            timeout.saturating_sub(started.elapsed()).as_millis()
+                .max(1).min(i32::MAX as u128) as i32
+        };
+        if exited && !wait_for_eof {
+            wait_ms = 0;
+        } else if !exited && poll_watch_fd < 0 {
+            wait_ms = if wait_ms < 0 { 10 } else { wait_ms.min(10) };
+        }
+        let result = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms);
+        if result > 0 && fds[2].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return 2;
+        }
         if result < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -499,10 +616,75 @@ pub unsafe extern "C" fn drlink_mcp_drain_child_stateful(
                 }
             }
         }
+        if let Some(pump) = input.as_mut() {
+            if pump.open && fds[3].revents != 0 {
+                let mut failed = fds[3].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+                if !failed && fds[3].revents & libc::POLLOUT != 0 {
+                    let n = libc::write(pump.fd, pump.data.add(pump.written).cast(),
+                                        (pump.len - pump.written).min(4096));
+                    if n > 0 { pump.written += n as usize; }
+                    else if n == 0 { failed = true; }
+                    else {
+                        let error = std::io::Error::last_os_error();
+                        failed = !matches!(error.kind(), std::io::ErrorKind::Interrupted
+                                                   | std::io::ErrorKind::WouldBlock);
+                    }
+                }
+                if (failed || pump.written == pump.len)
+                    && !pump.finish(failed, callback, context) { return 3; }
+            }
+        }
         // Drain ordinary buffered output to EOF when possible. If a writer
         // keeps the pipes open or exhausts the bounded post-exit budget,
         // return 9 with the leader still waitable for caller-owned cleanup.
     }
+}
+
+/// Write a bounded input chunk to a caller-owned nonblocking pipe. The
+/// caller retains quota, ownership, closure, and durable accounting.
+/// Returns 0 complete, 1 deadline, 2 I/O error, 3 peer closed, 4 invalid.
+/// The byte count is authoritative even on partial failure. The embedding
+/// process must ignore SIGPIPE (as Python does) or block it on this thread.
+///
+/// # Safety
+/// data is readable for len bytes; written is writable; fd is exclusively
+/// used for this write by the caller and remains open throughout.
+#[no_mangle]
+pub unsafe extern "C" fn drlink_mcp_write_input_v1(
+    fd: libc::c_int, data: *const u8, len: usize, timeout_ms: u64,
+    written: *mut usize,
+) -> i32 {
+    if written.is_null() { return 4; }
+    *written = 0;
+    if fd < 0 || data.is_null() || len > 65536 || timeout_ms == 0 || timeout_ms > 5000 {
+        return 4;
+    }
+    let flags = libc::fcntl(fd, libc::F_GETFL);
+    if flags < 0 || flags & libc::O_NONBLOCK == 0 { return 4; }
+    let start = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
+    while *written < len {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() { return 1; }
+        let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let result = libc::poll(&mut poll, 1, left.as_millis().max(1) as i32);
+        if result == 0 { continue; }
+        if result < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+            return 2;
+        }
+        if poll.revents & libc::POLLNVAL != 0 { return 2; }
+        if poll.revents & (libc::POLLERR | libc::POLLHUP) != 0 { return 3; }
+        let n = libc::write(fd, data.add(*written).cast(), (len-*written).min(4096));
+        if n > 0 { *written += n as usize; continue; }
+        if n == 0 { return 2; }
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
+            std::io::ErrorKind::BrokenPipe => return 3,
+            _ => return 2,
+        }
+    }
+    0
 }
 
 /// Backward-compatible entry point for callers without persistent exit state.

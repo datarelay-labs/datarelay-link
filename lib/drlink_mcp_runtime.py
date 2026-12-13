@@ -225,7 +225,8 @@ def native_output_free(handle) -> None:
 
 
 def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
-                  wait_for_eof: bool = False) -> int | None:
+                  wait_for_eof: bool = False, pump_input: bool = False,
+                  input_data: bytes | None = None, input_errors=None) -> int | None:
     """Drain captured pipes using the Rust Linux/macOS helper when present.
 
     Returns 0 on exit+EOF, 9 on leader exit while pipes remain open, 1 on timeout,
@@ -248,6 +249,13 @@ def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
 
     def callback(which, data, size, _context):
         try:
+            if which == 3 and pump_input:
+                if size and input_errors is not None:
+                    input_errors.append(True)
+                process.stdin.close()
+                return True
+            if which not in (1, 2):
+                raise OSError("unknown native process output stream")
             chunk = ctypes.string_at(data, size)
             (on_stdout if which == 1 else on_stderr)(chunk)
             return True
@@ -264,7 +272,29 @@ def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
             raise OSError("native child process watcher creation failed")
         process._drlink_mcp_process_watch_fd = watch_fd
     try:
-        if _PROCESS_DRAIN_STATEFUL:
+        if pump_input:
+            pump = _PROCESS_LIBRARY.drlink_mcp_pump_child_v1
+            pump.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint64, ctypes.POINTER(ctypes.c_bool), ctypes.c_int,
+                ctypes.c_char_p, ctypes.c_size_t, _PROCESS_CALLBACK, ctypes.c_void_p]
+            pump.restype = ctypes.c_int
+            if signal.getsignal(signal.SIGPIPE) != signal.SIG_IGN:
+                raise OSError("native input requires ignored SIGPIPE")
+            data = input_data or b""
+            os.set_blocking(process.stdin.fileno(), False)
+            exited = ctypes.c_bool(getattr(process, "_drlink_mcp_leader_exited", False))
+            try:
+                result = pump(process.pid, streams[0].fileno(), streams[1].fileno(),
+                    watch_fd, timeout_ms, ctypes.byref(exited), process.stdin.fileno(),
+                    data, len(data), callback_ref, None)
+                process._drlink_mcp_leader_exited = exited.value
+            finally:
+                if not process.stdin.closed:
+                    # Deadline/error: no second writer or partial replay.
+                    if input_errors is not None:
+                        input_errors.append(True)
+                    process.stdin.close()
+        elif _PROCESS_DRAIN_STATEFUL:
             exited = ctypes.c_bool(getattr(process, "_drlink_mcp_leader_exited", False))
             result = native(
                 process.pid, streams[0].fileno(), streams[1].fileno(), watch_fd,
@@ -293,6 +323,38 @@ def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
     if result == 0:
         free_process_watch(process)
     return result
+def write_bounded_input(fd: int, data: bytes, timeout_seconds: float = 5.0):
+    """Borrow a nonblocking input pipe; return (status, written), or None.
+
+    Only select the native routine before writing. Never retry partial
+    writes through another implementation. Caller owns quota and closure.
+    """
+    if _native_process_drain() is None:
+        return None
+    writer = getattr(_PROCESS_LIBRARY, "drlink_mcp_write_input_v1", None)
+    if writer is None:
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            raise RuntimeError("Rust MCP input helper is unavailable")
+        return None
+    if not isinstance(data, bytes) or len(data) > 65536 or not 0 < timeout_seconds <= 5:
+        raise ValueError("invalid bounded process input")
+    # Python normally ignores SIGPIPE. Do not invoke an unsafe native write
+    # in a process which changed that policy.
+    if signal.getsignal(signal.SIGPIPE) != signal.SIG_IGN:
+        raise OSError("native input requires ignored SIGPIPE")
+    writer.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
+                       ctypes.c_uint64, ctypes.POINTER(ctypes.c_size_t)]
+    writer.restype = ctypes.c_int
+    written = ctypes.c_size_t()
+    result = writer(fd, data, len(data), max(1, int(timeout_seconds*1000)),
+                    ctypes.byref(written))
+    if written.value > len(data) or result not in (0, 1, 2, 3, 4):
+        raise OSError("invalid native input receipt")
+    if result == 0 and written.value != len(data):
+        raise OSError("incomplete native input receipt")
+    return result, written.value
+
+
 def free_process_watch(process) -> None:
     watch_fd = getattr(process, "_drlink_mcp_process_watch_fd", None)
     if watch_fd is not None:
@@ -388,7 +450,7 @@ def _reap_process_after_native_start_failure(process) -> None:
             process.kill()
             process.wait()
     finally:
-        for stream in (process.stdout, process.stderr):
+        for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 try:
                     stream.close()
@@ -406,7 +468,9 @@ def capture_process(process, *, input_data: bytes | None, timeout_seconds: float
                     stdout_limit: int, stderr_limit: int):
     """Run bounded pipe capture through the native helper, or return None.
 
-    Python owns input, timeout selection, process-group cleanup and reaping.
+    Python owns input bytes/FD closure, timeout selection, process-group cleanup and reaping.
+    Current native libraries pump stdin and both output streams together;
+    older native libraries retain the existing writer-thread compatibility path.
     Output is always drained, while only each requested prefix is retained.
     """
     try:
@@ -447,13 +511,18 @@ def capture_process(process, *, input_data: bytes | None, timeout_seconds: float
             except OSError:
                 pass
 
-    writer = threading.Thread(target=write_input, daemon=True) if process.stdin is not None else None
+    pump_input = process.stdin is not None and hasattr(_PROCESS_LIBRARY, "drlink_mcp_pump_child_v1")
+    writer = (threading.Thread(target=write_input, daemon=True)
+              if process.stdin is not None and not pump_input else None)
     if writer is not None:
         writer.start()
     try:
+        pump_args = ({"pump_input": True, "input_data": input_data,
+                      "input_errors": writer_error} if pump_input else {})
         status = drain_process(
             process, on_stdout=lambda data: append(0, data),
             on_stderr=lambda data: append(1, data), timeout_seconds=timeout_seconds,
+            **pump_args,
         )
     except BaseException:
         try:
@@ -472,7 +541,7 @@ def capture_process(process, *, input_data: bytes | None, timeout_seconds: float
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        for stream in (process.stdout, process.stderr):
+        for stream in (process.stdin if pump_input else None, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
         if writer is not None:

@@ -362,6 +362,154 @@ class RustDispatchBudgetTests(unittest.TestCase):
                     if stream is not None and not stream.closed:
                         stream.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux pidfd")
+    def test_native_pidfd_watches_child_after_pipes_close_without_reaping(self):
+        with mock.patch.dict(os.environ, {
+            "DRLINK_MCP_RUNTIME": "rust",
+            "DRLINK_MCP_NATIVE_LIBRARY": str(LIBRARY),
+        }):
+            proc = subprocess.Popen([sys.executable,"-c",
+                "import os,time; os.close(1); os.close(2); time.sleep(.25)"],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+            try:
+                self.assertEqual(runtime.drain_process(proc,on_stdout=lambda _:None,
+                    on_stderr=lambda _:None,timeout_seconds=.05),1)
+                fd = proc._drlink_mcp_process_watch_fd
+                if fd < 0:
+                    self.skipTest("kernel pidfd unavailable")
+                self.assertFalse(os.get_inheritable(fd))
+                self.assertEqual(runtime.drain_process(proc,on_stdout=lambda _:None,
+                    on_stderr=lambda _:None,timeout_seconds=2),0)
+                self.assertIsNone(proc.returncode)
+                self.assertEqual(proc.wait(timeout=1),0)
+                self.assertFalse(hasattr(proc,"_drlink_mcp_process_watch_fd"))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                runtime.free_process_watch(proc)
+                proc.stdout.close()
+                proc.stderr.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux older-kernel fallback")
+    def test_native_child_wait_without_pidfd_preserves_exit_observation(self):
+        with mock.patch.dict(os.environ, {
+            "DRLINK_MCP_RUNTIME":"rust",
+            "DRLINK_MCP_NATIVE_LIBRARY":str(LIBRARY),
+        }):
+            self.assertTrue(runtime.native_process_io_available())
+            proc = subprocess.Popen([sys.executable,"-c","import os,time; os.close(1); os.close(2); time.sleep(.05)"],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+            try:
+                with mock.patch.object(runtime,"_PROCESS_WATCH_NEW",return_value=-1):
+                    self.assertEqual(runtime.drain_process(proc,on_stdout=lambda _:None,
+                        on_stderr=lambda _:None,timeout_seconds=2),0)
+                self.assertIsNone(proc.returncode)
+                self.assertEqual(proc.wait(timeout=1),0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                runtime.free_process_watch(proc)
+                proc.stdout.close()
+                proc.stderr.close()
+
+    def test_native_input_reports_partial_deadline_and_closed_pipe(self):
+        with mock.patch.dict(os.environ, {
+            "DRLINK_MCP_RUNTIME":"rust",
+            "DRLINK_MCP_NATIVE_LIBRARY":str(LIBRARY),
+        }):
+            read_fd, write_fd = os.pipe()
+            try:
+                os.set_blocking(write_fd,False)
+                # Fill the actual pipe, then free exactly one atomic chunk.
+                # Do not assume the host's default pipe capacity.
+                filled = 0
+                while True:
+                    try:
+                        filled += os.write(write_fd,b"F"*4096)
+                    except BlockingIOError:
+                        break
+                self.assertGreaterEqual(filled,4096)
+                self.assertEqual(os.read(read_fd,4096),b"F"*4096)
+                payload = bytes(range(256))*256
+                status, written = runtime.write_bounded_input(write_fd,payload,.05)
+                self.assertEqual(status,1)
+                self.assertGreater(written,0)
+                self.assertLess(written,len(payload))
+                remaining = filled-4096+written
+                captured = bytearray()
+                while len(captured)<remaining:
+                    captured.extend(os.read(read_fd,remaining-len(captured)))
+                self.assertEqual(captured,b"F"*(filled-4096)+payload[:written])
+                os.close(read_fd)
+                read_fd = -1
+                self.assertEqual(runtime.write_bounded_input(write_fd,b"closed",.1),(3,0))
+                self.assertFalse(os.get_blocking(write_fd))
+            finally:
+                if read_fd>=0:
+                    os.close(read_fd)
+                os.close(write_fd)
+
+    def test_native_capture_pumps_large_input_and_both_outputs_without_writer_thread(self):
+        with mock.patch.dict(os.environ, {
+            "DRLINK_MCP_RUNTIME":"rust",
+            "DRLINK_MCP_NATIVE_LIBRARY":str(LIBRARY),
+        }):
+            self.assertTrue(runtime.native_process_io_available())
+            if not hasattr(runtime._PROCESS_LIBRARY,"drlink_mcp_pump_child_v1"):
+                self.skipTest("legacy native runtime")
+            payload = bytes(range(256))*4096
+            code = ("import sys; sys.stderr.buffer.write(b'E'*131072); "
+                    "sys.stderr.buffer.flush(); "
+                    "data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data)")
+            proc = subprocess.Popen([sys.executable,"-c",code],stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+            try:
+                with mock.patch.object(runtime.threading,"Thread",side_effect=AssertionError("Python stdin writer forbidden")):
+                    result = runtime.capture_process(proc,input_data=payload,timeout_seconds=5,
+                        stdout_limit=len(payload),stderr_limit=1024)
+                self.assertEqual(result["stdout"],payload)
+                self.assertEqual(result["stderr"],b"E"*1024)
+                self.assertTrue(result["stderr_truncated"])
+                self.assertFalse(result["input_error"])
+                self.assertEqual(result["exit_status"],0)
+                self.assertTrue(proc.stdin.closed)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                for stream in (proc.stdin,proc.stdout,proc.stderr):
+                    stream.close()
+
+    def test_native_capture_input_timeout_closes_pipe_and_reaps_child(self):
+        with mock.patch.dict(os.environ, {
+            "DRLINK_MCP_RUNTIME":"rust",
+            "DRLINK_MCP_NATIVE_LIBRARY":str(LIBRARY),
+        }):
+            self.assertTrue(runtime.native_process_io_available())
+            if not hasattr(runtime._PROCESS_LIBRARY,"drlink_mcp_pump_child_v1"):
+                self.skipTest("legacy native runtime")
+            proc = subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                start_new_session=True)
+            try:
+                with mock.patch.object(runtime.threading,"Thread",side_effect=AssertionError("Python stdin writer forbidden")):
+                    result = runtime.capture_process(proc,input_data=b"x"*1048576,timeout_seconds=.1,
+                        stdout_limit=64,stderr_limit=64)
+                self.assertTrue(result["timed_out"])
+                self.assertTrue(result["input_error"])
+                self.assertIsNotNone(proc.returncode)
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(proc.stderr.closed)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                for stream in (proc.stdin,proc.stdout,proc.stderr):
+                    stream.close()
+
     def test_rust_capture_process_bounds_output_and_reaps_child(self):
         with mock.patch.dict(os.environ, {
             "DRLINK_MCP_RUNTIME": "rust",
