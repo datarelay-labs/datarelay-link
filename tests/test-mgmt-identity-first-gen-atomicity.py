@@ -146,6 +146,38 @@ class MgmtIdentityFirstGenAtomicity(unittest.TestCase):
             for public, message, signature, expected in cases:
                 self.assertEqual(MGMT.verify_signature(public, message, signature), expected)
 
+    def test_canonical_p256_cold_verification_avoids_cli_and_retains_fallback(self):
+        from unittest import mock
+        if MGMT._NATIVE_EC is None:
+            self.skipTest("optional cryptography package unavailable")
+        MGMT.generate_keypair(self.key, self.pub)
+        pem = self.pub.read_text(encoding="utf-8")
+        sig = MGMT.sign_message(self.key, "message")
+        MGMT._validated_verification_public_key.cache_clear()
+        MGMT._native_verification_key.cache_clear()
+        with mock.patch.object(MGMT.subprocess, "run",
+                               wraps=MGMT.subprocess.run) as openssl:
+            self.assertTrue(MGMT.verify_signature(pem, "message", sig))
+            self.assertFalse(MGMT.verify_signature(pem, "tampered", sig))
+            self.assertEqual(openssl.call_count, 0,
+                             "canonical cold P-256 verification should be native")
+        # A noncanonical but historically accepted public PEM uses the exact
+        # existing CLI validator; do not expand accepted input formats.
+        lines = pem.splitlines()
+        alternate = lines[0] + "\n" + "".join(lines[1:-1]) + "\n" + lines[-1] + "\n"
+        self.assertNotEqual(alternate, pem)
+        with mock.patch.object(MGMT, "canonicalize_pubkey_pem",
+                               wraps=MGMT.canonicalize_pubkey_pem) as legacy:
+            self.assertTrue(MGMT.verify_signature(alternate, "message", sig))
+            legacy.assert_called_once_with(alternate)
+            with self.assertRaises(ValueError):
+                MGMT.verify_signature(pem + self.key.read_text(), "message", sig)
+        # Compare cold portable verification of the identical bytes.
+        MGMT._validated_verification_public_key.cache_clear()
+        with mock.patch.object(MGMT, "_NATIVE_EC", None):
+            self.assertTrue(MGMT.verify_signature(pem, "message", sig))
+            self.assertFalse(MGMT.verify_signature(pem, "tampered", sig))
+
     def test_management_signer_revalidates_permissions_and_rotated_key_each_request(self):
         from unittest import mock
         if getattr(MGMT, "_NATIVE_EC", None) is None:
