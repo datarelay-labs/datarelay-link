@@ -497,12 +497,16 @@ def mixed_connect(ready, material, denied=False):
         return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=None, full_db_reuse=False, priority_init=False, pipeline_init=False, idle_classifier=False, deadline_policy='native'):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=None, full_db_reuse=False, priority_init=False, pipeline_init=False, idle_classifier=False, deadline_policy='native', local_runtime_build=False):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
     binary = native / "drlink-mcp-server"
-    library = native / "libdrlink_mcp_runtime.so"
+    library = (ROOT/"native/drlink-mcp-runtime/target"/TARGET/"release/libdrlink_mcp_runtime.so"
+               if local_runtime_build else native / "libdrlink_mcp_runtime.so")
+    if local_runtime_build and (operation!="managed_read_file" or management_path!="allocator_tls"
+                                or deadline_policy!="native"):
+        raise RuntimeError("local build comparison requires actual signed TLS and native queue")
     for path in (binary, library):
         if not path.is_file() or path.is_symlink():
             raise RuntimeError("missing regular canonical native asset")
@@ -514,7 +518,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             or ((admission_schedule != "flock" or init_limit is not None or resume_workers is not None or idle_probe_reuse is not None or full_db_reuse or priority_init or pipeline_init or idle_classifier or deadline_policy!="native")
                 and (operation != "managed_read_file" or management_path != "allocator_tls"))):
         raise RuntimeError("fixture scheduling requires signed Allocator TLS")
-    report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"resume_workers":resume_workers,"idle_probe_reuse":idle_probe_reuse,"full_db_reuse":full_db_reuse,"priority_init":priority_init,"pipeline_init":pipeline_init,"idle_classifier":idle_classifier,"deadline_policy":deadline_policy,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+    report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"resume_workers":resume_workers,"idle_probe_reuse":idle_probe_reuse,"full_db_reuse":full_db_reuse,"priority_init":priority_init,"pipeline_init":pipeline_init,"idle_classifier":idle_classifier,"deadline_policy":deadline_policy,"local_runtime_build":local_runtime_build,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
               "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()),
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "operation": operation,
@@ -960,6 +964,7 @@ if __name__ == "__main__":
     parser.add_argument("--pipeline-init",action="store_true",help="fixture-only bounded two-stage full database initialization")
     parser.add_argument("--idle-classifier",action="store_true",help="fixture-only read-only idle classification before continuation admission")
     parser.add_argument("--deadline-policy",choices=("native","deadline-model","notify-fair"),default="native",help="fixture-only readiness scheduling policy comparison")
+    parser.add_argument("--local-runtime-build",action="store_true",help="diagnostic only: locally compiled native runtime, not packaged provenance")
     args = parser.parse_args()
     if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
             or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
@@ -974,7 +979,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip,args.admission_schedule,args.init_limit,args.resume_workers,args.idle_probe_reuse,args.full_db_reuse,args.priority_init,args.pipeline_init,args.idle_classifier,args.deadline_policy)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip,args.admission_schedule,args.init_limit,args.resume_workers,args.idle_probe_reuse,args.full_db_reuse,args.priority_init,args.pipeline_init,args.idle_classifier,args.deadline_policy,args.local_runtime_build)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__

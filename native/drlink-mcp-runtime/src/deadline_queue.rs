@@ -8,11 +8,12 @@ use std::{
 
 struct Entry {
     armed: Option<Instant>,
-    notified: bool,
+    notified: Option<Instant>,
 }
 struct State {
     stopped: bool,
     next: u64,
+    notification_burst: u8,
     entries: BTreeMap<u64, Entry>,
 }
 pub struct DeadlineQueue {
@@ -31,6 +32,7 @@ pub extern "C" fn drlink_deadline_queue_new_v1(capacity: usize) -> *mut Deadline
         state: Mutex::new(State {
             stopped: false,
             next: 1,
+            notification_burst: 0,
             entries: BTreeMap::new(),
         }),
         changed: Condvar::new(),
@@ -51,7 +53,7 @@ pub unsafe extern "C" fn drlink_deadline_queue_reserve_v1(queue: *const Deadline
         id,
         Entry {
             armed: None,
-            notified: false,
+            notified: None,
         },
     );
     id
@@ -92,7 +94,7 @@ pub unsafe extern "C" fn drlink_deadline_queue_notify_v1(
     let Some(e) = s.entries.get_mut(&id) else {
         return 0;
     };
-    e.notified = true;
+    e.notified.get_or_insert_with(Instant::now);
     q.changed.notify_one();
     1
 }
@@ -108,15 +110,42 @@ pub unsafe extern "C" fn drlink_deadline_queue_take_v1(queue: *const DeadlineQue
             return 0;
         }
         let now = Instant::now();
-        let ready = s
-            .entries
-            .iter()
-            .filter_map(|(&id, e)| e.armed.filter(|d| e.notified || *d <= now).map(|d| (d, id)))
-            .min();
+        // Bound notification precedence so due timer work cannot starve.
+        // No token bypasses capacity, caller admission or DB validation.
+        let mut notified: Option<(Instant, u64)> = None;
+        let mut timer: Option<(Instant, u64)> = None;
+        for (&id, entry) in &s.entries {
+            if let Some(deadline) = entry.armed {
+                if let Some(stamp) = entry.notified {
+                    notified = Some(notified.map_or((stamp, id), |old| old.min((stamp, id))));
+                } else if deadline <= now {
+                    timer = Some(timer.map_or((deadline, id), |old| old.min((deadline, id))));
+                }
+            }
+        }
+        let ready = match (notified, timer) {
+            (Some(signal), Some(due)) => {
+                if s.notification_burst < 4 {
+                    s.notification_burst += 1;
+                    Some(signal)
+                } else {
+                    s.notification_burst = 0;
+                    Some(due)
+                }
+            }
+            (Some(signal), None) => {
+                s.notification_burst = s.notification_burst.saturating_add(1).min(4);
+                Some(signal)
+            }
+            (None, due) => {
+                s.notification_burst = 0;
+                due
+            }
+        };
         if let Some((_, id)) = ready {
             let e = s.entries.get_mut(&id).unwrap();
             e.armed = None;
-            e.notified = false;
+            e.notified = None;
             return id;
         }
         let earliest = s.entries.values().filter_map(|e| e.armed).min();
@@ -184,6 +213,29 @@ mod tests {
             assert_ne!(drlink_deadline_queue_reserve_v1(q), a);
             drlink_deadline_queue_stop_v1(q);
             assert_eq!(drlink_deadline_queue_take_v1(q), 0);
+            drlink_deadline_queue_free_v1(q);
+        }
+    }
+    #[test]
+    fn notified_tokens_take_bounded_precedence_over_due_timer() {
+        unsafe {
+            let q = drlink_deadline_queue_new_v1(6);
+            let timer = drlink_deadline_queue_reserve_v1(q);
+            assert_eq!(drlink_deadline_queue_arm_v1(q, timer, 0), 1);
+            let mut signals = Vec::new();
+            for _ in 0..5 {
+                let token = drlink_deadline_queue_reserve_v1(q);
+                assert_eq!(drlink_deadline_queue_notify_v1(q, token), 1);
+                assert_eq!(drlink_deadline_queue_arm_v1(q, token, 60000), 1);
+                signals.push(token);
+            }
+            let order: Vec<_> = (0..6).map(|_| drlink_deadline_queue_take_v1(q)).collect();
+            assert_eq!(
+                order,
+                vec![signals[0], signals[1], signals[2], signals[3], timer, signals[4]]
+            );
+            assert_eq!(drlink_deadline_queue_reserve_v1(q), 0);
+            drlink_deadline_queue_stop_v1(q);
             drlink_deadline_queue_free_v1(q);
         }
     }
