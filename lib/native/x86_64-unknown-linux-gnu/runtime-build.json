@@ -12,7 +12,7 @@
   "glibc_baseline": "2.28",
   "libraries": {
     "libdrlink_egress.so": "f3ce922be21048b7b32c74b363a5923986e062dc4df863f350dd82743fa85c01",
-    "libdrlink_mcp_runtime.so": "3c6d37f2855dfc4e6c7e80c6df8e32cdd7584d13be25c81ab7a29432d7164594"
+    "libdrlink_mcp_runtime.so": "f8d0acf9d099f4fddea7c9b84488c7eac74cbf2e752ca5aff75f0b14fe389ecc"
   },
   "linker": "zig cc",
   "linker_archive_sha256": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c",
@@ -21,6 +21,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "b26a697cb6e2c73129fef650a4ec308270b33692",
+  "source_head": "028786581e10fb013f4cfe976787f4f2993c9b6e",
   "target": "x86_64-unknown-linux-gnu"
 }
