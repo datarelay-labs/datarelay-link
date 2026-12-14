@@ -96,6 +96,30 @@ class SignedManagementFixtureTests(unittest.TestCase):
                     {"agent-group-01": 0, "agent-group-02": 0, "management": 0})
 
 
+class JobTimelineTests(unittest.TestCase):
+    def test_complete_join_and_durable_overlap_are_preserved(self):
+        control = {"fixture-private-id": {
+            "control_start":0,"enqueue_start":10,"enqueue_return":30,
+            "consume_start":90,"consume_return":100,"control_return":110}}
+        allocator = {"fixture-private-id": {
+            "claim_start":15,"claim_return":25,
+            "completion_server_start":70,"completion_server_return":95}}
+        agents = {"fixture-private-id": {
+            "agent_claim_verified":40,"execute_start":45,"execute_return":50,
+            "completion_client_start":60,"completion_client_ack":105}}
+        result = driver.summarize_job_timeline(control,allocator,agents,1)
+        self.assertEqual(result["count"],1)
+        self.assertNotIn("fixture-private-id",json.dumps(result))
+        for label in ("enqueue_return_to_claim_return",
+                      "completion_return_to_consume_start"):
+            self.assertEqual(result["segments_ms"][label]["negative_overlap_count"],1)
+        with self.assertRaisesRegex(RuntimeError,"unmatched"):
+            driver.summarize_job_timeline(control,{},agents,1)
+        agents["fixture-private-id"]["execute_return"] = 42
+        with self.assertRaisesRegex(RuntimeError,"invalid monotonic"):
+            driver.summarize_job_timeline(control,allocator,agents,1)
+
+
 class AdmissionSchedulingTests(unittest.TestCase):
     def test_fifo_order_exclusion_and_error_release(self):
         import threading

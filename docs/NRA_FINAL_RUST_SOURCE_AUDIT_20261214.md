@@ -102,6 +102,6 @@ functional/security/compatibility checks; measured performance tuning
 (500ms preferred, 550ms ceiling, conditional 600ms not adopted; Egress
 Worker CPU -30% vs FFI); native OS install/update/rollback and actual MCP
 clients; representative 3600s/planned 24h soak and two full same-HEAD User
-E2E passes. No production, release, permission change, container,
-or merge authorized here. Fix real defects in the selected scope,
+E2E passes. Native-host testing only; no production, release, permission
+change or merge authorized here. Fix real defects in the selected scope,
 but no additional migration project without explicit owner direction.

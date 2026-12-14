@@ -58,7 +58,13 @@ def observe(owner, name):
         previous = getattr(local, "stage", "other")
         local.stage = name
         try:
-            return original(*args, **kwargs)
+            result = original(*args, **kwargs)
+            if name == "enqueue_ai_job":
+                local.job = {"id": result, "enqueue_start": start,
+                             "enqueue_return": time.perf_counter_ns()}
+            elif name == "consume_ai_job_result" and getattr(local, "job", None) is not None:
+                local.job.update(consume_start=start, consume_return=time.perf_counter_ns())
+            return result
         finally:
             record(name, time.perf_counter_ns()-start, time.thread_time_ns()-cpu)
             local.stage = previous
@@ -119,6 +125,7 @@ def main():
 
         def dispatch(bridge, request):
             local.spans = {}
+            local.job = None
             start = time.perf_counter_ns()
             cpu = time.thread_time_ns()
             try:
@@ -126,8 +133,12 @@ def main():
             finally:
                 row = {"op":request.get("op"),"wall_ns":time.perf_counter_ns()-start,
                        "cpu_ns":time.thread_time_ns()-cpu,"spans":local.spans}
-                del local.spans
-                # No token, principal, paths, arguments or response content.
+                if local.job is not None:
+                    row["job_timeline"] = {**local.job, "control_start": start,
+                                           "control_return": time.perf_counter_ns()}
+                del local.spans, local.job
+                # Job IDs are private synthetic join keys, stripped by the
+                # driver before export. No credentials, operands or payload.
                 with write_lock:
                     output.write(json.dumps(row,separators=(",",":"))+"\n")
 

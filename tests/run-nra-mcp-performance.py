@@ -174,11 +174,53 @@ finally:
     plane.close()
 '''
     agent_code = '''
-import signal, sys, threading
+import json, os, signal, sys, threading, time
+from pathlib import Path
+import drlink_ai_agent as agent
 from drlink_ai_agent import AgentLoop
 stop = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stop.set())
 hold_ms = int(sys.argv[1])
+timeline_root = os.environ.get("DRLINK_NRA_JOB_TIMELINE")
+if timeline_root:
+    root = Path(timeline_root).resolve()
+    if (os.geteuid()==0 or root.parent != Path("/tmp").resolve()
+            or not root.name.startswith("drlink-nra-mcp-")
+            or root.stat().st_uid != os.geteuid()
+            or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
+        raise RuntimeError("job timeline requires private nonroot fixture")
+    timeline = {}
+    lock = threading.Lock()
+    local = threading.local()
+    original_execute = agent.execute_local
+    def execute(*args, **kwargs):
+        start = time.perf_counter_ns()
+        try:
+            return original_execute(*args, **kwargs)
+        finally:
+            local.execution = (start, time.perf_counter_ns())
+    agent.execute_local = execute
+    class ObservedAgentLoop(AgentLoop):
+        def _claim(self):
+            jobs = super()._claim()
+            end = time.perf_counter_ns()
+            with lock:
+                for job in jobs:
+                    timeline[job["id"]] = {"agent_claim_verified": end}
+            return jobs
+        def _complete(self, job_id, result, **kwargs):
+            start = time.perf_counter_ns()
+            execution = getattr(local, "execution", None)
+            if execution is None:
+                raise RuntimeError("missing fixture execution timing")
+            with lock:
+                timeline[job_id].update(execute_start=execution[0], execute_return=execution[1],
+                                        completion_client_start=start)
+            super()._complete(job_id, result, **kwargs)
+            with lock:
+                timeline[job_id]["completion_client_ack"] = time.perf_counter_ns()
+            local.execution = None
+    AgentLoop = ObservedAgentLoop
 workers = []
 for agent_root in sys.argv[2:]:
     worker = threading.Thread(target=AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=hold_ms).run)
@@ -191,6 +233,8 @@ for worker in workers:
     worker.join(timeout=35)
 if any(worker.is_alive() for worker in workers):
     raise RuntimeError("Agent worker shutdown failed")
+if timeline_root:
+    (root / ("job-timeline-agent-%d.json" % os.getpid())).write_text(json.dumps(timeline))
 '''
     child_env = dict(env, PYTHONPATH=str(ROOT / "lib"),
                      NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
@@ -209,7 +253,8 @@ if any(worker.is_alive() for worker in workers):
         def capture_allocator_profile():
             path = root / "allocator-profile.json"
             if path.is_file():
-                report["allocator_profile"] = json.loads(path.read_text())
+                report["allocator_profile"] = {
+                    k:v for k,v in json.loads(path.read_text()).items() if k!="job_timeline"}
             else:
                 report["allocator_profile"] = {"status": "MISSING"}
         # ExitStack runs in reverse order: stop the child before reading.
@@ -260,6 +305,66 @@ def percentile(values, p):
     low = int(index)
     high = min(low + 1, len(ordered) - 1)
     return round(ordered[low] + (ordered[high] - ordered[low]) * (index-low), 3)
+
+
+def summarize_job_timeline(control, allocator, agents, expected):
+    # perf_counter_ns shares the same monotonic clock across these Linux
+    # processes. Each ID is a synthetic fixture-only join key, never exported.
+    if (len(control)!=expected or set(control)!=set(allocator)
+            or set(control)!=set(agents)):
+        raise RuntimeError("incomplete or unmatched fixture job timeline")
+    segments = {
+        "control_before_enqueue": ("control_start","enqueue_start"),
+        "enqueue": ("enqueue_start","enqueue_return"),
+        "enqueue_return_to_claim_return": ("enqueue_return","claim_return"),
+        "claim_operation": ("claim_start","claim_return"),
+        "claim_delivery": ("claim_return","agent_claim_verified"),
+        "agent_dispatch": ("agent_claim_verified","execute_start"),
+        "local_execution": ("execute_start","execute_return"),
+        "agent_prepare_completion": ("execute_return","completion_client_start"),
+        "completion_to_server": ("completion_client_start","completion_server_start"),
+        "completion_server": ("completion_server_start","completion_server_return"),
+        "completion_ack": ("completion_server_return","completion_client_ack"),
+        "completion_return_to_consume_start": ("completion_server_return","consume_start"),
+        "result_consume": ("consume_start","consume_return"),
+        "post_consume_control": ("consume_return","control_return"),
+        "control_total": ("control_start","control_return"),
+    }
+    values = {key:[] for key in segments}
+    overlap = {"enqueue_return_to_claim_return","completion_return_to_consume_start"}
+    for key in control:
+        row = {**control[key], **allocator[key], **agents[key]}
+        for label,(start,end) in segments.items():
+            delta = (row[end]-row[start])/1e6
+            # Durable commit can wake the next consumer before the previous
+            # method returns. Keep signed intervals rather than clamp or
+            # silently misattribute those overlaps.
+            if delta < 0 and label not in overlap:
+                raise RuntimeError("invalid monotonic job timeline order: "+label)
+            values[label].append(delta)
+    return {"count":expected,"clock":"same-host perf_counter_ns",
+            "segments_ms":{key:{"p50":percentile(v,.5),"p95":percentile(v,.95),
+                                "max":round(max(v),3),"negative_overlap_count":sum(x<0 for x in v)}
+                           for key,v in values.items()}}
+
+
+def capture_job_timeline(root, report, expected):
+    control = {}
+    for line in (root/"control-profile.jsonl").read_text().splitlines():
+        row = json.loads(line).get("job_timeline")
+        if row is not None:
+            key = row.pop("id")
+            if key in control:
+                raise RuntimeError("duplicate fixture control job timeline")
+            control[key] = row
+    allocator = json.loads((root/"allocator-profile.json").read_text())["job_timeline"]
+    agents = {}
+    for path in root.glob("job-timeline-agent-*.json"):
+        records = json.loads(path.read_text())
+        if set(agents).intersection(records):
+            raise RuntimeError("duplicate fixture agent job timeline")
+        agents.update(records)
+    report["job_timeline"] = summarize_job_timeline(control, allocator, agents, expected)
 
 
 def process_tree(pid):
@@ -504,6 +609,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
         if profile:
             if managed and management_path == "allocator_tls":
                 env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
+                env["DRLINK_NRA_JOB_TIMELINE"] = str(root)
+                stack.callback(capture_job_timeline, root, report, 82)
             env["DRLINK_MCP_CONTROL_PROGRAM"] = str(ROOT/"tests/nra-mcp-profile-adapter.py")
             report["profile_sources_sha256"] = {
                 name: hashlib.sha256((ROOT / "lib" / name).read_bytes()).hexdigest()
@@ -807,7 +914,9 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                     raise RuntimeError("native listener left its control socket")
                 if profile:
                     profile_path = root/"control-profile.jsonl"
-                    report["control_profile"] = [json.loads(line) for line in profile_path.read_text().splitlines()]
+                    report["control_profile"] = [
+                        {k:v for k,v in json.loads(line).items() if k!="job_timeline"}
+                        for line in profile_path.read_text().splitlines()]
     report["functional_receipts_passed"] = True
     report["status"] = ("FAILED_PERFORMANCE" if mixed_origin_ip and
                         not report.get("mixed_load_ceiling_550ms_met") else "PASS_LOCAL")

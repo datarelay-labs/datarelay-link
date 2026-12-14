@@ -280,6 +280,7 @@ class AllocatorStageProfile:
     def __init__(self):
         self._lock = threading.Lock()
         self._rows = {}
+        self._jobs = {}
 
     def record(self, name, started, failed):
         elapsed = time.perf_counter_ns() - started[0]
@@ -304,6 +305,17 @@ class AllocatorStageProfile:
             failed = True
             try:
                 value = original(*args, **kwargs)
+                if name in ("claim", "complete"):
+                    end = time.perf_counter_ns()
+                    with self._lock:
+                        if name == "claim":
+                            for job in value:
+                                self._jobs.setdefault(job["id"], {}).update(
+                                    claim_start=started[0], claim_return=end)
+                        else:
+                            job_id = args[1] if len(args)>1 else kwargs["job_id"]
+                            self._jobs.setdefault(job_id, {}).update(
+                                completion_server_start=started[0], completion_server_return=end)
                 failed = False
                 return value
             finally:
@@ -435,7 +447,8 @@ class AllocatorStageProfile:
     def write(self, path):
         with self._lock:
             data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_and_thread_cpu_inclusive",
-                    "stages": {key: dict(row) for key, row in self._rows.items()}}
+                    "stages": {key: dict(row) for key, row in self._rows.items()},
+                    "job_timeline": self._jobs}
         pending = path.with_suffix(".tmp")
         pending.write_text(json.dumps(data, sort_keys=True))
         pending.replace(path)
