@@ -688,17 +688,129 @@ def _wait_supervised_runtime(root, host_id, desired, *, timeout_seconds=60):
     raise ControlPlaneError('Isolated proxy generation could not be verified; previous configuration will be restored')
 
 
+_FRPC_CONN_LOST_MARKERS = (
+    'login server failed', 'login to server failed', 'session closed',
+    'control worker is closed', 'try to reconnect', 'try to connect to server',
+    'connect to server error', 'read from control stream closed',
+)
+# A healthy Agent can run for days: later per-connection log noise may push the
+# last "login to server success" line out of a fixed-size tail. The tail is
+# therefore widened step by step until a connection boundary is visible. If no
+# boundary is found even in the widest window the proof stays absent (fail
+# closed) -- nothing is ever inferred from missing evidence.
+_DARWIN_LOG_WINDOWS = (524288, 4194304, 16777216)
+_JOURNAL_WINDOWS = (2000, 20000, 100000)
+
+
+def _has_connection_boundary(logs) -> bool:
+    """True when ``logs`` holds a login success or a connection-lost line."""
+    for line in logs:
+        lower = line.lower()
+        if 'login to server success' in lower or any(m in lower for m in _FRPC_CONN_LOST_MARKERS):
+            return True
+    return False
+
+
+def _log_epoch_ready(logs, host_id, expected) -> bool:
+    """True when the latest frpc connection epoch in ``logs`` proves every expected proxy."""
+    # Only this live process generation and its latest connection epoch can
+    # establish continuity. A success from a prior connection is insufficient.
+    connected = False
+    epoch = []
+    for line in logs:
+        lower = line.lower()
+        if 'login to server success' in lower:
+            connected = True
+            epoch = []
+        elif any(marker in lower for marker in _FRPC_CONN_LOST_MARKERS):
+            connected = False
+            epoch = []
+        elif connected:
+            epoch.append(line)
+    if not connected:
+        return False
+    for sid, rec in expected.items():
+        if not isinstance(rec, dict) or rec.get('enabled', True) is False:
+            continue
+        name = '%s-%s' % (host_id, rec.get('id') or sid)
+        mentions = []
+        for line in epoch:
+            removed = re.search(r'proxy removed:\s*\[([^\]]*)\]', line)
+            if removed and name in removed.group(1).split():
+                mentions.append('proxy removed')
+            elif '[%s]' % name in line and any(
+                event in line.lower() for event in ('start proxy', 'stop proxy')
+            ):
+                mentions.append(line)
+        if not mentions or 'start proxy success' not in mentions[-1].lower():
+            return False
+    return True
+
+
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
+_FRPC_LOG_TIME = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
+_DARWIN_FRPC_LABEL = 'com.datarelay.drlink.frpc'
+
+
+def _darwin_runtime_ready(root, host_id, expected) -> bool:
+    """macOS proof bound to the live launchd-owned frpc process.
+
+    launchctl job presence alone could admit a stale or absent proxy, so the proof
+    requires (1) the launchd job to be running with a pid, (2) that pid to be the
+    frpc binary, and (3) the connection epoch to come only from log lines written
+    at or after that process started. Any parsing or I/O problem fails closed.
+    """
+    import time
+
+    try:
+        out = subprocess.check_output(
+            ['launchctl', 'print', 'system/' + _DARWIN_FRPC_LABEL],
+            text=True, timeout=5, stderr=subprocess.DEVNULL)
+        top = dict(re.findall(r'(?m)^\t(state|pid) = (\S+)$', out))
+        if top.get('state') != 'running' or not (top.get('pid') or '').isdigit():
+            return False
+        pid = top['pid']
+        env = dict(os.environ, LC_ALL='C', LANG='C')
+        comm = subprocess.check_output(
+            ['ps', '-o', 'comm=', '-p', pid], text=True, timeout=5, env=env).strip()
+        if os.path.basename(comm) != 'frpc':
+            return False
+        lstart = subprocess.check_output(
+            ['ps', '-o', 'lstart=', '-p', pid], text=True, timeout=5, env=env)
+        started = time.mktime(time.strptime(' '.join(lstart.split()), '%a %b %d %H:%M:%S %Y'))
+        log_path = _frpc_toml_path(root).parent / 'logs' / 'frpc.out.log'
+        size = log_path.stat().st_size
+        started_text = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))
+        for window in _DARWIN_LOG_WINDOWS:
+            with open(log_path, 'rb') as handle:
+                handle.seek(max(0, size - window))
+                raw = handle.read().decode('utf-8', 'replace')
+            current = []
+            for line in raw.splitlines():
+                line = _ANSI_ESCAPE.sub('', line)
+                stamp = _FRPC_LOG_TIME.match(line)
+                if stamp and stamp.group(1) >= started_text:
+                    current.append(line)
+            if _has_connection_boundary(current):
+                return _log_epoch_ready(current, host_id, expected)
+            if window >= size:
+                return False  # the whole log was scanned: no connection proof
+        return False
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return False
+
+
 def _current_runtime_ready(root, host_id, expected) -> bool:
     if any(str(os.environ.get(key) or '').lower() in ('1', 'yes', 'true', 'y')
            for key in ('DRLINK_FAULT_RUNTIME_VERIFY', 'DRLINK_FAULT_RUNTIME_RESTART', 'DRLINK_FAULT_RUNTIME_CONFIG')):
         return False
     if _isolated_skip_fixture(root):
         return True  # Exact isolated, activation-disabled test fixture only.
+    if sys.platform == 'darwin':
+        return _darwin_runtime_ready(root, host_id, expected)
     if not sys.platform.startswith('linux'):
-        # Native current-process/connection-epoch proof is not yet available
-        # here. launchctl job presence alone would admit a stale or absent
-        # proxy, so macOS and Python-on-Windows fail closed until bound proof
-        # can be supplied. Windows PowerShell has its separate native path.
+        # Python-on-Windows has no bound current-process proof and fails closed.
+        # Windows PowerShell has its separate native path.
         return False
     try:
         props = subprocess.check_output(
@@ -713,41 +825,15 @@ def _current_runtime_ready(root, host_id, expected) -> bool:
                 and _trusted_existing_frpc_admin(_frpc_toml_path(root), _frpc_toml_path(root).read_text()) is None):
             from drlink_frpc_supervisor import live_status
             return live_status(_frpc_toml_path(root), invocation) is not None
-        logs = subprocess.check_output(
-            ['journalctl', '_SYSTEMD_INVOCATION_ID=' + invocation, '-n', '2000', '--no-pager'],
-            text=True, timeout=15).splitlines()
-        # Only this live process generation and its latest connection epoch can
-        # establish continuity. A success from a prior connection is insufficient.
-        connected = False
-        epoch = []
-        for line in logs:
-            lower = line.lower()
-            if 'login to server success' in lower:
-                connected = True
-                epoch = []
-            elif any(marker in lower for marker in ('login server failed', 'login to server failed', 'session closed', 'control worker is closed', 'try to reconnect', 'try to connect to server', 'connect to server error', 'read from control stream closed')):
-                connected = False
-                epoch = []
-            elif connected:
-                epoch.append(line)
-        if not connected:
-            return False
-        for sid, rec in expected.items():
-            if not isinstance(rec, dict) or rec.get('enabled', True) is False:
-                continue
-            name = '%s-%s' % (host_id, rec.get('id') or sid)
-            mentions = []
-            for line in epoch:
-                removed = re.search(r'proxy removed:\s*\[([^\]]*)\]', line)
-                if removed and name in removed.group(1).split():
-                    mentions.append('proxy removed')
-                elif '[%s]' % name in line and any(
-                    event in line.lower() for event in ('start proxy', 'stop proxy')
-                ):
-                    mentions.append(line)
-            if not mentions or 'start proxy success' not in mentions[-1].lower():
-                return False
-        return True
+        for window in _JOURNAL_WINDOWS:
+            logs = subprocess.check_output(
+                ['journalctl', '_SYSTEMD_INVOCATION_ID=' + invocation, '-n', str(window), '--no-pager'],
+                text=True, timeout=30).splitlines()
+            if _has_connection_boundary(logs):
+                return _log_epoch_ready(logs, host_id, expected)
+            if len(logs) < window:
+                return False  # the whole invocation journal was read
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 

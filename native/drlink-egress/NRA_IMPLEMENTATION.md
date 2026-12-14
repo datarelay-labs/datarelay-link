@@ -1204,3 +1204,17 @@ complete at the documented boundaries, not whole-product Rust conversion
 or installed qualification. Next: integrated boundary audit/fixes, one
 canonical native asset/package freeze, consolidated tests and measured
 tuning, actual-platform and release gates.
+
+### Integrated main reconciliation (2026-12-14)
+
+Merged current main `93224ea7` into the NRA development branch only.
+Six generated-file conflicts retained the NRA candidate copies temporarily;
+canonical native assets and distribution must be regenerated before any
+installation. Source merge initially failed Rust test compilation because
+main’s OAuth rate-limit fixture used the retired `control_socket` field.
+Updated the fixture to construct the existing `ControlTransport`; no
+production policy/transport change. Rust MCP 16/16, runtime allocator 56/56,
+Windows preinstall probe 12/12, portable awk 6/6, legacy journal recovery
+14/14 and partial Darwin uninstall 4/4 checks passed on the integrated
+source. Shell syntax and Git whitespace checks passed. Not installed or
+release qualified. Next: canonical native asset CI and exact package freeze.

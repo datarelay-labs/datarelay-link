@@ -31,11 +31,13 @@ const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS_META: &str = "io.modelcontextprotocol/clientCapabilities";
 const INSTRUCTIONS: &str = "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; the Server-self target is optional and separately authorized by AI Access. OAuth authenticates the AI Identity but never grants permissions. DRLink re-evaluates AI Identity and AI Access on each tools/call.";
 
+const RATE_TABLE_MAX: usize = 4096;
+
 #[derive(Clone)]
 struct AppState {
     control: ControlTransport,
     public_base: String,
-    rates: Arc<Mutex<HashMap<String, (u64, u32)>>>,
+    rates: Arc<Mutex<HashMap<String, (u64, u32, u64)>>>,
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -421,15 +423,18 @@ fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window
     let Ok(mut rates) = state.rates.lock() else {
         return true;
     };
-    if rates.len() >= 4096 {
-        rates.retain(|_, (started, _)| now.saturating_sub(*started) < window_s.max(3600));
-        if rates.len() >= 4096 {
+    // Only a source that is not tracked yet needs a free slot. Entries are evicted
+    // by their own window; if the table is still full of live windows, refuse the
+    // new source (fail closed) but keep enforcing the limit of tracked sources.
+    if !rates.contains_key(&key) && rates.len() >= RATE_TABLE_MAX {
+        rates.retain(|_, (started, _, window)| now.saturating_sub(*started) < *window);
+        if rates.len() >= RATE_TABLE_MAX {
             return true;
         }
     }
-    let entry = rates.entry(key).or_insert((now, 0));
+    let entry = rates.entry(key).or_insert((now, 0, window_s));
     if now.saturating_sub(entry.0) >= window_s {
-        *entry = (now, 1);
+        *entry = (now, 1, window_s);
         return false;
     }
     entry.1 = entry.1.saturating_add(1);
@@ -1675,5 +1680,84 @@ mod tests {
             );
         }
         assert!(forwarded_header_map(&HeaderMap::new()).is_empty());
+    }
+
+    fn limiter_state() -> AppState {
+        AppState {
+            control: ControlTransport::new(PathBuf::from("/nonexistent")),
+            public_base: String::new(),
+            rates: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// Seed a limiter entry that started `age_s` seconds ago.
+    fn seed_entry(state: &AppState, key: &str, age_s: u64, count: u32, window_s: u64) {
+        state.rates.lock().unwrap().insert(
+            key.to_string(),
+            (unix_now().saturating_sub(age_s), count, window_s),
+        );
+    }
+
+    fn fill_table(state: &AppState, age_s: u64) {
+        for i in 0..RATE_TABLE_MAX {
+            seed_entry(state, &format!("authorize:198.51.100.{i}"), age_s, 1, 60);
+        }
+    }
+
+    #[test]
+    fn rate_limit_counts_within_one_window() {
+        let state = limiter_state();
+        for _ in 0..3 {
+            assert!(!rate_limited(&state, "token", "203.0.113.9", 3, 60));
+        }
+        assert!(rate_limited(&state, "token", "203.0.113.9", 3, 60));
+        assert!(!rate_limited(&state, "token", "203.0.113.10", 3, 60));
+    }
+
+    #[test]
+    fn expired_windows_do_not_keep_a_full_table_closed() {
+        let state = limiter_state();
+        fill_table(&state, 120);
+        assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+    }
+
+    #[test]
+    fn a_full_table_of_live_windows_still_refuses_new_sources() {
+        let state = limiter_state();
+        fill_table(&state, 0);
+        assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn a_tracked_source_keeps_its_own_limit_when_the_table_is_full() {
+        let state = limiter_state();
+        for i in 0..4095 {
+            seed_entry(&state, &format!("authorize:198.51.100.{i}"), 0, 1, 60);
+        }
+        seed_entry(&state, "authorize:203.0.113.9", 0, 1, 60);
+        for _ in 0..11 {
+            assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        }
+        assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn eviction_honours_each_entrys_own_window() {
+        let state = limiter_state();
+        for i in 0..4095 {
+            seed_entry(&state, &format!("authorize:198.51.100.{i}"), 120, 1, 60);
+        }
+        seed_entry(&state, "slow:203.0.113.5", 120, 99, 3600);
+        assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        assert!(state.rates.lock().unwrap().contains_key("slow:203.0.113.5"));
     }
 }

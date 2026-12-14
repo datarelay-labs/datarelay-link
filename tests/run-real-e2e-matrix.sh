@@ -155,7 +155,7 @@ if [[ "$INCLUDE_FLEET" == "1" && "$first_linux" -eq 0 ]]; then
   fi
 
   # Snapshot authoritative published endpoints before reboot.
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo python3 -c \"import json,sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute(\'SELECT client_id,name,public_port FROM published_services WHERE released=0 ORDER BY client_id,name\').fetchall(); print(json.dumps(rows))\"" | tee "$OUT_ROOT/fleet-ports-before-reboot.json"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo python3 -c \"import json,sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute('SELECT client_id,name,public_port FROM published_services WHERE released=0 ORDER BY client_id,name').fetchall(); print(json.dumps(rows))\"" | tee "$OUT_ROOT/fleet-ports-before-reboot.json"
 
   note "==== FLEET server reboot ===="
   set +e
@@ -179,7 +179,7 @@ if [[ "$INCLUDE_FLEET" == "1" && "$first_linux" -eq 0 ]]; then
   set +e
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink show managed-hosts; sudo /usr/local/bin/drlink system diagnostics' | tee "$OUT_ROOT/fleet-after-reboot.txt"
   fleet_reboot_cli_rc=${PIPESTATUS[0]}
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo python3 -c \"import json,sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute(\'SELECT client_id,name,public_port FROM published_services WHERE released=0 ORDER BY client_id,name\').fetchall(); print(json.dumps(rows))\"" >"$OUT_ROOT/fleet-ports-after-reboot.json"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo python3 -c \"import json,sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute('SELECT client_id,name,public_port FROM published_services WHERE released=0 ORDER BY client_id,name').fetchall(); print(json.dumps(rows))\"" >"$OUT_ROOT/fleet-ports-after-reboot.json"
   fleet_ports_rc=$?
   set -uo pipefail
   if [[ "$fleet_reboot_cli_rc" -eq 0 && "$fleet_ports_rc" -eq 0 ]] && cmp -s "$OUT_ROOT/fleet-ports-before-reboot.json" "$OUT_ROOT/fleet-ports-after-reboot.json"; then
@@ -239,12 +239,12 @@ PY
     survivor_port="$(cat "$OUT_ROOT/$survivor_profile/ssh-public-port.txt")"
     survivor_user="$(cat "$OUT_ROOT/$survivor_profile/ssh-user.txt")"
     set +e
-    ssh "${SSH_OPTS[@]}" "$isolate_alias" 'sudo /usr/local/bin/drlink set remote-service ssh enabled disabled' | tee "$OUT_ROOT/fleet-isolation-disable.txt"
+    ssh "${SSH_OPTS[@]}" "$isolate_alias" 'sudo /usr/local/bin/drlink set remote-service ssh disabled' | tee "$OUT_ROOT/fleet-isolation-disable.txt"
     isolate_disable_rc=${PIPESTATUS[0]}
     sleep 3
     ssh "${SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$survivor_port" "$survivor_user@$PUBLIC_HOSTNAME" 'hostname' >/dev/null 2>&1
     survivor_rc=$?
-    ssh "${SSH_OPTS[@]}" "$isolate_alias" 'sudo /usr/local/bin/drlink set remote-service ssh enabled enabled' | tee "$OUT_ROOT/fleet-isolation-enable.txt"
+    ssh "${SSH_OPTS[@]}" "$isolate_alias" 'sudo /usr/local/bin/drlink set remote-service ssh enabled' | tee "$OUT_ROOT/fleet-isolation-enable.txt"
     isolate_enable_rc=${PIPESTATUS[0]}
     set -uo pipefail
     if [[ "$isolate_disable_rc" -eq 0 && "$survivor_rc" -eq 0 && "$isolate_enable_rc" -eq 0 ]]; then

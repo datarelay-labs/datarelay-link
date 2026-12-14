@@ -90,6 +90,12 @@ frp_u_is_darwin() {
   declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin
 }
 
+# Platform check that does not depend on the optional macOS library being installed
+# (a rejected or interrupted install can leave state without lib/frp-macos.sh).
+frp_u_host_is_darwin() {
+  [[ "${FRP_TEST_UNAME_S:-$(uname -s 2>/dev/null)}" == Darwin ]]
+}
+
 frp_u_path() {
   local p="$1"
   local root="${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}"
@@ -135,6 +141,22 @@ frp_u_require_expected_role() {
     if ! frp_u_has_product_paths; then
       FRP_UNINSTALL_NOOP=1
       return 0
+    fi
+    if frp_u_host_is_darwin && [[ "$expected" == client ]]; then
+      # macOS hosts are Agent-only (the Server is Linux-only), so the role is fixed. A rejected or
+      # interrupted install can leave identity state without the doctor or the product library;
+      # the official uninstall must still be able to clean that host instead of stranding it.
+      # Only an incomplete install qualifies: no enrolled Agent state and no launchd job.
+      local mac_state="${root}/Library/Application Support/drlink"
+      local mac_daemons="${root}/Library/LaunchDaemons"
+      if [[ ! -e "$mac_state/client-state.json" && ! -e "$mac_state/frpc.toml" \
+        && ! -e "$mac_daemons/com.datarelay.drlink.frpc.plist" \
+        && ! -e "$mac_daemons/com.datarelay.drlink.lifecycle.plist" ]]; then
+        rm -rf -- "$mac_state"
+        echo "Removed an incomplete Data Relay Link install (no enrolled Agent state)."
+        FRP_UNINSTALL_NOOP=1
+        return 0
+      fi
     fi
     echo "ERROR: role diagnostics unavailable; refusing uninstall." >&2
     return 1

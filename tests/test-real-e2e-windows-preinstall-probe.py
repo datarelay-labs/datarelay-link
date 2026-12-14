@@ -95,6 +95,56 @@ class HarnessWiringTests(unittest.TestCase):
         self.assertIsNotNone(step)
         self.assertNotIn("NO_INSTALL", step.group(0), "no inline canonical-only probe")
 
+    def test_native_steps_use_the_v24_cli_and_state_schema(self):
+        self.assertNotIn("frp-client.cmd", self.text, "retired Windows launcher")
+        probe = PROBE.read_text(encoding="utf-8")
+        self.assertNotIn("frp-client.cmd", probe)
+        self.assertIn("tools/drlink.cmd", probe)
+        self.assertIn("system uninstall --yes", probe)
+        # v2.4 state keys the SSH remote service as rs-ssh; native discovery must read it.
+        self.assertGreaterEqual(self.text.count("rs-ssh"), 3)
+
+    def test_reboot_steps_wait_for_an_observed_boot_change(self):
+        self.assertIn("wait_boot_changed", self.text)
+        self.assertIn("30b-client-boot-changed", self.text)
+        self.assertIn("34b-server-boot-changed", self.text)
+
+    def test_matrix_fleet_port_snapshot_python_is_not_backslash_escaped(self):
+        """The fleet reboot check ran `python3 -c` with backslash-escaped single
+        quotes, which reached Python as a SyntaxError and failed the check on
+        every run regardless of product behavior."""
+        text = (ROOT / "tests/run-real-e2e-matrix.sh").read_text(encoding="utf-8")
+        self.assertNotIn("\\'SELECT", text)
+        snapshots = [line for line in text.splitlines() if "FROM published_services" in line]
+        self.assertEqual(len(snapshots), 2)
+        for line in snapshots:
+            start = line.index("import json")
+            end = line.index("print(json.dumps(rows))") + len("print(json.dumps(rows))")
+            compile(line[start:end], "fleet-port-snapshot", "exec")
+
+    def test_matrix_isolation_uses_one_enabled_flag_per_command(self):
+        """`set remote-service ssh enabled disabled` is rejected by the CLI as
+        contradictory flags, which failed CROSS_CLIENT_ISOLATION every run."""
+        for runner in sorted((ROOT / "tests").glob("run-*.sh")):
+            body = runner.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                body,
+                r"set remote-service \S+ (enabled|disabled) (enabled|disabled)",
+                runner.name,
+            )
+        text = (ROOT / "tests/run-real-e2e-matrix.sh").read_text(encoding="utf-8")
+        self.assertIn("set remote-service ssh disabled'", text)
+        self.assertIn("set remote-service ssh enabled'", text)
+
+    def test_every_interactive_unset_supplies_confirmation(self):
+        # `drlink unset ...` asks [y/N]; an unanswered prompt hangs the step until it times out.
+        for line in self.text.splitlines():
+            if "drlink unset " not in line or "run_client_confirm_yes" in line:
+                continue
+            total = line.count("drlink unset ")
+            answered = line.count("printf 'y\\n' | sudo /usr/local/bin/drlink unset ")
+            self.assertEqual(answered, total, "unanswered unset prompt: " + line.strip()[:110])
+
     def test_identity_check_ignores_transport_cr(self):
         match = re.search(r"^assert_host_identity\(\) \{.*?^\}", self.text, re.S | re.M)
         self.assertIsNotNone(match)

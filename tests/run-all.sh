@@ -269,6 +269,8 @@ bash ./tests/test-installed-client-update.sh
 ./tests/test-partial-client-install-recovery.sh
 ./tests/test-uninstall-owned-frpc.sh
 ./tests/test-uninstall-stdin-execution.sh
+./tests/test-uninstall-darwin-partial-install.sh
+./tests/test-apply-pending-legacy-recovery.sh
 ./tests/test-uninstall-zero-residue.sh
 ./tests/test-frpctl.sh
 ./tests/test-status-surface-parity.sh
@@ -358,6 +360,7 @@ python3 tests/test-client-installer-url-hostname.py
 ./tests/test-client-proxy-health-wait.sh
 bash tests/test-proxy-readiness-session-causality.sh
 bash tests/test-macos-proxy-wait-cursor.sh
+bash tests/test-wait-for-proxies-portable-awk.sh
 ./tests/test-ca-bootstrap.sh
 ./tests/test-allocator-process-cleanup.sh
 ./tests/test-pki-https.py
