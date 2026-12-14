@@ -527,6 +527,25 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_transient_startup_recovery_failure_preserves_valid_output(self):
+        import sqlite3
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        expected = {"stdout": "valid output", "content_b64": "c2VjcmV0"}
+        self.plane.complete_ai_job(
+            job_id, MACHINE_A, expected,
+            claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+        )
+        with mock.patch.object(ControlPlane, "recover_ai_job_result_spools",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            reopened = ControlPlane(self.server_tmp)
+        try:
+            self.assertEqual(reopened.get_ai_job(job_id)["output_state"], "available")
+            self.assertEqual(reopened.consume_ai_job_result(job_id), expected)
+        finally:
+            reopened.close()
+
     def test_consume_recovers_only_target_job_not_every_unconsumed_output(self):
         import drlink_control_plane as cp
 

@@ -205,6 +205,15 @@ if any(worker.is_alive() for worker in workers):
                            repr(str(ROOT / "tests/nra-allocator-tls-fixture.py")) +
                            ",run_name='__main__')")
     management = launch("management",management_code,[root,record])
+    if management_path == "allocator_tls" and env.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
+        def capture_allocator_profile():
+            path = root / "allocator-profile.json"
+            if path.is_file():
+                report["allocator_profile"] = json.loads(path.read_text())
+            else:
+                report["allocator_profile"] = {"status": "MISSING"}
+        # ExitStack runs in reverse order: stop the child before reading.
+        stack.callback(capture_allocator_profile)
     stack.callback(stop_processes,{"management":management},report)
     ready = root / "management-ready"
     scheme = "https" if management_path == "allocator_tls" else "http"
@@ -413,6 +422,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                    DRLINK_MCP_RUNTIME="rust", DRLINK_MCP_NATIVE_LIBRARY=str(library),
                    PYTHONDONTWRITEBYTECODE="1")
         if profile:
+            if managed and management_path == "allocator_tls":
+                env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
             env["DRLINK_MCP_CONTROL_PROGRAM"] = str(ROOT/"tests/nra-mcp-profile-adapter.py")
             report["profile_sources_sha256"] = {
                 name: hashlib.sha256((ROOT / "lib" / name).read_bytes()).hexdigest()
@@ -606,6 +617,16 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                         jobs = plane.conn.execute(
                             "SELECT status,output_state,client_id,queue_ms,run_ms,total_ms FROM ai_jobs"
                         ).fetchall()
+                        # Capture durable state counts even when the final assertion
+                        # fails. No file contents, tokens or job identifiers.
+                        job_states = {}
+                        for job in jobs:
+                            key = (job["status"], job["output_state"])
+                            job_states[key] = job_states.get(key, 0) + 1
+                        report["managed_job_states"] = [
+                            {"status": status, "output_state": output_state, "count": count}
+                            for (status, output_state), count in sorted(job_states.items(),
+                                key=lambda item: repr(item[0]))]
                         if len(jobs)!=82 or any(j["status"]!="done" or j["output_state"]!="consumed" for j in jobs):
                             raise RuntimeError("managed job durable completion mismatch")
                         counts = {client:sum(j["client_id"]==client for j in jobs) for client in
@@ -665,7 +686,7 @@ if __name__ == "__main__":
     parser.add_argument("--management-path", choices=("allocator_tls","legacy_http"),
                         default="allocator_tls",
                         help="actual Allocator TLS path (default) or historical in-memory HTTP fixture")
-    parser.add_argument("--profile",action="store_true",help="fixture-only control stage timings")
+    parser.add_argument("--profile",action="store_true",help="fixture-only control and Allocator stage timings")
     parser.add_argument("--endpoint-samples",action="store_true",
                         help="no periodic /proc sampler during measured waves; no peak claim")
     parser.add_argument("--legacy-http-driver",action="store_true",

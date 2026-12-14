@@ -33,7 +33,7 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
-from drlink_control_plane import ControlPlane, coherent_read
+from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, coherent_read
 import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
@@ -107,8 +107,12 @@ def root_from_cfg(cfg: Optional[dict] = None) -> Optional[str]:
     return None
 
 
-def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None) -> ControlPlane:
-    return ControlPlane(root or root_from_cfg(cfg))
+def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None, *,
+               spool_maintenance: Optional[RequestSpoolMaintenance] = None) -> ControlPlane:
+    resolved = root or root_from_cfg(cfg)
+    if spool_maintenance is None:
+        return ControlPlane(resolved)
+    return ControlPlane(resolved, spool_maintenance=spool_maintenance)
 
 
 @coherent_read

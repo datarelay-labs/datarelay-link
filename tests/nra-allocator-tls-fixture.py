@@ -7,14 +7,109 @@ the real registry, nonce store, signatures, response MAC and policy apply.
 """
 import importlib.util
 import json
+import os
 import signal
 import sys
 import threading
+import time
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import frp_pki
+
+
+class AllocatorStageProfile:
+    """Fixture-only aggregate timings; fixed labels, no request values.
+
+    Nested stage totals overlap; they must not be added as exclusive CPU time.
+    The recorder is bounded by the fixed stage inventory, not call count.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._rows = {}
+
+    def record(self, name, started, failed):
+        elapsed = time.perf_counter_ns() - started
+        with self._lock:
+            row = self._rows.setdefault(name, {
+                "calls": 0, "errors": 0, "wall_total_ns": 0, "wall_max_ns": 0})
+            row["calls"] += 1
+            row["errors"] += int(failed)
+            row["wall_total_ns"] += elapsed
+            row["wall_max_ns"] = max(row["wall_max_ns"], elapsed)
+
+    def wrap(self, owner, attr, name):
+        original = getattr(owner, attr)
+
+        @wraps(original)
+        def measured(*args, **kwargs):
+            started = time.perf_counter_ns()
+            failed = True
+            try:
+                value = original(*args, **kwargs)
+                failed = False
+                return value
+            finally:
+                self.record(name, started, failed)
+
+        setattr(owner, attr, measured)
+
+    def wrap_registry_lock(self, owner):
+        original = owner.registry_lock
+
+        @wraps(original)
+        @contextmanager
+        def measured(*args, **kwargs):
+            started = time.perf_counter_ns()
+            acquired = False
+            try:
+                with original(*args, **kwargs):
+                    acquired = True
+                    self.record("registry_lock_wait", started, False)
+                    held = time.perf_counter_ns()
+                    failed = True
+                    try:
+                        yield
+                        failed = False
+                    finally:
+                        self.record("registry_lock_hold", held, failed)
+            finally:
+                if not acquired:
+                    self.record("registry_lock_wait", started, True)
+
+        owner.registry_lock = measured
+
+    def install(self, module):
+        from drlink_control_plane import ControlPlane, RequestSpoolMaintenance
+        import drlink_control_plane as control
+        import drlink_control_db as db
+
+        self.wrap(module, "_open_control_plane", "request_plane_open")
+        self.wrap(module, "_close_control_plane", "request_plane_close")
+        self.wrap(module.Allocator, "load_nonces", "nonce_load")
+        self.wrap(module.Allocator, "save_nonces", "nonce_save")
+        self.wrap_registry_lock(module.Allocator)
+        self.wrap(module.MGMT_SYNC.AllocatorMgmtVerifier, "admit_ai_job", "signed_admission")
+        self.wrap(module.MGMT_SYNC, "handle_allocator_http", "management_dispatch")
+        self.wrap(module.MGMT_SYNC, "resume_deferred_ai_claim", "deferred_resume")
+        self.wrap(control, "open_control_db", "db_open_initialize")
+        self.wrap(db, "integrity_check", "db_integrity_check")
+        self.wrap(RequestSpoolMaintenance, "maintain", "spool_schedule")
+        self.wrap(ControlPlane, "recover_ai_job_result_spools", "spool_recovery")
+        self.wrap(ControlPlane, "sweep_ai_job_result_spools", "spool_sweep")
+        self.wrap(ControlPlane, "claim_ai_jobs", "claim")
+        self.wrap(ControlPlane, "complete_ai_job", "complete")
+
+    def write(self, path):
+        with self._lock:
+            data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_inclusive",
+                    "stages": {key: dict(row) for key, row in self._rows.items()}}
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(data, sort_keys=True))
+        pending.replace(path)
 
 
 def main(root, record):
@@ -25,6 +120,10 @@ def main(root, record):
         "nra_actual_allocator", ROOT / "server/frp-port-allocator.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    profile = None
+    if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
+        profile = AllocatorStageProfile()
+        profile.install(module)
     cfg = {
         "control_plane_root": str(root),
         "registry_file": str(root / "registry.json"),
@@ -73,7 +172,11 @@ def main(root, record):
                 if thread.is_alive():
                     raise RuntimeError("allocator fixture listener did not stop")
         finally:
-            server.server_close()
+            try:
+                server.server_close()
+            finally:
+                if profile is not None:
+                    profile.write(root / "allocator-profile.json")
 
 
 if __name__ == "__main__":

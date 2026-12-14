@@ -515,6 +515,38 @@ class _BatchState:
         self.sni_refresh_pending = False
 
 
+class RequestSpoolMaintenance:
+    """Bound recovery to a service-owned schedule without sharing DB connections."""
+
+    INTERVAL_SECONDS = 60.0
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._identity = None
+        self._last = None
+
+    def maintain(self, plane):
+        # Do not take the service maintenance lock from inside a write
+        # transaction: another request may hold it while waiting for SQLite.
+        if plane.conn.in_transaction or not plane._ai_spool_retention_valid():
+            return
+        # The schedule tracks the configured root and actual DB identity.
+        # Recovery itself resolves/checks spool paths and handles errors.
+        identity = (str(plane.db_file), plane._db_ident,
+                    str(plane.root), ai_job_spool_retention_seconds())
+        with self._lock:
+            now = time.monotonic()
+            startup = identity != self._identity or plane._db_ident is None
+            if not startup and self._last is not None and now - self._last < self.INTERVAL_SECONDS:
+                return
+            if startup:
+                plane._recover_ai_spool_startup()
+            else:
+                plane._run_ai_spool_periodic()
+            self._identity = identity
+            self._last = time.monotonic()
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -526,6 +558,7 @@ class ControlPlane:
         *,
         read_only: bool = False,
         expiry_relay: Optional[str] = None,
+        spool_maintenance: Optional[RequestSpoolMaintenance] = None,
     ):
         self.root = root
         # Unprivileged enforcement points cannot write the Control DB; they hand the first observation of a
@@ -560,42 +593,66 @@ class ControlPlane:
         self._agent_mgmt_side_effects: list = []
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
-        if not self._read_only and self.conn is not None and self._ai_spool_retention_valid():
-            # Recovery is bounded to committed done rows. It is safe to repeat
-            # after a crash and keeps a committed result from silently becoming
-            # a summary-only result on the next Server open.
+        self._request_spool_maintenance = spool_maintenance
+        if not self._read_only and self.conn is not None:
+            if spool_maintenance is not None:
+                spool_maintenance.maintain(self)
+            elif self._ai_spool_retention_valid():
+                self._recover_ai_spool_startup()
+
+    def _recover_ai_spool_startup(self):
+        # Only a proven invalid spool directory justifies marking every
+        # unavailable output lost. A transient SQLite/I/O error is not proof
+        # that otherwise valid immutable results have disappeared.
+        try:
+            if not self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                return
+            ensure_ai_jobs_safety_schema_once(self.conn)
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self._check_spool_path_components(
+                self._ai_job_spool_dir(), allow_missing_leaf=True)
+        except ControlPlaneError:
+            logging.getLogger(__name__).warning("AI_RESULT_SPOOL_STARTUP_INVALID_DIRECTORY")
             try:
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
-                ).fetchone():
-                    ensure_ai_jobs_safety_schema_once(self.conn)
-                    self.recover_ai_job_result_spools()
-                    self.sweep_ai_job_result_spools()
-                    self._ai_spool_sweep_at = time.monotonic()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                # A broken or unavailable spool must not prevent the control
-                # plane from starting. Fail closed for stored output: callers
-                # see explicit loss instead of the short SQLite summary.
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
-                try:
-                    with self.batch():
-                        marked = self.conn.execute(
-                            "UPDATE ai_jobs SET output_state='output_lost',"
-                            "output_stage_name=NULL,output_cleanup_pending=0 "
-                            "WHERE status='done' AND (output_state='available' "
-                            "OR COALESCE(output_state,'')='')"
-                        )
-                    if marked.rowcount == 0:
-                        logging.getLogger(__name__).info(
-                            "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
-                        )
-                except sqlite3.Error:
-                    logging.getLogger(__name__).warning(
-                        "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                with self.batch():
+                    marked = self.conn.execute(
+                        "UPDATE ai_jobs SET output_state='output_lost',"
+                        "output_stage_name=NULL,output_cleanup_pending=0 "
+                        "WHERE status='done' AND (output_state='available' "
+                        "OR COALESCE(output_state,'')='')"
                     )
+                if marked.rowcount == 0:
+                    logging.getLogger(__name__).info(
+                        "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
+                    )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning(
+                    "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                )
+            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_PATH_CHECK_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self.recover_ai_job_result_spools()
+            self.sweep_ai_job_result_spools()
+            self._ai_spool_sweep_at = time.monotonic()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            # Keep committed output metadata for a later bounded recovery.
+            # Consumers still verify the exact spool and never return summary
+            # data in place of a missing/corrupt full result.
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
 
     # --- connection ownership ---------------------------------------------
     # One sqlite3 connection must never be used by two threads at once: that
@@ -6883,8 +6940,10 @@ class ControlPlane:
                 with self.batch():
                     cleared = self.conn.execute(
                         "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=? "
-                        "AND status='done' AND output_state='available'",
-                        (row["id"],),
+                        "AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
+                        (row["id"], row["output_stage_name"], row["output_size"],
+                         row["output_sha256"]),
                     )
                 if cleared.rowcount == 0:
                     logging.getLogger(__name__).info(
@@ -7018,6 +7077,9 @@ class ControlPlane:
         return {"removed": removed, "deferred": deferred}
 
     def _maybe_sweep_ai_job_result_spools(self) -> None:
+        if self._request_spool_maintenance is not None:
+            self._request_spool_maintenance.maintain(self)
+            return
         now = time.monotonic()
         if now - self._ai_spool_sweep_at < 60:
             return
@@ -7026,14 +7088,17 @@ class ControlPlane:
             if now - self._ai_spool_sweep_at < 60:
                 return
             self._ai_spool_sweep_at = now
-            try:
-                self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
-                self.sweep_ai_job_result_spools()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
+            self._run_ai_spool_periodic()
+
+    def _run_ai_spool_periodic(self) -> None:
+        try:
+            self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
+            self.sweep_ai_job_result_spools()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
+                type(exc).__name__,
+            )
 
     def ai_job_spool_status(self) -> dict:
         """Durable spool counters; no output content or paths are returned."""

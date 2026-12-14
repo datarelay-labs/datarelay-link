@@ -100,6 +100,46 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.close()
         self.tmp.cleanup()
 
+    def test_request_spool_schedule_does_not_share_db_connections(self):
+        from unittest import mock
+        from drlink_control_plane import ControlPlane
+
+        schedule = self.allocator._request_spool_maintenance
+        opened = []
+        try:
+            with mock.patch.object(ControlPlane, "_recover_ai_spool_startup", autospec=True) as startup, \
+                 mock.patch.object(ControlPlane, "_run_ai_spool_periodic", autospec=True) as periodic:
+                def open_request():
+                    plane = self.mod._open_control_plane(
+                        self.allocator.cfg, spool_maintenance=schedule)
+                    self.assertIsNotNone(plane)
+                    opened.append(plane)
+                    return plane
+                first = open_request()
+                second = open_request()
+                self.assertIsNot(first.conn, second.conn)
+                self.assertEqual(startup.call_count, 1)
+                self.assertEqual(periodic.call_count, 0)
+                second._maybe_sweep_ai_job_result_spools()
+                self.assertEqual(periodic.call_count, 0)
+                schedule._last -= schedule.INTERVAL_SECONDS + 1
+                third = open_request()
+                self.assertIsNot(second.conn, third.conn)
+                self.assertEqual(periodic.call_count, 1)
+                # A distinct DB identity forces startup recovery instead of
+                # inheriting the earlier database's maintenance receipt.
+                with tempfile.TemporaryDirectory(prefix="allocator-other-db-") as root:
+                    other = ControlPlane(root, spool_maintenance=schedule)
+                    try:
+                        self.assertEqual(startup.call_count, 2)
+                    finally:
+                        other.close()
+                open_request()
+                self.assertEqual(startup.call_count, 3)
+        finally:
+            for plane in reversed(opened):
+                plane.close()
+
     def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
         import http.client
         import threading

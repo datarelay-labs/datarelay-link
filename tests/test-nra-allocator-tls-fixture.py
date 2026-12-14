@@ -43,6 +43,8 @@ class SignedManagementFixtureTests(unittest.TestCase):
                 names = driver.managed_names(2)
                 env = {k: v for k, v in os.environ.items()
                        if not k.startswith(("DRLINK_", "FRP_"))}
+                if mode == "allocator_tls":
+                    env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
                 env["DRLINK_MCP_RUNTIME"] = "rust"
                 env["DRLINK_MCP_NATIVE_LIBRARY"] = os.environ.get(
                     "DRLINK_MCP_NATIVE_LIBRARY",
@@ -80,6 +82,15 @@ class SignedManagementFixtureTests(unittest.TestCase):
                     else:
                         self.assertTrue(ready.startswith("http://127.0.0.1:"))
                         self.assertEqual(len(list((root / "signed-ready").iterdir())), 2)
+                if mode == "allocator_tls":
+                    profile = report["allocator_profile"]
+                    self.assertEqual(profile["schema"], 1)
+                    self.assertEqual(profile["units"], "nanoseconds")
+                    self.assertGreaterEqual(profile["stages"]["signed_admission"]["calls"], 2)
+                    self.assertGreaterEqual(profile["stages"]["nonce_save"]["calls"], 2)
+                    self.assertGreaterEqual(profile["stages"]["registry_lock_wait"]["calls"], 2)
+                    self.assertEqual(profile["stages"]["spool_recovery"]["calls"], 1)
+                    self.assertEqual(profile["stages"]["spool_sweep"]["calls"], 1)
                 self.assertEqual(
                     {name: row["returncode"] for name, row in report["fixture_shutdown"].items()},
                     {"agent-group-01": 0, "agent-group-02": 0, "management": 0})

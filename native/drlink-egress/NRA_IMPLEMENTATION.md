@@ -1233,3 +1233,20 @@ Actual TLS and legacy two-Agent smoke subcases and orderly child shutdown
 PASS (sj_6e3be2662301e647258bf79717772763). No final performance claim.
 Native build run 49191550297 from 4a23082d remains applicable only if native
 source/build inputs are unchanged. Run measured campaign after assets freeze.
+
+### Owner implementation-first large batch (2026-12-14)
+
+Reopen structural implementation before one integrated test/tuning campaign.
+Keep actual fresh request-private SQLite connection/schema/integrity checks,
+separate per-Allocator recovery schedule keyed by DB identity/root/retention,
+no pooled authority, no TLS/nonce/permission changes. Start/changed DB gets
+existing bounded startup recovery; unchanged DB uses existing 60s periodic
+maintenance. Recovery CAS now includes exact stage/output metadata. A
+transient DB/I/O startup recovery failure preserves committed output metadata;
+invalid spool directory retains explicit loss behavior. Added regression
+source for scheduling/identity/connection isolation and transient failure,
+actual fixture-only bounded stage metrics (request DB open, integrity,
+nonce load/save, registry lock wait/hold, auth, deferred/resume, recovery,
+claim/completion), and durable job-state histogram before final assertion.
+No runtime tests or benchmarks in this implementation batch; syntax/diff
+checks only. Product and native build source changes must remain distinct.

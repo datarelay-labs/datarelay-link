@@ -261,10 +261,12 @@ def _install_egress_gateway(allocator):
         return allocator._install_egress_gateway
 
 
-def _open_control_plane(cfg):
+def _open_control_plane(cfg, *, spool_maintenance=None):
     if RP is None:
         return None
     try:
+        if spool_maintenance is not None:
+            return RP.open_plane(cfg, spool_maintenance=spool_maintenance)
         return RP.open_plane(cfg)
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
@@ -2249,6 +2251,7 @@ class Allocator:
     def __init__(self, config_path, *, initial_cfg=None):
         self._ai_job_planes = []
         self._ai_job_planes_lock = threading.Lock()
+        self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
@@ -4761,7 +4764,8 @@ class DeferredAllocatorClaim:
         with self._lock:
             if self._closed:
                 return None
-            plane = _open_control_plane(self.allocator.cfg)
+            plane = _open_control_plane(
+                self.allocator.cfg, spool_maintenance=self.allocator._request_spool_maintenance)
             if plane is None:
                 result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
             else:
@@ -5464,7 +5468,11 @@ def make_handler(allocator):
                         '/v1/install-grant',
                         '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
-                        plane = _open_control_plane(allocator.cfg)
+                        maintenance = (allocator._request_spool_maintenance
+                                       if path in ('/v1/ai-jobs/claim', '/v1/ai-jobs/complete')
+                                       else None)
+                        plane = (_open_control_plane(allocator.cfg, spool_maintenance=maintenance)
+                                 if maintenance is not None else _open_control_plane(allocator.cfg))
                         if plane is None:
                             self.send_json(
                                 503,
