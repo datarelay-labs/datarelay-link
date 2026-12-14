@@ -502,17 +502,19 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "set server public-hostname frp.example.com",
-      "set server bootstrap-hostname bootstrap.example.com"
+      "set server bootstrap-hostname bootstrap.example.com",
+      "set server publication-domain web.example.com"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain"
         ],
         "required": true
       },
@@ -604,17 +606,19 @@
     "roles": "server",
     "category": "Server",
     "summary": "Clear optional server hostname settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
-      "unset server bootstrap-hostname"
+      "unset server bootstrap-hostname",
+      "unset server publication-domain"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain"
         ],
         "required": true
       }

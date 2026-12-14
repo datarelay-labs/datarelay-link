@@ -1560,6 +1560,10 @@ PY
       value="$(frpctl_nav_prompt_id "Bootstrap hostname: ")" || return 1
       frpctl_dispatch set server bootstrap-hostname "$value" || true
       ;;
+    set_publication_domain)
+      value="$(frpctl_nav_prompt_id "Publication domain: ")" || return 1
+      frpctl_dispatch set server publication-domain "$value" || true
+      ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
       frpctl_dispatch system restore "$path" || true
@@ -4610,6 +4614,14 @@ frpctl_dispatch_canonical() {
     unset_server_bootstrap_hostname)
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set bootstrap-hostname --unset
+      ;;
+    set_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain "$(frpctl_json_get "$result" value)"
+      ;;
+    unset_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain --unset
       ;;
     set_service)
       frpctl_require_client || return 1

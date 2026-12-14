@@ -1751,6 +1751,7 @@ def domain_help(topic, role):
                     "  system certificate preflight",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
+                    "  set server publication-domain <FQDN>",
                 ]
             )
         if client:
@@ -2538,6 +2539,7 @@ NAVIGATION_TREE = {
         ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
         ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
         ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
+        ("server_set_publication_domain", "Publication domain", "Configure the separate web publication suffix; does not activate ingress.", "workflow", "set_publication_domain"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (
