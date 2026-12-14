@@ -76,6 +76,41 @@ class IntentFirstAuditTests(DispatchFixture):
         self.assertEqual(self.activity(),[])
         self.assertFalse(self.plane.conn.in_transaction)
 
+    def test_scoped_enqueue_does_not_wait_for_bridge_lock(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered = threading.Event()
+        # Scope + dispatch exercise the actual SQLite enqueue. The fake
+        # Agent remains the same fixture; no authorization path is changed.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def call():
+                with self.plane.request_scope():
+                    entered.set()
+                    return self.rpc_exec()
+            with self.bridge._lock:
+                future = pool.submit(call)
+                self.assertTrue(entered.wait(2))
+                payload = self._payload(future.result(timeout=4))
+                self.assertEqual(payload["result"],"ALLOW")
+        self.assertEqual([r["result"] for r in self.activity()],["DISPATCHING","ALLOW"])
+        self.assertEqual(len(self.jobs()),1)
+
+    def test_retired_request_scope_cannot_enqueue(self):
+        # Reproduce the generation change between authorization and enqueue
+        # without modifying the live or installed DB.
+        original = self.bridge._dispatch_endpoint
+        def invalidate(**kwargs):
+            self.plane._invalidate_worker_pool()
+            return original(**kwargs)
+        with self.plane.request_scope():
+            with mock.patch.object(self.bridge,"_dispatch_endpoint",side_effect=invalidate):
+                status,body = self.rpc_exec()
+        self.assertEqual(status,200)
+        self.assertTrue(body["result"]["isError"])
+        self.assertIn("Control DB changed during request",body["result"]["content"][0]["text"])
+        self.assertEqual(self.jobs(),[])
+        self.assertEqual([r["result"] for r in self.activity()],["DISPATCHING"])
+
     def test_intent_row_precedes_enqueue_and_shares_the_correlation_id(self):
         seen_at_enqueue = []
         original = ControlPlane.enqueue_ai_job

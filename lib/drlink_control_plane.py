@@ -806,6 +806,23 @@ class ControlPlane:
             if releaser is not None:
                 releaser()
 
+    def owns_live_request_connection(self) -> bool:
+        """True only for this thread's current private worker connection.
+
+        Shared/injected connections still need the caller's serialization.
+        A retired generation must not enqueue an operation authorized on an
+        older database. Do not silently reopen and reuse that authorization.
+        """
+        tls = self._tls
+        if getattr(tls, "conn", None) is None:
+            return False
+        with self._worker_pool_lock:
+            if (tls.generation != self._worker_generation
+                    or self._db_ident is None
+                    or self._db_file_ident() != self._db_ident):
+                raise ControlPlaneError("Control DB changed during request")
+        return True
+
     def _db_file_ident(self):
         try:
             st = os.stat(self.db_file)

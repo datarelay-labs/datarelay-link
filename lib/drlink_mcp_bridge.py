@@ -1791,7 +1791,14 @@ class MCPBridge:
                            patterns, timeout, correlation_id, authz_valid_until=None,
                            authz_context=None):
         """Dispatch through the client AI agent job path; return ``(job_id, payload)``."""
-        with self._lock:
+        # Each production adapter request owns a separate SQLite connection.
+        # SQLite serializes its durable writes without coupling them to the
+        # Bridge authentication/restore mutex. Keep the shared-connection
+        # guard for unscoped and injected callers. Reject a retired scope
+        # rather than enqueue with its earlier authorization.
+        guard = (contextlib.nullcontext() if self.plane.owns_live_request_connection()
+                 else self._lock)
+        with guard:
             job_id = self.plane.enqueue_ai_job(
                 principal_id=principal["id"],
                 endpoint_object_id=endpoint_object_id,
