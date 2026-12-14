@@ -81,6 +81,42 @@ class AiAccessReferenceIntegrity(unittest.TestCase):
             rc = cli.dispatch(list(args), root=self.tmp, plane=self.plane)
         return rc, out.getvalue(), err.getvalue()
 
+    def test_batched_capture_preserves_versions_deduplication_and_missing_rejection(self):
+        from unittest import mock
+        import drlink_references as refs
+        _seed_whitelist_rule(self.plane)
+        c = self.plane.conn
+        keys = [
+            ("access_policy","ai"),
+            ("ai_identity",self.plane.get_principal("bot")["id"]),
+            ("network_object",self.plane.get_object("ubuntu-prod")["id"]),
+            ("permission_object",v24.get_permission_object(self.plane,"exec-only")["id"]),
+            ("permission_group",v24.get_permission_group(self.plane,"ops")["id"]),
+        ]
+        expected = []
+        for kind,key in keys:
+            table,col = refs._TABLES[kind]
+            version = c.execute("SELECT row_version FROM %s WHERE %s=?" % (table,col),(key,)).fetchone()[0]
+            expected.append({"kind":kind,"id":key,"row_version":version})
+        expected.sort(key=lambda x:(x["kind"],x["id"]))
+        seen = []
+        c.set_trace_callback(seen.append)
+        try:
+            self.assertEqual(refs.capture_references(c, keys+keys), expected)
+            self.assertEqual(len(seen),1)
+            seen.clear()
+            with mock.patch.object(refs,"_CAPTURE_CHUNK",2):
+                self.assertEqual(refs.capture_references(c, keys+keys), expected)
+                self.assertEqual(len(seen),3)
+        finally:
+            c.set_trace_callback(None)
+        for extra in (("unknown-kind","x"),("ai_identity",""),("ai_identity","missing-fixture")):
+            with self.assertRaises(refs.StaleReference):
+                refs.capture_references(c, keys+[extra])
+        c.execute("UPDATE ai_principals SET row_version=0 WHERE id=?", (keys[1][1],))
+        with self.assertRaises(refs.StaleReference):
+            refs.capture_references(c,keys)
+
     def test_shared_reference_inventory_reports_typed_ai_dependencies(self):
         _seed_whitelist_rule(self.plane)
         principal = self.plane.get_principal("bot")

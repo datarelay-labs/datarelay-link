@@ -5574,6 +5574,27 @@ def _rule_expiry_in_effect(row) -> bool:
     return drlink_rule_expiry.rule_in_effect(row)
 
 
+def _wanted_ai_permissions(plane_db, permission) -> set:
+    """Resolve a literal or named permission from one current DB statement.
+
+    A named selector never falls through to a literal when its group is
+    empty or ambiguous. No result or policy state is cached between calls.
+    """
+    rows = plane_db.conn.execute(
+        "SELECT 'permission_object' AS permission_ref_kind,id AS permission_ref_id "
+        "FROM permission_objects WHERE name=? COLLATE NOCASE "
+        "UNION ALL SELECT 'permission_group',id "
+        "FROM permission_groups WHERE name=? COLLATE NOCASE",
+        (permission, permission),
+    ).fetchall()
+    if not rows:
+        return {permission}
+    if len(rows) != 1:
+        raise ControlPlaneError(_ambiguous_public_name_error(
+            str(permission or "").strip(), "Permission Object", "Permission Group"))
+    return _ai_rule_permissions(plane_db, rows[0])
+
+
 def evaluate_ai_access_v24(
     plane_db,
     *,
@@ -5616,7 +5637,7 @@ def evaluate_ai_access_v24(
         if _include_reference_versions:
             result["policy_row_version"] = int(policy_row["row_version"]) if policy_row else 1
         return result
-    wanted_perms = expand_permissions(plane_db, permission) if get_permission_object(plane_db, permission) or get_permission_group(plane_db, permission) else {permission}
+    wanted_perms = _wanted_ai_permissions(plane_db, permission)
     matched = []
     # Every call evaluates the current rules. Only reads made for this one
     # evaluation are shared between its rules; nothing is kept for later calls.
