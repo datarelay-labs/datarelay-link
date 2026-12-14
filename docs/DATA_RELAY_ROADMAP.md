@@ -778,6 +778,8 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
 
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
 
+**Integrated compatibility fixes (PR #352):** Python and Windows Agent Bundle explicit hostname clear, exact rollback, import/export and offline synchronization, including authenticated Server Catalog projection. Native Windows acceptance remains open. Future HSI publication design remains in its independent PR.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

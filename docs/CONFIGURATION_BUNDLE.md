@@ -402,6 +402,8 @@ Fixed TCP defines the destination TCP port in the Service Object. The public end
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
 
+The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. Native Windows acceptance remains unqualified.
+
 ## 12. Agent operation while the Server is unavailable
 
 Temporary Agent-to-Server disconnection does not automatically invalidate a locally valid Remote Service change when required synchronized metadata is available.
