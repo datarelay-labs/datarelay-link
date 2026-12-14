@@ -817,6 +817,21 @@ def integrity_check(conn: sqlite3.Connection) -> None:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
 
 
+@contextmanager
+def _connection_setup(conn):
+    """Transfer connection ownership only after every setup check succeeds."""
+    try:
+        yield conn
+    except BaseException as failure:
+        try:
+            conn.close()
+        except sqlite3.Error as close_error:
+            # Preserve the original setup failure; make cleanup uncertainty
+            # visible without disclosing database contents or replacing it.
+            failure.add_note("SQLite connection close failed: " + type(close_error).__name__)
+        raise
+
+
 def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     target = Path(path) if path else db_path(root)
     if create:
@@ -828,16 +843,15 @@ def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: 
         uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0,
         check_same_thread=False, factory=MarkableConnection
     )
-    conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
-    try:
-        found = current_schema_version(conn) if target.exists() else 0
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        _apply_pragmas(conn)
+        try:
+            found = current_schema_version(conn) if target.exists() else 0
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
     return conn
 
 
@@ -863,25 +877,23 @@ def connect_read_only(
         timeout=READ_BUSY_TIMEOUT_MS / 1000.0,
         check_same_thread=False,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA query_only = ON")
-    conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
-    try:
-        found = current_schema_version(conn)
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
-    if found < SCHEMA_VERSION:
-        conn.close()
-        raise ControlPlaneError(
-            "Control DB schema %s requires migration before read-only access "
-            "(current schema %s)." % (found, SCHEMA_VERSION)
-        )
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
+        try:
+            found = current_schema_version(conn)
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
+        if found < SCHEMA_VERSION:
+            raise ControlPlaneError(
+                "Control DB schema %s requires migration before read-only access "
+                "(current schema %s)." % (found, SCHEMA_VERSION)
+            )
     return conn
 
 
@@ -1404,17 +1416,19 @@ def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> s
         check_same_thread=False,
         factory=MarkableConnection,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA synchronous = FULL")
-    conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
     return conn
 
 
 def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     conn = connect(root=root, create=create)
-    initialize(conn)
+    with _connection_setup(conn):
+        initialize(conn)
     return conn
 
 
