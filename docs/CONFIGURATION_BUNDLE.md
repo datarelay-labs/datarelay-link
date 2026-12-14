@@ -379,7 +379,9 @@ An optional `publicHostname` is a canonical fully qualified DNS name. It must
 be unique among active Server Remote Services; DNS and the backend TLS
 certificate are operator-managed. The Server allocated port remains in use.
 Omitting the field preserves an existing assignment; set it to `null` to clear
-it.
+it (an empty string is the legacy equivalent). Ordinary merge omission remains
+a no-op. Exact Agent revision rollback materializes an unset alias from a
+canonical historical snapshot as an explicit clear.
 
 Supported:
 
@@ -402,7 +404,23 @@ An existing Remote Service cannot be edited in-place between normal TCP and Fixe
 
 ### Planned HSI-5..9 Bundle reconciliation
 
-Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. Exact field spellings/absence semantics must be pinned in parser and schema before implementation, with malformed, contradictory, offline, old-client and restore regressions.
+Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. The following is the planned exact field mapping; it is not accepted by the current parser except existing `publicHostname`. Implement it in the shared parser/schema and managed request path, with malformed, contradictory, offline, old-client and restore regressions.
+
+| Resource | CLI field | Bundle field | Value contract |
+|---|---|---|---|
+| Service Object | application | application | tcp/http/https; ordinary TCP only; omitted legacy metadata remains unspecified |
+| Remote Service | application | application | tcp/http/https; explicit override, persisted effective intent |
+| Remote Service | publication | publication | fqdn/port |
+| Remote Service | hostname | hostnameIntent, publicHostname | auto/explicit/none plus assigned canonical FQDN; existing publicHostname-only form remains legacy alias edit |
+| Remote Service | public-scheme | publicScheme | http/https, for FQDN web publications |
+| Remote Service | tls | tlsMode | server/passthrough; no TLS mode for HTTP or legacy port-only semantics |
+| Remote Service | origin-host | originHost | optional validated origin HTTP Host |
+| Remote Service | origin-tls-name | originTlsName | optional verified origin TLS DNS name |
+| Remote Service | origin-trust | originTrustRef | optional Server-owned trust reference, not certificate/key bytes |
+
+Omitted fields preserve existing state on a merge; new services resolve defaults only after explicit or verified application intent. `hostnameIntent: auto` without a hostname requests allocation; with an assigned hostname in canonical export/restore, retain that exact reservation or fail on conflict. An explicit hostname must be a canonical FQDN; `hostnameIntent: none` or existing `publicHostname: null` clears the alias only where valid (not an active FQDN-only publication). Optional origin overrides clear with explicit null (CLI none). An explicit mode/scheme transition must materialize compatible dependent fields in a single reviewed Change Plan; never silently retain contradictory fields or expose a fallback endpoint. Reject unknown fields, conflicting intent, invalid enum/types, references to unapproved trust, and unsupported Agent schema before committing.
+
+Current source baseline: Linux/macOS Python Bundle supports `publicHostname`; the Windows Agent Bundle parser/export currently does not include this field. This is a pre-existing parity gap, not covered by a green Windows CI run. Include hostname clear, exact rollback, export/import, managed request/Agent compatibility and no silent loss in HSI-8. No Windows feature-completion claim from the Python fix.
 
 ## 12. Agent operation while the Server is unavailable
 

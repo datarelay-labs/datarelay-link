@@ -512,6 +512,25 @@ class HsiServiceHostnames(unittest.TestCase):
         preserved = prepare_v24_plan(self.plane, omitted, role="agent")
         self.assertEqual([change["op"] for change in preserved.changes], ["NO_CHANGE"])
 
+        # Explicit clear is distinct from an omitted field; the documented
+        # YAML null and legacy empty string must produce the same Change Plan.
+        clear = bundle.replace("publicHostname: new.example.com", "publicHostname: null")
+        empty = bundle.replace("publicHostname: new.example.com", 'publicHostname: ""')
+        revision = self.plane.current_revision()
+        for document in (clear, empty):
+            with self.subTest(document=document):
+                planned = prepare_v24_plan(self.plane, document, role="agent")
+                self.assertEqual([change["op"] for change in planned.changes], ["SET"])
+                self.assertIn("publicHostname", planned.changes[0]["item"])
+                self.assertFalse(planned.changes[0]["item"]["publicHostname"])
+                self.assertEqual(self.plane.current_revision(), revision)
+        for value in ("true", "123", "[]", "{}"):
+            with self.subTest(invalid=value):
+                malformed = bundle.replace("publicHostname: new.example.com", "publicHostname: " + value)
+                with self.assertRaisesRegex(BundleError, "public hostname"):
+                    prepare_v24_plan(self.plane, malformed, role="agent")
+                self.assertEqual(self.plane.current_revision(), revision)
+
     def test_agent_rollback_restores_hostname_and_removes_later_service(self):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.unlink()
@@ -558,6 +577,38 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchall()
         self.assertEqual([(row["name"], row["public_hostname"]) for row in rows],
                          [("portal", "localhost")])
+
+        # Real apply, not merely parser acceptance: null clears the alias,
+        # and repeating that input is idempotent.
+        clear = """configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      destination: this-host
+      service: https
+      enabled: true
+      publicHostname: null
+"""
+        apply_v24_plan(self.plane, prepare_v24_plan(self.plane, clear, role="agent"), confirm=True)
+        row = self.plane.conn.execute(
+            "SELECT public_hostname FROM agent_remote_services WHERE name='portal'"
+        ).fetchone()
+        self.assertFalse(row["public_hostname"])
+        self.assertTrue(prepare_v24_plan(self.plane, clear, role="agent").no_change)
+        # Historical canonical export omitted an unset hostname. Rollback
+        # must materialize that absence as a clear, not a merge omission.
+        unset_snapshot = export_configuration_v24(self.plane)
+        self.assertNotIn("publicHostname", unset_snapshot)
+        named = clear.replace("publicHostname: null", "publicHostname: new.example.com")
+        apply_v24_plan(self.plane, prepare_v24_plan(self.plane, named, role="agent"), confirm=True)
+        restore = build_v24_rollback_bundle(self.plane, unset_snapshot)
+        plan = prepare_v24_plan(self.plane, restore, role="agent", allow_legacy_hostname_restore=True)
+        self.assertEqual([c["op"] for c in plan.changes], ["SET"])
+        apply_v24_plan(self.plane, plan, confirm=True)
+        row = self.plane.conn.execute(
+            "SELECT public_hostname FROM agent_remote_services WHERE name='portal'"
+        ).fetchone()
+        self.assertFalse(row["public_hostname"])
 
 
 if __name__ == "__main__":
