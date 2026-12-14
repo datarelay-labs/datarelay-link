@@ -365,6 +365,43 @@ def free_process_watch(process) -> None:
         del process._drlink_mcp_leader_exited
 
 
+class NativeFileOps:
+    """Current-account descriptor I/O; only caller-authorized operands."""
+    MAX_BYTES = 1024 * 1024
+
+    def __init__(self, library):
+        self._op = library.drlink_file_op_v1
+        self._op.argtypes = [ctypes.c_uint8, ctypes.c_char_p, ctypes.c_size_t,
+                             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p,
+                             ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+                             ctypes.POINTER(ctypes.c_uint8)]
+        self._op.restype = ctypes.c_int
+
+    def operate(self, op, path, data=b""):
+        encoded = os.fsencode(path)
+        if len(encoded)>4096 or len(data)>self.MAX_BYTES:
+            return -3,b"",False
+        cap = self.MAX_BYTES if op==1 else 0
+        out = ctypes.create_string_buffer(cap)
+        size = ctypes.c_size_t()
+        truncated = ctypes.c_uint8()
+        code = self._op(op, encoded,len(encoded),data,len(data),out,cap,
+                        ctypes.byref(size),ctypes.byref(truncated))
+        if size.value>cap or truncated.value>1:
+            raise OSError("invalid native file receipt")
+        return code,out[:size.value] if size.value else b"",bool(truncated.value)
+
+
+def open_native_file_ops():
+    if _native_process_drain() is None:
+        return None
+    if not hasattr(_PROCESS_LIBRARY, "drlink_file_op_v1"):
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            raise RuntimeError("Rust file operations unavailable")
+        return None
+    return NativeFileOps(_PROCESS_LIBRARY)
+
+
 class NativeFramedStream:
     """Transfer one decrypted framing unit; the caller owns the parser/TLS."""
     _Read = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)

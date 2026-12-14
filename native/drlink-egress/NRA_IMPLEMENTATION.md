@@ -1065,3 +1065,63 @@ Prior native accept/queue/pool evidence remains valid for earlier
 checkpoint, no redundant full regression/performance.
 Continue NRA-4A and NRA-3A, structural/conditional dispositions, then
 one integrated native asset and development package freeze.
+
+
+### NRA-4A source integration: shared native file operations and selected-account child
+
+The shared `drlink-mcp-runtime/src/file_ops.rs` handles exact bounded
+read/write/delete (including upload/download aliases) under the current
+OS account. Agent `execute_local` selects its library ABI before
+operation. Python retains canonical path and pattern authorization,
+content/base64 decoding, response shape and typed LocalFileNotFound;
+native receives only the already-authorized literal operand. The
+native descriptor walk rejects traversal and symlink components,
+uses nonblocking no-follow read and opened descriptor regular/single
+link checks, enforces the existing 1MiB byte cap, preserves read
+truncation and missing/error distinctions. Write creates missing
+in-scope directories, requires verified parent, exclusive 0600 temp,
+sync, exact inode/link recheck and relative replacement, removes only
+its own unchanged temp. Delete preserves existing regular-file unlink
+semantics, including not exposing bytes via hard links. Descriptor
+identity rechecks narrow pathname races; no claim of stronger
+filesystem sandbox or immunity to all concurrent namespace mutations.
+
+Server-self Full Control selects an existing locally configured
+account/roots and authoritative rule before native execution, retains
+the 2MiB request limit, sanitized environment, existing Popen uid/gid
+and supplementary group selection, private pipes, own process group,
+35s timeout and bounded native capture/cleanup. The existing managed
+Rust MCP executable accepts a private single `--file-worker-v1`
+mode before Tokio/listener startup (DRF1 bounded binary request/receipt,
+no policy, new port, shell or privilege transition). Its shared file
+operation source is included in both runtime and MCP build provenance.
+Installed selection validates trusted regular executable and managed
+directory modes plus matching package record/source inventory/hash,
+caches identity-bound verification; old native ABI selects explicit
+compatibility before execution, never reruns a native failure. Source
+fixture uses existing test-only binary selector. Process query uses
+existing ps columns under the same selected account, 5s timeout and
+first 200 lines directly; no intermediary Python interpreter. Agent
+process query already calls ps directly. Preserve the distinct
+restricted Server-local Executor's protected-segment/owner/mode and
+Git/test allowlist child; do not substitute Full Control semantics.
+Rule-prefix aliases whose resolution may depend on the selected OS
+account retain the existing Python policy child before dispatch.
+Ambiguously encoded write operands are conservatively denied. This
+hybrid source integration is the admitted Full Control/Agent scope,
+not a port of every legacy executor or Windows native runtime.
+
+Rust1.75 runtime and MCP source builds PASS. Agent safety11/11 and
+native descriptor/byte/missing/temp tests2/2, full-control worker and
+actual Bridge policy tests4/4, shared source provenance2/2, structure
+lint PASS sj_6e33c9474325bc7396fc3fb23d91a42e (19 distinct tests).
+Final affected error taxonomy/byte copy and child selection rerun5/5
+PASS sj_0d6cbd5be903f18e8f8993b551fdbb27. Existing root-side isolated
+fixture selects actual non-root aella uid/gid, newly written file has
+correct owner/group, root-only 0600 fixture denied and cleanup PASS
+sj_18a5887393fed746d093c0f625d257c3. Initial debug executable was
+0775 and correctly denied; fixture installed a separate 0755 copy,
+no weakened artifact checks. No source or test execution on customer
+files. Actual native macOS/ARM/installed permission compatibility and
+full positive/negative qualification remain NRA-6. No package
+regeneration, benchmark, deployment or new account/permission change.

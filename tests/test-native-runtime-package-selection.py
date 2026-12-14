@@ -411,6 +411,19 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
             extra.unlink()
             self.assertEqual(verifier.main(),0)
 
+    def test_mcp_provenance_rejects_shared_file_worker_source_drift(self):
+        verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
+        shared=fixture/"native/drlink-mcp-runtime/src/file_ops.rs"
+        self.assertIn(str(shared.relative_to(fixture)),verifier.SOURCE_TREE)
+        with mock.patch.object(verifier,"ROOT",fixture), \
+                mock.patch.object(verifier,"git",return_value=subprocess.CompletedProcess([],0,"","")), \
+                mock.patch.object(sys,"argv",["verify-native-mcp-server-assets.py","--target",target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verifier.main(),0)
+            shared.write_text("changed shared implementation")
+            with self.assertRaisesRegex(SystemExit,"source checksums"):
+                verifier.main()
+
     def test_mcp_provenance_rejects_symlink_and_failed_git_status(self):
         verifier, fixture, target, record, data, binary = self._fresh_mcp_fixture()
         with mock.patch.object(verifier, "ROOT", fixture), \

@@ -16,6 +16,8 @@ import hashlib
 import json
 import logging
 import os
+import platform
+import stat
 from pathlib import Path
 import pwd
 import secrets
@@ -33,10 +35,11 @@ from typing import Any
 LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
-from drlink_ai_agent import LocalFileNotFound, execute_local
+from drlink_ai_agent import (LocalFileNotFound, execute_local, prepare_native_file_path,
+                             decode_file_content, native_file_result)
 
 _LOG = logging.getLogger(__name__)
-from drlink_control_plane import path_allowed
+from drlink_control_plane import path_allowed, ControlPlaneError
 from drlink_mcp_runtime import (
     capture_process,
     drain_process,
@@ -46,6 +49,7 @@ from drlink_mcp_runtime import (
     native_output_new,
     native_output_page,
     native_process_io_available,
+    open_native_file_ops,
 )
 
 WINDOW = 1024 * 1024
@@ -742,6 +746,124 @@ class FullControlRuntime:
             job.done.wait(3)
 
 
+_FILE_WORKER_VERIFIED = None
+_FILE_WORKER_VERIFY_LOCK = threading.Lock()
+
+
+def _trusted_worker_stat(path):
+    # Only the existing service/operator-owned native binary can be executed
+    # under a configured account. No request-supplied executable path.
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111
+            or st.st_mode & 0o022 or st.st_uid not in (0, os.geteuid())):
+        raise FullControlDenied("Unsafe Native file worker artifact")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _native_file_worker():
+    global _FILE_WORKER_VERIFIED
+    # The installed Linux Server binary is already a managed asset. Select
+    # new worker mode only when the matching companion ABI is present.
+    if not sys.platform.startswith("linux") or open_native_file_ops() is None:
+        return None
+    machine = platform.machine().lower()
+    target = {"x86_64":"x86_64-unknown-linux-gnu","amd64":"x86_64-unknown-linux-gnu",
+              "aarch64":"aarch64-unknown-linux-gnu","arm64":"aarch64-unknown-linux-gnu"}.get(machine)
+    if target is None:
+        raise FullControlDenied("Unsupported Native file worker target")
+    # Existing source-test binary selector, usable only in a test root.
+    # Installed production selection has no external path override.
+    explicit = os.environ.get("DRLINK_MCP_SERVER_BINARY") if os.environ.get("DRLINK_TEST_ROOT") else None
+    binary = Path(explicit) if explicit else LIBRARY/"native"/target/"drlink-mcp-server"
+    if not binary.is_absolute():
+        raise FullControlDenied("Native file worker path must be absolute")
+    try:
+        fingerprint = _trusted_worker_stat(binary)
+        if explicit:
+            return binary
+        for directory in (binary.parent, binary.parent.parent, LIBRARY):
+            directory_stat = directory.lstat()
+            if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_mode & 0o022
+                    or directory_stat.st_uid not in (0,os.geteuid())):
+                raise FullControlDenied("Unsafe Native file worker directory")
+        record = binary.with_name("mcp-server-build.json")
+        record_stat = record.lstat()
+        if (not stat.S_ISREG(record_stat.st_mode) or record_stat.st_mode & 0o022
+                or record_stat.st_uid not in (0,os.geteuid())):
+            raise FullControlDenied("Unsafe Native file worker provenance")
+        cache_key = (str(binary), fingerprint, record_stat.st_ino,
+                     record_stat.st_mtime_ns, record_stat.st_ctime_ns)
+        with _FILE_WORKER_VERIFY_LOCK:
+            if _FILE_WORKER_VERIFIED != cache_key:
+                metadata = json.loads(record.read_text(encoding="utf-8"))
+                sources = metadata.get("sources",{})
+                required = ("native/drlink-mcp-server/src/file_worker.rs",
+                            "native/drlink-mcp-runtime/src/file_ops.rs")
+                if (metadata.get("target") != target or not all(sources.get(p) for p in required)
+                        or hashlib.sha256(binary.read_bytes()).hexdigest() != metadata.get("binary")
+                        or _trusted_worker_stat(binary) != fingerprint):
+                    raise FullControlDenied("Native file worker provenance mismatch")
+                _FILE_WORKER_VERIFIED = cache_key
+        return binary
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise FullControlDenied("Native file worker unavailable or unverified") from exc
+
+
+def _capture_file_worker(argv, account, encoded, timeout=35):
+    proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
+                            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                            start_new_session=True,close_fds=True,**account.launch_options())
+    native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
+                             stdout_limit=2*WINDOW,stderr_limit=0)
+    if native is not None:
+        if native["timed_out"]:
+            raise FullControlDenied("Native file operation timed out")
+        raw = native["stdout"]
+        truncated = native["stdout_truncated"]
+    else:
+        try:
+            raw,_ = proc.communicate(encoded,timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid,signal.SIGKILL)
+            proc.communicate()
+            raise FullControlDenied("Native file operation timed out") from None
+        truncated = len(raw)>2*WINDOW
+    if proc.returncode:
+        raise FullControlDenied("Native file worker failed")
+    return raw,truncated
+
+
+def _execute_native_file_action(binary, action, arguments, patterns, account):
+    try:
+        if action == "list_processes":
+            # Same ps columns/locale and five-second timeout; no Python
+            # interpreter child merely to launch ps and slice the first 200 lines.
+            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",5)
+            lines = raw.decode("utf-8").splitlines()[:200]
+            if truncated and len(lines)<200:
+                raise FullControlDenied("Native process list response too large")
+            return {"lines":lines,"count":len(lines)}
+        target = prepare_native_file_path(action,arguments.get("path") or "",patterns)
+        allowed_path(str(target),patterns,account)
+        content = decode_file_content(arguments) if action in ("write_file","upload_file") else b""
+        path = os.fsencode(target)
+        if not path or len(path)>4096 or len(content)>WINDOW:
+            raise FullControlDenied("Native file request too large")
+        op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
+        frame = b"DRF1"+struct.pack("!BII",op,len(path),len(content))+path+content
+        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame)
+        if overflow or len(raw)<9 or raw[:4]!=b"DRF1" or raw[8]>1 or len(raw)>9+WINDOW:
+            raise FullControlDenied("Invalid Native worker response")
+        code = struct.unpack("!i",raw[4:8])[0]
+        if (code or op!=1) and (raw[8] or len(raw)!=9):
+            raise FullControlDenied("Invalid Native worker response")
+        return native_file_result(action,target,content,code,raw[9:],bool(raw[8]))
+    except LocalFileNotFound:
+        raise FullControlFileNotFound("File does not exist") from None
+    except (ControlPlaneError, OSError, ValueError) as exc:
+        raise FullControlDenied("Native file operation denied by account or path policy") from exc
+
+
 def execute_file_action(action: str, arguments: dict, patterns: list[str],
                         *, account_name: str | None = None) -> dict:
     """Reuse the Agent operation implementation in the selected OS-account child."""
@@ -758,6 +880,17 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
     encoded = json.dumps(request).encode("utf-8")
     if len(encoded) > 2 * WINDOW:
         raise FullControlDenied("Native file request too large")
+    # Preserve the old child-side policy evaluation for rule aliases whose
+    # realpath may differ by OS account. Canonical rules can safely use the
+    # one parent decision + the child's descriptor/no-follow checks.
+    canonical_rules = all(
+        os.path.realpath(prefix) == os.path.abspath(prefix)
+        for prefix in (str(rule or "").removesuffix("/**").rstrip("/") or "/"
+                       for rule in patterns)
+    )
+    binary = _native_file_worker() if action=="list_processes" or canonical_rules else None
+    if binary is not None:
+        return _execute_native_file_action(binary,action,arguments,patterns,account)
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,

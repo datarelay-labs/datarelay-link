@@ -6,8 +6,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
 SOURCES = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock",
-           "native/drlink-mcp-server/src/main.rs", "native/drlink-mcp-server/src/control_transport.rs")
-SOURCE_TREE = (*SOURCES[:2], "native/drlink-mcp-server/src")
+           "native/drlink-mcp-server/src/main.rs", "native/drlink-mcp-server/src/control_transport.rs",
+           "native/drlink-mcp-server/src/file_worker.rs", "native/drlink-mcp-runtime/src/file_ops.rs")
+SOURCE_TREE = (*SOURCES[:2], "native/drlink-mcp-server/src", "native/drlink-mcp-runtime/src/file_ops.rs")
 def digest(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
 def git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -73,7 +74,7 @@ def main() -> int:
         verify_linux_build(record, target, source_head)
         if record.get("cargo_lock") != digest(ROOT / SOURCES[1]):
             raise SystemExit(f"ERROR: Rust MCP server build inputs changed: {target}")
-        expected_sources = set(SOURCES[:2]) | {
+        expected_sources = set(SOURCES) | {
             path.relative_to(ROOT).as_posix()
             for path in (ROOT / "native/drlink-mcp-server/src").rglob("*.rs")
         }

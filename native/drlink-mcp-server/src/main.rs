@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 mod control_transport;
+#[path = "../../drlink-mcp-runtime/src/file_ops.rs"]
+mod file_ops;
+mod file_worker;
 use control_transport::ControlTransport;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -1371,8 +1374,20 @@ fn remove_owned_control_socket(socket: &PathBuf, identity: Option<(u64, u64)>) {
     }
 }
 
+fn main() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len()==1 && args[0]=="--file-worker-v1" {
+        std::process::exit(file_worker::run());
+    }
+    if !args.is_empty() {
+        eprintln!("unsupported native MCP server arguments");
+        std::process::exit(2);
+    }
+    run_server();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_server() {
     let listen = env::var("DRLINK_MCP_LISTEN").unwrap_or_else(|_| "127.0.0.1".into());
     let port = env::var("DRLINK_MCP_PORT")
         .ok()

@@ -192,6 +192,25 @@ class FullControlRuntimeTests(unittest.TestCase):
         with self.assertRaises(full.FullControlDenied):
             full.execute_file_action("read_file", {"path": "/etc/passwd"}, self.patterns)
 
+    def test_native_file_worker_and_process_read_skip_python_interpreter(self):
+        binary=full._native_file_worker()
+        if binary is None:
+            self.skipTest("native file worker unavailable")
+        target=self.root/"native-file"
+        with patch.object(full.subprocess,"Popen",wraps=subprocess.Popen) as launch:
+            full.execute_file_action("write_file",{"path":str(target),"content":"abc"},self.patterns)
+            result=full.execute_file_action("download_file",{"path":str(target)},self.patterns)
+            self.assertEqual(base64.b64decode(result["content_b64"]),b"abc")
+            self.assertEqual(target.stat().st_uid,self.account.pw_uid)
+            full.execute_file_action("delete_file",{"path":str(target)},self.patterns)
+            with self.assertRaises(full.FullControlFileNotFound):
+                full.execute_file_action("read_file",{"path":str(target)},self.patterns)
+            ps=full.execute_file_action("list_processes",{},self.patterns)
+            self.assertGreater(ps["count"],0)
+            self.assertLessEqual(ps["count"],200)
+        self.assertEqual([c.args[0] for c in launch.call_args_list],
+                         [[str(binary),"--file-worker-v1"]]*4+[["ps","-eo","pid,user,comm"]])
+
     def test_completed_history_does_not_block_subsequent_commands(self):
         with patch.object(full, "MAX_JOBS", 2):
             first = self.completed(self.run_command([sys.executable, "-c", "print('one')"]))

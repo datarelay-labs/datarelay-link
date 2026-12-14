@@ -4,6 +4,8 @@
 //! audit and the dispatch itself. This library only tracks an in-process cap.
 mod deadline_queue;
 mod framed_stream;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file_ops;
 #[cfg(target_os = "linux")]
 mod listener_accept;
 
