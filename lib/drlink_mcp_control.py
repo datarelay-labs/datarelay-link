@@ -8,6 +8,7 @@ the existing MCPBridge/ControlPlane instance.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import socket
@@ -22,8 +23,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import drlink_mcp_bridge as bridge_module  # noqa: E402
 from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import ai_job_spool_retention_seconds  # noqa: E402
 
 MAX_FRAME = 2 * 1024 * 1024
+# Mirrors the sum of the Rust transport lane capacities. No unbounded queue.
+CONTROL_WORKERS = 160
+FRAME_TIMEOUT = 5.0
 
 
 class ControlError(Exception):
@@ -65,6 +70,9 @@ def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
 
 def _dispatch(bridge, request: dict) -> dict:
     op = request.get("op")
+    if op == "runtime_metrics":
+        from drlink_mcp_runtime import runtime_metrics_snapshot
+        return {"ok": True, "runtime_metrics": runtime_metrics_snapshot()}
     if op == "health":
         status = bridge.plane.status()
         return {"ok": True, "status": status}
@@ -191,7 +199,9 @@ def _dispatch(bridge, request: dict) -> dict:
         try:
             result = body.get("result") or {}
             with bridge._lock:
-                bridge._job_results[str(body.get("id") or "")] = result
+                # The durable job/spool transition validates the current owner,
+                # claim and attempt before making output available. The waiter
+                # consumes only the verified spool, never an unverified cache.
                 bridge.plane.complete_ai_job(
                     str(body.get("id") or ""), client_id, result,
                     claim_token=body.get("claim_token"), attempt_id=body.get("attempt_id"),
@@ -215,7 +225,60 @@ def _dispatch(bridge, request: dict) -> dict:
     return invoke_tool(bridge, principal, name, arguments)
 
 
+class BoundedControlServer(socketserver.UnixStreamServer):
+    """Reusable bounded workers behind the native admission lanes.
+
+    The socket is private; the Rust server retains one transport permit
+    until each authority exchange finishes, even if the HTTP waiter drops.
+    No queued request is retried. A saturated private listener closes the
+    unadmitted connection; the public transport reports unavailable.
+    """
+    allow_reuse_address = False
+    request_queue_size = 128
+
+    def __init__(self, address, handler):
+        self._slots = threading.BoundedSemaphore(CONTROL_WORKERS)
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=CONTROL_WORKERS, thread_name_prefix="mcp-control")
+        try:
+            super().__init__(address, handler)
+        except BaseException:
+            self._pool.shutdown(wait=True)
+            raise
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self._process_request, request, client_address)
+        except BaseException:
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def _process_request(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._slots.release()
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=True)
+
+
 def serve_control_socket(path: str, root: str | None = None) -> None:
+    # The Rust listener starts only after this authority creates its private
+    # socket. Reject invalid retention before DB recovery or socket creation.
+    ai_job_spool_retention_seconds()
     socket_path = Path(path)
     if not socket_path.is_absolute():
         raise SystemExit("control socket path must be absolute")
@@ -235,10 +298,14 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
             try:
                 if _peer_uid(self.request) != os.geteuid():
                     return
+                self.request.settimeout(FRAME_TIMEOUT)
                 raw = self.rfile.readline(MAX_FRAME + 1)
                 if len(raw) > MAX_FRAME or not raw.endswith(b"\n"):
                     return
                 request = json.loads(raw.decode("utf-8"))
+                # Authoritative execution retains its own timeout. Ingress
+                # and response transport deadlines do not cancel durable jobs.
+                self.request.settimeout(None)
                 if not isinstance(request, dict):
                     response = {"ok": False, "kind": "invalid_request"}
                 else:
@@ -250,17 +317,13 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
                             response = _dispatch(bridge, request)
                 encoded = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
                 if len(encoded) <= MAX_FRAME:
+                    self.request.settimeout(FRAME_TIMEOUT)
                     self.wfile.write(encoded)
             except Exception:
                 return
 
-    class Server(socketserver.ThreadingUnixStreamServer):
-        daemon_threads = False
-        allow_reuse_address = False
-        request_queue_size = 128
-
     socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-    server = Server(str(socket_path), Handler)
+    server = BoundedControlServer(str(socket_path), Handler)
     bound = socket_path.lstat()
     os.chmod(socket_path, 0o600, follow_symlinks=False)
     previous_handlers = {}
@@ -291,7 +354,10 @@ def main(argv=None) -> int:
     parser.add_argument("--socket", required=True)
     parser.add_argument("--root")
     args = parser.parse_args(argv)
-    serve_control_socket(args.socket, args.root)
+    try:
+        serve_control_socket(args.socket, args.root)
+    except ControlPlaneError as exc:
+        raise SystemExit("configuration error: %s" % exc) from None
     return 0
 
 

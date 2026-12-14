@@ -102,5 +102,36 @@ try {
     Assert-FrpEqual 1 (Invoke-FrpV24Synchronize) 'overlapping local intents are not replayed'
     Assert-FrpEqual $count $script:requests.Count 'no mutation from overlapping records'
     Assert-FrpTrue $script:map.ssh.publication_conflict 'overlap suppresses local runtime'
+    # An offline explicit alias clear must survive normalization and later edits,
+    # and a stale signed catalog must not acknowledge that change.
+    Remove-FrpV24PendingDelete -Name ssh
+    $script:catalog.ownedRemoteServices[0].generation=5
+    $script:catalog.ownedRemoteServices[0].enabled=$true
+    $script:catalog.ownedRemoteServices[0] | Add-Member -NotePropertyName public_hostname -NotePropertyValue 'old.example.com' -Force
+    $script:map=[ordered]@{ssh=@{id='ssh';v24_remote_service=$true;destination='this-host';service_object='ssh';local_port=22;local_ip='127.0.0.1';remote_port=6004;enabled=$true;publication_id='pub-1';publication_generation=5;public_hostname='old.example.com'}}
+    $script:offline=$true
+    Assert-FrpEqual 0 (Invoke-FrpV24SetRemoteService -Name ssh -PublicHostname '' -SkipRuntime -Quiet) 'offline hostname clear'
+    Assert-FrpTrue (Test-FrpObjectHasProperty -Object $script:map.ssh -Name 'public_hostname') 'explicit clear persisted'
+    Assert-FrpEqual '' $script:map.ssh.public_hostname 'clear survives normalization'
+    Assert-FrpEqual 0 (Invoke-FrpV24SetRemoteService -Name ssh -Enabled $true -SkipRuntime -Quiet) 'unrelated offline edit'
+    Assert-FrpTrue ($script:requests[-1].Contains('public_hostname')) 'unacknowledged clear still sent'
+    Assert-FrpEqual '' $script:requests[-1].public_hostname 'clear not replaced by stale alias'
+    Assert-FrpEqual 5 $script:requests[-1].expected_publication_version.generation 'original CAS base preserved'
+    Assert-FrpTrue ($null -eq (Get-FrpV24MatchingPublication -Item $script:map.ssh -Catalog $script:catalog)) 'stale alias is not a matching receipt'
+    $script:catalog.ownedRemoteServices[0].public_hostname=$null
+    $script:catalog.ownedRemoteServices[0].generation=6
+    $script:offline=$false
+    $count=$script:requests.Count
+    Assert-FrpEqual 0 (Invoke-FrpV24Synchronize) 'signed clear acknowledges queued edit'
+    Assert-FrpEqual $count $script:requests.Count 'no duplicate write after matching hostname ACK'
+    Assert-FrpEqual 6 $script:map.ssh.publication_generation 'new generation persisted'
+    Assert-FrpEqual '' $script:map.ssh.public_hostname 'confirmed clear persisted'
+    Assert-FrpTrue (-not $script:map.ssh.pending_publication) 'pending intent acknowledged'
+    $script:offline=$true
+    $failure=''
+    try { Invoke-FrpV24SetRemoteService -Name ssh -PublicHostname 'faß.example' -SkipRuntime -Quiet | Out-Null } catch { $failure=$_.Exception.Message }
+    Assert-FrpTrue ($failure -match 'live Server IDNA validation') 'offline Unicode not rewritten by platform-specific IDNA'
+    Assert-FrpEqual '' $script:map.ssh.public_hostname 'unvalidated Unicode did not change saved state'
+    Assert-FrpEqual 'faß.example' $script:requests[-1].public_hostname 'raw Unicode reaches authoritative Server'
     Write-FrpTestPass 'test-publication-version-intent'
 } finally { Remove-FrpWindowsTestRoot }

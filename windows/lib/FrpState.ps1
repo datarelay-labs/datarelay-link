@@ -507,6 +507,9 @@ function ConvertTo-FrpServiceRecord {
     foreach ($key in @('destination','service_object','pool_class','status','reason','destination_client_id','endpoint_host')) {
         if ($null -ne $ht[$key] -and [string]$ht[$key] -ne '') { $rec[$key] = $ht[$key] }
     }
+    # Presence is significant: an explicit empty hostname is a pending clear,
+    # whereas an older record without the field has no hostname intent.
+    if ($ht.ContainsKey('public_hostname')) { $rec['public_hostname'] = [string]$ht['public_hostname'] }
     if ($ht['publication_id'] -and [int64]$ht['publication_generation'] -gt 0) {
         $rec['publication_id'] = [string]$ht['publication_id']
         $rec['publication_generation'] = [int64]$ht['publication_generation']

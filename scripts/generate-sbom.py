@@ -345,6 +345,28 @@ def dependency_inventory(root: Path):
         }
     )
     rel("SPDXRef-Package-Build-rustc", "BUILD_DEPENDENCY_OF", ROOT_SPDXID)
+    policy_rel = "scripts/native-linux-build-policy.json"
+    if (root / "scripts/build-native-linux-assets.py").is_file() or (root / policy_rel).exists():
+        try:
+            policy = json.loads(_read_declaration(root, policy_rel))
+            version = policy["zig"]
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                raise ValueError("invalid Zig version")
+            if policy["rustc"] != _build_toolchain(root):
+                raise ValueError("Rust toolchain declarations disagree")
+            if set(policy["archives"]) != {"x86_64", "aarch64"}:
+                raise ValueError("missing Zig build host archive")
+            for archive in policy["archives"].values():
+                if not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]):
+                    raise ValueError("invalid Zig archive hash")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SbomInventoryError("invalid Linux build policy: %s" % exc) from exc
+        packages.append({
+            "SPDXID": "SPDXRef-Package-Build-zig", "name": "zig",
+            "versionInfo": version, "downloadLocation": "https://ziglang.org/download/",
+            "filesAnalyzed": False, "comment": "scope=build; source=" + policy_rel,
+        })
+        rel("SPDXRef-Package-Build-zig", "BUILD_DEPENDENCY_OF", ROOT_SPDXID)
     return packages, relationships
 
 

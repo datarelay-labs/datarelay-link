@@ -8,6 +8,9 @@
 
 ---
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) changes internal runtime ownership only. No new command, public tool, policy model, endpoint or role is introduced by NRA-1A/2A/2B/4A/3A. Existing CLI and security contracts below remain normative; implementation and qualification are tracked separately.
+
 ## 0. Purpose and authority
 
 This document is the single authoritative specification for Data Relay Link (DRLink)'s public CLI behavior.

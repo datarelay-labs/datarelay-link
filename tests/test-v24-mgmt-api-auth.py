@@ -100,6 +100,664 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.close()
         self.tmp.cleanup()
 
+    def test_ai_init_admission_bounds_opens_without_sharing_connections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest import mock
+        entered = threading.Barrier(3)
+        release = threading.Event()
+        lock = threading.Lock()
+        opened = []
+        calls = 0
+        original = self.mod._open_control_plane
+
+        def gated(*args, **kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+                number = calls
+            if number <= 2:
+                entered.wait(timeout=5)
+                if not release.wait(5):
+                    raise RuntimeError("test gate timeout")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=gated):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(self.allocator.open_ai_request_plane) for _ in range(4)]
+                try:
+                    entered.wait(timeout=5)
+                    with lock:
+                        self.assertEqual(calls,2)
+                    self.assertFalse(self.allocator._ai_init_gate.acquire(blocking=False))
+                finally:
+                    release.set()
+                for f in futures:
+                    opened.append(f.result(timeout=10))
+        try:
+            self.assertTrue(all(plane is not None for plane in opened))
+            self.assertEqual(len({id(p.conn) for p in opened}),4)
+            self.assertTrue(all(not p.conn.in_transaction for p in opened))
+        finally:
+            for p in opened:
+                if p is not None:
+                    p.close()
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError,"fixture"):
+                self.allocator.open_ai_request_plane()
+        self.assertTrue(self.allocator._ai_init_gate.acquire(blocking=False))
+        self.allocator._ai_init_gate.release()
+
+    def test_request_spool_schedule_does_not_share_db_connections(self):
+        from unittest import mock
+        from drlink_control_plane import ControlPlane
+
+        schedule = self.allocator._request_spool_maintenance
+        opened = []
+        try:
+            with mock.patch.object(ControlPlane, "_recover_ai_spool_startup", autospec=True) as startup, \
+                 mock.patch.object(ControlPlane, "_run_ai_spool_periodic", autospec=True) as periodic:
+                def open_request():
+                    plane = self.mod._open_control_plane(
+                        self.allocator.cfg, spool_maintenance=schedule)
+                    self.assertIsNotNone(plane)
+                    opened.append(plane)
+                    return plane
+                first = open_request()
+                second = open_request()
+                self.assertIsNot(first.conn, second.conn)
+                self.assertEqual(startup.call_count, 1)
+                self.assertEqual(periodic.call_count, 0)
+                second._maybe_sweep_ai_job_result_spools()
+                self.assertEqual(periodic.call_count, 0)
+                schedule._last -= schedule.INTERVAL_SECONDS + 1
+                third = open_request()
+                self.assertIsNot(second.conn, third.conn)
+                self.assertEqual(periodic.call_count, 1)
+                # A distinct DB identity forces startup recovery instead of
+                # inheriting the earlier database's maintenance receipt.
+                with tempfile.TemporaryDirectory(prefix="allocator-other-db-") as root:
+                    other = ControlPlane(root, spool_maintenance=schedule)
+                    try:
+                        self.assertEqual(startup.call_count, 2)
+                    finally:
+                        other.close()
+                open_request()
+                self.assertEqual(startup.call_count, 3)
+        finally:
+            for plane in reversed(opened):
+                plane.close()
+
+    def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
+        import http.client
+        import threading
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("new native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.max_parked = 2
+        server.enable_native_ingress()
+        self.assertIsNotNone(server.native_accept)
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        watcher=get_watcher(self.seed.db_file)
+        self.addCleanup(watcher.stop)
+        port=server.server_address[1]
+        path="/v1/ai-jobs/claim"
+        body=b'{"limit":1,"wait_ms":6000}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        headers["Connection"]="close"
+        def open_claim(request_headers, payload=body):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=10)
+            c.request("POST",path,payload,request_headers)
+            return c
+        def read(c):
+            try:
+                r=c.getresponse()
+                return r.status,json.loads(r.read())
+            finally:
+                c.close()
+        # Verify the exact signed response bytes using the enrolled key.
+        def verify(payload, expected_nonce):
+            self.assertEqual(payload["request_nonce"],expected_nonce)
+            received=payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+        def wait_for_ingress_release():
+            # Two slots, at most one continuation worker. Once both slots
+            # are observed free, the previous ingress has unwound; a timer
+            # wake can no longer consume all ingress capacity.
+            self.assertTrue(server._slot_sem.acquire(timeout=2))
+            try:
+                self.assertTrue(server._slot_sem.acquire(timeout=2))
+                server._slot_sem.release()
+            finally:
+                server._slot_sem.release()
+        first=open_claim(headers)
+        self.addCleanup(first.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        # The shared claim-work gate may temporarily refuse ingress while
+        # a continuation is executing. Once admitted, the same nonce must
+        # be rejected as replay; SERVER_BUSY itself must never consume it.
+        deadline = time.monotonic() + 2
+        while True:
+            code,payload=read(open_claim(headers))
+            if code != 503:
+                break
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertLess(time.monotonic(),deadline,payload)
+            time.sleep(.02)
+        self.assertEqual(code,403,payload)
+        self.assertEqual(payload["error_class"],"REPLAY_REJECTED")
+        wait_for_ingress_release()
+        # Another admitted empty claim occupies the other parked token,
+        # not another active worker. A third gets a signed empty reply.
+        h2,_,n2,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        # A keep-alive claim must also park without a dedicated worker.
+        h2["Connection"]="keep-alive"
+        second=open_claim(h2)
+        self.addCleanup(second.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<2 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),2)
+        self.assertEqual(server._parked,2)
+        wait_for_ingress_release()
+        h3,_,n3,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h3["Connection"]="close"
+        code,payload=read(open_claim(h3))
+        self.assertEqual(code,200,payload)
+        verify(payload,n3)
+        self.assertEqual(payload["jobs"],[])
+        wait_for_ingress_release()
+        # Another persistent request shares the same cap.
+        legacy_headers,_,legacy_nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        legacy_headers["Connection"]="keep-alive"
+        code,payload=read(open_claim(legacy_headers))
+        self.assertEqual(code,200,payload)
+        verify(payload,legacy_nonce)
+        self.assertEqual(payload["jobs"],[])
+        self.assertEqual(server._parked,2)
+        # Real SQLite enqueue wakes a native token. A single job cannot
+        # be delivered twice even when both subscriptions are signalled.
+        job=self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+            client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+            patterns=["/fixture"],timeout=30)
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            pending={readers.submit(read,first):nonce,readers.submit(read,second):n2}
+            ready,_=wait(pending,timeout=3,return_when=FIRST_COMPLETED)
+            self.assertEqual(len(ready),1)
+            done=ready.pop()
+            status,payload=done.result()
+            self.assertEqual(status,200,payload)
+            verify(payload,pending.pop(done))
+            self.assertEqual([r["id"] for r in payload["jobs"]],[job])
+            claimed=payload["jobs"][0]
+            self.assertEqual(self.seed.conn.execute("SELECT status FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],"running")
+            wait_for_ingress_release()
+            self.assertEqual(watcher.subscription_count(),1)
+            # Completion must get the remaining active capacity while another
+            # authenticated request remains parked.
+            complete_path="/v1/ai-jobs/complete"
+            complete=json.dumps({"id":job,"claim_token":claimed["claim_token"],
+                "attempt_id":claimed["attempt_id"],"result":{"ok":True}}).encode()
+            ch,_,cn,_=_signed_headers(key,MACHINE_A,complete,MGMT.MGMT_OP_AI_JOB_COMPLETE,"POST",complete_path)
+            ch["Connection"]="close"
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            c.request("POST",complete_path,complete,ch)
+            status,payload=read(c)
+            self.assertEqual(status,200,payload)
+            verify(payload,cn)
+            self.assertTrue(payload["ok"])
+            for f,expected_nonce in pending.items():
+                status,payload=f.result(timeout=6)
+                self.assertEqual(status,200,payload)
+                verify(payload,expected_nonce)
+                self.assertEqual(payload["jobs"],[])
+        deadline=time.monotonic()+2
+        while watcher.subscription_count() and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),0)
+        wait_for_ingress_release()
+        # Server shutdown retires an outstanding token and its original
+        # TLS socket without sending an unconfirmed result.
+        h4,_,_,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h4["Connection"]="close"
+        held=open_claim(h4)
+        self.addCleanup(held.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+        self.assertEqual(watcher.subscription_count(),0)
+        self.assertEqual(server._parked,0)
+        self.assertFalse(server.native_deferred._dispatcher.is_alive())
+        self.assertTrue(server.idle_probe_reader.closed)
+        self.assertIsNone(server.idle_probe_reader.entry)
+        with self.assertRaises((http.client.RemoteDisconnected, OSError)):
+            held.getresponse()
+
+    def test_deferred_idle_probe_never_returns_a_response_or_bypasses_full_validation(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
+                                               auth, 1, 25)
+        task._first_step = False
+        with mock.patch.object(self.mod,"_open_control_plane",return_value=None) as opened:
+            self.assertGreater(task.step(),0)
+            opened.assert_not_called()
+            handler.send_json.assert_not_called()
+            job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=30)
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+            handler.send_json.reset_mock()
+            opened.reset_mock()
+            self.seed.conn.execute("DELETE FROM ai_jobs WHERE id=?",(job,))
+            task.deadline = time.monotonic() - 1
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+        task.deadline = time.monotonic() + 25
+        task.db_identity = (-1,-1)
+        self.assertFalse(task._idle_probe())
+        task.db_identity = self.seed._db_ident
+        with mock.patch("drlink_control_db.connect_read_only",side_effect=OSError("fixture")):
+            self.assertFalse(task._idle_probe())
+
+    def test_deferred_claim_rejects_replaced_db_even_at_same_path(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        for case in ("different-open-inode", "changed-live-inode", "unknown-inode", "same-inode"):
+            with self.subTest(case=case):
+                handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                          send_json=mock.Mock())
+                task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                                       self.seed, auth, 1, 25)
+                opened = mock.Mock()
+                opened.db_file = self.seed.db_file
+                ident = self.seed._db_ident
+                opened._db_ident = ((-1, -1) if case == "different-open-inode"
+                                    else ident)
+                opened._db_file_ident.return_value = (
+                    (-1, -1) if case == "changed-live-inode" else
+                    None if case == "unknown-inode" else opened._db_ident)
+                with mock.patch.object(self.allocator, "open_ai_request_plane",
+                                       return_value=opened), \
+                     mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim",
+                                       return_value=(200, {"jobs": []})) as resume:
+                    self.assertIsNone(task.step())
+                    if case == "same-inode":
+                        resume.assert_called_once_with(opened, auth, 1, False)
+                        self.assertEqual(handler.send_json.call_args.args[0], 200)
+                    else:
+                        resume.assert_not_called()
+                        self.assertEqual(handler.send_json.call_args.args[0], 503)
+                    opened.close.assert_called_once()
+
+    def test_deferred_claim_rejects_actual_same_path_database_replacement(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest import mock
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                               self.seed, auth, 1, 25)
+        path = self.seed.db_file
+        replacement = path.with_name("fixture-replacement.db")
+        # Use a complete SQLite backup and replace only this disposable DB.
+        # Close both connections so no old WAL remains attached.
+        target = sqlite3.connect(str(replacement))
+        try:
+            self.seed.conn.backup(target)
+        finally:
+            target.close()
+        self.seed.close()
+        os.replace(str(replacement), str(path))
+        st = path.stat()
+        self.assertNotEqual((st.st_dev, st.st_ino), task.db_identity)
+        self.assertFalse(task._idle_probe())
+        with mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim") as resume:
+            self.assertIsNone(task.step())
+            resume.assert_not_called()
+        self.assertEqual(handler.send_json.call_args.args[0], 503)
+        # The new DB itself remains usable; the old admission alone is refused.
+        opened = self.allocator.open_ai_request_plane()
+        self.assertIsNotNone(opened)
+        try:
+            self.assertEqual(opened.conn.execute(
+                "SELECT id FROM clients WHERE id=?", (MACHINE_A,)).fetchone()[0], MACHINE_A)
+        finally:
+            opened.close()
+
+    def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
+        """Actual TLS: both admission and resume share a claim-only limit.
+
+        Hold one classified claim at a deterministic seam, not a timing
+        race. Another signed claim is refused before nonce/DB mutation;
+        completion and lifecycle still pass their real signed handlers.
+        """
+        import http.client
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("native Linux ingress required")
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        # Create two already-running jobs; completion must still be admitted
+        # when the only claim work permit is occupied.
+        for _ in range(2):
+            self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=60)
+        jobs = self.seed.claim_ai_jobs(MACHINE_A,limit=2)
+        self.assertEqual(len(jobs),2)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        self.assertIsNotNone(server.native_deferred)
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        watcher = get_watcher(self.seed.db_file)
+        entered, release = threading.Event(), threading.Event()
+        resumed, resume_release = threading.Event(), threading.Event()
+        claim_path = "/v1/ai-jobs/claim"
+        complete_path = "/v1/ai-jobs/complete"
+        lifecycle_path = "/v1/agent-lifecycle"
+        body = b'{"limit":1,"wait_ms":25000}'
+        dispatch = self.mod.MGMT_SYNC.handle_allocator_http
+        resume = self.mod.MGMT_SYNC.resume_deferred_ai_claim
+        port = server.server_address[1]
+
+        def blocked_dispatch(plane, method, path, *args, **kwargs):
+            if path == claim_path:
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("claim test release missing")
+            return dispatch(plane,method,path,*args,**kwargs)
+
+        def blocked_resume(*args, **kwargs):
+            resumed.set()
+            if not resume_release.wait(8):
+                raise RuntimeError("resume test release missing")
+            return resume(*args,**kwargs)
+
+        def post(path, payload, op):
+            headers,_,nonce,_ = _signed_headers(key,MACHINE_A,payload,op,"POST",path)
+            headers["Connection"] = "close"
+            connection = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=15)
+            try:
+                connection.request("POST",path,payload,headers)
+                response = connection.getresponse()
+                return response.status,json.loads(response.read()),nonce
+            finally:
+                connection.close()
+
+        def verified(receipt):
+            code,payload,nonce = receipt
+            self.assertEqual(code,200,payload)
+            self.assertEqual(payload["request_nonce"],nonce)
+            received = payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+            return payload
+
+        def check_busy_then_complete(job):
+            status,payload,rejected_nonce = post(claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+            self.assertEqual(status,503,payload)
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,rejected_nonce,int(time.time())))
+            completion = json.dumps({"id":job["id"],"claim_token":job["claim_token"],
+                "attempt_id":job["attempt_id"],"result":{"ok":True}}).encode()
+            self.assertTrue(verified(post(complete_path,completion,MGMT.MGMT_OP_AI_JOB_COMPLETE))["ok"])
+            self.assertEqual(self.seed.get_ai_job(job["id"])["status"],"done")
+            verified(post(lifecycle_path,b'{"state":"connected"}',MGMT.MGMT_OP_AGENT_LIFECYCLE))
+            # Health/control also has a free ingress slot despite claim work.
+            c = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            try:
+                c.request("GET","/healthz",headers={"Connection":"close"})
+                response = c.getresponse()
+                self.assertEqual(response.status,200,response.read())
+            finally:
+                c.close()
+
+        try:
+            with mock.patch.object(self.mod.MGMT_SYNC,"handle_allocator_http",side_effect=blocked_dispatch), \
+                 mock.patch.object(self.mod.MGMT_SYNC,"resume_deferred_ai_claim",side_effect=blocked_resume), \
+                 ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(post,claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    check_busy_then_complete(jobs[0])
+                    release.set()
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
+                    new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                        client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                        patterns=["/fixture"],timeout=30)
+                    resume_release.set()
+                    reply = verified(pending.result(timeout=5))
+                    self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
+                finally:
+                    release.set()
+                    resume_release.set()
+                    # If a test assertion fails while the request is held,
+                    # close its exact listener rather than wait 25 seconds.
+                    if not pending.done():
+                        server.shutdown()
+                        thread.join(2)
+                        server.server_close()
+        finally:
+            release.set()
+            resume_release.set()
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+            watcher.stop()
+        self.assertEqual(server._parked,0)
+        self.assertTrue(server.try_claim_work())
+        server.release_claim_work()
+
+    def test_native_agent_signed_https_reuse_proxy_and_no_replay(self):
+        import threading
+        from unittest import mock
+        from connect_proxy_fixture import Server as ProxyServer
+        from drlink_agent_proxy import save_proxy, parse_proxy_url
+        from drlink_mcp_runtime import open_native_framed_stream
+        if open_native_framed_stream() is None:
+            self.skipTest("new native framed stream unavailable")
+        root = Path(self.tmp.name)
+        agent_root = root / "agent"
+        key, pub, mac = _write_identity(agent_root, MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ca = agent_root / "etc/frp/allocator-ca.crt"
+        original_ca = Path(pki["ca_crt"]).read_bytes()
+        ca.write_bytes(original_ca)
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        port=server.server_address[1]
+        url="https://127.0.0.1:%d/v1/ai-jobs/claim" % port
+        proxy=ProxyServer(("127.0.0.1",0),"fixture:secret")
+        proxy_thread=threading.Thread(target=proxy.serve_forever,daemon=True)
+        proxy_thread.start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        def claim():
+            return mgmt._request_json("POST",url,{"limit":1},root=str(agent_root))
+        with mock.patch.dict(os.environ,{"HTTP_PROXY":"http://127.0.0.1:1",
+                                        "HTTPS_PROXY":"http://127.0.0.1:1",
+                                        "NO_PROXY":"*"}), \
+                mock.patch.object(mgmt,"_tls_context",wraps=mgmt._tls_context) as build, \
+                mgmt.agent_management_transport() as session:
+            self.assertIsNotNone(session)
+            self.assertEqual(claim(),{"jobs":[]})
+            first=session.connection
+            first_context=session.context
+            self.assertIsNotNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,first)
+            self.assertIs(session.context,first_context)
+            self.assertEqual(build.call_count,1)
+            self.assertEqual(proxy.events,[])
+            # An explicit saved proxy invalidates both cached trust/session
+            # ownership. NO_PROXY must not bypass it.
+            save_proxy(parse_proxy_url("http://fixture:secret@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            self.assertEqual(claim(),{"jobs":[]})
+            proxied=session.connection
+            self.assertIsNot(proxied,first)
+            self.assertIsNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,proxied)
+            self.assertEqual(proxy.events,["OK CONNECT 127.0.0.1:%d"%port])
+            self.assertEqual(build.call_count,2)
+            # Once the server has answered, simulate loss of the response.
+            # One signed request was sent; no automatic replay/direct path.
+            with mock.patch.object(session.native,"read",side_effect=OSError("fixture lost response")) as read, \
+                    mock.patch.object(mgmt,"_sign_request_headers",wraps=mgmt._sign_request_headers) as sign:
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    claim()
+                self.assertEqual(read.call_count,1)
+                self.assertEqual(sign.call_count,1)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),1)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),2)
+            ca.write_text("invalid trust")
+            with self.assertRaises(mgmt.MgmtSyncError) as raised:
+                claim()
+            self.assertNotIsInstance(raised.exception,mgmt.MgmtAmbiguousWriteError)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),2)
+            ca.write_bytes(original_ca)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),3)
+            # An idle connection is retired even when no further exchange
+            # occurs; the one reusable idle worker is not per-request.
+            idle_worker=session._idle_worker
+            deadline=time.monotonic()+3
+            while session.connection is not None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIsNone(session.connection)
+            self.assertIs(session._idle_worker,idle_worker)
+            # A refused authenticated CONNECT must never use Direct.
+            save_proxy(parse_proxy_url("http://fixture:wrong@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                claim()
+            self.assertIsNone(session.connection)
+            self.assertEqual(proxy.events[-1],"DENY 407 CONNECT 127.0.0.1:%d"%port)
+            self.assertEqual(len(proxy.events),4)
+        self.assertFalse(idle_worker.is_alive())
+        # The parser's declared length is an exact boundary before auth.
+        import http.client
+        body=b'{"limit":1}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Content-Length"]=str(len(body)+1)
+        headers["Connection"]="close"
+        client_context=ssl.create_default_context(cafile=str(ca))
+        with mock.patch.object(self.mod,"ALLOCATOR_REQUEST_TIMEOUT_SEC",.2):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+            finally:
+                c.close()
+        self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
+        # Once response headers/body are partially sent, a native error
+        # may close the TLS connection but must not emit a second response.
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Connection"]="close"
+        def fail_write(writer, data, sock):
+            writer(data[:2])
+            raise OSError("fixture partial response")
+        with mock.patch.object(server.native_framed_stream,"write",side_effect=fail_write) as write:
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,200)
+                with self.assertRaises(http.client.IncompleteRead):
+                    response.read()
+            finally:
+                c.close()
+            self.assertEqual(write.call_count,1)
+        self.assertEqual(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())),"replayed request")
+
     def test_ai_claim_authentication_and_nonce_commit_share_registry_lock(self):
         from unittest import mock
         key, pub, mac = _write_identity(Path(self.tmp.name) / "agent", MACHINE_A, "agent-a")
@@ -115,11 +773,15 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             key, MACHINE_A, body, MGMT.MGMT_OP_AI_JOB_CLAIM, "POST", path)
         verifier = mgmt.AllocatorMgmtVerifier(self.allocator)
         with mock.patch.object(self.allocator, "registry_lock",
-                               wraps=self.allocator.registry_lock) as lock:
+                               wraps=self.allocator.registry_lock) as lock, \
+                mock.patch.object(self.allocator, "load_nonces", wraps=self.allocator.load_nonces) as load, \
+                mock.patch.object(self.allocator, "save_nonces", wraps=self.allocator.save_nonces) as save:
             code, payload = mgmt.handle_allocator_http(
                 self.seed, "POST", path, headers, body, verifier=verifier)
             self.assertEqual(code, 200, payload)
             self.assertEqual(lock.call_count, 1, "AI admission must acquire registry lock once")
+            self.assertEqual(load.call_count,1,"AI admission loads one lock-owned nonce snapshot")
+            self.assertEqual(save.call_count,1,"unexpired nonce state commits once")
         self.assertEqual(self.allocator.check_nonce(MACHINE_A, nonce, int(time.time())),
                          "replayed request")
         code, payload = mgmt.handle_allocator_http(
@@ -136,6 +798,27 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             self.seed, "POST", path, headers, body, verifier=verifier)
         self.assertEqual(code, 403, payload)
         self.assertIsNone(self.allocator.check_nonce(MACHINE_A, rejected_nonce, int(time.time())))
+
+    def test_production_ai_admission_missing_response_key_never_mutates(self):
+        from unittest import mock
+        key,pub,_mac=_write_identity(Path(self.tmp.name)/"agent",MACHINE_A,"agent-a")
+        state=self.mod.empty_registry()
+        state["clients"][MACHINE_A]={"hostname":"agent-a","services":{},
+            "mgmt_status":"enrolled","mgmt_pubkey":pub}
+        self.mod.atomic_write_json(self.cfg["registry_file"],state)
+        verifier=mgmt.AllocatorMgmtVerifier(self.allocator)
+        for op,path,body in (
+            (MGMT.MGMT_OP_AI_JOB_CLAIM,"/v1/ai-jobs/claim",b'{"limit":1}'),
+            (MGMT.MGMT_OP_AI_JOB_COMPLETE,"/v1/ai-jobs/complete",b'{"id":"fixture"}'),
+        ):
+            headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,op,"POST",path)
+            with mock.patch.object(mgmt,"server_claim_ai_jobs") as claim, \
+                    mock.patch.object(mgmt,"server_complete_ai_job") as complete:
+                code,payload=mgmt.handle_allocator_http(self.seed,"POST",path,headers,body,verifier=verifier)
+                self.assertEqual(code,403,payload)
+                claim.assert_not_called()
+                complete.assert_not_called()
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
 
     def test_parallel_ai_claim_replay_and_failed_nonce_write_fail_closed(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -678,8 +1361,35 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(owned[0]["endpoint_port"], published["endpoint_port"])
         self.assertEqual(owned[0]["publication_id"], published["publication"]["id"])
         self.assertEqual(owned[0]["machine_id"], MACHINE_A)
+        self.assertIn("public_hostname", owned[0])
+        self.assertIsNone(owned[0]["public_hostname"])
         self.assertEqual(self.server.current_revision(), before)
         self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
+
+    def test_catalog_roundtrip_preserves_public_hostname_and_clear(self):
+        v24.set_service_object(self.server, "web", type="tcp", port=8080, oneshot=True)
+        def publish(hostname):
+            body = json.loads(self._create_body("web-hostname"))
+            body.update({"service": "web", "target_port": 8080, "public_hostname": hostname})
+            return mgmt._request_json("POST", self.base + "/v1/remote-services", body, root=self.agent_tmp)
+        for requested, expected in (("Portal.Example.com.", "portal.example.com"), ("", None)):
+            result = publish(requested)
+            self.assertEqual(result["public_hostname"], expected)
+            revision = self.server.current_revision()
+            catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+            owned = catalog["ownedRemoteServices"]
+            self.assertEqual(len(owned), 1)
+            self.assertIn("public_hostname", owned[0])
+            self.assertEqual(owned[0]["public_hostname"], expected)
+            if expected is not None:
+                self.assertEqual(owned[0]["endpoint_host"], expected)
+            else:
+                # Catalog deliberately leaves an unavailable shared endpoint empty;
+                # the Agent can fall back to its enrolled address.
+                self.assertNotEqual(owned[0]["endpoint_host"], "portal.example.com")
+            self.assertEqual(owned[0]["generation"], result["publication_generation"])
+            self.assertEqual(self.server.current_revision(), revision)
+            self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
 
     def test_publication_compare_and_set_rejects_stale_offline_writes(self):
         url = self.base + "/v1/remote-services"

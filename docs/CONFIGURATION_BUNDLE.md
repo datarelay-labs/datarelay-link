@@ -379,7 +379,9 @@ An optional `publicHostname` is a canonical fully qualified DNS name. It must
 be unique among active Server Remote Services; DNS and the backend TLS
 certificate are operator-managed. The Server allocated port remains in use.
 Omitting the field preserves an existing assignment; set it to `null` to clear
-it.
+it (an empty string is the legacy equivalent). Ordinary merge omission remains
+a no-op. Exact Agent revision rollback materializes an unset alias from a
+canonical historical snapshot as an explicit clear.
 
 Supported:
 
@@ -399,6 +401,8 @@ CIDR or multi-target Network Group destination
 Fixed TCP defines the destination TCP port in the Service Object. The public endpoint port is allocated separately from the Fixed TCP endpoint pool.
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
+
+The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. Native Windows acceptance remains unqualified.
 
 ## 12. Agent operation while the Server is unavailable
 

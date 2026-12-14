@@ -10,6 +10,12 @@ FRP_VERSION=0.71.0
 
 Published tags are immutable. Preparing the 2.4.0 immutable tag is a later qualification step. Published tags remain immutable and must never be moved, recreated, retargeted, or deleted.
 
+## NRA batch execution note (2026-12-13)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) requires a single integrated candidate after NRA-0–5 and consolidated audit/fix, then NRA-6 qualification. Do not run a separate whole-product regression/soak/Full User E2E after every subtask; use targeted development tests and necessary CI. This note changes scheduling only: every applicable checklist item and the two complete Full Real E2E PASS runs on the same exact HEAD remain mandatory. No item may be checked using planned architecture, stale evidence or unexecuted tests. No release/merge authority.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+
 ## 1. Candidate identity
 
 - [ ] `PROJECT_VERSION=2.4.0`.

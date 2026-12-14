@@ -33,7 +33,7 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
-from drlink_control_plane import ControlPlane, coherent_read
+from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, coherent_read
 import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
@@ -107,8 +107,12 @@ def root_from_cfg(cfg: Optional[dict] = None) -> Optional[str]:
     return None
 
 
-def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None) -> ControlPlane:
-    return ControlPlane(root or root_from_cfg(cfg))
+def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None, *,
+               spool_maintenance: Optional[RequestSpoolMaintenance] = None) -> ControlPlane:
+    resolved = root or root_from_cfg(cfg)
+    if spool_maintenance is None:
+        return ControlPlane(resolved)
+    return ControlPlane(resolved, spool_maintenance=spool_maintenance)
 
 
 @coherent_read
@@ -545,6 +549,7 @@ def authorize_fixed_tcp(
     source_ip: str,
     validated_revision: Optional[int] = None,
     admitted: bool = False,
+    candidate_ips: Optional[list[str]] = None,
 ) -> dict:
     gen = generation_status(plane, "internet", validated_revision=validated_revision)
     result = {
@@ -557,6 +562,7 @@ def authorize_fixed_tcp(
         "hostname": None,
         "port": None,
         "relay_name": None,
+        "authorized_candidates": [],
     }
     if not gen["healthy"]:
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
@@ -613,9 +619,11 @@ def authorize_fixed_tcp(
         hostname=result["hostname"],
         port=result["port"],
         protocol="tcp",
+        candidate_ips=candidate_ips,
         validated_revision=validated_revision,
         admitted=admitted,
     )
+    result["authorized_candidates"] = list(policy.get("authorized_candidates") or [])
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]
     result["policy_generation"] = policy.get("policy_generation")

@@ -6,6 +6,9 @@
 > **Scope:** single and bulk compact bootstrap commands, interactive guided CLI, TLS trust, token issuance, Server/Agent target projection, generated installers, actual external-user E2E.
 > **Tracking:** [PR #305](https://github.com/datarelay-labs/datarelay-link/pull/305), [Issue #165](https://github.com/datarelay-labs/datarelay-link/issues/165). A Draft PR or machine-only PASS is not installed-product acceptance.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) does not modify the compact Zero-Touch command or enrollment/installation grant trust contract. Native Management/Agent transport must preserve the current Server-mediated download, Direct/single-443 and proxy paths. Conditional Grant Relay NRA-5A cannot change TLS, grant authority, endpoint or fallback behavior. Existing acceptance remains mandatory.
+
 ## Fixed customer entry design (2026-11-24)
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. The exact templates, first-claim policy, initial-transport risk and acceptance status follow below. This is a design target, not installed-product qualification.

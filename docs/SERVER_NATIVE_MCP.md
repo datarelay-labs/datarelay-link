@@ -9,6 +9,11 @@ General command execution grants the chosen OS account's actual authority. Nativ
 
 Every invocation rechecks current AI Access, target-local account eligibility and applicable paths. Job ownership binds identity, target, selected account/UID and cwd; subsequent input/poll/stop never changes account. Deny unauthorized/revoked access and terminate tracked jobs on loss of grant. Detached processes remain outside managed lifecycle.
 
+
+## Native transport integration follow-up (NRA-2; expanded 2026-12-14)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) retains existing #331/#332 Rust Native MCP front end, and the `c1414072` development candidate has bounded native control lanes/owned exchanges with a bounded Python authority pool. Do not create another public MCP transport. The independent signed Management API and Agent communication paths (NRA-2A/2B) and per-invocation File/Process Worker (NRA-4A) still need native runtime integration. Python retains current identity, account selection, path/policy authorization, durable job/nonce/attempt and audit authority. Keep the existing public tools, signature/response MAC, TLS, reconnect, cancellation/revocation, no mutation replay, exact error taxonomy and rollback. Native File/Process Worker must execute under the existing selected OS account, not the privileged transport identity. Existing POSIX native I/O and Windows Job Object are reused. Complete implementation and one package freeze before the combined four-client, actual-host, security and performance qualification in NRA-6. No standalone full E2E cycle or deployment/release authority.
+
 ## Connection renewal
 
 Public tool security schemes and both HTTP/tool authentication challenges request

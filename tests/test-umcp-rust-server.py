@@ -52,6 +52,32 @@ class CimdMetadataHandler(BaseHTTPRequestHandler):
 
 
 class RustNativeMcpE2E(unittest.TestCase):
+    def test_invalid_retention_rejects_native_listener_startup(self):
+        binary = Path(os.environ.get(
+            "DRLINK_MCP_SERVER_BINARY",
+            str(ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"),
+        ))
+        self.assertTrue(binary.is_file(), "build the pinned Rust server before this test")
+        with tempfile.TemporaryDirectory(prefix="drlink-mcp-retention-") as root:
+            control = Path(root) / "control.sock"
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("DRLINK_", "FRP_"))}
+            env.update({
+                "DRLINK_MCP_LISTEN": "127.0.0.1",
+                "DRLINK_MCP_PORT": "0",
+                "DRLINK_MCP_ROOT": root,
+                "DRLINK_MCP_CONTROL_SOCKET": str(control),
+                "DRLINK_MCP_CONTROL_PROGRAM": str(ROOT / "lib/drlink_mcp_control.py"),
+                "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "invalid",
+            })
+            result = subprocess.run([str(binary)], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("configuration error", result.stderr)
+            self.assertIn("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", result.stderr)
+            self.assertIn("startup failed", result.stderr)
+            self.assertFalse(control.exists())
+
     def test_streamable_http_oauth_and_current_ai_access(self):
         binary = Path(os.environ.get(
             "DRLINK_MCP_SERVER_BINARY",
@@ -95,6 +121,14 @@ class RustNativeMcpE2E(unittest.TestCase):
                 plane.upsert_client(agent_id, label="umcp-rust-agent")
                 agent_bearer = plane.issue_agent_credential(agent_id, rotate=True)
                 self.assertTrue(agent_bearer)
+                v24.set_permission_object(
+                    plane, "umcp-managed-info-only", permissions=["host-info"], oneshot=True,
+                )
+                v24.set_ai_access_rule(
+                    plane, "umcp-managed-fixture", mode="whitelist", source=identity,
+                    destination="umcp-rust-agent", permission="umcp-managed-info-only",
+                    enabled=True, oneshot=True,
+                )
             finally:
                 plane.close()
 
@@ -142,7 +176,10 @@ class RustNativeMcpE2E(unittest.TestCase):
                 "DRLINK_MCP_SERVER_DEFAULT_CWD": root,
                 "DRLINK_MCP_NATIVE_PUBLIC_URL": "https://umcp-test.example.invalid/mcp",
                 "DRLINK_MCP_RUNTIME": "rust",
-                "DRLINK_MCP_NATIVE_LIBRARY": str(ROOT / "native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so"),
+                "DRLINK_MCP_NATIVE_LIBRARY": os.environ.get(
+                    "DRLINK_MCP_NATIVE_LIBRARY",
+                    str(ROOT / "native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so"),
+                ),
             })
             proc = subprocess.Popen(
                 [str(binary)], cwd=ROOT, env=env,
@@ -265,6 +302,50 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, allowed = mcp_call("tools/call", {"name": "get_server", "arguments": {}}, bearer, "get_server")
                 self.assertEqual(status, 200)
                 self.assertEqual(allowed["result"]["structuredContent"]["target"], "server:self")
+                # A real HTTP tools/call waits on the durable job produced
+                # for this disposable Agent identity. Rejected completion
+                # must not poison the result returned to the active caller.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(
+                        mcp_call, "tools/call",
+                        {"name": "get_system_info", "arguments": {"endpoint": "umcp-rust-agent"}},
+                        bearer, "get_system_info",
+                    )
+                    agent_headers = {"Content-Type": "application/json",
+                                     "Authorization": "Bearer " + agent_bearer}
+                    code, _, claimed = open_request(
+                        "/agent/v1/claim", data=b'{"limit":4,"wait_ms":3000}',
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 200)
+                    jobs = json.loads(claimed)["jobs"]
+                    self.assertEqual(len(jobs), 1)
+                    job = jobs[0]
+                    payload = {"id": job["id"], "claim_token": job["claim_token"],
+                               "attempt_id": job["attempt_id"],
+                               "result": {"result": "ALLOW", "fixture": "verified-result"}}
+                    denied_payload = dict(payload, claim_token="invalid-fixture-token",
+                                          result={"result":"ALLOW","fixture":"rejected-result"})
+                    code, _, _ = open_request(
+                        "/agent/v1/complete", data=json.dumps(denied_payload).encode(),
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 403)
+                    code, _, _ = open_request(
+                        "/agent/v1/complete", data=json.dumps(payload).encode(),
+                        headers=agent_headers, method="POST",
+                    )
+                    self.assertEqual(code, 200)
+                    code, response = pending.result(timeout=8)
+                    self.assertEqual(code, 200)
+                    self.assertFalse(response["result"].get("isError"))
+                    self.assertEqual(response["result"]["structuredContent"]["fixture"], "verified-result")
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.get_ai_job(job["id"])["output_state"], "consumed")
+                finally:
+                    plane.close()
+
                 public_file = str(Path(root) / "rust-public-contract.txt")
                 status, written = mcp_call(
                     "tools/call",
@@ -305,6 +386,38 @@ class RustNativeMcpE2E(unittest.TestCase):
                 status, classic = mcp_call("initialize", {"protocolVersion": "2025-11-25"}, bearer, protocol="")
                 self.assertEqual(status, 200)
                 self.assertEqual(classic["result"]["protocolVersion"], "2025-11-25")
+
+                # Full regression provisions the official SDK. Its real handshake,
+                # discovery and authorized/denied calls must reach the Rust listener.
+                # The fast PR/native build matrix exercises the raw HTTP contract
+                # without provisioning the separate SDK dependency.
+                sdk_python = os.environ.get("DRLINK_MCP_SDK_PYTHON")
+                if sdk_python:
+                    with tempfile.TemporaryDirectory(prefix="drlink-sdk-outside-") as outside:
+                        denied_path = Path(outside) / "fixture.txt"
+                        denied_path.write_text("outside fixture", encoding="utf-8")
+                        sdk = subprocess.run(
+                            [sdk_python, str(ROOT / "tests/mcp_sdk_interop_client.py"),
+                             "--url", base + "/mcp", "--token", bearer,
+                             "--endpoint", "server:self", "--path", str(target),
+                             "--denied-path", str(denied_path)],
+                            capture_output=True, text=True, timeout=90,
+                        )
+                    self.assertEqual(sdk.returncode, 0, "official MCP SDK interop failed")
+                    payload = json.loads(sdk.stdout.splitlines()[-1])
+                    self.assertEqual(payload["initialize_protocol"], "2025-11-25")
+                    self.assertEqual(payload["initialize_server"]["name"], "data-relay-link")
+                    self.assertEqual(payload["protocol"], "2026-07-28")
+                    self.assertEqual(set(payload["tools"]), listed_names)
+                    meta = {item["name"]: item for item in payload["tool_meta"]}
+                    self.assertTrue(meta["server_read_file"]["readOnlyHint"])
+                    self.assertTrue(meta["server_write_file"]["destructiveHint"])
+                    self.assertFalse(payload["read_error"])
+                    self.assertTrue(payload["denied_error"])
+                    self.assertEqual(payload["system_structured"]["target"], "server:self")
+                    self.assertEqual(payload["read_structured"]["content_b64"],
+                                     base64.b64encode(b"isolated").decode())
+                    print("OFFICIAL_MCP_SDK_RUST_INTEROP=PASS")
 
                 registration = {
                     "client_name": "UMCP isolated native test",
@@ -400,6 +513,46 @@ class RustNativeMcpE2E(unittest.TestCase):
                 issued = json.loads(token_body)
                 self.assertIn("access_token", issued)
                 self.assertIn("refresh_token", issued)
+                # A second user of the SAME registered application must
+                # have a fresh independently approved request and grant.
+                second_identity = "umcp-second-user"
+                second_verifier = "s" * 43
+                second_fields = dict(fields, state="second-user", code_challenge=base64.urlsafe_b64encode(
+                    hashlib.sha256(second_verifier.encode()).digest()).decode().rstrip("="))
+                status, _, second_page_bytes = open_request(
+                    "/oauth/authorize?" + urllib.parse.urlencode(second_fields))
+                self.assertEqual(status, 200)
+                second_page = second_page_bytes.decode()
+                second_pending = re.search(r"(oap_[A-Za-z0-9_-]+)", second_page).group(1)
+                second_completion = re.search(r'/oauth/continue\?t=([^&" ]+)', second_page).group(1)
+                plane = ControlPlane(root)
+                try:
+                    plane.approve_oauth_pending(second_pending, second_identity)
+                finally:
+                    plane.close()
+                status, second_headers, _ = open_request(
+                    "/oauth/continue?t=" + second_completion, redirects=False)
+                self.assertEqual(status, 302)
+                second_query = urllib.parse.parse_qs(urllib.parse.urlparse(second_headers["Location"]).query)
+                self.assertEqual(second_query["state"], ["second-user"])
+                status, _, second_body = token_request({
+                    "grant_type": "authorization_code", "code": second_query["code"][0],
+                    "redirect_uri": registration["redirect_uris"][0], "client_id": client_id,
+                    "code_verifier": second_verifier, "resource": resource,
+                })
+                self.assertEqual(status, 200)
+                second = json.loads(second_body)
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.authenticate_oauth_token(second["access_token"], resource)["name"], second_identity)
+                    self.assertEqual(plane.authenticate_oauth_token(issued["access_token"], resource)["name"], identity)
+                finally:
+                    plane.close()
+                status, second_denied = mcp_call(
+                    "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
+                    second["access_token"], "server_read_file")
+                self.assertEqual(status, 200)
+                self.assertTrue(second_denied["result"].get("isError"))
                 status, _, refreshed_body = token_request({
                     "grant_type": "refresh_token", "refresh_token": issued["refresh_token"],
                     "client_id": client_id, "resource": resource,
@@ -414,6 +567,17 @@ class RustNativeMcpE2E(unittest.TestCase):
                 self.assertEqual(status, 200)
                 status, _ = mcp_call("tools/list", {}, refreshed["access_token"])
                 self.assertEqual(status, 401)
+                status, _, second_refreshed_body = token_request({
+                    "grant_type": "refresh_token", "refresh_token": second["refresh_token"],
+                    "client_id": client_id, "resource": resource,
+                })
+                self.assertEqual(status, 200)
+                second_refreshed = json.loads(second_refreshed_body)
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.authenticate_oauth_token(second_refreshed["access_token"], resource)["name"], second_identity)
+                finally:
+                    plane.close()
 
                 cimd_verifier = "c" * 43
                 cimd_challenge = base64.urlsafe_b64encode(

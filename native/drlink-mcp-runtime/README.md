@@ -2,6 +2,21 @@
 
 > This document describes the existing bounded R2/R3 helper implementation, including its historical/current candidate fallback behavior. The owner-approved next Server architecture is the [Rust Native Universal MCP Bridge & Server](../../docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Reuse applicable Rust helpers; retire superseded Python public MCP server FFI/worker/fallback paths after parity and migration qualification. Keep Agent helpers and shared Control Plane authority. The old Server fallback is not a target production option.
 
+
+## Current candidate and additional work (2026-12-14)
+
+The `c1414072` development candidate integrates the existing public Rust MCP
+server and bounded private control transport separately from this library.
+The shared runtime supplies Linux pidfd exit observation (old-kernel
+fallback), existing macOS NOTE_EXIT, bounded stdin/output pump and native
+Agent input accounting. Python owns authorized process identity, durable
+jobs, reaping, metadata and policy. The [expanded NRA roadmap](../../docs/DATA_RELAY_ROADMAP.md)
+requires NRA-2A/2B Management/Agent transport and NRA-4A File/Process Worker
+integration, reusing these helpers; no new public MCP listener or full
+Windows rewrite. Complete the additional implementation before integrated
+tests and tuning. The following earlier helper descriptions and receipts
+are retained for compatibility/history, not a current public Python listener.
+
 This Rust component owns bounded runtime operations around existing Python
 authority: atomic, nonblocking dispatch admission; retention and paging for
 streamed job output; stdout/stderr draining for Python-spawned children; one
@@ -84,10 +99,24 @@ passed native process lifecycle, client-port, and pinned FRP checks; the Linux
 x86_64/ARM64 native matrix passed in workflow `46065075057`. Required
 process-group cleanup denials remain failures.
 
-Build and unit test with the pinned Rust 1.75 toolchain:
+Build and unit test with the pinned Rust 1.75.0 toolchain:
 
 ```sh
-cargo test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
-cargo build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
-scripts/build-native-runtime-assets.sh
+cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
+cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 ```
+
+For Linux packages, build all four target-native assets with the pinned GLIBC
+2.28/Zig recipe and verify the package (replace the target with
+`aarch64-unknown-linux-gnu` for ARM64):
+
+```sh
+python3 scripts/build-native-linux-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/verify-native-runtime-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/verify-native-mcp-server-assets.py --target x86_64-unknown-linux-gnu
+python3 scripts/check-native-linux-abi.py --target x86_64-unknown-linux-gnu
+```
+
+On native macOS, use the existing `scripts/build-native-runtime-assets.sh`.
+Host-default Linux Cargo builds are useful for unit tests but are not the
+qualified distribution assets.

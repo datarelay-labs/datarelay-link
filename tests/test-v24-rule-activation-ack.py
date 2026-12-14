@@ -68,7 +68,6 @@ class ActivationAcknowledgementTests(unittest.TestCase):
         # sync loop catches the failure while its supervisor remains active.
         import importlib.util
         import socket
-        from types import SimpleNamespace
         root = Path(__file__).resolve().parents[1]
         module_path = root / 'server/drlink-tcp-egress.py'
         spec = importlib.util.spec_from_file_location('drlink_tcp_egress_activation_test', module_path)
@@ -78,7 +77,7 @@ class ActivationAcknowledgementTests(unittest.TestCase):
             occupied.bind(('127.0.0.1', 0))
             occupied.listen(1)
             port = occupied.getsockname()[1]
-            state = SimpleNamespace(_servers={}, cache=mock.MagicMock())
+            state = module.TcpEgressState(mock.MagicMock())
             # Listener inventory now reads a private pinned policy snapshot.
             # Provide a healthy isolated plane rather than the obsolete shared
             # snapshot fixture; retain the actual socket bind collision.

@@ -138,6 +138,15 @@ if _BOUNDED is not None:
         request_timeout = 30.0
         daemon_threads = True
         reject_callback = staticmethod(_reject_busy)
+        max_parked = 0  # FRP callbacks have no held-claim lifecycle.
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            try:
+                self.enable_native_ingress()
+            except BaseException:
+                self.server_close()
+                raise
 else:
     AccessServer = None
 
@@ -384,7 +393,14 @@ def make_handler(cache: PolicyCache, plugin_path: str):
             sys.stderr.write("[drlink-access] %s - %s\n" % (self.address_string(), fmt % args))
 
         def _read_json(self):
-            raw_len = self.headers.get("Content-Length") or "0"
+            lengths = self.headers.get_all("Content-Length") or []
+            # FRP sends one fixed-length JSON callback. Never interpret an
+            # ambiguous framing as a successful policy request.
+            if self.headers.get_all("Transfer-Encoding") or len(lengths)>1:
+                return None
+            raw_len = lengths[0] if lengths else "0"
+            if not raw_len.isascii() or not raw_len.isdecimal():
+                return None
             try:
                 length = int(raw_len)
             except (TypeError, ValueError):
@@ -392,7 +408,11 @@ def make_handler(cache: PolicyCache, plugin_path: str):
             if length < 0 or length > 1_048_576:
                 return None
             try:
-                raw = self.rfile.read(length) if length else b"{}"
+                native = getattr(self.server, "native_framed_stream", None)
+                raw = ((native.read(self.rfile, length) if native is not None
+                        else self.rfile.read(length)) if length else b"{}")
+                if length and len(raw)!=length:
+                    return None
             except Exception:
                 return None
             try:
@@ -413,7 +433,11 @@ def make_handler(cache: PolicyCache, plugin_path: str):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            native = getattr(self.server, "native_framed_stream", None)
+            if native is None:
+                self.wfile.write(body)
+            else:
+                native.write(self.wfile.write, body, self.request)
 
         def _close_plane(self, plane, reusable=False):
             if plane is None:

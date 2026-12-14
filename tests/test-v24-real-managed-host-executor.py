@@ -142,8 +142,10 @@ class RealManagedHostExecutorTests(unittest.TestCase):
     def tearDown(self):
         for stop in self._stops:
             stop.set()
+        # Allow the 15 s signed completion request to finish before cleanup.
         for thread in self._threads:
-            thread.join(timeout=1)
+            thread.join(timeout=20)
+        live_workers = [thread for thread in self._threads if thread.is_alive()]
         try:
             self.bridge.close()
         except Exception:
@@ -169,10 +171,11 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         shutil.rmtree(self.server_tmp, ignore_errors=True)
         shutil.rmtree(self.agent_a_tmp, ignore_errors=True)
         shutil.rmtree(self.agent_b_tmp, ignore_errors=True)
+        self.assertFalse(live_workers, "signed AgentLoop workers did not stop")
 
     def _start_mgmt_worker(self, agent_root: str):
         stop = threading.Event()
-        loop = AgentLoop(agent_root=agent_root, stop_event=stop)
+        loop = AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=0)
         thread = threading.Thread(target=loop.run, daemon=True)
         thread.start()
         self._stops.append(stop)

@@ -3,6 +3,9 @@
 > **Status:** v2.4 operator guide
 > **Authority:** This guide does not redefine product behavior. Use the Product Master and CLI Master for normative semantics.
 
+
+> **Native Runtime scope update (2026-12-14):** For the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md), distinguish native asset selection and explicit legacy mode, Egress setup/relay, MCP public transport versus signed Management/Agent path, file/process helper execution, FRP callback transport and existing authoritative policy/nonce/job state. Record actual exact-source mode, counters, receipt and failure class; do not infer permission from connectivity, retry an ambiguous mutation, bypass TLS or claim an untested installed path. Remaining native paths are development work, not new public diagnostics commands.
+
 ## 1. Start with identity and role
 
 Run:

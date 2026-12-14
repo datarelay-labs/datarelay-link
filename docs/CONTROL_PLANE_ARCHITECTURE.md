@@ -6,6 +6,13 @@
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
+
+## Native Runtime boundary (expanded NRA; 2026-12-14)
+
+The existing schema/authority below remains current. At development candidate `c1414072`, native Egress relay/accept/HTTP I/O and Rust MCP front end/control transport are wired, and POSIX I/O lifecycle helpers are integrated. [NRA-1A/2A/2B/4A/3A](DATA_RELAY_ROADMAP.md) extend native runtime ownership to bounded connection setup, Management API transport and Held Claim waiting, Agent communication, account-bound File/Process Worker and FRP Access transport. Implement once in the current integration lane, then audit/freeze/test; no new policy engine or state authority.
+
+Python owns current identity/signature/MAC/nonce validation and commit, job claim/attempt/complete, policy/AI Access, audit and SQLite. Transport may wait asynchronously and use bounded versioned authenticated IPC; it cannot execute/claim without fresh authoritative acceptance or release capacity early on disconnect. No duplicate nonce store, implicit retry of mutations, stale grants, unauthorized native DB mutation or weaker transaction durability. Improve redundant nonce JSON I/O, lock/tail and transaction structure within this same authority. Preserve TLS, endpoints, OS identity/paths and protocol compatibility; conditional Grant Relay and Windows rewrite remain subject to the roadmap's boundaries. Qualify the whole expanded batch together under NRA-6.
+
 ## 1. Purpose and authority
 
 This document describes current internal control-plane structure and implementation constraints. It must not redefine the public model.
@@ -1104,8 +1111,7 @@ short-lived resource-bound `drauth_` access token. That access token is not the
 Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
 ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
-sessions; verify each actual client. DCR/CIMD clients remain unbound until an operator approves OAuth
-consent against a concrete AI Identity. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
+sessions; verify each actual client. Each DCR/CIMD authorization transaction remains unbound until explicit operator approval against a concrete AI Identity, including reconnect. The application registry is independent of AI Identity ownership. Legacy application aliases never select the principal of a new request. Pending approval, authorization codes and token grants carry the principal ID; existing grants and policies are retained. Static named Identity clients are unchanged. Legacy already-bound unapproved dynamic requests require fresh consent, not reassignment. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
 Issuer, resource, authorization endpoint, token endpoint, registration
 endpoint, and Protected Resource Metadata are taken from the configured
