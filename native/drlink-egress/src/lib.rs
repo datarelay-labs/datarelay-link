@@ -14,6 +14,10 @@ pub mod listener;
 pub mod public_accept;
 #[cfg(target_os = "linux")]
 pub mod http_io;
+#[cfg(target_os = "linux")]
+pub mod connect_setup;
+#[cfg(target_os = "linux")]
+pub mod client_hello;
 
 use libc::{c_int, c_void, pollfd};
 use std::panic::{catch_unwind, AssertUnwindSafe};

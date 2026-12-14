@@ -410,11 +410,18 @@ def happy_eyeballs_connect(
     stagger: float = HAPPY_EYEBALLS_DELAY,
     max_candidates: int = MAX_CONNECT_CANDIDATES,
     connect_sem: Optional[threading.BoundedSemaphore] = None,
+    native_io=None, cancelled=lambda: False,
 ) -> socket.socket:
     """Race validated IPv6/IPv4 candidates only. First success wins; losers closed."""
     if not validated_ips:
         raise OSError("no validated addresses")
     sem = connect_sem if connect_sem is not None else _OUTBOUND_CONNECT_SEM
+    if native_io is not None and connect_fn is default_connect:
+        return native_io.connect(validated_ips, port, timeout=total_timeout,
+            stagger=stagger, max_candidates=max_candidates, semaphore=sem,
+            cancelled=cancelled)
+    # Explicit internal fixture connectors are not replaced with real network
+    # dials. Installed native mode always uses the canonical default connector.
     v6 = [ip for ip in validated_ips if ":" in ip]
     v4 = [ip for ip in validated_ips if ":" not in ip]
     ordered = []

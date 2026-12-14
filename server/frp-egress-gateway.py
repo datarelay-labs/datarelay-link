@@ -144,6 +144,7 @@ def happy_eyeballs_connect(
     *,
     total_timeout=None,
     stagger=None,
+    native_io=None, cancelled=lambda: False,
 ):
     """Gateway wrapper so tests can mutate module-level HE budget/sem."""
     return RT.happy_eyeballs_connect(
@@ -155,6 +156,7 @@ def happy_eyeballs_connect(
         stagger=HAPPY_EYEBALLS_DELAY if stagger is None else stagger,
         max_candidates=MAX_CONNECT_CANDIDATES,
         connect_sem=_OUTBOUND_CONNECT_SEM,
+        native_io=native_io, cancelled=cancelled,
     )
 
 
@@ -174,10 +176,12 @@ class GatewayState:
         per_source_spool_bytes: int = DEFAULT_PER_SOURCE_SPOOL_BYTES,
         native_broker=None,
         native_http_io=None,
+        native_connect_io=None,
     ):
         self.cache = cache
         self.native_broker = native_broker
         self.native_http_io = native_http_io
+        self.native_connect_io = native_connect_io
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -1067,7 +1071,8 @@ def _connect_authorized(
     """Connect only to already-authorized candidate IPs (no re-resolve)."""
     try:
         sock = happy_eyeballs_connect(
-            gw.connect_fn, connect_ips, port, hostname, total_timeout=CONNECT_TIMEOUT
+            gw.connect_fn, connect_ips, port, hostname, total_timeout=CONNECT_TIMEOUT,
+            native_io=gw.native_connect_io, cancelled=lambda: gw.shutting_down
         )
         if gw.native_broker is not None:
             # Do not send HTTP or TLS bytes to a socket whose kernel peer
@@ -1283,7 +1288,7 @@ def _read_and_validate_client_hello(
     client: socket.socket,
     *,
     expected_hostname: str,
-    initial: bytes = b"",
+    initial: bytes = b"", native_io=None,
 ) -> tuple[Optional[bytes], Optional[str], Optional[str]]:
     """Buffer ClientHello, validate SNI == expected_hostname.
 
@@ -1294,7 +1299,8 @@ def _read_and_validate_client_hello(
     buf = bytearray(initial)
     deadline = time.monotonic() + CLIENT_HELLO_TIMEOUT
     while True:
-        status, detail = _parse_tls_client_hello_sni(bytes(buf))
+        status, detail = (native_io.parse_hello(buf) if native_io is not None
+                          else _parse_tls_client_hello_sni(bytes(buf)))
         if status == "ok":
             sni = detail
             expected_is_ip = False
@@ -1656,7 +1662,8 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             return
 
         raw_hello, observed, err = _read_and_validate_client_hello(
-            request, expected_hostname=host, initial=body_prefix
+            request, expected_hostname=host, initial=body_prefix,
+            native_io=gw.native_connect_io
         )
         if err is not None:
             # Post-CONNECT identity failures share one explicit deny reason.
@@ -2187,6 +2194,7 @@ def serve(
         server = ThreadedTCPServer((host, port), gw)
         if worker is not None:
             gw.native_http_io = worker.http_io()
+            gw.native_connect_io = worker.connect_io()
             server.enable_native_accept(worker)
         _write_effective_config(host, server.server_address[1], gw)
 

@@ -263,6 +263,118 @@ class NativeHttpIO:
                                       self._milliseconds(upstream.gettimeout())))
 
 
+class NativeConnectIO:
+    """Borrow the existing global attempt budget; return only numeric peers."""
+    _Cancel = ctypes.CFUNCTYPE(ctypes.c_bool)
+    _errors = (
+        "expected TLS handshake record", "TLS record too large", "expected ClientHello",
+        "extra handshake data", "ClientHello too short", "truncated ClientHello",
+        "truncated ClientHello extensions", "truncated extension", "ECH present",
+        "duplicate SNI", "invalid SNI", "invalid SNI list length", "invalid SNI entry",
+        "invalid SNI name", "ambiguous SNI", "non-ASCII SNI",
+        "extension length mismatch", "invalid ClientHello",
+    )
+
+    def __init__(self, library):
+        self.library = ctypes.CDLL(str(library))
+        self._race = self.library.drlink_connect_race_v1
+        self._race.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint16,
+                               ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64, self._Cancel]
+        self._race.restype = ctypes.c_int
+        self._parse = self.library.drlink_parse_client_hello_v1
+        self._parse.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        self._parse.restype = ctypes.c_int
+
+    def connect(self, candidates, port, *, timeout, stagger, max_candidates, semaphore,
+                cancelled):
+        if not 1 <= port <= 65535 or not 0 < timeout <= 60 or not 0 <= stagger <= 60:
+            raise OSError("invalid native connect limits")
+        try:
+            ips = [ipaddress.ip_address(ip) for ip in candidates]
+        except ValueError as exc:
+            raise OSError("invalid native numeric candidate") from exc
+        if any(getattr(ip, "scope_id", None) is not None for ip in ips):
+            raise OSError("scoped native candidate forbidden")
+        v6 = [ip for ip in ips if ip.version == 6]
+        v4 = [ip for ip in ips if ip.version == 4]
+        ordered = []
+        while v6 or v4:
+            if v6:
+                ordered.append(v6.pop(0))
+            if v4:
+                ordered.append(v4.pop(0))
+        ordered = ordered[:min(8, max(1,int(max_candidates)))]
+        if not ordered:
+            raise OSError("no validated addresses")
+        encoded = b"".join(bytes([ip.version]) + ip.packed.ljust(16,b"\x00") for ip in ordered)
+        deadline = time.monotonic() + timeout
+        acquired = 0
+        fd = -1
+        def should_cancel():
+            try:
+                return bool(cancelled())
+            except Exception:
+                return True
+        callback = self._Cancel(should_cancel)
+        try:
+            while not acquired:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0 or should_cancel():
+                    raise OSError("outbound connect attempt budget exhausted")
+                acquired = int(semaphore.acquire(timeout=min(.1,remaining)))
+            # Never block while holding one slot and waiting for more. This
+            # avoids deadlock across simultaneous multi-candidate requests.
+            while acquired < len(ordered) and semaphore.acquire(blocking=False):
+                acquired += 1
+            remaining = deadline-time.monotonic()
+            if remaining <= 0 or should_cancel():
+                raise OSError("native connect cancelled")
+            fd = self._race(encoded,len(ordered),port,acquired,
+                            max(1,int(remaining*1000)),int(stagger*1000),callback)
+            if fd < 0:
+                raise OSError("native connect failed")
+            sock = socket.socket(fileno=fd)
+            fd = -1
+            try:
+                peer = sock.getpeername()
+                if (ipaddress.ip_address(peer[0]) not in ordered or peer[1]!=port
+                        or should_cancel()):
+                    raise OSError("native connected peer mismatch or cancellation")
+                sock.settimeout(timeout)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            for _ in range(acquired):
+                semaphore.release()
+
+    def parse_hello(self, buf):
+        if not buf:
+            return "incomplete", None
+        if len(buf)>65536:
+            return "error","invalid ClientHello"
+        # The caller owns a bytearray; borrow it without bytes(buf) copies.
+        view = (ctypes.c_ubyte * len(buf)).from_buffer(buf)
+        out = ctypes.create_string_buffer(len(buf)+2)
+        try:
+            code = self._parse(view,len(buf),out,len(out))
+        finally:
+            del view
+        if code == 0:
+            return "incomplete",None
+        if code == 1:
+            return "ok",None
+        if code == 2:
+            n = int.from_bytes(out[:2],"big")
+            if n > len(buf):
+                return "error","invalid ClientHello"
+            return "ok",out[2:2+n].decode("ascii")
+        return "error",self._errors[-code-1] if -len(self._errors)<=code<0 else "invalid ClientHello"
+
+
 class NativeWorker:
     def __init__(self, executable, *, max_sessions, setup_workers=8,
                  policy_workers=4, completion_workers=2, revalidate_ms=2000,
@@ -331,7 +443,7 @@ class NativeWorker:
             if child_registry is not None:
                 child_registry.close()
 
-    def http_io(self):
+    def _companion_library(self):
         # Production selection uses the fixed root-owned asset pair and the
         # same manifest. Explicit development executable selection is already
         # a trusted internal seam; load its sibling only, not ambient paths.
@@ -339,7 +451,13 @@ class NativeWorker:
         if root in self.executable.parents:
             if self.executable != packaged_worker(root, require_http_io=True):
                 raise OSError("invalid installed HTTP worker path")
-        return NativeHttpIO(self.executable.with_name("libdrlink_egress.so"))
+        return self.executable.with_name("libdrlink_egress.so")
+
+    def http_io(self):
+        return NativeHttpIO(self._companion_library())
+
+    def connect_io(self):
+        return NativeConnectIO(self._companion_library())
 
     def register_listener(self, listener):
         from drlink_egress_handoff import _verify_channel

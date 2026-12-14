@@ -90,10 +90,12 @@ class TcpEgressState:
         dns_worker_limit: int = DEFAULT_DNS_WORKERS,
         native_broker=None,
         native_worker=None,
+        native_connect_io=None,
     ):
         self.cache = cache
         self.native_broker = native_broker
         self.native_worker = native_worker
+        self.native_connect_io = native_connect_io
         self.native_ingress_failed = threading.Event()
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
@@ -414,6 +416,7 @@ def handle_tcp_client(
                 port,
                 hostname,
                 total_timeout=RT.CONNECT_TIMEOUT,
+                native_io=state.native_connect_io, cancelled=lambda: state.shutting_down,
             )
             # Exact IP only — never pass hostname to connect for re-resolve.
             peer = upstream.getpeername()
@@ -752,7 +755,8 @@ def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) 
     stop = stop_event if stop_event is not None else threading.Event()
     try:
         state = TcpEgressState(cache, native_broker=worker.broker if worker is not None else None,
-                               native_worker=worker)
+                               native_worker=worker,
+                               native_connect_io=worker.connect_io() if worker is not None else None)
 
         def health_loop():
             while not stop.wait(1.0):
@@ -802,7 +806,7 @@ def _select_packaged_worker(mode):
     _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
-    return module.packaged_worker()
+    return module.packaged_worker(require_http_io=True)
 
 
 

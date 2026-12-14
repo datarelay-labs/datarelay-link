@@ -864,3 +864,56 @@ comparison is not actual-policy full-path or the FFI30% target. Management
 fixture identity/1s claim hold do not establish production root cause.
 No new benchmark during the added implementation batch. Earlier completion
 statements in this ledger apply only to I1–I4, not expanded scope.
+
+
+### NRA-1A source integration: validated numeric dial and ClientHello framing
+
+Linux Egress worker mode now loads two narrow versioned ABI functions
+from the same verified companion library. The native connection race
+operates in the existing bounded Python setup pool, with nonblocking
+numeric IPv4/IPv6 sockets, poll readiness, family interleave and stagger,
+an overall deadline, and bounded shutdown observation (100ms). No
+resolver, new per-candidate thread, new runtime service, TLS termination
+or policy evaluator. Python reserves the existing shared outbound attempt
+semaphore (one blocking bounded acquisition, additional nonblocking slots)
+before entering Rust. Native in-flight FD count cannot exceed the reserved
+slots; remaining candidates reuse them, maximum eight. RAII closes all
+losing or cancelled descriptors; only one connected CLOEXEC FD is
+transferred and Python verifies actual numeric peer and port before use.
+Native failure is terminal, no legacy retry. Explicit internal injected
+fixture connectors retain their original path. HTTP/CONNECT and Fixed
+TCP production worker selection wire this helper, while installed legacy
+default and separate management TLS Grant Relay remain unchanged.
+
+The native bounded ClientHello record/handshake and SNI extension parser
+preserves the existing status/error taxonomy, including incomplete,
+malformed, ECH and duplicate-name denials. It borrows the mutable buffered
+input without the old bytes(buf) copy; a complete single record requires
+no handshake copy. Fragmented records are bounded and reassembled by Rust;
+Python retains the existing bounded read/deadline and canonical hostname
+or IP binding, and forwards the exact original bytes only on success.
+This does not replace the existing policy, DNS/SSRF or audit decisions.
+No production service activation. The native dial is readiness-based in
+the existing bounded setup pool, not a rewrite of the whole setup pool
+into the worker Tokio runtime. Cancellation here observes gateway
+shutdown, not a new public cancellation protocol.
+
+Pinned Rust1.75 source compile and five new targeted tests PASS
+(sj_ed5a0ac3b5acbc4b5a46c52517a3bd68): IPv6 failure/IPv4 numeric
+success without Python dial threads or DNS, shared-slot exhaustion,
+candidate cap, cancellation/FD recovery, actual HTTP post-authorization
+seam, ClientHello legacy parity on every truncation/fragment boundary
+and deterministic mutations. Explicit ECH/duplicate SNI and three
+existing legacy connection/fragment contracts PASS
+(sj_93c2db2d1766144a2f80e70b96c428eb). Existing actual SQLite fixture
+wrong-peer refusal and worker lifecycle tests PASS
+(sj_ff5f66d0d2870a6ec59ce8c31bf5e733 for the three successful tests;
+sj_8d96f756df5ac4ef802215f584f1f60d for corrected parser/test selection,
+HTTP/Fixed TCP wrong-peer and worker exit; structure lint PASS).
+The initial test invocation contained a wrong fixture attribute and
+test name, corrected in the new test/rerun. Loopback post-authorization
+seam is not full positive public policy/real target qualification.
+NRA-1A selected source integration complete; actual-policy connection,
+concurrent full-path, teardown and performance qualification remain
+part of NRA-6. Native artifacts intentionally unchanged until the
+expanded inventory freeze. Continue NRA-2A/2B/4A/3A.

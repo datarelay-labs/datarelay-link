@@ -917,6 +917,197 @@ class HandoffTests(unittest.TestCase):
             sender.close()
             ingress.close()
 
+    def _native_setup(self):
+        from drlink_egress_worker import NativeConnectIO
+        executable = os.environ.get("DRLINK_NRA_WORKER")
+        if not executable:
+            self.skipTest("set DRLINK_NRA_WORKER")
+        return NativeConnectIO(Path(executable).with_name("libdrlink_egress.so"))
+
+    def test_native_numeric_race_uses_existing_budget_and_no_python_threads(self):
+        import threading
+        from unittest.mock import patch
+        import frp_egress_runtime as rt
+        native = self._native_setup()
+        budget = threading.BoundedSemaphore(1)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(2)
+            listener.settimeout(2)
+            port = listener.getsockname()[1]
+            # The IPv6 candidate fails locally, then the same reserved slot
+            # can be reused for the validated IPv4 address.
+            with patch.object(threading,"Thread",side_effect=AssertionError("Python dial thread")), \
+                    patch.object(socket,"getaddrinfo",side_effect=AssertionError("DNS forbidden")):
+                with rt.happy_eyeballs_connect(rt.default_connect,["::1","127.0.0.1"],
+                        port,"unused.test",total_timeout=2,stagger=.01,
+                        connect_sem=budget,native_io=native) as connected:
+                    self.assertEqual(connected.getpeername(),("127.0.0.1",port))
+                    self.assertFalse(connected.get_inheritable())
+                    accepted,_ = listener.accept()
+                    accepted.close()
+            self.assertTrue(budget.acquire(blocking=False))
+            self.assertFalse(budget.acquire(blocking=False))
+            budget.release()
+
+    def test_native_numeric_race_failure_cancel_and_limits_release_slots(self):
+        import threading
+        import frp_egress_runtime as rt
+        native=self._native_setup()
+        budget=threading.BoundedSemaphore(2)
+        with socket.socket() as closed_origin:
+            closed_origin.bind(("127.0.0.1",0))
+            port=closed_origin.getsockname()[1]
+            for candidates, cancelled in ((["127.0.0.1","::1"],lambda:False),
+                                           (["127.0.0.1"],lambda:True),
+                                           (["unresolved.invalid"],lambda:False),
+                                           (["fe80::1%lo"],lambda:False)):
+                before=len(os.listdir("/proc/self/fd"))
+                with self.assertRaises(OSError):
+                    native.connect(candidates,port,timeout=.1,stagger=.01,
+                        max_candidates=8,semaphore=budget,cancelled=cancelled)
+                self.assertEqual(len(os.listdir("/proc/self/fd")),before)
+                self.assertTrue(budget.acquire(blocking=False))
+                self.assertTrue(budget.acquire(blocking=False))
+                self.assertFalse(budget.acquire(blocking=False))
+                budget.release()
+                budget.release()
+            # Exhausted shared budget must not start another dial.
+            budget.acquire()
+            budget.acquire()
+            try:
+                with self.assertRaises(OSError):
+                    native.connect(["127.0.0.1"],port,timeout=.02,stagger=.01,
+                        max_candidates=8,semaphore=budget,cancelled=lambda:False)
+            finally:
+                budget.release()
+                budget.release()
+
+    def test_native_numeric_race_candidate_cap_and_inflight_cancel(self):
+        import threading
+        native=self._native_setup()
+        budget=threading.BoundedSemaphore(2)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(2)
+            listener.settimeout(.05)
+            port=listener.getsockname()[1]
+            # No listener on the IPv6 loopback at this IPv4-only port.
+            with self.assertRaises(OSError):
+                native.connect(["::1","127.0.0.1"],port,timeout=.2,stagger=.01,
+                    max_candidates=1,semaphore=budget,cancelled=lambda:False)
+            with self.assertRaises(socket.timeout):
+                listener.accept()
+            calls=[]
+            def cancel():
+                calls.append(True)
+                # First two checks are Python admission; third is the native
+                # pre-launch check, then cancel after launch/readiness.
+                return len(calls)>=4
+            before=len(os.listdir("/proc/self/fd"))
+            with self.assertRaises(OSError):
+                native.connect(["127.0.0.1"],port,timeout=.5,stagger=.01,
+                    max_candidates=1,semaphore=budget,cancelled=cancel)
+            self.assertGreaterEqual(len(calls),4)
+            self.assertEqual(len(os.listdir("/proc/self/fd")),before)
+            # The pending connection may reach the local accept queue, but
+            # the cancelled native socket must be closed, with no bytes sent.
+            try:
+                accepted,_=listener.accept()
+            except socket.timeout:
+                accepted=None
+            if accepted is not None:
+                with accepted:
+                    accepted.settimeout(.5)
+                    self.assertEqual(accepted.recv(1),b"")
+            self.assertTrue(budget.acquire(blocking=False))
+            self.assertTrue(budget.acquire(blocking=False))
+            self.assertFalse(budget.acquire(blocking=False))
+            budget.release()
+            budget.release()
+
+    def test_native_http_connect_seam_uses_numeric_race_without_python_dial(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import importlib.util
+        import threading
+        root=Path(__file__).resolve().parents[1]
+        spec=importlib.util.spec_from_file_location("nra_native_http_connect_seam",root/"server/frp-egress-gateway.py")
+        gateway=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gateway)
+        native=self._native_setup()
+        # This is the internal post-authorization seam, not a policy allow
+        # for loopback or a change to the public DNS/SSRF boundary.
+        state=SimpleNamespace(connect_fn=gateway.default_connect,native_broker=object(),
+                              native_connect_io=native,shutting_down=False)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(1)
+            listener.settimeout(2)
+            port=listener.getsockname()[1]
+            with patch.object(threading,"Thread",side_effect=AssertionError("Python dial thread")), \
+                    patch.object(gateway.EG,"emit_conn_log"):
+                sock,decision=gateway._connect_authorized(state,{"decision":"ALLOW"},
+                    hostname="fixture.invalid",port=port,connect_ips=["127.0.0.1"],cfg={})
+            self.assertIsNotNone(sock)
+            with sock:
+                self.assertEqual(sock.getpeername(),("127.0.0.1",port))
+                self.assertEqual(decision["outcome"],gateway.EG.AUDIT_CONNECTED)
+                accepted,_=listener.accept()
+                accepted.close()
+
+    def test_native_client_hello_parser_matches_canonical_status_and_binding(self):
+        import importlib.util
+        import random
+        root=Path(__file__).resolve().parents[1]
+        spec=importlib.util.spec_from_file_location("nra_setup_hello_fixture",root/"tests/test-egress-control.py")
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        gateway=module.EG_SERVER
+        native=self._native_setup()
+        hello=module.build_client_hello("allowed.test")
+        handshake=hello[5:]
+        split=3
+        def record(fragment):
+            return b"\x16\x03\x01"+len(fragment).to_bytes(2,"big")+fragment
+        fragmented=record(handshake[:split])+record(handshake[split:])
+        # Exercise all truncation boundaries and a fixed-seed malformed corpus.
+        samples=[hello[:i] for i in range(len(hello)+1)]
+        samples += [fragmented[:i] for i in range(len(fragmented)+1)]
+        samples += [hello+b"next",b"SSH",b"\x16\x03\x01\xff\xff",
+                    record(handshake+b"x"),module.build_client_hello("")]
+        # Explicit extension negatives are not left to random coverage.
+        body=handshake[4:]
+        extensions=body[43:]
+        def hello_with_extensions(ext):
+            data=body[:41]+len(ext).to_bytes(2,"big")+ext
+            return record(b"\x01"+len(data).to_bytes(3,"big")+data)
+        ech=hello_with_extensions(extensions+b"\xfe\x0d\x00\x04"+bytes(4))
+        duplicate=hello_with_extensions(extensions+extensions)
+        self.assertEqual(native.parse_hello(bytearray(ech)),("error","ECH present"))
+        self.assertEqual(native.parse_hello(bytearray(duplicate)),("error","duplicate SNI"))
+        samples.extend((ech,duplicate))
+        rng=random.Random(14)
+        for _ in range(300):
+            changed=bytearray(hello)
+            changed[rng.randrange(len(changed))]=rng.randrange(256)
+            samples.append(bytes(changed))
+        for i,sample in enumerate(samples):
+            with self.subTest(sample=i):
+                self.assertEqual(native.parse_hello(bytearray(sample)),
+                                 gateway._parse_tls_client_hello_sni(sample))
+        for expected in ("allowed.test","other.test"):
+            reader,writer=socket.socketpair()
+            with reader,writer:
+                writer.sendall(fragmented)
+                writer.shutdown(socket.SHUT_WR)
+                result=gateway._read_and_validate_client_hello(reader,
+                    expected_hostname=expected,native_io=native)
+                if expected=="allowed.test":
+                    self.assertEqual(result,(fragmented,"allowed.test",None))
+                else:
+                    self.assertEqual(result,(None,"allowed.test","SNI mismatch"))
+
     def test_native_http_framing_and_exact_body_boundaries(self):
         from drlink_egress_worker import NativeHttpIO
         executable = os.environ.get("DRLINK_NRA_WORKER")
@@ -1137,6 +1328,7 @@ class HandoffTests(unittest.TestCase):
         state.native_broker = owned.broker
         if name == "http":
             state.native_http_io = owned.http_io()
+            state.native_connect_io = owned.connect_io()
         return module, fixture, owned
 
     def test_actual_sqlite_policy_native_connect_rejects_wrong_kernel_peer_before_payload(self):
