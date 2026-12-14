@@ -12,7 +12,7 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "4a23082d1b1d92452121f562f0935ad389229a59",
+  "source_head": "b26a697cb6e2c73129fef650a4ec308270b33692",
   "sources": {
     "native/drlink-mcp-runtime/src/file_ops.rs": "54af0be0901c0ac6bb347e85484d296c62b526fb2c9d87b6f975ce5d6ba012d1",
     "native/drlink-mcp-server/Cargo.lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",

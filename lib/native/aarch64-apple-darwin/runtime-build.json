@@ -6,13 +6,13 @@
   },
   "executables": {},
   "libraries": {
-    "libdrlink_egress.dylib": "b91d112165257cc5d1ccd0fb471319a4fa84b5dadfa20ac057299ff3e07c4c73",
+    "libdrlink_egress.dylib": "f691359aa43f79e2adf689d07fead3fc531879e06ec3f62ca52462a1b18ccf8a",
     "libdrlink_mcp_runtime.dylib": "6974d40c4353f79dc4be3966fbb31cc867f90cf17ba9bf487e47358450053b93"
   },
   "linker": "cc",
   "linker_version": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "4a23082d1b1d92452121f562f0935ad389229a59",
+  "source_head": "b26a697cb6e2c73129fef650a4ec308270b33692",
   "target": "aarch64-apple-darwin"
 }
