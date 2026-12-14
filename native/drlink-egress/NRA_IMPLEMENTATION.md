@@ -1250,3 +1250,31 @@ nonce load/save, registry lock wait/hold, auth, deferred/resume, recovery,
 claim/completion), and durable job-state histogram before final assertion.
 No runtime tests or benchmarks in this implementation batch; syntax/diff
 checks only. Product and native build source changes must remain distinct.
+
+
+### Completeness re-audit source closure — 2026-12-14
+
+Re-audit of original Claude report and actual a52dde3e callsites found R0
+metrics coverage and Claim work reservation unfinished. The five admitted
+native paths remain integrated. Added process-local fixed metrics, separate
+native use and fixed fallback reasons, actual selected-account worker path
+counts, and rate-limited nonsecret existing service-log snapshots. Egress
+broker effective mode/active/peak/operation counters and Rust Worker actual
+pending payload/high-water bytes use one private inherited Unix datagram
+channel with fixed versioned query and opaque correlation; no public route,
+timer, policy dependency, extra socket per session or payload exposure.
+DRNE4 READY supersedes DRNE3 for the production Worker/broker pair; old
+probe invocation stays compatible. Missing/stale telemetry is unknown, not
+zero. Native and Python policy paths remain fail-closed. Claim-specific work
+gate applies to initial and resumed native claims and reserves four
+non-claim slots within the existing 32-slot global bound (one at cap2).
+Overload before signed admission consumes no nonce and changes no state.
+TLS/headers and idle HTTP connection admission remain shared and bounded;
+not a guarantee against arbitrary unauthenticated ingress flooding.
+Keep old Worker opt-in default until qualification and owner-approved
+deployment. No full TLS/Windows/Grant Relay rewrite or authority change.
+Focused checks only: pinned Rust compile, helper selection/usage metrics,
+private snapshot, real Worker active/peak/queued bytes/receipt, native
+listener classes, actual signed TLS Claim admission/resume saturation,
+Completion, Heartbeat, replay and shutdown. No full suite, performance
+benchmark/tuning or installed service mutation in this implementation batch.

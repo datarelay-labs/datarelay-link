@@ -5538,7 +5538,25 @@ def make_handler(allocator):
                         ),
                     )
 
-            self._with_slot(_handle)
+            # Classify the canonical request target before body/DB/nonce
+            # work. Reserve capacity for completion/heartbeat/control.
+            # A refused claim has no mutation or nonce side effect.
+            if (self._request_path() == '/v1/ai-jobs/claim'
+                    and getattr(self.server, 'native_deferred', None) is not None):
+                if not self.server.try_claim_work():
+                    self.close_connection = True
+                    enc = self.headers.get_all('Transfer-Encoding') or []
+                    self._reject_request_body(
+                        503, api_error('server is busy; retry later', 'SERVER_BUSY'),
+                        self._content_length(required=True), transfer_encoding=enc or None,
+                        has_content_length='Content-Length' in self.headers)
+                    return
+                try:
+                    self._with_slot(_handle)
+                finally:
+                    self.server.release_claim_work()
+            else:
+                self._with_slot(_handle)
 
         def do_DELETE(self):
             def _handle():

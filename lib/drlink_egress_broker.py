@@ -214,21 +214,33 @@ class NativeRelayBroker:
     A False result means the caller retains terminal cleanup, but TCP socket
     ownership is always consumed. Never retry through a legacy relay.
     """
-    def __init__(self, coordinator, connect_control, worker_uid, *, setup_workers=8):
+    def __init__(self, coordinator, connect_control, worker_uid, *, setup_workers=8,
+                 worker_metrics=None):
         self.coordinator = coordinator
         self.connect_control = connect_control
         self.worker_uid = worker_uid
+        self._worker_metrics = worker_metrics
         self.setup = SetupPool(setup_workers)
         self._metrics_lock = threading.Lock()
         self._metrics = dict.fromkeys((
             "handoff_attempted", "handoff_admitted", "handoff_rejected",
             "terminal_receipts", "terminal_missing", "relay_upstream_bytes",
             "relay_downstream_bytes", "http_response_attempted",
+            "active_sessions", "peak_active_sessions",
+            "native_accept_calls", "native_connect_calls", "native_client_hello_calls",
+            "native_http_head_calls", "native_http_body_calls",
+            "native_http_spool_calls", "native_http_send_calls",
         ), 0)
+
+    def record_native_call(self, name):
+        self._metric(**{name: 1})
 
     def runtime_snapshot(self):
         with self._metrics_lock:
-            return dict(self._metrics)
+            snapshot = dict(self._metrics)
+        if self._worker_metrics is not None:
+            snapshot.update(self._worker_metrics())
+        return snapshot
 
     def _metric(self, **increments):
         with self._metrics_lock:
@@ -246,9 +258,9 @@ class NativeRelayBroker:
 
         def measured_complete(receipt):
             if receipt is None:
-                self._metric(terminal_missing=1)
+                self._metric(terminal_missing=1, active_sessions=-1)
             else:
-                self._metric(terminal_receipts=1,
+                self._metric(terminal_receipts=1, active_sessions=-1,
                     relay_upstream_bytes=receipt["upstream_bytes"],
                     relay_downstream_bytes=receipt["downstream_bytes"])
             complete(receipt)
@@ -263,14 +275,22 @@ class NativeRelayBroker:
             transfer(channel, client, upstream, worker_uid=self.worker_uid,
                 session=session_id, revision=revision,
                 client_peer=client_peer, upstream_peer=upstream_peer, mode=mode)
-            owned = self.coordinator.submit(broker, measured_complete)
+            # The callback can finish before submit returns. Serialize its
+            # terminal accounting with admission so active never goes negative.
+            with self._metrics_lock:
+                owned = self.coordinator.submit(broker, measured_complete)
+                if owned:
+                    self._metrics["handoff_admitted"] += 1
+                    self._metrics["active_sessions"] += 1
+                    self._metrics["peak_active_sessions"] = max(
+                        self._metrics["peak_active_sessions"], self._metrics["active_sessions"])
             return owned
         except Exception:
             LOG.warning("native egress handoff failed closed")
             return False
         finally:
-            self._metric(**{"handoff_admitted" if owned else "handoff_rejected": 1})
             if not owned:
+                self._metric(handoff_rejected=1)
                 try:
                     if broker is not None:
                         broker.close()

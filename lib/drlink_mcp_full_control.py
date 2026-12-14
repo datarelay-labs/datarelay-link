@@ -50,6 +50,7 @@ from drlink_mcp_runtime import (
     native_output_page,
     native_process_io_available,
     open_native_file_ops,
+    record_file_worker_path,
 )
 
 WINDOW = 1024 * 1024
@@ -888,9 +889,21 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
         for prefix in (str(rule or "").removesuffix("/**").rstrip("/") or "/"
                        for rule in patterns)
     )
-    binary = _native_file_worker() if action=="list_processes" or canonical_rules else None
+    compatible = action == "list_processes" or canonical_rules
+    try:
+        binary = _native_file_worker() if compatible else None
+    except Exception:
+        record_file_worker_path("rejected")
+        raise
     if binary is not None:
+        record_file_worker_path("direct_ps" if action == "list_processes" else "native_binary")
         return _execute_native_file_action(binary,action,arguments,patterns,account)
+    if not compatible:
+        record_file_worker_path("python_account_alias")
+    elif os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "python":
+        record_file_worker_path("python_explicit")
+    else:
+        record_file_worker_path("python_unavailable")
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,

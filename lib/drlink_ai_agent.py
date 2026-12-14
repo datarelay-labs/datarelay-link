@@ -598,6 +598,7 @@ class AgentLoop:
             self._run_loop()
 
     def _run_loop(self) -> None:
+        from drlink_mcp_runtime import publish_runtime_metrics
         while not self.stop_event.is_set():
             found = 0
             failed = False
@@ -607,6 +608,7 @@ class AgentLoop:
             except Exception:
                 found = 0
                 failed = True
+            publish_runtime_metrics()
             delay = self._next_delay(found, failed, time.monotonic() - started)
             if delay > 0:
                 self.stop_event.wait(delay)

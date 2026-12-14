@@ -75,6 +75,109 @@ class PythonDispatchBudgetTests(unittest.TestCase):
         after["dispatch_rust"] = -1
         self.assertGreaterEqual(runtime.runtime_metrics_snapshot()["dispatch_rust"], 0)
 
+    def test_new_helper_selection_records_explicit_missing_and_abi_reasons(self):
+        before = runtime.runtime_metrics_snapshot()
+        factories = (runtime.open_native_file_ops, runtime.open_native_framed_stream,
+                     runtime.open_native_listener_accept,
+                     lambda: runtime.open_native_deadline_queue(2))
+        with mock.patch.object(runtime.sys, "platform", "linux"):
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "python"}):
+                for factory in factories:
+                    self.assertIsNone(factory())
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "auto"}), \
+                    mock.patch.object(runtime, "_native_process_drain", return_value=None):
+                for factory in factories:
+                    self.assertIsNone(factory())
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "auto"}), \
+                    mock.patch.object(runtime, "_native_process_drain", return_value=True), \
+                    mock.patch.object(runtime, "_PROCESS_LIBRARY", object()):
+                for factory in factories:
+                    self.assertIsNone(factory())
+            with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "rust"}), \
+                    mock.patch.object(runtime, "_native_process_drain", return_value=True), \
+                    mock.patch.object(runtime, "_PROCESS_LIBRARY", object()):
+                for factory in factories:
+                    with self.assertRaises(RuntimeError):
+                        factory()
+        after = runtime.runtime_metrics_snapshot()
+        for operation in ("file", "framing", "listener", "deadline"):
+            self.assertEqual(after[operation+"_python_explicit"]-before[operation+"_python_explicit"],1)
+            self.assertEqual(after[operation+"_python_auto_fallback"]-before[operation+"_python_auto_fallback"],2)
+            self.assertEqual(after[operation+"_library_unavailable"]-before[operation+"_library_unavailable"],1)
+            self.assertEqual(after[operation+"_abi_unavailable"]-before[operation+"_abi_unavailable"],2)
+            self.assertEqual(after[operation+"_rust_required_unavailable"]-before[operation+"_rust_required_unavailable"],1)
+
+    def test_new_native_helper_calls_and_private_periodic_snapshot(self):
+        import io
+        import socket
+        import tempfile
+        from contextlib import redirect_stderr
+        machine = __import__("platform").machine().lower()
+        linux = sys.platform.startswith("linux")
+        target = ({"x86_64":"x86_64-unknown-linux-gnu", "amd64":"x86_64-unknown-linux-gnu",
+                   "aarch64":"aarch64-unknown-linux-gnu", "arm64":"aarch64-unknown-linux-gnu"}.get(machine)
+                  if linux else "aarch64-apple-darwin" if sys.platform=="darwin"
+                  and machine in ("arm64","aarch64") else None)
+        if target is None:
+            self.skipTest("supported native helper platform required")
+        library = Path(EXPLICIT_LIBRARY) if EXPLICIT_LIBRARY else ROOT / "lib/native" / target / LIBRARY_NAME
+        if not library.is_file():
+            self.skipTest("packaged native helper not available")
+        before = runtime.runtime_metrics_snapshot()
+        with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME":"rust",
+                                         "DRLINK_MCP_NATIVE_LIBRARY":str(library)}):
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root).resolve() / "data"
+                path.write_bytes(b"fixture")
+                self.assertEqual(runtime.open_native_file_ops().operate(1,path)[1],b"fixture")
+            framed = runtime.open_native_framed_stream()
+            self.assertEqual(framed.read(io.BytesIO(b"abc"),3),b"abc")
+            local, remote = socket.socketpair()
+            with local, remote:
+                sink = io.BytesIO()
+                framed.write(sink.write,b"def",local)
+                self.assertEqual(sink.getvalue(),b"def")
+            if linux:
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1",0))
+                    listener.listen(1)
+                    listener.setblocking(False)
+                    with socket.create_connection(listener.getsockname()) as peer:
+                        accepted,_ = runtime.open_native_listener_accept().accept(listener)
+                        accepted.close()
+            else:
+                self.assertIsNone(runtime.open_native_listener_accept())
+            queue = runtime.open_native_deadline_queue(2)
+            try:
+                token = queue.reserve()
+                self.assertTrue(token)
+                self.assertTrue(queue.arm(token,1))
+                self.assertTrue(queue.notify(token))
+                self.assertEqual(queue.take(),token)
+                queue.remove(token)
+            finally:
+                queue.stop()
+                queue.close()
+        after = runtime.runtime_metrics_snapshot()
+        for op in ("file","framing","listener","deadline"):
+            self.assertEqual(after[op+"_rust"]-before[op+"_rust"],int(linux or op!="listener"))
+        self.assertEqual(after["listener_platform_unsupported"]-before["listener_platform_unsupported"],int(not linux))
+        for name in runtime._NATIVE_CALLS:
+            self.assertEqual(after[name+"_calls"]-before[name+"_calls"],int(linux or name!="listener_accept"))
+        stream = io.StringIO()
+        with mock.patch.object(runtime,"_METRICS_NEXT",0.0), \
+                mock.patch.object(runtime,"_METRICS_LAST",{}), redirect_stderr(stream):
+            runtime.publish_runtime_metrics()
+            runtime.publish_runtime_metrics()
+        rows = stream.getvalue().splitlines()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(__import__("json").loads(rows[0].split(" ",1)[1]),after)
+        with mock.patch.object(runtime,"_METRICS_NEXT",0.0), \
+                mock.patch.object(runtime,"_METRICS_LAST",{}), \
+                mock.patch("builtins.print",side_effect=OSError("closed log")):
+            self.assertFalse(runtime.publish_runtime_metrics())
+        self.assertEqual(runtime.runtime_metrics_snapshot()["publish_failed"],after["publish_failed"]+1)
+
     def test_private_control_metrics_has_fixed_nonsecret_keys(self):
         from drlink_mcp_control import _dispatch
         reply = _dispatch(None, {"op": "runtime_metrics"})

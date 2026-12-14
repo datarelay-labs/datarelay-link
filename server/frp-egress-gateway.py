@@ -2134,6 +2134,7 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
             "dns_worker_limit": gw.dns_worker_limit,
             "dns_workers_busy": gw.dns.workers_busy,
             "dns_pending": gw.dns.pending_count,
+            "relay_mode": ("worker" if gw.native_broker is not None else "legacy"),
             "relay_runtime": RT.relay_runtime_snapshot(),
             "native_worker_runtime": (gw.native_broker.runtime_snapshot()
                 if gw.native_broker is not None else None),

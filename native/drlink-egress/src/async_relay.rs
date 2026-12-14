@@ -4,13 +4,62 @@
 //! authority watch starts true; ANY change or sender loss permanently revokes it.
 //! No forwarding while initial/periodic authorization is pending.
 use super::{Buffer, CHUNK, MAX_BUFFER};
-use std::{future::Future, io, time::Duration};
+use std::{
+    future::Future, io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
     sync::watch,
     time::{self, Instant},
 };
+
+// Process-local aggregate payload occupancy, not allocated RSS or kernel
+// socket buffers. The single-threaded Worker serves snapshots on its private
+// inherited channel. No per-payload IPC or periodic timer is required.
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static PENDING: AtomicU64 = AtomicU64::new(0);
+static PEAK_PENDING: AtomicU64 = AtomicU64::new(0);
+
+pub fn buffer_metrics() -> [u64; 3] {
+    [
+        ACTIVE.load(Ordering::Relaxed),
+        PENDING.load(Ordering::Relaxed),
+        PEAK_PENDING.load(Ordering::Relaxed),
+    ]
+}
+
+struct BufferGauge(u64);
+
+impl BufferGauge {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self(0)
+    }
+
+    fn update(&mut self, pending: usize) {
+        let pending = pending as u64;
+        if pending > self.0 {
+            let delta = pending - self.0;
+            let total = PENDING.fetch_add(delta, Ordering::Relaxed) + delta;
+            PEAK_PENDING.fetch_max(total, Ordering::Relaxed);
+        } else if pending < self.0 {
+            PENDING.fetch_sub(self.0 - pending, Ordering::Relaxed);
+        }
+        self.0 = pending;
+    }
+}
+
+impl Drop for BufferGauge {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(self.0, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -130,6 +179,7 @@ where
         return result;
     }
     let (mut c2u, mut u2c) = (buffer(), buffer());
+    let mut gauge = BufferGauge::new();
     let (mut cr, mut ur, mut cw, mut uw) = (true, true, true, true);
     // Allocate on first read; idle tasks do not carry a 64 KiB scratch.
     // Match the legacy native read quantum while retaining per-event policy
@@ -276,6 +326,7 @@ where
             },
             _ => break Outcome::IoError,
         }
+        gauge.update(c2u.len() + u2c.len());
     };
     result
 }

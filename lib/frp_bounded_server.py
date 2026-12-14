@@ -79,8 +79,30 @@ class BoundedThreadingMixIn:
     def enable_native_deferred(self):
         from drlink_mcp_runtime import open_native_deadline_queue
         queue = open_native_deadline_queue(int(self.max_parked))
+        # Reserve non-claim application capacity inside the existing global
+        # active limit. Both newly admitted and resumed claims use this gate.
+        # TLS/header parsing is still bounded by the shared ingress limit;
+        # an unauthenticated connection flood is not a classified claim.
+        self._claim_sem = None
+        if queue is not None and self.max_concurrent > 1:
+            reserve = min(4, max(1, int(self.max_concurrent) // 4))
+            self._claim_sem = threading.BoundedSemaphore(int(self.max_concurrent) - reserve)
         self.native_deferred = (DeferredRequests(self, queue)
                                 if queue is not None else None)
+
+    def try_claim_work(self):
+        gate = getattr(self, "_claim_sem", None)
+        return gate is None or gate.acquire(blocking=False)
+
+    def release_claim_work(self):
+        gate = getattr(self, "_claim_sem", None)
+        if gate is not None:
+            gate.release()
+
+    def service_actions(self):
+        from drlink_mcp_runtime import publish_runtime_metrics
+        publish_runtime_metrics()
+        super().service_actions()
 
     def server_close(self):
         try:
@@ -327,8 +349,14 @@ class DeferredRequests:
             if not token:
                 self._workers.release()
                 return
-            # Do not accumulate a second unbounded executor queue.
+            # Claim continuations cannot consume reserved non-claim work.
+            # Acquire without waiting for a claim permit while holding ingress.
+            if not self.server.try_claim_work():
+                self._workers.release()
+                self.arm(token, .01)
+                continue
             if not self.server._slot_sem.acquire(timeout=.1):
+                self.server.release_claim_work()
                 self._workers.release()
                 self.arm(token, .01)
                 continue
@@ -336,12 +364,14 @@ class DeferredRequests:
                 task = self._tasks.get(token)
             if task is None:
                 self.server._slot_sem.release()
+                self.server.release_claim_work()
                 self._workers.release()
                 continue
             try:
                 self._pool.submit(self._resume, token, task)
             except RuntimeError:
                 self.server._slot_sem.release()
+                self.server.release_claim_work()
                 self._workers.release()
                 self.cancel(token)
 
@@ -359,6 +389,7 @@ class DeferredRequests:
                     self.arm(token, delay)
             finally:
                 self.server._slot_sem.release()
+                self.server.release_claim_work()
                 self._workers.release()
 
     def close(self):

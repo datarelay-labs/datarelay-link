@@ -22,7 +22,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parent_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     let ready_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     let registry_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
+    let metrics_fd: Option<RawFd> = args.next().map(|value| value.parse()).transpose()?;
     if args.next().is_some()
+        || metrics_fd.is_some_and(|value| {
+            value < 3 || value == fd || Some(value) == parent_fd
+                || Some(value) == ready_fd || Some(value) == registry_fd
+                || registry_fd.is_none()
+        })
         || registry_fd.is_some_and(|value| {
             value < 3 || value == fd || Some(value) == parent_fd || Some(value) == ready_fd
         })
@@ -68,6 +74,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    let metrics = match metrics_fd {
+        Some(raw) => {
+            if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            let socket = std::os::unix::net::UnixDatagram::from(owned);
+            // Only the supervisor-provisioned connected local channel is
+            // accepted. Never bind a telemetry listener or pathname.
+            socket.peer_addr()?;
+            socket.set_nonblocking(true)?;
+            Some(socket)
+        }
+        None => None,
+    };
+    let has_metrics = metrics.is_some();
     let has_registry = registry.is_some();
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -92,6 +114,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tx.send(true);
         });
         let registry_stop = rx.clone();
+        // An optional, private connected datagram channel from the owning
+        // broker. Fixed records contain only an opaque sample tag and three
+        // aggregate counters. Telemetry loss does not affect forwarding.
+        let metrics_task = match metrics {
+            Some(socket) => {
+                let socket = tokio::net::UnixDatagram::from_std(socket)?;
+                Some(tokio::spawn(async move {
+                    let mut request = [0u8; 14];
+                    loop {
+                        match socket.recv(&mut request).await {
+                            Ok(13) if &request[..5] == b"DRNM\x01" => {
+                                let mut response = [0u8; 37];
+                                response[..13].copy_from_slice(&request[..13]);
+                                for (index, value) in
+                                    drlink_egress::async_relay::buffer_metrics().iter().enumerate()
+                                {
+                                    let start = 13 + index * 8;
+                                    response[start..start + 8].copy_from_slice(&value.to_be_bytes());
+                                }
+                                let _ = socket.try_send(&response);
+                            }
+                            Ok(_) => {},
+                            Err(_) => break,
+                        }
+                    }
+                }))
+            }
+            None => None,
+        };
         let relay = listener::serve_ready(fd, Config {
             broker_uid: uid,
             max_sessions: limit,
@@ -100,7 +151,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, rx, move || {
             if let Some(fd) = ready {
                 use std::io::Write;
-                std::fs::File::from(fd).write_all(if has_registry { b"DRNE3 READY\n" } else { b"DRNE2 READY\n" })?;
+                std::fs::File::from(fd).write_all(if has_metrics {
+                    b"DRNE4 READY\n"
+                } else if has_registry {
+                    b"DRNE3 READY\n"
+                } else {
+                    b"DRNE2 READY\n"
+                })?;
             }
             Ok(())
         });
@@ -111,6 +168,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => relay.await,
         };
         watcher.abort();
+        if let Some(task) = metrics_task {
+            task.abort();
+        }
         let stats = result?;
         eprintln!("NRA_WORKER_STOP accepted={} rejected_peer={} rejected_capacity={} completed={} receipts_queued={} failed={}",
             stats.accepted, stats.rejected_peer, stats.rejected_capacity, stats.completed,

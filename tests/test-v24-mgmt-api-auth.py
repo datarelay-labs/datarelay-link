@@ -308,6 +308,153 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
 
+    def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
+        """Actual TLS: both admission and resume share a claim-only limit.
+
+        Hold one classified claim at a deterministic seam, not a timing
+        race. Another signed claim is refused before nonce/DB mutation;
+        completion and lifecycle still pass their real signed handlers.
+        """
+        import http.client
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("native Linux ingress required")
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        # Create two already-running jobs; completion must still be admitted
+        # when the only claim work permit is occupied.
+        for _ in range(2):
+            self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=60)
+        jobs = self.seed.claim_ai_jobs(MACHINE_A,limit=2)
+        self.assertEqual(len(jobs),2)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        self.assertIsNotNone(server.native_deferred)
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        watcher = get_watcher(self.seed.db_file)
+        entered, release = threading.Event(), threading.Event()
+        resumed, resume_release = threading.Event(), threading.Event()
+        claim_path = "/v1/ai-jobs/claim"
+        complete_path = "/v1/ai-jobs/complete"
+        lifecycle_path = "/v1/agent-lifecycle"
+        body = b'{"limit":1,"wait_ms":25000}'
+        dispatch = self.mod.MGMT_SYNC.handle_allocator_http
+        resume = self.mod.MGMT_SYNC.resume_deferred_ai_claim
+        port = server.server_address[1]
+
+        def blocked_dispatch(plane, method, path, *args, **kwargs):
+            if path == claim_path:
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("claim test release missing")
+            return dispatch(plane,method,path,*args,**kwargs)
+
+        def blocked_resume(*args, **kwargs):
+            resumed.set()
+            if not resume_release.wait(8):
+                raise RuntimeError("resume test release missing")
+            return resume(*args,**kwargs)
+
+        def post(path, payload, op):
+            headers,_,nonce,_ = _signed_headers(key,MACHINE_A,payload,op,"POST",path)
+            headers["Connection"] = "close"
+            connection = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=15)
+            try:
+                connection.request("POST",path,payload,headers)
+                response = connection.getresponse()
+                return response.status,json.loads(response.read()),nonce
+            finally:
+                connection.close()
+
+        def verified(receipt):
+            code,payload,nonce = receipt
+            self.assertEqual(code,200,payload)
+            self.assertEqual(payload["request_nonce"],nonce)
+            received = payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+            return payload
+
+        def check_busy_then_complete(job):
+            status,payload,rejected_nonce = post(claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+            self.assertEqual(status,503,payload)
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,rejected_nonce,int(time.time())))
+            completion = json.dumps({"id":job["id"],"claim_token":job["claim_token"],
+                "attempt_id":job["attempt_id"],"result":{"ok":True}}).encode()
+            self.assertTrue(verified(post(complete_path,completion,MGMT.MGMT_OP_AI_JOB_COMPLETE))["ok"])
+            self.assertEqual(self.seed.get_ai_job(job["id"])["status"],"done")
+            verified(post(lifecycle_path,b'{"state":"connected"}',MGMT.MGMT_OP_AGENT_LIFECYCLE))
+            # Health/control also has a free ingress slot despite claim work.
+            c = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            try:
+                c.request("GET","/healthz",headers={"Connection":"close"})
+                response = c.getresponse()
+                self.assertEqual(response.status,200,response.read())
+            finally:
+                c.close()
+
+        try:
+            with mock.patch.object(self.mod.MGMT_SYNC,"handle_allocator_http",side_effect=blocked_dispatch), \
+                 mock.patch.object(self.mod.MGMT_SYNC,"resume_deferred_ai_claim",side_effect=blocked_resume), \
+                 ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(post,claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    check_busy_then_complete(jobs[0])
+                    release.set()
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
+                    new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                        client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                        patterns=["/fixture"],timeout=30)
+                    resume_release.set()
+                    reply = verified(pending.result(timeout=5))
+                    self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
+                finally:
+                    release.set()
+                    resume_release.set()
+                    # If a test assertion fails while the request is held,
+                    # close its exact listener rather than wait 25 seconds.
+                    if not pending.done():
+                        server.shutdown()
+                        thread.join(2)
+                        server.server_close()
+        finally:
+            release.set()
+            resume_release.set()
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+            watcher.stop()
+        self.assertEqual(server._parked,0)
+        self.assertTrue(server.try_claim_work())
+        server.release_claim_work()
+
     def test_native_agent_signed_https_reuse_proxy_and_no_replay(self):
         import threading
         from unittest import mock

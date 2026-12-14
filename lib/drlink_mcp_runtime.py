@@ -17,9 +17,106 @@ _LOG = logging.getLogger(__name__)
 # Process-local, fixed cardinality counters. Count dispatches/allocations,
 # not bytes, identity, job IDs or arguments; do not expose on public health.
 _METRICS_LOCK = threading.Lock()
-_OPERATIONS = ("capture", "drain", "output", "dispatch", "signal")
+_OPERATIONS = ("capture", "drain", "output", "dispatch", "signal",
+               "file", "framing", "listener", "deadline")
+_NATIVE_CALLS = ("file_operation", "frame_read", "frame_write", "listener_accept",
+                 "deadline_reserve", "deadline_arm", "deadline_notify", "deadline_take")
 _SELECTIONS = ("rust", "python_explicit", "python_auto_fallback", "rust_required_unavailable")
 _METRICS = {op + "_" + kind: 0 for op in _OPERATIONS for kind in _SELECTIONS}
+_METRICS.update({name + "_calls": 0 for name in _NATIVE_CALLS})
+_METRICS.update({op + "_" + reason: 0
+                 for op in ("file", "framing", "listener", "deadline")
+                 for reason in ("library_unavailable", "abi_unavailable", "platform_unsupported",
+                                "native_init_failed")})
+_FILE_WORKER_PATHS = ("native_binary", "direct_ps", "python_explicit",
+                      "python_account_alias", "python_unavailable", "rejected")
+_METRICS.update({"file_worker_" + path: 0 for path in _FILE_WORKER_PATHS})
+_METRICS["publish_failed"] = 0
+_METRICS_LAST = {}
+_METRICS_NEXT = 0.0
+
+
+def record_file_worker_path(path):
+    """Count selected-account execution path, not the authorized operand."""
+    if path not in _FILE_WORKER_PATHS:
+        raise ValueError("unknown file worker path")
+    with _METRICS_LOCK:
+        _METRICS["file_worker_" + path] += 1
+
+
+def _record_native_call(name):
+    with _METRICS_LOCK:
+        _METRICS[name + "_calls"] += 1
+
+
+def publish_runtime_metrics():
+    """Bounded process-local diagnostics in the existing service log.
+
+    No public endpoint, identity, request values or additional timer/thread.
+    The normal service loop calls this; only changed counters are emitted.
+    """
+    import json
+    global _METRICS_NEXT, _METRICS_LAST
+    with _METRICS_LOCK:
+        now = time.monotonic()
+        if now < _METRICS_NEXT or _METRICS == _METRICS_LAST:
+            return
+        snapshot = dict(_METRICS)
+        _METRICS_LAST = snapshot
+        _METRICS_NEXT = now + 60.0
+    try:
+        print("DRLINK_NATIVE_RUNTIME " + json.dumps(snapshot, sort_keys=True),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A closed log stream cannot become a job or transport failure.
+        # Retain a bounded diagnostic and retry on the normal next interval.
+        with _METRICS_LOCK:
+            _METRICS["publish_failed"] += 1
+        return False
+    return True
+
+
+def _select_helper(operation, symbols, constructor, *, linux_only=False):
+    mode = os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower()
+    if mode not in ("auto", "python", "rust"):
+        raise ValueError("DRLINK_MCP_RUNTIME must be auto, python or rust")
+    if mode == "python":
+        _record_selection(operation, False, mode=mode)
+        return None
+    reason = None
+    if linux_only and not sys.platform.startswith("linux"):
+        reason = "platform_unsupported"
+    else:
+        try:
+            loaded = _native_process_drain()
+        except RuntimeError:
+            _record_selection(operation, False, mode=mode, unavailable=True)
+            with _METRICS_LOCK:
+                _METRICS[operation + "_library_unavailable"] += 1
+            raise
+        if loaded is None:
+            reason = "library_unavailable"
+        elif not all(hasattr(_PROCESS_LIBRARY, symbol) for symbol in symbols):
+            reason = "abi_unavailable"
+    if reason is not None:
+        with _METRICS_LOCK:
+            _METRICS[operation + "_" + reason] += 1
+        # A platform-specific listener is intentionally optional on Darwin.
+        required = mode == "rust" and reason != "platform_unsupported"
+        _record_selection(operation, False, mode=mode, unavailable=required)
+        if required:
+            raise RuntimeError("Rust " + operation + " unavailable")
+        return None
+    try:
+        value = constructor(_PROCESS_LIBRARY)
+    except Exception:
+        with _METRICS_LOCK:
+            _METRICS[operation + "_native_init_failed"] += 1
+        # Never silently fall back after a native constructor fails.
+        raise
+    _record_selection(operation, True, mode=mode)
+    return value
+
 
 
 def runtime_metrics_snapshot() -> dict[str, int]:
@@ -378,6 +475,7 @@ class NativeFileOps:
         self._op.restype = ctypes.c_int
 
     def operate(self, op, path, data=b""):
+        _record_native_call("file_operation")
         encoded = os.fsencode(path)
         if len(encoded)>4096 or len(data)>self.MAX_BYTES:
             return -3,b"",False
@@ -393,13 +491,7 @@ class NativeFileOps:
 
 
 def open_native_file_ops():
-    if _native_process_drain() is None:
-        return None
-    if not hasattr(_PROCESS_LIBRARY, "drlink_file_op_v1"):
-        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
-            raise RuntimeError("Rust file operations unavailable")
-        return None
-    return NativeFileOps(_PROCESS_LIBRARY)
+    return _select_helper("file", ("drlink_file_op_v1",), NativeFileOps)
 
 
 class NativeFramedStream:
@@ -417,6 +509,7 @@ class NativeFramedStream:
         self._write.restype = ctypes.c_int
 
     def read(self, stream, length=None):
+        _record_native_call("frame_read")
         if length is not None and not 0 <= length < (1 << 64)-1:
             raise ValueError("invalid framed stream length")
         out = bytearray()
@@ -447,6 +540,7 @@ class NativeFramedStream:
 
     def write(self, writer, data, socket_owner):
         """Preserve the original socket sendall-style overall deadline."""
+        _record_native_call("frame_write")
         if not isinstance(data, bytes):
             raise TypeError("native framed write requires immutable bytes")
         original = socket_owner.gettimeout()
@@ -477,14 +571,8 @@ class NativeFramedStream:
 
 
 def open_native_framed_stream():
-    if _native_process_drain() is None:
-        return None
-    if not all(hasattr(_PROCESS_LIBRARY, symbol) for symbol in
-               ("drlink_framed_read_v1", "drlink_framed_write_v1")):
-        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
-            raise RuntimeError("Rust framed stream unavailable")
-        return None
-    return NativeFramedStream(_PROCESS_LIBRARY)
+    return _select_helper("framing", ("drlink_framed_read_v1", "drlink_framed_write_v1"),
+                          NativeFramedStream)
 
 
 class NativeListenerAccept:
@@ -495,6 +583,7 @@ class NativeListenerAccept:
         self._accept.restype = ctypes.c_int
 
     def accept(self, listener):
+        _record_native_call("listener_accept")
         import socket
         fd = self._accept(listener.fileno())
         if fd < 0:
@@ -512,13 +601,8 @@ class NativeListenerAccept:
 
 
 def open_native_listener_accept():
-    if not sys.platform.startswith("linux") or _native_process_drain() is None:
-        return None
-    if not hasattr(_PROCESS_LIBRARY, "drlink_listener_accept_v1"):
-        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
-            raise RuntimeError("Rust listener accept unavailable")
-        return None
-    return NativeListenerAccept(_PROCESS_LIBRARY)
+    return _select_helper("listener", ("drlink_listener_accept_v1",),
+                          NativeListenerAccept, linux_only=True)
 
 
 class NativeDeadlineQueue:
@@ -547,19 +631,23 @@ class NativeDeadlineQueue:
             raise RuntimeError("native deadline queue allocation failed")
 
     def reserve(self):
+        _record_native_call("deadline_reserve")
         with self._lock:
             return self._reserve(self._handle) if self._handle else 0
 
     def arm(self, token, delay):
+        _record_native_call("deadline_arm")
         with self._lock:
             return bool(self._handle and self._arm(
                 self._handle, token, max(0, min(60000, int(delay * 1000)))))
 
     def notify(self, token):
+        _record_native_call("deadline_notify")
         with self._lock:
             return bool(self._handle and self._notify(self._handle, token))
 
     def take(self):
+        _record_native_call("deadline_take")
         # Single dispatcher; stop and join before closing the live handle.
         return self._take(self._handle)
 
@@ -580,13 +668,9 @@ class NativeDeadlineQueue:
 
 
 def open_native_deadline_queue(capacity):
-    if _native_process_drain() is None:
-        return None
-    if not hasattr(_PROCESS_LIBRARY, "drlink_deadline_queue_new_v1"):
-        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
-            raise RuntimeError("Rust deadline queue unavailable")
-        return None
-    return NativeDeadlineQueue(_PROCESS_LIBRARY, capacity)
+    return _select_helper("deadline", tuple("drlink_deadline_queue_" + name + "_v1"
+        for name in ("new", "reserve", "arm", "notify", "take", "remove", "stop", "free")),
+        lambda library: NativeDeadlineQueue(library, capacity))
 
 
 class NativeWaitSignal:

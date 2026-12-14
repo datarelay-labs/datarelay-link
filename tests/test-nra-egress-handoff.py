@@ -824,6 +824,17 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(broker.handoff(
                     a, b, client_peer=a.getpeername(), upstream_peer=b.getpeername(),
                     revision=42, authorize=lambda *args: args[-1], complete=outcomes.put))
+                import time
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    live = broker.runtime_snapshot()
+                    if live["worker_metrics_available"] and live["worker_active_sessions"] == 1:
+                        break
+                    time.sleep(.01)
+                self.assertTrue(live["worker_metrics_available"])
+                self.assertEqual(live["worker_active_sessions"],1)
+                self.assertEqual(live["active_sessions"],1)
+                self.assertEqual(live["worker_pending_payload_bytes"],0)
                 client.sendall(b"ping")
                 client.shutdown(socket.SHUT_WR)
                 self.assertEqual(origin.recv(4), b"ping")
@@ -833,8 +844,15 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(client.recv(4), b"pong")
                 self.assertEqual(client.recv(1), b"")
                 self.assertIsNotNone(outcomes.get(timeout=3))
-            owned.close()
             snapshot = broker.runtime_snapshot()
+            self.assertTrue(snapshot["worker_metrics_available"])
+            self.assertEqual(snapshot["worker_active_sessions"],0)
+            self.assertEqual(snapshot["worker_pending_payload_bytes"],0)
+            self.assertGreaterEqual(snapshot["worker_peak_pending_payload_bytes"],4)
+            self.assertEqual(snapshot["active_sessions"],0)
+            self.assertEqual(snapshot["peak_active_sessions"],1)
+            owned.close()
+            self.assertFalse(broker.runtime_snapshot()["worker_metrics_available"])
             self.assertEqual(snapshot["handoff_attempted"], 1)
             self.assertEqual(snapshot["handoff_admitted"], 1)
             self.assertEqual(snapshot["terminal_receipts"], 1)

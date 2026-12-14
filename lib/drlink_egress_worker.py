@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import stat
+import struct
 import sys
 from pathlib import Path
 import socket
@@ -117,7 +118,8 @@ def _accept_record(channel, expected, count):
 
 class NativeIngress:
     """One private credit channel for a single owner-bound listener."""
-    def __init__(self, channel, listener):
+    def __init__(self, channel, listener, *, on_call=None):
+        self._on_call = on_call
         self.channel = channel
         self.family = listener.family
         self.address = listener.getsockname()
@@ -134,6 +136,8 @@ class NativeIngress:
         return self.channel.fileno()
 
     def take(self):
+        if self._on_call is not None:
+            self._on_call("native_accept_calls")
         accepted = None
         fd = None
         try:
@@ -203,7 +207,8 @@ class NativeHttpIO:
     The canonical Python parser, policy and spool reservation precede body
     ingestion. A native failure never retries the partially consumed stream.
     """
-    def __init__(self, library):
+    def __init__(self, library, *, on_call=None):
+        self._on_call = on_call
         self.library = ctypes.CDLL(str(library))
         for name, args in (
             ("read_head", [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]),
@@ -232,6 +237,8 @@ class NativeHttpIO:
             raise OSError("native HTTP I/O failed")
 
     def read_head(self, sock, limit, timeout):
+        if self._on_call is not None:
+            self._on_call("native_http_head_calls")
         if not 0 < limit <= 65536:
             raise ValueError("native HTTP header limit")
         out = ctypes.create_string_buffer(limit)
@@ -244,6 +251,8 @@ class NativeHttpIO:
         return out.raw[:result]
 
     def read_body(self, sock, length, timeout):
+        if self._on_call is not None:
+            self._on_call("native_http_body_calls")
         if not 0 <= length <= 256 * 1024:
             raise ValueError("native HTTP memory limit")
         if not length:
@@ -253,12 +262,16 @@ class NativeHttpIO:
         return out.raw
 
     def spool_body(self, sock, spool, length, timeout):
+        if self._on_call is not None:
+            self._on_call("native_http_spool_calls")
         if not 0 <= length <= 64 * 1024 * 1024:
             raise ValueError("native HTTP spool limit")
         self._status(self._spool_body(sock.fileno(), spool.fileno(), length,
                                       self._milliseconds(timeout)))
 
     def send_spool(self, upstream, spool, length):
+        if self._on_call is not None:
+            self._on_call("native_http_send_calls")
         self._status(self._send_spool(upstream.fileno(), spool.fileno(), length,
                                       self._milliseconds(upstream.gettimeout())))
 
@@ -275,7 +288,8 @@ class NativeConnectIO:
         "extension length mismatch", "invalid ClientHello",
     )
 
-    def __init__(self, library):
+    def __init__(self, library, *, on_call=None):
+        self._on_call = on_call
         self.library = ctypes.CDLL(str(library))
         self._race = self.library.drlink_connect_race_v1
         self._race.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint16,
@@ -287,6 +301,8 @@ class NativeConnectIO:
 
     def connect(self, candidates, port, *, timeout, stagger, max_candidates, semaphore,
                 cancelled):
+        if self._on_call is not None:
+            self._on_call("native_connect_calls")
         if not 1 <= port <= 65535 or not 0 < timeout <= 60 or not 0 <= stagger <= 60:
             raise OSError("invalid native connect limits")
         try:
@@ -352,6 +368,8 @@ class NativeConnectIO:
                 semaphore.release()
 
     def parse_hello(self, buf):
+        if self._on_call is not None:
+            self._on_call("native_client_hello_calls")
         if not buf:
             return "incomplete", None
         if len(buf)>65536:
@@ -387,12 +405,14 @@ class NativeWorker:
             or type(idle_ms) is not int or not 1 <= idle_ms <= 3600000):
             raise ValueError("invalid native worker limits")
         self.executable = path
+        self.max_sessions = max_sessions
         self._lock = threading.Lock()
         self._closed = False
         self._dir = tempfile.TemporaryDirectory(prefix="drlink-egress-", dir=parent_dir)
         self.path = str(Path(self._dir.name) / "worker.sock")
-        self.process = self._guard = self.broker = self._registry = None
-        listener = child_guard = child_registry = None
+        self.process = self._guard = self.broker = self._registry = self._metrics = None
+        self._metrics_query_lock = threading.Lock()
+        listener = child_guard = child_registry = child_metrics = None
         ready_read = ready_write = None
         coordinator = None
         try:
@@ -404,19 +424,23 @@ class NativeWorker:
             child_guard.setblocking(False)
             self._registry, child_registry = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             self._registry.settimeout(3.0)
+            self._metrics, child_metrics = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self._metrics.settimeout(0.2)
             ready_read, ready_write = os.pipe()
             self.process = subprocess.Popen(
                 [str(path), str(listener.fileno()), str(os.geteuid()),
                  str(max_sessions), str(revalidate_ms), str(idle_ms),
-                 str(child_guard.fileno()), str(ready_write), str(child_registry.fileno())],
-                pass_fds=(listener.fileno(), child_guard.fileno(), ready_write, child_registry.fileno()),
+                 str(child_guard.fileno()), str(ready_write), str(child_registry.fileno()),
+                 str(child_metrics.fileno())],
+                pass_fds=(listener.fileno(), child_guard.fileno(), ready_write,
+                          child_registry.fileno(), child_metrics.fileno()),
                 stdin=subprocess.DEVNULL, env={"LANG": "C"},
             )
             os.close(ready_write)
             ready_write = None
             if not select.select([ready_read], [], [], 3.0)[0]:
                 raise OSError("native egress worker readiness timeout")
-            if os.read(ready_read, 32) != b"DRNE3 READY\n" or self.process.poll() is not None:
+            if os.read(ready_read, 32) != b"DRNE4 READY\n" or self.process.poll() is not None:
                 raise OSError("native egress worker readiness failed")
             coordinator = BrokerCoordinator(
                 max_sessions=max_sessions,
@@ -426,7 +450,8 @@ class NativeWorker:
                 control_timeout=revalidate_ms / 1000.0 * 3 + 1,
             )
             self.broker = NativeRelayBroker(
-                coordinator, self._connect, os.geteuid(), setup_workers=setup_workers)
+                coordinator, self._connect, os.geteuid(), setup_workers=setup_workers,
+                worker_metrics=self.buffer_metrics)
         except BaseException:
             if coordinator is not None:
                 coordinator.close()
@@ -442,6 +467,41 @@ class NativeWorker:
                 child_guard.close()
             if child_registry is not None:
                 child_registry.close()
+            if child_metrics is not None:
+                child_metrics.close()
+
+    def buffer_metrics(self):
+        # Serialize private queries; do not block a relay or policy worker.
+        # A late previous reply cannot be mistaken for a current snapshot.
+        unknown = {"worker_metrics_available": False, "worker_active_sessions": None,
+                   "worker_pending_payload_bytes": None, "worker_peak_pending_payload_bytes": None}
+        if not self._metrics_query_lock.acquire(blocking=False):
+            return unknown
+        try:
+            if self._closed or self._metrics is None:
+                return unknown
+            tag = b"DRNM\x01" + os.urandom(8)
+            end = time.monotonic() + 0.2
+            self._metrics.settimeout(0.2)
+            if self._metrics.send(tag) != len(tag):
+                return unknown
+            while time.monotonic() < end:
+                self._metrics.settimeout(max(0.001, end - time.monotonic()))
+                raw = self._metrics.recv(38)
+                if len(raw) != 37 or raw[:13] != tag:
+                    continue
+                active, pending, peak = struct.unpack("!QQQ", raw[13:])
+                if (active > self.max_sessions or pending > active * 2 * 256 * 1024
+                        or peak < pending or peak > self.max_sessions * 2 * 256 * 1024):
+                    return unknown
+                return {"worker_metrics_available": True, "worker_active_sessions": active,
+                        "worker_pending_payload_bytes": pending,
+                        "worker_peak_pending_payload_bytes": peak}
+            return unknown
+        except OSError:
+            return unknown
+        finally:
+            self._metrics_query_lock.release()
 
     def _companion_library(self):
         # Production selection uses the fixed root-owned asset pair and the
@@ -454,10 +514,10 @@ class NativeWorker:
         return self.executable.with_name("libdrlink_egress.so")
 
     def http_io(self):
-        return NativeHttpIO(self._companion_library())
+        return NativeHttpIO(self._companion_library(), on_call=self.broker.record_native_call)
 
     def connect_io(self):
-        return NativeConnectIO(self._companion_library())
+        return NativeConnectIO(self._companion_library(), on_call=self.broker.record_native_call)
 
     def register_listener(self, listener):
         from drlink_egress_handoff import _verify_channel
@@ -476,7 +536,7 @@ class NativeWorker:
                 if sent != len(_REGISTER):
                     raise OSError("incomplete native listener registration")
                 child.close()
-                ingress = NativeIngress(owner, listener)
+                ingress = NativeIngress(owner, listener, on_call=self.broker.record_native_call)
                 owner = None
                 return ingress
             finally:
@@ -527,6 +587,9 @@ class NativeWorker:
             finally:
                 if self._registry is not None:
                     self._registry.close()
+                with self._metrics_query_lock:
+                    if self._metrics is not None:
+                        self._metrics.close()
                 self._dir.cleanup()
 
     def __enter__(self):
