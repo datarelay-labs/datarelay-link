@@ -38,6 +38,7 @@ from drlink_control_db import (
     NoOpMutation,
     DatabaseCorruptError,
     SchemaTooNewError,
+    RequestDbInitializer,
     connect_worker,
     db_path,
     ensure_ai_jobs_safety_schema_once,
@@ -524,6 +525,9 @@ class RequestSpoolMaintenance:
         self._lock = threading.Lock()
         self._identity = None
         self._last = None
+        # The same service lifetime owns the migration receipt. Each plane
+        # still gets a separate connection and a full integrity validation.
+        self.db_initializer = RequestDbInitializer()
 
     def maintain(self, plane):
         # Do not take the service maintenance lock from inside a write
@@ -577,11 +581,14 @@ class ControlPlane:
         self._worker_pool: list = []
         self._worker_pool_lock = threading.Lock()
         self._worker_generation = 0
-        self.conn = conn or (
-            open_control_db_readonly(root, path=self.db_file)
-            if self._read_only
-            else open_control_db(root)
-        )
+        if conn is not None:
+            self.conn = conn
+        elif self._read_only:
+            self.conn = open_control_db_readonly(root, path=self.db_file)
+        elif spool_maintenance is not None:
+            self.conn = spool_maintenance.db_initializer.open(self.db_file)
+        else:
+            self.conn = open_control_db(root)
         self._db_ident = self._db_file_ident()
         self._primary_batch_state = _BatchState()
         self._sni_refresh_retry = threading.Event()

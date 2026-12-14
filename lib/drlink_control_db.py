@@ -10,6 +10,7 @@ import json
 import itertools
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1286,19 +1287,147 @@ def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> s
     if not target.exists():
         raise ControlPlaneError("Control DB does not exist: %s" % target)
     conn = sqlite3.connect(
-        "file:%s" % target,
+        "file:%s?mode=rw" % quote(str(target.absolute()), safe="/:"),
         uri=True,
         isolation_level=None,
         timeout=BUSY_TIMEOUT_MS / 1000.0,
         check_same_thread=False,
         factory=MarkableConnection,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA synchronous = FULL")
-    conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+class RequestDbInitializer:
+    """Reuse only a migration receipt, never a connection or policy decision.
+
+    The Allocator opens a private connection per claim/completion/wake. A
+    complete schema pass repeatedly acquires the write lock even when every
+    migration is already applied. Recognize the exact previously initialized
+    schema on the same live file, but still validate integrity/FKs and current
+    schema/version/required repair conditions on EACH request connection.
+    Schema changes, replacement, missing seeds and legacy backfill return to
+    the original initializer. Cold migration is serialized per service.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._receipt = None
+
+    @staticmethod
+    def _identity(path):
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        return (str(path.absolute()), st.st_dev, st.st_ino)
+
+    @staticmethod
+    def _signature(conn):
+        # Include the schema definitions as well as the cookie. A manually
+        # reset schema_version or same-inode rollback cannot bless new DDL.
+        version = current_schema_version(conn)
+        if version > SCHEMA_VERSION:
+            raise SchemaTooNewError(version, SCHEMA_VERSION)
+        if version != SCHEMA_VERSION:
+            return None
+        if (conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+                or str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal"):
+            return None
+        cookie = conn.execute("PRAGMA schema_version").fetchone()[0]
+        rows = tuple(tuple(row) for row in conn.execute(
+            "SELECT type,name,tbl_name,rootpage,sql FROM sqlite_master ORDER BY type,name"))
+        return (cookie, rows)
+
+    @staticmethod
+    def _needs_data_repair(conn):
+        # These are the data-dependent actions of the current v2/additive
+        # migration, not cached authorization or job state.
+        from drlink_v24 import POLICY_PLANES
+        for plane in POLICY_PLANES:
+            if conn.execute("SELECT 1 FROM access_policies WHERE plane=?", (plane,)).fetchone() is None:
+                return True
+        if conn.execute("SELECT 1 FROM service_objects LIMIT 1").fetchone() is None:
+            return True
+        return any(_ai_job_client_id_from_payload(row[0]) is not None
+                   for row in conn.execute(
+                       "SELECT payload_json FROM ai_jobs WHERE client_id IS NULL OR client_id=''"))
+
+    def _try_ready(self, path):
+        receipt = self._receipt
+        ident = self._identity(path)
+        if receipt is None or ident is None or receipt[0] != ident:
+            return None
+        conn = connect_worker(path=path)
+        keep = False
+        try:
+            # One coherent read snapshot: the schema comparison, repair
+            # predicates and full integrity checks describe the same DB.
+            with conn:
+                conn.execute("BEGIN")
+                signature = self._signature(conn)
+                if signature != receipt[1] or self._needs_data_repair(conn):
+                    return None
+                integrity_check(conn)
+            if self._identity(path) != ident:
+                raise ControlPlaneError("Control DB changed during request validation")
+            # Same semantics as ensure_ai_jobs_safety_schema_once: committed
+            # schema cookie on this connection only, invalidated by new DDL.
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, signature[0])
+            keep = True
+            return conn
+        finally:
+            if not keep:
+                conn.close()
+
+    def open(self, path):
+        path = Path(path)
+        conn = self._try_ready(path)
+        if conn is not None:
+            return conn
+        with self._lock:
+            # A competing cold request may have completed initialization.
+            conn = self._try_ready(path)
+            if conn is not None:
+                return conn
+            previous = self._identity(path)
+            if (previous is None and self._receipt is not None
+                    and self._receipt[0][0] == str(path.absolute())):
+                # Do not create a replacement empty DB during restore.
+                # A distinct configured root still follows initial creation.
+                raise ControlPlaneError("Control DB unavailable during replacement")
+            conn = connect(path=path)
+            keep = False
+            try:
+                ident = self._identity(path)
+                if ident is None or (previous is not None and ident != previous):
+                    raise ControlPlaneError("Control DB changed during request open")
+                # Capture the migration receipt before releasing the SQLite
+                # writer, so another schema change cannot become the receipt.
+                with ConnectionWriter(conn).batch():
+                    initialize(conn)
+                    signature = self._signature(conn)
+                    if signature is None or self._needs_data_repair(conn):
+                        raise ControlPlaneError("Control DB initialization incomplete")
+                if self._identity(path) != ident:
+                    raise ControlPlaneError("Control DB changed during initialization")
+                # For a newly created database, establish the reusable receipt
+                # on the next stable-existing-file request.
+                if previous is not None:
+                    self._receipt = (ident, signature)
+                keep = True
+                return conn
+            finally:
+                if not keep:
+                    conn.close()
 
 
 def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
