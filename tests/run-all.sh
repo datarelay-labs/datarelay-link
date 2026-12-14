@@ -257,6 +257,7 @@ bash ./tests/test-installed-client-update.sh
 ./tests/test-uninstall-owned-frpc.sh
 ./tests/test-uninstall-stdin-execution.sh
 ./tests/test-uninstall-darwin-partial-install.sh
+./tests/test-apply-pending-legacy-recovery.sh
 ./tests/test-uninstall-zero-residue.sh
 ./tests/test-frpctl.sh
 ./tests/test-status-surface-parity.sh

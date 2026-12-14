@@ -479,10 +479,14 @@ PYWORKER
 )
 
 frp_apply_candidate_locked() {
-  local current candidate recovery_phase="" recovery_operation="" recovery_info=""
+  local current candidate recovery_phase="" recovery_operation="" recovery_info="" legacy_journal_status=""
   current="$(frp_client_state_path)"
   candidate="$CANDIDATE_FILE"
   frp_pending_validate || return 1
+  # An older release's journal has no original candidate to resume; clear it
+  # only when the local state proves it complete, otherwise keep it below.
+  legacy_journal_status="$(frp_pending_recover_legacy)" || return 1
+  [[ "$legacy_journal_status" == PENDING_JOURNAL_NONE ]] || echo "$legacy_journal_status" >&2
   if [[ -f "$(frp_client_pending_path)" ]]; then
     recovery_info="$(frp_pending_resume "$current" "$candidate")" || return 1
     read -r recovery_operation recovery_phase <<<"$recovery_info"

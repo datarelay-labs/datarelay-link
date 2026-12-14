@@ -2,6 +2,7 @@
 """v2.4 Remote Service runtime activation + single allocator authority tests."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -109,6 +110,84 @@ class RuntimeRenderTests(unittest.TestCase):
             self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
         with mock.patch.object(runtime.sys, 'platform', 'win32'):
             self.assertFalse(runtime._current_runtime_ready(None, 'host', service))
+
+    def test_darwin_runtime_ready_keeps_proof_of_a_long_running_agent(self):
+        """A connection line pushed out of the tail window by later noise is not a failed connection."""
+        import tempfile
+        import time
+        service = {'web': {'id': 'rs-web', 'enabled': True}}
+        started = time.time() - 86400
+        lstart = time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(started))
+
+        def stamp(offset):
+            return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started + offset))
+
+        head = (stamp(2) + ' [I] [client/service.go:332] [new] login to server success, get run id [new]\n'
+                + stamp(2) + ' [I] [client/control.go:174] [new] [host-rs-web] start proxy success\n')
+        noise = ''.join(stamp(60 + i) + ' [W] [proxy/tcp.go:1] [host-rs-web] work connection closed, retrying %d\n' % i
+                        for i in range(9000))
+        running = 'system/x = {\n\tstate = running\n\tpid = 4242\n}\n'
+
+        def fake(cmd, **_kwargs):
+            if cmd[0] == 'launchctl':
+                return running
+            if cmd[:3] == ['ps', '-o', 'comm=']:
+                return 'frpc\n'
+            if cmd[:3] == ['ps', '-o', 'lstart=']:
+                return lstart + '\n'
+            raise AssertionError(cmd)
+
+        for name, log_text, windows, expected in (
+            ('boundary far beyond the first window', head + noise, None, True),
+            ('boundary beyond the bounded history', head + noise, (2048, 4096), False),
+            ('boundary inside the second window', head + noise[-6000:], (2048, 1 << 20), True),
+            ('closed after the long noise', head + noise + stamp(99999) + ' [W] control worker is closed\n', None, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                logs = Path(tmp) / 'logs'
+                logs.mkdir()
+                (logs / 'frpc.out.log').write_text(log_text, encoding='utf-8')
+                self.assertGreater(len(log_text), 524288 if windows is None else 4096)
+                patches = [mock.patch.object(runtime.sys, 'platform', 'darwin'),
+                           mock.patch.object(runtime, '_frpc_toml_path', return_value=Path(tmp) / 'frpc.toml'),
+                           mock.patch.object(runtime.subprocess, 'check_output', side_effect=fake)]
+                if windows is not None:
+                    patches.append(mock.patch.object(runtime, '_DARWIN_LOG_WINDOWS', windows, create=True))
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
+
+    def test_linux_journal_window_grows_until_the_connection_boundary_is_found(self):
+        service = {'web': {'id': 'rs-web', 'enabled': True}}
+        props = 'ActiveState=active\nInvocationID=' + 'a' * 32 + '\n'
+        head = ['login to server success', '[host-rs-web] start proxy success']
+        noise = ['[host-rs-web] work connection closed, retrying %d' % i for i in range(5000)]
+
+        def make(full):
+            calls = []
+
+            def fake(cmd, **_kwargs):
+                if cmd[0] == 'systemctl':
+                    return props
+                count = int(cmd[cmd.index('-n') + 1])
+                calls.append(count)
+                return '\n'.join(full[-count:]) + '\n'
+            return fake, calls
+
+        for name, full, windows, expected in (
+            ('boundary beyond the default window', head + noise, None, True),
+            ('window never reaches a boundary', noise + noise, (100, 1000), False),
+            ('closed after the noise', head + noise + ['control worker is closed'], None, False),
+        ):
+            with self.subTest(name):
+                fake, calls = make(full)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(runtime.subprocess, 'check_output', side_effect=fake))
+                    if windows is not None:
+                        stack.enter_context(mock.patch.object(runtime, '_JOURNAL_WINDOWS', windows, create=True))
+                    self.assertEqual(runtime._current_runtime_ready(None, 'host', service), expected)
+                self.assertEqual(calls, sorted(set(calls)))
 
     def test_real_activation_requires_new_generation_success(self):
         from drlink_control_plane import ControlPlaneError
