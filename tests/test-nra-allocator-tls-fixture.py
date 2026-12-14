@@ -120,6 +120,53 @@ class JobTimelineTests(unittest.TestCase):
             driver.summarize_job_timeline(control,allocator,agents,1)
 
 
+class AllocatorContentionProfileTests(unittest.TestCase):
+    def test_overlapping_scope_intervals_are_not_added_as_wall_time(self):
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_contention", ROOT / "tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        result = fixture.summarize_scope_intervals({
+            "schema_writer_hold": [(0, 10), (15, 20)],
+            "plane_writer_hold": [(5, 15), (20, 25)],
+        })
+        self.assertEqual(result["window_ns"], 25)
+        self.assertEqual(result["scope_union_ns"], 25)
+        self.assertEqual(result["scope_overlap_ns"], 5)
+        self.assertEqual(result["peak_active_scopes"], 2)
+        self.assertEqual(result["by_stage"]["schema_writer_hold"]["union_ns"], 15)
+        self.assertEqual(result["by_stage"]["plane_writer_hold"]["union_ns"], 15)
+        self.assertEqual(result["pair_overlap_ns"]["plane_writer_hold/schema_writer_hold"], 5)
+        self.assertEqual(fixture.summarize_scope_intervals({})["window_ns"], 0)
+
+    def test_init_gate_and_open_service_are_paired_even_on_failure(self):
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_contention_pair", ROOT / "tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        profile = fixture.AllocatorStageProfile()
+
+        class Target:
+            def outer(self, fail=False):
+                return self.inner(fail)
+            def inner(self, fail=False):
+                if fail:
+                    raise ValueError("original")
+                return 42
+
+        target = Target()
+        profile.wrap(target, "outer", "ai_init_admitted")
+        profile.wrap(target, "inner", "request_plane_open")
+        self.assertEqual(target.outer(), 42)
+        with self.assertRaisesRegex(ValueError, "original"):
+            target.outer(True)
+        self.assertEqual(target.inner(), 42)
+        self.assertEqual(profile._rows["ai_init_before_open"]["calls"], 2)
+        self.assertEqual(profile._rows["ai_init_open_service"]["calls"], 2)
+        self.assertEqual(profile._rows["ai_init_open_service"]["errors"], 1)
+        self.assertEqual(profile._rows["request_plane_open"]["calls"], 3)
+
+
 class AdmissionSchedulingTests(unittest.TestCase):
     def test_fifo_order_exclusion_and_error_release(self):
         import threading

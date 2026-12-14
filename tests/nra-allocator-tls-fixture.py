@@ -552,6 +552,51 @@ def install_idle_classifier_experiment(module, profile):
     owner._dispatch = dispatch
 
 
+def summarize_scope_intervals(intervals):
+    """Sweep fixture-local monotonic outer scopes; not SQLite lock tracing.
+
+    Scope hold includes wrapper/commit/cleanup time. Overlap therefore does
+    not establish concurrent SQLite writers. No raw timestamps are exported.
+    """
+    events = {}
+    stages = {}
+    for label, spans in sorted(intervals.items()):
+        stages[label] = {"count": len(spans), "union_ns": 0, "peak": 0}
+        for start, end in spans:
+            if end < start:
+                raise ValueError("reversed scope interval")
+            if end == start:
+                continue
+            for point, delta in ((start, 1), (end, -1)):
+                changes = events.setdefault(point, {})
+                changes[label] = changes.get(label, 0) + delta
+    active = {label: 0 for label in stages}
+    pairs = {}
+    union = overlap = peak = 0
+    previous = min(events, default=0)
+    start = previous
+    for point, changes in sorted(events.items()):
+        duration = point - previous
+        present = [label for label, count in active.items() if count]
+        total = sum(active.values())
+        if total:
+            union += duration
+            overlap += duration if total > 1 else 0
+            peak = max(peak, total)
+        for index, label in enumerate(present):
+            stages[label]["union_ns"] += duration
+            stages[label]["peak"] = max(stages[label]["peak"], active[label])
+            for other in present[index+1:]:
+                key = label + "/" + other
+                pairs[key] = pairs.get(key, 0) + duration
+        for label, delta in changes.items():
+            active[label] += delta
+        previous = point
+    return {"window_ns": previous-start, "scope_union_ns": union,
+            "scope_overlap_ns": overlap, "peak_active_scopes": peak,
+            "by_stage": stages, "pair_overlap_ns": pairs}
+
+
 class AllocatorStageProfile:
     """Fixture-only aggregate timings; fixed labels, no request values.
 
@@ -563,6 +608,8 @@ class AllocatorStageProfile:
         self._rows = {}
         self._jobs = {}
         self._queue_samples = {}
+        self._scope_intervals = {}
+        self._init_context = threading.local()
 
     def observe_queue(self, label, elapsed_ns):
         with self._lock:
@@ -600,6 +647,13 @@ class AllocatorStageProfile:
             row["wall_max_ns"] = max(row["wall_max_ns"], elapsed)
             row["thread_cpu_total_ns"] += cpu
             row["thread_cpu_max_ns"] = max(row["thread_cpu_max_ns"], cpu)
+            if name in ("ai_init_before_open", "ai_init_open_service",
+                        "schema_writer_wait", "schema_writer_hold",
+                        "plane_writer_wait", "plane_writer_hold"):
+                spans = self._scope_intervals.setdefault(name, [])
+                if len(spans) >= 100000:
+                    raise RuntimeError("fixture scope observation limit exceeded")
+                spans.append((started[0], started[0]+elapsed))
 
     def wrap(self, owner, attr, name):
         original = getattr(owner, attr)
@@ -608,6 +662,15 @@ class AllocatorStageProfile:
         def measured(*args, **kwargs):
             started = (time.perf_counter_ns(), time.thread_time_ns())
             failed = True
+            previous_init = getattr(self._init_context, "started", None)
+            paired_open = name == "request_plane_open" and previous_init is not None
+            if name == "ai_init_admitted":
+                self._init_context.started = started
+            elif paired_open:
+                self._init_context.started = None
+                # Includes the actual init gate wait and wrapper entry, not
+                # a direct semaphore instrumentation or exact lock timestamp.
+                self.record("ai_init_before_open", previous_init, False)
             try:
                 value = original(*args, **kwargs)
                 if name in ("claim", "complete"):
@@ -624,6 +687,10 @@ class AllocatorStageProfile:
                 failed = False
                 return value
             finally:
+                if name == "ai_init_admitted":
+                    self._init_context.started = previous_init
+                if paired_open:
+                    self.record("ai_init_open_service", started, failed)
                 self.record(name, started, failed)
 
         setattr(owner, attr, measured)
@@ -755,6 +822,7 @@ class AllocatorStageProfile:
             data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_and_thread_cpu_inclusive",
                     "stages": {key: dict(row) for key, row in self._rows.items()},
                     "job_timeline": self._jobs,
+                    "contention_scopes": summarize_scope_intervals(self._scope_intervals),
                     "queue_residence": {label: {"count":len(values),
                         "p50_ms":round(sorted(values)[int(.5*(len(values)-1))]/1e6,3),
                         "p95_ms":round(sorted(values)[int(.95*(len(values)-1))]/1e6,3),
