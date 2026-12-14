@@ -52,6 +52,8 @@ class SignedManagementFixtureTests(unittest.TestCase):
                     processes = driver.launch_signed_fixtures(
                         root, roots, record, env, stack, names, 2, 1000, report, mode)
                     self.assertEqual(len(processes), 3)
+                    self.assertEqual(driver.authenticated_machine_ids(root, mode),
+                                     {"%032x" % 1, "%032x" % 2})
                     ready = (root / "management-ready").read_text()
                     if mode == "allocator_tls":
                         self.assertTrue(ready.startswith("https://127.0.0.1:"))

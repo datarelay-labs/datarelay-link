@@ -103,6 +103,15 @@ def start_signed_fixtures(root, plane, names):
     return roots, record
 
 
+def authenticated_machine_ids(root, management_path):
+    if management_path == "allocator_tls":
+        store = root / "mgmt-nonces.json"
+        if not store.exists():
+            return set()
+        return {key.split(":", 1)[0] for key in json.loads(store.read_text())["nonces"]}
+    return {p.name for p in (root / "signed-ready").iterdir()}
+
+
 def launch_signed_fixtures(root, roots, record, env, stack, names, groups, hold_ms, report,
                            management_path="allocator_tls"):
     # Separate processes allow MCP, management and Agent CPU accounting.
@@ -195,13 +204,7 @@ if any(worker.is_alive() for worker in workers):
         time.sleep(.15)
     expected_machines = {"%032x" % (i+1) for i in range(len(names))}
     def signed_ready():
-        if management_path == "allocator_tls":
-            store = root/"mgmt-nonces.json"
-            if not store.exists():
-                return False
-            nonces = json.loads(store.read_text())["nonces"]
-            return expected_machines <= {key.split(":",1)[0] for key in nonces}
-        return len(list((root/"signed-ready").iterdir())) == len(names)
+        return expected_machines <= authenticated_machine_ids(root, management_path)
     for _ in range(600):
         if management.poll() is not None or any(proc.poll() is not None for proc in agents.values()):
             raise RuntimeError("signed management or Agent group exited before readiness")
@@ -432,7 +435,9 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             return status, message["result"], latency
         extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report,management_path) if managed else {}
         if managed:
-            report["authenticated_agent_count"] = len(list((root/"signed-ready").iterdir()))
+            report["authenticated_agent_count"] = len(authenticated_machine_ids(root, management_path))
+            if report["authenticated_agent_count"] != len(names):
+                raise RuntimeError("authenticated Agent count mismatch")
         proc = None
         try:
             with (root/"listener.log").open("wb") as log:
