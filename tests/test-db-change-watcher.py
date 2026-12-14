@@ -196,6 +196,7 @@ class DbChangeWatcherTests(unittest.TestCase):
         signal = Signal()
         object.__setattr__(subscription, "_event", threading.Event())
         object.__setattr__(subscription, "_native_signal", signal)
+        object.__setattr__(subscription, "_on_signal", None)
 
         subscription._signal()
 
