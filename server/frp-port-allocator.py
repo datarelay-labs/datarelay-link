@@ -4724,6 +4724,8 @@ class DeferredAllocatorClaim:
         self.handler = handler
         self.allocator = allocator
         self.db_file = Path(plane.db_file)
+        self.db_identity = plane._db_ident
+        self._first_step = True
         self.auth = auth
         self.limit = limit
         self.deadline = time.monotonic() + hold
@@ -4760,10 +4762,34 @@ class DeferredAllocatorClaim:
                 self.coordinator.cancel(self.token)
                 raise
 
+    def _idle_probe(self):
+        # This read-only hint cannot authorize, claim or return a response.
+        # Do not open a write/migration connection on every idle timer tick.
+        # First look, expiry, changed DB, errors, and any queued row go through
+        # the original fully validated request-owned plane.
+        import sqlite3
+        from drlink_control_db import connect_read_only, ControlPlaneError
+        from contextlib import closing
+        try:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            st = path.stat()
+            if path != self.db_file or (st.st_dev, st.st_ino) != self.db_identity:
+                return False
+            with closing(connect_read_only(path=path)) as conn:
+                return conn.execute(
+                    "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                    (self.auth.machine_id,)).fetchone() is None
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            return False
+
     def step(self):
         with self._lock:
             if self._closed:
                 return None
+            first = self._first_step
+            self._first_step = False
+            if not first and time.monotonic() < self.deadline and self._idle_probe():
+                return max(0, min(1.0, self.deadline-time.monotonic()))
             plane = _open_control_plane(
                 self.allocator.cfg, spool_maintenance=self.allocator._request_spool_maintenance)
             if plane is None:

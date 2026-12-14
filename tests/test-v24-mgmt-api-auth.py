@@ -213,8 +213,17 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             time.sleep(.005)
         self.assertEqual(watcher.subscription_count(),1)
         wait_for_ingress_release()
-        # Replay is rejected while the original signed admission is parked.
-        code,payload=read(open_claim(headers))
+        # The shared claim-work gate may temporarily refuse ingress while
+        # a continuation is executing. Once admitted, the same nonce must
+        # be rejected as replay; SERVER_BUSY itself must never consume it.
+        deadline = time.monotonic() + 2
+        while True:
+            code,payload=read(open_claim(headers))
+            if code != 503:
+                break
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertLess(time.monotonic(),deadline,payload)
+            time.sleep(.02)
         self.assertEqual(code,403,payload)
         self.assertEqual(payload["error_class"],"REPLAY_REJECTED")
         wait_for_ingress_release()
@@ -307,6 +316,39 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.assertFalse(server.native_deferred._dispatcher.is_alive())
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
+
+    def test_deferred_idle_probe_never_returns_a_response_or_bypasses_full_validation(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
+                                               auth, 1, 25)
+        task._first_step = False
+        with mock.patch.object(self.mod,"_open_control_plane",return_value=None) as opened:
+            self.assertGreater(task.step(),0)
+            opened.assert_not_called()
+            handler.send_json.assert_not_called()
+            job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=30)
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+            handler.send_json.reset_mock()
+            opened.reset_mock()
+            self.seed.conn.execute("DELETE FROM ai_jobs WHERE id=?",(job,))
+            task.deadline = time.monotonic() - 1
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+        task.deadline = time.monotonic() + 25
+        task.db_identity = (-1,-1)
+        self.assertFalse(task._idle_probe())
+        task.db_identity = self.seed._db_ident
+        with mock.patch("drlink_control_db.connect_read_only",side_effect=OSError("fixture")):
+            self.assertFalse(task._idle_probe())
 
     def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
         """Actual TLS: both admission and resume share a claim-only limit.

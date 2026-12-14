@@ -35,6 +35,7 @@ from drlink_references import assert_unreferenced
 from drlink_control_db import (
     SCHEMA_VERSION,
     ControlPlaneError,
+    ConnectionWriter,
     NoOpMutation,
     DatabaseCorruptError,
     SchemaTooNewError,
@@ -7888,40 +7889,42 @@ class ControlPlane:
             self.current_revision(),
             summary,
         )
-        # Only dispatched calls carry a correlation id (AUD-21 D4); every other
-        # audit row keeps the original statement.
-        if correlation_id is None:
+        # Commit both audit ledgers together; no second fsync or partial intent.
+        with ConnectionWriter(self.conn).batch():
+            # Only dispatched calls carry a correlation id (AUD-21 D4); every other
+            # audit row keeps the original statement.
+            if correlation_id is None:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values,
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values + (correlation_id,),
+                )
             self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
+                "entity_id, operation, before_summary, after_summary, impact_summary, result) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values,
+                (
+                    utc_now_iso(),
+                    self.current_revision(),
+                    principal,
+                    "ai %s" % capability,
+                    "ai-principal",
+                    principal,
+                    capability,
+                    "",
+                    "%s %s" % (endpoint, summary[:80]),
+                    rule or "",
+                    result,
+                ),
             )
-        else:
-            self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values + (correlation_id,),
-            )
-        self.conn.execute(
-            "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-            "entity_id, operation, before_summary, after_summary, impact_summary, result) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                utc_now_iso(),
-                self.current_revision(),
-                principal,
-                "ai %s" % capability,
-                "ai-principal",
-                principal,
-                capability,
-                "",
-                "%s %s" % (endpoint, summary[:80]),
-                rule or "",
-                result,
-            ),
-        )
 
     def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None) -> list[dict]:
         sql = "SELECT * FROM ai_activity WHERE 1=1"

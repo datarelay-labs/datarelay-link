@@ -63,6 +63,19 @@ class IntentFirstAuditTests(DispatchFixture):
         self.assertNotIn("error", body)
         return json.loads(body["result"]["content"][0]["text"])
 
+    def test_audit_pair_is_atomic_on_second_ledger_failure(self):
+        # A successful first insert is not a durable intent until the paired
+        # audit event commits. Failure of either ledger must reject dispatch.
+        self.plane.conn.execute(
+            "CREATE TRIGGER fixture_audit_failure BEFORE INSERT ON audit_events "
+            "WHEN NEW.action='ai exec' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        status, body = self.rpc_exec()
+        self.assertEqual(status,200)
+        self.assertEqual(body["error"]["code"],-32603)
+        self.assertEqual(self.jobs(),[])
+        self.assertEqual(self.activity(),[])
+        self.assertFalse(self.plane.conn.in_transaction)
+
     def test_intent_row_precedes_enqueue_and_shares_the_correlation_id(self):
         seen_at_enqueue = []
         original = ControlPlane.enqueue_ai_job
