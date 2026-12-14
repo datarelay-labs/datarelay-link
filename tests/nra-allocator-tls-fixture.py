@@ -63,6 +63,79 @@ def install_fifo_experiment(module, profile):
     module.Allocator.ai_nonce_admission = scheduled
 
 
+class PriorityInitGate:
+    """Fixture-only two-permit scheduler, bounded urgent burst and FIFO lanes.
+
+    The urgent lane is only an already-admitted deferred Claim's non-idle
+    wake. It cannot authorize or skip any database work. A normal request
+    waiting alongside urgent ones is admitted after at most two urgent grants.
+    """
+    def __init__(self, urgent, capacity=2):
+        self.urgent = urgent
+        self.capacity = capacity
+        self.available = capacity
+        self.cond = threading.Condition()
+        self.pending = {False: deque(), True: deque()}
+        self.burst = 0
+
+    def _lane(self):
+        if self.pending[True] and (not self.pending[False] or self.burst < 2):
+            return True
+        return False
+
+    def __enter__(self):
+        lane = bool(self.urgent())
+        token = object()
+        with self.cond:
+            self.pending[lane].append(token)
+            try:
+                self.cond.wait_for(lambda: self.available > 0
+                                   and self._lane() == lane
+                                   and self.pending[lane][0] is token)
+            except BaseException:
+                self.pending[lane].remove(token)
+                self.cond.notify_all()
+                raise
+            self.pending[lane].popleft()
+            self.available -= 1
+            self.burst = min(2, self.burst + 1) if lane else 0
+            self.cond.notify_all()
+        return self
+
+    def __exit__(self, *exc):
+        with self.cond:
+            self.available += 1
+            if self.available > self.capacity:
+                raise RuntimeError("fixture initialization permit over-release")
+            self.cond.notify_all()
+
+
+def install_priority_init_experiment(module, allocator):
+    local = threading.local()
+    original_step = module.DeferredAllocatorClaim.step
+    original_probe = module.DeferredAllocatorClaim._idle_probe
+
+    @wraps(original_step)
+    def step(task):
+        local.urgent = False
+        try:
+            return original_step(task)
+        finally:
+            local.urgent = False
+
+    @wraps(original_probe)
+    def probe(task):
+        idle = original_probe(task)
+        # A read hint is scheduling information only. Any non-idle/error
+        # still requires exactly the original fully validated resume.
+        local.urgent = not idle and time.monotonic() < task.deadline
+        return idle
+
+    module.DeferredAllocatorClaim.step = step
+    module.DeferredAllocatorClaim._idle_probe = probe
+    allocator._ai_init_gate = PriorityInitGate(lambda: getattr(local, "urgent", False))
+
+
 class FullyValidatedConnectionPool:
     """Isolated experiment: reuse only raw SQLite connections.
 
@@ -394,7 +467,10 @@ def main(root, record):
     full_reuse = os.environ.get("DRLINK_NRA_FULL_DB_REUSE", "0")
     if full_reuse not in ("0", "1"):
         raise RuntimeError("invalid fixture full validation connection experiment")
-    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1":
+    priority_init = os.environ.get("DRLINK_NRA_PRIORITY_INIT", "0")
+    if priority_init not in ("0", "1") or (priority_init == "1" and init_limit is not None):
+        raise RuntimeError("invalid fixture priority initialization experiment")
+    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -403,13 +479,6 @@ def main(root, record):
     full_pool = FullyValidatedConnectionPool() if full_reuse == "1" else None
     if full_pool is not None:
         install_full_connection_experiment(module, full_pool)
-    if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
-        profile = AllocatorStageProfile()
-        profile.install(module)
-    if schedule == "fifo":
-        install_fifo_experiment(module, profile)
-    if resume_workers is not None:
-        module.BOUNDED.DeferredRequests.MAX_RESUME_WORKERS = resume_workers
     cfg = {
         "control_plane_root": str(root),
         "registry_file": str(root / "registry.json"),
@@ -420,6 +489,15 @@ def main(root, record):
     config.write_text(json.dumps(cfg))
     config.chmod(0o600)
     allocator = module.Allocator(str(config))
+    if priority_init == "1":
+        install_priority_init_experiment(module, allocator)
+    if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
+        profile = AllocatorStageProfile()
+        profile.install(module)
+    if schedule == "fifo":
+        install_fifo_experiment(module, profile)
+    if resume_workers is not None:
+        module.BOUNDED.DeferredRequests.MAX_RESUME_WORKERS = resume_workers
     if init_limit is not None:
         allocator._ai_init_gate = threading.BoundedSemaphore(init_limit)
     state = module.empty_registry()

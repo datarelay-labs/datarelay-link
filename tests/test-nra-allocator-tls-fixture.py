@@ -133,6 +133,48 @@ class AdmissionSchedulingTests(unittest.TestCase):
         self.assertFalse(gate.pending)
 
 
+class PriorityInitGateTests(unittest.TestCase):
+    def test_bounded_priority_burst_and_fifo_with_waiting_normal(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_priority", ROOT / "tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        local = threading.local()
+        gate = fixture.PriorityInitGate(lambda: getattr(local,"urgent",False), capacity=1)
+        observed = []
+        def work(name, urgent):
+            local.urgent = urgent
+            with gate:
+                observed.append(name)
+                if name == "u1":
+                    raise ValueError("fixture release")
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            with gate:
+                futures = []
+                for index,(name,urgent) in enumerate((("n1",False),("u1",True),
+                                                     ("u2",True),("u3",True),("n2",False))):
+                    futures.append(executor.submit(work,name,urgent))
+                    deadline = time.monotonic()+5
+                    while True:
+                        with gate.cond:
+                            if sum(len(lane) for lane in gate.pending.values()) == index+1:
+                                break
+                        self.assertLess(time.monotonic(),deadline)
+                        time.sleep(.001)
+            for index, future in enumerate(futures):
+                if index==1:
+                    with self.assertRaisesRegex(ValueError,"fixture release"):
+                        future.result(timeout=5)
+                else:
+                    future.result(timeout=5)
+        self.assertEqual(observed,["u1","u2","n1","u3","n2"])
+        self.assertEqual(gate.available,1)
+        self.assertFalse(any(gate.pending.values()))
+
+
 class IdleProbeReaderTests(unittest.TestCase):
     def setUp(self):
         from drlink_control_plane import ControlPlane
