@@ -199,6 +199,51 @@ class PriorityInitGateTests(unittest.TestCase):
         self.assertFalse(any(gate.pending.values()))
 
 
+class PipelinedInitGateTests(unittest.TestCase):
+    def test_stage_handoff_and_error_release_without_early_validation(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_pipeline", ROOT / "tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = fixture.PipelinedInitGate(capacity=1)
+        validating = threading.Event()
+        proceed = threading.Event()
+        initial2 = threading.Event()
+        def first():
+            with gate:
+                gate.advance(SimpleNamespace(in_transaction=True))
+                self.assertEqual(gate.local.stage,"initial")
+                gate.advance(SimpleNamespace(in_transaction=False))
+                self.assertEqual(gate.local.stage,"validation")
+                validating.set()
+                self.assertTrue(proceed.wait(5))
+                raise ValueError("validation failed")
+        def second():
+            with gate:
+                initial2.set()
+                gate.advance(SimpleNamespace(in_transaction=False))
+                self.assertEqual(gate.local.stage,"validation")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(first)
+            try:
+                self.assertTrue(validating.wait(5))
+                b = pool.submit(second)
+                self.assertTrue(initial2.wait(5))
+                self.assertFalse(b.done())
+            finally:
+                proceed.set()
+            with self.assertRaisesRegex(ValueError,"validation failed"):
+                a.result(timeout=5)
+            b.result(timeout=5)
+        self.assertTrue(gate.initial.acquire(blocking=False))
+        gate.initial.release()
+        self.assertTrue(gate.validation.acquire(blocking=False))
+        gate.validation.release()
+
+
 class IdleProbeReaderTests(unittest.TestCase):
     def setUp(self):
         from drlink_control_plane import ControlPlane

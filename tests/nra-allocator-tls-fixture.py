@@ -136,6 +136,53 @@ def install_priority_init_experiment(module, allocator):
     allocator._ai_init_gate = PriorityInitGate(lambda: getattr(local, "urgent", False))
 
 
+class PipelinedInitGate:
+    """Fixture-only two-stage initialization with bounded full validation.
+
+    The first stage admits the existing connection/PRAGMA/schema repair
+    (two permits). Only AFTER its outer writer transaction ends does the
+    existing integrity check enter the second stage (two permits). The
+    request plane is never published early; both stages still run in full.
+    """
+    def __init__(self, capacity=2):
+        self.initial = threading.BoundedSemaphore(capacity)
+        self.validation = threading.BoundedSemaphore(capacity)
+        self.local = threading.local()
+
+    def __enter__(self):
+        if getattr(self.local,"stage",None) is not None:
+            raise RuntimeError("nested fixture pipeline initialization")
+        self.initial.acquire()
+        self.local.stage = "initial"
+        return self
+
+    def advance(self, conn):
+        if getattr(self.local,"stage",None) == "initial" and not conn.in_transaction:
+            self.validation.acquire()
+            self.local.stage = "validation"
+            self.initial.release()
+
+    def __exit__(self, *exc):
+        stage, self.local.stage = self.local.stage, None
+        if stage == "initial":
+            self.initial.release()
+        elif stage == "validation":
+            self.validation.release()
+        else:
+            raise RuntimeError("missing fixture pipeline permit")
+
+
+def install_pipeline_init_experiment(allocator):
+    gate = PipelinedInitGate()
+    original = control_db.integrity_check
+    @wraps(original)
+    def integrity(conn):
+        gate.advance(conn)
+        return original(conn)
+    control_db.integrity_check = integrity
+    allocator._ai_init_gate = gate
+
+
 class FullyValidatedConnectionPool:
     """Isolated experiment: reuse only raw SQLite connections.
 
@@ -483,7 +530,11 @@ def main(root, record):
     priority_init = os.environ.get("DRLINK_NRA_PRIORITY_INIT", "0")
     if priority_init not in ("0", "1") or (priority_init == "1" and init_limit is not None):
         raise RuntimeError("invalid fixture priority initialization experiment")
-    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1":
+    pipeline_init = os.environ.get("DRLINK_NRA_PIPELINE_INIT", "0")
+    if pipeline_init not in ("0", "1") or (pipeline_init == "1" and
+            (priority_init == "1" or init_limit is not None or full_reuse == "1")):
+        raise RuntimeError("invalid fixture pipeline initialization experiment")
+    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -504,6 +555,8 @@ def main(root, record):
     allocator = module.Allocator(str(config))
     if priority_init == "1":
         install_priority_init_experiment(module, allocator)
+    if pipeline_init == "1":
+        install_pipeline_init_experiment(allocator)
     if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
         profile = AllocatorStageProfile()
         profile.install(module)
