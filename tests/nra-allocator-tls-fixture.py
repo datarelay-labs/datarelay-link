@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -60,6 +61,141 @@ def install_fifo_experiment(module, profile):
             with original(instance) as admission:
                 yield admission
     module.Allocator.ai_nonce_admission = scheduled
+
+
+class FullyValidatedConnectionPool:
+    """Isolated experiment: reuse only raw SQLite connections.
+
+    Every checkout runs the original persistent PRAGMAs, schema repair and
+    integrity/FK validation. No ControlPlane, transaction, authorization,
+    nonce, job data or migration receipt is shared between requests.
+    """
+    def __init__(self, capacity=2):
+        self.capacity = capacity
+        self.lock = threading.Lock()
+        self.idle = []
+        self.closed = False
+
+    @staticmethod
+    def identity(path):
+        st = path.stat()
+        return path, st.st_dev, st.st_ino
+
+    def checkout(self, path):
+        identity = self.identity(path)
+        conn = None
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("fixture connection pool closed")
+            while self.idle:
+                saved, candidate = self.idle.pop()
+                if saved == identity and not candidate.in_transaction:
+                    conn = candidate
+                    break
+                candidate.close()
+        fresh = conn is None
+        if fresh:
+            conn = control_db.connect(path=path, create=False)
+        try:
+            # The fresh connection path already performs these checks.
+            # A borrowed connection executes exactly the same initialization.
+            if not fresh:
+                control_db._apply_pragmas(conn)
+                found = control_db.current_schema_version(conn)
+                if found > control_db.SCHEMA_VERSION:
+                    raise control_db.SchemaTooNewError(found, control_db.SCHEMA_VERSION)
+            if hasattr(conn, control_db._AI_JOBS_SCHEMA_MARK):
+                delattr(conn, control_db._AI_JOBS_SCHEMA_MARK)
+            control_db.initialize(conn)
+            if conn.in_transaction or self.identity(path) != identity:
+                raise RuntimeError("fixture DB changed during full validation")
+            return identity, conn
+        except BaseException:
+            conn.close()
+            raise
+
+    def release(self, identity, conn):
+        keep = False
+        try:
+            if not conn.in_transaction and self.identity(identity[0]) == identity:
+                with self.lock:
+                    if not self.closed and len(self.idle) < self.capacity:
+                        self.idle.append((identity, conn))
+                        keep = True
+        finally:
+            if not keep:
+                conn.close()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            entries, self.idle = self.idle, []
+        for _, conn in entries:
+            conn.close()
+
+
+def install_full_connection_experiment(module, pool):
+    import drlink_control_plane as control
+    local = threading.local()
+    original_open = control.open_control_db
+    original_request = module.Allocator.open_ai_request_plane
+    original_close = module._close_control_plane
+
+    @wraps(original_open)
+    def open_db(root=None, *, create=True):
+        if not getattr(local, "active", False):
+            return original_open(root, create=create)
+        if getattr(local, "entry", None) is not None:
+            raise RuntimeError("fixture nested initialization")
+        local.entry = pool.checkout(control_db.db_path(root))
+        return local.entry[1]
+
+    @wraps(original_request)
+    def open_request(allocator):
+        if getattr(local, "active", False):
+            raise RuntimeError("fixture nested request")
+        local.active = True
+        local.entry = None
+        plane = None
+        try:
+            plane = original_request(allocator)
+            entry = local.entry
+            if plane is not None and entry is not None:
+                if (plane.conn is not entry[1] or
+                        (plane.db_file, *plane._db_ident) != entry[0]):
+                    original_close(plane, "fixture changed connection")
+                    raise RuntimeError("fixture invalid request connection")
+                plane._fixture_full_connection_entry = entry
+                local.entry = None
+            return plane
+        finally:
+            entry, local.entry = local.entry, None
+            local.active = False
+            if entry is not None:
+                entry[1].close()
+
+    @wraps(original_close)
+    def close_request(plane, context):
+        entry = getattr(plane, "_fixture_full_connection_entry", None)
+        if entry is None or plane.conn is not entry[1]:
+            original_close(plane, context)
+            if entry is not None:
+                entry[1].close()
+            return
+        # Dispose the entire request plane, including any private worker
+        # connections, before releasing its original primary connection.
+        del plane._fixture_full_connection_entry
+        plane.conn = None
+        try:
+            plane.close()
+        except BaseException:
+            entry[1].close()
+            raise
+        pool.release(*entry)
+
+    control.open_control_db = open_db
+    module.Allocator.open_ai_request_plane = open_request
+    module._close_control_plane = close_request
 
 
 class AllocatorStageProfile:
@@ -255,12 +391,18 @@ def main(root, record):
     idle_reuse = os.environ.get("DRLINK_NRA_IDLE_PROBE_REUSE")
     if idle_reuse not in (None, "0", "1"):
         raise RuntimeError("invalid fixture idle probe experiment")
-    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None:
+    full_reuse = os.environ.get("DRLINK_NRA_FULL_DB_REUSE", "0")
+    if full_reuse not in ("0", "1"):
+        raise RuntimeError("invalid fixture full validation connection experiment")
+    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
                 or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
             raise RuntimeError("scheduling experiment requires the isolated nonroot fixture")
+    full_pool = FullyValidatedConnectionPool() if full_reuse == "1" else None
+    if full_pool is not None:
+        install_full_connection_experiment(module, full_pool)
     if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
         profile = AllocatorStageProfile()
         profile.install(module)
@@ -326,8 +468,12 @@ def main(root, record):
             try:
                 server.server_close()
             finally:
-                if profile is not None:
-                    profile.write(root / "allocator-profile.json")
+                try:
+                    if full_pool is not None:
+                        full_pool.close()
+                finally:
+                    if profile is not None:
+                        profile.write(root / "allocator-profile.json")
 
 
 if __name__ == "__main__":

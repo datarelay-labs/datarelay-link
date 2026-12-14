@@ -392,7 +392,7 @@ def mixed_connect(ready, material, denied=False):
         return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=None):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=None, full_db_reuse=False):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -403,10 +403,10 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             raise RuntimeError("missing regular canonical native asset")
     if (admission_schedule not in ("flock", "fifo") or init_limit not in (None, 1, 2, 4)
             or resume_workers not in (None, 4, 8)
-            or ((admission_schedule != "flock" or init_limit is not None or resume_workers is not None or idle_probe_reuse is not None)
+            or ((admission_schedule != "flock" or init_limit is not None or resume_workers is not None or idle_probe_reuse is not None or full_db_reuse)
                 and (operation != "managed_read_file" or management_path != "allocator_tls"))):
         raise RuntimeError("fixture scheduling requires signed Allocator TLS")
-    report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"resume_workers":resume_workers,"idle_probe_reuse":idle_probe_reuse,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+    report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"resume_workers":resume_workers,"idle_probe_reuse":idle_probe_reuse,"full_db_reuse":full_db_reuse,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
               "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()),
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "operation": operation,
@@ -496,6 +496,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             env["DRLINK_NRA_RESUME_WORKERS"] = str(resume_workers)
         if idle_probe_reuse is not None:
             env["DRLINK_NRA_IDLE_PROBE_REUSE"] = "1" if idle_probe_reuse else "0"
+        if full_db_reuse:
+            env["DRLINK_NRA_FULL_DB_REUSE"] = "1"
         if profile:
             if managed and management_path == "allocator_tls":
                 env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
@@ -831,6 +833,7 @@ if __name__ == "__main__":
     idle_group = parser.add_mutually_exclusive_group()
     idle_group.add_argument("--idle-probe-reuse",dest="idle_probe_reuse",action="store_true",default=None,help="explicit fixture check of product reader")
     idle_group.add_argument("--idle-probe-fresh",dest="idle_probe_reuse",action="store_false",help="fixture-only historical fresh-connection comparison")
+    parser.add_argument("--full-db-reuse",action="store_true",help="fixture-only raw connection reuse with full validation on every checkout")
     args = parser.parse_args()
     if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
             or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
@@ -845,7 +848,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip,args.admission_schedule,args.init_limit,args.resume_workers,args.idle_probe_reuse)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip,args.admission_schedule,args.init_limit,args.resume_workers,args.idle_probe_reuse,args.full_db_reuse)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__

@@ -251,6 +251,72 @@ class IdleProbeReaderTests(unittest.TestCase):
         fallback.assert_called_once_with()
         self.assertIsNone(self.reader.entry)
 
+class FullyValidatedPoolTests(unittest.TestCase):
+    def setUp(self):
+        from drlink_control_plane import ControlPlane
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_full_pool", ROOT / "tests/nra-allocator-tls-fixture.py")
+        self.fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.fixture)
+        self.tmp = tempfile.TemporaryDirectory(prefix="nra-full-pool-")
+        self.addCleanup(self.tmp.cleanup)
+        self.plane = ControlPlane(self.tmp.name)
+        self.addCleanup(self.plane.close)
+        self.pool = self.fixture.FullyValidatedConnectionPool()
+        self.addCleanup(self.pool.close)
+        self.path = self.plane.db_file
+
+    def test_reuse_runs_full_pragmas_repair_integrity_and_rejects_new_schema(self):
+        import sqlite3
+        from unittest import mock
+        db = self.fixture.control_db
+        identity, conn = self.pool.checkout(self.path)
+        self.pool.release(identity, conn)
+        # A migration receipt or schema-cookie skip would miss this repair.
+        self.plane.conn.execute("DROP INDEX idx_ai_jobs_claim")
+        with mock.patch.object(db, "_apply_pragmas", wraps=db._apply_pragmas) as pragmas, \
+             mock.patch.object(db, "initialize", wraps=db.initialize) as init, \
+             mock.patch.object(db, "integrity_check", wraps=db.integrity_check) as integrity:
+            ident, borrowed = self.pool.checkout(self.path)
+            self.assertIs(borrowed, conn)
+            self.assertEqual(ident, identity)
+            self.assertIsNotNone(borrowed.execute(
+                "SELECT name FROM sqlite_master WHERE name='idx_ai_jobs_claim'").fetchone())
+            pragmas.assert_called_once_with(conn)
+            init.assert_called_once_with(conn)
+            integrity.assert_called_once_with(conn)
+        self.pool.release(ident, borrowed)
+        self.plane.conn.execute(
+            "INSERT INTO schema_migrations(version,name,applied_at) VALUES(999,'future','2026-12-14')")
+        with self.assertRaises(db.SchemaTooNewError):
+            self.pool.checkout(self.path)
+        self.assertFalse(self.pool.idle)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    def test_exclusive_checkout_bounds_and_transaction_discard(self):
+        import sqlite3
+        first = self.pool.checkout(self.path)
+        second = self.pool.checkout(self.path)
+        third = self.pool.checkout(self.path)
+        self.assertEqual(len({id(entry[1]) for entry in (first,second,third)}),3)
+        for entry in (first,second,third):
+            self.pool.release(*entry)
+        self.assertEqual(len(self.pool.idle),2)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            third[1].execute("SELECT 1")
+        entry = self.pool.checkout(self.path)
+        entry[1].execute("BEGIN IMMEDIATE")
+        entry[1].execute("INSERT INTO system_meta(key,value) VALUES('fixture-uncommitted','bad')")
+        self.pool.release(*entry)
+        self.assertEqual(len(self.pool.idle),1)
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT 1 FROM system_meta WHERE key='fixture-uncommitted'").fetchone())
+        with self.assertRaises(sqlite3.ProgrammingError):
+            entry[1].execute("SELECT 1")
+        self.pool.close()
+        self.assertFalse(self.pool.idle)
+
 class EgressMeasurementTests(unittest.TestCase):
     def test_role_cpu_accounting(self):
         spec = importlib.util.spec_from_file_location(
