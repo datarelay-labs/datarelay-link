@@ -917,3 +917,76 @@ NRA-1A selected source integration complete; actual-policy connection,
 concurrent full-path, teardown and performance qualification remain
 part of NRA-6. Native artifacts intentionally unchanged until the
 expanded inventory freeze. Continue NRA-2A/2B/4A/3A.
+
+
+### NRA-2A source checkpoint: native ingress and one-shot held claims
+
+The actual allocator startup now selects the existing native runtime
+companion in auto/required Rust mode for Linux accept4 (borrow existing
+nonblocking listener, transfer one CLOEXEC socket; no new public listener)
+and a versioned bounded Rust wake/deadline queue. The existing socketserver
+selector provides ingress readiness. Python retains the existing SSLContext,
+TLS handshake, HTTP framing/parser, routing, authenticated signature/nonce
+admission, authoritative claim/attempt/completion, response MAC and audit.
+Native receive does not read encrypted application data from a raw TLS FD.
+The shared bounded server adds a lazy reusable daemon ingress pool,
+bounded by the existing active plus parked capacity, with reservations
+before submission, worker-start failure recovery and idle retirement.
+Old auto-mode artifacts select the compatibility path before any request;
+required Rust fails if the new ABI is absent. No fallback after native
+request admission or new service/port.
+
+The native deadline queue multiplexes opaque tokens, notifications and
+deadlines using one dispatcher. A token retains its bounded capacity
+until the continuation terminates; notification before arming is kept,
+no duplicate concurrent ownership, remove/stop wake safely. At actual
+Allocator POST /v1/ai-jobs/claim, an authenticated, nonce-committed empty
+one-shot request can transfer ownership of its exact TLS handler after
+the ingress worker unwinds. It releases the active slot and retains no
+DB/registry lock or request-owned ControlPlane during the hold. Existing
+host-specific DB watcher notification plus <=1s fallback rearm the
+continuation. A fresh plane performs the existing current claimant/policy
+and attempt checks; the original response key and nonce sign the reply
+once, with no re-authentication or nonce replay. Continuation workers
+are capped at four (and <=half the active slots for normal capacities)
+and must acquire the existing active budget. Native and legacy parked
+requests share one cap; allocator loader reuses the same bounded-server
+module instance as ControlPlane, repairing the split thread-local slot
+ownership. Existing persistent HTTP requests retain the synchronous
+held-claim contract for now; this is explicit protocol compatibility,
+not a retry after failed native exchange. Server shutdown stops queue,
+retires subscriptions and closes original held TLS sessions. Connection
+loss does not imply cancellation of an already claimed durable job.
+The old daemon lifetime for active installer tunnels is retained.
+
+This is a substantial NRA-2A source checkpoint, NOT completion of all
+native Management transport. Persistent held-claim/keep-alive integration
+and bounded decrypted HTTP framing ownership remain to be reconciled
+with NRA-2B's actual Agent connection reuse; preserve current parser and
+TLS semantics, not duplicate the TLS authority. Current continuation
+opens a fresh plane on relevant wake/fallback; its CPU/DB behavior,
+overload and real installed full-path behavior remain to be measured
+after source freeze. No performance claim or installed activation.
+
+Rust1.75 builds and native deadline queue unit tests2/2 PASS
+(sj_5d5431bfc939bff52d1fccb1d9cea6e6, sj_54dc1abc3eab1716fb9940a604378c9e).
+Actual allocator signed TLS test using the production listener factory,
+real CA and registry/SQLite: two held claims share cap, replay denied,
+capacity refusal signed empty, persistent compatibility shares cap,
+one job delivered exactly once with correct nonce/MAC, completion
+succeeds while another claim is held, shutdown releases subscription,
+token and TLS socket. Existing signed admission/failed nonce write
+2/2 and existing slot/parking tests12/12 pass
+(sj_13edeadbd1bb09b1c75c6511cf6b141e; test portion passed, structure
+check initially failed after factory relocation). New native accept
+CLOEXEC/nonblocking and reusable pool capacity/reuse/failure tests3/3
+and final actual TLS test pass (sj_691fc1f653e8f7c38c760e5cbf4d4a7a).
+Initial test harness HTTPSConnection context manager error and
+single-slot test admission race corrected; preexisting stale Egress
+test fixture missing native_broker set to None. No product security
+relaxation. Moved factory exposed three preexisting swallowed TLS
+cleanup/timeout errors: fail closed on timeout setup failure, log
+cleanup failure; canonical structure baseline pruned three stale
+entries only (296->293), check PASS sj_141b102305f3ce2b5368f72339fdfe7e.
+Native package rebuild and integrated test/performance campaign remain
+deferred until all additional implementation is integrated.

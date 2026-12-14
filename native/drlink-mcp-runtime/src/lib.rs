@@ -2,6 +2,10 @@
 //!
 //! Python remains responsible for authentication, AI Access, durable jobs,
 //! audit and the dispatch itself. This library only tracks an in-process cap.
+mod deadline_queue;
+#[cfg(target_os = "linux")]
+mod listener_accept;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};

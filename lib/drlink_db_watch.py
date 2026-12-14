@@ -58,7 +58,8 @@ class Subscription:
     """One waiter's interest in a topic (see ``DbChangeWatcher.subscribe``)."""
 
     def __init__(self, watcher: "DbChangeWatcher", kind: str, key: str,
-                 native_signal_factory=None):
+                 native_signal_factory=None, on_signal=None):
+        self._on_signal = on_signal
         self.kind = kind
         self.key = key
         self._watcher = watcher
@@ -86,6 +87,12 @@ class Subscription:
 
     def _signal(self) -> None:
         self._event.set()
+        callback = self._on_signal
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:
+                LOG.warning("DB topic notification failed (%s)", type(exc).__name__)
         # close() can clear the field while notifications are delivered outside
         # the watcher's topic lock. Keep one reference for the complete call;
         # NativeWaitSignal makes a concurrent close safe under its own lock.
@@ -99,6 +106,7 @@ class Subscription:
 
     def close(self) -> None:
         self._watcher._unregister(self)
+        self._on_signal = None
         if self._native_signal is not None:
             self._native_signal.close()
             self._native_signal = None
@@ -200,9 +208,9 @@ class DbChangeWatcher:
                 self._generation_waiters -= 1
 
     # -- topics ------------------------------------------------------------
-    def subscribe(self, kind: str, key: str, native_signal_factory=None) -> Subscription:
+    def subscribe(self, kind: str, key: str, native_signal_factory=None, on_signal=None) -> Subscription:
         """Register for wake-ups about ``key``. Register BEFORE looking at the DB."""
-        return Subscription(self, str(kind), str(key), native_signal_factory)
+        return Subscription(self, str(kind), str(key), native_signal_factory, on_signal)
 
     def subscription_count(self) -> int:
         with self._topic_lock:

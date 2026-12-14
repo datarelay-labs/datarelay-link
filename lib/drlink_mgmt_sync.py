@@ -2340,7 +2340,9 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     }
 
 
-def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict) -> dict:
+DEFERRED_CLAIM = object()
+
+def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=None):
     """Claim queued AI jobs for the authenticated Managed Host identity only."""
     machine_id = auth.machine_id
     _require_managed_host(plane, machine_id)
@@ -2350,12 +2352,52 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict) -> dict:
     plane.record_ai_executor_platform(machine_id, platform)
     limit = int((body or {}).get("limit") or 4)
     wait_ms = (body or {}).get("wait_ms")
-    if wait_ms:
+    if defer_claim is not None and wait_ms:
+        from drlink_control_plane import clamp_claim_wait_ms
+        hold = clamp_claim_wait_ms(wait_ms) / 1000.0
+        jobs = plane.claim_ai_jobs(machine_id, limit)
+        if not jobs and hold > 0 and defer_claim(plane, auth, limit, hold):
+            return DEFERRED_CLAIM
+    elif wait_ms:
         # Held claim (AUD-21 step 2): answer when a job is queued, or empty after wait_ms.
         jobs = plane.claim_ai_jobs_held(machine_id, limit, wait_ms=wait_ms)
     else:
         jobs = plane.claim_ai_jobs(machine_id, limit)
     return {"jobs": jobs}
+
+
+def resume_deferred_ai_claim(plane, auth, limit, expired):
+    """Continue an already admitted claim, never re-consume its nonce.
+
+    The current DB decides whether work is queued, and the existing claim
+    operation rechecks claimant trust, policy and attempt ownership. Return
+    None to wait again. Only the admitted request's response key is used.
+    """
+    try:
+        queued = plane.conn.execute(
+            "SELECT 1 FROM ai_jobs WHERE status = 'queued' AND client_id = ? LIMIT 1",
+            (auth.machine_id,),
+        ).fetchone()
+        if queued is not None:
+            jobs = plane.claim_ai_jobs(auth.machine_id, limit)
+            if jobs:
+                return 200, _with_response_mac({"jobs": jobs}, auth)
+        if expired:
+            return 200, _with_response_mac({"jobs": []}, auth)
+        return None
+    except MgmtUnavailableError as exc:
+        return 503, {"error": str(exc), "error_class": "SERVER_BUSY"}
+    except MgmtAuthError as exc:
+        return 403, _public_auth_error(str(exc))
+    except MgmtSyncError as exc:
+        msg = str(exc)
+        if msg.startswith("ERROR:\n"):
+            msg = msg[7:].split("\n\n")[0]
+        return 400, {"error": msg}
+    except ControlPlaneError as exc:
+        return 400, {"error": str(exc)}
+    except Exception as exc:
+        return 500, {"error": str(exc)}
 
 
 def server_complete_ai_job(plane, auth: MgmtAuthContext, body: dict) -> dict:
@@ -2905,7 +2947,8 @@ def handle_allocator_http(
     body: bytes,
     verifier=None,
     peer_host: str = "",
-) -> Optional[tuple[int, dict]]:
+    defer_claim=None,
+):
     """Allocator integration hook.
 
     Returns (status, payload) when the path is a v2.4 management route, else None.
@@ -2972,7 +3015,10 @@ def handle_allocator_http(
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
-            result = server_claim_ai_jobs(plane, auth, data)
+            result = (server_claim_ai_jobs(plane, auth, data, defer_claim=defer_claim)
+                      if defer_claim is not None else server_claim_ai_jobs(plane, auth, data))
+            if result is DEFERRED_CLAIM:
+                return DEFERRED_CLAIM
             return 200, _with_response_mac(result, auth)
         if method.upper() == "POST" and parsed == "/v1/ai-jobs/complete":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}

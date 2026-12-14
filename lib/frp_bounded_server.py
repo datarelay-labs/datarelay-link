@@ -10,6 +10,8 @@ Use BoundedThreadingMixIn (or wrap process_request) so the limit is real.
 from __future__ import annotations
 
 import contextlib
+import concurrent.futures
+from collections import deque
 import logging
 import socket
 import threading
@@ -49,6 +51,46 @@ class BoundedThreadingMixIn:
         self._parked_lock = threading.Lock()
         self._parked = 0
         super().__init__(*args, **kwargs)
+
+    def defer_current_request(self, activate, abort):
+        """Transfer one admitted request after its handler has unwound."""
+        if getattr(_current, "server", None) is not self or getattr(_current, "deferred", None):
+            raise RuntimeError("invalid deferred request ownership")
+        _current.deferred = (activate, abort)
+
+    def enable_native_ingress(self):
+        from drlink_mcp_runtime import open_native_listener_accept
+        accept = open_native_listener_accept()
+        if accept is None:
+            return
+        # Existing socketserver selector remains the readiness authority.
+        # accept4 cannot block if a ready connection disappears first.
+        self.socket.setblocking(False)
+        self.native_accept = accept
+        self._ingress_pool = IngressWorkers(int(self.max_concurrent)+int(self.max_parked))
+
+    def get_request(self):
+        native = getattr(self, "native_accept", None)
+        if native is not None:
+            return native.accept(self.socket)
+        return super().get_request()
+
+    def enable_native_deferred(self):
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(int(self.max_parked))
+        self.native_deferred = (DeferredRequests(self, queue)
+                                if queue is not None else None)
+
+    def server_close(self):
+        try:
+            ingress = getattr(self, "_ingress_pool", None)
+            if ingress is not None:
+                ingress.close()
+            deferred = getattr(self, "native_deferred", None)
+            if deferred is not None:
+                deferred.close()
+        finally:
+            super().server_close()
 
     def _try_park(self) -> bool:
         """Count one parked request; refuse above ``max_parked``."""
@@ -95,6 +137,8 @@ class BoundedThreadingMixIn:
         def run():
             sock = request
             _current.server = self
+            _current.deferred = None
+            completed = False
             try:
                 try:
                     sock = self.prepare_request(request, client_address)
@@ -114,13 +158,30 @@ class BoundedThreadingMixIn:
                         except OSError as exc:
                             _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
                 else:
-                    try:
-                        self.shutdown_request(sock)
-                    except OSError as exc:
-                        _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
+                    completed = True
+                    if _current.deferred is None:
+                        try:
+                            self.shutdown_request(sock)
+                        except OSError as exc:
+                            _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
             finally:
+                deferred = _current.deferred
+                _current.deferred = None
                 _current.server = None
                 self._slot_sem.release()
+                if deferred is not None:
+                    activate, abort = deferred
+                    if completed:
+                        activate()
+                    else:
+                        abort()
+
+        pool = getattr(self, "_ingress_pool", None)
+        if pool is not None:
+            if not pool.submit(run):
+                self._slot_sem.release()
+                close_quietly(request)
+            return
 
         t = threading.Thread(target=run)
         t.daemon = self.daemon_threads
@@ -136,6 +197,182 @@ class BoundedThreadingMixIn:
                              type(exc).__name__)
             close_quietly(request)
             return
+
+
+class IngressWorkers:
+    """Reusable, bounded daemon workers for existing TLS/HTTP handlers.
+
+    One admitted task is backed by a worker reservation, not an unbounded
+    executor backlog. Retain the old active + parked maximum even for
+    legacy persistent requests. Idle workers retire. Shutdown preserves
+    the existing daemon semantics for long-lived installer tunnels.
+    """
+    def __init__(self, capacity, idle_seconds=30):
+        if capacity < 1:
+            raise ValueError("invalid ingress capacity")
+        self.capacity, self.idle_seconds = capacity, idle_seconds
+        self._cond = threading.Condition()
+        self._tasks = deque()
+        self._admitted = 0
+        self._count = 0
+        self._closed = False
+
+    def submit(self, task):
+        with self._cond:
+            if self._closed or self._admitted >= self.capacity:
+                return False
+            self._tasks.append(task)
+            self._admitted += 1
+            if self._admitted > self._count:
+                self._count += 1
+                try:
+                    threading.Thread(target=self._run, name="drlink-ingress",
+                                     daemon=True).start()
+                except Exception as exc:
+                    self._tasks.pop()
+                    self._admitted -= 1
+                    self._count -= 1
+                    _LOG.warning("ingress worker start failed (%s)", type(exc).__name__)
+                    return False
+            self._cond.notify()
+            return True
+
+    def _run(self):
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._tasks or self._closed,
+                                    timeout=self.idle_seconds)
+                if not self._tasks:
+                    self._count -= 1
+                    return
+                task = self._tasks.popleft()
+            try:
+                task()
+            except BaseException as exc:
+                _LOG.warning("ingress worker failed (%s)", type(exc).__name__)
+            finally:
+                with self._cond:
+                    self._admitted -= 1
+                    self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class DeferredRequests:
+    """Bounded native readiness queue + a fixed continuation worker pool.
+
+    No request waits on a dedicated thread. Each token retains its capacity
+    through dispatch/resume; the original server's active slot is required
+    before running any continuation. No TLS or application parsing here.
+    """
+    def __init__(self, server, queue):
+        self.server, self.queue = server, queue
+        self._lock = threading.Lock()
+        self._tasks = {}
+        self._closed = False
+        workers = min(4, max(1, int(server.max_concurrent)//2))
+        self._workers = threading.BoundedSemaphore(workers)
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
+                                                          thread_name_prefix="drlink-resume")
+        self._dispatcher = threading.Thread(target=self._dispatch,
+                                            name="drlink-native-wait", daemon=True)
+        try:
+            self._dispatcher.start()
+        except BaseException:
+            self.queue.stop()
+            self._pool.shutdown(wait=True)
+            self.queue.close()
+            raise
+
+    def reserve(self, task):
+        with self._lock:
+            if self._closed:
+                return 0
+            if not self.server._try_park():
+                return 0
+            token = self.queue.reserve()
+            if token:
+                self._tasks[token] = task
+            else:
+                self.server._unpark()
+            return token
+
+    def arm(self, token, delay=0):
+        if not self.queue.arm(token, delay):
+            self.cancel(token)
+
+    def notify(self, token):
+        self.queue.notify(token)
+
+    def cancel(self, token):
+        with self._lock:
+            task = self._tasks.pop(token, None)
+            self.queue.remove(token)
+        if task is not None:
+            try:
+                task.close()
+            except Exception as exc:
+                _LOG.warning("deferred request cleanup failed (%s)", type(exc).__name__)
+            finally:
+                self.server._unpark()
+
+    def _dispatch(self):
+        while True:
+            self._workers.acquire()
+            token = self.queue.take()
+            if not token:
+                self._workers.release()
+                return
+            # Do not accumulate a second unbounded executor queue.
+            if not self.server._slot_sem.acquire(timeout=.1):
+                self._workers.release()
+                self.arm(token, .01)
+                continue
+            with self._lock:
+                task = self._tasks.get(token)
+            if task is None:
+                self.server._slot_sem.release()
+                self._workers.release()
+                continue
+            try:
+                self._pool.submit(self._resume, token, task)
+            except RuntimeError:
+                self.server._slot_sem.release()
+                self._workers.release()
+                self.cancel(token)
+
+    def _resume(self, token, task):
+        delay = None
+        try:
+            delay = task.step()
+        except Exception as exc:
+            _LOG.warning("deferred request failed (%s)", type(exc).__name__)
+        finally:
+            try:
+                if delay is None:
+                    self.cancel(token)
+                else:
+                    self.arm(token, delay)
+            finally:
+                self.server._slot_sem.release()
+                self._workers.release()
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.queue.stop()
+        self._dispatcher.join()
+        self._pool.shutdown(wait=True)
+        with self._lock:
+            tokens = list(self._tasks)
+        for token in tokens:
+            self.cancel(token)
+        self.queue.close()
 
 
 @contextlib.contextmanager

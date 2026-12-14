@@ -100,6 +100,174 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.close()
         self.tmp.cleanup()
 
+    def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
+        import http.client
+        import threading
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("new native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.max_parked = 2
+        server.enable_native_ingress()
+        self.assertIsNotNone(server.native_accept)
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        watcher=get_watcher(self.seed.db_file)
+        self.addCleanup(watcher.stop)
+        port=server.server_address[1]
+        path="/v1/ai-jobs/claim"
+        body=b'{"limit":1,"wait_ms":6000}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        headers["Connection"]="close"
+        def open_claim(request_headers, payload=body):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=10)
+            c.request("POST",path,payload,request_headers)
+            return c
+        def read(c):
+            try:
+                r=c.getresponse()
+                return r.status,json.loads(r.read())
+            finally:
+                c.close()
+        # Verify the exact signed response bytes using the enrolled key.
+        def verify(payload, expected_nonce):
+            self.assertEqual(payload["request_nonce"],expected_nonce)
+            received=payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+        def wait_for_ingress_release():
+            # Two slots, at most one continuation worker. Once both slots
+            # are observed free, the previous ingress has unwound; a timer
+            # wake can no longer consume all ingress capacity.
+            self.assertTrue(server._slot_sem.acquire(timeout=2))
+            try:
+                self.assertTrue(server._slot_sem.acquire(timeout=2))
+                server._slot_sem.release()
+            finally:
+                server._slot_sem.release()
+        first=open_claim(headers)
+        self.addCleanup(first.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        # Replay is rejected while the original signed admission is parked.
+        code,payload=read(open_claim(headers))
+        self.assertEqual(code,403,payload)
+        self.assertEqual(payload["error_class"],"REPLAY_REJECTED")
+        wait_for_ingress_release()
+        # Another admitted empty claim occupies the other parked token,
+        # not another active worker. A third gets a signed empty reply.
+        h2,_,n2,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h2["Connection"]="close"
+        second=open_claim(h2)
+        self.addCleanup(second.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<2 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),2)
+        self.assertEqual(server._parked,2)
+        wait_for_ingress_release()
+        h3,_,n3,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h3["Connection"]="close"
+        code,payload=read(open_claim(h3))
+        self.assertEqual(code,200,payload)
+        verify(payload,n3)
+        self.assertEqual(payload["jobs"],[])
+        wait_for_ingress_release()
+        # A legacy persistent request cannot allocate a separate parked
+        # budget while the native one is full. No change to keep-alive.
+        legacy_headers,_,legacy_nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        legacy_headers["Connection"]="keep-alive"
+        code,payload=read(open_claim(legacy_headers))
+        self.assertEqual(code,200,payload)
+        verify(payload,legacy_nonce)
+        self.assertEqual(payload["jobs"],[])
+        self.assertEqual(server._parked,2)
+        # Real SQLite enqueue wakes a native token. A single job cannot
+        # be delivered twice even when both subscriptions are signalled.
+        job=self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+            client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+            patterns=["/fixture"],timeout=30)
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            pending={readers.submit(read,first):nonce,readers.submit(read,second):n2}
+            ready,_=wait(pending,timeout=3,return_when=FIRST_COMPLETED)
+            self.assertEqual(len(ready),1)
+            done=ready.pop()
+            status,payload=done.result()
+            self.assertEqual(status,200,payload)
+            verify(payload,pending.pop(done))
+            self.assertEqual([r["id"] for r in payload["jobs"]],[job])
+            claimed=payload["jobs"][0]
+            self.assertEqual(self.seed.conn.execute("SELECT status FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],"running")
+            wait_for_ingress_release()
+            self.assertEqual(watcher.subscription_count(),1)
+            # Completion must get the remaining active capacity while another
+            # authenticated request remains parked.
+            complete_path="/v1/ai-jobs/complete"
+            complete=json.dumps({"id":job,"claim_token":claimed["claim_token"],
+                "attempt_id":claimed["attempt_id"],"result":{"ok":True}}).encode()
+            ch,_,cn,_=_signed_headers(key,MACHINE_A,complete,MGMT.MGMT_OP_AI_JOB_COMPLETE,"POST",complete_path)
+            ch["Connection"]="close"
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            c.request("POST",complete_path,complete,ch)
+            status,payload=read(c)
+            self.assertEqual(status,200,payload)
+            verify(payload,cn)
+            self.assertTrue(payload["ok"])
+            for f,expected_nonce in pending.items():
+                status,payload=f.result(timeout=6)
+                self.assertEqual(status,200,payload)
+                verify(payload,expected_nonce)
+                self.assertEqual(payload["jobs"],[])
+        deadline=time.monotonic()+2
+        while watcher.subscription_count() and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),0)
+        wait_for_ingress_release()
+        # Server shutdown retires an outstanding token and its original
+        # TLS socket without sending an unconfirmed result.
+        h4,_,_,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h4["Connection"]="close"
+        held=open_claim(h4)
+        self.addCleanup(held.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+        self.assertEqual(watcher.subscription_count(),0)
+        self.assertEqual(server._parked,0)
+        self.assertFalse(server.native_deferred._dispatcher.is_alive())
+        with self.assertRaises((http.client.RemoteDisconnected, OSError)):
+            held.getresponse()
+
     def test_ai_claim_authentication_and_nonce_commit_share_registry_lock(self):
         from unittest import mock
         key, pub, mac = _write_identity(Path(self.tmp.name) / "agent", MACHINE_A, "agent-a")

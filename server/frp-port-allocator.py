@@ -420,9 +420,24 @@ def _load_bounded():
         Path('/usr/local/lib/drlink/frp_bounded_server.py'),
     ):
         if path.is_file():
-            spec = importlib.util.spec_from_file_location('frp_bounded_server', path)
+            # ControlPlane imports parked_slot by its canonical module
+            # name. Use the same module instance so its thread-local active
+            # slot and shared parked cap refer to this allocator.
+            name = 'frp_bounded_server'
+            previous = sys.modules.get(name)
+            if previous is not None and Path(previous.__file__).resolve() == path.resolve():
+                return previous
+            spec = importlib.util.spec_from_file_location(name, path)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules[name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+                raise
             return mod
     return None
 
@@ -4645,6 +4660,89 @@ class Allocator:
 
 
 
+class DeferredAllocatorClaim:
+    """Retain the exact TLS session after admission, not an exported raw FD.
+
+    A fresh request-owned plane is opened on a wake. No connection or
+    registry lock is held while waiting. The original signed admission
+    and nonce are never replayed.
+    """
+    def __init__(self, handler, allocator, plane, auth, limit, hold):
+        self.handler = handler
+        self.allocator = allocator
+        self.db_file = Path(plane.db_file)
+        self.auth = auth
+        self.limit = limit
+        self.deadline = time.monotonic() + hold
+        self.coordinator = handler.server.native_deferred
+        self.token = 0
+        self.subscription = None
+        self._lock = threading.RLock()
+        self._closed = False
+        self._owns_response = False
+
+    def register(self):
+        from drlink_db_watch import get_watcher
+        with self._lock:
+            self.token = self.coordinator.reserve(self)
+            if not self.token:
+                return False
+            try:
+                # Register BEFORE the post-admission look on the first
+                # continuation. An earlier commit is found by that look.
+                self.subscription = get_watcher(self.db_file).subscribe(
+                    "claim", self.auth.machine_id,
+                    on_signal=lambda: self.coordinator.notify(self.token))
+                self.handler.server.defer_current_request(
+                    lambda: self.coordinator.arm(self.token),
+                    lambda: self.coordinator.cancel(self.token))
+                self._owns_response = True
+                self.handler._deferred_response = True
+                return True
+            except BaseException:
+                self.coordinator.cancel(self.token)
+                raise
+
+    def step(self):
+        with self._lock:
+            if self._closed:
+                return None
+            plane = _open_control_plane(self.allocator.cfg)
+            if plane is None:
+                result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
+            else:
+                try:
+                    if Path(plane.db_file) != self.db_file:
+                        result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
+                    else:
+                        result = MGMT_SYNC.resume_deferred_ai_claim(
+                            plane, self.auth, self.limit, time.monotonic() >= self.deadline)
+                finally:
+                    _close_control_plane(plane, 'deferred management claim')
+            if result is None:
+                return max(0, min(1.0, self.deadline-time.monotonic()))
+            self.handler.send_json(result[0], result[1], close=True)
+            return None
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.subscription is not None:
+                    self.subscription.close()
+                    self.subscription = None
+            finally:
+                # Close only the handler's own TLS socket and stream
+                # wrappers; no descriptor duplication or raw TLS reads.
+                if self._owns_response:
+                    try:
+                        self.handler._finish_deferred()
+                    finally:
+                        self.handler.server.shutdown_request(self.handler.request)
+
+
 def make_handler(allocator):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
@@ -4657,6 +4755,17 @@ def make_handler(allocator):
                 self.request.settimeout(ALLOCATOR_REQUEST_TIMEOUT_SEC)
             except OSError:
                 pass
+
+        def finish(self):
+            if not getattr(self, '_deferred_response', False):
+                super().finish()
+
+        def _finish_deferred(self):
+            super().finish()
+
+        def _defer_claim(self, plane, auth, limit, hold):
+            task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold)
+            return task.register()
 
         def log_message(self, fmt, *args):
             # BaseHTTPRequestHandler includes the CONNECT request target in
@@ -5291,6 +5400,15 @@ def make_handler(allocator):
                             )
                             return
                         try:
+                            # Only one-shot HTTP requests transfer socket
+                            # ownership here. Persistent clients retain the
+                            # existing handler contract until native
+                            # keep-alive lifecycle integration is completed.
+                            native_deferred = getattr(self.server, 'native_deferred', None)
+                            defer_args = ({'defer_claim': self._defer_claim}
+                                          if path == '/v1/ai-jobs/claim'
+                                          and self.close_connection
+                                          and native_deferred is not None else {})
                             handled = MGMT_SYNC.handle_allocator_http(
                                 plane,
                                 'POST',
@@ -5300,7 +5418,10 @@ def make_handler(allocator):
                                 verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
                                 peer_host=CREG.request_source_ip(
                                     self.client_address[0], self.headers),
+                                **defer_args,
                             )
+                            if handled is MGMT_SYNC.DEFERRED_CLAIM:
+                                return
                             if handled is not None:
                                 self.send_json(handled[0], handled[1])
                                 return
@@ -5429,6 +5550,53 @@ def allocator_ssl_context(cfg):
     return context
 
 
+def make_allocator_server(allocator, host, port, context):
+    handler = make_handler(allocator)
+    if BOUNDED is None:
+        raise SystemExit(BOUNDED_LOAD_ERROR)
+
+    def _reject(request, _addr):
+        # Overload path receives a raw TCP socket (TLS is deferred to workers).
+        # Close without attempting an HTTP reply — clients expect TLS.
+        BOUNDED.close_quietly(request)
+
+    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
+        max_concurrent = ALLOCATOR_MAX_CONCURRENT
+        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
+        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
+        daemon_threads = True
+        reject_callback = staticmethod(_reject)
+        ssl_context = context
+
+        def prepare_request(self, request, client_address):
+            """Wrap + handshake in the worker so accept() stays non-blocking."""
+            del client_address
+            ctx = self.ssl_context
+            hs_timeout = float(self.handshake_timeout)
+            request.settimeout(hs_timeout)
+            ssl_sock = ctx.wrap_socket(
+                request,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
+            try:
+                ssl_sock.settimeout(hs_timeout)
+                ssl_sock.do_handshake()
+                ssl_sock.settimeout(float(self.request_timeout))
+            except Exception:
+                try:
+                    ssl_sock.close()
+                except OSError as exc:
+                    _note_best_effort_failure('TLS handshake socket close', exc)
+                raise
+            return ssl_sock
+
+    # Plain listen → accept raw → worker does bounded TLS handshake.
+    # Wrapping the listening socket would run handshake inside accept() and
+    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
+    return AllocatorServer((host, port), handler)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -5470,58 +5638,14 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    handler = make_handler(allocator)
-    if BOUNDED is None:
-        raise SystemExit(BOUNDED_LOAD_ERROR)
-
-    def _reject(request, _addr):
-        # Overload path receives a raw TCP socket (TLS is deferred to workers).
-        # Close without attempting an HTTP reply — clients expect TLS.
-        try:
-            request.close()
-        except OSError:
-            pass
-
-    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
-        max_concurrent = ALLOCATOR_MAX_CONCURRENT
-        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
-        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
-        daemon_threads = True
-        reject_callback = staticmethod(_reject)
-        ssl_context = context
-
-        def prepare_request(self, request, client_address):
-            """Wrap + handshake in the worker so accept() stays non-blocking."""
-            del client_address
-            ctx = self.ssl_context
-            hs_timeout = float(self.handshake_timeout)
-            try:
-                request.settimeout(hs_timeout)
-            except (OSError, AttributeError):
-                pass
-            ssl_sock = ctx.wrap_socket(
-                request,
-                server_side=True,
-                do_handshake_on_connect=False,
-            )
-            try:
-                ssl_sock.settimeout(hs_timeout)
-                ssl_sock.do_handshake()
-                ssl_sock.settimeout(float(self.request_timeout))
-            except Exception:
-                try:
-                    ssl_sock.close()
-                except OSError:
-                    pass
-                raise
-            return ssl_sock
-
-    # Plain listen → accept raw → worker does bounded TLS handshake.
-    # Wrapping the listening socket would run handshake inside accept() and
-    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
-    server = AllocatorServer((host, port), handler)
-    print(f'FRP allocator listening on https://{host}:{port}', flush=True)
-    server.serve_forever()
+    server = make_allocator_server(allocator, host, port, context)
+    try:
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        print(f'FRP allocator listening on https://{host}:{port}', flush=True)
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 if __name__ == '__main__':

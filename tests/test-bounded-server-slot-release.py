@@ -260,6 +260,72 @@ class BoundedServerSlotRelease(unittest.TestCase):
             )
 
 
+class NativeIngressTests(unittest.TestCase):
+    def test_reusable_pool_bounds_admission_and_retires_idle_worker(self):
+        pool = BOUNDED.IngressWorkers(1, idle_seconds=.1)
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+        def run():
+            seen.append(threading.get_ident())
+            entered.set()
+            release.wait(2)
+        try:
+            self.assertTrue(pool.submit(run))
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(pool.submit(lambda: self.fail("unadmitted work")))
+            release.set()
+            with pool._cond:
+                self.assertTrue(pool._cond.wait_for(lambda:pool._admitted==0,timeout=1))
+            entered.clear()
+            self.assertTrue(pool.submit(run))
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(seen[0],seen[1])
+            deadline=time.monotonic()+2
+            while pool._count and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertEqual(pool._count,0)
+        finally:
+            release.set()
+            pool.close()
+        self.assertFalse(pool.submit(run))
+
+    def test_pool_start_failure_releases_reservation(self):
+        pool=BOUNDED.IngressWorkers(1)
+        try:
+            with mock.patch.object(BOUNDED.threading,"Thread",side_effect=RuntimeError("fixture limit")):
+                self.assertFalse(pool.submit(lambda:None))
+            self.assertEqual(pool._admitted,0)
+            self.assertEqual(pool._count,0)
+            done=threading.Event()
+            self.assertTrue(pool.submit(done.set))
+            self.assertTrue(done.wait(1))
+        finally:
+            pool.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),"Linux accept4")
+    def test_native_accept_owns_one_descriptor_and_never_blocks_without_peer(self):
+        from drlink_mcp_runtime import open_native_listener_accept
+        native=open_native_listener_accept()
+        if native is None:
+            self.skipTest("new native listener ABI unavailable")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(1)
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                native.accept(listener)
+            with socket.create_connection(listener.getsockname(),timeout=1) as client:
+                accepted,peer=native.accept(listener)
+                with accepted:
+                    self.assertEqual(peer,client.getsockname())
+                    self.assertFalse(accepted.get_inheritable())
+                    accepted.settimeout(1)
+                    client.sendall(b"fixture")
+                    self.assertEqual(accepted.recv(7),b"fixture")
+            with self.assertRaises(BlockingIOError):
+                native.accept(listener)
+
+
 class _StubCache:
     cfg: dict = {}
 
@@ -274,6 +340,7 @@ class GatewaySlotRelease(unittest.TestCase):
         gw = type("_Gw", (), {})()
         gw.max_concurrent = MAX_CONCURRENT
         gw.cache = _StubCache()
+        gw.native_broker = None
         self.server = GW.ThreadedTCPServer(("127.0.0.1", 0), gw)
         self.pairs: list = []
 

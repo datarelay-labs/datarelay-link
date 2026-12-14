@@ -364,6 +364,108 @@ def free_process_watch(process) -> None:
         del process._drlink_mcp_leader_exited
 
 
+class NativeListenerAccept:
+    """Borrow a nonblocking ready listener; transfer one CLOEXEC socket."""
+    def __init__(self, library):
+        self._accept = library.drlink_listener_accept_v1
+        self._accept.argtypes = [ctypes.c_int]
+        self._accept.restype = ctypes.c_int
+
+    def accept(self, listener):
+        import socket
+        fd = self._accept(listener.fileno())
+        if fd < 0:
+            raise OSError(-fd, os.strerror(-fd))
+        try:
+            sock = socket.socket(fileno=fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            return sock, sock.getpeername()
+        except BaseException:
+            sock.close()
+            raise
+
+
+def open_native_listener_accept():
+    if not sys.platform.startswith("linux") or _native_process_drain() is None:
+        return None
+    if not hasattr(_PROCESS_LIBRARY, "drlink_listener_accept_v1"):
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            raise RuntimeError("Rust listener accept unavailable")
+        return None
+    return NativeListenerAccept(_PROCESS_LIBRARY)
+
+
+class NativeDeadlineQueue:
+    """One native waiter multiplexes bounded opaque deadlines and wakeups.
+
+    stop() wakes the dispatcher. close() may only follow dispatcher join
+    and all owned request cleanup; other calls serialize against free.
+    """
+    def __init__(self, library, capacity):
+        self._lock = threading.Lock()
+        for name, args, result in (
+            ("new", [ctypes.c_size_t], ctypes.c_void_p),
+            ("reserve", [ctypes.c_void_p], ctypes.c_uint64),
+            ("arm", [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64], ctypes.c_int),
+            ("notify", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int),
+            ("take", [ctypes.c_void_p], ctypes.c_uint64),
+            ("remove", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int),
+            ("stop", [ctypes.c_void_p], None),
+            ("free", [ctypes.c_void_p], None),
+        ):
+            f = getattr(library, "drlink_deadline_queue_" + name + "_v1")
+            f.argtypes, f.restype = args, result
+            setattr(self, "_" + name, f)
+        self._handle = self._new(capacity)
+        if not self._handle:
+            raise RuntimeError("native deadline queue allocation failed")
+
+    def reserve(self):
+        with self._lock:
+            return self._reserve(self._handle) if self._handle else 0
+
+    def arm(self, token, delay):
+        with self._lock:
+            return bool(self._handle and self._arm(
+                self._handle, token, max(0, min(60000, int(delay * 1000)))))
+
+    def notify(self, token):
+        with self._lock:
+            return bool(self._handle and self._notify(self._handle, token))
+
+    def take(self):
+        # Single dispatcher; stop and join before closing the live handle.
+        return self._take(self._handle)
+
+    def remove(self, token):
+        with self._lock:
+            return bool(self._handle and self._remove(self._handle, token))
+
+    def stop(self):
+        with self._lock:
+            if self._handle:
+                self._stop(self._handle)
+
+    def close(self):
+        with self._lock:
+            if self._handle:
+                self._free(self._handle)
+                self._handle = None
+
+
+def open_native_deadline_queue(capacity):
+    if _native_process_drain() is None:
+        return None
+    if not hasattr(_PROCESS_LIBRARY, "drlink_deadline_queue_new_v1"):
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            raise RuntimeError("Rust deadline queue unavailable")
+        return None
+    return NativeDeadlineQueue(_PROCESS_LIBRARY, capacity)
+
+
 class NativeWaitSignal:
     """Rust condition variable with a Python-owned subscription lifetime."""
 
