@@ -1,18 +1,18 @@
 {
   "abi_audit": "c2dcfcef744be2bb5e6b6f2bccb43611b43da0b85bc4a5bb72a1d8bf7ef4ce5b",
   "build_policy": "7ebf25843822306a07677b7b0a75e403ddef7446e3fd9cf8c67b4497ba9f709d",
-  "build_script": "26758ab17caf32a1a0c1dd05ef9db06259bbdd88333e5ad94aaeff9b40acadee",
+  "build_script": "510ca158dac0dede81534114e81a52cfcba2aa287d3e89b23ad864569c940a9c",
   "cargo_locks": {
     "drlink-egress": "cf11def1f362bab5cda9c37736c3b4b88260c1a40c3c0ad4f103394d4f5683a5",
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
   },
   "executables": {
-    "drlink-egress-worker": "d24af5266a200f7a9bcb3236d3be648f2d10f88231af24aa1bba55695a254185"
+    "drlink-egress-worker": "85bd92ce5910e3b89cebabc3f066b45fafb572654a206fb9185de9c3e3e1eacb"
   },
   "glibc_baseline": "2.28",
   "libraries": {
-    "libdrlink_egress.so": "f5e304e7dbaf3d709f24a64333fc602ca393099cce60024ac5dfc3c57a694aa3",
-    "libdrlink_mcp_runtime.so": "06bf84a40821a14f66e540fb0f38d9b2ef6f23c212d493741e8ccdb5371c05a0"
+    "libdrlink_egress.so": "2d3f6bb4b06378c5e4bfc09ddbaf23edc97b9c9edfa7e8bb9651fe4652ff0d97",
+    "libdrlink_mcp_runtime.so": "3c6d37f2855dfc4e6c7e80c6df8e32cdd7584d13be25c81ab7a29432d7164594"
   },
   "linker": "zig cc",
   "linker_archive_sha256": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c",
@@ -21,6 +21,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "b4ddff2dff6d041d44cce381fc9bc11c6d63d2f2",
+  "source_head": "4a23082d1b1d92452121f562f0935ad389229a59",
   "target": "x86_64-unknown-linux-gnu"
 }

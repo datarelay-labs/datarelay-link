@@ -1,8 +1,8 @@
 {
   "abi_audit": "c2dcfcef744be2bb5e6b6f2bccb43611b43da0b85bc4a5bb72a1d8bf7ef4ce5b",
-  "binary": "bd500962dd22cb017754baba767fb5d791f5c469b317167642499fa8cad16623",
+  "binary": "66545212e15541b34a140fb27f89b0075397c2de5ed1f177bf43f4dbebf91016",
   "build_policy": "7ebf25843822306a07677b7b0a75e403ddef7446e3fd9cf8c67b4497ba9f709d",
-  "build_script": "26758ab17caf32a1a0c1dd05ef9db06259bbdd88333e5ad94aaeff9b40acadee",
+  "build_script": "510ca158dac0dede81534114e81a52cfcba2aa287d3e89b23ad864569c940a9c",
   "cargo_lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
   "glibc_baseline": "2.28",
   "linker": "zig cc",
@@ -12,12 +12,14 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "b4ddff2dff6d041d44cce381fc9bc11c6d63d2f2",
+  "source_head": "4a23082d1b1d92452121f562f0935ad389229a59",
   "sources": {
+    "native/drlink-mcp-runtime/src/file_ops.rs": "54af0be0901c0ac6bb347e85484d296c62b526fb2c9d87b6f975ce5d6ba012d1",
     "native/drlink-mcp-server/Cargo.lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
     "native/drlink-mcp-server/Cargo.toml": "47a572ab9d94fd90f4124f10f0c140b9498289eb73283128e326874cddeff9b5",
     "native/drlink-mcp-server/src/control_transport.rs": "3c08a96448f39156cbc415b86a003cd5173c647ca64e99ceb890b30bbfb16fbe",
-    "native/drlink-mcp-server/src/main.rs": "fe8b628b21c197f59ffb49cc58b08d6dae10e4b557cde0750cb2f2cba39643e2"
+    "native/drlink-mcp-server/src/file_worker.rs": "46aa118eeca1651f86d56d38957535679d3837c29fd105c9125927d3f23a116d",
+    "native/drlink-mcp-server/src/main.rs": "76220977527cdf8e2857301c14ad20b0cd99114496cf00bd9ee020d5234ea3a8"
   },
   "target": "aarch64-unknown-linux-gnu"
 }
