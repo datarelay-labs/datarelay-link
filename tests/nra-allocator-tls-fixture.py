@@ -96,8 +96,6 @@ class AllocatorStageProfile:
         self.wrap(module.MGMT_SYNC, "handle_allocator_http", "management_dispatch")
         self.wrap(module.MGMT_SYNC, "resume_deferred_ai_claim", "deferred_resume")
         self.wrap(control, "open_control_db", "db_open_initialize")
-        self.wrap(db.RequestDbInitializer, "open", "db_open_initialize")
-        self.wrap(db, "initialize", "db_schema_initialize")
         self.wrap(db, "integrity_check", "db_integrity_check")
         self.wrap(RequestSpoolMaintenance, "maintain", "spool_schedule")
         self.wrap(ControlPlane, "recover_ai_job_result_spools", "spool_recovery")
