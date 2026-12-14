@@ -34,25 +34,17 @@ class ConnectionWriter:
         self.conn = conn
 
     @contextmanager
-    def batch(self, *, read_only=False):
+    def batch(self):
         owns = not self.conn.in_transaction
         savepoint = None
-        if read_only:
-            if not owns or _query_only(self.conn) != 1:
-                raise sqlite3.OperationalError("guarded read snapshot requires exclusive ownership")
-            self.conn.execute("BEGIN")
-        elif owns:
+        if owns:
             self.conn.execute("BEGIN IMMEDIATE")
         else:
             savepoint = "drlink_writer_%d" % next(_CONNECTION_WRITER_SAVEPOINT_IDS)
             self.conn.execute("SAVEPOINT " + savepoint)
         try:
             yield
-            if read_only:
-                if not self.conn.in_transaction:
-                    raise sqlite3.OperationalError("schema read snapshot ownership lost")
-                self.conn.execute("ROLLBACK")
-            elif owns:
+            if owns:
                 self.conn.execute("COMMIT")
             else:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
@@ -1326,64 +1318,6 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
 
 
-def _repair_current_schema(conn, ensure_v2_schema):
-    """The same additive checks on both the snapshot and writer paths."""
-    ensure_ai_auth_schema(conn)
-    ensure_v2_schema(conn)
-    ensure_agent_lifecycle_schema(conn)
-
-
-def _query_only(conn):
-    with closing(conn.execute("PRAGMA query_only")) as cursor:
-        row = cursor.fetchone()
-    return int(row[0]) if row is not None else None
-
-
-def _readonly_repair_required(exc):
-    # Older supported Python releases lack sqlite_errorcode.
-    code = getattr(exc, "sqlite_errorcode", None)
-    if code is not None:
-        return (code & 255) == sqlite3.SQLITE_READONLY
-    return str(exc).lower() == "attempt to write a readonly database"
-
-
-def _inspect_current_schema(conn, ensure_v2_schema):
-    """Try the complete repair algorithm in a fresh, guarded read snapshot.
-
-    Existing CREATE IF NOT EXISTS statements are SQLite no-ops. Actual DDL
-    or data repair is rejected by query_only and retried from scratch under
-    the existing writer transaction. No cached schema/data verdict is used.
-    A caller-owned transaction must use the original savepoint path.
-    """
-    if conn.in_transaction or _query_only(conn) != 0:
-        return False, None
-    conn.execute("PRAGMA query_only = ON")
-    try:
-        if _query_only(conn) != 1:
-            return False, None
-        with ConnectionWriter(conn).batch(read_only=True):
-            found = current_schema_version(conn)
-            if found > SCHEMA_VERSION:
-                raise SchemaTooNewError(found, SCHEMA_VERSION)
-            if found != SCHEMA_VERSION:
-                raise ControlPlaneError("Control DB schema changed during initialization")
-            try:
-                _repair_current_schema(conn, ensure_v2_schema)
-            except sqlite3.OperationalError as exc:
-                if _readonly_repair_required(exc):
-                    return False, None
-                raise
-            integrity_check(conn)
-            cookie = _schema_cookie(conn) if isinstance(conn, MarkableConnection) and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
-            ).fetchone() else None
-            return True, cookie
-    finally:
-        conn.execute("PRAGMA query_only = OFF")
-        if _query_only(conn) != 0:
-            raise sqlite3.OperationalError("schema read snapshot guard restoration failed")
-
-
 def initialize(conn: sqlite3.Connection) -> None:
     from drlink_v24 import ensure_v2_schema
 
@@ -1391,23 +1325,21 @@ def initialize(conn: sqlite3.Connection) -> None:
     if found > SCHEMA_VERSION:
         raise SchemaTooNewError(found, SCHEMA_VERSION)
     if found == SCHEMA_VERSION:
+        # Every open still runs the full additive schema repair and integrity
+        # checks. One writer admission replaces three competing admissions.
+        # Reuse only the existing *connection-local* safety mark after a
+        # successful committed pass; never skip migrations on a new connection.
         owns = not conn.in_transaction
-        inspected, cookie = _inspect_current_schema(conn, ensure_v2_schema)
-        if not inspected:
-            # A repair or unavailable guard requires the original writer
-            # path. Never promote a stale read transaction into a writer.
-            with ConnectionWriter(conn).batch():
-                found = current_schema_version(conn)
-                if found > SCHEMA_VERSION:
-                    raise SchemaTooNewError(found, SCHEMA_VERSION)
-                if found != SCHEMA_VERSION:
-                    raise ControlPlaneError("Control DB schema changed during initialization")
-                _repair_current_schema(conn, ensure_v2_schema)
-                if owns and isinstance(conn, MarkableConnection) and conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
-                ).fetchone():
-                    cookie = _schema_cookie(conn)
-            integrity_check(conn)
+        cookie = None
+        with ConnectionWriter(conn).batch():
+            ensure_ai_auth_schema(conn)
+            ensure_v2_schema(conn)
+            ensure_agent_lifecycle_schema(conn)
+            if owns and isinstance(conn, MarkableConnection) and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                cookie = _schema_cookie(conn)
+        integrity_check(conn)
         if owns and cookie is not None:
             setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
         return
