@@ -6,9 +6,43 @@
 
 ## Current owner decision — integrated Native Runtime Architecture (NRA-0–6; expanded 2026-12-14 KST)
 
-**Status: ACTIVE — remaining source implementation from the completeness re-audit integrated; new exact-source native assets/package and consolidated qualification pending. NOT installed-qualified or released.** Canonical tracker [#302 / original NRA-0–6](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), [ACTIVE Work Packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312), existing draft PR #349. Preserve independent #347/#339/#342/#331/#332/#328/#329 work and frozen candidates. No competing implementation lane.
+**Status: ACTIVE — owner-approved Rust implementation scope CLOSED at final source audit (2026-12-14); integrated development package, performance, platform and installed acceptance remain open. NOT installed-qualified or released.** Canonical tracker [#302 / original NRA-0–6](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), [ACTIVE Work Packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312), existing draft PR #349. Preserve independent #347/#339/#342/#331/#332/#328/#329 work and frozen candidates. No competing implementation lane.
 
 **Verified first-batch checkpoint:** development package `c1414072dbe1afc73020c6787142e511454d540e`, native source `b4ddff2d`, native CI [49180188173](https://github.com/datarelay-labs/datarelay-link/actions/runs/49180188173) Linux x86_64/ARM64 and macOS ARM64 successful; GLIBC 2.28 ABI 8/8; package/provenance/SHA256/SBOM verification passed. Native Egress relay, accept registry and bounded HTTP framing/body I/O; existing Rust MCP HTTP/OAuth plus bounded private control exchange; POSIX process/pipe/pidfd/input lifecycle; Python FRP Supervisor and job condition improvements are implemented in the candidate. Preserve these implementations and evidence. Egress worker remains opt-in, not the installed default. First-batch implementation/package completion is not completion of the expanded inventory, performance or product qualification.
+
+### Final owner-approved Rust source scope closure (2026-12-14 KST)
+
+The owner selected the final disposition before the remaining qualification:
+complete all implementation omissions within the existing selected Rust scope,
+then close the porting inventory rather than reopening migrations during
+performance tuning. The final source re-audit is recorded in
+[`NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md`](NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md).
+The only additional implementation omission identified in this review was the
+Agent process listing still using unbounded Python capture; `b88bc6de` integrates
+the existing Rust bounded child I/O and shares the 200-line result contract with
+the Server-self worker. Native Egress, MCP, Management/Agent transport, FRP
+Access transport and selected File/Process execution are source-complete at
+their approved hybrid boundaries. No new crate or duplicate authority.
+
+**Final retention decisions for this development cycle:** keep Python
+Port Allocator control logic, SQLite transaction/schema authority (SQLite
+native C), Claim/Completion state and policy, nonce management, CLI/configuration,
+audit and existing native crypto backend. Keep official Go FRP; keep the
+existing TLS Installation Grant Relay and Windows PowerShell/C# Job Object
+executor, installer/recovery and account-sensitive compatibility paths.
+NRA-5A and NRA-4B are CLOSED/RETAIN, not deferred Rust implementation backlog.
+The Egress Worker implementation is complete but remains explicit opt-in;
+existing FFI default and approved rollback/unsupported-platform compatibility
+remain until the separate qualification/activation decision. Do not interpret
+the hybrid transport as a complete Rust rewrite of the TLS/HTTP parser or
+Python policy. No new porting target without a new explicit scope decision.
+
+Continue the integrated correctness, development bundle/provenance, measured
+performance and installed acceptance work. A test-discovered defect in an
+admitted path remains a required fix, not a new migration project.
+The 500/550ms MCP latency gates and -30% Egress Worker CPU target remain
+unchanged. No final performance, installed acceptance or release PASS is
+claimed by source scope closure.
 
 ### Owner sequencing refresh — four large work packages (2026-12-14 KST)
 
@@ -59,8 +93,8 @@ The Claude audit of 2026-12-13 examined `17645af6afd228a014ad19914b2af47bd0d645a
 | NRA-4 | P1 | Existing POSIX native process I/O and durable JobSupervisor integrated; retain Windows Job Object, account selection, process tree and metadata authority. **NRA-4A selected Full Control/Agent source integrated; qualification OPEN**. |
 | NRA-4A | P1 | SOURCE INTEGRATED (2026-12-14): shared native descriptor file operations on Agent and approved Server-self Full Control account child; native one-shot mode in the existing MCP binary, direct bounded ps for process query. Retain the separate restricted Server-local policy worker and account-sensitive rule aliases for explicit compatibility; no blanket executor rewrite. Native File/Process Worker: replace repeated Python interpreter startup for approved bounded file/read/write/list and process query helpers in `lib/drlink_mcp_full_control.py` / existing Executor. Reuse existing child/stream runtime, approved OS identity and scoped file path checks. Preserve exact operation/error taxonomy, symlink/traversal protections, byte/page quotas, audit, cancellation, timeout, cleanup and no privilege expansion; no parallel policy engine, persistent privileged shell or full executor rewrite. Integrate existing Server/Agent paths where applicable; verify allowed/denied/missing paths, process identity, bounds and OS permissions. |
 | NRA-5 | P2 | SOURCE STRUCTURAL CHECKPOINT (2026-12-14): AI Claim/Completion share a single request-owned nonce snapshot inside the existing registry lock; ordinary unexpired admission reads and persists once. Existing expiry, cap, replay horizon and durable JSON schema remain. Startup expiry skips a busy registry lock and defers to authenticated traffic; missing response MAC is rejected before AI mutation, restoring the existing signed-response contract. Python SQLite, DNS validation, policy, nonce and audit remain authoritative. Remaining transaction/scheduling/DB contention tuning follows measured qualification. No database replacement, parallel state store or durability relaxation. |
-| NRA-5A | P2 conditional | CONDITIONAL DISPOSITION — retain existing management TLS Installation Grant Relay for this batch. Existing CONNECT, CA/SNI verification, HTTP Upgrade, grant/session/revocation checks and idle/byte handling operate on the actual TLS objects; raw socket handoff is not equivalent. Native relay redesign requires separate evidence and owner scope. Existing Direct/Single-443 and enrollment/Agent/repository contracts remain in NRA-6 qualification; no new proxy, public port, fallback or trust change. |
-| NRA-4B | P2 conditional | CONDITIONAL DISPOSITION — retain existing Windows PowerShell/C# executor and Job Object (KILL_ON_JOB_CLOSE), bounded capture, signed claim/completion and existing unsupported asynchronous-operation contract. No measured Windows startup/working-set/handle evidence justifies full rewrite in this batch. Actual Windows qualification remains required; reconsider only with measured evidence and separate owner scope. No installer/recovery port or Windows feature change. |
+| NRA-5A | Final retain | CLOSED / RETAIN — existing management TLS Installation Grant Relay for this development cycle. Existing CONNECT, CA/SNI verification, HTTP Upgrade, grant/session/revocation checks and idle/byte handling operate on the actual TLS objects; raw socket handoff is not equivalent. No open migration task in this cycle. Existing Direct/Single-443 and enrollment/Agent/repository contracts remain in NRA-6 qualification; no new proxy, public port, fallback or trust change. |
+| NRA-4B | Final retain | CLOSED / RETAIN — existing Windows PowerShell/C# executor and Job Object (KILL_ON_JOB_CLOSE), bounded capture, signed claim/completion and existing unsupported asynchronous-operation contract. No measured Windows startup/working-set/handle evidence justifies full rewrite in this batch. Actual Windows qualification remains required; no open migration task in this cycle. No installer/recovery port or Windows feature change. |
 | NRA-6 | Mandatory | After additional implementation inventory closure and conditional dispositions, cross-component audit/fix, rebuild canonical native assets/package once, freeze exact candidate, then one integrated functional/security/performance/compatibility campaign, bug fixes and tuning, actual native OS install/update/rollback, 3600s and planned 24h stability, real-policy mixed load, overload/FD/handle/reconnect and actual four MCP clients. Retain mandatory two complete same-HEAD Full Real E2E PASS release gate. No synthetic/historical substitute. |
 
 **Owner sequencing:** additional five areas (NRA-1A, NRA-2A, NRA-2B, NRA-4A, NRA-3A) form one source implementation batch in the existing NRA worktree. Resolve shared interface and conditional scope early. Compile and run minimum affected deterministic interface/security regression tests and incremental source commits during implementation; no repetitive performance benchmarks, complete regression/soak, package regeneration or manual full CI before the integrated source freeze. Existing in-flight CI may finish; triage genuine findings without duplicate dispatch. Completed first-batch evidence stays scoped to its exact SHA. Do not treat latency or CPU as a gate to begin the next port; after all selected paths are wired, audit, regenerate assets/provenance/package, run consolidated tests and tune verified defects. Independent owner-selected E2E lanes remain independent.

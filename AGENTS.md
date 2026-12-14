@@ -14,6 +14,21 @@ For the admitted NRA workstream, complete all outstanding selected Rust runtime 
 
 **Expanded inventory (owner 2026-12-14):** NRA-1A/2A/2B/4A/3A in the canonical roadmap are now the additional implementation batch in the existing NRA worktree. First-batch package c1414072 is prior exact-source evidence. Do not start performance tuning before the selected additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport are wired; resolve conditional NRA-5A/4B scope without automatic Windows/TLS rewrite. Use focused compile/contract/security tests and source commits, one integrated audit and package/provenance refresh at freeze, then consolidated qualification. Python single authority, Go FRP, existing rollback and separate owner approval boundaries remain.
 
+## Final Rust scope decision (owner 2026-12-14)
+
+The final Rust source inventory is closed after the additional completeness
+audit and fixes. See `docs/NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md` and the
+canonical roadmap. Do not reopen Port Allocator control logic, SQLite,
+Claim/Completion state, native crypto, nonce management, Grant Relay,
+Windows Executor, official Go FRP or CLI/configuration/install/recovery as
+porting tasks in this cycle. Keep Python as sole control authority and the
+approved existing hybrid transport/compatibility paths. Egress Worker
+activation remains separately qualified; do not silently change defaults.
+Continue integration, development artifacts, correctness/performance and
+installed qualification; fix actual defects within the admitted scope.
+A new migration scope requires an explicit owner decision. Rust source
+closure does not imply latency, CPU, installed or release qualification.
+
 ## Context budget
 
 Always read:
