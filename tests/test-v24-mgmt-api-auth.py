@@ -427,11 +427,15 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             key, MACHINE_A, body, MGMT.MGMT_OP_AI_JOB_CLAIM, "POST", path)
         verifier = mgmt.AllocatorMgmtVerifier(self.allocator)
         with mock.patch.object(self.allocator, "registry_lock",
-                               wraps=self.allocator.registry_lock) as lock:
+                               wraps=self.allocator.registry_lock) as lock, \
+                mock.patch.object(self.allocator, "load_nonces", wraps=self.allocator.load_nonces) as load, \
+                mock.patch.object(self.allocator, "save_nonces", wraps=self.allocator.save_nonces) as save:
             code, payload = mgmt.handle_allocator_http(
                 self.seed, "POST", path, headers, body, verifier=verifier)
             self.assertEqual(code, 200, payload)
             self.assertEqual(lock.call_count, 1, "AI admission must acquire registry lock once")
+            self.assertEqual(load.call_count,1,"AI admission loads one lock-owned nonce snapshot")
+            self.assertEqual(save.call_count,1,"unexpired nonce state commits once")
         self.assertEqual(self.allocator.check_nonce(MACHINE_A, nonce, int(time.time())),
                          "replayed request")
         code, payload = mgmt.handle_allocator_http(
@@ -448,6 +452,27 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             self.seed, "POST", path, headers, body, verifier=verifier)
         self.assertEqual(code, 403, payload)
         self.assertIsNone(self.allocator.check_nonce(MACHINE_A, rejected_nonce, int(time.time())))
+
+    def test_production_ai_admission_missing_response_key_never_mutates(self):
+        from unittest import mock
+        key,pub,_mac=_write_identity(Path(self.tmp.name)/"agent",MACHINE_A,"agent-a")
+        state=self.mod.empty_registry()
+        state["clients"][MACHINE_A]={"hostname":"agent-a","services":{},
+            "mgmt_status":"enrolled","mgmt_pubkey":pub}
+        self.mod.atomic_write_json(self.cfg["registry_file"],state)
+        verifier=mgmt.AllocatorMgmtVerifier(self.allocator)
+        for op,path,body in (
+            (MGMT.MGMT_OP_AI_JOB_CLAIM,"/v1/ai-jobs/claim",b'{"limit":1}'),
+            (MGMT.MGMT_OP_AI_JOB_COMPLETE,"/v1/ai-jobs/complete",b'{"id":"fixture"}'),
+        ):
+            headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,op,"POST",path)
+            with mock.patch.object(mgmt,"server_claim_ai_jobs") as claim, \
+                    mock.patch.object(mgmt,"server_complete_ai_job") as complete:
+                code,payload=mgmt.handle_allocator_http(self.seed,"POST",path,headers,body,verifier=verifier)
+                self.assertEqual(code,403,payload)
+                claim.assert_not_called()
+                complete.assert_not_called()
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
 
     def test_parallel_ai_claim_replay_and_failed_nonce_write_fail_closed(self):
         from concurrent.futures import ThreadPoolExecutor

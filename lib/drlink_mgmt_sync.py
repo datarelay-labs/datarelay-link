@@ -1442,14 +1442,15 @@ class AllocatorMgmtVerifier:
     def __init__(self, allocator):
         self.allocator = allocator
 
-    def _authenticate_locked(self, headers, body, *, op, method, path) -> MgmtAuthContext:
+    def _authenticate_locked(self, headers, body, *, op, method, path, nonce_check=None) -> MgmtAuthContext:
         machine_id = MGMT.extract_machine_id(headers)
         if not machine_id:
             raise MgmtAuthError("missing machine id")
         state = self.allocator.load_registry()
         client = (state.get("clients") or {}).get(machine_id)
         error, now, nonce = self.allocator.verify_mgmt_against_client(
-            client, machine_id, headers, body, op=op, method=method, path=path
+            client, machine_id, headers, body, op=op, method=method, path=path,
+            **({"nonce_check": nonce_check} if nonce_check is not None else {})
         )
         if error:
             raise MgmtAuthError(error)
@@ -1468,10 +1469,15 @@ class AllocatorMgmtVerifier:
         Neither job execution nor held-claim waiting may hold this registry lock.
         Other management operations retain their original admission path.
         """
-        with self.allocator.registry_lock():
-            auth = self._authenticate_locked(headers, body, op=op, method=method, path=path)
+        with self.allocator.ai_nonce_admission() as (check, commit):
+            auth = self._authenticate_locked(headers, body, op=op, method=method, path=path,
+                                             nonce_check=check)
+            # Match the ordinary signed management admission contract:
+            # a host unable to authenticate the answer must not claim or
+            # complete work, or burn its nonce before that rejection.
+            _require_response_key(auth)
             _require_managed_host(plane, auth.machine_id)
-            error = self.allocator.commit_nonce(auth.machine_id, auth.nonce, auth.now)
+            error = commit(auth.machine_id, auth.nonce, auth.now)
             if error:
                 raise MgmtAuthError(error)
             return auth

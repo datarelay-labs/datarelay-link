@@ -3448,7 +3448,14 @@ class Allocator:
         now = int(time.time())
         # Enrollment/bootstrap metadata uses pair-aware retention (default 30d).
         # Do not independently delete enrollment files; that left orphan tickets.
-        self.expire_nonces(now)
+        # Startup may overlap the restore/old allocator's registry lock.
+        # Do not rewrite its nonce snapshot or block service startup under
+        # restore; the next authenticated request prunes under that lock.
+        try:
+            with CLOCKS.ExclusiveFileLock(registry_lock_path(self.registry_file), timeout=0):
+                self.expire_nonces(now)
+        except CLOCKS.LockTimeout:
+            print('WARNING: management nonce cleanup deferred until registry is available', flush=True)
         self.cleanup_expired_bootstrap_tickets(now, force=True)
 
     def load_nonces(self):
@@ -3514,6 +3521,11 @@ class Allocator:
         if not NONCE_RE.fullmatch(nonce or ''):
             return 'invalid nonce'
         data = self.expire_nonces(now)
+        return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+
+    def _commit_checked_nonce_data(self, data, machine_id, nonce, now):
+        # A caller may reuse a snapshot only inside the same registry lock.
+        # Generic check-then-commit callers still reload before committing.
         nonces = data['nonces']
         key = f'{machine_id}:{nonce}'
         if key in nonces:
@@ -3525,10 +3537,11 @@ class Allocator:
         # never drop entries younger than that under size pressure.
         protect_after_commit = 2 * MAX_CLOCK_SKEW
         horizon_floor = now + (MGMT_NONCE_TTL - protect_after_commit)
-        owned = sorted(
-            ((k, nonces[k]) for k in list(nonces) if k.startswith(prefix)),
-            key=lambda item: item[1],
-        )
+        owned = [(k, expiry) for k, expiry in nonces.items() if k.startswith(prefix)]
+        # Sorting is only needed for eviction. Retain legacy sorting/error
+        # behavior for non-integer legacy/corrupt store values.
+        if len(owned) >= MAX_NONCES_PER_CLIENT or any(type(expiry) is not int for _, expiry in owned):
+            owned.sort(key=lambda item: item[1])
         while len(owned) >= MAX_NONCES_PER_CLIENT:
             old_key, old_exp = owned[0]
             # Still inside the signature acceptance window → refuse eviction.
@@ -3539,6 +3552,42 @@ class Allocator:
         nonces[key] = now + MGMT_NONCE_TTL
         self.save_nonces(data)
         return None
+
+    @contextmanager
+    def ai_nonce_admission(self):
+        """One request-owned snapshot, protected by the existing registry lock.
+
+        Preserve signature -> nonce check -> trusted host -> durable commit.
+        Never retain data after the lock exits, use across requests, or expose
+        it to general management mutations. Expiry cleanup remains the same
+        durable operation as check_nonce(), including its error behavior.
+        """
+        with self.registry_lock():
+            checked = None
+            active = True
+            def check(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is not None:
+                    raise RuntimeError("invalid nonce admission lifecycle")
+                if not NONCE_RE.fullmatch(nonce or ''):
+                    return 'invalid nonce'
+                data = self.expire_nonces(now)
+                if f'{machine_id}:{nonce}' in data['nonces']:
+                    return 'replayed request'
+                checked = (machine_id, nonce, now, data)
+                return None
+            def commit(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is None or checked[:3] != (machine_id, nonce, now):
+                    raise RuntimeError("nonce admission snapshot mismatch")
+                data = checked[3]
+                checked = None
+                return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+            try:
+                yield check, commit
+            finally:
+                active = False
+                checked = None
 
     def consume_nonce(self, machine_id, nonce, now):
         """Replay defense: a captured signed request cannot be reused.
@@ -3602,7 +3651,8 @@ class Allocator:
         client['mgmt_revoked_at'] = None
         return mac, None
 
-    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None):
+    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None,
+                                   nonce_check=None):
         try:
             ts = int(str(headers.get('X-Timestamp') or headers.get('X-Mgmt-Timestamp') or ''))
         except Exception:
@@ -3635,7 +3685,7 @@ class Allocator:
             return str(exc), None, None
         if not ok:
             return 'invalid signature', None, None
-        nonce_error = self.check_nonce(machine_id, nonce, now)
+        nonce_error = (nonce_check or self.check_nonce)(machine_id, nonce, now)
         if nonce_error:
             return nonce_error, None, None
         return None, now, nonce

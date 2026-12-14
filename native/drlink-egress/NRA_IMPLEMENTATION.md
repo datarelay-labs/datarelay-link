@@ -1159,3 +1159,48 @@ capacity claim. All five additional selected native runtime source
 areas integrated; NRA-5 structural and conditional NRA-5A/4B design
 dispositions, cross-component source audit and one integrated
 asset/package freeze remain before consolidated qualification/tuning.
+
+
+### NRA-5 structural checkpoint and conditional dispositions
+
+AI Claim/Completion admission now uses a request-owned checked nonce
+snapshot within the existing single registry lock. The ordinary unexpired
+path reads and atomically persists the JSON store once; expiry cleanup
+retains its existing durable behavior. Generic management admission
+continues to reload on commit. No cross-request cache, schema change,
+cap or replay-window relaxation. Sorting is deferred until needed for
+eviction (legacy non-integer behavior retained). Startup cleanup uses
+the same registry lock with a nonblocking attempt: if restore or another
+owner holds it, cleanup waits for the next authenticated request instead
+of rewriting concurrent state or blocking service startup under restore.
+The AI-specific admission branch also enforces the existing response-MAC
+key requirement before trusted-host admission, nonce commit or job
+mutation (missing-key fail-closed defect corrected; no grant change).
+Six distinct focused tests PASS: single lock/read/write, concurrent
+replay and failed write, compact atomic serialization, lock-owned
+snapshot expiry/cap/replay/lifecycle, startup lock deferral, production
+Claim/Completion missing-MAC rejection without nonce/job mutation.
+Jobs sj_98a5c27ba944ef928568191560fdc327 and
+sj_3c6eec46a19452f3f4d6399d3bfe6a5e EXIT0; structure lint and diff check
+PASS. No performance claim. Remaining DB/transaction/tail tuning is
+measurement-driven after freeze.
+
+NRA-5A: RETAIN existing Installation Grant Relay TLS transport in this
+batch. Source review of lib/drlink_install_transport.py and
+lib/drlink_install_grant.py confirms customer CONNECT, CA/SNI, HTTPS
+upgrade and active grant/session/revocation checks on actual TLS objects.
+Raw FD relay would not preserve the TLS session or grant checks. No
+additional native implementation, trust or endpoint change.
+NRA-4B: RETAIN current Windows PowerShell/C# Job Object executor.
+windows/lib/FrpAiExecutor.ps1 retains KILL_ON_JOB_CLOSE, assignment,
+termination, bounded capture, signed Claim/Completion and existing
+unsupported asynchronous operations. No actual Windows resource/startup
+measurements establish a rewrite requirement; no feature or installer
+change. Both conditional paths remain in actual-platform qualification;
+reconsider only with separate evidence and owner scope.
+
+Five selected additional source areas and structural checkpoint are
+complete at the documented boundaries, not whole-product Rust conversion
+or installed qualification. Next: integrated boundary audit/fixes, one
+canonical native asset/package freeze, consolidated tests and measured
+tuning, actual-platform and release gates.
