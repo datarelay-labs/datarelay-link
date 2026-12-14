@@ -329,7 +329,70 @@ def host_pressure():
     return result
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls"):
+def start_mixed_egress(root, database, address, env, stack, report):
+    log = stack.enter_context((root/"mixed-egress.log").open("wb"))
+    fixture = ROOT/"tests/nra-mixed-egress-fixture.py"
+    proc = subprocess.Popen([sys.executable,"-B",str(fixture),str(root),address],
+                            cwd=ROOT,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log)
+    stack.callback(stop_processes,{"mixed-egress":proc},report)
+    ready = root/"mixed-egress-ready.json"
+    for _ in range(300):
+        if proc.poll() is not None:
+            report["mixed_egress_log_tail"] = (root/"mixed-egress.log").read_text(errors="replace")[-4000:]
+            raise RuntimeError("mixed Egress startup failed")
+        if ready.is_file():
+            value = json.loads(ready.read_text())
+            st = Path(database).stat()
+            if (value["db_main"] != database or value["db_identity"] != [st.st_dev,st.st_ino]
+                    or not value["native_worker"]):
+                raise RuntimeError("mixed fixture DB or native worker mismatch")
+            report["mixed_egress_topology"] = value
+            report["mixed_egress_fixture_sha256"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            return proc,value
+        time.sleep(.05)
+    raise RuntimeError("mixed Egress readiness timeout")
+
+
+def mixed_client_material():
+    # Load the identical fixture data before the measured wave, not in the
+    # concurrent clients.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mixed_egress_client", ROOT/"tests/nra-mixed-egress-fixture.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    bench = fixture.load("mixed_egress_hello",ROOT/"tests/run-egress-benchmark-worker.py")
+    return (fixture.HOST,fixture.DENIED,bench.build_client_hello(fixture.HOST)+fixture.PAYLOAD,fixture.ACK)
+
+
+def mixed_connect(ready, material, denied=False):
+    allowed_host,denied_host,payload,ack = material
+    host = denied_host if denied else allowed_host
+    port = ready["origin_port"]
+    start = time.monotonic()
+    with socket.create_connection(("127.0.0.1",ready["proxy_port"]),timeout=15) as sock:
+        sock.settimeout(15)
+        sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+        header = bytearray()
+        while not header.endswith(b"\r\n\r\n") and len(header)<8192:
+            part=sock.recv(1)
+            if not part:
+                break
+            header.extend(part)
+        if denied:
+            return {"denied":header.startswith(b"HTTP/1.1 403 "), "latency_ms":(time.monotonic()-start)*1000}
+        if not header.startswith(b"HTTP/1.1 200 "):
+            return {"ack":False,"status":bytes(header).splitlines()[0].decode(errors="replace") if header else "EOF"}
+        sock.sendall(payload)
+        receipt = bytearray()
+        while len(receipt)<len(ack):
+            part=sock.recv(len(ack)-len(receipt))
+            if not part:
+                break
+            receipt.extend(part)
+        return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
+
+
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -469,6 +532,12 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             if status != 200:
                 return status, {}, latency
             return status, require_rpc_result(raw, i, latency), latency
+        mixed = bool(mixed_origin_ip)
+        mixed_proc = mixed_ready = None
+        if mixed:
+            mixed_material = mixed_client_material()
+            mixed_proc,mixed_ready = start_mixed_egress(root,database,mixed_origin_ip,env,stack,report)
+            report["scope"] = "native MCP, actual signed Allocator TLS and native Egress, same local SQLite DB; synthetic origin and two-name DNS fixture"
         extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report,management_path) if managed else {}
         if managed:
             report["authenticated_agent_count"] = len(authenticated_machine_ids(root, management_path))
@@ -508,9 +577,14 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                     if any(p.poll() is not None for p in extra.values()):
                         raise RuntimeError("signed fixture process exited")
                     return sample(proc.pid,database)
-                for repeat in (1,2):
-                    for count in (1,10,30):
-                        barrier = threading.Barrier(count+1)
+                expected_jobs = 90 if mixed else 82
+                mixed_denials = []
+                mixed_egress_results = []
+                for repeat in ((1,2,3) if mixed else (1,2)):
+                    for count in ((30,) if mixed else (1,10,30)):
+                        egress_count = 21 if mixed and repeat == 1 else 0
+                        negative_count = int(mixed)
+                        barrier = threading.Barrier(count+negative_count+egress_count+1)
                         stop = threading.Event()
                         samples = []
                         sample_errors = []
@@ -545,8 +619,18 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                                 detail = str((result.get("content") or [{}])[0].get("text",""))[:300] if result.get("isError") else "unexpected payload"
                                 return {"latency":latency,"http":code,"failure":detail,"index":i}
                             return {"latency":latency,"http":code,"failure":None,"index":i}
+                        def denied_call():
+                            barrier.wait(timeout=10)
+                            code,result,_ = call(8000+repeat,"read_file",
+                                {"endpoint":names[1],"path":str(paths[0][0])})
+                            return code==200 and bool(result.get("isError"))
+                        def egress_call(i):
+                            barrier.wait(timeout=10)
+                            return mixed_connect(mixed_ready,mixed_material,denied=i==20)
                         before = measure()
                         extra_before = {k:sample(p.pid,database) for k,p in extra.items()}
+                        if mixed:
+                            extra_before["mixed-egress"] = sample(mixed_proc.pid,database)
                         watcher = None
                         if not endpoint_samples:
                             watcher = threading.Thread(target=collect)
@@ -554,13 +638,17 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                         pressure_before = host_pressure()
                         driver_cpu_before = time.process_time()
                         try:
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=count+negative_count+egress_count) as pool:
                                 futures = [pool.submit(one,i) for i in range(count)]
+                                negatives = [pool.submit(denied_call)] if mixed else []
+                                egress = [pool.submit(egress_call,i) for i in range(egress_count)]
                                 start = time.monotonic()
                                 barrier.wait(timeout=10)
                                 outcomes = [f.result(timeout=25) for f in futures]
                                 values = [v["latency"] for v in outcomes if v["failure"] is None]
                                 elapsed = time.monotonic()-start
+                                mixed_denials.extend(f.result(timeout=25) for f in negatives)
+                                mixed_egress_results.extend(f.result(timeout=25) for f in egress)
                         finally:
                             driver_cpu = time.process_time()-driver_cpu_before
                             pressure_after = host_pressure()
@@ -569,6 +657,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                                 watcher.join(timeout=5)
                         after = measure()
                         extra_after = {k:sample(p.pid,database) for k,p in extra.items()}
+                        if mixed:
+                            extra_after["mixed-egress"] = sample(mixed_proc.pid,database)
                         if ((watcher is not None and (watcher.is_alive() or not samples))
                                 or sample_errors or before["processes"] < 2 or after["processes"] < 2):
                             raise RuntimeError("incomplete process-tree resource measurement")
@@ -603,6 +693,35 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                                    "before":b,"after":extra_after[k]} for k,b in extra_before.items()}
                         report["waves"].append(row)
                         print(json.dumps(row,sort_keys=True),flush=True)
+                if mixed:
+                    report["mixed_denied_mcp"] = sum(mixed_denials)
+                    report["mixed_egress_results"] = mixed_egress_results
+                    deadline = time.monotonic()+10
+                    receipt_path = root/"mixed-egress-receipt.json"
+                    while not receipt_path.exists() and time.monotonic()<deadline and mixed_proc.poll() is None:
+                        time.sleep(.05)
+                    receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
+                    audit_path = root/"egress-mixed-audit.jsonl"
+                    audits = [json.loads(line) for line in audit_path.read_text().splitlines()] if audit_path.exists() else []
+                    unique = {row["connection_id"] for row in audits if row.get("connection_id")}
+                    denied = [row for row in audits if row.get("hostname")=="nra-mixed-denied.test"]
+                    report["mixed_egress_receipt"] = receipt
+                    report["mixed_egress_audit"] = {"unique_connections":len(unique),
+                        "denied":len(denied),"denied_upstream_connections":sum(r.get("decision")=="ALLOW" for r in denied)}
+                    native = receipt.get("native",{})
+                    origin = receipt.get("origin",{})
+                    if (mixed_denials != [True]*3 or len(mixed_egress_results)!=21
+                            or sum(bool(r.get("ack")) for r in mixed_egress_results)!=20
+                            or sum(bool(r.get("denied")) for r in mixed_egress_results)!=1
+                            or origin.get("accepted")!=20 or origin.get("acknowledged")!=20
+                            or origin.get("invalid")!=0 or origin.get("nonlocal")!=0
+                            or native.get("handoff_admitted")!=20 or native.get("terminal_receipts")!=20
+                            or native.get("terminal_missing")!=0 or native.get("native_connect_calls")!=20
+                            or len(unique)!=21 or len(denied)!=1 or denied[0].get("decision")!="DENY"
+                            or receipt.get("db_identity")!=mixed_ready["db_identity"]):
+                        raise RuntimeError("mixed Egress or concurrent deny receipt mismatch")
+                    report["mixed_load_ceiling_evaluated"] = True
+                    report["mixed_load_ceiling_550ms_met"] = all(w["p95_ms"]<=550 for w in report["waves"])
                 plane = ControlPlane(str(root))
                 try:
                     rows = plane.conn.execute("SELECT capability,result,count(*) FROM ai_activity WHERE principal_name=? GROUP BY capability,result", (IDENTITY,)).fetchall()
@@ -613,7 +732,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                     if operation == "server_read_file":
                         expected[("server_read_file","ALLOW")] = 82
                     if managed:
-                        expected.update({("read_file","DISPATCHING"):82,("read_file","ALLOW"):82,("read_file","DENY"):1})
+                        expected.update({("read_file","DISPATCHING"):expected_jobs,("read_file","ALLOW"):expected_jobs,("read_file","DENY"):4 if mixed else 1})
                         jobs = plane.conn.execute(
                             "SELECT status,output_state,client_id,queue_ms,run_ms,total_ms FROM ai_jobs"
                         ).fetchall()
@@ -627,22 +746,22 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                             {"status": status, "output_state": output_state, "count": count}
                             for (status, output_state), count in sorted(job_states.items(),
                                 key=lambda item: repr(item[0]))]
-                        if len(jobs)!=82 or any(j["status"]!="done" or j["output_state"]!="consumed" for j in jobs):
+                        if len(jobs)!=expected_jobs or any(j["status"]!="done" or j["output_state"]!="consumed" for j in jobs):
                             raise RuntimeError("managed job durable completion mismatch")
                         counts = {client:sum(j["client_id"]==client for j in jobs) for client in
                                   ("%032x"%(i+1) for i in range(agent_count))}
-                        expected_counts = {"%032x"%(i+1):sum(1 for _ in range(2)
-                                           for wave in (1,10,30) for j in range(wave)
+                        expected_counts = {"%032x"%(i+1):sum(1 for _ in range(3 if mixed else 2)
+                                           for wave in ((30,) if mixed else (1,10,30)) for j in range(wave)
                                            if j%target_count == i) for i in range(agent_count)}
                         if counts != expected_counts:
                             raise RuntimeError("managed endpoint job count mismatch")
                         report["managed_job_counts"] = counts
                         report["standalone_preferred_500ms_met"] = all(
                             w["p95_ms"] <= 500 for w in report["waves"] if w["concurrency"]==30)
-                        report["mixed_load_ceiling_evaluated"] = False
+                        report.setdefault("mixed_load_ceiling_evaluated", False)
                         completed_durations = [r[0] for r in plane.conn.execute(
                             "SELECT duration_ms FROM ai_activity WHERE principal_name=? AND capability='read_file' AND result='ALLOW'",(IDENTITY,))]
-                        if len(completed_durations)!=82 or any(v is None for v in completed_durations):
+                        if len(completed_durations)!=expected_jobs or any(v is None for v in completed_durations):
                             raise RuntimeError("missing managed completion duration")
                         report["managed_completion_audit_ms"] = {
                             "p50":percentile(completed_durations,.5),"p95":percentile(completed_durations,.95)}
@@ -672,8 +791,10 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                 if profile:
                     profile_path = root/"control-profile.jsonl"
                     report["control_profile"] = [json.loads(line) for line in profile_path.read_text().splitlines()]
-    report["status"] = "PASS_LOCAL"
-    print("NRA_MCP_PERFORMANCE=PASS_LOCAL report="+str(output),flush=True)
+    report["functional_receipts_passed"] = True
+    report["status"] = ("FAILED_PERFORMANCE" if mixed_origin_ip and
+                        not report.get("mixed_load_ceiling_550ms_met") else "PASS_LOCAL")
+    print("NRA_MCP_PERFORMANCE="+report["status"]+" report="+str(output),flush=True)
 
 
 if __name__ == "__main__":
@@ -691,7 +812,12 @@ if __name__ == "__main__":
                         help="no periodic /proc sampler during measured waves; no peak claim")
     parser.add_argument("--legacy-http-driver",action="store_true",
                         help="historical urllib opener construction for comparison only")
+    parser.add_argument("--mixed-origin-ip",help="existing globally scoped IPv4 with a local kernel route; native Egress mixed wave")
     args = parser.parse_args()
+    if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
+            or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
+            or args.profile or args.legacy_http_driver or not args.endpoint_samples):
+        parser.error("mixed requires 100 signed TLS Agents, 25s hold, unprofiled endpoint sampling")
     groups = args.agent_groups or min(8,args.agents)
     if not 1 <= groups <= min(8,args.agents):
         parser.error("agent groups must be bounded to 1..8 and not exceed identity count")
@@ -701,7 +827,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__
@@ -709,3 +835,5 @@ if __name__ == "__main__":
         finally:
             json.dump(report, output, indent=2, sort_keys=True)
             output.write("\n")
+    if report["status"] == "FAILED_PERFORMANCE":
+        raise SystemExit(1)
