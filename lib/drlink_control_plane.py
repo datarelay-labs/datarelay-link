@@ -6812,7 +6812,7 @@ class ControlPlane:
             sub.close()
             self._return_probe_conn(probe, probe_generation)
 
-    def _stage_ai_job_result_blob(self, job_id: str, result: dict) -> Path:
+    def _stage_ai_job_result_blob(self, job_id: str, raw: bytes) -> Path:
         """Stage full output privately; publish only after the job CAS commits."""
         spool_dir = self._ai_job_spool_dir()
         spool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -6824,7 +6824,6 @@ class ControlPlane:
             os.chmod(str(spool_dir), 0o700)
         safe_job_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
         tmp = spool_dir / (safe_job_id + "." + secrets.token_hex(12) + ".tmp")
-        raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
         try:
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
@@ -7399,7 +7398,10 @@ class ControlPlane:
                         # across SQLite connections and processes. Stage only
                         # after the reservation point so concurrent writers
                         # cannot fill the spool with unpublished temporary files.
-                        staged = self._stage_ai_job_result_blob(job_id, full)
+                        # Stage the identical immutable bytes used for the
+                        # capacity reservation and digest, without serializing
+                        # the full result again while owning SQLite's writer.
+                        staged = self._stage_ai_job_result_blob(job_id, raw_spool)
                         output_stage_name = staged.name
                 _transitions.transition(
                     self.conn, "ai_jobs", job_id, frm="running", to="done",

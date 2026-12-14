@@ -360,6 +360,28 @@ class AiJobSafetyTests(unittest.TestCase):
             )
         self.assertEqual(self.plane.get_ai_job(job_id)["status"], "timeout")
 
+    def test_completion_serializes_exact_spool_bytes_once_before_writer(self):
+        import hashlib
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        result = {"content_b64": "YQ==" * 16384, "stdout": "fixture" * 128}
+        original_dumps = json.dumps
+        expected = original_dumps(result, sort_keys=True).encode("utf-8")
+        serializations = []
+        def observe(obj, *args, **kwargs):
+            if isinstance(obj, dict) and obj.get("content_b64") == result["content_b64"]:
+                serializations.append(self.plane.conn.in_transaction)
+            return original_dumps(obj, *args, **kwargs)
+        with mock.patch.object(json, "dumps", side_effect=observe):
+            self.plane.complete_ai_job(job_id, MACHINE_A, result,
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"])
+        self.assertEqual(serializations, [False])
+        row = self.plane.get_ai_job(job_id)
+        self.assertEqual(row["output_size"], len(expected))
+        self.assertEqual(row["output_sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(self.plane._ai_job_spool_path(job_id).read_bytes(), expected)
+        self.assertNotIn("content_b64", row["result"])
+
     def test_completion_transaction_serializes_competing_timeout(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
@@ -420,7 +442,7 @@ class AiJobSafetyTests(unittest.TestCase):
 
         with mock.patch.object(cp.os, "write", side_effect=partial_then_fail):
             with self.assertRaisesRegex(OSError, "injected spool write failure"):
-                self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
+                self.plane._stage_ai_job_result_blob(job_id, b'{"content_b64": "c2VjcmV0"}')
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
     def test_partial_result_spool_cleanup_failure_is_reported_without_masking_write_error(self):
@@ -445,7 +467,7 @@ class AiJobSafetyTests(unittest.TestCase):
                     mock.patch.object(Path, "unlink", fail_unlink):
                 with self.assertLogs("drlink.control_plane", level="WARNING") as logs:
                     with self.assertRaisesRegex(OSError, "primary spool write failure"):
-                        self.plane._stage_ai_job_result_blob(job_id, {"content_b64": "c2VjcmV0"})
+                        self.plane._stage_ai_job_result_blob(job_id, b'{"content_b64": "c2VjcmV0"}')
             self.assertTrue(staged)
             self.assertTrue(any(str(staged[0]) in line for line in logs.output))
         finally:
@@ -462,7 +484,7 @@ class AiJobSafetyTests(unittest.TestCase):
         job_id = "job_read_only"
         with mock.patch.object(cp.os, "open", side_effect=OSError(errno.EROFS, "read-only filesystem")):
             with self.assertRaises(OSError) as raised:
-                self.plane._stage_ai_job_result_blob(job_id, {"stdout": "must not persist"})
+                self.plane._stage_ai_job_result_blob(job_id, b'{"stdout": "must not persist"}')
         self.assertEqual(raised.exception.errno, errno.EROFS)
         self.assertEqual(list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), [])
 
