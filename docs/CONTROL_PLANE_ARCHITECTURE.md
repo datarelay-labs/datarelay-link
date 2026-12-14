@@ -445,6 +445,14 @@ the shared-443 stream routes; it does not change port-based listeners.
 
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
 
+### Planned HSI-5..9: shared web ingress security boundary
+
+Static review of main 93224ea7: lib/frp_frontend.py renders an exact SNI map to 127.0.0.1:allocated_port and uses stream proxy_pass, with no original peer forwarding. server/frp-access-plugin.py reads FRP NewUserConn content.remote_addr as its existing policy source; test-hsi-service-hostnames.py explicitly expects no PROXY protocol. Therefore an original-client authorization equivalence guarantee cannot be inferred from the current SNI/hostname tests or a backend reachability result. This is a source-grounded architectural gap, not an observed production policy bypass or a live vulnerability qualification.
+
+Before enabling the default FQDN publication, use an isolated native Server/Agent to prove that the actual remote-client policy identity, selected service, current generation, expiry and audit remain equivalent for HTTP Host, HTTPS termination and passthrough. Compare FRP vhost ingress with the existing frontend. Prefer existing trusted admission/policy authority with verified transport-bound source identity; if a source-preserving adapter is necessary, its receiver and scope must be proven end to end. Never trust arbitrary forwarded headers or a blanket loopback allow rule; do not treat proxy-to-FRP address as the original user, introduce a second independent policy engine, or weaken existing authorization. Ensure unknown host/SNI, mismatched SNI/Host, reserved management/bootstrap/MCP/ACME/external vhost names and direct access to internal listener cannot select another route. The TLS passthrough backend cannot inspect HTTP headers at ingress: application Host binding remains a documented backend responsibility. Existing installed behavior is unchanged by this design.
+
+Both Direct (FRP control normally on 443) and single443 (stream/control multiplexing) need actual coexistence proof; reserve all existing management/control endpoints and the ACME HTTP-01 handler before shared-80/443 publication. If a mode cannot safely share the listener, report exact unsupported/readiness state until a compatible explicit topology exists; do not silently switch mode, move control ports, or open an alternate listener. Separate transport/policy admission from app-level forwarding and verify on denied and allowed clients, not just HTTP status 200. Existing legitimate port-based access stays as reviewed; new internal relay endpoints must not expose a second public path. No production or credential changes authorized by this document.
+
 ## 17. Remote Service target modes
 
 Canonical modes:
