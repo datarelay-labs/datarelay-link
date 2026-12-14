@@ -14,6 +14,8 @@ host restart, cancellation, handle and working-set qualification remains
 required; the Python and PowerShell fixture results do not establish installed
 Windows or macOS behavior.
 
+The first-batch `c1414072` also integrates Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. Additional NRA-2A/2B move transport admission, held claim waiting and Agent communication into bounded native runtime; NRA-4A adds bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
+
 ## MCP tools (Managed Hosts only)
 
 | Tool | Purpose | Notes |

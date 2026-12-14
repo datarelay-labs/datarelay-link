@@ -25,6 +25,8 @@
 
 The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) supersedes historical scheduling recommendations for new Native Runtime work, not the evidence recorded below. Reuse #331/#332 Native MCP transport and #347 integration; do not build a second Rust transport or repeat completed parity/rollback tests without changed source or conditions. Python retains authorization, durable jobs, SQLite and audit authority. Reconcile bounded async dispatch, wait/output, cancellation, reconnect and mixed Egress load; preserve no-replay and revocation semantics. Perform targeted regressions during integration and final full tests in NRA-6 only after all admitted architecture changes are integrated.
 
+The first-batch Rust control transport/pool is integrated at `c1414072`; the expanded NRA-2A/2B and NRA-4A are about the distinct signed Management API/Agent communication and bounded File/Process Worker, not revival of AUD-21 Python public listener or a new MCP front end. Existing measured historical results are unchanged. Complete new source integration before tuning; no auth caching, mutation replay or duplicated durable authority.
+
 ## 1. Target and where main stands
 
 Owner target (2026-10-30): up to **100 managed hosts (Agents)** and about **30

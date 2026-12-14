@@ -4,9 +4,9 @@
 > **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`.
 
 
-## Planned Supervisor lifecycle improvement (NRA-3)
+## Native Remote Access transport and Supervisor (NRA-3 / NRA-3A)
 
-The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) improves Agent/FRP supervision through process/state events, bounded backoff, durable recovery and safe reconciliation. Official FRP stays Go without a fork. Preserve distinct Remote Access and Internet Access policy semantics, identities, service/port reservations, TLS and existing runtime continuity. Qualify the admitted changes together with the other Native Runtime improvements.
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) retains the first-batch Python FRP supervisor lifecycle improvements, current service identity/reservations and official Go FRP. NRA-3A adds bounded native FRP Access Plugin HTTP callback reception/dispatch, including NewUserConn, without replacing FRP or duplicating Remote Access policy. Preserve current BLACKLIST/WHITELIST decisions, exact callback protocol/error behavior, policy revision and correlated audit, configured endpoints and recovery. No extra public port or grant. Implement together with other additional runtime work, then qualify overload, policy changes, real callback behavior and installed lifecycle on one candidate.
 
 ## 1. Two separate concepts
 

@@ -833,3 +833,34 @@ Darwin source provenance. Do not replace its manifest with a fabricated
 source SHA. Import only successful exact-source artifacts, verify all
 assets and rebuild the derived distribution once, then start consolidated
 qualification. Source completion is not product qualification or release.
+
+
+## Expanded implementation inventory — owner update 2026-12-14
+
+The first source batch I1–I4 is complete and package `c1414072` is frozen as
+prior development evidence, not the final candidate. The verified Claude
+audit (17645af6, supplementary c1e5864b; SHA256
+5e33ef67ffb4a68d44b62ffe75f51167f4daa990b3b1ce4843ce7e66be7a55cb)
+and supplemental code audit at c1414072 were reconciled in the
+[canonical roadmap](../../docs/DATA_RELAY_ROADMAP.md). Claude did not
+deeply inspect Inbound Access or Port Allocator; the current audit adds
+those paths without contradicting the single-authority architecture.
+
+| Remaining implementation tranche | Status / boundary |
+|---|---|
+| NRA-1A Egress setup | OPEN: bounded async validated-IP dial, cancel/loser cleanup and ClientHello framing using existing worker; Python DNS/SSRF/SNI policy. |
+| NRA-2A Management API | OPEN: bounded native ingress and event-driven held claim; separate completion capacity; Python signed identity/nonce/claim/attempt/complete/audit authority. |
+| NRA-2B Agent communication | OPEN: reusable bounded native transport under identical TLS/CA/proxy/identity context; no replay or trust fallback. |
+| NRA-4A File/Process Worker | OPEN: native bounded account/path-scoped helpers; reuse existing I/O lifecycle and public error/permission contracts. |
+| NRA-3A FRP Access Plugin transport | OPEN: native bounded callback ingress/dispatch; official Go FRP and Python Remote Access policy unchanged. |
+| NRA-5 structural fixes | Preserve single durable authority; resolve redundant nonce I/O and contention safely, no DB rewrite or weaker durability. |
+| NRA-5A / NRA-4B | Conditional Grant Relay TLS-preserving transport / Windows full executor; record design disposition, no automatic scope expansion. |
+| Integrated freeze/NRA-6 | After all selected paths wired, audit/fix, regenerate canonical assets/package once; consolidated tests and tuning, actual native host lifecycle, mixed load/soak and same-HEAD acceptance. |
+
+Prior isolated 30/100-Agent 82/82 receipts, p95 2.162–2.582s /
+5.202–6.086s and queue p95 143.65/1534.5ms remain baseline evidence only.
+Worker CPU 3.5633 vs FFI 3.7704 vs Python 6.2766 s/GiB in connected TCP
+comparison is not actual-policy full-path or the FFI30% target. Management
+fixture identity/1s claim hold do not establish production root cause.
+No new benchmark during the added implementation batch. Earlier completion
+statements in this ledger apply only to I1–I4, not expanded scope.

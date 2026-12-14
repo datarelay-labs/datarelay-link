@@ -4,9 +4,9 @@
 > **Authority:** Public CLI semantics come from the CLI Master; security and transport boundaries come from `SECURITY.md`.
 
 
-## Planned Native MCP integration boundary (NRA-2)
+## Native MCP integration boundary (NRA-2 and expanded runtime)
 
-The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses #331/#332 rather than implementing another MCP transport. Transport/lifecycle changes must preserve current public tools, OAuth, AI Identity, AI Access, account selection, per-operation ownership, cancellation/revocation, audit, fail-closed state and no automatic replay. Python remains the single policy/durable-state authority. Run affected security and protocol regressions during integration, then qualify the full admitted architecture batch together. No new authorization or installed-runtime claim.
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses #331/#332 Native MCP transport, now integrated in development candidate `c1414072` with bounded private control exchange. Additional NRA-2A/2B Management/Agent transport and NRA-4A bounded File/Process Worker are implementation work, not a second MCP listener, new public tool or permission model. Preserve current OAuth, AI Identity, AI Access, approved OS accounts, path limits, job ownership/attempts, cancellation/revocation, signature/MAC/nonces, audit, fail-closed and no automatic replay. Python remains sole authorization/durable-state authority. Implement the remaining runtime inventory before consolidated qualification, keeping existing public contracts and supported client compatibility. No installed-runtime or authorization change is claimed.
 
 ## 1. Model
 

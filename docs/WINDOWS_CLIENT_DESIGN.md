@@ -7,6 +7,8 @@ FRP pin: **0.71.0** (Windows amd64 zip SHA256 pinned in `lib/frp-common.sh`)
 
 The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) establishes a cross-platform executor lifecycle contract with existing Unix process-group/pipe and Windows Job Object paths, account/AI Access constraints, bounded output, cancellation, durable job recovery, and process-tree/handle cleanup. Measure Windows startup/working set, handles and long jobs; decide persistent native executor scope before the integrated candidate is frozen. A full Windows Rust rewrite is conditional on a separate scope decision; PowerShell installation/recovery is retained. Apply focused regressions during development and real native Windows acceptance in the single integrated NRA-6 campaign.
 
+NRA-2B and NRA-4A in the [expanded roadmap](DATA_RELAY_ROADMAP.md) require explicit Windows compatibility design for native Agent transport and bounded worker integration. Retain existing Job Object and PowerShell lifecycle until separately authorized and measured full port (NRA-4B). No alternate privilege, CA/proxy, state or installer contract.
+
 ## Reusable server protocol
 
 Windows does **not** fork enrollment. It reuses:

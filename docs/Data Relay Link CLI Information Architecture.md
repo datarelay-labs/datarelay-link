@@ -5,6 +5,9 @@
 > **Primary CLI:** `drlink`
 > **Authoritative CLI SSOT:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) preserves this CLI information architecture. Native Egress/Management/Agent/File/Process/FRP Access runtime work does not add menus, change authorization, or create public tools. First-batch native MCP is already implemented in a development candidate; actual installed acceptance remains pending.
+
 ## 1. Authority
 
 This document is derived from the v2.4 CLI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.

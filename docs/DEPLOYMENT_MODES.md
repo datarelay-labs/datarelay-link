@@ -26,6 +26,9 @@ Remote Service alias and is not the Private CA / FRP control identity. See
 
 The addresses `203.0.113.10` and `192.0.2.50` are documentation-only (RFC 5737).
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Egress connection setup, Management API, Agent communication and FRP Access transport without changing Direct or Enterprise single-443 public endpoints, TLS roles, configured CA/SNI, customer proxy or official FRP. Native Grant Relay transport remains conditional (NRA-5A); no extra public listener or direct download fallback. First-batch c1414072 is development evidence, not installed activation. Implement all selected runtime paths before integrated native deployment qualification.
+
 ## Why single-443 exists
 
 Some enterprise networks allow TCP to a non-standard port but reset TLS

@@ -6,6 +6,9 @@
 
 This document is a compact public command reference. The Master defines exact semantics when an example here is abbreviated.
 
+
+> **Native Runtime scope update (2026-12-14):** Internal native runtime implementation is tracked by the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md); no public CLI grammar, defaults, role permissions or tool semantics change as a result of that roadmap update.
+
 ## 1. Command model
 
 Inside the REPL:

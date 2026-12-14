@@ -7,9 +7,11 @@
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
 
-## Planned Native Runtime boundary (NRA; 2026-12-13)
+## Native Runtime boundary (expanded NRA; 2026-12-14)
 
-The existing implementation/schema below remains current until changed and qualified. The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) plans independent Rust Egress and existing Rust MCP transport with Python retaining single policy, identity, durable job, nonce, SQLite, audit and CLI authority. Use authenticated versioned local IPC with bounded requests, policy revision and revalidation, exact connection authorization, cancellation, crash/reconnect handling and fail-closed behavior. No parallel state authority, direct unauthorized native DB mutation, stale grant, or automatic replay of non-idempotent work. Review DB tail/lock contention and audit batching only where measured; no database replacement. Align Supervisor/Executor recovery contracts and qualify the whole admitted batch together under NRA-6.
+The existing schema/authority below remains current. At development candidate `c1414072`, native Egress relay/accept/HTTP I/O and Rust MCP front end/control transport are wired, and POSIX I/O lifecycle helpers are integrated. [NRA-1A/2A/2B/4A/3A](DATA_RELAY_ROADMAP.md) extend native runtime ownership to bounded connection setup, Management API transport and Held Claim waiting, Agent communication, account-bound File/Process Worker and FRP Access transport. Implement once in the current integration lane, then audit/freeze/test; no new policy engine or state authority.
+
+Python owns current identity/signature/MAC/nonce validation and commit, job claim/attempt/complete, policy/AI Access, audit and SQLite. Transport may wait asynchronously and use bounded versioned authenticated IPC; it cannot execute/claim without fresh authoritative acceptance or release capacity early on disconnect. No duplicate nonce store, implicit retry of mutations, stale grants, unauthorized native DB mutation or weaker transaction durability. Improve redundant nonce JSON I/O, lock/tail and transaction structure within this same authority. Preserve TLS, endpoints, OS identity/paths and protocol compatibility; conditional Grant Relay and Windows rewrite remain subject to the roadmap's boundaries. Qualify the whole expanded batch together under NRA-6.
 
 ## 1. Purpose and authority
 

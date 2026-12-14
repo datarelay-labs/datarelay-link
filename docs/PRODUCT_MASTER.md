@@ -14,11 +14,13 @@ Development builds must display an identity equivalent to `2.4.0-dev+g<shortsha>
 Current pinned Relay Engine (FRP): **v0.71.0**
 
 
-## Native Runtime architecture direction (planned; owner decision 2026-12-13)
+## Native Runtime architecture direction (expanded 2026-12-14)
 
-The product will evolve the bounded Rust acceleration work into an independent asynchronous Egress data plane and reuse the existing Rust Native MCP transport candidate. Python remains the sole CLI, configuration, identity, authorization, policy, durable job and SQLite/audit authority; official FRP remains Go. Shell/PowerShell installation and recovery remain supported. Improve Executor and Agent/FRP Supervisor lifecycle through event-driven design, bounded resources and durable reconciliation; decide native implementation only within admitted scope. This does not change public protocols, supported release scope, security invariants, identity preservation or current installed behavior.
+The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) is the canonical design/implementation inventory. The first-batch development candidate `c1414072` contains native asynchronous Egress relay/accept and HTTP body I/O, existing Rust MCP front end/control transport and POSIX process/pipe helpers; it has reproducible Linux x86_64/ARM64 and macOS ARM64 assets, but is not an installed or release qualification.
 
-The canonical [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) defines one integrated architecture improvement batch. Use focused tests during implementation, one consolidated audit/fix cycle and integrated exact-HEAD qualification after all admitted changes. No repeated full qualification per subsystem, no relaxation of existing acceptance or two same-HEAD Full Real E2E release gates.
+Additional Rust implementation is required for Egress connection setup (NRA-1A), Management API transport (NRA-2A), Agent communication (NRA-2B), bounded File/Process Worker (NRA-4A) and FRP Access Plugin transport (NRA-3A). Installation Grant Relay and full Windows executor ports are conditional, not authorized blanket rewrites. Python retains sole CLI, configuration, identity, authorization, policy, durable job, nonce and SQLite/audit authority; official FRP remains Go, with existing Shell/PowerShell installation/recovery and Windows Job Objects. Maintain public endpoints, trust, account boundaries, existing rollback and supported platform contracts.
+
+Implement the expanded inventory together before consolidated qualification and tuning. Use focused compilation/contract/security tests and incremental commits; one integrated audit, asset/package refresh and qualification campaign after the selected paths are wired. Preserve the existing mandatory two same-HEAD Full Real E2E release gates. No runtime activation or release authorization is inferred.
 
 ## 1. Product definition
 
