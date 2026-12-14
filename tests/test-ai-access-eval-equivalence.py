@@ -237,6 +237,31 @@ class AiAccessEvaluationEquivalence(unittest.TestCase):
         self.assertEqual(perms, {"command-exec", "host-info", "process-read"})
         self.assertEqual(len(seen), 1, seen)
 
+    def test_candidate_filter_keeps_groups_and_avoids_unrelated_direct_rows(self):
+        from unittest import mock
+        p = self.plane
+        with mock.patch.object(v24, "_rule_expiry_in_effect", wraps=v24._rule_expiry_in_effect) as check:
+            got = v24.evaluate_ai_access_v24(p, identity="bot", destination="N01",
+                                             permission="command-exec", _include_reference_versions=True)
+        self.assertEqual(got["matched_rules"], ["r-obj-01"])
+        # n01 direct + two groups; the other direct rules are not materialized.
+        self.assertEqual(check.call_count, 3)
+        row = p.conn.execute("SELECT id,row_version FROM ai_policy_rules WHERE name='r-obj-01'").fetchone()
+        self.assertEqual(got["matched_rule_versions"], [{"id":row["id"],"row_version":row["row_version"]}])
+        self.assertEqual(list(v24._ai_candidate_rule_rows(p,p.get_principal("bot")["id"],
+                                                        v24.SERVER_SELF_TARGET)),[])
+
+    def test_candidate_filter_keeps_legacy_unicode_matching(self):
+        # Imported names can be outside the public naming grammar. Python
+        # lower() maps the Kelvin sign to k; SQLite NOCASE does not.
+        p = self.plane
+        p.conn.execute("UPDATE objects SET name=? WHERE name='MixedCase'", ("K",))
+        for destination in ("K", "k", "K", "not-k"):
+            kwargs = dict(identity="bot",destination=destination,permission="command-exec")
+            self.assertEqual(v24.evaluate_ai_access_v24(p,**kwargs),_reference_evaluate(p,**kwargs))
+        self.assertEqual(v24.evaluate_ai_access_v24(p,identity="bot",destination="k",
+                                                   permission="command-exec")["matched_rules"],["r-mixed"])
+
     def test_statement_count_does_not_grow_with_the_number_of_rules(self):
         kwargs = dict(identity="bot", destination="n01", permission="command-exec")
         before = self._count_statements(**kwargs)

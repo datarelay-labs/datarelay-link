@@ -5574,6 +5574,33 @@ def _rule_expiry_in_effect(row) -> bool:
     return drlink_rule_expiry.rule_in_effect(row)
 
 
+def _ai_candidate_rule_rows(plane_db, identity_id, destination):
+    """Limit Python rule materialization without replacing the matcher.
+
+    Direct Object destinations can be ruled out by their current names.
+    SQLite NOCASE is ASCII-only; imported non-ASCII names and selectors
+    still reach the Python matcher, as do all group and special selectors.
+    This is a read-time candidate filter, not an authorization decision.
+    """
+    sql = "SELECT r.* FROM ai_policy_rules r WHERE r.enabled=1 AND r.source_identity_id=?"
+    args = [identity_id]
+    if destination == SERVER_SELF_TARGET:
+        sql += " AND r.destination_ref_kind='server' AND r.destination_ref_id=?"
+        args.append(SERVER_SELF_REF_ID)
+    elif destination.isascii():
+        # Keep non-ASCII names (and embedded NULs) for the existing Python
+        # Unicode comparison. Do not treat a missing Object as a group.
+        sql += (
+            " AND r.destination_ref_kind IS NOT 'server'"
+            " AND (r.destination_ref_kind IS NOT 'object' OR EXISTS ("
+            "SELECT 1 FROM objects o WHERE o.id=r.destination_ref_id"
+            " AND (o.name=? COLLATE NOCASE"
+            " OR length(CAST(o.name AS BLOB)) != length(o.name))))"
+        )
+        args.append(destination)
+    return plane_db.conn.execute(sql + " ORDER BY r.name", args)
+
+
 def evaluate_ai_access_v24(
     plane_db,
     *,
@@ -5622,9 +5649,7 @@ def evaluate_ai_access_v24(
     # evaluation are shared between its rules; nothing is kept for later calls.
     mine = [
         row
-        for row in plane_db.conn.execute(
-            "SELECT * FROM ai_policy_rules WHERE enabled=1 AND source_identity_id=? ORDER BY name",
-            (principal["id"],))
+        for row in _ai_candidate_rule_rows(plane_db, principal["id"], destination)
         if _rule_expiry_in_effect(row)
     ]
     matcher = None if destination == SERVER_SELF_TARGET else _AiDestinationMatcher(plane_db, mine, destination)
