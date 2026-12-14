@@ -362,6 +362,8 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.assertEqual(watcher.subscription_count(),0)
         self.assertEqual(server._parked,0)
         self.assertFalse(server.native_deferred._dispatcher.is_alive())
+        self.assertTrue(server.idle_probe_reader.closed)
+        self.assertIsNone(server.idle_probe_reader.entry)
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
 
