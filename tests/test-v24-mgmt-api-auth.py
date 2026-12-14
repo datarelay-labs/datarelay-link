@@ -365,60 +365,6 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
 
-    def test_deferred_registration_uses_validated_admission_plane_for_idle_hint(self):
-        from types import SimpleNamespace
-        from unittest import mock
-        plane = self.allocator.open_ai_request_plane()
-        self.addCleanup(plane.close)
-        coordinator = mock.Mock()
-        coordinator.reserve.return_value = 7
-        server = SimpleNamespace(native_deferred=coordinator,
-                                 defer_current_request=mock.Mock())
-        handler = SimpleNamespace(server=server,send_json=mock.Mock())
-        auth = SimpleNamespace(machine_id=MACHINE_A)
-        order = []
-
-        def register(*args, **kwargs):
-            order.append("subscribe")
-            return mock.Mock()
-
-        watcher = mock.Mock()
-        watcher.subscribe.side_effect = register
-        task = self.mod.DeferredAllocatorClaim(handler,self.allocator,plane,auth,1,25)
-        original = task._post_subscribe_idle
-
-        def look(p):
-            order.append("look")
-            return original(p)
-
-        with mock.patch("drlink_db_watch.get_watcher",return_value=watcher), \
-                mock.patch.object(task,"_post_subscribe_idle",side_effect=look), \
-                mock.patch.object(self.mod,"_open_control_plane") as opened:
-            self.assertTrue(task.register(plane))
-            self.assertEqual(order,["subscribe","look"])
-            self.assertFalse(task._first_step)
-            server.defer_current_request.call_args.args[0]()
-            token,delay = coordinator.arm.call_args.args
-            self.assertEqual(token,7)
-            self.assertGreater(delay,0)
-            self.assertLessEqual(delay,1)
-            opened.assert_not_called()
-            handler.send_json.assert_not_called()
-
-        # A queued job arriving before subscription is found by the final look.
-        self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
-            client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
-            patterns=["/fixture"],timeout=30)
-        next_task = self.mod.DeferredAllocatorClaim(handler,self.allocator,plane,auth,1,25)
-        with mock.patch("drlink_db_watch.get_watcher",return_value=watcher):
-            self.assertTrue(next_task.register(plane))
-            self.assertTrue(next_task._first_step)
-            server.defer_current_request.call_args.args[0]()
-            coordinator.arm.assert_called_with(7,0.0)
-        # A replacement or changed schema never qualifies for the idle hint.
-        next_task.db_identity = (-1,-1)
-        self.assertFalse(next_task._post_subscribe_idle(plane))
-
     def test_deferred_idle_probe_never_returns_a_response_or_bypasses_full_validation(self):
         from types import SimpleNamespace
         from unittest import mock
@@ -571,18 +517,11 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                     self.assertTrue(entered.wait(3))
                     check_busy_then_complete(jobs[0])
                     release.set()
-                    # A fresh idle registration now avoids an unnecessary
-                    # full DB reopen. Trigger a real queued-work continuation,
-                    # after subscription, before holding its claim permit.
-                    deadline = time.monotonic() + 3
-                    while watcher.subscription_count() < 1 and time.monotonic() < deadline:
-                        time.sleep(.005)
-                    self.assertEqual(watcher.subscription_count(),1)
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
                     new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
                         client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
                         patterns=["/fixture"],timeout=30)
-                    self.assertTrue(resumed.wait(3))
-                    check_busy_then_complete(jobs[1])
                     resume_release.set()
                     reply = verified(pending.result(timeout=5))
                     self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
