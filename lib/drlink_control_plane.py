@@ -4917,6 +4917,17 @@ class ControlPlane:
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
 
+    def is_legacy_oauth_binding(self, client_id: str, identity_name: str) -> bool:
+        """A previously bound dynamic request is not fresh operator consent.
+
+        Identity names are case-insensitive; registered OAuth client IDs are
+        still looked up and exchanged exactly, without case normalization.
+        """
+        return identity_name != OAUTH_UNBOUND_PRINCIPAL and (
+            self._lookup_dcr_client(client_id) is not None
+            or client_id.lower() != identity_name.lower()
+        )
+
     def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
         """Match exact redirects, plus RFC 8252 dynamic loopback ports.
 
@@ -5238,7 +5249,7 @@ class ControlPlane:
             ).fetchone()
             if principal is None:
                 raise ControlPlaneError("AI Identity disabled or missing")
-            if client_id != principal["name"]:
+            if client_id.lower() != principal["name"].lower():
                 raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             return {
                 "client_id": client_id,
@@ -5558,10 +5569,7 @@ class ControlPlane:
         ).fetchone()
         unbound = principal is not None and principal["name"] == OAUTH_UNBOUND_PRINCIPAL
         first_identity_approval = False
-        if not unbound and principal is not None and (
-            self._lookup_dcr_client(row["client_id"]) is not None
-            or row["client_id"] != principal["name"]
-        ):
+        if principal is not None and self.is_legacy_oauth_binding(row["client_id"], principal["name"]):
             # A pre-upgrade pending application request may already have been
             # attributed to the first account. Never rebind or approve it on
             # ambiguous evidence; the browser must initiate a fresh request.
