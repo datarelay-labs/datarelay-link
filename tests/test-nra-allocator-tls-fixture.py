@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Focused smoke of actual and historical signed management load fixtures."""
+import contextlib
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location(
+    "nra_fixture_driver", ROOT / "tests/run-nra-mcp-performance.py")
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+
+
+class SignedManagementFixtureTests(unittest.TestCase):
+    def test_signed_tls_and_legacy_fixture_start_and_shutdown(self):
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("new native runtime unavailable")
+        queue.stop()
+        queue.close()
+        for mode in ("allocator_tls", "legacy_http"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(
+                    prefix="drlink-nra-tls-smoke-") as tmp:
+                root = Path(tmp)
+                names = driver.managed_names(2)
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith(("DRLINK_", "FRP_"))}
+                env["DRLINK_MCP_RUNTIME"] = "rust"
+                env["DRLINK_MCP_NATIVE_LIBRARY"] = os.environ.get(
+                    "DRLINK_MCP_NATIVE_LIBRARY",
+                    str(ROOT / "lib/native" / driver.TARGET / "libdrlink_mcp_runtime.so"))
+                plane = driver.ControlPlane(str(root))
+                try:
+                    plane.set_ai_principal(driver.IDENTITY, enabled=True)
+                    plane.conn.execute(
+                        "UPDATE ai_principals SET credential_status='active', enabled=1 WHERE name=?",
+                        (driver.IDENTITY,))
+                    plane.conn.commit()
+                    driver.v24.set_permission_object(
+                        plane, "perf-read-only", permissions=["host-info", "file-read"], oneshot=True)
+                    with plane.batch():
+                        roots, record = driver.start_signed_fixtures(root, plane, names)
+                finally:
+                    plane.close()
+                report = {}
+                with contextlib.ExitStack() as stack:
+                    processes = driver.launch_signed_fixtures(
+                        root, roots, record, env, stack, names, 2, 1000, report, mode)
+                    self.assertEqual(len(processes), 3)
+                    ready = (root / "management-ready").read_text()
+                    if mode == "allocator_tls":
+                        self.assertTrue(ready.startswith("https://127.0.0.1:"))
+                        nonces = json.loads((root / "mgmt-nonces.json").read_text())["nonces"]
+                        self.assertEqual({key.split(":", 1)[0] for key in nonces},
+                                         {"%032x" % 1, "%032x" % 2})
+                        for agent_root in roots:
+                            self.assertEqual(
+                                (agent_root / "etc/frp/allocator-ca.crt").read_bytes(),
+                                (root / "pki/ca.crt").read_bytes())
+                    else:
+                        self.assertTrue(ready.startswith("http://127.0.0.1:"))
+                        self.assertEqual(len(list((root / "signed-ready").iterdir())), 2)
+                self.assertEqual(
+                    {name: row["returncode"] for name, row in report["fixture_shutdown"].items()},
+                    {"agent-group-01": 0, "agent-group-02": 0, "management": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()

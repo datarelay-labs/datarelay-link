@@ -3,7 +3,8 @@
 
 No installed daemon, real host credentials, external endpoints or auth stubs.
 Measures the actual Rust listener and its Python control adapter. Managed mode
-uses isolated signed Agent workers and a disposable management listener.
+uses isolated signed Agent workers and the actual Allocator TLS listener by
+default; the legacy in-memory HTTP fixture remains available for comparison.
 No public TLS, OAuth registration or production capacity qualification.
 """
 from __future__ import annotations
@@ -102,7 +103,8 @@ def start_signed_fixtures(root, plane, names):
     return roots, record
 
 
-def launch_signed_fixtures(root, roots, record, env, stack, names, groups, hold_ms, report):
+def launch_signed_fixtures(root, roots, record, env, stack, names, groups, hold_ms, report,
+                           management_path="allocator_tls"):
     # Separate processes allow MCP, management and Agent CPU accounting.
     management_code = '''
 import json, signal, sys, threading
@@ -161,19 +163,27 @@ if any(worker.is_alive() for worker in workers):
                                 cwd=ROOT,env=child_env,stdin=subprocess.DEVNULL,
                                 stdout=log,stderr=log)
         return proc
+    if management_path == "allocator_tls":
+        management_code = ("import runpy; runpy.run_path(" +
+                           repr(str(ROOT / "tests/nra-allocator-tls-fixture.py")) +
+                           ",run_name='__main__')")
     management = launch("management",management_code,[root,record])
     stack.callback(stop_processes,{"management":management},report)
     ready = root / "management-ready"
-    for _ in range(100):
+    scheme = "https" if management_path == "allocator_tls" else "http"
+    for _ in range(200):
         if management.poll() is not None:
             raise RuntimeError("fixture management startup failed")
-        if ready.exists() and ready.read_text().startswith("http://127.0.0.1:"):
+        if ready.exists() and ready.read_text().startswith(scheme+"://127.0.0.1:"):
             break
         time.sleep(.05)
     else:
         raise RuntimeError("fixture management readiness timeout")
     url = ready.read_text()
     for agent_root in roots:
+        if management_path == "allocator_tls":
+            (agent_root/"etc/frp/allocator-ca.crt").write_bytes(
+                (root/"pki/ca.crt").read_bytes())
         (agent_root/"etc/frp/server-endpoint.json").write_text(json.dumps({"mgmt_url":url}))
     agents = {}
     stack.callback(stop_processes,agents,report)
@@ -183,10 +193,19 @@ if any(worker.is_alive() for worker in workers):
         name = f"agent-group-{i+1:02d}"
         agents[name] = launch(name,agent_code,[hold_ms,*roots[i::groups]])
         time.sleep(.15)
+    expected_machines = {"%032x" % (i+1) for i in range(len(names))}
+    def signed_ready():
+        if management_path == "allocator_tls":
+            store = root/"mgmt-nonces.json"
+            if not store.exists():
+                return False
+            nonces = json.loads(store.read_text())["nonces"]
+            return expected_machines <= {key.split(":",1)[0] for key in nonces}
+        return len(list((root/"signed-ready").iterdir())) == len(names)
     for _ in range(600):
-        if any(proc.poll() is not None for proc in agents.values()):
-            raise RuntimeError("signed Agent group exited before readiness")
-        if len(list((root/"signed-ready").iterdir())) == len(names):
+        if management.poll() is not None or any(proc.poll() is not None for proc in agents.values()):
+            raise RuntimeError("signed management or Agent group exited before readiness")
+        if signed_ready():
             break
         time.sleep(.1)
     else:
@@ -270,7 +289,7 @@ def host_pressure():
     return result
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls"):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -300,7 +319,14 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
         report["active_target_count"] = target_count
         report["claim_hold_ms"] = hold_ms
         report["scope"] = "native MCP plus signed management Agent dispatch, same-host isolated fixture"
-        report["management_verifier"] = "test-only enrolled identity store; actual signature, nonce and response MAC"
+        report["management_path"] = management_path
+        report["management_verifier"] = (
+            "actual Allocator registry, durable nonce store, pinned TLS, native ingress/deferred claims"
+            if management_path == "allocator_tls" else
+            "test-only enrolled identity store; actual signature, nonce and response MAC")
+        if management_path == "allocator_tls":
+            report["management_fixture_sha256"] = hashlib.sha256(
+                (ROOT/"tests/nra-allocator-tls-fixture.py").read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="drlink-nra-mcp-") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
         allowed = root / "allowed"
@@ -404,7 +430,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             if message.get("id") != i or "result" not in message:
                 raise RuntimeError("MCP correlation or result contract failure")
             return status, message["result"], latency
-        extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report) if managed else {}
+        extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report,management_path) if managed else {}
         if managed:
             report["authenticated_agent_count"] = len(list((root/"signed-ready").iterdir()))
         proc = None
@@ -599,6 +625,9 @@ if __name__ == "__main__":
     parser.add_argument("--agents",type=int,choices=(2,30,100),default=2)
     parser.add_argument("--agent-groups",type=int,default=None)
     parser.add_argument("--claim-hold-ms",type=int,choices=(1000,25000),default=1000)
+    parser.add_argument("--management-path", choices=("allocator_tls","legacy_http"),
+                        default="allocator_tls",
+                        help="actual Allocator TLS path (default) or historical in-memory HTTP fixture")
     parser.add_argument("--profile",action="store_true",help="fixture-only control stage timings")
     parser.add_argument("--endpoint-samples",action="store_true",
                         help="no periodic /proc sampler during measured waves; no peak claim")
@@ -614,7 +643,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__

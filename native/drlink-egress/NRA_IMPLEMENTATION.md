@@ -1218,3 +1218,18 @@ Windows preinstall probe 12/12, portable awk 6/6, legacy journal recovery
 14/14 and partial Darwin uninstall 4/4 checks passed on the integrated
 source. Shell syntax and Git whitespace checks passed. Not installed or
 release qualified. Next: canonical native asset CI and exact package freeze.
+
+### Actual Allocator TLS performance fixture preparation
+
+The historical managed-load driver uses InMemoryMgmtVerifier and loopback
+HTTP, so it cannot exercise the new durable nonce admission or TLS-preserving
+native ingress, deferred claims and Agent transport. Managed performance now
+defaults to an isolated actual Allocator TLS listener with temporary registry,
+CA-pinned Agents, actual signed requests/MACs, native paths required, and
+readiness from committed nonce identities. Preserve --management-path
+legacy_http for historical comparisons. No installed daemon, public endpoint,
+real credential or production qualification; no product source changes.
+Actual TLS and legacy two-Agent smoke subcases and orderly child shutdown
+PASS (sj_6e3be2662301e647258bf79717772763). No final performance claim.
+Native build run 49191550297 from 4a23082d remains applicable only if native
+source/build inputs are unchanged. Run measured campaign after assets freeze.
