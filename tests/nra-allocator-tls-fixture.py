@@ -154,6 +154,22 @@ class AllocatorStageProfile:
 
         setattr(owner, attr, measured)
 
+    def wrap_deferred_step(self, owner):
+        original = owner.step
+        @wraps(original)
+        def measured(task):
+            kind = ("first" if task._first_step else
+                    "expiry" if time.monotonic() >= task.deadline else "wake")
+            started = time.perf_counter_ns()
+            failed = True
+            try:
+                result = original(task)
+                failed = False
+                return result
+            finally:
+                self.record("deferred_step_" + kind, started, failed)
+        owner.step = measured
+
     def install(self, module):
         from drlink_control_plane import ControlPlane, RequestSpoolMaintenance
         import drlink_control_plane as control
@@ -177,6 +193,9 @@ class AllocatorStageProfile:
         self.wrap(module.MGMT_SYNC.AllocatorMgmtVerifier, "admit_ai_job", "signed_admission")
         self.wrap(module.MGMT_SYNC, "handle_allocator_http", "management_dispatch")
         self.wrap(module.MGMT_SYNC, "resume_deferred_ai_claim", "deferred_resume")
+        self.wrap_deferred_step(module.DeferredAllocatorClaim)
+        self.wrap(module.DeferredAllocatorClaim, "_idle_probe", "deferred_idle_probe")
+        self.wrap(module.BOUNDED.DeferredRequests, "_resume", "deferred_worker")
         self.wrap(control, "open_control_db", "db_open_initialize")
         self.wrap(db, "integrity_check", "db_integrity_check")
         self.wrap_writer_scope(db.ConnectionWriter, "batch", "schema_writer", lambda w: w.conn)
@@ -217,7 +236,11 @@ def main(root, record):
     init_limit = int(init_value) if init_value is not None else None
     if init_limit not in (None, 1, 2, 4):
         raise RuntimeError("invalid fixture init limit")
-    if schedule == "fifo" or init_limit is not None:
+    resume_value = os.environ.get("DRLINK_NRA_RESUME_WORKERS")
+    resume_workers = int(resume_value) if resume_value is not None else None
+    if resume_workers not in (None, 4, 8):
+        raise RuntimeError("invalid fixture resume worker count")
+    if schedule == "fifo" or init_limit is not None or resume_workers is not None:
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -225,6 +248,8 @@ def main(root, record):
             raise RuntimeError("scheduling experiment requires the isolated nonroot fixture")
     if schedule == "fifo":
         install_fifo_experiment(module, profile)
+    if resume_workers is not None:
+        module.BOUNDED.DeferredRequests.MAX_RESUME_WORKERS = resume_workers
     cfg = {
         "control_plane_root": str(root),
         "registry_file": str(root / "registry.json"),

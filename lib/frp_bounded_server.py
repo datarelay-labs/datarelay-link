@@ -291,12 +291,14 @@ class DeferredRequests:
     through dispatch/resume; the original server's active slot is required
     before running any continuation. No TLS or application parsing here.
     """
+    MAX_RESUME_WORKERS = 4
+
     def __init__(self, server, queue):
         self.server, self.queue = server, queue
         self._lock = threading.Lock()
         self._tasks = {}
         self._closed = False
-        workers = min(4, max(1, int(server.max_concurrent)//2))
+        workers = min(self.MAX_RESUME_WORKERS, max(1, int(server.max_concurrent)//2))
         self._workers = threading.BoundedSemaphore(workers)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
                                                           thread_name_prefix="drlink-resume")
