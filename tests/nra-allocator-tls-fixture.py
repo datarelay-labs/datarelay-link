@@ -53,7 +53,7 @@ def install_fifo_experiment(module, profile):
     @wraps(original)
     @contextmanager
     def scheduled(instance):
-        started = time.perf_counter_ns()
+        started = (time.perf_counter_ns(), time.thread_time_ns())
         with gate.admit():
             if profile is not None:
                 profile.record("ai_fifo_wait", started, False)
@@ -73,21 +73,25 @@ class AllocatorStageProfile:
         self._rows = {}
 
     def record(self, name, started, failed):
-        elapsed = time.perf_counter_ns() - started
+        elapsed = time.perf_counter_ns() - started[0]
+        cpu = time.thread_time_ns() - started[1]
         with self._lock:
             row = self._rows.setdefault(name, {
-                "calls": 0, "errors": 0, "wall_total_ns": 0, "wall_max_ns": 0})
+                "calls": 0, "errors": 0, "wall_total_ns": 0, "wall_max_ns": 0,
+                "thread_cpu_total_ns": 0, "thread_cpu_max_ns": 0})
             row["calls"] += 1
             row["errors"] += int(failed)
             row["wall_total_ns"] += elapsed
             row["wall_max_ns"] = max(row["wall_max_ns"], elapsed)
+            row["thread_cpu_total_ns"] += cpu
+            row["thread_cpu_max_ns"] = max(row["thread_cpu_max_ns"], cpu)
 
     def wrap(self, owner, attr, name):
         original = getattr(owner, attr)
 
         @wraps(original)
         def measured(*args, **kwargs):
-            started = time.perf_counter_ns()
+            started = (time.perf_counter_ns(), time.thread_time_ns())
             failed = True
             try:
                 value = original(*args, **kwargs)
@@ -104,13 +108,13 @@ class AllocatorStageProfile:
         @wraps(original)
         @contextmanager
         def measured(*args, **kwargs):
-            started = time.perf_counter_ns()
+            started = (time.perf_counter_ns(), time.thread_time_ns())
             acquired = False
             try:
                 with original(*args, **kwargs):
                     acquired = True
                     self.record("registry_lock_wait", started, False)
-                    held = time.perf_counter_ns()
+                    held = (time.perf_counter_ns(), time.thread_time_ns())
                     failed = True
                     try:
                         yield
@@ -136,7 +140,7 @@ class AllocatorStageProfile:
                 with original(instance, *args, **kwargs) as value:
                     yield value
                 return
-            started = time.perf_counter_ns()
+            started = (time.perf_counter_ns(), time.thread_time_ns())
             acquired = False
             held = None
             failed = True
@@ -144,7 +148,7 @@ class AllocatorStageProfile:
                 with original(instance, *args, **kwargs) as value:
                     acquired = True
                     self.record(label + "_wait", started, False)
-                    held = time.perf_counter_ns()
+                    held = (time.perf_counter_ns(), time.thread_time_ns())
                     yield value
                 failed = False
             finally:
@@ -161,7 +165,7 @@ class AllocatorStageProfile:
         def measured(task):
             kind = ("first" if task._first_step else
                     "expiry" if time.monotonic() >= task.deadline else "wake")
-            started = time.perf_counter_ns()
+            started = (time.perf_counter_ns(), time.thread_time_ns())
             failed = True
             try:
                 result = original(task)
@@ -204,6 +208,15 @@ class AllocatorStageProfile:
         self.wrap(db, "connect_read_only", "db_read_only_open")
         self.wrap(db, "_apply_pragmas", "db_pragmas")
         self.wrap(db, "initialize", "db_initialize")
+        self.wrap(db, "connect", "db_connect")
+        self.wrap(db, "execute_schema_script", "schema_script")
+        self.wrap(db, "ensure_ai_auth_schema", "schema_ai_auth")
+        self.wrap(db, "ensure_agent_lifecycle_schema", "schema_agent_lifecycle")
+        self.wrap(db, "ensure_ai_jobs_safety_schema", "schema_ai_jobs_safety")
+        import drlink_v24 as v24
+        self.wrap(v24, "ensure_v2_schema", "schema_v2")
+        self.wrap(ControlPlane, "_claim_ai_jobs_in_batch", "claim_in_batch")
+        self.wrap(module.MGMT_SYNC, "server_claim_ai_jobs", "claim_dispatch")
         self.wrap(RequestSpoolMaintenance, "maintain", "spool_schedule")
         self.wrap(ControlPlane, "recover_ai_job_result_spools", "spool_recovery")
         self.wrap(ControlPlane, "sweep_ai_job_result_spools", "spool_sweep")
@@ -212,7 +225,7 @@ class AllocatorStageProfile:
 
     def write(self, path):
         with self._lock:
-            data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_inclusive",
+            data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_and_thread_cpu_inclusive",
                     "stages": {key: dict(row) for key, row in self._rows.items()}}
         pending = path.with_suffix(".tmp")
         pending.write_text(json.dumps(data, sort_keys=True))
