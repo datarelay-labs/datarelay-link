@@ -118,7 +118,7 @@ identity (that would make initial onboarding impossible).
    ```
 
    For a previously absent AI Identity, this explicit action creates only
-   an **enabled PENDING** identity and binds the requested client to it. It
+   an **enabled PENDING** identity and binds only this authorization transaction to it. It
    does not grant VERIFIED trust or bypass consent. Existing disabled,
    revoked or otherwise unverified identities remain ineligible.
 3. After CLI approval, select the OAuth browser page's **Retry** link. The one-time code
@@ -132,6 +132,8 @@ identity (that would make initial onboarding impossible).
 4. The verified identity remains DENY until the operator reviews and applies a separate Access Rule. The wizard may preselect the verified source and offer an explicit Owner profile as described above; no policy is created if the operator skips this step.
 
 **Planned four-client target:** ChatGPT Web, Claude Web, Claude Code and Codex. The above ChatGPT example is the existing onboarding pattern, not proof of CLI support. The future client setup uses the same public HTTPS `/mcp` endpoint and common operator approval; no separate client-specific bridge. For ChatGPT Web and Claude Web, add the endpoint in their remote MCP connector UI. For Claude Code, the intended native setup is `claude mcp add --transport http drlink https://mcp.example.com/mcp` followed by authentication through `/mcp`; for Codex, `codex mcp add drlink --url https://mcp.example.com/mcp` followed by `codex mcp login drlink` if required. Replace the example hostname with the configured MCP hostname. These command patterns are taken from ISOC's verified client workflow and remain unqualified for DRLink until UMCP-6. A client name or registration is not an AI Identity: approve the actual pending request against its independently managed identity, then explicitly configure AI Access. Existing automation credentials are separate from interactive support. The Rust-native implementation must preserve explicit operator approval, verified identity binding and separate AI Access authorization, with native loopback callbacks, DCR/CIMD and exact token-exchange binding. See [DL-9 Universal MCP roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Other clients are outside this workstream.
+
+**Shared OAuth application identifiers (OMI):** DCR/CIMD client IDs identify applications, not user accounts. Every new authorization, including reconnect, requires explicit approval of its exact pending request for the intended AI Identity. Existing approved requests, codes, tokens, identities and policies retain their ownership. Refresh, revocation and deletion remain identity-scoped. Explicitly named static clients retain their existing binding. An unapproved dynamic request already bound by an older release must be restarted after upgrading, never reassigned. No manual database changes are required.
 
 This flow permits first-time OAuth onboarding without using a private
 registration database edit, fabricated credentials or an automatic

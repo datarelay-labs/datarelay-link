@@ -125,6 +125,104 @@ class OAuthAuthenticationSeparation(unittest.TestCase):
             "SELECT value FROM system_meta WHERE key=?", (v24.MCP_OWNER_PRINCIPAL_META,)
         ).fetchone())
 
+    def _shared_request(self, cid, label):
+        import secrets
+        verifier = secrets.token_urlsafe(48)
+        return verifier, self.plane.create_oauth_pending(
+            client_id=cid, redirect_uri=REDIRECT,
+            code_challenge=self.plane._pkce_s256(verifier), resource=RESOURCE, state=label,
+        )
+
+    def _shared_exchange(self, cid, name, verifier, pending):
+        self.assertTrue(pending["unbound"])
+        from drlink_control_plane import ControlPlaneError
+        with self.assertRaisesRegex(ControlPlaneError, "requires an AI Identity"):
+            self.plane.approve_oauth_pending(pending["id"])
+        self.plane.approve_oauth_pending(pending["id"], name)
+        with self.assertRaisesRegex(ControlPlaneError, "different AI Identity"):
+            self.plane.approve_oauth_pending(pending["id"], "not-the-approved-identity")
+        code = self.plane.complete_oauth_pending_browser(pending["completion_token"])["code"]
+        params = dict(code=code, verifier=verifier, redirect_uri=REDIRECT,
+                      resource=RESOURCE, client_id=cid)
+        for key, wrong in (("verifier", "Z" * 43), ("resource", RESOURCE + "/other"),
+                           ("redirect_uri", REDIRECT + "/other"), ("client_id", "other")):
+            self.assertIsNone(self.plane.exchange_authorization_code(**dict(params, **{key: wrong})))
+        issued = self.plane.exchange_authorization_code(**params)
+        self.assertIsNotNone(issued)
+        self.assertIsNone(self.plane.exchange_authorization_code(**params))
+        self.assertEqual(self.plane.authenticate_oauth_token(issued["access_token"], RESOURCE)["name"], name)
+        return issued
+
+    def test_shared_dynamic_app_independent_identity_lifecycle(self):
+        for kind in ("dcr", "cimd"):
+            with self.subTest(kind=kind):
+                if kind == "dcr":
+                    cid = self.plane.register_oauth_client({"redirect_uris": [REDIRECT]})["client_id"]
+                else:
+                    cid = "https://example.com/oauth/client.json"
+                    self.plane.resolve_oauth_authorize_client(cid, REDIRECT, _cimd_doc={
+                        "client_id": cid, "redirect_uris": [REDIRECT], "scope": "drlink.ai offline_access"})
+                first, second = kind + "-first", kind + "-second"
+                va, pa = self._shared_request(cid, first)
+                a = self._shared_exchange(cid, first, va, pa)
+                # Old releases stored this app-to-principal alias. Emulate an
+                # upgrade without changing the pre-existing grant or token.
+                self.assertIsNone(self.plane._lookup_oauth_client(cid))
+                row = self.plane.get_principal(first)
+                self.plane.conn.execute(
+                    "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, scope, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)", (cid, row["id"], REDIRECT, "drlink.ai offline_access", row["created_at"]))
+                vb, pb = self._shared_request(cid, second)
+                vr, pr = self._shared_request(cid, first + "-reconnect")
+                b = self._shared_exchange(cid, second, vb, pb)
+                a2 = self._shared_exchange(cid, first, vr, pr)
+                self.check_caps(first, "First Test Agent", "DENY")
+                self.check_caps(second, "First Test Agent", "DENY")
+                self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM ai_policy_rules").fetchone()[0], 0)
+                v24.set_permission_object(self.plane, kind+"-read", permissions=["host-info"], oneshot=True)
+                v24.set_ai_access_rule(self.plane, kind+"-rule", source=first,
+                    destination="First Test Agent", permission=kind+"-read", enabled=True, oneshot=True)
+                for token, expected in ((a2["access_token"], "ALLOW"), (b["access_token"], "DENY")):
+                    identity = self.plane.authenticate_oauth_token(token, RESOURCE)["name"]
+                    verdict = v24.authorize_ai_capability_v24(self.plane, identity=identity,
+                        destination="First Test Agent", capability="get_system_info")
+                    self.assertEqual(verdict["action"], expected)
+                v24.unset_ai_access_rule(self.plane, kind+"-rule", confirm=True)
+                self.assertEqual(self.plane.authenticate_oauth_token(a["access_token"], RESOURCE)["name"], first)
+                self.assertEqual(self.plane.authenticate_oauth_token(b["access_token"], RESOURCE)["name"], second)
+                b2 = self.plane.exchange_refresh_token(refresh_token=b["refresh_token"], client_id=cid, resource=RESOURCE)
+                self.assertEqual(self.plane.authenticate_oauth_token(b2["access_token"], RESOURCE)["name"], second)
+                self.assertIsNone(self.plane.exchange_refresh_token(refresh_token=b["refresh_token"], client_id=cid, resource=RESOURCE))
+                self.assertEqual(self.plane.authenticate_oauth_token(a2["access_token"], RESOURCE)["name"], first)
+                self.assertTrue(self.plane.revoke_oauth_credential(a2["access_token"]))
+                self.assertIsNone(self.plane.authenticate_oauth_token(a["access_token"], RESOURCE))
+                self.assertEqual(self.plane.authenticate_oauth_token(b2["access_token"], RESOURCE)["name"], second)
+                self.plane.unset_ai_principal(first, confirm=True)
+                self.assertEqual(self.plane.authenticate_oauth_token(b2["access_token"], RESOURCE)["name"], second)
+                self.assertIsNotNone(self.plane._lookup_dcr_client(cid))
+                v3, p3 = self._shared_request(cid, second + "-again")
+                self._shared_exchange(cid, second, v3, p3)
+                self.plane.unset_ai_principal(second, confirm=True)
+
+    def test_legacy_pending_is_not_reassigned_or_approved(self):
+        from drlink_control_plane import ControlPlaneError
+        cid = self.plane.register_oauth_client({"redirect_uris": [REDIRECT]})["client_id"]
+        v, p = self._shared_request(cid, "old")
+        self._shared_exchange(cid, "original", v, p)
+        _, legacy = self._shared_request(cid, "stale")
+        original = self.plane.get_principal("original")
+        # Reproduce only the old persisted pending state, never modify live DB.
+        self.plane.conn.execute("UPDATE ai_oauth_pending SET principal_id=? WHERE id=?",
+                                (original["id"], legacy["id"]))
+        with self.assertRaisesRegex(ControlPlaneError, "start a new OAuth request"):
+            self.plane.approve_oauth_pending(legacy["id"], "original")
+        with self.assertRaisesRegex(ControlPlaneError, "different AI Identity"):
+            self.plane.approve_oauth_pending(legacy["id"], "someone-else")
+        self.assertEqual(self.plane.complete_oauth_pending_browser(legacy["completion_token"])["status"], "pending")
+        self.assertIsNone(self.plane.get_principal("someone-else"))
+        v2, p2 = self._shared_request(cid, "fresh")
+        self._shared_exchange(cid, "someone-else", v2, p2)
+
     def test_first_and_second_verified_identity_are_denied_without_rule(self):
         self.approve_and_exchange("chatgpt", "first")
         self.assert_no_implicit_policy()
