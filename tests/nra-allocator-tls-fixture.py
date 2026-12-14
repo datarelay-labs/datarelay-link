@@ -13,12 +13,52 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from collections import deque
 from functools import wraps
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import frp_pki
+
+
+class FifoAdmission:
+    """Experimental in-process scheduling only; the real flock remains authoritative."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = deque()
+
+    @contextmanager
+    def admit(self):
+        turn = threading.Event()
+        with self.lock:
+            self.pending.append(turn)
+            if len(self.pending) == 1:
+                turn.set()
+        try:
+            turn.wait()
+            yield
+        finally:
+            with self.lock:
+                head = self.pending[0] is turn
+                self.pending.remove(turn)
+                if head and self.pending:
+                    self.pending[0].set()
+
+
+def install_fifo_experiment(module, profile):
+    original = module.Allocator.ai_nonce_admission
+    gate = FifoAdmission()
+    @wraps(original)
+    @contextmanager
+    def scheduled(instance):
+        started = time.perf_counter_ns()
+        with gate.admit():
+            if profile is not None:
+                profile.record("ai_fifo_wait", started, False)
+            with original(instance) as admission:
+                yield admission
+    module.Allocator.ai_nonce_admission = scheduled
 
 
 class AllocatorStageProfile:
@@ -170,6 +210,16 @@ def main(root, record):
     if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
         profile = AllocatorStageProfile()
         profile.install(module)
+    schedule = os.environ.get("DRLINK_NRA_ADMISSION_SCHEDULE", "flock")
+    if schedule not in ("flock", "fifo"):
+        raise RuntimeError("invalid fixture scheduling experiment")
+    if schedule == "fifo":
+        if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
+                or root.parent != Path("/tmp").resolve()
+                or not root.name.startswith("drlink-nra-mcp-")
+                or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
+            raise RuntimeError("FIFO experiment requires the isolated nonroot fixture")
+        install_fifo_experiment(module, profile)
     cfg = {
         "control_plane_root": str(root),
         "registry_file": str(root / "registry.json"),

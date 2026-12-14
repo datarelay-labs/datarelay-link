@@ -392,7 +392,7 @@ def mixed_connect(ready, material, denied=False):
         return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock"):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -401,7 +401,9 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
     for path in (binary, library):
         if not path.is_file() or path.is_symlink():
             raise RuntimeError("missing regular canonical native asset")
-    report.update({"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+    if admission_schedule not in ("flock", "fifo") or (admission_schedule == "fifo" and (operation != "managed_read_file" or management_path != "allocator_tls")):
+        raise RuntimeError("fixture scheduling requires signed Allocator TLS")
+    report.update({"admission_schedule":admission_schedule,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
               "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()),
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "operation": operation,
@@ -484,6 +486,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                    DRLINK_MCP_NATIVE_PUBLIC_URL="https://nra-perf.example.invalid/mcp",
                    DRLINK_MCP_RUNTIME="rust", DRLINK_MCP_NATIVE_LIBRARY=str(library),
                    PYTHONDONTWRITEBYTECODE="1")
+        env["DRLINK_NRA_ADMISSION_SCHEDULE"] = admission_schedule
         if profile:
             if managed and management_path == "allocator_tls":
                 env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
@@ -813,6 +816,7 @@ if __name__ == "__main__":
     parser.add_argument("--legacy-http-driver",action="store_true",
                         help="historical urllib opener construction for comparison only")
     parser.add_argument("--mixed-origin-ip",help="existing globally scoped IPv4 with a local kernel route; native Egress mixed wave")
+    parser.add_argument("--admission-schedule",choices=("flock","fifo"),default="flock",help="fixture-only FIFO scheduling experiment; registry lock retained")
     args = parser.parse_args()
     if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
             or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
@@ -827,7 +831,7 @@ if __name__ == "__main__":
     with args.output.open("x") as output:
         report = {"status": "FAILED"}
         try:
-            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip)
+            run(args.output, args.operation, report,args.agents,groups,args.claim_hold_ms,args.profile,args.endpoint_samples,args.legacy_http_driver,args.management_path,args.mixed_origin_ip,args.admission_schedule)
         except Exception as exc:
             report["status"] = "FAILED"
             report["error_class"] = type(exc).__name__

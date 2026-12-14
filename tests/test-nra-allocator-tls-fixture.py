@@ -96,6 +96,43 @@ class SignedManagementFixtureTests(unittest.TestCase):
                     {"agent-group-01": 0, "agent-group-02": 0, "management": 0})
 
 
+class AdmissionSchedulingTests(unittest.TestCase):
+    def test_fifo_order_exclusion_and_error_release(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_schedule", ROOT / "tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = fixture.FifoAdmission()
+        observed = []
+        def work(n):
+            with gate.admit():
+                observed.append(n)
+                if n == 1:
+                    raise ValueError("fixture")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with gate.admit():
+                pending = []
+                for n in (1,2,3):
+                    pending.append(pool.submit(work,n))
+                    deadline = time.monotonic()+5
+                    while True:
+                        with gate.lock:
+                            if len(gate.pending) == n+1:
+                                break
+                        self.assertLess(time.monotonic(),deadline)
+                        time.sleep(.001)
+                self.assertEqual(observed,[])
+            with self.assertRaisesRegex(ValueError,"fixture"):
+                pending[0].result(timeout=5)
+            for f in pending[1:]:
+                f.result(timeout=5)
+        self.assertEqual(observed,[1,2,3])
+        self.assertFalse(gate.pending)
+
+
 class EgressMeasurementTests(unittest.TestCase):
     def test_role_cpu_accounting(self):
         spec = importlib.util.spec_from_file_location(
