@@ -1625,9 +1625,7 @@ def _external_ai_connection(plane, name, io, provider):
         reason = "OAuth request expired; start a new request"
     elif row["resource"] != resource:
         reason = "OAuth request belongs to a different MCP endpoint"
-    elif (row["identity_name"] != OAUTH_UNBOUND_PRINCIPAL
-          and (plane._lookup_dcr_client(row["client_id"]) is not None
-               or row["client_id"] != row["identity_name"])):
+    elif plane.is_legacy_oauth_binding(row["client_id"], row["identity_name"]):
         reason = "Legacy OAuth application request was bound before approval; start a new OAuth request"
     elif row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL):
         reason = "OAuth request belongs to a different AI Identity"

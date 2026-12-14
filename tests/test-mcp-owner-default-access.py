@@ -204,6 +204,20 @@ class OAuthAuthenticationSeparation(unittest.TestCase):
                 self._shared_exchange(cid, second, v3, p3)
                 self.plane.unset_ai_principal(second, confirm=True)
 
+    def test_existing_named_static_client_case_is_preserved(self):
+        from drlink_v24_ai_identity import stage_ai_identity_oauth
+        self.plane.set_ai_principal("Named-Client", enabled=True)
+        stage_ai_identity_oauth(self.plane, "named-client", redirect_uri=REDIRECT)
+        verifier, pending = self._shared_request("named-client", "static")
+        self.assertFalse(pending["unbound"])
+        self.assertEqual(pending["principal"], "Named-Client")
+        self.assertFalse(self.plane.is_legacy_oauth_binding("named-client", "Named-Client"))
+        self.plane.approve_oauth_pending(pending["id"], "Named-Client")
+        code = self.plane.complete_oauth_pending_browser(pending["completion_token"])["code"]
+        self.assertIsNotNone(self.plane.exchange_authorization_code(
+            code=code, verifier=verifier, redirect_uri=REDIRECT,
+            resource=RESOURCE, client_id="named-client"))
+
     def test_legacy_pending_is_not_reassigned_or_approved(self):
         from drlink_control_plane import ControlPlaneError
         cid = self.plane.register_oauth_client({"redirect_uris": [REDIRECT]})["client_id"]
