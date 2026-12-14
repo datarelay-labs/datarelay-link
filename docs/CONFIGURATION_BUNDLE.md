@@ -400,6 +400,10 @@ Fixed TCP defines the destination TCP port in the Service Object. The public end
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
 
+### Planned HSI-5..9 Bundle reconciliation
+
+Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. Exact field spellings/absence semantics must be pinned in parser and schema before implementation, with malformed, contradictory, offline, old-client and restore regressions.
+
 ## 12. Agent operation while the Server is unavailable
 
 Temporary Agent-to-Server disconnection does not automatically invalidate a locally valid Remote Service change when required synchronized metadata is available.
