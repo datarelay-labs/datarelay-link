@@ -181,7 +181,8 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         # Another admitted empty claim occupies the other parked token,
         # not another active worker. A third gets a signed empty reply.
         h2,_,n2,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
-        h2["Connection"]="close"
+        # A keep-alive claim must also park without a dedicated worker.
+        h2["Connection"]="keep-alive"
         second=open_claim(h2)
         self.addCleanup(second.close)
         deadline=time.monotonic()+2
@@ -197,8 +198,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         verify(payload,n3)
         self.assertEqual(payload["jobs"],[])
         wait_for_ingress_release()
-        # A legacy persistent request cannot allocate a separate parked
-        # budget while the native one is full. No change to keep-alive.
+        # Another persistent request shares the same cap.
         legacy_headers,_,legacy_nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
         legacy_headers["Connection"]="keep-alive"
         code,payload=read(open_claim(legacy_headers))
@@ -267,6 +267,150 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.assertFalse(server.native_deferred._dispatcher.is_alive())
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
+
+    def test_native_agent_signed_https_reuse_proxy_and_no_replay(self):
+        import threading
+        from unittest import mock
+        from connect_proxy_fixture import Server as ProxyServer
+        from drlink_agent_proxy import save_proxy, parse_proxy_url
+        from drlink_mcp_runtime import open_native_framed_stream
+        if open_native_framed_stream() is None:
+            self.skipTest("new native framed stream unavailable")
+        root = Path(self.tmp.name)
+        agent_root = root / "agent"
+        key, pub, mac = _write_identity(agent_root, MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ca = agent_root / "etc/frp/allocator-ca.crt"
+        original_ca = Path(pki["ca_crt"]).read_bytes()
+        ca.write_bytes(original_ca)
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        port=server.server_address[1]
+        url="https://127.0.0.1:%d/v1/ai-jobs/claim" % port
+        proxy=ProxyServer(("127.0.0.1",0),"fixture:secret")
+        proxy_thread=threading.Thread(target=proxy.serve_forever,daemon=True)
+        proxy_thread.start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        def claim():
+            return mgmt._request_json("POST",url,{"limit":1},root=str(agent_root))
+        with mock.patch.dict(os.environ,{"HTTP_PROXY":"http://127.0.0.1:1",
+                                        "HTTPS_PROXY":"http://127.0.0.1:1",
+                                        "NO_PROXY":"*"}), \
+                mock.patch.object(mgmt,"_tls_context",wraps=mgmt._tls_context) as build, \
+                mgmt.agent_management_transport() as session:
+            self.assertIsNotNone(session)
+            self.assertEqual(claim(),{"jobs":[]})
+            first=session.connection
+            first_context=session.context
+            self.assertIsNotNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,first)
+            self.assertIs(session.context,first_context)
+            self.assertEqual(build.call_count,1)
+            self.assertEqual(proxy.events,[])
+            # An explicit saved proxy invalidates both cached trust/session
+            # ownership. NO_PROXY must not bypass it.
+            save_proxy(parse_proxy_url("http://fixture:secret@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            self.assertEqual(claim(),{"jobs":[]})
+            proxied=session.connection
+            self.assertIsNot(proxied,first)
+            self.assertIsNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,proxied)
+            self.assertEqual(proxy.events,["OK CONNECT 127.0.0.1:%d"%port])
+            self.assertEqual(build.call_count,2)
+            # Once the server has answered, simulate loss of the response.
+            # One signed request was sent; no automatic replay/direct path.
+            with mock.patch.object(session.native,"read",side_effect=OSError("fixture lost response")) as read, \
+                    mock.patch.object(mgmt,"_sign_request_headers",wraps=mgmt._sign_request_headers) as sign:
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    claim()
+                self.assertEqual(read.call_count,1)
+                self.assertEqual(sign.call_count,1)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),1)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),2)
+            ca.write_text("invalid trust")
+            with self.assertRaises(mgmt.MgmtSyncError) as raised:
+                claim()
+            self.assertNotIsInstance(raised.exception,mgmt.MgmtAmbiguousWriteError)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),2)
+            ca.write_bytes(original_ca)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),3)
+            # An idle connection is retired even when no further exchange
+            # occurs; the one reusable idle worker is not per-request.
+            idle_worker=session._idle_worker
+            deadline=time.monotonic()+3
+            while session.connection is not None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIsNone(session.connection)
+            self.assertIs(session._idle_worker,idle_worker)
+            # A refused authenticated CONNECT must never use Direct.
+            save_proxy(parse_proxy_url("http://fixture:wrong@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                claim()
+            self.assertIsNone(session.connection)
+            self.assertEqual(proxy.events[-1],"DENY 407 CONNECT 127.0.0.1:%d"%port)
+            self.assertEqual(len(proxy.events),4)
+        self.assertFalse(idle_worker.is_alive())
+        # The parser's declared length is an exact boundary before auth.
+        import http.client
+        body=b'{"limit":1}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Content-Length"]=str(len(body)+1)
+        headers["Connection"]="close"
+        client_context=ssl.create_default_context(cafile=str(ca))
+        with mock.patch.object(self.mod,"ALLOCATOR_REQUEST_TIMEOUT_SEC",.2):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+            finally:
+                c.close()
+        self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
+        # Once response headers/body are partially sent, a native error
+        # may close the TLS connection but must not emit a second response.
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Connection"]="close"
+        def fail_write(writer, data, sock):
+            writer(data[:2])
+            raise OSError("fixture partial response")
+        with mock.patch.object(server.native_framed_stream,"write",side_effect=fail_write) as write:
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,200)
+                with self.assertRaises(http.client.IncompleteRead):
+                    response.read()
+            finally:
+                c.close()
+            self.assertEqual(write.call_count,1)
+        self.assertEqual(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())),"replayed request")
 
     def test_ai_claim_authentication_and_nonce_commit_share_registry_lock(self):
         from unittest import mock

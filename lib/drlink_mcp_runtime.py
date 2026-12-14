@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -362,6 +363,91 @@ def free_process_watch(process) -> None:
         del process._drlink_mcp_process_watch_fd
     if hasattr(process, "_drlink_mcp_leader_exited"):
         del process._drlink_mcp_leader_exited
+
+
+class NativeFramedStream:
+    """Transfer one decrypted framing unit; the caller owns the parser/TLS."""
+    _Read = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    _Sink = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    _Write = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+
+    def __init__(self, library):
+        self._read = library.drlink_framed_read_v1
+        self._read.argtypes = [ctypes.c_uint64, self._Read, self._Sink, ctypes.c_void_p]
+        self._read.restype = ctypes.c_int
+        self._write = library.drlink_framed_write_v1
+        self._write.argtypes = [ctypes.c_char_p, ctypes.c_size_t, self._Write, ctypes.c_void_p]
+        self._write.restype = ctypes.c_int
+
+    def read(self, stream, length=None):
+        if length is not None and not 0 <= length < (1 << 64)-1:
+            raise ValueError("invalid framed stream length")
+        out = bytearray()
+        errors = []
+        def readinto(address, count, _context):
+            try:
+                target = (ctypes.c_ubyte * count).from_address(address)
+                n = stream.readinto(target)
+                return n if isinstance(n, int) and 0 <= n <= count else -1
+            except BaseException as exc:
+                errors.append(exc)
+                return -1
+        def append(address, count, _context):
+            try:
+                out.extend(memoryview((ctypes.c_ubyte * count).from_address(address)).cast('B'))
+                return True
+            except BaseException as exc:
+                errors.append(exc)
+                return False
+        code = self._read((1 << 64)-1 if length is None else length,
+                          self._Read(readinto), self._Sink(append), None)
+        if errors:
+            raise errors[0]
+        if code != 0:
+            raise OSError("incomplete or invalid framed stream")
+        return bytes(out)
+
+
+    def write(self, writer, data, socket_owner):
+        """Preserve the original socket sendall-style overall deadline."""
+        if not isinstance(data, bytes):
+            raise TypeError("native framed write requires immutable bytes")
+        original = socket_owner.gettimeout()
+        deadline = time.monotonic()+original if original is not None and original > 0 else None
+        errors = []
+        def write(address, count, _context):
+            try:
+                if deadline is not None:
+                    remaining = deadline-time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("framed write deadline expired")
+                    socket_owner.settimeout(remaining)
+                source = memoryview((ctypes.c_ubyte * count).from_address(address)).cast('B')
+                n = writer(source)
+                return n if isinstance(n, int) and 0 <= n <= count else -1
+            except BaseException as exc:
+                errors.append(exc)
+                return -1
+        try:
+            code = self._write(data, len(data), self._Write(write), None)
+        finally:
+            if deadline is not None:
+                socket_owner.settimeout(original)
+        if errors:
+            raise errors[0]
+        if code:
+            raise OSError("incomplete framed write")
+
+
+def open_native_framed_stream():
+    if _native_process_drain() is None:
+        return None
+    if not all(hasattr(_PROCESS_LIBRARY, symbol) for symbol in
+               ("drlink_framed_read_v1", "drlink_framed_write_v1")):
+        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
+            raise RuntimeError("Rust framed stream unavailable")
+        return None
+    return NativeFramedStream(_PROCESS_LIBRARY)
 
 
 class NativeListenerAccept:

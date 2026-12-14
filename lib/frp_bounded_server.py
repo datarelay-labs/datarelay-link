@@ -59,7 +59,8 @@ class BoundedThreadingMixIn:
         _current.deferred = (activate, abort)
 
     def enable_native_ingress(self):
-        from drlink_mcp_runtime import open_native_listener_accept
+        from drlink_mcp_runtime import open_native_listener_accept, open_native_framed_stream
+        self.native_framed_stream = open_native_framed_stream()
         accept = open_native_listener_accept()
         if accept is None:
             return

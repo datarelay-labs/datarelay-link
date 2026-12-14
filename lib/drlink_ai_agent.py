@@ -533,6 +533,14 @@ class AgentLoop:
         return len(jobs)
 
     def run(self) -> None:
+        if self.agent_root:
+            from drlink_mgmt_sync import agent_management_transport
+            with agent_management_transport():
+                self._run_loop()
+        else:
+            self._run_loop()
+
+    def _run_loop(self) -> None:
         while not self.stop_event.is_set():
             found = 0
             failed = False

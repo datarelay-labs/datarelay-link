@@ -990,3 +990,78 @@ cleanup failure; canonical structure baseline pruned three stale
 entries only (296->293), check PASS sj_141b102305f3ce2b5368f72339fdfe7e.
 Native package rebuild and integrated test/performance campaign remain
 deferred until all additional implementation is integrated.
+
+
+### NRA-2A/2B source closure at the existing TLS boundary (2026-12-14)
+
+The same MCP runtime companion now owns bounded decrypted read/write
+framing via versioned drlink_framed_read_v1/write_v1. The Rust loop uses
+a bounded 64KiB working chunk, enforces the caller's exact length or
+canonical parser EOF, rejects incomplete frames and advances partial
+writes without rewind/retry. Callbacks borrow the existing Python
+SSLSocket/HTTPResponse and buffered handler streams; no raw encrypted
+FD access, duplicate HTTP parser, resolver, TLS configuration or new
+authority. Native writes preserve the original overall per-send
+deadline. Actual Allocator POST and DELETE body reads preserve existing
+content-length and route limits, reject incomplete bodies before
+signature/nonce admission; JSON response bodies use native writing and
+a partial response is terminal (no second status/body). Existing
+rejected-body drain, Grant Relay and TLS/HTTP framing rules remain.
+
+Held Claim registration now accepts both close and keep-alive request
+forms. On successful deferral the current handler exits without closing
+the original TLS session; its eventual authenticated response carries
+Connection: close. This is legal HTTP/1.1 server-directed retirement,
+not an extra request, fallback or new protocol. Ordinary immediate
+requests may retain their connection; bounded Native/Legacy parked
+capacity and completion/control slots are preserved.
+
+NRA-2B implements the reusable TLS-preserving transport in the actual
+AI AgentLoop and long-lived Lifecycle worker, including nested catalog,
+heartbeat, receipt and status operations. One thread-owned connection,
+one context, one lazy reusable idle retirement thread (one-second idle
+cap), no per-request Timer or unbounded pool. Rust owns decrypted
+frame transfer; stdlib HTTPSConnection retains the existing TLS
+handshake, certificate/hostname validation, CONNECT and canonical
+HTTP state machine. Native writes over established SSLSocket only;
+initial connection/CONNECT uses the stdlib. Exact signed request bytes
+and original Python response MAC/nonce verification retained. Context
+and connection reuse only with matching pinned CA content, origin,
+root, machine identity/key/MAC fingerprints and customer proxy
+fingerprint. Trust/identity/proxy change closes before reuse. Default
+platform trust or explicit insecure lab mode has fresh context and no
+connection reuse. Proxy is selected by the existing config, authenticated
+CONNECT stays at the proxy, ambient proxy/no_proxy ignored. No implicit
+redirect, retry, direct fallback or replay after failure. Invalid or
+unverified responses retire the session. CLI one-shot, HTTP lab and
+unsupported auto-mode native ABI retain existing compatibility path
+selected before exchange; explicit required Rust fails if unavailable.
+Windows full native port remains conditional. Lifecycle intent/reconnect
+semantics and existing idempotent completion retry contract unchanged.
+
+This is source integration of the selected hybrid runtime boundary,
+not a full Rust TLS stack or end-to-end async network engine. The
+existing Agent loop/event wait and Python canonical TLS/HTTP parser are
+deliberately retained rather than duplicate trust/framing. Actual native
+OS/Single-443 compatibility, sustained connection churn/CPU/latency,
+mixed load, recovery and throughput remain NRA-6 qualification; no
+performance claim, installed activation or package regeneration.
+
+Pinned Rust1.75 build and native frame read/write3/3 PASS
+sj_e8d631046a970f0cbd97764a7387366c; actual signed Allocator/Agent TLS
+admission4/4 (including keep-alive Held Claim and actual direct/auth
+CONNECT connection reuse, no ambient proxy bypass, pinned CA change,
+lost response no replay), Agent loop/client bundle11/11, response
+integrity12/12, structure lint PASS sj_138df589747247fccd803d627e103dbf.
+Lifecycle reconnect/transport scope8/8, existing TLS4/4 and Proxy3/3
+PASS sj_420ec102f9113f637ad5da41a2a592ea. Final expanded actual TLS
+test verifies wrong proxy credentials do not use Direct, truncated
+signed body rejects before nonce consumption and injected partial
+response cannot emit a second response; PASS (expected injected
+server traceback), structure lint PASS sj_223ddcdf57f85d4a4da51fda972de007.
+Total 45 distinct focused tests across final relevant runs (3 native,
+4 admission, 11 Agent,12 MAC,8 lifecycle,4 TLS,3 proxy), not full E2E.
+Prior native accept/queue/pool evidence remains valid for earlier
+checkpoint, no redundant full regression/performance.
+Continue NRA-4A and NRA-3A, structural/conditional dispositions, then
+one integrated native asset and development package freeze.

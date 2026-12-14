@@ -4698,6 +4698,10 @@ class DeferredAllocatorClaim:
                     lambda: self.coordinator.cancel(self.token))
                 self._owns_response = True
                 self.handler._deferred_response = True
+                # HTTP/1.1 permits a server to close after a response.
+                # Never keep a dedicated idle handler for a held claim,
+                # even when the client originally requested keep-alive.
+                self.handler.close_connection = True
                 return True
             except BaseException:
                 self.coordinator.cancel(self.token)
@@ -4782,14 +4786,35 @@ def make_handler(allocator):
             print('%s - %s' % (self.address_string(), message), flush=True)
 
         def send_json(self, code, data, close=False):
+            if getattr(self, '_response_write_failed', False):
+                # A response may already be on the wire. Never emit a
+                # second status line after an incomplete first response.
+                raise ConnectionError("management response already failed")
             body = json.dumps(data).encode()
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            if close:
-                self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                if close:
+                    self.send_header('Connection', 'close')
+                self.end_headers()
+                native = getattr(self.server, 'native_framed_stream', None)
+                if native is None:
+                    self.wfile.write(body)
+                else:
+                    native.write(self.wfile.write, body, self.request)
+            except BaseException:
+                self._response_write_failed = True
+                self.close_connection = True
+                raise
+
+        def _read_exact_management_body(self, length):
+            native = getattr(self.server, 'native_framed_stream', None)
+            body = (native.read(self.rfile, length) if native is not None
+                    else self.rfile.read(length))
+            if len(body) != length:
+                raise OSError("incomplete management request body")
+            return body
 
         def _reject_request_body(self, code, data, declared_length,
                                  transfer_encoding=None, has_content_length=False):
@@ -5309,7 +5334,7 @@ def make_handler(allocator):
                     )
                     return
                 try:
-                    body = self.rfile.read(length)
+                    body = self._read_exact_management_body(length)
                 except Exception:
                     self.send_json(
                         400, {'error': 'invalid request body length'}, close=True
@@ -5400,14 +5425,11 @@ def make_handler(allocator):
                             )
                             return
                         try:
-                            # Only one-shot HTTP requests transfer socket
-                            # ownership here. Persistent clients retain the
-                            # existing handler contract until native
-                            # keep-alive lifecycle integration is completed.
+                            # A deferred response explicitly closes its
+                            # connection, including a keep-alive request.
                             native_deferred = getattr(self.server, 'native_deferred', None)
                             defer_args = ({'defer_claim': self._defer_claim}
                                           if path == '/v1/ai-jobs/claim'
-                                          and self.close_connection
                                           and native_deferred is not None else {})
                             handled = MGMT_SYNC.handle_allocator_http(
                                 plane,
@@ -5500,7 +5522,11 @@ def make_handler(allocator):
                         )
                         return
                     try:
-                        raw = self.rfile.read(length) if length else b''
+                        try:
+                            raw = self._read_exact_management_body(length) if length else b''
+                        except Exception:
+                            self.send_json(400, {'error': 'invalid request body length'}, close=True)
+                            return
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,
                             'DELETE',

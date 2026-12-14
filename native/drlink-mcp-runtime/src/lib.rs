@@ -3,6 +3,7 @@
 //! Python remains responsible for authentication, AI Access, durable jobs,
 //! audit and the dispatch itself. This library only tracks an in-process cap.
 mod deadline_queue;
+mod framed_stream;
 #[cfg(target_os = "linux")]
 mod listener_accept;
 

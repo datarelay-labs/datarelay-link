@@ -198,6 +198,12 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         plane.close()
 
 def worker(root: Optional[str] = None) -> int:
+    from drlink_mgmt_sync import agent_management_transport
+    with agent_management_transport():
+        return _worker_loop(root)
+
+
+def _worker_loop(root: Optional[str] = None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
     backoff = retry

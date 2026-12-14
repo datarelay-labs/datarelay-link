@@ -22,6 +22,8 @@ path.
 from __future__ import annotations
 
 import hashlib
+import base64
+import http.client
 import hmac
 import json
 import logging
@@ -35,7 +37,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Optional
@@ -701,6 +703,201 @@ def _management_opener(proxy, context):
     return AGENT_PROXY.build_opener(proxy, context)
 
 
+_AGENT_TRANSPORT = threading.local()
+
+
+class NativeManagementHTTPSConnection(http.client.HTTPSConnection):
+    """Use native framing only over an established TLS session.
+
+    Keep the stdlib CONNECT/handshake, header serialization, response parser
+    and connection state machine. In particular, never send proxy credentials
+    via the origin request or retry a failed native write.
+    """
+    def __init__(self, *args, native, **kwargs):
+        self._native = native
+        super().__init__(*args, **kwargs)
+
+    def send(self, data):
+        if isinstance(self.sock, ssl.SSLSocket) and isinstance(data, bytes):
+            self._native.write(self.sock.send, data, self.sock)
+        else:
+            # Initial connection setup, CONNECT and non-byte compatibility
+            # types use the canonical implementation before any native send.
+            super().send(data)
+
+
+class AgentManagementTransport:
+    """Thread-owned, one-connection HTTPS runtime for the long-lived Agent.
+
+    The same stdlib SSLContext and HTTP parser retain TLS, hostname and
+    protocol authority. Rust transfers decrypted response frames. A signed
+    exchange is sent once; neither a stale socket nor an HTTP error causes
+    retry, redirect, alternate proxy or direct fallback.
+    """
+    def __init__(self, native):
+        self.native = native
+        self.key = None
+        self.context = None
+        self.connection = None
+        self.idle_at = 0.0
+        self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self._stopped = False
+        self._idle_worker = None
+
+    def _retire(self):
+        self.idle_at = 0.0
+        self._changed.notify_all()
+        connection, self.connection = self.connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError as exc:
+                _LOG.warning("management connection retirement failed (%s)", type(exc).__name__)
+
+    def close(self):
+        with self._lock:
+            self._retire()
+            self.context = None
+            self.key = None
+
+    def shutdown(self):
+        with self._changed:
+            self._stopped = True
+            self.close()
+            self._changed.notify_all()
+        if self._idle_worker is not None:
+            self._idle_worker.join()
+
+    def _idle_loop(self):
+        with self._changed:
+            while not self._stopped:
+                if self.connection is None or not self.idle_at:
+                    self._changed.wait()
+                    continue
+                left = self.idle_at-time.monotonic()
+                if left > 0:
+                    self._changed.wait(left)
+                else:
+                    self._retire()
+
+    def _fingerprint(self, url, root, proxy, headers):
+        # Only explicit pinned trust supports context/session reuse.
+        # Platform default trust and the explicit insecure lab override
+        # are evaluated afresh for every connection.
+        ca = allocator_ca_path(root)
+        if ca is None or mgmt_insecure_tls_enabled():
+            return None
+        parsed = urlparse(url)
+        paths = (ca, _identity_key_path(root), _identity_mac_path(root))
+        try:
+            digests = tuple((str(p.resolve()), hashlib.sha256(p.read_bytes()).digest()) for p in paths)
+        except OSError:
+            return None
+        # Do not put credentials in logs, URLs, or the cache key repr.
+        proxy_key = hashlib.sha256(proxy.url().encode()).digest() if proxy else None
+        return (str(_agent_root(root).resolve()), parsed.hostname, parsed.port or 443,
+                headers.get("X-Machine-Id"), digests, proxy_key)
+
+    def prepare(self, url, root, proxy, headers):
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise MgmtSyncError("invalid management HTTPS origin")
+        with self._lock:
+            key = self._fingerprint(url, root, proxy, headers)
+            if key is None or key != self.key:
+                self.close()
+                self.context = _tls_context(url, root)
+                if key is not None and key != self._fingerprint(url, root, proxy, headers):
+                    self.close()
+                    raise MgmtSyncError("management trust material changed during context creation")
+                self.key = key
+
+    def exchange(self, method, url, payload, headers, root, proxy, timeout):
+        parsed = urlparse(url)
+        with self._lock:
+            return self._exchange_locked(method, url, parsed, payload, headers, root, proxy, timeout)
+
+    def _exchange_locked(self, method, url, parsed, payload, headers, root, proxy, timeout):
+        key = self.key
+        if key is not None and key != self._fingerprint(url, root, proxy, headers):
+            self.close()
+            raise OSError("management trust material changed before exchange")
+        if self.connection is not None and self.idle_at and time.monotonic() >= self.idle_at:
+            self._retire()
+        self.idle_at = 0.0
+        if self.connection is None:
+            if proxy is None:
+                conn = NativeManagementHTTPSConnection(parsed.hostname, parsed.port or 443,
+                                                   timeout=timeout, context=self.context, native=self.native)
+            else:
+                conn = NativeManagementHTTPSConnection(proxy.host, proxy.port,
+                                                   timeout=timeout, context=self.context, native=self.native)
+                tunnel_headers = {}
+                if proxy.authenticated:
+                    token = base64.b64encode((proxy.username+":"+proxy.password).encode()).decode("ascii")
+                    tunnel_headers["Proxy-Authorization"] = "Basic " + token
+                conn.set_tunnel(parsed.hostname, parsed.port or 443, headers=tunnel_headers)
+            self.connection = conn
+        conn = self.connection
+        try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            # The original signed body and request-target are unchanged.
+            # http.client uses the CONNECT origin as Host, and never
+            # forwards Proxy-Authorization into the origin request.
+            target = parsed.path or "/"
+            if parsed.params:
+                target += ";" + parsed.params
+            if parsed.query:
+                target += "?" + parsed.query
+            conn.request(method, target, body=payload if method.upper() != "GET" else None,
+                         headers=headers)
+            resp = conn.getresponse()
+            try:
+                raw = self.native.read(resp, resp.length if not resp.chunked else None)
+                status, reason, response_headers = resp.status, resp.reason, resp.headers
+                reusable = (key is not None and not resp.will_close
+                            and conn.sock is not None and 200 <= status < 300)
+            finally:
+                resp.close()
+            if reusable:
+                # Keep at most one connection for a short burst, then close
+                # it even if the Agent is idle/executing a long job.
+                self.idle_at = time.monotonic() + 1.0
+                if self._idle_worker is None:
+                    worker = threading.Thread(target=self._idle_loop, name="drlink-mgmt-idle", daemon=True)
+                    worker.start()
+                    self._idle_worker = worker
+                self._changed.notify_all()
+            else:
+                self._retire()
+            if not 200 <= status < 300:
+                import io
+                raise urllib.error.HTTPError(url,status,reason,response_headers,io.BytesIO(raw))
+            return raw
+        except BaseException:
+            self._retire()
+            raise
+
+
+@contextmanager
+def agent_management_transport():
+    """Select the runtime before any signed exchange; scoped to AgentLoop."""
+    from drlink_mcp_runtime import open_native_framed_stream
+    native = open_native_framed_stream()
+    previous = getattr(_AGENT_TRANSPORT,"session",None)
+    session = AgentManagementTransport(native) if native is not None else None
+    _AGENT_TRANSPORT.session = session
+    try:
+        yield session
+    finally:
+        _AGENT_TRANSPORT.session = previous
+        if session is not None:
+            session.shutdown()
+
+
 def _request_json(
     method: str,
     url: str,
@@ -719,7 +916,9 @@ def _request_json(
         headers=headers,
         method=method,
     )
-    ctx = _tls_context(url, root)
+    session = getattr(_AGENT_TRANSPORT, 'session', None)
+    native_https = session is not None and urlparse(url).scheme == 'https'
+    ctx = None if native_https else _tls_context(url, root)
     try:
         # AP-1: this Agent's saved customer proxy (if any) carries the call;
         # a failing proxy is an error, never a silent direct connection.
@@ -729,12 +928,20 @@ def _request_json(
         if not isinstance(exc, install_transport.ProxyConfigError):
             raise
         raise MgmtSyncError("ERROR:\n%s\n\nNo changes were applied." % exc) from None
+    if native_https:
+        if customer_proxy is not None and AGENT_PROXY is None:
+            session.close()
+            raise MgmtSyncError("ERROR:\nCustomer proxy configuration cannot be loaded. No changes were applied.")
+        session.prepare(url, root, customer_proxy, headers)
     try:
         # build_opener(None, ctx) is a pinned direct connection: environment
         # proxy variables are never consulted, matching "not set (Direct)".
-        opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
-        with opened as resp:
-            raw = resp.read()
+        if native_https:
+            raw = session.exchange(method, url, payload, headers, root, customer_proxy, timeout)
+        else:
+            opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
+            with opened as resp:
+                raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -782,6 +989,8 @@ def _request_json(
         ) from exc
     mutating = method.upper() != "GET"
     if not raw:
+        if native_https:
+            session.close()
         if mutating:
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server returned an empty response after a management write.\n\n"
@@ -791,7 +1000,9 @@ def _request_json(
         return {}
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (TypeError, json.JSONDecodeError) as exc:
+    except (TypeError, UnicodeError, json.JSONDecodeError) as exc:
+        if native_https:
+            session.close()
         if mutating:
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server returned an unreadable response after a management write.\n\n"
@@ -802,6 +1013,8 @@ def _request_json(
             "ERROR:\nServer management response was not valid JSON.\n\nNo changes were applied."
         ) from exc
     if not isinstance(data, dict):
+        if native_https:
+            session.close()
         if mutating:
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server returned a malformed response after a management write.\n\n"
@@ -812,6 +1025,8 @@ def _request_json(
             "ERROR:\nServer management response was malformed.\n\nNo changes were applied."
         )
     if data.get("error"):
+        if native_https:
+            session.close()
         # A 2xx body with an error field is operational, not auth-class.
         # Only HTTP 401/403 (handled above) map to auth/re-enroll guidance.
         raise MgmtSyncError(
@@ -821,6 +1036,8 @@ def _request_json(
     try:
         return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
     except MgmtSyncError as exc:
+        if native_https:
+            session.close()
         if mutating:
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server management response could not be authenticated after a write.\n\n"
