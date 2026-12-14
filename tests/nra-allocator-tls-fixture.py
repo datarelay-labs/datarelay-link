@@ -9,10 +9,11 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from collections import deque
 from functools import wraps
 from pathlib import Path
@@ -20,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import frp_pki
+import drlink_control_db as control_db
 
 
 class FifoAdmission:
@@ -59,6 +61,87 @@ def install_fifo_experiment(module, profile):
             with original(instance) as admission:
                 yield admission
     module.Allocator.ai_nonce_admission = scheduled
+
+
+class IdleProbeReader:
+    """Fixture-only exclusive reader; no cached query, authorization or result.
+
+    A contended reader uses the original fresh-connection path. No cursor
+    or transaction survives the probe. Only a mode=ro query-only connection
+    can be retained, and replacement or validation failure discards it.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+        self.closed = False
+
+    def _discard(self):
+        entry, self.entry = self.entry, None
+        if entry is not None:
+            entry[2].close()
+
+    @staticmethod
+    def _identity(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino
+
+    @staticmethod
+    def _scalar(conn, sql, args=()):
+        with closing(conn.execute(sql, args)) as cursor:
+            return cursor.fetchone()
+
+    def probe(self, path, expected_path, identity, machine_id, fallback):
+        if not self.lock.acquire(blocking=False):
+            return fallback()
+        try:
+            if self.closed:
+                return False
+            if (self.entry is not None and
+                    (self.entry[:2] != (path, identity)
+                     or self._identity(self.entry[0]) != self.entry[1])):
+                self._discard()
+            if (path != expected_path or identity is None
+                    or self._identity(path) != identity):
+                return False
+            if self.entry is None:
+                conn = control_db.connect_read_only(path=path)
+                self.entry = (path, identity, conn)
+            conn = self.entry[2]
+            cookie = self._scalar(conn, "PRAGMA schema_version")
+            if (conn.in_transaction or cookie is None
+                    or self._scalar(conn, "PRAGMA query_only")[0] != 1
+                    or control_db.current_schema_version(conn) != control_db.SCHEMA_VERSION):
+                self._discard()
+                return False
+            row = self._scalar(conn,
+                "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                (machine_id,))
+            if (conn.in_transaction or self._identity(path) != identity
+                    or self._scalar(conn, "PRAGMA schema_version") != cookie
+                    or control_db.current_schema_version(conn) != control_db.SCHEMA_VERSION):
+                self._discard()
+                return False
+            return row is None
+        except (OSError, sqlite3.Error, control_db.ControlPlaneError):
+            self._discard()
+            return False
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._discard()
+
+
+def install_idle_probe_experiment(module, reader):
+    original = module.DeferredAllocatorClaim._idle_probe
+    @wraps(original)
+    def probe(task):
+        path = module.RP.db_path(module.RP.root_from_cfg(task.allocator.cfg))
+        return reader.probe(path, task.db_file, task.db_identity,
+                            task.auth.machine_id, lambda: original(task))
+    module.DeferredAllocatorClaim._idle_probe = probe
 
 
 class AllocatorStageProfile:
@@ -200,6 +283,7 @@ class AllocatorStageProfile:
         self.wrap(db, "integrity_check", "db_integrity_check")
         self.wrap_writer_scope(db.ConnectionWriter, "batch", "schema_writer", lambda w: w.conn)
         self.wrap_writer_scope(ControlPlane, "batch", "plane_writer", lambda p: p.conn)
+        self.wrap(db, "connect_read_only", "db_read_only_open")
         self.wrap(db, "_apply_pragmas", "db_pragmas")
         self.wrap(db, "initialize", "db_initialize")
         self.wrap(RequestSpoolMaintenance, "maintain", "spool_schedule")
@@ -226,9 +310,6 @@ def main(root, record):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     profile = None
-    if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
-        profile = AllocatorStageProfile()
-        profile.install(module)
     schedule = os.environ.get("DRLINK_NRA_ADMISSION_SCHEDULE", "flock")
     if schedule not in ("flock", "fifo"):
         raise RuntimeError("invalid fixture scheduling experiment")
@@ -240,12 +321,21 @@ def main(root, record):
     resume_workers = int(resume_value) if resume_value is not None else None
     if resume_workers not in (None, 4, 8):
         raise RuntimeError("invalid fixture resume worker count")
-    if schedule == "fifo" or init_limit is not None or resume_workers is not None:
+    idle_reuse = os.environ.get("DRLINK_NRA_IDLE_PROBE_REUSE", "0")
+    if idle_reuse not in ("0", "1"):
+        raise RuntimeError("invalid fixture idle probe experiment")
+    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
                 or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
             raise RuntimeError("scheduling experiment requires the isolated nonroot fixture")
+    idle_reader = IdleProbeReader() if idle_reuse == "1" else None
+    if idle_reader is not None:
+        install_idle_probe_experiment(module, idle_reader)
+    if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
+        profile = AllocatorStageProfile()
+        profile.install(module)
     if schedule == "fifo":
         install_fifo_experiment(module, profile)
     if resume_workers is not None:
@@ -303,8 +393,12 @@ def main(root, record):
             try:
                 server.server_close()
             finally:
-                if profile is not None:
-                    profile.write(root / "allocator-profile.json")
+                try:
+                    if idle_reader is not None:
+                        idle_reader.close()
+                finally:
+                    if profile is not None:
+                        profile.write(root / "allocator-profile.json")
 
 
 if __name__ == "__main__":

@@ -133,6 +133,88 @@ class AdmissionSchedulingTests(unittest.TestCase):
         self.assertFalse(gate.pending)
 
 
+class IdleProbeReaderTests(unittest.TestCase):
+    def setUp(self):
+        from drlink_control_plane import ControlPlane
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_idle_reader", ROOT / "tests/nra-allocator-tls-fixture.py")
+        self.fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.fixture)
+        self.tmp = tempfile.TemporaryDirectory(prefix="nra-idle-probe-")
+        self.addCleanup(self.tmp.cleanup)
+        self.plane = ControlPlane(self.tmp.name)
+        self.addCleanup(self.plane.close)
+        self.machine = "a" * 32
+        self.plane.upsert_client(self.machine, label="probe-host")
+        self.reader = self.fixture.IdleProbeReader()
+        self.addCleanup(self.reader.close)
+        self.path = self.plane.db_file
+        self.ident = self.plane._db_ident
+
+    def probe(self, identity=None):
+        return self.reader.probe(self.path, self.path, identity or self.ident,
+                                 self.machine, lambda: self.fail("unexpected contention"))
+
+    def test_fresh_query_on_reused_read_only_connection(self):
+        import sqlite3
+        from unittest import mock
+        db = self.fixture.control_db
+        with mock.patch.object(db, "connect_read_only", wraps=db.connect_read_only) as opened:
+            self.assertTrue(self.probe())
+            conn = self.reader.entry[2]
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("DELETE FROM clients")
+            job = self.plane.enqueue_ai_job(
+                principal_id=None, endpoint_object_id=None, client_id=self.machine,
+                capability="read_file", arguments={"path":"/fixture"},
+                patterns=["/fixture"], timeout=30)
+            self.assertFalse(self.probe())
+            self.plane.conn.execute("DELETE FROM ai_jobs WHERE id=?", (job,))
+            self.assertTrue(self.probe())
+            self.assertIs(self.reader.entry[2], conn)
+            self.assertFalse(conn.in_transaction)
+            opened.assert_called_once()
+        self.reader.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+        self.assertFalse(self.probe())
+
+    def test_schema_error_and_replacement_discard_reader(self):
+        import sqlite3
+        self.assertTrue(self.probe())
+        old = self.reader.entry[2]
+        self.plane.conn.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(999,'fixture','2026-12-14')")
+        self.assertFalse(self.probe())
+        self.assertIsNone(self.reader.entry)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            old.execute("SELECT 1")
+        self.plane.conn.execute("DELETE FROM schema_migrations WHERE version=999")
+        self.assertTrue(self.probe())
+        old = self.reader.entry[2]
+        # No retained read transaction; close the fixture reader before
+        # moving the database to avoid carrying old WAL state into a restore.
+        self.reader.close()
+        self.reader = self.fixture.IdleProbeReader()
+        self.addCleanup(self.reader.close)
+        copy = self.path.with_name("replacement.db")
+        with contextlib.closing(sqlite3.connect(str(copy))) as target:
+            self.plane.conn.backup(target)
+        self.plane.close()
+        os.replace(copy, self.path)
+        self.assertFalse(self.probe())
+        st = self.path.stat()
+        self.assertTrue(self.probe((st.st_dev, st.st_ino)))
+
+    def test_contention_falls_back_without_cross_thread_use(self):
+        from unittest import mock
+        fallback = mock.Mock(return_value=True)
+        with self.reader.lock:
+            self.assertTrue(self.reader.probe(self.path, self.path, self.ident,
+                                               self.machine, fallback))
+        fallback.assert_called_once_with()
+        self.assertIsNone(self.reader.entry)
+
 class EgressMeasurementTests(unittest.TestCase):
     def test_role_cpu_accounting(self):
         spec = importlib.util.spec_from_file_location(
