@@ -12,6 +12,42 @@ async fn pair() -> (TcpStream, TcpStream) {
 }
 
 #[tokio::test]
+async fn direct_read_preserves_pending_bytes_and_bounds_under_partial_write() {
+    let (mut sender, receiver) = pair().await;
+    let mut pending = buffer();
+    assert_eq!(pending.bytes.capacity(), 0);
+    // Model an almost full queue after a partial write, with no remaining
+    // tail capacity. Reuse consumed space only when the next read needs it.
+    pending.bytes.reserve_exact(MAX_BUFFER);
+    pending.bytes.resize(MAX_BUFFER, 0x2a);
+    pending.consume(CHUNK / 2);
+    sender.write_all(&vec![0x6b; CHUNK]).await.unwrap();
+    receiver.readable().await.unwrap();
+    let n = read_into_buffer(&receiver, &mut pending).unwrap();
+    assert!(n > 0 && n <= CHUNK / 2);
+    assert_eq!(pending.len(), MAX_BUFFER - CHUNK / 2 + n);
+    assert_eq!(pending.bytes.capacity(), MAX_BUFFER);
+    assert!(pending.pending()[..MAX_BUFFER - CHUNK / 2].iter().all(|b| *b == 0x2a));
+    assert!(pending.pending()[MAX_BUFFER - CHUNK / 2..].iter().all(|b| *b == 0x6b));
+    pending.consume(pending.len());
+    let mut total = n;
+    while total < CHUNK {
+        receiver.readable().await.unwrap();
+        match read_into_buffer(&receiver, &mut pending) {
+            Ok(n) if n > 0 => total += n,
+            Err(e) if retryable(&e) => continue,
+            other => panic!("unexpected read: {:?}", other),
+        }
+    }
+    assert_eq!(pending.len(), CHUNK - n);
+    assert!(pending.pending().iter().all(|b| *b == 0x6b));
+    sender.shutdown().await.unwrap();
+    receiver.readable().await.unwrap();
+    assert_eq!(read_into_buffer(&receiver, &mut pending).unwrap(), 0);
+    assert_eq!(pending.len(), CHUNK - n);
+}
+
+#[tokio::test]
 async fn full_duplex_half_close_and_receipt() {
     let (mut client, a) = pair().await;
     let (b, mut origin) = pair().await;
