@@ -6556,6 +6556,18 @@ class ControlPlane:
         age = (datetime.now(timezone.utc) - seen).total_seconds()
         return 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS
 
+    def _assert_request_db_identity(self) -> None:
+        """Reject known replaced DBs on allocator-owned request planes.
+
+        Do not reopen and reuse an admission on a different database.
+        Caller-injected/shared planes retain their existing ownership rules.
+        """
+        if (self._request_spool_maintenance is not None
+                and not self._injected_conn and not self._read_only
+                and (self._db_ident is None
+                     or self._db_file_ident() != self._db_ident)):
+            raise ControlPlaneError("Control DB changed during request")
+
     def _claim_snapshot_is_idle(self, client_id: str, limit: int) -> bool:
         """Prove no claim-side mutation is needed using one fresh SQL snapshot.
 
@@ -6568,9 +6580,9 @@ class ControlPlane:
                 or self._read_only or self._batch_mode or self.conn.in_transaction
                 or getattr(self._tls, "conn", None) is not None
                 or self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()
-                or type(limit) is not int or self._db_ident is None
-                or self._db_file_ident() != self._db_ident):
+                or type(limit) is not int):
             return False
+        self._assert_request_db_identity()
         now = utc_now_iso()
         with contextlib.closing(self.conn.execute(
             "SELECT c.trust_status,c.status,c.last_seen,"
@@ -6579,8 +6591,7 @@ class ControlPlane:
             "AND j.deadline_at IS NOT NULL AND j.deadline_at<=?) AS stale_running "
             "FROM clients c WHERE c.id=?", (now, client_id))) as cursor:
             row = cursor.fetchone()
-        if self._db_file_ident() != self._db_ident:
-            raise ControlPlaneError("Control DB changed during request")
+        self._assert_request_db_identity()
         return bool(row is not None
                     and str(row["trust_status"] or "") == "trusted"
                     and str(row["status"] or "").lower() not in ("retired", "removed", "deleted")
@@ -6602,11 +6613,13 @@ class ControlPlane:
         self.commit_if_autonomous()
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
         if self._claim_snapshot_is_idle(client_id, limit):
             return []
         with self.batch():
+            self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
     def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
@@ -7313,6 +7326,7 @@ class ControlPlane:
         claim_token: Optional[str] = None,
         attempt_id: Optional[str] = None,
     ) -> None:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
         self.refresh_managed_host_liveness(client_id)
@@ -7370,6 +7384,7 @@ class ControlPlane:
         )
         try:
             with self.batch():
+                self._assert_request_db_identity()
                 current = self.conn.execute(
                     "SELECT status,client_id,claim_token FROM ai_jobs WHERE id=?",
                     (job_id,),

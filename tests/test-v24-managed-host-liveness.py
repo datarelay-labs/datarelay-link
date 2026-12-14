@@ -416,6 +416,39 @@ class RequestIdleClaimTests(unittest.TestCase):
         self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
         self.assertEqual(self.seed.get_ai_job(job_id)["status"], "recovery_required")
 
+    def test_known_replacement_before_snapshot_never_claims_on_old_connection(self):
+        job_id = self.enqueue()
+        ident = self.request._db_ident
+        with mock.patch.object(self.request, "_db_file_ident",
+                               return_value=(ident[0], ident[1]+1)):
+            with self.assertRaisesRegex(ControlPlaneError, "Control DB changed"):
+                self.request.claim_ai_jobs(MACHINE)
+        self.assertEqual(self.seed.get_ai_job(job_id)["status"], "queued")
+        self.assertFalse(self.request.conn.in_transaction)
+
+    def test_identity_change_during_writer_admission_never_claims(self):
+        job_id = self.enqueue()
+        ident = self.request._db_ident
+        with mock.patch.object(self.request, "_db_file_ident",
+                               side_effect=[ident, ident, ident, (ident[0], ident[1]+1)]):
+            with self.assertRaisesRegex(ControlPlaneError, "Control DB changed"):
+                self.request.claim_ai_jobs(MACHINE)
+        self.assertEqual(self.seed.get_ai_job(job_id)["status"], "queued")
+        self.assertFalse(self.request.conn.in_transaction)
+
+    def test_known_replacement_before_completion_preserves_running_attempt(self):
+        job_id = self.enqueue()
+        job = self.request.claim_ai_jobs(MACHINE)[0]
+        ident = self.request._db_ident
+        with mock.patch.object(self.request, "_db_file_ident",
+                               return_value=(ident[0], ident[1]+1)):
+            with self.assertRaisesRegex(ControlPlaneError, "Control DB changed"):
+                self.request.complete_ai_job(job_id, MACHINE, {"stdout":"fixture"},
+                    claim_token=job["claim_token"], attempt_id=job["attempt_id"])
+        self.assertEqual(self.seed.get_ai_job(job_id)["status"], "running")
+        self.assertFalse(self.request._ai_job_spool_path(job_id).exists())
+        self.assertFalse(self.request.conn.in_transaction)
+
     def test_identity_change_during_snapshot_fails_closed(self):
         ident = self.request._db_ident
         with mock.patch.object(self.request, "_db_file_ident",
