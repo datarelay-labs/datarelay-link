@@ -220,6 +220,49 @@ class PythonDispatchBudgetTests(unittest.TestCase):
         for op in ("dispatch", "signal", "output", "drain"):
             self.assertEqual(after[op+"_rust"] - before[op+"_rust"], 1)
 
+class AgentProcessListRuntimeTests(unittest.TestCase):
+    def test_agent_process_list_uses_native_bounded_capture(self):
+        import drlink_ai_agent as agent
+        from drlink_mcp_runtime import runtime_metrics_snapshot, native_process_io_available
+        with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "rust"}):
+            if not native_process_io_available():
+                self.fail("required native process runtime missing")
+            before = runtime_metrics_snapshot()
+            result = agent.execute_local("list_processes", {}, patterns=[], timeout=None)
+            after = runtime_metrics_snapshot()
+        self.assertGreater(result["count"], 0)
+        self.assertEqual(result["count"], len(result["lines"]))
+        self.assertLessEqual(result["count"], 200)
+        self.assertEqual(after["capture_rust"] - before["capture_rust"], 1)
+
+    def test_process_list_truncated_prefix_never_returns_partial_line(self):
+        from drlink_ai_agent import process_list_result, ControlPlaneError
+        data = b"PID USER COMMAND\n" + b"1 user command\n" * 199 + b"partial"
+        self.assertEqual(process_list_result(data, True)["count"], 200)
+        with self.assertRaises(ControlPlaneError):
+            process_list_result(b"PID USER COMMAND\npartial", True)
+
+    def test_explicit_python_process_list_rollback_retains_contract(self):
+        import drlink_ai_agent as agent
+        with mock.patch.dict(os.environ, {"DRLINK_MCP_RUNTIME": "python"}):
+            result = agent.list_processes()
+        self.assertGreater(result["count"], 0)
+        self.assertEqual(result["count"], len(result["lines"]))
+        self.assertLessEqual(result["count"], 200)
+
+    def test_process_list_timeout_and_exit_are_errors(self):
+        import drlink_ai_agent as agent
+        from unittest import mock
+        with mock.patch.object(agent.subprocess, "Popen") as launched:
+            for timed_out, exit_status in ((True, 0), (False, 1)):
+                with self.subTest(timed_out=timed_out, exit_status=exit_status), \
+                        mock.patch.object(agent, "capture_process", return_value={
+                            "stdout": b"PID USER COMMAND\n", "stdout_truncated": False,
+                            "timed_out": timed_out, "exit_status": exit_status}):
+                    with self.assertRaises(agent.ControlPlaneError):
+                        agent.list_processes()
+            self.assertEqual(launched.call_count, 2)
+
 @unittest.skipUnless(LIBRARY.is_file(), "build the locked Rust MCP runtime library first")
 class RustDispatchBudgetTests(unittest.TestCase):
     def test_rust_wait_signal_wakes_on_topic_change_and_times_out(self):

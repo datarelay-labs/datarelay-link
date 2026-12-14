@@ -36,7 +36,7 @@ LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
 from drlink_ai_agent import (LocalFileNotFound, execute_local, prepare_native_file_path,
-                             decode_file_content, native_file_result)
+                             decode_file_content, native_file_result, process_list_result)
 
 _LOG = logging.getLogger(__name__)
 from drlink_control_plane import path_allowed, ControlPlaneError
@@ -840,10 +840,7 @@ def _execute_native_file_action(binary, action, arguments, patterns, account):
             # Same ps columns/locale and five-second timeout; no Python
             # interpreter child merely to launch ps and slice the first 200 lines.
             raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",5)
-            lines = raw.decode("utf-8").splitlines()[:200]
-            if truncated and len(lines)<200:
-                raise FullControlDenied("Native process list response too large")
-            return {"lines":lines,"count":len(lines)}
+            return process_list_result(raw, truncated, encoding="utf-8")
         target = prepare_native_file_path(action,arguments.get("path") or "",patterns)
         allowed_path(str(target),patterns,account)
         content = decode_file_content(arguments) if action in ("write_file","upload_file") else b""

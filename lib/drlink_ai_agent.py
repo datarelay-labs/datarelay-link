@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import locale
 import os
 import signal
 import stat
@@ -46,6 +47,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
 MAX_STDOUT_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 16 * 1024
 MAX_FILE_BYTES = 1024 * 1024
+MAX_PROCESS_LIST_BYTES = 2 * MAX_FILE_BYTES
+MAX_PROCESS_LIST_LINES = 200
 DEFAULT_EXEC_TIMEOUT = 30
 
 
@@ -313,13 +316,47 @@ def _fingerprint(command: str) -> str:
     return hashlib.sha256(command.encode("utf-8")).hexdigest()[:16]
 
 
+def process_list_result(raw, truncated, *, encoding=None):
+    """Keep the public 200-line prefix, never publish a partial row."""
+    if truncated:
+        # ps emits newline-delimited rows. A byte cap can cut a multibyte
+        # character or a row; discard the incomplete tail before decoding.
+        raw = raw[:raw.rfind(b"\n") + 1]
+    lines = raw.decode(encoding or locale.getpreferredencoding(False)).splitlines()
+    if truncated and len(lines) < MAX_PROCESS_LIST_LINES:
+        raise ControlPlaneError("process list response too large")
+    lines = lines[:MAX_PROCESS_LIST_LINES]
+    return {"lines": lines, "count": len(lines)}
+
+
 def list_processes() -> dict:
     try:
-        out = subprocess.check_output(["ps", "-eo", "pid,user,comm"], text=True, timeout=5)
+        proc = subprocess.Popen(["ps", "-eo", "pid,user,comm"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        native = capture_process(proc, input_data=None, timeout_seconds=5,
+                                 stdout_limit=MAX_PROCESS_LIST_BYTES,
+                                 stderr_limit=0)
+        if native is not None:
+            if native["timed_out"] or native["exit_status"] != 0:
+                raise ControlPlaneError("process list failed or timed out")
+            return process_list_result(native["stdout"], native["stdout_truncated"])
+        # Existing explicit rollback/unsupported platform path. The native
+        # helper returns None only before taking ownership of child I/O.
+        try:
+            raw, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # The fixed ps command is not a shell or process supervisor.
+            # Preserve subprocess.check_output's kill-and-reap semantics.
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode:
+            raise ControlPlaneError("process list failed")
+        raw, truncated = _bound(raw, MAX_PROCESS_LIST_BYTES)
+        return process_list_result(raw, truncated)
     except Exception as exc:
         raise ControlPlaneError("process list failed: %s" % exc) from exc
-    lines = out.splitlines()[:200]
-    return {"lines": lines, "count": len(lines)}
 
 
 def get_system_info() -> dict:
