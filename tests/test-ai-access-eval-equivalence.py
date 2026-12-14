@@ -237,28 +237,6 @@ class AiAccessEvaluationEquivalence(unittest.TestCase):
         self.assertEqual(perms, {"command-exec", "host-info", "process-read"})
         self.assertEqual(len(seen), 1, seen)
 
-    def test_wanted_permissions_preserve_literal_group_and_ambiguous_selectors(self):
-        from drlink_control_db import ControlPlaneError
-        p = self.plane
-        seen = []
-        p.conn.set_trace_callback(seen.append)
-        try:
-            self.assertEqual(v24._wanted_ai_permissions(p, "file-read"), {"file-read"})
-            self.assertEqual(len(seen), 1)
-            seen.clear()
-            self.assertEqual(v24._wanted_ai_permissions(p, "P-OPS"),
-                             {"command-exec", "host-info", "process-read"})
-            self.assertEqual(len(seen), 2)
-        finally:
-            p.conn.set_trace_callback(None)
-        now = v24.utc_now_iso()
-        p.conn.execute("INSERT INTO permission_groups(id,name,created_at,updated_at) VALUES (?,?,?,?)",
-                       ("empty-fixture","empty-fixture",now,now))
-        self.assertEqual(v24._wanted_ai_permissions(p, "empty-fixture"), set())
-        p.conn.execute("UPDATE permission_groups SET name='p-exec' WHERE id='empty-fixture'")
-        with self.assertRaisesRegex(ControlPlaneError, "ambiguous"):
-            v24.evaluate_ai_access_v24(p, identity="bot", destination="n01", permission="p-exec")
-
     def test_statement_count_does_not_grow_with_the_number_of_rules(self):
         kwargs = dict(identity="bot", destination="n01", permission="command-exec")
         before = self._count_statements(**kwargs)

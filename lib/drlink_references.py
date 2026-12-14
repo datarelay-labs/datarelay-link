@@ -63,41 +63,27 @@ def _coerce(ref) -> TypedReference:
     return out
 
 
-# Keep well below the SQLite compound-select (500) and older bind (999)
-# defaults. Only fixed allowlisted table/column names enter SQL syntax.
-_CAPTURE_CHUNK = 128
-
-
 def capture_references(conn: sqlite3.Connection, refs: Iterable[tuple[str, str]]) -> list[dict]:
-    """Capture current row versions in bounded, statement-consistent batches."""
+    """Capture current row versions for typed (kind, immutable ID) references."""
     captured = []
-    keys = []
     seen = set()
     for kind, identity in refs:
         if kind not in _TABLES or not str(identity or ""):
             raise StaleReference("Unknown or empty typed reference.")
         key = (kind, str(identity))
-        if key not in seen:
-            seen.add(key)
-            keys.append(key)
-    for start in range(0, len(keys), _CAPTURE_CHUNK):
-        chunk = keys[start:start + _CAPTURE_CHUNK]
-        statements = []
-        args = []
-        for slot, (kind, identity) in enumerate(chunk):
-            table, key_col = _TABLES[kind]
-            statements.append(
-                "SELECT ? AS ref_slot,row_version FROM %s WHERE %s=?" % (table, key_col))
-            args.extend((slot, identity))
-        versions = {row["ref_slot"]: row["row_version"]
-                    for row in conn.execute(" UNION ALL ".join(statements), args)}
-        for slot, (kind, identity) in enumerate(chunk):
-            if slot not in versions:
-                raise StaleReference("Referenced %s no longer exists." % kind.replace("_", " "))
-            version = int(versions[slot])
-            if version < 1:
-                raise StaleReference("Referenced %s has an invalid row version." % kind.replace("_", " "))
-            captured.append(TypedReference(kind, identity, version).as_dict())
+        if key in seen:
+            continue
+        seen.add(key)
+        table, key_col = _TABLES[kind]
+        row = conn.execute(
+            "SELECT row_version FROM %s WHERE %s=?" % (table, key_col), (key[1],)
+        ).fetchone()
+        if row is None:
+            raise StaleReference("Referenced %s no longer exists." % kind.replace("_", " "))
+        version = int(row["row_version"])
+        if version < 1:
+            raise StaleReference("Referenced %s has an invalid row version." % kind.replace("_", " "))
+        captured.append(TypedReference(kind, key[1], version).as_dict())
     return sorted(captured, key=lambda x: (x["kind"], x["id"]))
 
 
