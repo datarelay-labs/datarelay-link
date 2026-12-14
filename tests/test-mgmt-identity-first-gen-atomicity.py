@@ -178,6 +178,51 @@ class MgmtIdentityFirstGenAtomicity(unittest.TestCase):
             self.assertTrue(MGMT.verify_signature(pem, "message", sig))
             self.assertFalse(MGMT.verify_signature(pem, "tampered", sig))
 
+    def test_native_canonical_public_key_parser_matches_legacy_validation(self):
+        import base64
+        if MGMT._NATIVE_EC is None:
+            self.skipTest("optional cryptography package unavailable")
+        MGMT.generate_keypair(self.key, self.pub)
+        pem = self.pub.read_text(encoding="utf-8")
+        p384 = self.dir / "p384-parity.key"
+        MGMT._run_openssl(["ecparam", "-name", "secp384r1", "-genkey",
+                          "-noout", "-out", str(p384)])
+        rsa = self.dir / "rsa-parity.key"
+        MGMT._run_openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt",
+                           "rsa_keygen_bits:2048", "-out", str(rsa)])
+        def public(path, *options):
+            return MGMT._run_openssl(["pkey", "-in", str(path), "-pubout", *options]).decode()
+        compressed = MGMT._run_openssl(["ec", "-in", str(self.key), "-pubout",
+                                        "-conv_form", "compressed"]).decode()
+        explicit = MGMT._run_openssl(["ec", "-in", str(self.key), "-pubout",
+                                      "-param_enc", "explicit"]).decode()
+        raw = base64.b64decode("".join(pem.splitlines()[1:-1]))
+        damaged = ("-----BEGIN PUBLIC KEY-----\n"
+                   + base64.b64encode(raw[:-1]).decode() +
+                   "\n-----END PUBLIC KEY-----\n")
+        cases = {
+            "named_p256": pem, "compressed": compressed, "explicit": explicit,
+            "wrong_curve": public(p384), "rsa": public(rsa),
+            "truncated_der": damaged, "trailing_text": pem + "legacy text\n",
+            "private_material": pem + self.key.read_text(),
+            "not_a_key": "not a key\n", "oversized": "x" * 4097,
+        }
+        def disposition(fn, value):
+            try:
+                return ("accepted", fn(value))
+            except (ValueError, RuntimeError) as exc:
+                return ("rejected", type(exc).__name__)
+        try:
+            for name, value in cases.items():
+                with self.subTest(name=name):
+                    MGMT._validated_verification_public_key.cache_clear()
+                    self.assertEqual(
+                        disposition(MGMT._validated_verification_public_key, value),
+                        disposition(MGMT.canonicalize_pubkey_pem, value))
+        finally:
+            MGMT._validated_verification_public_key.cache_clear()
+            MGMT._native_verification_key.cache_clear()
+
     def test_management_signer_revalidates_permissions_and_rotated_key_each_request(self):
         from unittest import mock
         if getattr(MGMT, "_NATIVE_EC", None) is None:
