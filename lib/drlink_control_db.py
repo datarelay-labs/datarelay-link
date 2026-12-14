@@ -822,7 +822,8 @@ def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: 
         raise ControlPlaneError("Control DB does not exist: %s" % target)
     uri = "file:%s" % target
     conn = sqlite3.connect(
-        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0,
+        check_same_thread=False, factory=MarkableConnection
     )
     conn.row_factory = sqlite3.Row
     _apply_pragmas(conn)
@@ -1215,10 +1216,23 @@ def initialize(conn: sqlite3.Connection) -> None:
     if found > SCHEMA_VERSION:
         raise SchemaTooNewError(found, SCHEMA_VERSION)
     if found == SCHEMA_VERSION:
-        ensure_ai_auth_schema(conn)
-        ensure_v2_schema(conn)
-        ensure_agent_lifecycle_schema(conn)
+        # Every open still runs the full additive schema repair and integrity
+        # checks. One writer admission replaces three competing admissions.
+        # Reuse only the existing *connection-local* safety mark after a
+        # successful committed pass; never skip migrations on a new connection.
+        owns = not conn.in_transaction
+        cookie = None
+        with ConnectionWriter(conn).batch():
+            ensure_ai_auth_schema(conn)
+            ensure_v2_schema(conn)
+            ensure_agent_lifecycle_schema(conn)
+            if owns and isinstance(conn, MarkableConnection) and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                cookie = _schema_cookie(conn)
         integrity_check(conn)
+        if owns and cookie is not None:
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
         return
     if found == 0:
         execute_schema_script(conn, SCHEMA_SQL)
