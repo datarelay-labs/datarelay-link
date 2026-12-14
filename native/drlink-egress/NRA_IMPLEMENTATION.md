@@ -1125,3 +1125,37 @@ no weakened artifact checks. No source or test execution on customer
 files. Actual native macOS/ARM/installed permission compatibility and
 full positive/negative qualification remain NRA-6. No package
 regeneration, benchmark, deployment or new account/permission change.
+
+
+### NRA-3A source integration: existing FRP Access Plugin transport
+
+The production AccessServer constructor enables the same versioned
+native accept4 and framed read/write helper and reusable bounded
+ingress worker pool as the Allocator, on the existing loopback listener.
+No held claim or new port: max_parked=0, pool cap equals existing
+ACCESS_MAX_CONCURRENT; independent SQLite DB reader cap unchanged.
+Existing socketserver readiness, HTTP/JSON parsing, FRP callback
+protocol, official Go FRP, policy/DB integrity/revision, audit and
+expiry relay stay authoritative. Native exact Content-Length transfer
+preserves the 1MiB request cap and existing timeout; truncated input,
+duplicate/invalid lengths or Transfer-Encoding are denied as malformed
+rather than evaluated as a valid callback. Responses retain status,
+JSON and Connection: close. Overload uses existing fail-closed 503,
+no alternate listener or policy cache. No security or permission
+relaxation, no installed activation. The same pool/legacy explicit
+compatibility is chosen before a request, not retried after native I/O.
+
+Focused actual loopback production-class callbacks with real SQLite
+whitelist: native accept verified without Python socket.accept,
+native read/write verified, allow/deny/malformed/truncated/ambiguous
+framing, current committed rule change and correlated persisted
+decision/proxy audit log PASS. Existing saturation/FD recovery and
+one integrity scan per request (including forced fault denial) PASS
+sj_1e503fbafcff9ee3c9f143ba3c8d46ec, structure lint PASS; final
+audit assertion and SQLite reuse/current-policy/default-close 2
+tests PASS sj_57de7d5e6e937fd92a5184e007f5006a. Five distinct
+focused contracts. No actual FRP installed mixed-load, performance or
+capacity claim. All five additional selected native runtime source
+areas integrated; NRA-5 structural and conditional NRA-5A/4B design
+dispositions, cross-component source audit and one integrated
+asset/package freeze remain before consolidated qualification/tuning.

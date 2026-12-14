@@ -734,6 +734,81 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         if before_fds is not None and after_fds is not None:
             self.assertLessEqual(after_fds, before_fds + 1, (before_fds, after_fds))
 
+    def test_native_callback_exact_framing_and_current_policy(self):
+        import socket
+        import threading
+        from http.client import HTTPConnection
+        from unittest import mock
+        from drlink_mcp_runtime import open_native_listener_accept, open_native_framed_stream
+        if open_native_listener_accept() is None or open_native_framed_stream() is None:
+            self.skipTest("new native access transport unavailable")
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+        mode_plane=ControlPlane(str(self.root))
+        try:
+            v24.ensure_policy_mode(mode_plane,"remote","whitelist",oneshot=True)
+        finally:
+            mode_plane.close()
+        self.cache.reload(force=True)
+        cls=type("NativeAccessFixture",(self.plugin.AccessServer,),
+                 {"max_concurrent":4,"request_timeout":.25})
+        server=cls(("127.0.0.1",0),self.plugin.make_handler(self.cache,"/access-auth"))
+        self.assertIsNotNone(server.native_accept)
+        self.assertIsNotNone(server.native_framed_stream)
+        self.assertEqual(server._ingress_pool.capacity,4)
+        thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01},daemon=True)
+        thread.start()
+        port=server.server_address[1]
+        proxy=self.RP.expected_proxy_name("alpha-host",self.mid,"ssh")
+        def callback(ip, body=None, headers=None):
+            payload=json.dumps({"op":"NewUserConn","content":{"proxy_name":proxy,
+                       "remote_addr":ip+":12345"}}).encode() if body is None else body
+            c=HTTPConnection("127.0.0.1",port,timeout=3)
+            try:
+                c.request("POST","/access-auth?op=NewUserConn",payload,headers or {})
+                reply=c.getresponse()
+                return reply.status,json.loads(reply.read())
+            finally:
+                c.close()
+        try:
+            # Real listener and canonical SQLite authority, not a mock verdict.
+            with mock.patch.object(socket.socket,"accept",side_effect=AssertionError("Python accept forbidden")), \
+                    mock.patch.object(server.native_framed_stream,"read",wraps=server.native_framed_stream.read) as read, \
+                    mock.patch.object(server.native_framed_stream,"write",wraps=server.native_framed_stream.write) as write:
+                self.assertEqual(callback("198.51.100.9"),(200,{"reject":False,"unchange":True}))
+                self.assertTrue(callback("203.0.113.9")[1]["reject"])
+                self.assertEqual(read.call_count,2)
+                self.assertEqual(write.call_count,2)
+                self.assertTrue(callback("198.51.100.9",b"{bad")[1]["reject"])
+                # A complete valid JSON prefix with a longer declared length
+                # must fail closed, never be evaluated as an allowed callback.
+                valid=json.dumps({"op":"NewUserConn","content":{"proxy_name":proxy,
+                            "remote_addr":"198.51.100.9:12345"}}).encode()
+                self.assertTrue(callback("198.51.100.9",valid,
+                                          {"Content-Length":str(len(valid)+1)})[1]["reject"])
+                self.assertTrue(callback("198.51.100.9",valid,
+                                          {"Transfer-Encoding":"chunked","Content-Length":str(len(valid))})[1]["reject"])
+                # New committed policy must be observed on the next request.
+                update=ControlPlane(str(self.root))
+                try:
+                    update.set_rule_enabled("remote","allow-office",False,confirm=True)
+                finally:
+                    update.close()
+                self.assertTrue(callback("198.51.100.9")[1]["reject"])
+                # Each real authorization, including the changed-policy
+                # denial, retains its existing audit correlation. Malformed
+                # framing never reaches authorization.
+                log_path=self.plugin.ACL.conn_log_path(self.cache.cfg)
+                self.assertTrue(log_path.is_relative_to(self.root))
+                events=[json.loads(line) for line in log_path.read_text().splitlines()]
+                self.assertEqual([e["decision"] for e in events],
+                    [self.RP.DECISION_ALLOW,self.RP.DECISION_DENY,self.RP.DECISION_DENY])
+                self.assertEqual([e["proxy_name"] for e in events],[proxy]*3)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
     def test_newuserconn_integrity_scan_count(self):
         """Quantify the current full integrity-scan cost per NewUserConn request."""
         import io
