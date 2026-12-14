@@ -6536,14 +6536,8 @@ class ControlPlane:
             return False
         if str(row["status"] or "").lower() in ("retired", "removed", "deleted"):
             return False
-        seen = _parse_ai_job_ts(row["last_seen"])
-        now_dt = datetime.now(timezone.utc)
-        if seen is not None:
-            if seen.tzinfo is None:
-                seen = seen.replace(tzinfo=timezone.utc)
-            age = (now_dt - seen).total_seconds()
-            if 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS:
-                return True
+        if self._liveness_refresh_not_due(row["last_seen"]):
+            return True
         now = utc_now_iso()
         self.conn.execute(
             "UPDATE clients SET last_seen = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -6551,6 +6545,47 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
         return True
+
+    @staticmethod
+    def _liveness_refresh_not_due(last_seen) -> bool:
+        seen = _parse_ai_job_ts(last_seen)
+        if seen is None:
+            return False
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+        return 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS
+
+    def _claim_snapshot_is_idle(self, client_id: str, limit: int) -> bool:
+        """Prove no claim-side mutation is needed using one fresh SQL snapshot.
+
+        Only request-local allocator planes qualify. All nonempty, uncertain,
+        stale or caller-owned paths retain the complete transactional claim.
+        A later enqueue is handled by the existing register-before-look hold
+        protocol, or by the next ordinary claim. Never claim a job here.
+        """
+        if (self._request_spool_maintenance is None or self._injected_conn
+                or self._read_only or self._batch_mode or self.conn.in_transaction
+                or getattr(self._tls, "conn", None) is not None
+                or self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()
+                or type(limit) is not int or self._db_ident is None
+                or self._db_file_ident() != self._db_ident):
+            return False
+        now = utc_now_iso()
+        with contextlib.closing(self.conn.execute(
+            "SELECT c.trust_status,c.status,c.last_seen,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='queued') AS queued,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='running' "
+            "AND j.deadline_at IS NOT NULL AND j.deadline_at<=?) AS stale_running "
+            "FROM clients c WHERE c.id=?", (now, client_id))) as cursor:
+            row = cursor.fetchone()
+        if self._db_file_ident() != self._db_ident:
+            raise ControlPlaneError("Control DB changed during request")
+        return bool(row is not None
+                    and str(row["trust_status"] or "") == "trusted"
+                    and str(row["status"] or "").lower() not in ("retired", "removed", "deleted")
+                    and not row["queued"] and not row["stale_running"]
+                    and self._liveness_refresh_not_due(row["last_seen"]))
 
     def record_ai_executor_platform(self, client_id: str, platform: str) -> None:
         """Signed Agent claim metadata is a path dialect, never a permission grant."""
@@ -6569,6 +6604,8 @@ class ControlPlane:
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
+        if self._claim_snapshot_is_idle(client_id, limit):
+            return []
         with self.batch():
             return self._claim_ai_jobs_in_batch(client_id, limit)
 

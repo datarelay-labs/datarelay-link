@@ -363,5 +363,83 @@ class ManagedHostLivenessTests(unittest.TestCase):
         self.assertTrue(self.plane.client_effectively_connected(self._client(OTHER)))
 
 
+class RequestIdleClaimTests(unittest.TestCase):
+    def setUp(self):
+        from drlink_control_plane import RequestSpoolMaintenance
+        tmp = tempfile.TemporaryDirectory(prefix="drlink-idle-claim-")
+        self.addCleanup(tmp.cleanup)
+        self.seed = ControlPlane(tmp.name)
+        self.addCleanup(self.seed.close)
+        self.seed.upsert_client(MACHINE, label=HOST, hostname=HOST, connected=True)
+        self.request = ControlPlane(tmp.name, spool_maintenance=RequestSpoolMaintenance())
+        self.addCleanup(self.request.close)
+        self.request.claim_ai_jobs(MACHINE)
+        self.request.conn.execute("PRAGMA busy_timeout=50")
+
+    def enqueue(self, capability="read_file"):
+        return self.seed.enqueue_ai_job(principal_id=None, endpoint_object_id=None,
+            client_id=MACHINE, capability=capability, arguments={"path":"/fixture"},
+            patterns=["/fixture"], timeout=30)
+
+    def test_fresh_empty_claim_does_not_admit_writer(self):
+        trace = []
+        self.request.conn.set_trace_callback(trace.append)
+        self.seed.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
+            self.assertTrue(self.seed.conn.in_transaction)
+            self.assertFalse(self.request.conn.in_transaction)
+            self.assertNotIn("BEGIN IMMEDIATE", trace)
+        finally:
+            self.seed.conn.execute("ROLLBACK")
+
+    def test_queued_and_stale_running_are_not_treated_as_idle(self):
+        job_id = self.enqueue()
+        jobs = self.request.claim_ai_jobs(MACHINE)
+        self.assertEqual([j["id"] for j in jobs], [job_id])
+        self.seed.conn.execute("UPDATE ai_jobs SET deadline_at=? WHERE id=?", (STALE_SEEN,job_id))
+        self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
+        self.assertEqual(self.seed.get_ai_job(job_id)["status"], "expired")
+
+    def test_stale_liveness_is_refreshed_and_revocation_denied(self):
+        self.seed.conn.execute("UPDATE clients SET last_seen=? WHERE id=?", (STALE_SEEN,MACHINE))
+        self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
+        self.assertNotEqual(self.seed.get_client(MACHINE)["last_seen"], STALE_SEEN)
+        self.seed.conn.execute("UPDATE clients SET trust_status='revoked' WHERE id=?", (MACHINE,))
+        with self.assertRaisesRegex(ControlPlaneError,"not trusted"):
+            self.request.claim_ai_jobs(MACHINE)
+
+    def test_expired_mutating_running_job_requires_recovery(self):
+        job_id = self.enqueue("write_file")
+        self.assertEqual([j["id"] for j in self.request.claim_ai_jobs(MACHINE)], [job_id])
+        self.seed.conn.execute("UPDATE ai_jobs SET deadline_at=? WHERE id=?", (STALE_SEEN,job_id))
+        self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
+        self.assertEqual(self.seed.get_ai_job(job_id)["status"], "recovery_required")
+
+    def test_identity_change_during_snapshot_fails_closed(self):
+        ident = self.request._db_ident
+        with mock.patch.object(self.request, "_db_file_ident",
+                               side_effect=[ident, (ident[0], ident[1]+1)]):
+            with self.assertRaisesRegex(ControlPlaneError,"Control DB changed"):
+                self.request._claim_snapshot_is_idle(MACHINE,4)
+        self.assertFalse(self.request.conn.in_transaction)
+
+    def test_work_committed_after_idle_snapshot_is_seen_on_next_claim(self):
+        self.assertTrue(self.request._claim_snapshot_is_idle(MACHINE,4))
+        job_id = self.enqueue()
+        self.assertEqual([j["id"] for j in self.request.claim_ai_jobs(MACHINE)], [job_id])
+
+    def test_caller_transaction_retains_writer_path(self):
+        self.request.conn.execute("BEGIN IMMEDIATE")
+        try:
+            with mock.patch.object(self.request, "_claim_ai_jobs_in_batch",
+                                   wraps=self.request._claim_ai_jobs_in_batch) as claim:
+                self.assertEqual(self.request.claim_ai_jobs(MACHINE), [])
+                claim.assert_called_once_with(MACHINE,4)
+            self.assertTrue(self.request.conn.in_transaction)
+        finally:
+            self.request.conn.execute("ROLLBACK")
+
+
 if __name__ == "__main__":
     unittest.main()
