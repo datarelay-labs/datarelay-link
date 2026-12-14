@@ -639,6 +639,32 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             competing.close()
 
+    def test_stale_recovery_cannot_overwrite_concurrent_consumption(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        competing = ControlPlane(self.server_tmp)
+        expected = {"stdout": "concurrently consumed", "content_b64": "c2VjcmV0"}
+        try:
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, expected,
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+            self.assertIsNotNone(self.plane.get_ai_job(job_id)["output_stage_name"])
+
+            def consume_before_recovery_read(path):
+                self.assertEqual(competing.consume_ai_job_result(job_id), expected)
+                raise FileNotFoundError(str(path))
+
+            with mock.patch.object(self.plane, "_read_ai_job_spool_file",
+                                   side_effect=consume_before_recovery_read):
+                receipt = self.plane.recover_ai_job_result_spools(job_id=job_id)
+            self.assertEqual(receipt["output_lost"], 0)
+            row = self.plane.get_ai_job(job_id)
+            self.assertEqual(row["output_state"], "consumed")
+            self.assertIsNone(row["output_stage_name"])
+        finally:
+            competing.close()
+
     def test_corrupt_final_spool_is_removed_by_bounded_sweeper(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]

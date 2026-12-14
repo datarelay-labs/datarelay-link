@@ -6901,10 +6901,12 @@ class ControlPlane:
                     marked = self.conn.execute(
                         "UPDATE ai_jobs SET output_state='output_lost',"
                         "output_cleanup_pending=?,output_stage_name=? "
-                        "WHERE id=? AND status='done' AND output_size=? AND output_sha256=?",
+                        "WHERE id=? AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
                         (1 if has_final or stage is not None else 0,
                          stage_name if stage is not None else None,
-                         row["id"], row["output_size"], row["output_sha256"]),
+                         row["id"], row["output_stage_name"],
+                         row["output_size"], row["output_sha256"]),
                     )
                 if marked.rowcount == 1:
                     lost += 1
