@@ -82,6 +82,38 @@ class AllocatorStageProfile:
 
         owner.registry_lock = measured
 
+    def wrap_writer_scope(self, owner, attr, label, connection):
+        """Measure outer writer admission and hold, not nested savepoints."""
+        original = getattr(owner, attr)
+
+        @wraps(original)
+        @contextmanager
+        def measured(instance, *args, **kwargs):
+            conn = connection(instance)
+            outer = conn is not None and not conn.in_transaction
+            if not outer or not kwargs.get("transactional", True):
+                with original(instance, *args, **kwargs) as value:
+                    yield value
+                return
+            started = time.perf_counter_ns()
+            acquired = False
+            held = None
+            failed = True
+            try:
+                with original(instance, *args, **kwargs) as value:
+                    acquired = True
+                    self.record(label + "_wait", started, False)
+                    held = time.perf_counter_ns()
+                    yield value
+                failed = False
+            finally:
+                if not acquired:
+                    self.record(label + "_wait", started, True)
+                else:
+                    self.record(label + "_hold", held, failed)
+
+        setattr(owner, attr, measured)
+
     def install(self, module):
         from drlink_control_plane import ControlPlane, RequestSpoolMaintenance
         import drlink_control_plane as control
@@ -97,6 +129,10 @@ class AllocatorStageProfile:
         self.wrap(module.MGMT_SYNC, "resume_deferred_ai_claim", "deferred_resume")
         self.wrap(control, "open_control_db", "db_open_initialize")
         self.wrap(db, "integrity_check", "db_integrity_check")
+        self.wrap_writer_scope(db.ConnectionWriter, "batch", "schema_writer", lambda w: w.conn)
+        self.wrap_writer_scope(ControlPlane, "batch", "plane_writer", lambda p: p.conn)
+        self.wrap(db, "_apply_pragmas", "db_pragmas")
+        self.wrap(db, "initialize", "db_initialize")
         self.wrap(RequestSpoolMaintenance, "maintain", "spool_schedule")
         self.wrap(ControlPlane, "recover_ai_job_result_spools", "spool_recovery")
         self.wrap(ControlPlane, "sweep_ai_job_result_spools", "spool_sweep")
