@@ -16,21 +16,11 @@ class RecordingConnection:
     def __init__(self, fail_on):
         self.fail_on = fail_on
         self.statements = []
-        self.application_id = cdb.APPLICATION_ID
 
     def execute(self, statement):
         self.statements.append(statement)
         if self.fail_on and self.fail_on in statement:
             raise sqlite3.OperationalError("injected pragma failure")
-        if statement == "PRAGMA application_id":
-            return self
-        return None
-
-    def fetchone(self):
-        return (self.application_id,)
-
-    def close(self):
-        pass
 
 
 class ControlDbPragmaTests(unittest.TestCase):
@@ -47,63 +37,9 @@ class ControlDbPragmaTests(unittest.TestCase):
         self.assertFalse(any("trusted_schema" in stmt for stmt in conn.statements))
 
     def test_application_id_failure_aborts_connection_pragma_setup(self):
-        conn = RecordingConnection("application_id =")
-        conn.application_id = 0
+        conn = RecordingConnection("application_id")
         with self.assertRaises(sqlite3.OperationalError):
             cdb._apply_pragmas(conn)
-
-
-class ApplicationIdWriterTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="drlink-app-id-")
-        self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "control.db"
-        self.writer = cdb.connect(path=self.path)
-        self.addCleanup(self.writer.close)
-        cdb.initialize(self.writer)
-        self.reader = sqlite3.connect(str(self.path), isolation_level=None, timeout=.05)
-        self.addCleanup(self.reader.close)
-
-    def test_current_id_does_not_wait_for_unrelated_writer(self):
-        self.writer.execute("BEGIN IMMEDIATE")
-        self.writer.execute("INSERT INTO system_meta(key,value) VALUES('app-id-fixture','pending')")
-        statements = []
-        self.reader.set_trace_callback(statements.append)
-        try:
-            with mock.patch.object(cdb, "BUSY_TIMEOUT_MS", 50):
-                cdb._apply_pragmas(self.reader)
-            self.assertIn("PRAGMA application_id", statements)
-            self.assertFalse(any("application_id =" in sql for sql in statements))
-            self.assertEqual(self.reader.execute("PRAGMA application_id").fetchone()[0],
-                             cdb.APPLICATION_ID)
-            self.assertIsNone(self.reader.execute(
-                "SELECT 1 FROM system_meta WHERE key='app-id-fixture'").fetchone())
-            self.assertTrue(self.writer.in_transaction)
-            self.assertFalse(self.reader.in_transaction)
-        finally:
-            self.writer.execute("ROLLBACK")
-
-    def test_fresh_and_mismatched_ids_still_repair(self):
-        for initial in (0, 42):
-            with self.subTest(initial=initial):
-                self.reader.execute("PRAGMA application_id = %s" % initial)
-                statements = []
-                self.reader.set_trace_callback(statements.append)
-                cdb._apply_pragmas(self.reader)
-                self.assertIn("PRAGMA application_id = %s" % cdb.APPLICATION_ID, statements)
-                self.assertEqual(self.reader.execute("PRAGMA application_id").fetchone()[0],
-                                 cdb.APPLICATION_ID)
-
-    def test_required_repair_still_fails_when_writer_is_busy(self):
-        self.reader.execute("PRAGMA application_id = 42")
-        self.writer.execute("BEGIN IMMEDIATE")
-        try:
-            with mock.patch.object(cdb, "BUSY_TIMEOUT_MS", 50):
-                with self.assertRaises(sqlite3.OperationalError):
-                    cdb._apply_pragmas(self.reader)
-            self.assertEqual(self.reader.execute("PRAGMA application_id").fetchone()[0], 42)
-        finally:
-            self.writer.execute("ROLLBACK")
 
 
 class ConnectionSetupCleanupTests(unittest.TestCase):

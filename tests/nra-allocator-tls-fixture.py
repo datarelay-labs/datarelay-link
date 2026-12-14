@@ -872,19 +872,12 @@ def main(root, record):
     deadline_policy = os.environ.get("DRLINK_NRA_DEADLINE_POLICY","native")
     if deadline_policy not in ("native","deadline-model","notify-fair"):
         raise RuntimeError("invalid fixture deadline policy")
-    application_id = os.environ.get("DRLINK_NRA_APPLICATION_ID", "conditional")
-    if application_id not in ("conditional", "legacy"):
-        raise RuntimeError("invalid fixture application ID experiment")
-    if application_id == "legacy" or deadline_policy != "native" or idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
+    if deadline_policy != "native" or idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
                 or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
             raise RuntimeError("scheduling experiment requires the isolated nonroot fixture")
-    if application_id == "legacy":
-        # Reproduce the historical unconditional header write, fixture only.
-        control_db._ensure_application_id = lambda conn: conn.execute(
-            "PRAGMA application_id = %s" % control_db.APPLICATION_ID)
     full_pool = FullyValidatedConnectionPool() if full_reuse == "1" else None
     if full_pool is not None:
         install_full_connection_experiment(module, full_pool)
