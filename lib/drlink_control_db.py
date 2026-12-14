@@ -788,17 +788,11 @@ def _apply_trusted_schema_off(conn: sqlite3.Connection) -> None:
 
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
-    # These two PRAGMAs affect the database file, not only this connection.
-    # Reassigning an unchanged application_id acquires a writer and updates
-    # the database header. Verify the current values on every open; mutate
-    # only when necessary. Per-connection durability settings remain mandatory.
-    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-        conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = FULL")
     conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
     _apply_trusted_schema_off(conn)
-    if int(conn.execute("PRAGMA application_id").fetchone()[0]) != APPLICATION_ID:
-        conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
+    conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
 
 
 def current_schema_version(conn: sqlite3.Connection) -> int:
