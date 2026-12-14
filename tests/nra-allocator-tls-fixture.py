@@ -872,18 +872,12 @@ def main(root, record):
     deadline_policy = os.environ.get("DRLINK_NRA_DEADLINE_POLICY","native")
     if deadline_policy not in ("native","deadline-model","notify-fair"):
         raise RuntimeError("invalid fixture deadline policy")
-    first_look = os.environ.get("DRLINK_NRA_FIRST_LOOK", "reuse")
-    if first_look not in ("reuse", "legacy"):
-        raise RuntimeError("invalid fixture first-look experiment")
-    if first_look == "legacy" or deadline_policy != "native" or idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
+    if deadline_policy != "native" or idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
                 or os.environ.get("DRLINK_TEST_ROOT") != str(root)):
             raise RuntimeError("scheduling experiment requires the isolated nonroot fixture")
-    if first_look == "legacy":
-        # Historical immediate full-plane continuation; fixture only.
-        module.DeferredAllocatorClaim._post_registration_idle = lambda task, plane: False
     full_pool = FullyValidatedConnectionPool() if full_reuse == "1" else None
     if full_pool is not None:
         install_full_connection_experiment(module, full_pool)
