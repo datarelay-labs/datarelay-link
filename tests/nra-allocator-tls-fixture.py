@@ -213,10 +213,11 @@ def main(root, record):
     schedule = os.environ.get("DRLINK_NRA_ADMISSION_SCHEDULE", "flock")
     if schedule not in ("flock", "fifo"):
         raise RuntimeError("invalid fixture scheduling experiment")
-    init_limit = int(os.environ.get("DRLINK_NRA_INIT_LIMIT", "2"))
-    if init_limit not in (1, 2, 4):
+    init_value = os.environ.get("DRLINK_NRA_INIT_LIMIT")
+    init_limit = int(init_value) if init_value is not None else None
+    if init_limit not in (None, 1, 2, 4):
         raise RuntimeError("invalid fixture init limit")
-    if schedule == "fifo" or init_limit != 2:
+    if schedule == "fifo" or init_limit is not None:
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -234,7 +235,7 @@ def main(root, record):
     config.write_text(json.dumps(cfg))
     config.chmod(0o600)
     allocator = module.Allocator(str(config))
-    if init_limit != 2:
+    if init_limit is not None:
         allocator._ai_init_gate = threading.BoundedSemaphore(init_limit)
     state = module.empty_registry()
     for machine, pub, mac, name in json.loads(record.read_text()):

@@ -392,7 +392,7 @@ def mixed_connect(ready, material, denied=False):
         return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=2):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -401,8 +401,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
     for path in (binary, library):
         if not path.is_file() or path.is_symlink():
             raise RuntimeError("missing regular canonical native asset")
-    if (admission_schedule not in ("flock", "fifo") or init_limit not in (1, 2, 4)
-            or ((admission_schedule != "flock" or init_limit != 2)
+    if (admission_schedule not in ("flock", "fifo") or init_limit not in (None, 1, 2, 4)
+            or ((admission_schedule != "flock" or init_limit is not None)
                 and (operation != "managed_read_file" or management_path != "allocator_tls"))):
         raise RuntimeError("fixture scheduling requires signed Allocator TLS")
     report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -489,7 +489,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                    DRLINK_MCP_RUNTIME="rust", DRLINK_MCP_NATIVE_LIBRARY=str(library),
                    PYTHONDONTWRITEBYTECODE="1")
         env["DRLINK_NRA_ADMISSION_SCHEDULE"] = admission_schedule
-        env["DRLINK_NRA_INIT_LIMIT"] = str(init_limit)
+        if init_limit is not None:
+            env["DRLINK_NRA_INIT_LIMIT"] = str(init_limit)
         if profile:
             if managed and management_path == "allocator_tls":
                 env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
@@ -820,7 +821,7 @@ if __name__ == "__main__":
                         help="historical urllib opener construction for comparison only")
     parser.add_argument("--mixed-origin-ip",help="existing globally scoped IPv4 with a local kernel route; native Egress mixed wave")
     parser.add_argument("--admission-schedule",choices=("flock","fifo"),default="flock",help="fixture-only FIFO scheduling experiment; registry lock retained")
-    parser.add_argument("--init-limit",type=int,choices=(1,2,4),default=2,help="fixture-only request initialization concurrency; full checks retained")
+    parser.add_argument("--init-limit",type=int,choices=(1,2,4),default=None,help="fixture-only override of product initialization concurrency; full checks retained")
     args = parser.parse_args()
     if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
             or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
