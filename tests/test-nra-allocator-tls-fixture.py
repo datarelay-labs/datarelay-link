@@ -146,7 +146,7 @@ class IdleProbeReaderTests(unittest.TestCase):
         self.addCleanup(self.plane.close)
         self.machine = "a" * 32
         self.plane.upsert_client(self.machine, label="probe-host")
-        self.reader = self.fixture.IdleProbeReader()
+        self.reader = self.fixture.control_db.IdleClaimProbeReader()
         self.addCleanup(self.reader.close)
         self.path = self.plane.db_file
         self.ident = self.plane._db_ident
@@ -195,7 +195,7 @@ class IdleProbeReaderTests(unittest.TestCase):
         # No retained read transaction; close the fixture reader before
         # moving the database to avoid carrying old WAL state into a restore.
         self.reader.close()
-        self.reader = self.fixture.IdleProbeReader()
+        self.reader = self.fixture.control_db.IdleClaimProbeReader()
         self.addCleanup(self.reader.close)
         copy = self.path.with_name("replacement.db")
         with contextlib.closing(sqlite3.connect(str(copy))) as target:
@@ -205,6 +205,42 @@ class IdleProbeReaderTests(unittest.TestCase):
         self.assertFalse(self.probe())
         st = self.path.stat()
         self.assertTrue(self.probe((st.st_dev, st.st_ino)))
+
+    def test_idle_retirement_and_live_inode_replacement(self):
+        import sqlite3
+        # Use a standalone disposable rollback-journal DB to exercise a
+        # retained descriptor across replacement without old WAL companions.
+        db = self.fixture.control_db
+        path = Path(self.tmp.name) / "probe-only.db"
+        replacement = path.with_name("probe-only-new.db")
+        for target in (path, replacement):
+            with contextlib.closing(sqlite3.connect(str(target))) as conn:
+                conn.executescript(
+                    "CREATE TABLE schema_migrations(version INTEGER);"
+                    "INSERT INTO schema_migrations VALUES(%d);" % db.SCHEMA_VERSION
+                    + "CREATE TABLE ai_jobs(status TEXT, client_id TEXT);")
+        def identity(target):
+            st = target.stat()
+            return st.st_dev, st.st_ino
+        def probe(ident):
+            return self.reader.probe(path, path, ident, self.machine, lambda: False)
+        old_identity = identity(path)
+        self.assertTrue(probe(old_identity))
+        old = self.reader.entry[2]
+        os.replace(replacement, path)
+        self.assertNotEqual(old_identity, identity(path))
+        self.reader.retire_idle()
+        self.assertIsNone(self.reader.entry)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            old.execute("SELECT 1")
+        self.assertFalse(probe(old_identity))
+        self.assertTrue(probe(identity(path)))
+        new = self.reader.entry[2]
+        self.reader._last_used -= self.reader.IDLE_SECONDS + 1
+        self.reader.retire_idle()
+        self.assertIsNone(self.reader.entry)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            new.execute("SELECT 1")
 
     def test_contention_falls_back_without_cross_thread_use(self):
         from unittest import mock

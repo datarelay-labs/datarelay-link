@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import json
 import itertools
+import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -880,6 +883,100 @@ def connect_read_only(
             "(current schema %s)." % (found, SCHEMA_VERSION)
         )
     return conn
+
+
+class IdleClaimProbeReader:
+    """Server-owned exclusive idle hint reader; no cached authorization or result.
+
+    A contended reader uses the original fresh-connection path. No cursor
+    or transaction survives the probe. Only a mode=ro query-only connection
+    can be retained, and replacement or validation failure discards it.
+    """
+    IDLE_SECONDS = 2.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+        self.closed = False
+        self._last_used = 0.0
+
+    def _discard(self):
+        entry, self.entry = self.entry, None
+        if entry is not None:
+            try:
+                entry[2].close()
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning(
+                    'idle claim reader close failed (%s)', type(exc).__name__)
+
+    @staticmethod
+    def _identity(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino
+
+    @staticmethod
+    def _scalar(conn, sql, args=()):
+        with closing(conn.execute(sql, args)) as cursor:
+            return cursor.fetchone()
+
+    def probe(self, path, expected_path, identity, machine_id, fallback):
+        if not self.lock.acquire(blocking=False):
+            return fallback()
+        try:
+            if self.closed:
+                return False
+            if (self.entry is not None and
+                    (self.entry[:2] != (path, identity)
+                     or self._identity(self.entry[0]) != self.entry[1])):
+                self._discard()
+            if (path != expected_path or identity is None
+                    or self._identity(path) != identity):
+                return False
+            if self.entry is None:
+                conn = connect_read_only(path=path)
+                self.entry = (path, identity, conn)
+            conn = self.entry[2]
+            cookie = self._scalar(conn, "PRAGMA schema_version")
+            if (conn.in_transaction or cookie is None
+                    or self._scalar(conn, "PRAGMA query_only")[0] != 1
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            row = self._scalar(conn,
+                "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                (machine_id,))
+            if (conn.in_transaction or self._identity(path) != identity
+                    or self._scalar(conn, "PRAGMA schema_version") != cookie
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            self._last_used = time.monotonic()
+            return row is None
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            self._discard()
+            return False
+        finally:
+            self.lock.release()
+
+    def retire_idle(self):
+        """Called by the server loop; never wait behind a probe."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.entry is not None:
+                if time.monotonic() - self._last_used >= self.IDLE_SECONDS:
+                    self._discard()
+                elif self._identity(self.entry[0]) != self.entry[1]:
+                    self._discard()
+        except OSError:
+            self._discard()
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._discard()
 
 
 AI_AUTH_SQL = r"""

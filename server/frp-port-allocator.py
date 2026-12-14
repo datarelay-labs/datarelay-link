@@ -4774,6 +4774,14 @@ class DeferredAllocatorClaim:
                 raise
 
     def _idle_probe(self):
+        reader = getattr(self.handler.server, "idle_probe_reader", None)
+        if reader is not None:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            return reader.probe(path, self.db_file, self.db_identity,
+                                self.auth.machine_id, self._idle_probe_fresh)
+        return self._idle_probe_fresh()
+
+    def _idle_probe_fresh(self):
         # This read-only hint cannot authorize, claim or return a response.
         # Do not open a write/migration connection on every idle timer tick.
         # First look, expiry, changed DB, errors, and any queued row go through
@@ -4787,9 +4795,12 @@ class DeferredAllocatorClaim:
             if path != self.db_file or (st.st_dev, st.st_ino) != self.db_identity:
                 return False
             with closing(connect_read_only(path=path)) as conn:
-                return conn.execute(
-                    "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
-                    (self.auth.machine_id,)).fetchone() is None
+                with closing(conn.execute(
+                        "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                        (self.auth.machine_id,))) as cursor:
+                    idle = cursor.fetchone() is None
+                st = path.stat()
+                return idle and (st.st_dev, st.st_ino) == self.db_identity
         except (OSError, sqlite3.Error, ControlPlaneError):
             return False
 
@@ -5711,6 +5722,19 @@ def make_allocator_server(allocator, host, port, context):
         daemon_threads = True
         reject_callback = staticmethod(_reject)
         ssl_context = context
+        idle_probe_reader = None
+
+        def service_actions(self):
+            if self.idle_probe_reader is not None:
+                self.idle_probe_reader.retire_idle()
+            super().service_actions()
+
+        def server_close(self):
+            try:
+                super().server_close()
+            finally:
+                if self.idle_probe_reader is not None:
+                    self.idle_probe_reader.close()
 
         def prepare_request(self, request, client_address):
             """Wrap + handshake in the worker so accept() stays non-blocking."""
@@ -5738,7 +5762,11 @@ def make_allocator_server(allocator, host, port, context):
     # Plain listen → accept raw → worker does bounded TLS handshake.
     # Wrapping the listening socket would run handshake inside accept() and
     # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
-    return AllocatorServer((host, port), handler)
+    server = AllocatorServer((host, port), handler)
+    if RP is not None and MGMT_SYNC is not None:
+        from drlink_control_db import IdleClaimProbeReader
+        server.idle_probe_reader = IdleClaimProbeReader()
+    return server
 
 
 def main():

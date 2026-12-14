@@ -392,7 +392,7 @@ def mixed_connect(ready, material, denied=False):
         return {"ack":bytes(receipt)==ack,"latency_ms":(time.monotonic()-start)*1000}
 
 
-def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=False):
+def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profile=False, endpoint_samples=False, legacy_http_driver=False, management_path="allocator_tls", mixed_origin_ip=None, admission_schedule="flock", init_limit=None, resume_workers=None, idle_probe_reuse=None):
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64" or os.geteuid() == 0:
         raise RuntimeError("requires nonroot x86_64 native Linux")
     native = ROOT / "lib/native" / TARGET
@@ -403,7 +403,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             raise RuntimeError("missing regular canonical native asset")
     if (admission_schedule not in ("flock", "fifo") or init_limit not in (None, 1, 2, 4)
             or resume_workers not in (None, 4, 8)
-            or ((admission_schedule != "flock" or init_limit is not None or resume_workers is not None or idle_probe_reuse)
+            or ((admission_schedule != "flock" or init_limit is not None or resume_workers is not None or idle_probe_reuse is not None)
                 and (operation != "managed_read_file" or management_path != "allocator_tls"))):
         raise RuntimeError("fixture scheduling requires signed Allocator TLS")
     report.update({"admission_schedule":admission_schedule,"init_limit":init_limit,"resume_workers":resume_workers,"idle_probe_reuse":idle_probe_reuse,"head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -494,8 +494,8 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             env["DRLINK_NRA_INIT_LIMIT"] = str(init_limit)
         if resume_workers is not None:
             env["DRLINK_NRA_RESUME_WORKERS"] = str(resume_workers)
-        if idle_probe_reuse:
-            env["DRLINK_NRA_IDLE_PROBE_REUSE"] = "1"
+        if idle_probe_reuse is not None:
+            env["DRLINK_NRA_IDLE_PROBE_REUSE"] = "1" if idle_probe_reuse else "0"
         if profile:
             if managed and management_path == "allocator_tls":
                 env["DRLINK_NRA_ALLOCATOR_PROFILE"] = "1"
@@ -828,7 +828,9 @@ if __name__ == "__main__":
     parser.add_argument("--admission-schedule",choices=("flock","fifo"),default="flock",help="fixture-only FIFO scheduling experiment; registry lock retained")
     parser.add_argument("--init-limit",type=int,choices=(1,2,4),default=None,help="fixture-only override of product initialization concurrency; full checks retained")
     parser.add_argument("--resume-workers",type=int,choices=(4,8),default=None,help="fixture-only bounded continuation worker experiment")
-    parser.add_argument("--idle-probe-reuse",action="store_true",help="fixture-only exclusive read-only idle probe experiment")
+    idle_group = parser.add_mutually_exclusive_group()
+    idle_group.add_argument("--idle-probe-reuse",dest="idle_probe_reuse",action="store_true",default=None,help="explicit fixture check of product reader")
+    idle_group.add_argument("--idle-probe-fresh",dest="idle_probe_reuse",action="store_false",help="fixture-only historical fresh-connection comparison")
     args = parser.parse_args()
     if args.mixed_origin_ip and (args.operation!="managed_read_file" or args.agents!=100
             or args.management_path!="allocator_tls" or args.claim_hold_ms!=25000
