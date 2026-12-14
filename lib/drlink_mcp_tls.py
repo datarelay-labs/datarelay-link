@@ -481,17 +481,10 @@ def _pem_first_cert(blob: bytes | str) -> bytes:
     return (text[start : stop + len(end)] + "\n").encode("utf-8")
 
 
-def validate_cert_key_pair(
-    cert_pem: bytes | str,
-    key_pem: bytes | str,
-    *,
-    hostname: str,
-    allow_expired: bool = False,
-    require_chain: bool = False,
-    chain_pem: bytes | str | None = None,
+def _validate_key_material(
+    cert_pem: bytes | str, key_pem: bytes | str, *, allow_expired: bool = False
 ) -> dict:
     x509, hashes, serialization, ec, rsa, NameOID = _load_cryptography()
-    host = canonicalize_hostname(hostname)
     if isinstance(cert_pem, str):
         cert_pem_b = cert_pem.encode("utf-8")
     else:
@@ -530,6 +523,25 @@ def validate_cert_key_pair(
     if meta["not_yet_valid"]:
         raise McpTlsError("certificate is not yet valid", failure_class="CERT_NOT_YET_VALID")
 
+    return meta
+
+
+def validate_cert_key_pair(
+    cert_pem: bytes | str,
+    key_pem: bytes | str,
+    *,
+    hostname: str,
+    allow_expired: bool = False,
+    require_chain: bool = False,
+    chain_pem: bytes | str | None = None,
+) -> dict:
+    # MCP remains exact-name only. Remote Service SAN/wildcard matching is
+    # deliberately not an option on this management trust boundary.
+    host = canonicalize_hostname(hostname)
+    cert_pem_b = cert_pem.encode("utf-8") if isinstance(cert_pem, str) else cert_pem
+    meta = _validate_key_material(cert_pem, key_pem, allow_expired=allow_expired)
+    x509, *_rest = _load_cryptography()
+
     names = set(n.lower() for n in meta["sans"])
     if meta["subject_cn"]:
         names.add(meta["subject_cn"].lower())
@@ -564,6 +576,117 @@ def validate_cert_key_pair(
         raise McpTlsError("certificate chain is required", failure_class="INVALID_CHAIN")
 
     meta["fullchain_pem"] = fullchain
+    return meta
+
+
+def _remote_service_san_matches(host: str, name: str) -> bool:
+    """Exact DNS SAN or a complete leftmost label wildcard, never CN fallback."""
+    from frp_hostname import normalize_public_hostname
+    name = name.lower()
+    wildcard = name.startswith("*.")
+    try:
+        canonical = normalize_public_hostname(name[2:] if wildcard else name)
+    except (TypeError, ValueError):
+        return False
+    if not canonical or "*" in canonical:
+        return False
+    if wildcard:
+        return host.endswith("." + canonical) and host.count(".") == canonical.count(".") + 1
+    return host == canonical
+
+
+def _strict_remote_service_chain(blob: bytes | str) -> list[bytes]:
+    x509, *_rest = _load_cryptography()
+    raw = blob.encode("utf-8") if isinstance(blob, str) else blob
+    if not isinstance(raw, bytes) or not raw or len(raw) > 1024 * 1024:
+        raise McpTlsError("invalid Remote Service certificate material", failure_class="INVALID_CHAIN")
+    pattern = rb"-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+    certs = re.findall(pattern, raw)
+    if not certs or len(certs) > 16 or re.sub(pattern, b"", raw).strip():
+        raise McpTlsError("invalid Remote Service certificate PEM chain", failure_class="INVALID_CHAIN")
+    try:
+        for cert in certs:
+            x509.load_pem_x509_certificate(cert)
+    except Exception as exc:
+        raise McpTlsError("invalid Remote Service certificate PEM chain", failure_class="INVALID_CHAIN") from exc
+    return [cert + b"\n" for cert in certs]
+
+
+def validate_remote_service_certificate(
+    cert_pem: bytes | str,
+    key_pem: bytes | str,
+    *,
+    hostname: str,
+    chain_pem: bytes | str | None = None,
+) -> dict:
+    """Validate material for one exact Remote Service publication hostname.
+
+    The supplied last chain certificate is an explicit verification anchor
+    only for this offline material check. This does not establish browser trust,
+    activate a frontend, change MCP trust, or distribute private material.
+    """
+    from frp_hostname import normalize_public_hostname
+    try:
+        host = normalize_public_hostname(hostname)
+    except (ValueError, TypeError) as exc:
+        raise McpTlsError("invalid Remote Service hostname", failure_class="HOSTNAME_INVALID") from exc
+    if not host:
+        raise McpTlsError("Remote Service hostname required", failure_class="HOSTNAME_INVALID")
+    certs = _strict_remote_service_chain(cert_pem)
+    if chain_pem is not None:
+        supplied = _strict_remote_service_chain(chain_pem)
+        if fingerprint_pem(supplied[0]) == fingerprint_pem(certs[0]):
+            supplied = supplied[1:]
+        # Both fullchain and separate issuer chain may be provided. Deduplicate
+        # only identical material and retain its order.
+        known = {fingerprint_pem(c) for c in certs}
+        for cert in supplied:
+            fingerprint = fingerprint_pem(cert)
+            if fingerprint not in known:
+                certs.append(cert)
+                known.add(fingerprint)
+    if len(certs) > 16:
+        raise McpTlsError("Remote Service certificate chain too long", failure_class="INVALID_CHAIN")
+    if not isinstance(key_pem, (str, bytes)) or len(key_pem) > 1024 * 1024:
+        raise McpTlsError("invalid Remote Service private key", failure_class="INVALID_KEY")
+    meta = _validate_key_material(certs[0], key_pem)
+    if not any(_remote_service_san_matches(host, name) for name in meta["sans"]):
+        raise McpTlsError("certificate DNS SAN does not cover Remote Service hostname",
+                          failure_class="HOSTNAME_MISMATCH")
+    # Require an ordered chain, not an arbitrary set of certificates from which
+    # OpenSSL might select an unrelated valid path.
+    x509, *_rest = _load_cryptography()
+    parsed = [x509.load_pem_x509_certificate(c) for c in certs]
+    constraints = [ext.value for ext in parsed[0].extensions
+                   if isinstance(ext.value, x509.BasicConstraints)]
+    if any(value.ca for value in constraints):
+        raise McpTlsError("CA certificate cannot be a Remote Service leaf", failure_class="INVALID_CERT")
+    if len(certs) < 2 and parsed[0].issuer != parsed[0].subject:
+        raise McpTlsError("Remote Service issuer chain is required", failure_class="INVALID_CHAIN")
+    if any(child.issuer != parent.subject for child, parent in zip(parsed, parsed[1:])):
+        raise McpTlsError("Remote Service issuer chain is not ordered", failure_class="INVALID_CHAIN")
+    try:
+        with tempfile.TemporaryDirectory(prefix="drlink-cert-check-") as directory:
+            root = Path(directory)
+            leaf = root / "leaf.pem"
+            anchor = root / "anchor.pem"
+            leaf.write_bytes(certs[0])
+            anchor.write_bytes(certs[-1])
+            args = ["openssl", "verify", "-purpose", "sslserver", "-partial_chain",
+                    "-check_ss_sig", "-trusted", str(anchor)]
+            if len(certs) > 2:
+                intermediates = root / "intermediates.pem"
+                intermediates.write_bytes(b"".join(certs[1:-1]))
+                args += ["-untrusted", str(intermediates)]
+            result = subprocess.run(args + [str(leaf)], capture_output=True, timeout=10,
+                                    check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise McpTlsError("Remote Service chain verifier unavailable", failure_class="INVALID_CHAIN") from exc
+    if result.returncode:
+        raise McpTlsError("Remote Service certificate chain verification failed",
+                          failure_class="INVALID_CHAIN")
+    meta.update(purpose="remote-service", hostname=host, fullchain_pem=b"".join(certs),
+                browser_trust="NOT_TESTED")
     return meta
 
 
