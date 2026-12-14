@@ -4747,7 +4747,7 @@ class DeferredAllocatorClaim:
         self._closed = False
         self._owns_response = False
 
-    def register(self):
+    def register(self, admitted_plane):
         from drlink_db_watch import get_watcher
         with self._lock:
             self.token = self.coordinator.reserve(self)
@@ -4759,8 +4759,17 @@ class DeferredAllocatorClaim:
                 self.subscription = get_watcher(self.db_file).subscribe(
                     "claim", self.auth.machine_id,
                     on_signal=lambda: self.coordinator.notify(self.token))
+                # We already own the freshly initialized, fully validated
+                # admission plane. Register before its final look so a commit
+                # between claim and subscription cannot be lost. An idle hint
+                # only changes scheduling; it never claims or answers a job.
+                # The queue retains notifications that arrive before arm().
+                delay = 0.0
+                if self._post_subscribe_idle(admitted_plane):
+                    self._first_step = False
+                    delay = max(0, min(1.0, self.deadline-time.monotonic()))
                 self.handler.server.defer_current_request(
-                    lambda: self.coordinator.arm(self.token),
+                    lambda: self.coordinator.arm(self.token, delay),
                     lambda: self.coordinator.cancel(self.token))
                 self._owns_response = True
                 self.handler._deferred_response = True
@@ -4773,11 +4782,32 @@ class DeferredAllocatorClaim:
                 self.coordinator.cancel(self.token)
                 raise
 
+    def _post_subscribe_idle(self, plane):
+        """Use the admitted connection for the required post-registration look."""
+        import sqlite3
+        from drlink_control_db import _AI_JOBS_SCHEMA_MARK, _schema_cookie, ControlPlaneError
+        try:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            st = path.stat()
+            if (path != self.db_file or Path(plane.db_file) != path
+                    or (st.st_dev, st.st_ino) != self.db_identity
+                    or plane.conn.in_transaction):
+                return False
+            mark = getattr(plane.conn, _AI_JOBS_SCHEMA_MARK, None)
+            if mark is None or _schema_cookie(plane.conn) != mark:
+                return False
+            return plane.conn.execute(
+                "SELECT 1 FROM ai_jobs WHERE status='queued' "
+                "AND (client_id=? OR client_id IS NULL OR client_id='') LIMIT 1",
+                (self.auth.machine_id,)).fetchone() is None
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            return False
+
     def _idle_probe(self):
         # This read-only hint cannot authorize, claim or return a response.
         # Do not open a write/migration connection on every idle timer tick.
-        # First look, expiry, changed DB, errors, and any queued row go through
-        # the original fully validated request-owned plane.
+        # The first look uses the fully validated admission plane when idle.
+        # Expiry, changed DB, errors and queued work retain full validation.
         import sqlite3
         from drlink_control_db import connect_read_only, ControlPlaneError
         from contextlib import closing
@@ -4859,7 +4889,7 @@ def make_handler(allocator):
 
         def _defer_claim(self, plane, auth, limit, hold):
             task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold)
-            return task.register()
+            return task.register(plane)
 
         def log_message(self, fmt, *args):
             # BaseHTTPRequestHandler includes the CONNECT request target in
