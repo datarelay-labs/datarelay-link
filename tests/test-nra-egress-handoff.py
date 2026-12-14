@@ -647,6 +647,22 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(names[0].startswith("egress-setup"))
         self.assertFalse(pool.submit(work))
 
+    def test_service_setup_workers_follow_admitted_sessions_with_hard_cap(self):
+        import importlib.util
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        for filename in ("frp-egress-gateway.py", "drlink-tcp-egress.py"):
+            spec = importlib.util.spec_from_file_location("nra_setup_capacity",root/"server"/filename)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            native = MagicMock()
+            with patch.object(module,"_load_module",return_value=native):
+                for limit,want in ((1,1),(8,8),(21,21),(32,32),(256,32)):
+                    with self.subTest(service=filename,limit=limit):
+                        module._open_native_worker("/unused",limit)
+                        self.assertEqual(native.NativeWorker.call_args.kwargs["max_sessions"],limit)
+                        self.assertEqual(native.NativeWorker.call_args.kwargs["setup_workers"],want)
+
     def test_connect_setup_pool_saturation_releases_global_slot(self):
         import importlib.util
         import threading
@@ -672,9 +688,12 @@ class HandoffTests(unittest.TestCase):
         state = gw.GatewayState(cache, max_concurrent=2, native_broker=broker)
         with gw.ThreadedTCPServer(("127.0.0.1", 0), state) as server:
             client, accepted = tcp_pair()
-            with client, accepted, patch.object(gw.EG, "emit_conn_log"):
+            with client, accepted, patch.object(gw.EG, "emit_conn_log") as emit:
                 server.process_request(accepted, accepted.getpeername())
                 self.assertIn(b"503 Service Unavailable", client.recv(1024))
+                row = emit.call_args.args[0]
+                self.assertEqual(row["outcome"],gw.EG.AUDIT_RESOURCE_LIMIT)
+                self.assertTrue(row["connection_id"])
                 self.assertTrue(server._slot_sem.acquire(blocking=False))
                 self.assertTrue(server._slot_sem.acquire(blocking=False))
                 server._slot_sem.release()

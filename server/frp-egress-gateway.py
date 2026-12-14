@@ -109,6 +109,7 @@ def _open_native_worker(executable, max_sessions):
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
     return module.NativeWorker(executable, max_sessions=max_sessions,
+        setup_workers=min(32, max_sessions),
         revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
         idle_ms=int(RT.IDLE_TIMEOUT * 1000))
 
@@ -2085,11 +2086,14 @@ class ThreadedTCPServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPSer
 
     def _reject_busy(self, request, client_address):
         try:
-            # Best-effort RESOURCE_LIMIT audit (no secrets).
+            # Best-effort RESOURCE_LIMIT audit (no secrets). Even an
+            # admission rejection has a distinct receipt correlation ID.
             _state, _err, cfg, _snap = self.gw.cache.snapshot()
+            connection_id, _ = _new_ids()
             EG.emit_conn_log(
                 {
                     "timestamp": EG.utc_now_iso(),
+                    "connection_id": connection_id,
                     "source_ip": str(client_address[0]),
                     "decision": EG.DECISION_DENY,
                     "reason": EG.REASON_RESOURCE_LIMIT,

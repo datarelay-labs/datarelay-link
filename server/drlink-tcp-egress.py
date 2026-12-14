@@ -68,6 +68,7 @@ def _open_native_worker(executable, max_sessions):
     _load_module("drlink_egress_broker", "drlink_egress_broker.py")
     module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
     return module.NativeWorker(executable, max_sessions=max_sessions,
+        setup_workers=min(32, max_sessions),
         revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
         idle_ms=int(RT.IDLE_TIMEOUT * 1000))
 
