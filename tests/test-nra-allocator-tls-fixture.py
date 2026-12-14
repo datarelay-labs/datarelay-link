@@ -96,5 +96,53 @@ class SignedManagementFixtureTests(unittest.TestCase):
                     {"agent-group-01": 0, "agent-group-02": 0, "management": 0})
 
 
+class EgressMeasurementTests(unittest.TestCase):
+    def test_role_cpu_accounting(self):
+        spec = importlib.util.spec_from_file_location(
+            "egress_measurement", ROOT / "tests/run-nra-egress-policy-comparison.py")
+        harness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(harness)
+        before = {
+            "parent": dict(pid=10,start_ticks=100,self_cpu_s=1.,waited_cpu_s=3.),
+            "worker": dict(pid=11,start_ticks=101,self_cpu_s=2.,waited_cpu_s=0.),
+        }
+        after = {k:dict(v) for k,v in before.items()}
+        after["parent"]["self_cpu_s"] += .25
+        after["worker"]["self_cpu_s"] += .5
+        self.assertEqual(harness.cpu_split(before,after), {"parent":.25,"worker":.5})
+        for role,key,value in (
+            ("parent","waited_cpu_s",4.), ("worker","start_ticks",102),
+            ("worker","self_cpu_s",1.),
+        ):
+            with self.subTest(role=role,key=key):
+                bad = {k:dict(v) for k,v in after.items()}
+                bad[role][key] = value
+                with self.assertRaises(RuntimeError):
+                    harness.cpu_split(before,bad)
+        with self.assertRaises(RuntimeError):
+            harness.cpu_split(before,{"parent":after["parent"]})
+
+    def test_spans_preserve_results_and_exceptions(self):
+        spec = importlib.util.spec_from_file_location(
+            "egress_measurement", ROOT / "tests/run-nra-egress-policy-comparison.py")
+        harness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(harness)
+        class Target:
+            def action(self, fail=False):
+                if fail:
+                    raise ValueError("original")
+                return 42
+        target = Target()
+        spans = harness.Spans()
+        spans.wrap(target,"action","test")
+        self.assertEqual(target.action(),42)
+        with self.assertRaisesRegex(ValueError,"original"):
+            target.action(True)
+        row = spans.snapshot()["test"]
+        self.assertEqual(row["calls"],2)
+        self.assertGreaterEqual(row["wall_ns"],0)
+        self.assertGreaterEqual(row["thread_cpu_ns"],0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,12 +4,13 @@
 Synthetic origin and client driver run outside the measured gateway tree.
 Only a kernel-local IPv4 route is allowed; real socket peer checks remain.
 No installed configuration, external traffic or production mutations.
-Endpoint resource samples are not peaks or installed acceptance evidence.
+Sampled resource maxima are lower bounds, not exact peaks or installed acceptance.
 """
 import argparse
 import concurrent.futures
 import contextlib
 import hashlib
+import functools
 import importlib.util
 import json
 import os
@@ -35,6 +36,70 @@ def load(name, file):
 
 fixture = load("policy_fixture", "nra-mixed-egress-fixture.py")
 driver = load("policy_driver", "run-nra-mcp-performance.py")
+
+
+class Spans:
+    """Fixture-only inclusive wall/thread CPU spans; nested spans are not additive."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = {}
+
+    def wrap(self, owner, name, label):
+        original = getattr(owner, name)
+        @functools.wraps(original)
+        def timed(*args, **kwargs):
+            start, cpu = time.monotonic_ns(), time.thread_time_ns()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                wall, used = time.monotonic_ns()-start, time.thread_time_ns()-cpu
+                with self.lock:
+                    row = self.rows.setdefault(label, dict(calls=0, wall_ns=0, thread_cpu_ns=0))
+                    row["calls"] += 1
+                    row["wall_ns"] += wall
+                    row["thread_cpu_ns"] += used
+        setattr(owner, name, timed)
+
+    def snapshot(self):
+        with self.lock:
+            return {k:dict(v) for k,v in self.rows.items()}
+
+
+def pid_sample(pid):
+    proc = Path(f"/proc/{pid}")
+    fields = (proc/"stat").read_text().rsplit(")",1)[1].split()
+    hz = os.sysconf("SC_CLK_TCK")
+    return dict(pid=pid, start_ticks=int(fields[19]),
+                self_cpu_s=sum(int(fields[i]) for i in (11,12))/hz,
+                waited_cpu_s=sum(int(fields[i]) for i in (13,14))/hz,
+                threads=int(fields[17]), fds=len(list((proc/"fd").iterdir())),
+                pss_kib=int(next(line.split()[1] for line in
+                    (proc/"smaps_rollup").read_text().splitlines() if line.startswith("Pss:"))))
+
+
+def role_sample(parent, worker):
+    expected = {parent} | ({worker} if worker else set())
+    if driver.process_tree(parent) != expected:
+        raise RuntimeError("unexpected gateway descendants")
+    return {role:pid_sample(pid) for role,pid in
+            (("parent",parent),("worker",worker)) if pid is not None}
+
+
+def cpu_split(before, after):
+    if before.keys() != after.keys():
+        raise RuntimeError("gateway process set changed")
+    result = {}
+    for role, a in after.items():
+        b = before[role]
+        if (a["pid"],a["start_ticks"]) != (b["pid"],b["start_ticks"]):
+            raise RuntimeError("gateway PID identity changed")
+        own = a["self_cpu_s"]-b["self_cpu_s"]
+        waited = a["waited_cpu_s"]-b["waited_cpu_s"]
+        if own < 0 or waited != 0:
+            # Reaped children could already have appeared in a live sample.
+            raise RuntimeError("CPU accounting changed or child was reaped")
+        result[role] = own
+    return result
 
 
 def gateway(root, address, port, mode, count):
@@ -90,6 +155,16 @@ def gateway(root, address, port, mode, count):
             stack.callback(worker.close)
             opts = dict(native_broker=worker.broker,native_http_io=worker.http_io(),
                         native_connect_io=worker.connect_io())
+        spans=Spans()
+        for name in ("_authorize_policy_only","_authorize_and_connect","_connect_authorized",
+                     "_read_and_validate_client_hello","_native_connect_revision","_relay_bidirectional"):
+            spans.wrap(gwmod,name,name)
+        spans.wrap(cache,"snapshot","policy_snapshot")
+        if worker:
+            spans.wrap(worker.broker,"handoff","worker_handoff")
+            spans.wrap(opts["native_http_io"],"read_head","native_read_head")
+            spans.wrap(opts["native_connect_io"],"connect","native_connect")
+            spans.wrap(opts["native_connect_io"],"parse_hello","native_parse_hello")
         gw = gwmod.GatewayState(cache,resolve_fn=resolve,max_concurrent=32,
                                per_source_limit=32,**opts)
         server = gwmod.ThreadedTCPServer(("127.0.0.1",0),gw)
@@ -100,7 +175,7 @@ def gateway(root, address, port, mode, count):
         stop = threading.Event()
         signal.signal(signal.SIGTERM,lambda *_:stop.set())
         fixture.write_json(root/"ready.json",{"proxy_port":server.server_address[1],
-                           "origin_port":port,"database":database,"mode":mode})
+                           "origin_port":port,"database":database,"mode":mode,"worker_pid":worker.process.pid if worker else None})
         audit = root/"egress-mixed-audit.jsonl"
         while not stop.is_set():
             if worker and not worker.healthy():
@@ -118,7 +193,7 @@ def gateway(root, address, port, mode, count):
                 continue
             counters = worker.broker.runtime_snapshot() if worker else gwmod.RT.relay_runtime_snapshot()
             fixture.write_json(root/"receipt.json",{"mode":mode,"counters":counters,
-                "audit":rows})
+                "audit":rows,"spans":spans.snapshot()})
         gw.shutting_down = True
 
 
@@ -176,7 +251,24 @@ def trial(address,mode,count,mib):
                             raise RuntimeError("gateway startup failed")
                         time.sleep(.05)
                     ready=json.loads((root/"ready.json").read_text())
-                    before=driver.sample(proc.pid,ready["database"])
+                    before=role_sample(proc.pid,ready["worker_pid"])
+                    peaks={role: {k:v[k] for k in ("pss_kib","threads","fds")} for role,v in before.items()}
+                    sampled=0
+                    sample_errors=[]
+                    stop_sampling=threading.Event()
+                    def observe():
+                        nonlocal sampled
+                        while not stop_sampling.is_set():
+                            try:
+                                current=role_sample(proc.pid,ready["worker_pid"])
+                                for role,values in current.items():
+                                    for k in peaks[role]:
+                                        peaks[role][k]=max(peaks[role][k],values[k])
+                                sampled+=1
+                            except (OSError,RuntimeError,ValueError,StopIteration) as exc:
+                                sample_errors.append(type(exc).__name__)
+                            stop_sampling.wait(.05)
+                    sampler=threading.Thread(target=observe,daemon=True)
                     barrier=threading.Barrier(count+2)
                     def request(index):
                         barrier.wait(timeout=5)
@@ -184,15 +276,23 @@ def trial(address,mode,count,mib):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=count+1) as pool:
                         futures=[pool.submit(request,i) for i in range(count+1)]
                         started=time.monotonic()
-                        barrier.wait(timeout=5)
-                        results=[f.result(timeout=25) for f in futures]
+                        sampler.start()
+                        try:
+                            barrier.wait(timeout=5)
+                            results=[f.result(timeout=25) for f in futures]
+                        finally:
+                            stop_sampling.set()
+                            sampler.join()
                     elapsed=time.monotonic()-started
                     deadline=time.monotonic()+8
                     receipt_path=root/"receipt.json"
                     while not receipt_path.exists() and time.monotonic()<deadline:
                         time.sleep(.05)
                     receipt=json.loads(receipt_path.read_text())
-                    after=driver.sample(proc.pid,ready["database"])
+                    after=role_sample(proc.pid,ready["worker_pid"])
+                    split=cpu_split(before,after)
+                    if sampled==0 or sample_errors:
+                        raise RuntimeError("resource sampling incomplete: "+repr(sample_errors))
                     with lock:
                         observed=dict(counts)
                     rows=receipt["audit"]
@@ -219,12 +319,15 @@ def trial(address,mode,count,mib):
                         valid=valid and counters["rust_started"]==counters["rust_finished"]==count and counters["rust_failed"]==0
                     if not valid:
                         raise RuntimeError("receipt mismatch: "+json.dumps({"origin":observed,"counters":counters,"results":results,"audit_count":len(rows)}))
-                    cpu=after["cpu_seconds"]-before["cpu_seconds"]
+                    cpu=sum(split.values())
                     return {"mode":mode,"connections":count,"mib":mib,"status":"PASS_LOCAL",
                         "mib_per_second":count*mib/elapsed,"gateway_cpu_s":cpu,
                         "gateway_cpu_per_gib":cpu/(count*mib/1024),
                         "latency_p95_ms":driver.percentile([r["latency_ms"] for r in results if r.get("ack")],.95),
-                        "before":before,"after":after,"origin":observed,"audit_ids":len(ids)+1,"audit_rows":len(rows),
+                        "before":before,"after":after,"cpu_by_role_s":split,
+                        "cpu_by_role_per_gib":{k:v/(count*mib/1024) for k,v in split.items()},
+                        "sampled_resource_max_by_role":peaks,"active_sample_count":sampled,
+                        "sampling_interval_s":.05,"inclusive_spans":receipt["spans"],"origin":observed,"audit_ids":len(ids)+1,"audit_rows":len(rows),
                         "denials":1,"counters":counters}
                 except Exception:
                     log.flush()
@@ -253,7 +356,7 @@ if __name__=="__main__":
         parser=argparse.ArgumentParser()
         parser.add_argument("--local-ip",required=True)
         parser.add_argument("--connections",type=int,default=20,choices=range(1,32))
-        parser.add_argument("--mib",type=int,default=8,choices=range(1,17))
+        parser.add_argument("--mib",type=int,default=8,choices=range(1,65))
         parser.add_argument("--repeats",type=int,default=3,choices=range(1,5))
         parser.add_argument("--output",required=True,type=Path)
         args=parser.parse_args()
