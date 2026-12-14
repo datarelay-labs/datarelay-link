@@ -3,7 +3,7 @@
 //! Owned connected sockets close on every return or task cancellation. A dedicated
 //! authority watch starts true; ANY change or sender loss permanently revokes it.
 //! No forwarding while initial/periodic authorization is pending.
-use super::{Buffer, CHUNK, MAX_BUFFER};
+use super::{CHUNK, MAX_BUFFER};
 use std::{
     future::Future, io,
     sync::atomic::{AtomicU64, Ordering},
@@ -87,19 +87,51 @@ fn revoked(authority: &watch::Receiver<bool>) -> bool {
     !*authority.borrow() || !matches!(authority.has_changed(), Ok(false))
 }
 
-fn buffer() -> Buffer {
-    Buffer {
-        bytes: Vec::new(),
-        offset: 0,
-    }
+/// Lazily allocated, initialized fixed-size receive storage. Read directly
+/// into the free tail; compact only when the next bounded read needs room.
+struct RelayBuffer {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
 }
 
-fn append(buffer: &mut Buffer, bytes: &[u8]) {
-    debug_assert!(bytes.len() <= buffer.available());
-    if buffer.bytes.capacity() == 0 {
-        buffer.bytes.reserve_exact(MAX_BUFFER);
+impl RelayBuffer {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), start: 0, end: 0 }
     }
-    buffer.push(bytes);
+
+    fn len(&self) -> usize { self.end - self.start }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn available(&self) -> usize { MAX_BUFFER - self.len() }
+    fn pending(&self) -> &[u8] { &self.bytes[self.start..self.end] }
+
+    fn consume(&mut self, n: usize) {
+        debug_assert!(n <= self.len());
+        self.start += n;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    fn try_read_from(&mut self, source: &TcpStream) -> io::Result<usize> {
+        let cap = CHUNK.min(self.available());
+        debug_assert!(cap > 0);
+        if cap == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.bytes.is_empty() {
+            self.bytes.resize(MAX_BUFFER, 0);
+        }
+        if MAX_BUFFER - self.end < cap {
+            self.bytes.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        let n = source.try_read(&mut self.bytes[self.end..self.end + cap])?;
+        self.end += n;
+        Ok(n)
+    }
 }
 
 fn retryable(error: &io::Error) -> bool {
@@ -178,13 +210,12 @@ where
         result.outcome = Outcome::IoError;
         return result;
     }
-    let (mut c2u, mut u2c) = (buffer(), buffer());
+    let (mut c2u, mut u2c) = (RelayBuffer::new(), RelayBuffer::new());
     let mut gauge = BufferGauge::new();
     let (mut cr, mut ur, mut cw, mut uw) = (true, true, true, true);
-    // Allocate on first read; idle tasks do not carry a 64 KiB scratch.
-    // Match the legacy native read quantum while retaining per-event policy
-    // checks, bounded buffers and fair readiness selection.
-    let mut scratch = Vec::new();
+    // HTTP response-only client input must still be discarded separately.
+    // Allocate the scratch only on that path.
+    let mut discard = Vec::new();
     let mut last_data = now;
     let mut next_check = now; // Initial authorization before touching payload.
     let mut closed = Outcome::ClientClosed;
@@ -264,11 +295,15 @@ where
             Event::Deadline => continue,
             Event::Revoked => break Outcome::PolicyRevoked,
             Event::ClientRead(Ok(())) => {
-                if scratch.is_empty() {
-                    scratch.resize(CHUNK, 0);
-                }
-                let n = scratch.len().min(c2u.available());
-                match client.try_read(&mut scratch[..n]) {
+                let read = if response_only {
+                    if discard.is_empty() {
+                        discard.resize(CHUNK, 0);
+                    }
+                    client.try_read(&mut discard)
+                } else {
+                    c2u.try_read_from(&client)
+                };
+                match read {
                     Ok(0) => cr = false,
                     Ok(_) if response_only => {
                         // Extra/pipelined request bytes are discarded. Never
@@ -278,8 +313,7 @@ where
                             uw = false;
                         }
                     }
-                    Ok(n) => {
-                        append(&mut c2u, &scratch[..n]);
+                    Ok(_) => {
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,
@@ -287,17 +321,12 @@ where
                 }
             }
             Event::UpstreamRead(Ok(())) => {
-                if scratch.is_empty() {
-                    scratch.resize(CHUNK, 0);
-                }
-                let n = scratch.len().min(u2c.available());
-                match upstream.try_read(&mut scratch[..n]) {
+                match u2c.try_read_from(&upstream) {
                     Ok(0) => {
                         ur = false;
                         closed = Outcome::UpstreamClosed;
                     }
-                    Ok(n) => {
-                        append(&mut u2c, &scratch[..n]);
+                    Ok(_) => {
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,

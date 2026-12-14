@@ -102,7 +102,7 @@ def cpu_split(before, after):
     return result
 
 
-def gateway(root, address, port, mode, count):
+def gateway(root, address, port, mode, count, worker_binary=None):
     root = Path(root).resolve()
     if (os.geteuid() == 0 or not root.name.startswith("drlink-nra-policy-")
             or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077
@@ -150,8 +150,10 @@ def gateway(root, address, port, mode, count):
         worker = None
         opts = {}
         if mode == "worker":
-            worker = gwmod._open_native_worker(
-                ROOT/"lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker",32)
+            # Explicit path is diagnostic only, inside the private fixture.
+            executable = (Path(worker_binary).resolve(strict=True) if worker_binary
+                          else ROOT/"lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker")
+            worker = gwmod._open_native_worker(executable,32)
             stack.callback(worker.close)
             opts = dict(native_broker=worker.broker,native_http_io=worker.http_io(),
                         native_connect_io=worker.connect_io())
@@ -197,7 +199,7 @@ def gateway(root, address, port, mode, count):
         gw.shutting_down = True
 
 
-def trial(address,mode,count,mib):
+def trial(address,mode,count,mib,worker_binary=None):
     address = fixture.local_address(address)
     hello = fixture.load("policy_hello",ROOT/"tests/run-egress-benchmark-worker.py").build_client_hello(fixture.HOST)
     payload = hello + b"0123456789abcdef" * (mib*1024*1024//16)
@@ -242,7 +244,8 @@ def trial(address,mode,count,mib):
         try:
             with (root/"gateway.log").open("wb") as log:
                 proc = subprocess.Popen([sys.executable,"-B",__file__,"--gateway",str(root),address,
-                    str(origin.server_address[1]),mode,str(count)],cwd=ROOT,env=env,
+                    str(origin.server_address[1]),mode,str(count),
+                    *([str(Path(worker_binary).resolve(strict=True))] if worker_binary else [])],cwd=ROOT,env=env,
                     stdin=subprocess.DEVNULL,stdout=log,stderr=log)
                 try:
                     deadline=time.monotonic()+15
@@ -350,8 +353,10 @@ def trial(address,mode,count,mib):
 
 if __name__=="__main__":
     if len(sys.argv)>1 and sys.argv[1]=="--gateway":
-        root,address,port,mode,count=sys.argv[2:]
-        gateway(root,address,int(port),mode,int(count))
+        root,address,port,mode,count,*worker_binary=sys.argv[2:]
+        if len(worker_binary)>1:
+            raise ValueError("one diagnostic worker binary permitted")
+        gateway(root,address,int(port),mode,int(count),worker_binary[0] if worker_binary else None)
     else:
         parser=argparse.ArgumentParser()
         parser.add_argument("--local-ip",required=True)
