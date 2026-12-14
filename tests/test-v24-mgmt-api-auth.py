@@ -100,6 +100,54 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.close()
         self.tmp.cleanup()
 
+    def test_ai_init_admission_bounds_opens_without_sharing_connections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest import mock
+        entered = threading.Barrier(3)
+        release = threading.Event()
+        lock = threading.Lock()
+        opened = []
+        calls = 0
+        original = self.mod._open_control_plane
+
+        def gated(*args, **kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+                number = calls
+            if number <= 2:
+                entered.wait(timeout=5)
+                if not release.wait(5):
+                    raise RuntimeError("test gate timeout")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=gated):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(self.allocator.open_ai_request_plane) for _ in range(4)]
+                try:
+                    entered.wait(timeout=5)
+                    with lock:
+                        self.assertEqual(calls,2)
+                    self.assertFalse(self.allocator._ai_init_gate.acquire(blocking=False))
+                finally:
+                    release.set()
+                for f in futures:
+                    opened.append(f.result(timeout=10))
+        try:
+            self.assertTrue(all(plane is not None for plane in opened))
+            self.assertEqual(len({id(p.conn) for p in opened}),4)
+            self.assertTrue(all(not p.conn.in_transaction for p in opened))
+        finally:
+            for p in opened:
+                if p is not None:
+                    p.close()
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError,"fixture"):
+                self.allocator.open_ai_request_plane()
+        self.assertTrue(self.allocator._ai_init_gate.acquire(blocking=False))
+        self.allocator._ai_init_gate.release()
+
     def test_request_spool_schedule_does_not_share_db_connections(self):
         from unittest import mock
         from drlink_control_plane import ControlPlane

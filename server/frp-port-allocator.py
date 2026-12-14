@@ -2252,6 +2252,10 @@ class Allocator:
         self._ai_job_planes = []
         self._ai_job_planes_lock = threading.Lock()
         self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
+        # SQLite has one writer. Limit simultaneous request initialization
+        # (including persistent PRAGMAs) before entering its busy handler.
+        # No plane, transaction or Registry Lock is shared or retained here.
+        self._ai_init_gate = threading.BoundedSemaphore(2)
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
@@ -2262,6 +2266,13 @@ class Allocator:
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
+
+    def open_ai_request_plane(self):
+        # Existing bounded ingress owns the waiting request. Only serialize
+        # initialization, not signature verification, claims or completions.
+        with self._ai_init_gate:
+            return _open_control_plane(self.cfg,
+                spool_maintenance=self._request_spool_maintenance)
 
     def _config_mtime_ns(self):
         try:
@@ -4790,8 +4801,7 @@ class DeferredAllocatorClaim:
             self._first_step = False
             if not first and time.monotonic() < self.deadline and self._idle_probe():
                 return max(0, min(1.0, self.deadline-time.monotonic()))
-            plane = _open_control_plane(
-                self.allocator.cfg, spool_maintenance=self.allocator._request_spool_maintenance)
+            plane = self.allocator.open_ai_request_plane()
             if plane is None:
                 result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
             else:
@@ -5497,7 +5507,7 @@ def make_handler(allocator):
                         maintenance = (allocator._request_spool_maintenance
                                        if path in ('/v1/ai-jobs/claim', '/v1/ai-jobs/complete')
                                        else None)
-                        plane = (_open_control_plane(allocator.cfg, spool_maintenance=maintenance)
+                        plane = (allocator.open_ai_request_plane()
                                  if maintenance is not None else _open_control_plane(allocator.cfg))
                         if plane is None:
                             self.send_json(

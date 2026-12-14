@@ -120,6 +120,7 @@ class AllocatorStageProfile:
         import drlink_control_db as db
 
         self.wrap(module, "_open_control_plane", "request_plane_open")
+        self.wrap(module.Allocator, "open_ai_request_plane", "ai_init_admitted")
         self.wrap(module, "_close_control_plane", "request_plane_close")
         self.wrap(module.Allocator, "load_nonces", "nonce_load")
         self.wrap(module.Allocator, "save_nonces", "nonce_save")
