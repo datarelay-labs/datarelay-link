@@ -893,7 +893,9 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                 return 0
             if action == "edit":
                 continue
-            v24.set_service_object(plane, name, type=typ, port=int(port_s), oneshot=True)
+            application = label.lower() if label in ("HTTP", "HTTPS") else ("tcp" if typ == "tcp" else None)
+            v24.set_service_object(plane, name, type=typ, port=int(port_s),
+                                   application=application, oneshot=True)
             sys.stdout.write("Service Object set: %s\n" % name)
             return 0
     except WizardCancelled:

@@ -61,7 +61,7 @@ AGENT_SECTIONS = ("remoteServices",)
 
 NETWORK_OBJECT_KEYS = frozenset({"name", "type", "value", "state"})
 NETWORK_GROUP_KEYS = frozenset({"name", "members", "state"})
-SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "state"})
+SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "application", "state"})
 SERVICE_GROUP_KEYS = frozenset({"name", "members", "state"})
 PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
@@ -285,7 +285,10 @@ def _validate_service_object_item(item: dict) -> dict:
             "Service Object '%s' has invalid type '%s'.\n\nAccepted: tcp, udp, fixed-tcp."
             % (name, item.get("type"))
         )
-    return {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    result = {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    if "application" in item:
+        result["application"] = v24.validate_service_application(stype, item["application"])
+    return result
 
 
 def _validate_group_item(item: dict, *, kind: str, keys: frozenset, member_field: str = "members") -> dict:
@@ -1589,6 +1592,7 @@ def prepare_v24_plan(
                 existing
                 and existing["type"] == str(item.get("type") or "").lower()
                 and int(existing["port"]) == int(item.get("port"))
+                and ("application" not in item or existing["application"] == item["application"])
             ):
                 changes.append({"op": "NO_CHANGE", "kind": "service-object", "name": name})
             else:
@@ -2257,7 +2261,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
             v24.unset_service_object(plane, name)
         else:
             v24.set_service_object(
-                plane, name, type=item.get("type"), port=int(item.get("port")), oneshot=True
+                plane, name, type=item.get("type"), port=int(item.get("port")),
+                application=item.get("application"), oneshot=True
             )
     elif kind == "service-group":
         if op == "DELETE":
@@ -2617,8 +2622,11 @@ def export_configuration_v24(plane: ControlPlane) -> str:
         if ngs:
             body["networkGroups"] = ngs
         sos = []
-        for row in plane.conn.execute("SELECT name, type, port FROM service_objects ORDER BY name"):
-            sos.append({"name": row["name"], "type": row["type"], "port": int(row["port"])})
+        for row in plane.conn.execute("SELECT name, type, port, application FROM service_objects ORDER BY name"):
+            item = {"name": row["name"], "type": row["type"], "port": int(row["port"])}
+            if row["application"] is not None:
+                item["application"] = row["application"]
+            sos.append(item)
         if sos:
             body["serviceObjects"] = sos
         sgs = []

@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS service_objects (
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   type TEXT NOT NULL,
   port INTEGER NOT NULL,
+  application TEXT CHECK(application IS NULL OR (type = 'tcp' AND application IN ('tcp','http','https'))),
   description TEXT NOT NULL DEFAULT '',
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
@@ -437,6 +438,10 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
         (("client_id", None), ("name", None)),
         "{r}status = 'PENDING'",
     )
+    service_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(service_objects)")}
+    if "application" not in service_cols:
+        conn.execute("ALTER TABLE service_objects ADD COLUMN application TEXT "
+                     "CHECK(application IS NULL OR (type = 'tcp' AND application IN ('tcp','http','https')))")
     published_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(published_services)")}
     if "public_hostname" not in published_cols:
         conn.execute("ALTER TABLE published_services ADD COLUMN public_hostname TEXT")
@@ -517,9 +522,9 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
             for name, stype, port in seeds:
                 conn.execute(
                     "INSERT OR IGNORE INTO service_objects"
-                    "(id, name, type, port, description, row_version, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
-                    (_new_id("sobj"), name, stype, port, now, now),
+                    "(id, name, type, port, application, description, row_version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+                    (_new_id("sobj"), name, stype, port, name if name in ("http", "https") else "tcp", now, now),
                 )
 
 
@@ -2952,12 +2957,22 @@ def validate_service_object_port(value: object) -> int:
     return port
 
 
+def validate_service_application(stype: str, application: str) -> str:
+    """Application intent is descriptive and valid only for ordinary TCP."""
+    if not isinstance(application, str) or application not in ("tcp", "http", "https"):
+        raise ControlPlaneError("Service Object application must be tcp, http, or https")
+    if stype != "tcp":
+        raise ControlPlaneError("Service Object application requires ordinary TCP")
+    return application
+
+
 def set_service_object(
     plane_db,
     name: str,
     *,
     type: Optional[str] = None,
     port: Optional[int] = None,
+    application: Optional[str] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
 ) -> dict:
@@ -2967,6 +2982,8 @@ def set_service_object(
         if existing:
             # Existing-resource partial edit: omitted type keeps current type;
             # port is required for a mutation.
+            if port is None and application is not None:
+                port = int(existing['port'])
             if port is None:
                 raise ControlPlaneError(
                     cli_error("Service Object is incomplete.", expected="  port")
@@ -2994,6 +3011,10 @@ def set_service_object(
             if stype not in SERVICE_TYPES:
                 raise ControlPlaneError("Service Object type must be tcp, udp, or fixed-tcp")
         port = validate_service_object_port(port)
+        if application is not None:
+            app = validate_service_application(stype, application)
+        else:
+            app = existing["application"] if existing and stype == "tcp" else None
         if existing:
             refs = service_object_references(plane_db, name)
             if existing["type"] != stype and refs:
@@ -3027,26 +3048,28 @@ def set_service_object(
                 type=stype,
                 port=port,
             )
-            if impact is None and str(existing["type"]) == stype and int(existing["port"]) == int(port):
+            if impact is None and str(existing["type"]) == stype and int(existing["port"]) == int(port) and existing["application"] == app:
                 return {"operation": "noop", "name": name}
 
             def write():
                 plane_db.conn.execute(
-                    "UPDATE service_objects SET type = ?, port = ?, row_version = row_version + 1, "
+                    "UPDATE service_objects SET type = ?, port = ?, application = ?, row_version = row_version + 1, "
                     "updated_at = ? WHERE id = ?",
-                    (stype, port, utc_now_iso(), existing["id"]),
+                    (stype, port, app, utc_now_iso(), existing["id"]),
                 )
                 # Keep policy enforcement aligned with the reusable Service Object:
                 # rematerialize every Remote/Internet rule that references this object
                 # (directly or via a Service Group).
-                rematerialize_dependent_rules_for_service_object(plane_db, existing["id"])
+                if existing["type"] != stype or int(existing["port"]) != port:
+                    rematerialize_dependent_rules_for_service_object(plane_db, existing["id"])
                 # A failed publication refresh must abort the whole edit: _mutate rolls
                 # the object change back so object and published target never diverge.
                 from drlink_upgrade_reconcile import (
                     rematerialize_published_targets_for_service_object,
                 )
 
-                rematerialize_published_targets_for_service_object(plane_db, existing["id"])
+                if existing["type"] != stype or int(existing["port"]) != port:
+                    rematerialize_published_targets_for_service_object(plane_db, existing["id"])
                 return {"entity": {"type": "service-object", "id": existing["id"], "name": name}, "operation": "update"}
 
             return plane_db._mutate(
@@ -3063,9 +3086,9 @@ def set_service_object(
             oid = _new_id("sobj")
             now = utc_now_iso()
             plane_db.conn.execute(
-                "INSERT INTO service_objects(id, name, type, port, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
-                (oid, name, stype, port, now, now),
+                "INSERT INTO service_objects(id, name, type, port, application, description, row_version, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+                (oid, name, stype, port, app, now, now),
             )
             return {"entity": {"type": "service-object", "id": oid, "name": name}, "operation": "create"}
 

@@ -1560,6 +1560,8 @@ def domain_help(topic, role):
             "  show service-object <NAME> references\n"
             "  set service-object <NAME> type <tcp|udp|fixed-tcp> port <PORT>\n"
             "  set service-object <NAME> port <PORT>\n"
+            "  set service-object <NAME> application <tcp|http|https>\n"
+            "  Application describes ordinary TCP intent; it does not enable shared ingress.\n"
             "  set service-group <NAME> members a,b\n"
             "  show service-group <NAME> references\n"
         )

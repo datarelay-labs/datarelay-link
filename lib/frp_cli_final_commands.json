@@ -2764,7 +2764,8 @@
         "udp",
         "fixed-tcp"
       ],
-      "port": null
+      "port": null,
+      "application": ["tcp", "http", "https"]
     }
   },
   {

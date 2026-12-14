@@ -575,6 +575,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         sys.stdout.write(
             "Service Object: %s\nType : %s\nPort : %s\n" % (sobj["name"], sobj["type"], sobj["port"])
         )
+        if sobj["application"] is not None:
+            sys.stdout.write("Application : %s\n" % sobj["application"])
         return 0
     if res in ("service-groups",):
         _require_server(plane, "Service Groups")
@@ -1548,9 +1550,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "service-object", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"type", "port"},
+            allowed={"type", "port", "application"},
             resource="Service Object",
-            allowed_hint="type, port",
+            allowed_hint="type, port, application",
         )
         port = v24.validate_service_object_port(kv["port"]) if "port" in kv else None
         from drlink_control_cli import _run
@@ -1561,6 +1563,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             name,
             type=kv.get("type"),
             port=port,
+            application=kv.get("application"),
             oneshot=True,
         )
         if isinstance(result, dict) and result.get("cancelled"):

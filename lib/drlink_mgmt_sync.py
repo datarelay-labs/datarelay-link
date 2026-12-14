@@ -1411,7 +1411,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         network_objects.append(entry)
     service_objects = []
     for sobj in plane.conn.execute(
-        "SELECT id, name, type, port, row_version FROM service_objects ORDER BY name"
+        "SELECT id, name, type, port, application, row_version FROM service_objects ORDER BY name"
     ):
         generation = 1
         try:
@@ -1426,6 +1426,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "port": int(sobj["port"]),
                 "generation": generation,
                 "pool_class": "fixed-tcp" if sobj["type"] == "fixed-tcp" else "normal",
+                **({"application": sobj["application"]} if sobj["application"] is not None else {}),
             }
         )
     managed_hosts = []
@@ -1550,6 +1551,7 @@ def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
                     "generation": sobj.get("generation"),
                     "id": sobj.get("id"),
                     "pool_class": sobj.get("pool_class"),
+                    **({"application": sobj["application"]} if "application" in sobj else {}),
                 },
                 sort_keys=True,
             )
