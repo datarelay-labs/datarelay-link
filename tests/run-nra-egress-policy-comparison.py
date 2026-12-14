@@ -108,13 +108,13 @@ def gateway(root, address, port, mode, count):
             server.handle_request()
             with gw._lock:
                 idle = gw._active == 0
-            if not idle or not audit.exists():
+            if not idle or not audit.exists() or (root/"receipt.json").exists():
                 continue
             try:
                 rows = [json.loads(line) for line in audit.read_text().splitlines()]
             except json.JSONDecodeError:
                 continue
-            if len(rows) < count+1:
+            if len(rows) < 2*count+1:
                 continue
             counters = worker.broker.runtime_snapshot() if worker else gwmod.RT.relay_runtime_snapshot()
             fixture.write_json(root/"receipt.json",{"mode":mode,"counters":counters,
@@ -199,11 +199,19 @@ def trial(address,mode,count,mib):
                     counters=receipt["counters"]
                     accepted=[r for r in rows if r.get("decision")=="ALLOW"]
                     denied=[r for r in rows if r.get("decision")=="DENY"]
+                    connected=[r for r in accepted if r.get("outcome")=="CONNECTED"]
+                    terminal=[r for r in accepted if r.get("outcome") in ("CLIENT_CLOSED","UPSTREAM_CLOSED")]
+                    ids={r.get("connection_id") for r in connected}
                     valid=(observed==dict(accepted=count,acknowledged=count,invalid=0,nonlocal_peers=0)
                         and sum(bool(r.get("ack")) for r in results)==count
                         and sum(bool(r.get("denied")) for r in results)==1
-                        and len(rows)==count+1 and len({r.get("connection_id") for r in rows})==count+1
-                        and len(accepted)==count and len(denied)==1
+                        and len(rows)==2*count+1 and len(ids)==count and None not in ids
+                        and len(connected)==len(terminal)==count
+                        and {r.get("connection_id") for r in terminal}==ids
+                        and all(r.get("hostname")==fixture.HOST for r in accepted)
+                        and len(denied)==1 and denied[0].get("connection_id") not in ids
+                        and bool(denied[0].get("connection_id"))
+                        and denied[0].get("outcome")=="POLICY_DENY"
                         and denied[0].get("hostname")==fixture.DENIED)
                     if mode=="worker":
                         valid=valid and counters["handoff_admitted"]==counters["terminal_receipts"]==count and counters["terminal_missing"]==0
@@ -215,8 +223,8 @@ def trial(address,mode,count,mib):
                     return {"mode":mode,"connections":count,"mib":mib,"status":"PASS_LOCAL",
                         "mib_per_second":count*mib/elapsed,"gateway_cpu_s":cpu,
                         "gateway_cpu_per_gib":cpu/(count*mib/1024),
-                        "latency_p95_ms":driver.percentile([r["latency_ms"] for r in results if r.get("ack")],95),
-                        "before":before,"after":after,"origin":observed,"audit_ids":len(rows),
+                        "latency_p95_ms":driver.percentile([r["latency_ms"] for r in results if r.get("ack")],.95),
+                        "before":before,"after":after,"origin":observed,"audit_ids":len(ids)+1,"audit_rows":len(rows),
                         "denials":1,"counters":counters}
                 except Exception:
                     log.flush()
