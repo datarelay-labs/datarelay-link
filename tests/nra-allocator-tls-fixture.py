@@ -318,6 +318,93 @@ def install_full_connection_experiment(module, pool):
     module._close_control_plane = close_request
 
 
+class FixtureDeadlineQueue:
+    """Opaque-token queue model for policy A/B, not a native qualification.
+
+    Baseline reproduces native earliest armed deadline ordering. Candidate
+    favors notified tokens, but at most four consecutive notifications
+    ahead of an already-due timer. Same token capacity, single owner, and
+    pre-arm/disarmed notification retention in both modes.
+    """
+    def __init__(self,capacity,policy):
+        self.capacity,self.policy=capacity,policy
+        self.cond=threading.Condition()
+        self.entries={}
+        self.next=1
+        self.stopped=False
+        self.burst=0
+
+    def reserve(self):
+        with self.cond:
+            if self.stopped or len(self.entries)>=self.capacity:
+                return 0
+            token=self.next
+            self.next+=1
+            self.entries[token]=[None,None]
+            return token
+
+    def arm(self,token,delay):
+        with self.cond:
+            entry=self.entries.get(token)
+            if self.stopped or entry is None or entry[0] is not None:
+                return False
+            entry[0]=time.monotonic_ns()+max(0,min(60000,int(delay*1000)))*1000000
+            self.cond.notify()
+            return True
+
+    def notify(self,token):
+        with self.cond:
+            entry=self.entries.get(token)
+            if self.stopped or entry is None:
+                return False
+            if entry[1] is None:
+                entry[1]=time.monotonic_ns()
+            self.cond.notify()
+            return True
+
+    def take(self):
+        with self.cond:
+            while not self.stopped:
+                now=time.monotonic_ns()
+                armed=[(d,t,n) for t,(d,n) in self.entries.items() if d is not None]
+                ready=[(d,t) for d,t,n in armed if n is not None or d<=now]
+                if ready:
+                    token=min(ready)[1]
+                    if self.policy=="notify-fair":
+                        notifications=[(n,t) for d,t,n in armed if n is not None]
+                        timers=[(d,t) for d,t,n in armed if n is None and d<=now]
+                        if notifications and (not timers or self.burst<4):
+                            token=min(notifications)[1]
+                            self.burst=min(4,self.burst+1)
+                        elif timers:
+                            token=min(timers)[1]
+                            self.burst=0
+                    self.entries[token]=[None,None]
+                    return token
+                next_due=min((d for d,t,n in armed),default=None)
+                self.cond.wait(None if next_due is None else max(0,(next_due-now)/1e9))
+            return 0
+
+    def remove(self,token):
+        with self.cond:
+            existed=self.entries.pop(token,None) is not None
+            self.cond.notify()
+            return existed
+
+    def stop(self):
+        with self.cond:
+            self.stopped=True
+            self.cond.notify_all()
+
+    def close(self):
+        self.stop()
+
+
+def install_deadline_policy_experiment(policy):
+    import drlink_mcp_runtime as runtime
+    runtime.open_native_deadline_queue=lambda capacity: FixtureDeadlineQueue(capacity,policy)
+
+
 class ObservedDeadlineQueue:
     """Bounded fixture observations of readiness and worker residence.
 
@@ -714,7 +801,10 @@ def main(root, record):
     idle_classifier = os.environ.get("DRLINK_NRA_IDLE_CLASSIFIER","0")
     if idle_classifier not in ("0","1"):
         raise RuntimeError("invalid fixture idle classification experiment")
-    if idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
+    deadline_policy = os.environ.get("DRLINK_NRA_DEADLINE_POLICY","native")
+    if deadline_policy not in ("native","deadline-model","notify-fair"):
+        raise RuntimeError("invalid fixture deadline policy")
+    if deadline_policy != "native" or idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -737,6 +827,8 @@ def main(root, record):
         install_priority_init_experiment(module, allocator)
     if pipeline_init == "1":
         install_pipeline_init_experiment(allocator)
+    if deadline_policy != "native":
+        install_deadline_policy_experiment(deadline_policy)
     if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
         profile = AllocatorStageProfile()
         profile.install(module)

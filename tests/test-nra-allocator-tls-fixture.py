@@ -244,6 +244,39 @@ class PipelinedInitGateTests(unittest.TestCase):
         gate.validation.release()
 
 
+class DeadlinePolicyModelTests(unittest.TestCase):
+    def test_notification_burst_is_bounded_and_pending_notification_retained(self):
+        spec=importlib.util.spec_from_file_location(
+            "allocator_fixture_deadline",ROOT/"tests/nra-allocator-tls-fixture.py")
+        fixture=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        for policy in ("deadline-model","notify-fair"):
+            q=fixture.FixtureDeadlineQueue(6,policy)
+            try:
+                timer=q.reserve()
+                self.assertTrue(q.arm(timer,0))
+                signals=[q.reserve() for _ in range(5)]
+                self.assertEqual(q.reserve(),0)
+                for token in signals:
+                    self.assertTrue(q.notify(token))
+                    self.assertTrue(q.arm(token,60))
+                order=[q.take() for _ in range(6)]
+                expected=([timer,*signals] if policy=="deadline-model" else
+                          [*signals[:4],timer,signals[4]])
+                self.assertEqual(order,expected)
+                self.assertEqual(q.reserve(),0)
+                self.assertTrue(q.notify(timer))
+                self.assertTrue(q.arm(timer,60))
+                self.assertEqual(q.take(),timer)
+                self.assertTrue(q.remove(timer))
+                self.assertFalse(q.notify(timer))
+                self.assertNotEqual(q.reserve(),0)
+                q.stop()
+                self.assertEqual(q.take(),0)
+            finally:
+                q.close()
+
+
 class IdleClassifierTests(unittest.TestCase):
     def test_first_expiry_and_nonidle_keep_full_step(self):
         import threading
