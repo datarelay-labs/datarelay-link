@@ -6908,6 +6908,18 @@ class ControlPlane:
                     if stat.S_ISREG(info.st_mode) and info.st_size == int(row["output_size"]):
                         digest = hashlib.sha256(self._read_ai_job_spool_file(candidate)).hexdigest()
                         valid = secrets.compare_digest(digest, str(row["output_sha256"] or ""))
+                except FileNotFoundError:
+                    # The completing writer can rename the immutable stage
+                    # after our path selection or stat, without clearing its
+                    # committed stage name. A missing stage in that window is
+                    # not evidence of lost output. Recheck the published
+                    # file against the exact committed size and digest.
+                    if candidate == stage:
+                        valid = self._ai_job_spool_file_matches(
+                            final, int(row["output_size"]),
+                            str(row["output_sha256"] or ""))
+                        if valid:
+                            self._fsync_directory(directory)
                 except (OSError, ControlPlaneError):
                     valid = False
             if valid:

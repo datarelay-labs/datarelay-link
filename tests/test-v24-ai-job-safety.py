@@ -658,6 +658,65 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             competing.close()
 
+    def test_recovery_stage_read_racing_committed_publish_preserves_result(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        expected = {"stdout": "published concurrently", "content_b64": "c2VjcmV0"}
+        with mock.patch.object(os, "replace", side_effect=OSError("publish paused")):
+            with self.assertRaisesRegex(OSError, "publish paused"):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, expected,
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"])
+        row = self.plane.get_ai_job(job_id)
+        final = self.plane._ai_job_spool_path(job_id)
+        stage = final.parent / row["output_stage_name"]
+        original_read = self.plane._read_ai_job_spool_file
+        moved = False
+
+        def publish_between_stat_and_open(path):
+            nonlocal moved
+            if path == stage and not moved:
+                moved = True
+                os.replace(stage, final)
+            return original_read(path)
+
+        with mock.patch.object(self.plane, "_read_ai_job_spool_file",
+                               side_effect=publish_between_stat_and_open):
+            receipt = self.plane.recover_ai_job_result_spools(job_id=job_id)
+        self.assertTrue(moved)
+        self.assertEqual(receipt["output_lost"], 0)
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "available")
+        self.assertEqual(self.plane.consume_ai_job_result(job_id), expected)
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+
+    def test_recovery_stage_move_to_corrupt_final_remains_lost(self):
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        with mock.patch.object(os, "replace", side_effect=OSError("publish paused")):
+            with self.assertRaisesRegex(OSError, "publish paused"):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"stdout": "verified"},
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"])
+        row = self.plane.get_ai_job(job_id)
+        final = self.plane._ai_job_spool_path(job_id)
+        stage = final.parent / row["output_stage_name"]
+        original_read = self.plane._read_ai_job_spool_file
+
+        def corrupt_publish(path):
+            if path == stage:
+                os.replace(stage, final)
+                # Same length, different bytes; size alone is insufficient.
+                final.write_bytes(b"x" * row["output_size"])
+            return original_read(path)
+
+        with mock.patch.object(self.plane, "_read_ai_job_spool_file",
+                               side_effect=corrupt_publish):
+            receipt = self.plane.recover_ai_job_result_spools(job_id=job_id)
+        self.assertEqual(receipt["output_lost"], 1)
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "output_lost")
+        with self.assertRaisesRegex(ControlPlaneError, "output_lost"):
+            self.plane.consume_ai_job_result(job_id)
+
     def test_stale_recovery_cannot_overwrite_concurrent_consumption(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
