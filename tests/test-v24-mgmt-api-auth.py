@@ -398,6 +398,37 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         with mock.patch("drlink_control_db.connect_read_only",side_effect=OSError("fixture")):
             self.assertFalse(task._idle_probe())
 
+    def test_deferred_claim_rejects_replaced_db_even_at_same_path(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        for case in ("different-open-inode", "changed-live-inode", "unknown-inode", "same-inode"):
+            with self.subTest(case=case):
+                handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                          send_json=mock.Mock())
+                task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                                       self.seed, auth, 1, 25)
+                opened = mock.Mock()
+                opened.db_file = self.seed.db_file
+                ident = self.seed._db_ident
+                opened._db_ident = ((-1, -1) if case == "different-open-inode"
+                                    else ident)
+                opened._db_file_ident.return_value = (
+                    (-1, -1) if case == "changed-live-inode" else
+                    None if case == "unknown-inode" else opened._db_ident)
+                with mock.patch.object(self.allocator, "open_ai_request_plane",
+                                       return_value=opened), \
+                     mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim",
+                                       return_value=(200, {"jobs": []})) as resume:
+                    self.assertIsNone(task.step())
+                    if case == "same-inode":
+                        resume.assert_called_once_with(opened, auth, 1, False)
+                        self.assertEqual(handler.send_json.call_args.args[0], 200)
+                    else:
+                        resume.assert_not_called()
+                        self.assertEqual(handler.send_json.call_args.args[0], 503)
+                    opened.close.assert_called_once()
+
     def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
         """Actual TLS: both admission and resume share a claim-only limit.
 

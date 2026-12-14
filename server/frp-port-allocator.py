@@ -4806,7 +4806,13 @@ class DeferredAllocatorClaim:
                 result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
             else:
                 try:
-                    if Path(plane.db_file) != self.db_file:
+                    # A restored database may have the identical pathname but
+                    # a different inode. A parked admission must not be carried
+                    # into that replacement or a now-unidentifiable database.
+                    if (Path(plane.db_file) != self.db_file
+                            or self.db_identity is None
+                            or plane._db_ident != self.db_identity
+                            or plane._db_file_ident() != self.db_identity):
                         result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
                     else:
                         result = MGMT_SYNC.resume_deferred_ai_claim(
