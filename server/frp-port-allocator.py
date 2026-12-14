@@ -4747,20 +4747,30 @@ class DeferredAllocatorClaim:
         self._closed = False
         self._owns_response = False
 
-    def register(self):
+    def register(self, plane):
         from drlink_db_watch import get_watcher
         with self._lock:
             self.token = self.coordinator.reserve(self)
             if not self.token:
                 return False
             try:
-                # Register BEFORE the post-admission look on the first
-                # continuation. An earlier commit is found by that look.
+                # Subscribe before the post-admission look: a commit before
+                # subscription is visible to the look; a later signal is
+                # retained by the reserved native token until it is armed.
                 self.subscription = get_watcher(self.db_file).subscribe(
                     "claim", self.auth.machine_id,
                     on_signal=lambda: self.coordinator.notify(self.token))
+                # The initial handler still exclusively owns its fully
+                # validated request plane. Use it only as an idle hint; never
+                # retain it, claim work, or return a result from this look.
+                idle = self._post_registration_idle(plane)
+                if idle:
+                    self._first_step = False
+                # Compute the remaining idle delay after handler unwind,
+                # so cleanup cannot extend the original deadline.
                 self.handler.server.defer_current_request(
-                    lambda: self.coordinator.arm(self.token),
+                    lambda: self.coordinator.arm(self.token,
+                        max(0, min(1.0, self.deadline-time.monotonic())) if idle else 0),
                     lambda: self.coordinator.cancel(self.token))
                 self._owns_response = True
                 self.handler._deferred_response = True
@@ -4772,6 +4782,45 @@ class DeferredAllocatorClaim:
             except BaseException:
                 self.coordinator.cancel(self.token)
                 raise
+
+    def _post_registration_idle(self, plane):
+        """Read-only hint on the still-owned initial request connection.
+
+        Uncertainty, expiry or queued work retains the original immediate
+        fully validated continuation. No connection survives handler unwind.
+        """
+        import sqlite3
+        from contextlib import closing
+        from drlink_control_db import current_schema_version, SCHEMA_VERSION, ControlPlaneError
+
+        def live():
+            return (Path(plane.db_file) == self.db_file
+                    and RP.db_path(RP.root_from_cfg(self.allocator.cfg)) == self.db_file
+                    and self.db_identity is not None
+                    and plane._db_ident == self.db_identity
+                    and plane._db_file_ident() == self.db_identity)
+
+        def scalar(sql, args=()):
+            with closing(plane.conn.execute(sql, args)) as cursor:
+                return cursor.fetchone()
+
+        try:
+            if (time.monotonic() >= self.deadline or not live()
+                    or plane.conn.in_transaction
+                    or current_schema_version(plane.conn) != SCHEMA_VERSION):
+                return False
+            cookie = scalar("PRAGMA schema_version")
+            if cookie is None:
+                return False
+            queued = scalar(
+                "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                (self.auth.machine_id,))
+            return (queued is None and not plane.conn.in_transaction
+                    and live() and scalar("PRAGMA schema_version") == cookie
+                    and current_schema_version(plane.conn) == SCHEMA_VERSION
+                    and time.monotonic() < self.deadline)
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            return False
 
     def _idle_probe(self):
         reader = getattr(self.handler.server, "idle_probe_reader", None)
@@ -4876,7 +4925,7 @@ def make_handler(allocator):
 
         def _defer_claim(self, plane, auth, limit, hold):
             task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold)
-            return task.register()
+            return task.register(plane)
 
         def log_message(self, fmt, *args):
             # BaseHTTPRequestHandler includes the CONNECT request target in

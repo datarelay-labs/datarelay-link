@@ -367,6 +367,110 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         with self.assertRaises((http.client.RemoteDisconnected, OSError)):
             held.getresponse()
 
+    def test_deferred_registration_first_look_uses_request_plane_only_when_idle(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import sqlite3
+        for case in ("idle", "queued", "transaction", "changed-db", "schema-error", "expired"):
+            with self.subTest(case=case):
+                coordinator = mock.Mock()
+                coordinator.reserve.return_value = 11
+                server = SimpleNamespace(native_deferred=coordinator,
+                                         defer_current_request=mock.Mock())
+                handler = SimpleNamespace(server=server, send_json=mock.Mock())
+                auth = SimpleNamespace(machine_id=MACHINE_A)
+                task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                                       self.seed, auth, 1, 25)
+                job = None
+                def subscribe(*args, **kwargs):
+                    nonlocal job
+                    # A commit after the initial claim but before the
+                    # registration look must not be lost.
+                    if case == "queued":
+                        job = self.seed.enqueue_ai_job(principal_id=None, endpoint_object_id=None,
+                            client_id=MACHINE_A, capability="read_file",
+                            arguments={"path":"/fixture"}, patterns=["/fixture"], timeout=30)
+                    return mock.Mock()
+                watcher = SimpleNamespace(subscribe=subscribe)
+                if case == "transaction":
+                    self.seed.conn.execute("BEGIN")
+                if case == "changed-db":
+                    task.db_identity = (-1, -1)
+                if case == "expired":
+                    task.deadline = time.monotonic() - 1
+                try:
+                    with mock.patch("drlink_db_watch.get_watcher", return_value=watcher), \
+                         mock.patch.object(self.allocator, "open_ai_request_plane") as opened, \
+                         mock.patch("drlink_control_db.current_schema_version",
+                                    side_effect=sqlite3.OperationalError("fixture")
+                                    if case == "schema-error" else None,
+                                    return_value=2):
+                        self.assertTrue(task.register(self.seed))
+                        opened.assert_not_called()
+                        handler.send_json.assert_not_called()
+                    activate, _abort = server.defer_current_request.call_args.args
+                    activate()
+                    delay = coordinator.arm.call_args.args[1]
+                    if case == "idle":
+                        self.assertFalse(task._first_step)
+                        self.assertGreater(delay, 0)
+                        self.assertLessEqual(delay, 1)
+                    else:
+                        self.assertTrue(task._first_step)
+                        self.assertEqual(delay, 0)
+                    # The task never retains or closes the original plane.
+                    self.assertFalse(any(v is self.seed for v in vars(task).values()))
+                    self.assertEqual(self.seed.conn.execute("SELECT 1").fetchone()[0], 1)
+                finally:
+                    if self.seed.conn.in_transaction:
+                        self.seed.conn.execute("ROLLBACK")
+                    if job is not None:
+                        self.seed.conn.execute("DELETE FROM ai_jobs WHERE id=?", (job,))
+
+    def test_registration_retains_pending_wake_before_delayed_arm(self):
+        from drlink_mcp_runtime import open_native_deadline_queue
+        from types import SimpleNamespace
+        from unittest import mock
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("native queue unavailable")
+        self.addCleanup(queue.close)
+        self.addCleanup(queue.stop)
+        coordinator = SimpleNamespace(reserve=lambda task: queue.reserve(),
+            notify=queue.notify, arm=queue.arm, cancel=queue.remove)
+        server = SimpleNamespace(native_deferred=coordinator,
+                                 defer_current_request=mock.Mock())
+        handler = SimpleNamespace(server=server, send_json=mock.Mock())
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
+            SimpleNamespace(machine_id=MACHINE_A), 1, 25)
+        callbacks = []
+        def subscribe(*args, **kwargs):
+            callbacks.append(kwargs["on_signal"])
+            return mock.Mock()
+        with mock.patch("drlink_db_watch.get_watcher",
+                        return_value=SimpleNamespace(subscribe=subscribe)):
+            self.assertTrue(task.register(self.seed))
+        self.assertFalse(task._first_step)
+        callbacks[0]()  # enqueue signal between idle look and activation
+        activate, _abort = server.defer_current_request.call_args.args
+        activate()
+        # Use a thread and timeout; the queue must take the already-pending
+        # notification, not wait for the one-second idle timer.
+        import threading
+        tokens = []
+        done = threading.Event()
+        def take():
+            tokens.append(queue.take())
+            done.set()
+        thread = threading.Thread(target=take)
+        thread.start()
+        try:
+            self.assertTrue(done.wait(.5))
+            self.assertEqual(tokens, [task.token])
+        finally:
+            queue.stop()
+            thread.join(2)
+
     def test_deferred_idle_probe_never_returns_a_response_or_bypasses_full_validation(self):
         from types import SimpleNamespace
         from unittest import mock
@@ -586,11 +690,24 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                     self.assertTrue(entered.wait(3))
                     check_busy_then_complete(jobs[0])
                     release.set()
-                    self.assertTrue(resumed.wait(3))
-                    check_busy_then_complete(jobs[1])
+                    # Wait until the claim is registered and the initial
+                    # handler has unwound, then wake real queued work. An
+                    # empty first continuation is no longer mandatory.
+                    deadline = time.monotonic() + 3
+                    while watcher.subscription_count() < 1 and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    self.assertEqual(watcher.subscription_count(), 1)
+                    self.assertTrue(server._slot_sem.acquire(timeout=3))
+                    try:
+                        self.assertTrue(server._slot_sem.acquire(timeout=3))
+                        server._slot_sem.release()
+                    finally:
+                        server._slot_sem.release()
                     new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
                         client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
                         patterns=["/fixture"],timeout=30)
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
                     resume_release.set()
                     reply = verified(pending.result(timeout=5))
                     self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
