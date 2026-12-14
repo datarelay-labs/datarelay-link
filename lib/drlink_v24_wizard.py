@@ -1617,10 +1617,24 @@ def _external_ai_connection(plane, name, io, provider):
     row = plane.conn.execute(
         "SELECT r.*, p.name AS identity_name FROM ai_oauth_pending r JOIN ai_principals p ON p.id=r.principal_id WHERE r.id=?",
         (pending,)).fetchone()
-    if (row is None or row["status"] != "pending" or row["consumed_at"]
-            or plane._oauth_pending_expired(row) or row["resource"] != resource
-            or row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL)):
-        raise ControlPlaneError("No matching active OAuth request for this Identity and MCP endpoint. No approval was applied.")
+    if row is None:
+        reason = "OAuth request not found; copy the current browser request ID"
+    elif row["consumed_at"] or row["status"] != "pending":
+        reason = "OAuth request is no longer pending; start a new request"
+    elif plane._oauth_pending_expired(row):
+        reason = "OAuth request expired; start a new request"
+    elif row["resource"] != resource:
+        reason = "OAuth request belongs to a different MCP endpoint"
+    elif (row["identity_name"] != OAUTH_UNBOUND_PRINCIPAL
+          and (plane._lookup_dcr_client(row["client_id"]) is not None
+               or row["client_id"] != row["identity_name"])):
+        reason = "Legacy OAuth application request was bound before approval; start a new OAuth request"
+    elif row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL):
+        reason = "OAuth request belongs to a different AI Identity"
+    else:
+        reason = None
+    if reason:
+        raise ControlPlaneError(reason + ". No approval was applied.")
     # repr prevents control characters in externally supplied metadata from
     # rewriting the terminal review. Never display codes, verifiers or tokens.
     for label, value in (("AI Identity", name), ("Request ID", pending),
