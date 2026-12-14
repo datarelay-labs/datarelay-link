@@ -379,7 +379,9 @@ An optional `publicHostname` is a canonical fully qualified DNS name. It must
 be unique among active Server Remote Services; DNS and the backend TLS
 certificate are operator-managed. The Server allocated port remains in use.
 Omitting the field preserves an existing assignment; set it to `null` to clear
-it.
+it (an empty string is the legacy equivalent). Ordinary merge omission remains
+a no-op. Exact Agent revision rollback materializes an unset alias from a
+canonical historical snapshot as an explicit clear.
 
 Supported:
 
