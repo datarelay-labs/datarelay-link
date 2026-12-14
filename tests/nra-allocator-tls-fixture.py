@@ -318,6 +318,153 @@ def install_full_connection_experiment(module, pool):
     module._close_control_plane = close_request
 
 
+class ObservedDeadlineQueue:
+    """Bounded fixture observations of readiness and worker residence.
+
+    Native take is the sole dequeue authority. Timestamps at the Python
+    boundary approximate its linearization point; no queue contents or job
+    identity escape the fixture. Notifications during a disarmed interval
+    are retained, just as in the native queue.
+    """
+    def __init__(self, queue, profile):
+        self.queue, self.profile = queue, profile
+        self.lock = threading.Lock()
+        self.entries = {}
+        self.taken = {}
+
+    def __getattr__(self, name):
+        return getattr(self.queue, name)
+
+    def reserve(self):
+        with self.lock:
+            token = self.queue.reserve()
+            if token:
+                self.entries[token] = [None, None, None]
+            return token
+
+    def arm(self, token, delay):
+        with self.lock:
+            start = time.perf_counter_ns()
+            result = self.queue.arm(token, delay)
+            if result and token in self.entries:
+                self.entries[token][0] = start + max(0, int(delay*1000))*1000000
+                self.entries[token][2] = start
+                self.taken.pop(token, None)
+            return result
+
+    def notify(self, token):
+        with self.lock:
+            start = time.perf_counter_ns()
+            result = self.queue.notify(token)
+            if result and token in self.entries and self.entries[token][1] is None:
+                self.entries[token][1] = start
+            return result
+
+    def take(self):
+        token = self.queue.take()
+        end = time.perf_counter_ns()
+        if token:
+            with self.lock:
+                entry = self.entries.get(token)
+                if entry is not None:
+                    due, signal, armed_at = entry
+                    ready = [(stamp, kind) for stamp,kind in
+                             ((due,"timer"),(max(signal,armed_at) if signal is not None and armed_at is not None else None,"notify"))
+                             if stamp is not None and stamp<=end]
+                    if ready:
+                        stamp, kind = min(ready)
+                        self.profile.observe_queue("ready_to_take_"+kind, end-stamp)
+                    self.entries[token] = [None, signal if signal is not None and signal>end else None, None]
+                    self.taken[token] = end
+        return token
+
+    def begin(self, token, label):
+        with self.lock:
+            stamp = self.taken.get(token)
+        if stamp is not None:
+            self.profile.observe_queue(label, time.perf_counter_ns()-stamp)
+
+    def remove(self, token):
+        with self.lock:
+            self.entries.pop(token,None)
+            self.taken.pop(token,None)
+            return self.queue.remove(token)
+
+
+def classify_idle(task):
+    """A read-only scheduling hint, never a response or authorization."""
+    with task._lock:
+        if task._closed or task._first_step or time.monotonic() >= task.deadline:
+            return None
+        if not task._idle_probe():
+            return None
+        remaining = task.deadline-time.monotonic()
+        return min(1.0,remaining) if remaining>0 else None
+
+
+def install_idle_classifier_experiment(module, profile):
+    # Only one dispatcher may own a disarmed token. Keep the original bounded
+    # pool and claim/active admission for every full step; an idle hint may
+    # rearm without occupying one of those permits. There is no new backlog.
+    owner = module.BOUNDED.DeferredRequests
+
+    def dispatch(coordinator):
+        while True:
+            token = coordinator.queue.take()
+            if not token:
+                return
+            with coordinator._lock:
+                task = coordinator._tasks.get(token)
+                closing = coordinator._closed
+            if task is None or closing:
+                coordinator.cancel(token)
+                continue
+            started = (time.perf_counter_ns(),time.thread_time_ns())
+            delay = None
+            failed = True
+            try:
+                delay = classify_idle(task)
+                failed = False
+            except Exception as exc:
+                # Error must go through the original full validated step.
+                module.BOUNDED._LOG.warning("fixture idle classification failed (%s)",type(exc).__name__)
+            finally:
+                if profile is not None:
+                    profile.record("idle_classifier_idle" if delay is not None else "idle_classifier_full",started,failed)
+            if delay is not None:
+                if profile is not None:
+                    coordinator.queue.begin(token,"take_to_idle_rearm")
+                coordinator.arm(token,delay)
+                continue
+            coordinator._workers.acquire()
+            if not coordinator.server.try_claim_work():
+                coordinator._workers.release()
+                coordinator.arm(token,.01)
+                continue
+            if not coordinator.server._slot_sem.acquire(timeout=.1):
+                coordinator.server.release_claim_work()
+                coordinator._workers.release()
+                coordinator.arm(token,.01)
+                continue
+            with coordinator._lock:
+                live = coordinator._tasks.get(token) is task and not coordinator._closed
+            if not live:
+                coordinator.server._slot_sem.release()
+                coordinator.server.release_claim_work()
+                coordinator._workers.release()
+                coordinator.cancel(token)
+                continue
+            try:
+                coordinator._pool.submit(coordinator._resume,token,task)
+            except RuntimeError:
+                coordinator.server._slot_sem.release()
+                coordinator.server.release_claim_work()
+                coordinator._workers.release()
+                coordinator.cancel(token)
+
+    owner._dispatch = dispatch
+
+
 class AllocatorStageProfile:
     """Fixture-only aggregate timings; fixed labels, no request values.
 
@@ -328,6 +475,30 @@ class AllocatorStageProfile:
         self._lock = threading.Lock()
         self._rows = {}
         self._jobs = {}
+        self._queue_samples = {}
+
+    def observe_queue(self, label, elapsed_ns):
+        with self._lock:
+            row = self._queue_samples.setdefault(label, [])
+            # Bounded samples; explicit failure rather than silent truncation.
+            if len(row)>=100000:
+                raise RuntimeError("fixture queue observation limit exceeded")
+            row.append(max(0,elapsed_ns))
+
+    def install_queue_profile(self, module):
+        import drlink_mcp_runtime as runtime
+        original = runtime.open_native_deadline_queue
+        def open_queue(capacity):
+            queue = original(capacity)
+            return ObservedDeadlineQueue(queue,self) if queue is not None else None
+        runtime.open_native_deadline_queue = open_queue
+        owner = module.BOUNDED.DeferredRequests
+        resume = owner._resume
+        @wraps(resume)
+        def measured(coordinator,token,task):
+            coordinator.queue.begin(token,"take_to_worker")
+            return resume(coordinator,token,task)
+        owner._resume = measured
 
     def record(self, name, started, failed):
         elapsed = time.perf_counter_ns() - started[0]
@@ -469,6 +640,7 @@ class AllocatorStageProfile:
         self.wrap_deferred_step(module.DeferredAllocatorClaim)
         self.wrap(module.DeferredAllocatorClaim, "_idle_probe", "deferred_idle_probe")
         self.wrap(module.BOUNDED.DeferredRequests, "_resume", "deferred_worker")
+        self.install_queue_profile(module)
         self.wrap(control, "open_control_db", "db_open_initialize")
         self.wrap(db, "integrity_check", "db_integrity_check")
         self.wrap_writer_scope(db.ConnectionWriter, "batch", "schema_writer", lambda w: w.conn)
@@ -495,7 +667,12 @@ class AllocatorStageProfile:
         with self._lock:
             data = {"schema": 1, "units": "nanoseconds", "scope": "fixture_wall_and_thread_cpu_inclusive",
                     "stages": {key: dict(row) for key, row in self._rows.items()},
-                    "job_timeline": self._jobs}
+                    "job_timeline": self._jobs,
+                    "queue_residence": {label: {"count":len(values),
+                        "p50_ms":round(sorted(values)[int(.5*(len(values)-1))]/1e6,3),
+                        "p95_ms":round(sorted(values)[int(.95*(len(values)-1))]/1e6,3),
+                        "max_ms":round(max(values)/1e6,3)}
+                        for label,values in self._queue_samples.items() if values}}
         pending = path.with_suffix(".tmp")
         pending.write_text(json.dumps(data, sort_keys=True))
         pending.replace(path)
@@ -534,7 +711,10 @@ def main(root, record):
     if pipeline_init not in ("0", "1") or (pipeline_init == "1" and
             (priority_init == "1" or init_limit is not None or full_reuse == "1")):
         raise RuntimeError("invalid fixture pipeline initialization experiment")
-    if schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
+    idle_classifier = os.environ.get("DRLINK_NRA_IDLE_CLASSIFIER","0")
+    if idle_classifier not in ("0","1"):
+        raise RuntimeError("invalid fixture idle classification experiment")
+    if idle_classifier == "1" or schedule == "fifo" or init_limit is not None or resume_workers is not None or idle_reuse is not None or full_reuse == "1" or priority_init == "1" or pipeline_init == "1":
         if (os.geteuid() == 0 or root.stat().st_uid != os.geteuid()
                 or root.parent != Path("/tmp").resolve()
                 or not root.name.startswith("drlink-nra-mcp-")
@@ -560,6 +740,8 @@ def main(root, record):
     if os.environ.get("DRLINK_NRA_ALLOCATOR_PROFILE") == "1":
         profile = AllocatorStageProfile()
         profile.install(module)
+    if idle_classifier == "1":
+        install_idle_classifier_experiment(module,profile)
     if schedule == "fifo":
         install_fifo_experiment(module, profile)
     if resume_workers is not None:

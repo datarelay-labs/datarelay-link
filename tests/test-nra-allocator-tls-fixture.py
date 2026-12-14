@@ -244,6 +244,60 @@ class PipelinedInitGateTests(unittest.TestCase):
         gate.validation.release()
 
 
+class IdleClassifierTests(unittest.TestCase):
+    def test_first_expiry_and_nonidle_keep_full_step(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_classifier",ROOT/"tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        task = SimpleNamespace(_lock=threading.RLock(),_closed=False,
+            _first_step=True,deadline=time.monotonic()+5,
+            _idle_probe=mock.Mock(return_value=True))
+        self.assertIsNone(fixture.classify_idle(task))
+        task._idle_probe.assert_not_called()
+        task._first_step=False
+        self.assertEqual(fixture.classify_idle(task),1.0)
+        task._idle_probe.return_value=False
+        self.assertIsNone(fixture.classify_idle(task))
+        task.deadline=time.monotonic()-1
+        task._idle_probe.reset_mock()
+        self.assertIsNone(fixture.classify_idle(task))
+        task._idle_probe.assert_not_called()
+
+    def test_observer_native_pending_notification_and_removal(self):
+        from drlink_mcp_runtime import open_native_deadline_queue
+        spec = importlib.util.spec_from_file_location(
+            "allocator_fixture_queue",ROOT/"tests/nra-allocator-tls-fixture.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        native = open_native_deadline_queue(2)
+        if native is None:
+            self.skipTest("native queue unavailable")
+        profile = fixture.AllocatorStageProfile()
+        queue = fixture.ObservedDeadlineQueue(native,profile)
+        try:
+            token = queue.reserve()
+            self.assertTrue(queue.notify(token))
+            self.assertTrue(queue.arm(token,1))
+            self.assertEqual(queue.take(),token)
+            queue.begin(token,"take_to_worker")
+            self.assertTrue(queue.notify(token))
+            self.assertTrue(queue.arm(token,1))
+            self.assertEqual(queue.take(),token)
+            self.assertTrue(queue.remove(token))
+            self.assertEqual(len(queue.entries),0)
+            self.assertEqual(len(queue.taken),0)
+            self.assertEqual(len(profile._queue_samples["ready_to_take_notify"]),2)
+            self.assertEqual(len(profile._queue_samples["take_to_worker"]),1)
+        finally:
+            queue.stop()
+            queue.close()
+
+
 class IdleProbeReaderTests(unittest.TestCase):
     def setUp(self):
         from drlink_control_plane import ControlPlane
