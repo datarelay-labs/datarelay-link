@@ -104,7 +104,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         import threading
         from unittest import mock
-        entered = threading.Barrier(2)
+        entered = threading.Barrier(3)
         release = threading.Event()
         lock = threading.Lock()
         opened = []
@@ -116,7 +116,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             with lock:
                 calls += 1
                 number = calls
-            if number == 1:
+            if number <= 2:
                 entered.wait(timeout=5)
                 if not release.wait(5):
                     raise RuntimeError("test gate timeout")
@@ -128,7 +128,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                 try:
                     entered.wait(timeout=5)
                     with lock:
-                        self.assertEqual(calls,1)
+                        self.assertEqual(calls,2)
                     self.assertFalse(self.allocator._ai_init_gate.acquire(blocking=False))
                 finally:
                     release.set()

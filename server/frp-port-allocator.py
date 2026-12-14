@@ -2252,10 +2252,10 @@ class Allocator:
         self._ai_job_planes = []
         self._ai_job_planes_lock = threading.Lock()
         self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
-        # SQLite has one writer. Serialize request initialization (including
-        # persistent PRAGMAs) to reduce competing writer admission. Each request
-        # retains its own fully validated plane; no Registry Lock is held here.
-        self._ai_init_gate = threading.BoundedSemaphore(1)
+        # SQLite has one writer. Limit simultaneous request initialization
+        # (including persistent PRAGMAs) before entering its busy handler.
+        # No plane, transaction or Registry Lock is shared or retained here.
+        self._ai_init_gate = threading.BoundedSemaphore(2)
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
