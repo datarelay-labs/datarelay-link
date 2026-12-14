@@ -429,6 +429,42 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                         self.assertEqual(handler.send_json.call_args.args[0], 503)
                     opened.close.assert_called_once()
 
+    def test_deferred_claim_rejects_actual_same_path_database_replacement(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest import mock
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                               self.seed, auth, 1, 25)
+        path = self.seed.db_file
+        replacement = path.with_name("fixture-replacement.db")
+        # Use a complete SQLite backup and replace only this disposable DB.
+        # Close both connections so no old WAL remains attached.
+        target = sqlite3.connect(str(replacement))
+        try:
+            self.seed.conn.backup(target)
+        finally:
+            target.close()
+        self.seed.close()
+        os.replace(str(replacement), str(path))
+        st = path.stat()
+        self.assertNotEqual((st.st_dev, st.st_ino), task.db_identity)
+        self.assertFalse(task._idle_probe())
+        with mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim") as resume:
+            self.assertIsNone(task.step())
+            resume.assert_not_called()
+        self.assertEqual(handler.send_json.call_args.args[0], 503)
+        # The new DB itself remains usable; the old admission alone is refused.
+        opened = self.allocator.open_ai_request_plane()
+        self.assertIsNotNone(opened)
+        try:
+            self.assertEqual(opened.conn.execute(
+                "SELECT id FROM clients WHERE id=?", (MACHINE_A,)).fetchone()[0], MACHINE_A)
+        finally:
+            opened.close()
+
     def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
         """Actual TLS: both admission and resume share a claim-only limit.
 
