@@ -103,6 +103,34 @@ def start_signed_fixtures(root, plane, names):
     return roots, record
 
 
+class RpcResponseFailure(RuntimeError):
+    def __init__(self, details):
+        super().__init__("MCP correlation or result contract failure")
+        self.details = details
+
+
+def require_rpc_result(raw, expected_id, latency):
+    try:
+        message = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise RpcResponseFailure({"reason": "invalid_json", "latency": latency}) from None
+    if (not isinstance(message, dict) or message.get("id") != expected_id
+            or not isinstance(message.get("result"), dict) or "error" in message):
+        reply = message if isinstance(message, dict) else {}
+        error = reply.get("error")
+        details = {"reason": "rpc_error" if isinstance(error, dict) else "contract",
+                   "id_matches": reply.get("id") == expected_id,
+                   "latency": latency}
+        if isinstance(error, dict):
+            # Record the protocol error code only; do not copy arbitrary
+            # response data or credentials to benchmark evidence.
+            code = error.get("code")
+            if type(code) is int:
+                details["rpc_code"] = code
+        raise RpcResponseFailure(details)
+    return message["result"]
+
+
 def authenticated_machine_ids(root, management_path):
     if management_path == "allocator_tls":
         store = root / "mgmt-nonces.json"
@@ -429,10 +457,7 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
             latency = (time.monotonic()-start)*1000
             if status != 200:
                 return status, {}, latency
-            message = json.loads(raw)
-            if message.get("id") != i or "result" not in message:
-                raise RuntimeError("MCP correlation or result contract failure")
-            return status, message["result"], latency
+            return status, require_rpc_result(raw, i, latency), latency
         extra = launch_signed_fixtures(root,agent_roots,enrollment,env,stack,names,groups,hold_ms,report,management_path) if managed else {}
         if managed:
             report["authenticated_agent_count"] = len(authenticated_machine_ids(root, management_path))
@@ -493,7 +518,14 @@ def run(output, operation, report, agent_count=2, groups=2, hold_ms=1000, profil
                             if managed:
                                 name = "read_file"
                                 args = {"endpoint":names[i%target_count],"path":str(path)}
-                            code, result, latency = call(repeat*1000+count*40+i, name, args)
+                            try:
+                                code, result, latency = call(repeat*1000+count*40+i, name, args)
+                            except RpcResponseFailure as exc:
+                                return {"http": 200, "failure": str(exc), "index": i,
+                                        **exc.details}
+                            except (OSError, http.client.HTTPException) as exc:
+                                return {"http": None, "failure": type(exc).__name__,
+                                        "index": i, "latency": None}
                             payload = result.get("structuredContent",{})
                             valid = (payload.get("content_b64") == expected if operation in ("server_read_file","managed_read_file")
                                      else payload.get("target") == "server:self")

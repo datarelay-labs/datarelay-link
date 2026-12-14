@@ -16,6 +16,19 @@ spec.loader.exec_module(driver)
 
 
 class SignedManagementFixtureTests(unittest.TestCase):
+    def test_rpc_failure_receipt_preserves_code_without_response_data(self):
+        self.assertEqual(driver.require_rpc_result(b'{"id": 7, "result": {}}', 7, 1.0), {})
+        for raw, expected in (
+            (b'{"id":7,"error":{"code":-32001,"data":{"private":"not logged"}}}', -32001),
+            (b'{"id":8,"result":{}}', None),
+            (b'invalid JSON', None),
+        ):
+            with self.subTest(raw=raw), self.assertRaises(driver.RpcResponseFailure) as caught:
+                driver.require_rpc_result(raw, 7, 2.0)
+            self.assertEqual(caught.exception.details.get("rpc_code"), expected)
+            self.assertNotIn("data", caught.exception.details)
+            self.assertNotIn("private", str(caught.exception.details))
+
     def test_signed_tls_and_legacy_fixture_start_and_shutdown(self):
         from drlink_mcp_runtime import open_native_deadline_queue
         queue = open_native_deadline_queue(1)
