@@ -4,7 +4,6 @@
 //! authority watch starts true; ANY change or sender loss permanently revokes it.
 //! No forwarding while initial/periodic authorization is pending.
 use super::{Buffer, CHUNK, MAX_BUFFER};
-use bytes::BufMut;
 use std::{
     future::Future, io,
     sync::atomic::{AtomicU64, Ordering},
@@ -95,22 +94,12 @@ fn buffer() -> Buffer {
     }
 }
 
-fn read_into_buffer(stream: &TcpStream, buffer: &mut Buffer) -> io::Result<usize> {
-    // The same read quantum and pending-byte ceiling as the scratch path.
-    // Tokio advances initialized bytes only after a successful read.
-    let n = CHUNK.min(buffer.available());
-    debug_assert!(n > 0);
+fn append(buffer: &mut Buffer, bytes: &[u8]) {
+    debug_assert!(bytes.len() <= buffer.available());
     if buffer.bytes.capacity() == 0 {
         buffer.bytes.reserve_exact(MAX_BUFFER);
     }
-    if MAX_BUFFER - buffer.bytes.len() < n {
-        buffer.compact();
-    }
-    // A Vec implements BufMut with a growable capacity. Limit explicitly
-    // so a socket read can never extend this bounded queue or change its
-    // per-event authorization/deadline contract.
-    let mut tail = (&mut buffer.bytes).limit(n);
-    stream.try_read_buf(&mut tail)
+    buffer.push(bytes);
 }
 
 fn retryable(error: &io::Error) -> bool {
@@ -192,9 +181,10 @@ where
     let (mut c2u, mut u2c) = (buffer(), buffer());
     let mut gauge = BufferGauge::new();
     let (mut cr, mut ur, mut cw, mut uw) = (true, true, true, true);
-    // Only HTTP response-only mode needs a discard buffer. Normal
-    // forwarding reads directly into its bounded directional queue.
-    let mut discard = Vec::new();
+    // Allocate on first read; idle tasks do not carry a 64 KiB scratch.
+    // Match the legacy native read quantum while retaining per-event policy
+    // checks, bounded buffers and fair readiness selection.
+    let mut scratch = Vec::new();
     let mut last_data = now;
     let mut next_check = now; // Initial authorization before touching payload.
     let mut closed = Outcome::ClientClosed;
@@ -274,15 +264,11 @@ where
             Event::Deadline => continue,
             Event::Revoked => break Outcome::PolicyRevoked,
             Event::ClientRead(Ok(())) => {
-                let read = if response_only {
-                    if discard.is_empty() {
-                        discard.resize(CHUNK, 0);
-                    }
-                    client.try_read(&mut discard)
-                } else {
-                    read_into_buffer(&client, &mut c2u)
-                };
-                match read {
+                if scratch.is_empty() {
+                    scratch.resize(CHUNK, 0);
+                }
+                let n = scratch.len().min(c2u.available());
+                match client.try_read(&mut scratch[..n]) {
                     Ok(0) => cr = false,
                     Ok(_) if response_only => {
                         // Extra/pipelined request bytes are discarded. Never
@@ -292,7 +278,8 @@ where
                             uw = false;
                         }
                     }
-                    Ok(_) => {
+                    Ok(n) => {
+                        append(&mut c2u, &scratch[..n]);
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,
@@ -300,12 +287,17 @@ where
                 }
             }
             Event::UpstreamRead(Ok(())) => {
-                match read_into_buffer(&upstream, &mut u2c) {
+                if scratch.is_empty() {
+                    scratch.resize(CHUNK, 0);
+                }
+                let n = scratch.len().min(u2c.available());
+                match upstream.try_read(&mut scratch[..n]) {
                     Ok(0) => {
                         ur = false;
                         closed = Outcome::UpstreamClosed;
                     }
-                    Ok(_) => {
+                    Ok(n) => {
+                        append(&mut u2c, &scratch[..n]);
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,
