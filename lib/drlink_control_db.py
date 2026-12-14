@@ -789,13 +789,33 @@ def _apply_trusted_schema_off(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA trusted_schema = OFF")
 
 
+def _ensure_application_id(conn: sqlite3.Connection) -> None:
+    """Validate the persistent header without a redundant writer admission.
+
+    SQLite takes the WAL writer slot even when the assigned value is already
+    current. Read afresh on each open; missing or different IDs still use
+    the original repair path and propagate any write/verification failure.
+    """
+    def read_id():
+        with closing(conn.execute("PRAGMA application_id")) as cursor:
+            row = cursor.fetchone()
+        if row is None:
+            raise sqlite3.OperationalError("application_id unavailable")
+        return int(row[0])
+
+    if read_id() != APPLICATION_ID:
+        conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
+        if read_id() != APPLICATION_ID:
+            raise sqlite3.OperationalError("application_id repair not verified")
+
+
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = FULL")
     conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
     _apply_trusted_schema_off(conn)
-    conn.execute("PRAGMA application_id = %s" % APPLICATION_ID)
+    _ensure_application_id(conn)
 
 
 def current_schema_version(conn: sqlite3.Connection) -> int:
