@@ -52,6 +52,32 @@ class CimdMetadataHandler(BaseHTTPRequestHandler):
 
 
 class RustNativeMcpE2E(unittest.TestCase):
+    def test_invalid_retention_rejects_native_listener_startup(self):
+        binary = Path(os.environ.get(
+            "DRLINK_MCP_SERVER_BINARY",
+            str(ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"),
+        ))
+        self.assertTrue(binary.is_file(), "build the pinned Rust server before this test")
+        with tempfile.TemporaryDirectory(prefix="drlink-mcp-retention-") as root:
+            control = Path(root) / "control.sock"
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("DRLINK_", "FRP_"))}
+            env.update({
+                "DRLINK_MCP_LISTEN": "127.0.0.1",
+                "DRLINK_MCP_PORT": "0",
+                "DRLINK_MCP_ROOT": root,
+                "DRLINK_MCP_CONTROL_SOCKET": str(control),
+                "DRLINK_MCP_CONTROL_PROGRAM": str(ROOT / "lib/drlink_mcp_control.py"),
+                "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "invalid",
+            })
+            result = subprocess.run([str(binary)], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("configuration error", result.stderr)
+            self.assertIn("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", result.stderr)
+            self.assertIn("startup failed", result.stderr)
+            self.assertFalse(control.exists())
+
     def test_streamable_http_oauth_and_current_ai_access(self):
         binary = Path(os.environ.get(
             "DRLINK_MCP_SERVER_BINARY",

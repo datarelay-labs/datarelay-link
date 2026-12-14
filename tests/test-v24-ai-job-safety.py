@@ -734,35 +734,38 @@ class AiJobSafetyTests(unittest.TestCase):
             list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
         )
 
-    def test_bridge_serve_refuses_invalid_spool_retention_before_listening(self):
+    def test_control_authority_refuses_invalid_spool_retention_before_listening(self):
+        import drlink_mcp_control as control_mod
         import drlink_mcp_bridge as bridge_mod
 
+        path = Path(self.server_tmp) / "control.sock"
         for value in ("invalid", "0", "-1", str(366 * 24 * 60 * 60)):
-            for workers in (1, 2):
-                with self.subTest(value=value, workers=workers), mock.patch.dict(
-                    os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": value}
-                ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd, mock.patch.object(
-                    bridge_mod, "_supervise"
-                ) as supervise, mock.patch.object(bridge_mod, "MCPBridge") as bridge_cls:
-                    with self.assertRaisesRegex(
-                        ControlPlaneError, "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS"
-                    ):
-                        bridge_mod.serve("127.0.0.1", 0, root=self.server_tmp, workers=workers)
-                    httpd.assert_not_called()
-                    supervise.assert_not_called()
-                    bridge_cls.assert_not_called()
+            with self.subTest(value=value), mock.patch.dict(
+                os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": value}
+            ), mock.patch.object(control_mod, "BoundedControlServer") as server, mock.patch.object(
+                bridge_mod, "MCPBridge"
+            ) as bridge_cls:
+                with self.assertRaisesRegex(
+                    ControlPlaneError, "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS"
+                ):
+                    control_mod.serve_control_socket(str(path), root=self.server_tmp)
+                server.assert_not_called()
+                bridge_cls.assert_not_called()
+                self.assertFalse(path.exists())
 
-    def test_bridge_main_reports_invalid_spool_retention_as_configuration_error(self):
-        import drlink_mcp_bridge as bridge_mod
+    def test_control_main_reports_invalid_spool_retention_as_configuration_error(self):
+        import drlink_mcp_control as control_mod
 
+        path = Path(self.server_tmp) / "control.sock"
         with mock.patch.dict(
             os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "abc"}
-        ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd:
+        ), mock.patch.object(control_mod, "BoundedControlServer") as server:
             with self.assertRaises(SystemExit) as raised:
-                bridge_mod.main(["--listen", "127.0.0.1", "--port", "0", "--workers", "1"])
+                control_mod.main(["--socket", str(path), "--root", self.server_tmp])
         self.assertIn("configuration error", str(raised.exception))
         self.assertIn("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", str(raised.exception))
-        httpd.assert_not_called()
+        server.assert_not_called()
+        self.assertFalse(path.exists())
 
     def test_invalid_retention_setting_does_not_turn_legacy_rows_into_output_lost(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)

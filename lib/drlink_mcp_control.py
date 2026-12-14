@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import drlink_mcp_bridge as bridge_module  # noqa: E402
 from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import ai_job_spool_retention_seconds  # noqa: E402
 
 MAX_FRAME = 2 * 1024 * 1024
 # Mirrors the sum of the Rust transport lane capacities. No unbounded queue.
@@ -275,6 +276,9 @@ class BoundedControlServer(socketserver.UnixStreamServer):
 
 
 def serve_control_socket(path: str, root: str | None = None) -> None:
+    # The Rust listener starts only after this authority creates its private
+    # socket. Reject invalid retention before DB recovery or socket creation.
+    ai_job_spool_retention_seconds()
     socket_path = Path(path)
     if not socket_path.is_absolute():
         raise SystemExit("control socket path must be absolute")
@@ -350,7 +354,10 @@ def main(argv=None) -> int:
     parser.add_argument("--socket", required=True)
     parser.add_argument("--root")
     args = parser.parse_args(argv)
-    serve_control_socket(args.socket, args.root)
+    try:
+        serve_control_socket(args.socket, args.root)
+    except ControlPlaneError as exc:
+        raise SystemExit("configuration error: %s" % exc) from None
     return 0
 
 
