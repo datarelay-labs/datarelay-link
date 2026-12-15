@@ -601,14 +601,21 @@ def assert_private_web_relay_config_change(path,cfg):
     path=Path(path)
     root=path.resolve().parent.parent.parent
     old=load_config(path) if path.is_file() else {}
-    fields=("web_relay_port_start","web_relay_port_end")
+    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port")
     if not any(k in old or k in cfg for k in fields):
         return
     from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,infrastructure_ports,
                                           service_port_range,tcp_relay_port_range)
-    from frp_frontend import read_web_relay_port_inventory,load_external_vhosts,_external_reserved_ports
+    from frp_frontend import (read_web_relay_port_inventory,load_external_vhosts,
+                              _external_reserved_ports,relay_qualification_port,
+                              assert_web_relay_quiescent)
+    selected=relay_qualification_port(cfg)
+    if old.get('web_relay_qualification_http_port')!=selected:
+        assert_web_relay_quiescent(str(root))
     pool=web_relay_port_pool(cfg)
     leased,direct=read_web_relay_port_inventory(str(root))
+    if selected is not None and selected in direct:
+        raise ConfigError("qualification HTTP port overlaps retained Direct ingress reservation")
     if not leased<=pool:
         raise ConfigError("private relay leases must be retired before changing pool")
     if direct:
@@ -620,6 +627,7 @@ def assert_private_web_relay_config_change(path,cfg):
             raise ConfigError("configuration overlaps retained Direct ingress reservation")
     if not pool:
         return
+    reserved=pool|direct|({selected} if selected is not None else set())
     registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
     if not registry.is_absolute() or (root!=Path("/") and root not in registry.resolve().parents):
         raise ConfigError("private relay registry path differs from Server root")
@@ -631,9 +639,9 @@ def assert_private_web_relay_config_change(path,cfg):
         for client in state["clients"].values():
             for svc in client.get("services",{}).values():
                 occupied.add(coerce_port(svc.get("remote_port")))
-        if (pool|direct)&occupied:
+        if reserved&occupied:
             raise ConfigError("private relay reservation overlaps an existing public reservation")
-    if (pool|direct)&{v["backend_port"] for v in load_external_vhosts(root)}:
+    if reserved&{v["backend_port"] for v in load_external_vhosts(root)}:
         raise ConfigError("private relay reservation overlaps external vhost backend")
     # Include canonical public-port ownership, not just registry projection.
     import sqlite3
@@ -645,14 +653,14 @@ def assert_private_web_relay_config_change(path,cfg):
             for table in ("port_reservations","published_services"):
                 occupied={r[0] for r in conn.execute(
                     "SELECT public_port FROM "+table+" WHERE released=0 AND public_port IS NOT NULL")}
-                if (pool|direct)&occupied:
+                if reserved&occupied:
                     raise ConfigError("private relay reservation overlaps existing SQLite public port")
 
 
 def atomic_write_config(path, cfg):
     path=Path(path)
     old=load_config(path) if path.name=="config.json" and path.parent.name=="drlink" and path.is_file() else {}
-    fields=("web_relay_port_start","web_relay_port_end")
+    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port")
     if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
         return _atomic_write_config_unlocked(path,cfg)
     # The existing caller owns the lifecycle lock. Serialize the check and

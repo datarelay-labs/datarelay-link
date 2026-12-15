@@ -2265,11 +2265,30 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         source=ROOT/'server/drlink-native-relay-prepare.service'
         unit=source.read_text()
         self.assertIn('Before=drlink-allocator.service drlink-frontend.service',unit)
-        self.assertIn('--provision-installed-source-topology',unit)
+        self.assertIn('--prepare-selected-installed-source-topology',unit)
         self.assertNotIn('--create-source-account',unit)
         install=(ROOT/'install-server.sh').read_text()
         enable=install.split('frp_server_enable_units() {',1)[1].split('\n}',1)[0]
         self.assertNotIn('drlink-native-relay-prepare',enable)
+
+    def test_canonical_qualification_selection_requires_explicit_valid_high_port(self):
+        fe=self.fe
+        self.assertIsNone(fe.relay_qualification_port({}))
+        cfg={'deployment_mode':'single443','web_relay_port_start':18000,
+             'web_relay_port_end':18099,'web_relay_qualification_http_port':18480}
+        self.assertEqual(fe.relay_qualification_port(cfg),18480)
+        for bad in (80,443,6103,18000,6001,6201,True,'18480'):
+            with self.subTest(port=bad),self.assertRaises(ValueError):
+                fe.relay_qualification_port(dict(cfg,web_relay_qualification_http_port=bad))
+        with self.assertRaises(ValueError):
+            fe.relay_qualification_port(dict(cfg,deployment_mode='direct'))
+        with mock.patch.object(fe,'installed_relay_selection',return_value=None) as selection, \
+                mock.patch.object(fe.InstalledNativeSourceTopology,'provision') as provision:
+            fe.main(['--prepare-selected-installed-source-topology'])
+            provision.assert_not_called()
+            selection.return_value=18480
+            fe.main(['--prepare-selected-installed-source-topology'])
+            provision.assert_called_once_with(create_account=False)
 
     def test_topology_identity_replacement_is_not_current(self):
         with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity), \

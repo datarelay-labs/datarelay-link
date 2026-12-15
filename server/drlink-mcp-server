@@ -12,4 +12,13 @@ if [[ ! -x "$binary" ]]; then
   echo "ERROR: missing Rust Native MCP server for $target" >&2
   exit 1
 fi
+# Same explicit canonical config selection as Allocator and preparation.
+# Ordinary standalone/fixture invocation keeps its existing environment.
+if [[ "${DRLINK_MCP_SELECT_NATIVE_RELAY:-}" == 1 ]]; then
+  [[ "$ROOT" == /usr/local/lib/drlink ]] || exit 1
+  selected="$(/usr/bin/python3 "$ROOT/frp_frontend.py" --installed-relay-selection)"
+  if [[ -n "$selected" ]]; then
+    export DRLINK_MCP_NATIVE_SOURCE_OBSERVER=1
+  fi
+fi
 exec "$binary" "$@"

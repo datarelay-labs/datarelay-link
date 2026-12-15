@@ -2374,7 +2374,7 @@ class Allocator:
         # allocator registry projection. Hold the existing registry transaction
         # while choosing/reserving a port. Do not infer free from corrupt state.
         try:
-            from frp_frontend import read_web_relay_leased_ports
+            from frp_frontend import read_web_relay_leased_ports,relay_qualification_port
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
             root=RP.root_from_cfg(self.cfg)
@@ -2383,7 +2383,11 @@ class Allocator:
             from frp_server_config import load_config
             path=Path(root or '/')/'etc/drlink/config.json'
             try:
-                protected.update(INFRA.web_relay_port_pool(load_config(path)))
+                current=load_config(path)
+                protected.update(INFRA.web_relay_port_pool(current))
+                selected=relay_qualification_port(current)
+                if selected is not None:
+                    protected.add(selected)
             except FileNotFoundError:
                 pass
             protected.update(read_web_relay_leased_ports(root))
@@ -5810,6 +5814,7 @@ class _InstalledRelayRecoveryFactory:
                     or qualification_http_port in set(_external_reserved_ports(allocator.cfg))|{6443,6103}):
                 raise ValueError('native relay qualification HTTP port conflicts with Server ports')
         self.qualification_http_port=qualification_http_port
+        self.config_selected_port=None
         self._attempted=False
         self._resources=None
         self.assert_current()
@@ -5828,6 +5833,10 @@ class _InstalledRelayRecoveryFactory:
                     or self.contract.source_observer.root!=Path('/')))):
             raise ValueError('installed relay recovery requires canonical allocator observation contract')
         tls._require_installed_source_service('drlink-allocator.service')
+        if self.config_selected_port is not None:
+            from frp_frontend import installed_relay_selection
+            if installed_relay_selection()!=self.config_selected_port:
+                raise ValueError('installed Relay selection changed; restart required')
 
     def ready(self):
         # Startup dependencies may not be ready while this service is
@@ -5872,6 +5881,7 @@ class _InstalledRelayRecoveryFactory:
                 workspace=Path('/run/drlink/allocator'),frps_binary=Path('/usr/local/bin/frps'),
                 installed_observer=self.observer,
                 qualification_http_port=self.qualification_http_port)
+            supervisor._config_selected_qualification_port=self.config_selected_port
             proof=tls.NativeRelayRouteProof(port=self.contract.port,management=self.contract.control,
                 relay_peers=supervisor.shared_control_route_peers,
                 retired_names=supervisor.shared_control_retired_names,management_contract=self.contract)
@@ -6171,6 +6181,18 @@ def main():
     allocator = Allocator(args.config)
     observer=None
     factory=None
+    # Only the canonical installed unit consumes the same explicit selection
+    # as MCP and boot preparation. Existing fixture flags retain their scope.
+    from frp_frontend import relay_qualification_port
+    selected=relay_qualification_port(allocator.cfg)
+    if selected is not None:
+        from frp_frontend import installed_relay_selection
+        if (Path(args.config)!=Path('/etc/drlink/config.json')
+                or installed_relay_selection()!=selected
+                or args.native_relay_qualification_http_port not in (None,selected)):
+            raise SystemExit('ERROR: installed Relay qualification selection mismatch')
+        args.native_relay_recovery=True
+        args.native_relay_qualification_http_port=selected
     if args.native_relay_recovery:
         from frp_infrastructure_ports import web_relay_port_pool
         if not web_relay_port_pool(allocator.cfg):
@@ -6185,6 +6207,7 @@ def main():
             options=({'qualification_http_port':args.native_relay_qualification_http_port}
                      if args.native_relay_qualification_http_port is not None else {})
             factory=_InstalledRelayRecoveryFactory(allocator,observer,**options)
+            factory.config_selected_port=selected
     try:
         allocator.load_registry()
     except RegistrySchemaError as exc:

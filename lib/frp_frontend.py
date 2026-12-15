@@ -39,6 +39,45 @@ ALLOCATOR_BACKEND_TLS_NAME = 'localhost'
 _SAFE_HOST = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
 
 
+def relay_qualification_port(cfg):
+    """Explicit installed qualification selection, never public activation."""
+    from frp_infrastructure_ports import web_relay_port_pool, service_port_range
+    key='web_relay_qualification_http_port'
+    if key not in cfg:
+        return None
+    port=cfg[key]
+    pool=web_relay_port_pool(cfg)
+    lo,hi=service_port_range(cfg)
+    if (normalize_deployment_mode(cfg.get('deployment_mode'))!='single443'
+            or not pool or type(port) is not int or not 1024<port<=65535
+            or lo<=port<=hi or port in pool
+            or port in set(_external_reserved_ports(cfg))|{6443,6103}):
+        raise ValueError('invalid explicit installed Relay qualification port')
+    return port
+
+
+def installed_relay_selection():
+    """Read one canonical Server selection without deriving a new authority."""
+    if sys.platform!='linux' or os.geteuid()!=0:
+        raise ValueError('installed Relay selection requires native Server root')
+    path=Path('/etc/drlink/config.json')
+    for parent in path.parents:
+        info=parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                or info.st_mode&0o022 or parent.resolve(strict=True)!=parent):
+            raise ValueError('installed Server config ancestry untrusted')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'r',encoding='utf-8') as stream:
+        info=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0
+                or info.st_mode&0o022 or info.st_size>1024*1024):
+            raise ValueError('installed Server config ownership unavailable')
+        cfg=json.loads(stream.read(1024*1024+1),object_pairs_hook=_unique_json)
+    if not isinstance(cfg,dict):
+        raise ValueError('invalid installed Server configuration')
+    return relay_qualification_port(cfg)
+
+
 class InstalledNativeSourceTopology:
     """Exact pre-provisioned source socket boundary for an installed owner.
 
@@ -5116,9 +5155,25 @@ def main(argv=None):
     parser.add_argument('--assert-web-relay-quiescent', action='store_true')
     parser.add_argument('--recover-installed-web-before-start', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--provision-installed-source-topology', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--prepare-selected-installed-source-topology', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--installed-relay-selection', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--create-source-account', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
+    if args.installed_relay_selection or args.prepare_selected_installed_source_topology:
+        if (args.create_source_account or args.provision_installed_source_topology
+                or args.recover_installed_web_before_start):
+            parser.error('conflicting installed Relay preparation operations')
+        try:
+            port=installed_relay_selection()
+            if port is not None:
+                if args.prepare_selected_installed_source_topology:
+                    InstalledNativeSourceTopology.provision(create_account=False)
+                else:
+                    print(port)
+        except (OSError,ValueError,KeyError) as exc:
+            parser.exit(1,'ERROR: %s\n'%exc)
+        return
     if args.create_source_account and not args.provision_installed_source_topology:
         parser.error('source account creation requires explicit topology preparation')
     if args.provision_installed_source_topology:

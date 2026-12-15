@@ -789,6 +789,9 @@ class PrivateWebRelaySupervisor:
             return False
         plane=None
         try:
+            selected=getattr(self,'_config_selected_qualification_port',None)
+            if selected is not None and frontend.installed_relay_selection()!=selected:
+                return False
             plane,error,_=self._cache.open_isolated()
             if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
                 return False
@@ -824,6 +827,11 @@ class PrivateWebRelaySupervisor:
             raise ValueError("installed relay qualification requires exact lifecycle owner")
         tls._installed_control_transaction_owner(Path('/'),shared_frontend.generation.reload_exact,
                                                  shared_frontend.generation.verify_exact)
+        selected=getattr(self,'_config_selected_qualification_port',None)
+        if selected is not None:
+            from frp_frontend import installed_relay_selection
+            if installed_relay_selection()!=selected:
+                raise ValueError("installed Relay selection changed; restart required")
         return shared_frontend
 
     def start(self,issued,*,startup_timeout=8.0,shared_frontend=None):

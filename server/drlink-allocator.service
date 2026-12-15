@@ -1,7 +1,7 @@
 [Unit]
 Description=Data Relay Link Port Allocator
-After=network-online.target drlink-server.service
-Wants=network-online.target
+After=network-online.target drlink-server.service drlink-native-relay-prepare.service
+Wants=network-online.target drlink-native-relay-prepare.service
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server

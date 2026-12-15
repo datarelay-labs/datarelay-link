@@ -9,6 +9,7 @@ Type=simple
 ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
+Environment=DRLINK_MCP_SELECT_NATIVE_RELAY=1
 Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
 Restart=on-failure
 RestartSec=2
