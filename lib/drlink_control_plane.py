@@ -3108,12 +3108,13 @@ class ControlPlane:
         self, client_sel: str, name: str, *, destination: str, service: str,
         enabled: bool, application: Optional[str] = None,
         hostname: Optional[str] = None, public_scheme: Optional[str] = None,
-        tls_mode: Optional[str] = None,
+        tls_mode: Optional[str] = None, expected_version: Optional[dict] = None,
+        expected_epoch: Optional[str] = None,
     ) -> dict:
         """Reserve a new FQDN in the authoritative publication transaction.
 
         Internal HSI staging boundary only: no socket, FRP reservation, active
-        route, or Agent wire exposure. Existing port migration is deliberately
+        route, or legacy Agent exposure. Existing port migration is deliberately
         rejected until reviewed runtime cutover and rollback are implemented.
         """
         from drlink_upgrade_reconcile import resolve_authoritative_remote_target
@@ -3153,11 +3154,21 @@ class ControlPlane:
             old = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE",
                 (owner_id, name)).fetchone()
+            if expected_epoch is not None:
+                from drlink_mgmt_sync import _check_pending_web_epoch
+                _check_pending_web_epoch(self, expected_epoch)
+            if expected_version is not None:
+                from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
+                _check_expected_publication_version(_parse_expected_publication_version(expected_version),
+                    old if old is not None and not old["released"] else None)
             if old is not None and (old["publication_mode"] != "fqdn" or old["released"]):
                 raise ControlPlaneError("Existing port publication requires reviewed migration; no changes applied")
             if self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
                     "AND name=? COLLATE NOCASE AND status='PENDING'", (owner_id,name)).fetchone():
                 raise ControlPlaneError("Pending managed request conflicts with FQDN reservation")
+            if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
+                    "client_id=? AND service_name=? COLLATE NOCASE", (owner_id,name)).fetchone():
+                raise ControlPlaneError("Pending FQDN conflicts with existing port reservation")
             prior = json.loads(old["publication_intent_json"]) if old else {}
             if old and not isinstance(prior, dict):
                 raise ControlPlaneError("Invalid stored web publication intent")
@@ -3175,7 +3186,12 @@ class ControlPlane:
             if sobj["type"] != "tcp" or app not in ("http", "https"):
                 raise ControlPlaneError("FQDN publication requires explicit HTTP/HTTPS ordinary TCP intent")
             scheme = public_scheme if public_scheme is not None else prior.get("public_scheme", app)
-            tls = tls_mode if tls_mode is not None else prior.get("tls_mode") if public_scheme is None and old else ("server" if scheme == "https" else None)
+            if tls_mode is not None:
+                tls = tls_mode
+            elif old and scheme == prior.get("public_scheme"):
+                tls = prior.get("tls_mode")
+            else:
+                tls = "server" if scheme == "https" else None
             if scheme not in ("http","https") or (scheme == "http" and tls is not None) or (
                     scheme == "https" and tls not in ("server","passthrough")) or (
                     tls == "passthrough" and app != "https"):
@@ -3243,8 +3259,11 @@ class ControlPlane:
                       "hostname_intent":host_intent,"desired_enabled":enabled}
             raw = json.dumps(intent, sort_keys=True, separators=(",",":"))
             sid = old["id"] if old else _new_id("svc")
-            receipt = {"id":sid,"name":old["name"] if old else name,"public_hostname":assigned,
+            receipt = {"id":sid,"name":old["name"] if old else name,
+                       "generation":int(old["row_version"]) if old else 1,"public_hostname":assigned,
                        "public_port":None,"publication_mode":"fqdn","state":"PENDING_INGRESS",**intent}
+            if expected_epoch is not None:
+                receipt["server_epoch"] = expected_epoch
             meta = self.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?", (sid,)).fetchone()
             if old and meta and old["publication_intent_json"] == raw and old["public_hostname"] == assigned and (
                 old["target_host"],old["target_port"],old["target_mode"],meta["service_object_id"],
@@ -3254,6 +3273,7 @@ class ControlPlane:
                 raise NoOpMutation("Pending web publication unchanged")
             now = utc_now_iso()
             if old:
+                receipt["generation"] += 1
                 self.conn.execute("UPDATE published_services SET target_host=?,target_port=?,target_mode=?,"
                     "public_hostname=?,publication_intent_json=?,row_version=row_version+1,updated_at=? WHERE id=?",
                     (target["target_host"],target["target_port"],target["target_mode"],assigned,raw,now,sid))
@@ -3273,6 +3293,36 @@ class ControlPlane:
         except NoOpMutation:
             return receipt
         return receipt
+
+    def cancel_pending_web_publication(self, client_id: str, name: str, *, expected_version: dict,
+                                       expected_epoch: str) -> dict:
+        """Cancel an unexposed reservation only, under mandatory publication CAS."""
+        from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
+        from drlink_v24 import validate_public_name
+        name = validate_public_name(name, "Remote Service name")
+        expected = _parse_expected_publication_version(expected_version)
+        if expected["id"] is None:
+            raise ControlPlaneError("Cancellation requires an observed pending publication identity")
+        result = {"state":"CANCELLED","id":expected["id"],"name":name}
+
+        def write():
+            from drlink_mgmt_sync import _require_managed_host, _check_pending_web_epoch
+            _require_managed_host(self, client_id)
+            _check_pending_web_epoch(self, expected_epoch)
+            row = self.conn.execute("SELECT * FROM published_services WHERE client_id=? "
+                "AND name=? COLLATE NOCASE AND released=0", (client_id,name)).fetchone()
+            _check_expected_publication_version(expected, row)
+            if row["publication_mode"] != "fqdn" or row["enabled"] or row["public_port"] is not None:
+                raise ControlPlaneError("Only an unexposed pending FQDN can be cancelled")
+            if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
+                    "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
+                    (row["id"],client_id,row["name"])).fetchone():
+                raise ControlPlaneError("Pending FQDN has an unexpected port reservation")
+            self.conn.execute("DELETE FROM published_services WHERE id=?", (row["id"],))
+            return {"entity":{"type":"published-service","id":row["id"],"name":row["name"]},
+                    "operation":"cancel-fqdn","after":"Cancelled unexposed FQDN reservation"}
+        self._mutate("cancel pending web publication %s" % name, "cancel pending web publication", write)
+        return result
 
     def set_published_service(
         self,

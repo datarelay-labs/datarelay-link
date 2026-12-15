@@ -747,6 +747,127 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
 
+    def test_signed_pending_web_protocol_cas_and_cancellation(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        absent={"id":None,"generation":None}
+        before=self._snapshot()
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebPublicationCAS"],1)
+        self.assertEqual(catalog["ownedPendingWebPublications"],[])
+        args=dict(name="portal",destination="this-host",service="https",enabled=True,
+                  expected_publication_version=absent,
+                  expected_server_epoch=catalog["pendingWebPublicationEpoch"])
+        first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertEqual(first["public_hostname"],"portal.web.example.com")
+        self.assertEqual(first["state"],"PENDING_INGRESS")
+        self.assertIsNone(first["public_port"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        version={"id":first["id"],"generation":first["generation"]}
+        args["expected_publication_version"]=version
+        self.assertEqual(mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args),first)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["ownedRemoteServices"],[])
+        self.assertEqual(catalog["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        self.assertEqual(mgmt.build_catalog_payload(self.server,machine_id=MACHINE_B)["ownedPendingWebPublications"],[])
+        self.assertNotIn("ownedPendingWebPublications",mgmt.build_catalog_payload(self.server))
+        args["enabled"]=False
+        second=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertGreater(second["generation"],first["generation"])
+        snapshot=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_publication_version"]={"id":second["id"],"generation":second["generation"]}
+        result=mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+                   expected_publication_version=args["expected_publication_version"],
+                   expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(result["state"],"CANCELLED")
+        self.assertEqual(self._snapshot()["services"],before["services"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        args["expected_publication_version"]=absent
+        third=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertNotEqual(third["id"],first["id"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_pending_web_protocol_concurrent_cas_and_restore_epoch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        epoch=mgmt.fetch_server_catalog(root=self.agent_tmp)["pendingWebPublicationEpoch"]
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=epoch,protocol_version=1)
+        url=self.base+"/v1/web-publications"
+        barrier=Barrier(2)
+        def create(hostname):
+            barrier.wait(timeout=5)
+            try:
+                return mgmt._request_json("POST",url,dict(args,hostname=hostname),root=self.agent_tmp)
+            except mgmt.MgmtSyncError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(create,("one.example.com","two.example.com")))
+        successes=[x for x in outcomes if isinstance(x,dict)]
+        self.assertEqual(len(successes),1,outcomes)
+        self.assertTrue(any(isinstance(x,str) and "PUBLICATION_CONFLICT" in x for x in outcomes),outcomes)
+        first=successes[0]
+        self.assertEqual(self._snapshot()["ports"],0)
+        backup=self.server.backup(os.path.join(self.server_tmp,"pending-web-restore.tar"))
+        version={"id":first["id"],"generation":first["generation"]}
+        args.update(expected_publication_version=version,enabled=False)
+        self.server.restore(backup)
+        snapshot=self._snapshot()
+        fresh=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertNotEqual(fresh["pendingWebPublicationEpoch"],epoch)
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["id"],first["id"])
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("DELETE",url+"/portal",{"protocol_version":1,
+                "expected_server_epoch":epoch,"expected_publication_version":version},root=self.agent_tmp)
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_server_epoch"]=fresh["pendingWebPublicationEpoch"]
+        result=mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        self.assertGreater(result["generation"],first["generation"])
+        self.assertFalse(result["desired_enabled"])
+        self.assertIsNone(result["public_port"])
+
+    def test_pending_web_protocol_rejects_legacy_server_and_invalid_writes(self):
+        from unittest import mock
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=v24.current_server_epoch(self.server))
+        before=self._snapshot()
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={"publicationVersionCAS":1}), \
+             mock.patch.object(mgmt,"_request_json") as send:
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"does not support"):
+                mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+            send.assert_not_called()
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        for invalid in ({"expected_publication_version":None},{"enabled":"yes"},
+                        {"target_host":"127.0.0.1"},{"protocol_version":2},
+                        {"service":"ssh"},{"hostname":"none"}):
+            body=dict(args,protocol_version=1)
+            body.update(invalid)
+            with self.subTest(invalid=invalid),self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._request_json("POST",url,body,root=self.agent_tmp)
+            self.assertEqual(self._snapshot(),before)
+        code,_=self._http("POST","/v1/web-publications",body=json.dumps(dict(args,protocol_version=1)).encode())
+        self.assertEqual(code,403)
+        self.assertEqual(self._snapshot(),before)
+
     def test_stale_publication_generation_cannot_verify_rebound_service(self):
         v24.set_service_object(self.server, "alternate-ssh", type="tcp", port=2222, oneshot=True)
         def publish(service, port):

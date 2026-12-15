@@ -510,6 +510,10 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
 
     with ConnectionWriter(conn).batch():
         now = utc_now_iso()
+        # Publication CAS also needs an epoch on a fresh authenticated
+        # catalog without performing a configuration write during a read.
+        if conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone() is None:
+            conn.execute("INSERT INTO server_epoch(id,epoch) VALUES(1,?)", (secrets.token_hex(8),))
         for plane in POLICY_PLANES:
             row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
             if not row:

@@ -166,6 +166,32 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual((row["enabled"], row["public_port"]), (0,None))
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0], 0)
 
+    def test_pending_web_same_scheme_preserves_passthrough_and_registry_conflict(self):
+        import drlink_mgmt_sync as mgmt
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
+        result=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="https",enabled=True,tls_mode="passthrough")
+        rev=self.plane.current_revision()
+        unchanged=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="https",enabled=True,public_scheme="https")
+        self.assertEqual(unchanged,result)
+        self.assertEqual(self.plane.current_revision(),rev)
+        alloc=mock.Mock()
+        alloc.remote_service_transaction.return_value=contextlib.nullcontext()
+        alloc.load_registry.return_value={"clients":{OWNER_A:{"services":{
+            "rs-portal":{"name":"portal","remote_port":6000,"enabled":True}}}}}
+        auth=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1,allocator=alloc)
+        body={"protocol_version":1,"expected_server_epoch":v24.current_server_epoch(self.plane),
+              "expected_publication_version":{"id":result["id"],"generation":result["generation"]}}
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"registry"):
+            mgmt.server_reserve_pending_web(self.plane,auth,dict(body,name="portal",destination="this-host",service="https",enabled=True))
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"registry"):
+            mgmt.server_cancel_pending_web(self.plane,auth,"portal",body)
+        alloc.reserve_remote_service_endpoint.assert_not_called()
+        alloc.release_remote_service_endpoint.assert_not_called()
+        self.assertEqual(self.plane.current_revision(),rev)
+
     def test_hostname_is_idna_normalized_and_keeps_port_mode(self):
         self._service(OWNER_A, "portal", public_hostname="BÜCHER.Example.")
         row = self.plane.conn.execute(
