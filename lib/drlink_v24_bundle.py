@@ -497,7 +497,12 @@ def _prepare_pending_web_change(plane, item, current, catalog):
     if plane.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)).fetchone() or any(
             str(r.get("name","")).casefold() == name.casefold() for r in catalog.get("ownedRemoteServices", [])):
         _bundle_error("Remote Service '%s': existing port publication requires reviewed migration" % name)
+    change["prior_selector_review"] = None
     if current:
+        import drlink_mgmt_sync as mgmt
+        if type(catalog.get("pendingWebPriorSelectorCAS")) is not int or catalog["pendingWebPriorSelectorCAS"] != 1:
+            _bundle_error("Server cannot fence the prior FQDN selector during Bundle Apply")
+        change["prior_selector_review"] = mgmt.pending_web_selector_review(catalog,current["destination"],current["service"])
         v24._pending_web_restore_fields(current)
         if current["hostname_intent"] == "auto" and (type(catalog.get("pendingWebAssignedHostname")) is not int
                                                       or catalog["pendingWebAssignedHostname"] != 1):
@@ -2099,7 +2104,7 @@ def _raise_plan_confirmation(plan: V24Plan) -> None:
 
 def _verify_web_bundle_review(original, refreshed):
     def reviews(plan):
-        return {c["name"].casefold(): (c.get("reviewed"), c.get("service_review"), c.get("port_review"), c.get("item"), c["op"])
+        return {c["name"].casefold(): (c.get("reviewed"), c.get("service_review"), c.get("prior_selector_review"), c.get("port_review"), c.get("item"), c["op"])
                 for c in plan.changes if c.get("kind") == "pending-web-publication" or c.get("port_review") is not None}
     if reviews(original) != reviews(refreshed):
         raise ConcurrencyError("PUBLICATION_CONFLICT: pending FQDN review changed. No changes were applied. Re-export/review the Bundle.")
@@ -2644,7 +2649,7 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                 fields["assigned-hostname"] = item["publicHostname"]
         result = v24.change_pending_web_agent(plane, name, fields, cancel=op=="DELETE",
             observed=change.get("observed"), reviewed=change["reviewed"],
-            selector_review=change.get("service_review"), _bundle_effect=True)
+            selector_review=change.get("service_review"), prior_selector_review=change.get("prior_selector_review"), _bundle_effect=True)
         change["applied_web_version"] = v24._pending_web_version(None if op=="DELETE" else result)
     elif kind == "remote-service":
         if change.get("port_review") is not None and not local_validation:

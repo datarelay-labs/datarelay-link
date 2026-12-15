@@ -1614,6 +1614,12 @@ function Invoke-FrpV24PendingWebChange {
         if ($current) {
             ConvertTo-FrpV24PendingWebRestoreFields -Record $current -Catalog $catalog | Out-Null
             $priorSelector=Get-FrpV24PendingWebSelectorReview -Body $current -Catalog $catalog
+            if (-not (Test-FrpV24PositiveInteger $catalog.pendingWebPriorSelectorCAS) -or
+                $catalog.pendingWebPriorSelectorCAS -ne 1 -or -not $Reviewed -or
+                $Reviewed.priorSelector -cne $priorSelector) {
+                throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed or Server lacks atomic prior review'
+            }
+            $body['expected_prior_selector']=ConvertFrom-FrpJson -Json $priorSelector
         }
         $effect = [pscustomobject]@{name=$Name;epoch=$epoch;before=$current;priorSelector=$priorSelector;after=$null;acknowledged=$false;unchanged=$false}
         [void]$Effects.Add($effect)
@@ -2507,7 +2513,13 @@ function New-FrpV24PendingWebBundleChange {
     }
     $version=Get-FrpV24PendingWebVersion -Record $Current
     $review=[pscustomobject]@{epoch=$Catalog.pendingWebPublicationEpoch;version=$version;appliedVersion=$null}
-    if ($Current) { ConvertTo-FrpV24PendingWebRestoreFields -Record $Current -Catalog $Catalog | Out-Null }
+    if ($Current) {
+        if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebPriorSelectorCAS) -or $Catalog.pendingWebPriorSelectorCAS -ne 1) {
+            throw 'ERROR: Server cannot fence prior FQDN selector during Bundle Apply'
+        }
+        ConvertTo-FrpV24PendingWebRestoreFields -Record $Current -Catalog $Catalog | Out-Null
+        $review | Add-Member -NotePropertyName priorSelector -NotePropertyValue (Get-FrpV24PendingWebSelectorReview -Body $Current -Catalog $Catalog)
+    }
     if ($Item.state -ceq 'absent') {
         return [pscustomobject]@{kind='pending-web';name=$name;item=$Item;before=$Current;review=$review;fields=@{};
             op=$(if ($Current) {'DELETE'} else {'NO_CHANGE'})}
@@ -2816,6 +2828,13 @@ function Assert-FrpV24PendingWebBundleReview {
             -not (Test-FrpV24PendingWebVersionEqual -Left $version -Right (Get-FrpV24PendingWebVersion -Record $current)) -or
             @($catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $c.name }).Count) {
             throw 'ERROR: PUBLICATION_CONFLICT: pending FQDN changed after Bundle review'
+        }
+        if (-not $Final -and (Test-FrpObjectHasProperty -Object $c.review -Name 'priorSelector')) {
+            if (-not $current -or -not (Test-FrpV24PositiveInteger $catalog.pendingWebPriorSelectorCAS) -or
+                $catalog.pendingWebPriorSelectorCAS -ne 1 -or
+                $c.review.priorSelector -cne (Get-FrpV24PendingWebSelectorReview -Body $current -Catalog $catalog)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed after Bundle review'
+            }
         }
         if ($c.item.state -cne 'absent' -and $c.review.selector) {
             $body=New-FrpV24PendingWebBody -Name $c.name -Fields $c.fields -Catalog $catalog -Current $current -Version $version -Epoch $c.review.epoch

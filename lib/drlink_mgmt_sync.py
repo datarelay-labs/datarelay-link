@@ -1091,7 +1091,7 @@ def fetch_server_catalog(root: Optional[str] = None) -> dict:
     return catalog
 
 
-def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, require_selector=False):
+def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, require_selector=False, require_prior_selector=False):
     # A live authenticated capability is required. A distinct endpoint avoids
     # silent downgrade to a legacy Server that ignores unknown JSON fields.
     base = resolve_mgmt_base_url(root)
@@ -1104,6 +1104,8 @@ def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, 
         raise MgmtSyncError("Server does not support pending FQDN publication protocol")
     if require_selector and (type(catalog.get("pendingWebSelectorCAS")) is not int or catalog["pendingWebSelectorCAS"] != 1):
         raise MgmtSyncError("Server does not support atomic FQDN selector review")
+    if require_prior_selector and (type(catalog.get("pendingWebPriorSelectorCAS")) is not int or catalog["pendingWebPriorSelectorCAS"] != 1):
+        raise MgmtSyncError("Server does not support atomic prior FQDN selector review")
     if require_assigned_hostname and (type(catalog.get("pendingWebAssignedHostname")) is not int
                                       or catalog["pendingWebAssignedHostname"] != 1):
         raise MgmtSyncError("Server does not support exact automatic FQDN restoration")
@@ -1114,7 +1116,8 @@ def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, 
 
 def reserve_pending_web_on_server(*, root=None, name, destination, service, enabled,
                                   expected_publication_version, expected_server_epoch, application=None,
-                                  hostname=None, public_scheme=None, tls_mode=None, assigned_hostname=None, expected_selector=None):
+                                  hostname=None, public_scheme=None, tls_mode=None, assigned_hostname=None, expected_selector=None,
+                                  expected_prior_selector=None):
     expected = _parse_expected_publication_version(expected_publication_version)
     body = {"protocol_version":1,"name":name,"destination":destination,"service":service,
             "enabled":enabled,"expected_publication_version":expected,
@@ -1126,18 +1129,25 @@ def reserve_pending_web_on_server(*, root=None, name, destination, service, enab
             body[key] = value
     if expected_selector is not None:
         body["expected_selector"] = validate_pending_web_selector_review(expected_selector)
+    if expected_prior_selector is not None:
+        body["expected_prior_selector"] = validate_pending_web_selector_review(expected_prior_selector)
     base = _pending_web_base(root, expected_server_epoch, require_assigned_hostname=assigned_hostname is not None,
-                             require_selector=expected_selector is not None)
+                             require_selector=expected_selector is not None, require_prior_selector=expected_prior_selector is not None)
     return _request_json("POST", base+"/v1/web-publications", body, root=root)
 
 
-def cancel_pending_web_on_server(*, root=None, name, expected_publication_version, expected_server_epoch):
+def cancel_pending_web_on_server(*, root=None, name, expected_publication_version, expected_server_epoch,
+                                 expected_prior_selector=None):
     expected = _parse_expected_publication_version(expected_publication_version)
     if expected["id"] is None:
         raise MgmtSyncError("Cancellation requires an observed publication identity")
-    return _request_json("DELETE", _pending_web_base(root, expected_server_epoch)+"/v1/web-publications/"+quote(name,safe=""),
-                         {"protocol_version":1,"expected_publication_version":expected,
-                          "expected_server_epoch":expected_server_epoch}, root=root)
+    body = {"protocol_version":1,"expected_publication_version":expected,
+            "expected_server_epoch":expected_server_epoch}
+    if expected_prior_selector is not None:
+        body["expected_prior_selector"] = validate_pending_web_selector_review(expected_prior_selector)
+    return _request_json("DELETE", _pending_web_base(root, expected_server_epoch,
+                         require_prior_selector=expected_prior_selector is not None)+"/v1/web-publications/"+quote(name,safe=""),
+                         body, root=root)
 
 
 def upsert_remote_service_on_server(
@@ -1750,6 +1760,32 @@ def reviewed_port_delete(root,name,epoch,version):
     return reviewed_port_version(None)
 
 
+def assert_prior_pending_web_selector(plane, row, expected):
+    """Fence the reviewed old definition inside the authoritative write transaction.
+
+    Required for reviewed Bundle replacement/deletion, including changes to
+    dependencies that do not advance a publication row's version.
+    """
+    if expected is None:
+        return
+    validate_pending_web_selector_review(expected)
+    if row is None or row["released"] or row["publication_mode"] != "fqdn":
+        raise MgmtSyncError("PUBLICATION_CONFLICT: reviewed prior FQDN no longer exists")
+    meta = plane.conn.execute(
+        "SELECT m.destination_name,o.name AS service_name FROM remote_service_meta m "
+        "JOIN service_objects o ON o.id=m.service_object_id WHERE m.service_id=?", (row["id"],)).fetchone()
+    if not meta or not meta["destination_name"]:
+        raise MgmtSyncError("PUBLICATION_CONFLICT: prior FQDN binding is unavailable")
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+    target = resolve_authoritative_remote_target(plane, destination=meta["destination_name"],
+        owner_client_id=row["client_id"], service_name=meta["service_name"])
+    actual = {"service":pending_web_service_review(target["service_object"]),
+              "destination":pending_web_destination_review(plane,row["client_id"],
+                  meta["destination_name"],resolved=target)}
+    if actual != expected:
+        raise MgmtSyncError("PUBLICATION_CONFLICT: prior FQDN selector changed after review")
+
+
 def pending_web_destination_review(plane, owner_id, destination, *, resolved=None):
     """Canonical review of the effective binding and named object identity."""
     from drlink_upgrade_reconcile import resolve_authoritative_destination
@@ -1912,6 +1948,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         payload["pendingWebPublicationCAS"] = 1
         payload["pendingWebAssignedHostname"] = 1
         payload["pendingWebSelectorCAS"] = 1
+        payload["pendingWebPriorSelectorCAS"] = 1
         # The same resolver used by the write transaction supplies the exact
         # effective binding; clients never infer it from display-only addresses.
         # This helper also serves internal owner-filtered projections for
@@ -2358,7 +2395,8 @@ def server_reserve_pending_web(plane, auth, body):
     from drlink_v24 import validate_public_name
     required = ("name","destination","service","enabled")
     optional = ("application","hostname","public_scheme","tls_mode","assigned_hostname")
-    expected = _pending_web_wire_version(body, required=required, optional=optional+("expected_selector",))
+    expected = _pending_web_wire_version(body, required=required, optional=optional+("expected_selector","expected_prior_selector"))
+    prior_selector = validate_pending_web_selector_review(body["expected_prior_selector"]) if "expected_prior_selector" in body else None
     selector = validate_pending_web_selector_review(body["expected_selector"]) if "expected_selector" in body else None
     if any(not isinstance(body[key], str) or not body[key].strip()
            for key in ("name","destination","service")) or type(body["enabled"]) is not bool:
@@ -2373,19 +2411,22 @@ def server_reserve_pending_web(plane, auth, body):
         return plane.reserve_pending_web_publication(auth.machine_id,name,
             destination=body["destination"],service=body["service"],enabled=body["enabled"],
             expected_version=expected,expected_epoch=body["expected_server_epoch"], expected_selector=selector,
+            expected_prior_selector=prior_selector,
             **{key:body[key] for key in optional if key in body})
 
 
 def server_cancel_pending_web(plane,auth,name,body):
     from drlink_v24 import validate_public_name
-    expected = _pending_web_wire_version(body, required=())
+    expected = _pending_web_wire_version(body, required=(), optional=("expected_prior_selector",))
+    prior_selector = validate_pending_web_selector_review(body["expected_prior_selector"]) if "expected_prior_selector" in body else None
     name = validate_public_name(name,"Remote Service name")
     _require_managed_host(plane,auth.machine_id)
     guard = getattr(auth.allocator,"remote_service_transaction",None)
     with guard() if callable(guard) else nullcontext():
         _assert_pending_web_registry_clear(auth,name)
         return plane.cancel_pending_web_publication(auth.machine_id,name,expected_version=expected,
-                                                    expected_epoch=body["expected_server_epoch"])
+                                                    expected_epoch=body["expected_server_epoch"],
+                                                    expected_prior_selector=prior_selector)
 
 
 def conflicting_remote_service_binding(plane, *, owner_id, name, destination, service,

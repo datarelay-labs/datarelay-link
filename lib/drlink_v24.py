@@ -8952,7 +8952,8 @@ def pending_web_agent_record(plane_db, name):
                  if row["name"].casefold() == name.casefold()),None)
 
 
-def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None, _bundle_effect=False):
+def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None,
+                             prior_selector_review=None, _bundle_effect=False):
     """Online-only reservation changes, isolated from legacy Agent runtime."""
     import drlink_mgmt_sync as mgmt
     import drlink_v24_runtime as runtime
@@ -8968,7 +8969,8 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
                 previous_depth = _agent_synchronize_lock_enter()
                 try:
                     return change_pending_web_agent(plane_db, name, fields,
-                        cancel=cancel, observed=observed, reviewed=reviewed, selector_review=selector_review, _bundle_effect=_bundle_effect)
+                        cancel=cancel, observed=observed, reviewed=reviewed, selector_review=selector_review,
+                        prior_selector_review=prior_selector_review, _bundle_effect=_bundle_effect)
                 finally:
                     _agent_synchronize_lock_restore(previous_depth)
         except LockTimeout as exc:
@@ -8999,6 +9001,8 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
     if _bundle_effect and current:
         _pending_web_restore_fields(current)
         prior_selector = mgmt.pending_web_selector_review(catalog,current["destination"],current["service"])
+        if prior_selector_review != prior_selector or type(catalog.get("pendingWebPriorSelectorCAS")) is not int or catalog["pendingWebPriorSelectorCAS"] != 1:
+            raise ControlPlaneError("PUBLICATION_CONFLICT: prior FQDN selector changed or Server lacks atomic prior review")
         if current["hostname_intent"] == "auto" and (type(catalog.get("pendingWebAssignedHostname")) is not int
                                                       or catalog["pendingWebAssignedHostname"] != 1):
             raise ControlPlaneError("Server cannot restore the existing automatic FQDN; no changes applied")
@@ -9007,7 +9011,7 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             if not current or not cached:
                 raise ControlPlaneError("No observed pending FQDN reservation to cancel")
             result = mgmt.cancel_pending_web_on_server(root=root,name=name,
-                expected_publication_version=expected,expected_server_epoch=epoch)
+                expected_publication_version=expected,expected_server_epoch=epoch,expected_prior_selector=prior_selector)
         else:
             prior = current or {}
             if not current and any(key not in fields for key in ("service","enabled")):
@@ -9021,6 +9025,7 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
                 raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN selector changed after review")
             result = mgmt.reserve_pending_web_on_server(root=root,name=name,
                 destination=destination, service=service, expected_selector=actual_selector,
+                expected_prior_selector=prior_selector,
                 enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
                 expected_publication_version=expected,expected_server_epoch=epoch,
                 **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),

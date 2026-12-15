@@ -1743,7 +1743,10 @@ class MgmtApiAuthTests(unittest.TestCase):
             return epoch, next((r for r in rows if r["name"]=="portal"),None)
         def change(fields, cancel=False, fail_projection=False):
             epoch,prior=observed()
-            mgmt.refresh_pending_web_projection(agent,mgmt.fetch_server_catalog(root=self.agent_tmp))
+            catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+            mgmt.refresh_pending_web_projection(agent,catalog)
+            prior_selector=(mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"])
+                            if prior else None)
             reviewed=(epoch,prior["id"] if prior else None,prior["generation"] if prior else None)
             depth=v24._agent_synchronize_lock_enter()
             agent.conn.execute("BEGIN IMMEDIATE")
@@ -1752,10 +1755,10 @@ class MgmtApiAuthTests(unittest.TestCase):
                     if fail_projection:
                         with mock.patch.object(mgmt,"refresh_pending_web_projection",side_effect=ControlPlaneError("injected projection failure")):
                             v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
-                                reviewed=reviewed,_bundle_effect=True)
+                                reviewed=reviewed,prior_selector_review=prior_selector,_bundle_effect=True)
                     else:
                         v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
-                            reviewed=reviewed,_bundle_effect=True)
+                            reviewed=reviewed,prior_selector_review=prior_selector,_bundle_effect=True)
             finally:
                 agent.conn.rollback()
                 v24._agent_synchronize_lock_restore(depth)
@@ -1838,6 +1841,45 @@ class MgmtApiAuthTests(unittest.TestCase):
                                      (result["id"],)).fetchone()
         self.assertEqual(tuple(row),("192.0.2.11",9443,None))
         self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_pending_web_prior_selector_fences_replace_and_cancel(self):
+        import copy
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"prior-web",type="tcp",port=8443,application="https",oneshot=True)
+        v24.set_service_object(self.server,"replacement-web",type="tcp",port=9443,application="https",oneshot=True)
+        v24.set_network_object(self.server,"prior-origin",type="ip",value="192.0.2.15",oneshot=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebPriorSelectorCAS"],1)
+        original=mgmt.pending_web_selector_review(catalog,"prior-origin","prior-web")
+        first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="prior-origin",
+            service="prior-web",enabled=True,expected_publication_version={"id":None,"generation":None},
+            expected_server_epoch=catalog["pendingWebPublicationEpoch"],expected_selector=original)
+        # A stale prior-object generation must fail even if the current
+        # publication version and the *new* destination are both correct.
+        stale=copy.deepcopy(original)
+        stale["service"]["generation"]+=1
+        version={"id":first["id"],"generation":first["generation"]}
+        epoch=catalog["pendingWebPublicationEpoch"]
+        replacement=mgmt.pending_web_selector_review(mgmt.fetch_server_catalog(root=self.agent_tmp),
+                                                     "this-host","replacement-web")
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*prior FQDN selector"):
+            mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="this-host",
+                service="replacement-web",enabled=True,expected_publication_version=version,
+                expected_server_epoch=epoch,expected_selector=replacement,expected_prior_selector=stale)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*prior FQDN selector"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                expected_server_epoch=epoch,expected_prior_selector=stale)
+        self.assertEqual(self._snapshot(),before)
+        updated=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="this-host",
+            service="replacement-web",enabled=True,expected_publication_version=version,expected_server_epoch=epoch,
+            expected_selector=replacement,expected_prior_selector=original)
+        self.assertEqual(updated["id"],first["id"])
+        version={"id":updated["id"],"generation":updated["generation"]}
+        mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+            expected_server_epoch=epoch,expected_prior_selector=replacement)
+        self.assertFalse(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1])
 
     def test_pending_web_review_fences_managed_host_effective_address(self):
         Path(self.server_tmp,"etc/drlink/config.json").write_text(

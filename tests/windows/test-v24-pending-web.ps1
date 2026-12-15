@@ -29,6 +29,7 @@ try {
             $catalog['pendingWebPublicationCAS']=1
             $catalog['pendingWebAssignedHostname']=1
             $catalog['pendingWebSelectorCAS']=1
+            $catalog['pendingWebPriorSelectorCAS']=1
             $catalog['pendingWebDestinations']=@(@{name='this-host';review=@{
                 object_id=$null;object_generation=$null;object_type=$null;target_host='127.0.0.1';
                 target_mode='self';destination_client_id='fixture-agent'}})
@@ -53,6 +54,9 @@ try {
         Assert-FrpEqual 1 $Body.protocol_version 'protocol version'
         $expected=Get-FrpV24PendingWebVersion -Record $script:pending
         Assert-FrpTrue (Test-FrpV24PendingWebVersionEqual -Left $expected -Right $Body.expected_publication_version) 'write uses reviewed publication CAS'
+        if ($Body.expected_prior_selector) {
+            Assert-FrpEqual (Get-FrpV24PendingWebSelectorReview -Body $script:pending -Catalog (Get-CatalogFixture)) (Get-FrpCanonicalJson $Body.expected_prior_selector) 'write carries reviewed prior selector'
+        }
         if ($Method -eq 'DELETE') {
             Assert-FrpEqual '/v1/web-publications/portal' $Path 'dedicated cancellation path'
             $ack=@{name='portal';state='CANCELLED';id=$script:pending.id}
@@ -157,6 +161,13 @@ configurationBundle:
     - name: portal
       state: absent
 '@ | Set-Content -LiteralPath $delete
+    $deleteReview=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $delete)
+    $script:selectorGeneration++
+    $before=$script:writes
+    $rejected=$false
+    try { Assert-FrpV24PendingWebBundleReview -Changes $deleteReview } catch {$rejected=$_.Exception.Message -match 'prior FQDN selector changed'}
+    Assert-FrpTrue $rejected 'prior-only deletion selector is fenced'
+    Assert-FrpEqual $before $script:writes 'stale cancellation sends no write'
     Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $delete) 'Bundle cancels pending FQDN'
     Assert-FrpTrue ($null -eq $script:pending) 'cancel removed reservation'
     $script:domain='new.example.com'

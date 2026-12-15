@@ -3228,6 +3228,7 @@ class ControlPlane:
         tls_mode: Optional[str] = None, expected_version: Optional[dict] = None,
         expected_epoch: Optional[str] = None, assigned_hostname: Optional[str] = None,
         expected_selector: Optional[dict] = None,
+        expected_prior_selector: Optional[dict] = None,
     ) -> dict:
         """Reserve a new FQDN in the authoritative publication transaction.
 
@@ -3254,6 +3255,8 @@ class ControlPlane:
             validate_pending_web_selector_review(expected_selector)
             if expected_version is None or expected_epoch is None:
                 raise ControlPlaneError("FQDN selector review requires publication version and Server epoch")
+        if expected_prior_selector is not None and (expected_version is None or expected_epoch is None):
+            raise ControlPlaneError("Prior FQDN selector review requires publication version and Server epoch")
         owner_id = self.require_client(client_sel)["id"]
         receipt = {}
 
@@ -3294,6 +3297,8 @@ class ControlPlane:
             if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
                     "client_id=? AND service_name=? COLLATE NOCASE", (owner_id,name)).fetchone():
                 raise ControlPlaneError("Pending FQDN conflicts with existing port reservation")
+            from drlink_mgmt_sync import assert_prior_pending_web_selector
+            assert_prior_pending_web_selector(self,old,expected_prior_selector)
             prior = json.loads(old["publication_intent_json"]) if old else {}
             if old and not isinstance(prior, dict):
                 raise ControlPlaneError("Invalid stored web publication intent")
@@ -3432,7 +3437,7 @@ class ControlPlane:
         return receipt
 
     def cancel_pending_web_publication(self, client_id: str, name: str, *, expected_version: dict,
-                                       expected_epoch: str) -> dict:
+                                       expected_epoch: str, expected_prior_selector: Optional[dict] = None) -> dict:
         """Cancel an unexposed reservation only, under mandatory publication CAS."""
         from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
         from drlink_v24 import validate_public_name
@@ -3451,6 +3456,8 @@ class ControlPlane:
             _check_expected_publication_version(expected, row)
             if row["publication_mode"] != "fqdn" or row["enabled"] or row["public_port"] is not None:
                 raise ControlPlaneError("Only an unexposed pending FQDN can be cancelled")
+            from drlink_mgmt_sync import assert_prior_pending_web_selector
+            assert_prior_pending_web_selector(self,row,expected_prior_selector)
             if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
                     "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
                     (row["id"],client_id,row["name"])).fetchone():
