@@ -1381,6 +1381,59 @@ class HsiServiceHostnames(unittest.TestCase):
         dispatch(metadata)
         self.assertIsNone(dispatch(read)["source"])
 
+    def test_native_web_probe_requires_exact_payload_and_source(self):
+        import socket
+        from contextlib import closing
+        tls=drlink_mcp_tls
+        probe=object.__new__(tls.NativeWebRouteProof)
+        probe.source="10.254.0.1"
+        probe.port=443
+        route={"hostname":"portal.example.test","tls_mode":"passthrough","public_scheme":"https"}
+        expected={"web_review":{"http_port":18480}}
+        hello=probe._hello(route["hostname"])
+        self.assertTrue(hello)
+        for source,payload,accepted in ((probe.source,hello,True),
+                ("10.254.0.2",hello,False),(probe.source,b"x"*len(hello),False)):
+            client,remote=socket.socketpair()
+            ingress,writer=socket.socketpair()
+            with closing(client),closing(remote),closing(ingress),closing(writer):
+                writer.sendall(("PROXY TCP4 "+source+" 127.0.0.1 49200 443\r\n").encode()+payload)
+                with mock.patch.object(probe,"_hello",return_value=hello), \
+                     mock.patch.object(probe,"_open",return_value=client), \
+                     mock.patch.object(probe,"_accept",return_value=ingress):
+                    self.assertEqual(probe._positive(route,expected,set()),accepted)
+                remote.settimeout(2)
+                self.assertEqual(tls.NativeWebRouteProof._read_exact(remote,len(hello)),hello)
+                # The probe only sent its ClientHello; no application origin
+                # response or policy decision is fabricated.
+
+    def test_native_web_probe_http_rejects_forged_source_and_forwarded(self):
+        import socket
+        from contextlib import closing
+        tls=drlink_mcp_tls
+        probe=object.__new__(tls.NativeWebRouteProof)
+        probe.source="10.254.0.1"
+        probe.port=443
+        route={"hostname":"portal.example.test","tls_mode":None,"public_scheme":"http"}
+        expected={"web_review":{"http_port":18480}}
+        nonce="a"*32
+        for source,forwarded,extra,accepted in (
+                (probe.source,probe.source,"",True),
+                ("192.0.2.77",probe.source,"",False),
+                (probe.source,"192.0.2.77","",False),
+                (probe.source,probe.source,"Forwarded: for=192.0.2.77\r\n",False)):
+            client,remote=socket.socketpair()
+            ingress,writer=socket.socketpair()
+            with closing(client),closing(remote),closing(ingress),closing(writer):
+                request=("GET /__drlink_native_probe/"+nonce+" HTTP/1.1\r\n"
+                         "Host: portal.example.test\r\nX-Real-IP: "+source+"\r\n"
+                         "X-Forwarded-For: "+forwarded+"\r\n"+extra+"\r\n")
+                writer.sendall(request.encode())
+                with mock.patch.object(tls.secrets,"token_hex",return_value=nonce), \
+                     mock.patch.object(probe,"_open",return_value=client), \
+                     mock.patch.object(probe,"_accept",return_value=ingress):
+                    self.assertEqual(probe._positive(route,expected,set()),accepted)
+
     def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
         tls=drlink_mcp_tls
         review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}

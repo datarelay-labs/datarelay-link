@@ -2619,6 +2619,248 @@ class NativeRelayManagementContract:
             return False
 
 
+class NativeWebRouteProof:
+    """Pre-admission observation on the exact isolated frontend generation.
+
+    Probe connections terminate at owned Unix listeners, never at FRPS or
+    the application. This proves routing and source framing, not policy
+    ALLOW, origin availability, or application E2E. No scheduler may own
+    the listener set concurrently with this one-shot proof.
+    """
+    def __init__(self,generation,peer,*,source_address,port):
+        import frp_frontend as frontend
+        from frp_server_config import load_config
+        if (not isinstance(generation,NativeRelayFrontendGeneration)
+                or not isinstance(peer,frontend.NativeWebIngressFrontendPeer)
+                or peer.generation is not generation or generation.base==Path('/')
+                or type(port) is not int or not 1<=port<=65535):
+            raise ValueError('isolated web probe authority unavailable')
+        address=ipaddress.ip_address(source_address)
+        if (address.version!=4 or not address.is_private or address.is_loopback
+                or address.is_unspecified or address.is_link_local or address.is_multicast
+                or address.is_reserved or str(address)=='192.0.2.77'):
+            raise ValueError('web probe requires assigned nonloopback private IPv4')
+        cfg=load_config(generation.base/'etc/drlink/config.json')
+        if port!=int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT):
+            raise ValueError('web probe port differs from reviewed frontend')
+        import pwd
+        if (str(peer.directory)!=cfg.get('isolated_source_socket_dir')
+                or pwd.getpwnam(cfg['isolated_source_worker']).pw_uid!=peer.uid):
+            raise ValueError('web probe socket directory or worker differs from reviewed frontend')
+        self.generation=generation
+        self.peer=peer
+        self.source=str(address)
+        self.port=port
+        self.used=False
+
+    def _open(self,port):
+        conn=socket.create_connection(('127.0.0.1',port),timeout=2,
+                                      source_address=(self.source,0))
+        if conn.getsockname()[0]!=self.source:
+            conn.close()
+            raise ValueError('web probe source bind changed')
+        return conn
+
+    @staticmethod
+    def _hello(host):
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        incoming,outgoing=ssl.MemoryBIO(),ssl.MemoryBIO()
+        tls=ctx.wrap_bio(incoming,outgoing,server_side=False,server_hostname=host)
+        try:
+            tls.do_handshake()
+        except ssl.SSLWantReadError:
+            return outgoing.read()
+        raise ValueError('web probe ClientHello unavailable')
+
+    def _accept(self,route,workers,expected):
+        import select
+        import struct
+        from drlink_frpc_supervisor import process_start
+        import frp_frontend as frontend
+        listeners=[item[0] for item in self.peer.listeners.values()]
+        listener=self.peer.listeners[route['publication_id']][0]
+        binding={**route,'server_epoch':expected['web_review']['server_epoch']}
+        if not self.peer._route_listener_current(binding,listener):
+            raise ValueError('web probe listener changed')
+        ready,_,_=select.select(listeners,[],[],2)
+        if ready!=[listener]:
+            raise ValueError('web probe route missing or ambiguous')
+        conn,_=listener.accept()
+        try:
+            pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+            if (uid!=self.peer.uid or (pid,process_start(pid)) not in workers
+                    or conn.getsockname()!=frontend.native_ingress_socket_path(self.peer.directory,route)
+                    or self.generation._workers()!=workers
+                    or hashlib.sha256(self.generation.path.read_bytes()).hexdigest()!=expected['config_sha256']):
+                raise ValueError('web probe worker identity changed')
+            conn.settimeout(2)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    @staticmethod
+    def _read_exact(conn,size):
+        data=bytearray()
+        deadline=time.monotonic()+2
+        while len(data)<size:
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise ValueError('web probe payload deadline')
+            conn.settimeout(remaining)
+            chunk=conn.recv(size-len(data))
+            if not chunk:
+                raise ValueError('web probe incomplete payload')
+            data.extend(chunk)
+        return bytes(data)
+
+    def _positive(self,route,expected,workers):
+        import frp_frontend as frontend
+        from contextlib import ExitStack
+        host=route['hostname']
+        review=expected['web_review']
+        passthrough=route['tls_mode']=='passthrough'
+        port=review['http_port'] if route['public_scheme']=='http' else self.port
+        with ExitStack() as stack:
+            raw=stack.enter_context(self._open(port))
+            if passthrough:
+                hello=self._hello(host)
+                raw.sendall(hello)
+                with self._accept(route,workers,expected) as conn:
+                    return (frontend._read_native_ingress_source(conn,'TLS_PASSTHROUGH')==self.source
+                            and self._read_exact(conn,len(hello))==hello)
+            client=raw
+            if route['tls_mode']=='server':
+                cert,_=_reviewed_remote_service_material(self.generation.base,host,route['certificate'])
+                ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+                ctx.load_verify_locations(cadata=cert.decode('ascii'))
+                # Isolated exact staged leaf/chain pin, not browser trust.
+                if hasattr(ssl,'VERIFY_X509_PARTIAL_CHAIN'):
+                    ctx.verify_flags|=ssl.VERIFY_X509_PARTIAL_CHAIN
+                client=stack.enter_context(ctx.wrap_socket(raw,server_hostname=host))
+                if hashlib.sha256(client.getpeercert(binary_form=True)).hexdigest()!=route['certificate']['fingerprint_sha256']:
+                    return False
+            nonce=secrets.token_hex(16)
+            path='/__drlink_native_probe/'+nonce
+            client.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+
+                '\r\nConnection: close\r\nX-Real-IP: 192.0.2.77\r\n'
+                'X-Forwarded-For: 192.0.2.77\r\nForwarded: for=192.0.2.77\r\n\r\n').encode('ascii'))
+            with self._accept(route,workers,expected) as conn:
+                if frontend._read_native_ingress_source(conn,'HTTP')!=self.source:
+                    return False
+                data=bytearray()
+                deadline=time.monotonic()+2
+                while b'\r\n\r\n' not in data and len(data)<16384:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        return False
+                    conn.settimeout(remaining)
+                    chunk=conn.recv(min(4096,16384-len(data)))
+                    if not chunk:
+                        return False
+                    data.extend(chunk)
+                if b'\r\n\r\n' not in data:
+                    return False
+                lines=bytes(data).split(b'\r\n\r\n',1)[0].split(b'\r\n')
+                if lines[0]!=('GET '+path+' HTTP/1.1').encode('ascii'):
+                    return False
+                forwarded=[v.strip() for line in lines[1:] for k,_,v in [line.partition(b':')]
+                           if k.lower()==b'x-forwarded-for']
+                if forwarded!=[self.source.encode('ascii')] or any(
+                        line.lower().startswith(b'forwarded:') for line in lines[1:]):
+                    return False
+                # Never generate an origin response or connect a backend.
+                return True
+
+    def observe(self,expected):
+        """Single-use receipt. No arbitrary callback or policy exception."""
+        try:
+            review=expected['web_review']
+            if (self.used or _web_frontend_review_digest(review)!=expected['web_review_digest']
+                    or review['plan_digest']!=self.peer.plan_digest
+                    or expected['config_sha256']!=self.peer.digest
+                    or review['ipv6'] or hashlib.sha256(
+                        self.generation.path.read_bytes()).hexdigest()!=self.peer.digest):
+                return False
+            self.used=True
+            info=self.peer.directory.lstat()
+            if ((info.st_dev,info.st_ino)!=self.peer.identity or info.st_uid!=self.peer.uid
+                    or stat.S_IMODE(info.st_mode)!=0o700 or not stat.S_ISDIR(info.st_mode)):
+                return False
+            workers=self.generation._workers()
+            if not workers or self.generation.previous_workers&workers:
+                return False
+            routes={r['publication_id']:(r['owner_id'],r['proxy_name'],r['generation'],
+                        r['selector_digest'],r['relay_port'],review['server_epoch']) for r in review['routes']}
+            if routes!=self.peer.routes or set(routes)!=set(self.peer.listeners):
+                return False
+            if any(not self._positive(route,expected,workers) for route in review['routes']):
+                return False
+            return (self.generation._workers()==workers
+                    and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.peer.digest)
+        except (OSError,ValueError,TypeError,KeyError):
+            return False
+
+
+def _retired_web_routes_absent(generation,expected,management,port):
+    """Cold retirement proof: no old owned socket path or kernel listener.
+
+    HTTP listener must be gone; HTTPS must reject SNI or present the exact
+    pre-existing management peer without sending application data.
+    """
+    import errno
+    import frp_frontend as frontend
+    from frp_server_config import load_config
+    try:
+        reviews=expected['retired_web_reviews']
+        if expected.get('web_review') is not None or not reviews or generation.base==Path('/'):
+            return False
+        cfg=load_config(generation.base/'etc/drlink/config.json')
+        directory=Path(cfg['isolated_source_socket_dir'])
+        import pwd
+        info=directory.lstat()
+        uid=pwd.getpwnam(cfg['isolated_source_worker']).pw_uid
+        if (directory.resolve(strict=True)!=directory or generation.base not in directory.parents
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or uid==0
+                or stat.S_IMODE(info.st_mode)!=0o700
+                or port!=int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)):
+            return False
+        paths=set()
+        for review in reviews:
+            _web_frontend_review_digest(review)
+            # IPv6 retirement needs its own independent native probe.
+            if review['ipv6']:
+                return False
+            for route in review['routes']:
+                paths.add(frontend.native_ingress_socket_path(directory,route))
+                if route['tls_mode']=='server':
+                    paths.add(str(directory/'web-tls.sock'))
+                if not (_probe_absent_relay_sni(port,route['hostname'])
+                        or not expected['reviews'] and _probe_retired_relay_default_peer(
+                            port,route['hostname'],management)):
+                    return False
+            try:
+                with socket.create_connection(('127.0.0.1',review['http_port']),timeout=2):
+                    return False
+            except OSError as exc:
+                if exc.errno!=errno.ECONNREFUSED:
+                    return False
+        for path in paths:
+            try:
+                Path(path).lstat()
+                return False
+            except FileNotFoundError:
+                pass
+        with open('/proc/net/unix',encoding='ascii') as table:
+            if any(len(parts)==8 and parts[7] in paths
+                   for parts in (line.split() for line in table)):
+                return False
+        return True
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
 class NativeRelayRouteProof:
     """Independent route observation for the isolated frontend generation.
 
@@ -2712,6 +2954,7 @@ class NativeRelayFrontendGeneration:
         self.reload_pending=False
         self.verified_generation=None
         self.verified_web_review=None
+        self.web_probe=None
         self.pidfd=os.pidfd_open(process.pid)
         try:
             if not self._master_current():
@@ -2799,6 +3042,9 @@ class NativeRelayFrontendGeneration:
             if uid==0 or info.st_uid!=uid or stat.S_IMODE(info.st_mode)!=0o700:
                 return False
             paths={str(directory/name) for name in ('management.sock','relay.sock')}
+            web=expected.get('web_review')
+            if web is not None and any(r['tls_mode']=='server' for r in web['routes']):
+                paths.add(str(directory/'web-tls.sock'))
             sockets={}
             for name in paths:
                 info=Path(name).lstat()
@@ -2816,7 +3062,7 @@ class NativeRelayFrontendGeneration:
                     if parts[7] in sockets or not parts[6].isdigit():
                         return False
                     sockets[parts[7]]='socket:['+parts[6]+']'
-            if set(sockets)!=paths or len(set(sockets.values()))!=2:
+            if set(sockets)!=paths or len(set(sockets.values()))!=len(paths):
                 return False
             targets=set(sockets.values())
             for pid,start in workers:
@@ -2855,6 +3101,34 @@ class NativeRelayFrontendGeneration:
             raise ValueError('native frontend master changed before reload')
         signal.pidfd_send_signal(self.pidfd,signal.SIGHUP)
 
+    def prepare_web_probe(self,peer,*,source_address,port):
+        # The owner must provision and exclusively hold the listener set.
+        # The probe is never a substitute for canonical policy admission.
+        if (not isinstance(self.verify_routes,NativeRelayRouteProof)
+                or self.web_probe is not None or self.verified_web_review is not None):
+            raise ValueError('native web probe already owned or unavailable')
+        self.web_probe=NativeWebRouteProof(self,peer,source_address=source_address,port=port)
+
+    def _verify_route_behavior(self,expected):
+        web=expected.get('web_review')
+        retired=expected.get('retired_web_reviews')
+        if web is None and not retired:
+            return self.verify_routes(expected) is True
+        proof=self.verify_routes
+        if not isinstance(proof,NativeRelayRouteProof) or web is not None and retired:
+            return False
+        control={k:expected[k] for k in ('config_sha256','review_digest','reviews')}
+        if proof(control) is not True:
+            return False
+        if web is not None:
+            probe=self.web_probe
+            if not isinstance(probe,NativeWebRouteProof) or probe.generation is not self:
+                return False
+            # One-shot: a repeated attempt must obtain a new exact receipt.
+            self.web_probe=None
+            return probe.observe(expected)
+        return _retired_web_routes_absent(self,expected,proof.management,proof.port)
+
     def verify_exact(self,expected):
         from drlink_frpc_supervisor import process_start
         confirmed=False
@@ -2880,7 +3154,7 @@ class NativeRelayFrontendGeneration:
                 retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
                 if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
                     if (self._source_boundary_current(workers,expected)
-                            and self.verify_routes(expected) is True
+                            and self._verify_route_behavior(expected) is True
                             and self._source_boundary_current(workers,expected)
                             and self._workers()==workers
                             and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
@@ -3029,9 +3303,10 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                           failure_class='PROXY_CONFIG_INVALID')
     generation=getattr(verify_exact,'__self__',None)
     if web is not None and isinstance(generation,NativeRelayFrontendGeneration):
-        # Until the concrete native web proof is implemented, fail before
-        # writing a candidate or signaling the supervised master.
-        raise McpTlsError('native web route proof not yet available',
+        # The concrete one-shot probe exists but the owner has not yet
+        # integrated material/listener provisioning and proof handoff.
+        # Do not replace an active config until that lifecycle is wired.
+        raise McpTlsError('native web generation owner integration incomplete',
                           failure_class='PROXY_CONFIG_INVALID')
     def current_matches():
         if _relay_frontend_review_digest(review_current())!=current_digest:
