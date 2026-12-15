@@ -159,6 +159,43 @@ class ScopeTests(unittest.TestCase):
 
 
 
+    def test_exact_certificate_precedes_wildcard_and_preflight_is_not_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            cfg=root/"etc/drlink/config.json"
+            cfg.write_text('{"role":"server","publication_domain":"example.com","deployment_mode":"direct"}')
+            cert_path,key_path,chain_path=(root/n for n in ("cert.pem","key.pem","chain.pem"))
+            def stage(names):
+                for path,data in zip((cert_path,key_path,chain_path),self.material(names)):
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                return tls.stage_remote_service_certificate(root,cert_path=cert_path,
+                    key_path=key_path,chain_path=chain_path)
+            missing=tls.remote_service_certificate_preflight(root)
+            self.assertEqual(missing["wildcard_coverage"],"MISSING")
+            wild=stage(("*.example.com",))
+            exact=stage(("portal.example.com",))
+            self.assertEqual(tls.select_remote_service_certificate(root,"portal.example.com")["scope_id"],exact["scope_id"])
+            self.assertEqual(tls.select_remote_service_certificate(root,"api.example.com")["scope_id"],wild["scope_id"])
+            self.assertIsNone(tls.select_remote_service_certificate(root,"nested.api.example.com"))
+            result=tls.remote_service_certificate_preflight(root)
+            self.assertEqual(result["wildcard_coverage"],"STAGED")
+            self.assertEqual(result["wildcard_scope_id"],wild["scope_id"])
+            self.assertEqual(result["state"],"NOT_READY")
+            self.assertEqual(result["ingress"],"NOT_QUALIFIED")
+            self.assertEqual(result["browser_trust"],"NOT_TESTED")
+            self.assertEqual(result["deployment_mode"],"direct")
+            self.assertNotIn("PRIVATE KEY",json.dumps(result))
+            # Corrupt selected scope cannot silently fall back to a wildcard.
+            store=root/"var/lib/drlink/tls/remote-service"
+            (store/(exact["scope_id"]+".json")).write_text('{"invalid":true}')
+            with self.assertRaises(tls.McpTlsError):
+                tls.select_remote_service_certificate(root,"portal.example.com")
+            self.assertEqual(tls.remote_service_certificate_preflight(root)["wildcard_coverage"],"INVALID")
+            cfg.write_text('{"role":"server"}')
+            self.assertEqual(tls.remote_service_certificate_preflight(root)["publication_domain"],"NOT_CONFIGURED")
+
     def test_public_dispatch_and_read_only_status(self):
         from drlink_control_cli import dispatch, _public_command_is_read_only
         from drlink_control_plane import ControlPlane
@@ -190,6 +227,13 @@ class ScopeTests(unittest.TestCase):
                         self.assertEqual(dispatch(status_cmd,plane=plane),0)
                     view=json.loads(output.getvalue())["certificates"]
                     self.assertEqual(view[0]["state"],"STAGED")
+                    self.assertNotIn("PRIVATE KEY",output.getvalue())
+                    preflight_cmd=["system","certificate","remote-service","preflight"]
+                    self.assertTrue(_public_command_is_read_only(preflight_cmd))
+                    output=io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(dispatch(preflight_cmd,plane=plane),1)
+                    self.assertEqual(json.loads(output.getvalue())["state"],"NOT_READY")
                     self.assertNotIn("PRIVATE KEY",output.getvalue())
                     self.assertFalse(tls.active_dir(root).exists())
                     self.assertEqual(REMOTE_SERVICE_TLS_TREE.support_bundle_policy,"exclude")

@@ -789,6 +789,78 @@ def remote_service_certificate_status(root=None) -> list[dict]:
     return result
 
 
+def select_remote_service_certificate(root, hostname: str) -> Optional[dict]:
+    """Select only verified staged metadata, exact SAN before wildcard.
+
+    A damaged record may have lost its scope, so it prevents selection.
+    An expired or ambiguous higher-priority match is never silently replaced
+    by a lower-priority certificate. This does not authorize active ingress.
+    """
+    from frp_hostname import normalize_public_hostname
+    try:
+        host = normalize_public_hostname(hostname)
+    except ValueError as exc:
+        raise McpTlsError("invalid Remote Service hostname", failure_class="HOSTNAME_INVALID") from exc
+    if not host:
+        raise McpTlsError("Remote Service hostname required", failure_class="HOSTNAME_INVALID")
+    records = remote_service_certificate_status(root)
+    if any(record["state"] == "INVALID" for record in records):
+        raise McpTlsError("invalid staged certificate inventory", failure_class="INVALID_CERT")
+    exact = [record for record in records if host in record.get("sans", ())]
+    wildcard = [record for record in records if any(
+        name.startswith("*.") and _remote_service_san_matches(host, name)
+        for name in record.get("sans", ()))]
+    matches = exact or wildcard
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise McpTlsError("ambiguous Remote Service certificate scope", failure_class="CERT_SCOPE_CONFLICT")
+    selected = matches[0]
+    if selected["state"] != "STAGED":
+        raise McpTlsError("selected Remote Service certificate is not valid",
+                          failure_class="CERT_EXPIRED" if selected["state"] == "EXPIRED" else "INVALID_CERT")
+    return selected
+
+
+def remote_service_certificate_preflight(root=None) -> dict:
+    """Read-only staged coverage diagnostics; never report ingress ready."""
+    from frp_server_config import load_config, publication_domain, ConfigError
+    result = {"state": "NOT_READY", "publication_domain": "NOT_CONFIGURED",
+              "deployment_mode": explicit_deployment_mode(root) or "NOT_CONFIGURED",
+              "wildcard_coverage": "MISSING", "ingress": "NOT_QUALIFIED",
+              "dns": "NOT_TESTED", "browser_trust": "NOT_TESTED",
+              "next_action": "Set Server publication-domain; qualify shared ingress before activation."}
+    try:
+        cfg = load_config(_root(root) / "etc/drlink/config.json")
+        domain = publication_domain(cfg)
+    except (ConfigError, OSError, ValueError):
+        result["publication_domain"] = "INVALID"
+        result["next_action"] = "Correct Server publication-domain configuration."
+        return result
+    if not domain:
+        return result
+    result["publication_domain"] = domain
+    try:
+        records = remote_service_certificate_status(root)
+    except (McpTlsError, OSError):
+        result["wildcard_coverage"] = "INVALID"
+        result["next_action"] = "Repair staged certificate inventory before activation."
+        return result
+    matches = [record for record in records if "*." + domain in record.get("sans", ())]
+    if any(record["state"] == "INVALID" for record in records) or len(matches) > 1:
+        result["wildcard_coverage"] = "INVALID"
+        result["next_action"] = "Repair conflicting or invalid staged certificate scope."
+    elif matches:
+        record = matches[0]
+        result["wildcard_coverage"] = record["state"]
+        result["wildcard_scope_id"] = record["scope_id"]
+        result["next_action"] = ("Qualify shared ingress before activation." if record["state"] == "STAGED"
+                                 else "Import a valid replacement certificate.")
+    else:
+        result["next_action"] = "Import a covering wildcard or exact-name certificate; automatic coverage is missing."
+    return result
+
+
 def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
     """Validate and atomically replace one *staged* SAN scope, never activate it.
 

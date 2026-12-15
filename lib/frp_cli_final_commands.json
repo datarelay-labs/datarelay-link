@@ -2219,6 +2219,7 @@
       "system certificate status",
       "system certificate preflight",
       "system certificate remote-service status",
+      "system certificate remote-service preflight",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]"
     ],
     "args": [
@@ -2360,6 +2361,31 @@
     "detail": "Read-only DNS/TLS prerequisite checks.",
     "examples": [
       "system certificate preflight"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "preflight"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Check staged Remote Service certificate coverage",
+    "detail": "Read-only publication-domain wildcard coverage and deployment diagnostics. Does not qualify ingress, DNS, or browser trust.",
+    "examples": [
+      "system certificate remote-service preflight"
     ],
     "args": [],
     "tail": null,

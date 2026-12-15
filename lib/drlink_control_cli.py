@@ -306,7 +306,7 @@ def _public_command_is_read_only(tokens) -> bool:
         return True
     if op == "certificate" and len(tokens) >= 3 and tokens[2] in ("status", "preflight"):
         return True
-    if tokens[:3] == ["system", "certificate", "remote-service"] and tokens[3:] == ["status"]:
+    if tokens[:3] == ["system", "certificate", "remote-service"] and tokens[3:] in (["status"], ["preflight"]):
         return True
     return False
 
@@ -1548,6 +1548,9 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
                 mcp_tls.remote_service_certificate_status(plane.root)}, indent=2) + "\n")
             return 0
+        if rest == ["preflight"]:
+            sys.stdout.write(json.dumps(mcp_tls.remote_service_certificate_preflight(plane.root), indent=2) + "\n")
+            return 1
         if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
             view = mcp_tls.stage_remote_service_certificate(
                 plane.root, cert_path=rest[1], key_path=rest[2],
@@ -1559,7 +1562,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
-        raise SystemExit("Usage: system certificate remote-service status | import <CERT> <KEY> [CHAIN]")
+        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN]")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
 
@@ -1575,6 +1578,7 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate status\n"
             "  system certificate preflight\n"
             "  system certificate remote-service status\n"
+            "  system certificate remote-service preflight\n"
             "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
         )
     op = rest[0]
