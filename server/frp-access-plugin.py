@@ -1043,13 +1043,13 @@ class PrivateWebRelaySupervisor:
                 quarantine=quarantine,reload_exact=generation.reload_exact,
                 verify_exact=generation.verify_exact,retained_reviews=reviews)
 
-    def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
+    def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check,shared_frontend=None):
         """Isolated lifecycle dispatch; installed allocator does not call this.
 
         The native harness must own the HTTPS transport check (not HTTP
-        headers or a request flag). No public mapping is inferred. The
-        delivered control endpoint is the exact private loopback child,
-        usable only within the isolated topology.
+        headers or a request flag). Without shared_frontend, the endpoint
+        remains private loopback. With an exact isolated frontend owner,
+        shared credentials are withheld until native route verification.
         """
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend
@@ -1063,38 +1063,66 @@ class PrivateWebRelaySupervisor:
                 and callable(transport_check) and transport_check() is True)
         except Exception:
             trusted=False
-        if not trusted:
+        if (not trusted or shared_frontend is not None and (
+                not isinstance(shared_frontend,SharedRelayFrontendOwner)
+                or shared_frontend.supervisor is not self)):
             return 403,{'error':'private relay transport unavailable'}
         with self._lock:
             issued=None
             try:
+                if shared_frontend is not None and shared_frontend.blocked and path in (
+                        '/v1/web-relay/session','/v1/web-relay/material'):
+                    raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
                     plan=frontend.plan_pending_web_ingress(self._plane)
                     _,reply=frontend.reserve_authenticated_web_relay_lease(self._plane,
-                        verifier,headers,raw,plan=plan,private_ports=private_ports)
+                        verifier,headers,raw,plan=plan,private_ports=private_ports,
+                        shared_control=shared_frontend is not None)
                     return 200,reply
                 if path=='/v1/web-relay/material':
+                    options=({'control_tls_name':'127.0.0.1','isolated_control':True}
+                             if shared_frontend is None else {'shared_control':True})
                     issued=frontend.issue_authenticated_web_relay_material(self._plane,
-                        verifier,headers,raw,control_tls_name='127.0.0.1',isolated_control=True)
+                        verifier,headers,raw,**options)
                     lease=issued['lease']
                     ready=self.start(issued)
                     if (ready!={'lease_id':lease['lease_id'],'scope_digest':lease['scope']['digest'],
                                 'state':'PRIVATE_READY','activation':'NOT_ACTIVE'}
                             or not self._authority_current(self._lanes[lease['lease_id']])):
                         raise ValueError('private relay delivery readiness changed')
+                    if shared_frontend is not None:
+                        shared_frontend.refresh()
+                        if (not shared_frontend.contains(lease)
+                                or not self._authority_current(self._lanes[lease['lease_id']])):
+                            raise ValueError('shared relay delivery generation changed')
                     return 200,issued['agent_response']
                 action=path.rsplit('/',1)[1]
                 reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
                                                                     action=action)
                 if action=='revoke' and reply['lease_id'] in self._lanes:
-                    self.stop(reply['lease_id'])
+                    try:
+                        if shared_frontend is not None:
+                            # Durable revoke precedes removal; keep the old
+                            # child available only for TLS generation proof.
+                            shared_frontend.refresh()
+                    finally:
+                        self.stop(reply['lease_id'])
                 return 200,reply
             except Exception:
                 if issued is not None:
                     lease=issued['lease']
                     try:
                         if lease['lease_id'] in self._lanes:
-                            self.stop(lease['lease_id'])
+                            try:
+                                if shared_frontend is not None:
+                                    lane=self._lanes[lease['lease_id']]
+                                    lane['lease']=frontend.retire_web_relay_lease(
+                                        self._plane,self._allocator,lease['lease_id'],
+                                        expected_scope_digest=lease['scope']['digest'])
+                                    if not shared_frontend.blocked:
+                                        shared_frontend.refresh()
+                            finally:
+                                self.stop(lease['lease_id'])
                         else:
                             frontend.retire_web_relay_lease(self._plane,self._allocator,
                                 lease['lease_id'],expected_scope_digest=lease['scope']['digest'])
@@ -1111,6 +1139,72 @@ class PrivateWebRelaySupervisor:
             if self._lanes:
                 raise ValueError("cold recovery requires an empty supervisor")
             return frontend.recover_web_relay_leases(self._plane,self._allocator)
+
+
+
+class SharedRelayFrontendOwner:
+    """One isolated supervisor owns a verified frontend generation.
+
+    Start only from an empty, verified mapping after cold recovery. State
+    advances only after the exact generation transaction succeeds. A failed
+    transition blocks subsequent delivery; never infer state from disk alone
+    or automatically retry a potentially applied management operation.
+    """
+    def __init__(self,supervisor,generation):
+        import hashlib
+        import drlink_mcp_tls as tls
+        if (not isinstance(supervisor,PrivateWebRelaySupervisor)
+                or not isinstance(generation,tls.NativeRelayFrontendGeneration)
+                or not isinstance(generation.verify_routes,tls.NativeRelayRouteProof)
+                or not isinstance(generation.verify_routes.management_contract,tls.NativeRelayManagementContract)
+                or generation.base!=Path(supervisor._plane.root).resolve()):
+            raise ValueError("shared relay requires isolated native frontend authority")
+        self.supervisor=supervisor
+        self.generation=generation
+        self.reviews=[]
+        self.blocked=False
+        with supervisor._lock:
+            raw=generation.path.read_bytes()
+            if (tls._relay_frontend_marker(raw) is not None
+                    or tls._read_private_relay_frontend_journal(generation.base) is not None
+                    or supervisor.shared_control_reviews()):
+                raise ValueError("shared relay requires recovered empty frontend")
+            self.sha256=hashlib.sha256(raw).hexdigest()
+            if generation.verify_exact(self._expected()) is not True:
+                raise ValueError("shared relay baseline frontend unconfirmed")
+
+    def _expected(self):
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        return {"config_sha256":self.sha256,"review_digest":tls._relay_frontend_review_digest(self.reviews),
+                "reviews":deepcopy(self.reviews)}
+
+    def refresh(self):
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            if self.blocked:
+                raise ValueError("shared relay frontend requires recovery")
+            try:
+                current=self.supervisor.shared_control_reviews()
+                if tls._relay_frontend_review_digest(current)==tls._relay_frontend_review_digest(self.reviews):
+                    if self.generation.verify_exact(self._expected()) is not True:
+                        raise ValueError("shared relay current generation unconfirmed")
+                    return self._expected()
+                result=self.supervisor.transition_shared_control_frontend(
+                    expected_sha256=self.sha256,previous_reviews=self.reviews,
+                    reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact)
+                if result["review_digest"]!=tls._relay_frontend_review_digest(current):
+                    raise ValueError("shared relay transition review changed")
+                self.sha256=result["config_sha256"]
+                self.reviews=current
+                return self._expected()
+            except Exception:
+                self.blocked=True
+                raise
+
+    def contains(self,lease):
+        review=lease.get("material_receipt",{}).get("control_review")
+        return (not self.blocked and review is not None and review in self.reviews)
 
 
 def _start_expiry_relay(cfg: dict) -> None:

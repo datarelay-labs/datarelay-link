@@ -834,7 +834,7 @@ def _web_relay_port_unoccupied(port):
             sock.close()
 
 
-def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds):
+def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shared_control=False):
     """Internal writer after existing management nonce consumption.
 
     private_ports is an explicit Server-owned pool, never supplied by Agent.
@@ -895,11 +895,13 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds):
             lease={'schema_version':1,'lease_id':secrets.token_hex(16),'phase':'RESERVED',
                 'scope':scope,'created_at':now,'expires_at':now+lease_seconds}
             _web_relay_store_lease(plane,lease)
+            if shared_control:
+                return lease,review_web_relay_control_endpoint(plane,lease,config=cfg)
             return lease
         return plane.operate('web-relay-reserve','Reserved private relay ports; not active',writer)
 
 
-def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900):
+def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900,shared_control=False):
     """Internal signed request entry point, not registered on the installed API.
 
     Request binds exactly the reviewed Server epoch and plan digest. Reuse
@@ -920,12 +922,17 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
                                       method='POST',path=_WEB_RELAY_LEASE_PATH)
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
-    lease=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,lease_seconds=lease_seconds)
-    # Do not return enrollment fingerprint or internal route inventory to the
-    # public API. This receipt alone is not a usable transport credential.
-    return lease,mgmt._with_response_mac({'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
+    result=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,
+        lease_seconds=lease_seconds,shared_control=shared_control)
+    lease,review=result if shared_control else (result,None)
+    # No internal port or enrollment information in the signed receipt.
+    reply={'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
         'expires_at':lease['expires_at'],'server_epoch':lease['scope']['server_epoch'],
-        'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']},auth)
+        'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']}
+    if review is not None:
+        reply['control_endpoint']={k:review[k] for k in ('control_host','control_port','control_tls_name')}
+        reply['control_endpoint']['review_digest']=review['digest']
+    return lease,mgmt._with_response_mac(reply,auth)
 
 
 def web_relay_lease_current(plane,allocator,lease):
@@ -1445,8 +1452,10 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
     if not isinstance(raw,bytes) or not 0<len(raw)<=8192:
         raise ValueError('invalid relay material request size')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
-    if (not isinstance(request,dict) or set(request)!={
-            'protocol_version','lease_id','server_epoch','scope_digest','csr_pem'}
+    fields={'protocol_version','lease_id','server_epoch','scope_digest','csr_pem'}
+    if shared_control:
+        fields.add('control_review_digest')
+    if (not isinstance(request,dict) or set(request)!=fields
             or type(request['protocol_version']) is not int or request['protocol_version']!=1
             or not isinstance(request['lease_id'],str)
             or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
@@ -1480,6 +1489,8 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
             if 'material_receipt' in lease:
                 raise ValueError('relay material already issued; retire lease before reprovisioning')
             review=review_web_relay_control_endpoint(plane,lease) if shared_control else None
+            if review is not None and request['control_review_digest']!=review['digest']:
+                raise ValueError('shared relay control review changed since reservation')
             tls_name=review['control_tls_name'] if review else control_tls_name
             server,agent,receipt=_build_web_relay_session_material(lease,csr,
                 control_tls_name=tls_name,now=int(time.time()))

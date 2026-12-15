@@ -2228,6 +2228,98 @@ def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2)
         return False
 
 
+
+class NativeRelayManagementContract:
+    """Independent isolated WSS, MCP metadata and source-preservation probes.
+
+    source_observer is an isolated backend observation adapter, not a request
+    header or a caller assertion. It returns the source resolved by the
+    existing backend trust rules for the exact one-use probe ID and path.
+    A distinct local test address is necessary to expose stream-hop source
+    collapse. No login, session creation or OAuth mutation is performed.
+    """
+    def __init__(self,*,port,control,mcp,source_address,source_observer):
+        from copy import deepcopy
+        from frp_hostname import normalize_public_hostname
+        if type(port) is not int or not 1<=port<=65535 or not callable(source_observer):
+            raise ValueError('invalid native management contract authority')
+        address=ipaddress.ip_address(source_address)
+        if address.version!=4 or not address.is_loopback or str(address)=='127.0.0.1':
+            raise ValueError('isolated source proof requires distinct IPv4 loopback address')
+        for peer in (control,mcp):
+            if (not isinstance(peer,dict) or set(peer)!={'hostname','ca_pem','fingerprint'}
+                    or normalize_public_hostname(peer['hostname'])!=peer['hostname']
+                    or not isinstance(peer['fingerprint'],str) or not re.fullmatch(r'[0-9a-f]{64}',peer['fingerprint'])):
+                raise ValueError('invalid native management peer')
+        self.port=port
+        self.control=deepcopy(control)
+        self.mcp=deepcopy(mcp)
+        self.source_address=str(address)
+        self.source_observer=source_observer
+
+    def _request(self,peer,path,*,websocket=False):
+        import base64
+        import http.client
+        nonce=secrets.token_hex(16)
+        key=base64.b64encode(secrets.token_bytes(16)).decode('ascii')
+        host=peer['hostname']
+        authority=host if self.port==443 else '%s:%d'%(host,self.port)
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=peer['ca_pem'])
+        # These deliberately conflicting headers must not become trusted source.
+        headers=['GET '+path+' HTTP/1.1','Host: '+authority,
+                 'X-DRLink-Native-Probe: '+nonce,'X-Forwarded-For: 192.0.2.77',
+                 'X-Real-IP: 192.0.2.77','Forwarded: for=192.0.2.77']
+        if websocket:
+            headers+=['Connection: Upgrade','Upgrade: websocket',
+                      'Sec-WebSocket-Version: 13','Sec-WebSocket-Key: '+key]
+        else:
+            headers+=['Connection: close','Accept: application/json']
+        with socket.create_connection(('127.0.0.1',self.port),timeout=2,
+                                      source_address=(self.source_address,0)) as raw:
+            if raw.getsockname()[0]!=self.source_address:
+                return False
+            with ctx.wrap_socket(raw,server_hostname=host) as tls:
+                if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=peer['fingerprint']:
+                    return False
+                tls.sendall(('\r\n'.join(headers)+'\r\n\r\n').encode('ascii'))
+                response=http.client.HTTPResponse(tls)
+                response.begin()
+                if websocket:
+                    accept=base64.b64encode(hashlib.sha1((key+
+                        '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')).digest()).decode('ascii')
+                    return (response.status==101
+                        and response.getheader('Upgrade','').lower()=='websocket'
+                        and 'upgrade' in {v.strip().lower() for v in response.getheader('Connection','').split(',')}
+                        and response.getheader('Sec-WebSocket-Accept')==accept)
+                raw=response.read(65537)
+                if response.status!=200 or len(raw)>65536:
+                    return False
+                body=json.loads(raw)
+                if not isinstance(body,dict):
+                    return False
+        if path=='/healthz':
+            valid=body.get('status')=='ok'
+        else:
+            from urllib.parse import urlsplit
+            resource=urlsplit(body.get('resource') or '')
+            servers=body.get('authorization_servers')
+            valid=(resource.scheme=='https' and resource.hostname==host
+                   and (resource.port or 443)==self.port and resource.path in ('','/mcp')
+                   and not resource.username and not resource.password
+                   and isinstance(servers,list) and bool(servers)
+                   and all(isinstance(v,str) and urlsplit(v).scheme=='https' for v in servers))
+        return (valid and self.source_observer(nonce,path)==self.source_address)
+
+    def __call__(self,expected):
+        try:
+            return (self._request(self.control,'/healthz')
+                    and self._request(self.control,'/~!frp',websocket=True)
+                    and self._request(self.mcp,'/.well-known/oauth-protected-resource/mcp'))
+        except (OSError,ValueError,TypeError,KeyError):
+            return False
+
+
 class NativeRelayRouteProof:
     """Independent route observation for the isolated frontend generation.
 

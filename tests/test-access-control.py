@@ -629,6 +629,44 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             self.assertEqual(code,403)
             issue.assert_called_once()
 
+    def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock()
+        supervisor._plane.root="/isolated-fixture"
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.blocked=False
+        lease={"lease_id":"lease","scope":{"digest":"scope"}}
+        issued={"lease":lease,"server_material":{},"agent_response":{"token":"fixture-secret"}}
+        supervisor._lanes={"lease":{"lease":lease}}
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        ready={"lease_id":"lease","scope_digest":"scope","state":"PRIVATE_READY","activation":"NOT_ACTIVE"}
+        def fail():
+            owner.blocked=True
+            raise ValueError("fixture-secret")
+        with mock.patch.object(frontend,"issue_authenticated_web_relay_material",return_value=issued) as issue, \
+             mock.patch.object(frontend,"retire_web_relay_lease",return_value=lease), \
+             mock.patch.object(supervisor,"start",return_value=ready), \
+             mock.patch.object(supervisor,"_authority_current",return_value=True), \
+             mock.patch.object(owner,"refresh",side_effect=fail), \
+             mock.patch.object(supervisor,"stop") as stop:
+            kwargs=dict(verifier=verifier,private_ports=range(18000,18010),
+                        transport_check=lambda:True,shared_frontend=owner)
+            code,reply=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",**kwargs)
+            self.assertEqual(code,409)
+            self.assertNotIn("fixture-secret",str(reply))
+            self.assertTrue(issue.call_args.kwargs["shared_control"])
+            stop.assert_called_once_with("lease")
+            code,_=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",**kwargs)
+            self.assertEqual(code,409)
+            issue.assert_called_once()
+
     def test_healthz_503_when_policy_missing(self):
         from http.client import HTTPConnection
         from threading import Thread

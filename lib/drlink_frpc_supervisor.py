@@ -136,7 +136,7 @@ class PrivateWebRelayAgent:
         self._process=None
         self._retired=False
 
-    def start(self,lease,*,control_tls_name):
+    def start(self,lease,*,control_tls_name=None):
         """Acquire once through verified HTTPS; do not retry ambiguous delivery."""
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend

@@ -1117,6 +1117,23 @@ def _request_json(
 
 
 
+def _validate_shared_relay_reservation_endpoint(lease):
+    import re
+    from frp_hostname import normalize_public_hostname
+    endpoint=lease.get('control_endpoint')
+    if (not isinstance(endpoint,dict) or set(endpoint)!={
+            'control_host','control_port','control_tls_name','review_digest'}
+            or not isinstance(endpoint['control_host'],str)
+            or normalize_public_hostname(endpoint['control_host'])!=endpoint['control_host']
+            or type(endpoint['control_port']) is not int or not 1<=endpoint['control_port']<=65535
+            or endpoint['control_tls_name']!='drlink-relay-'+lease['lease_id']+'.'+endpoint['control_host']
+            or normalize_public_hostname(endpoint['control_tls_name'])!=endpoint['control_tls_name']
+            or not isinstance(endpoint['review_digest'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',endpoint['review_digest'])):
+        raise ValueError('invalid shared relay reservation endpoint')
+    return endpoint
+
+
 def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
     """Reserve an already reviewed plan once through signed management.
 
@@ -1138,7 +1155,7 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
         raise MgmtSyncError("Private relay owner identity unavailable.")
     response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",
         {"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest},root=root)
-    if (not isinstance(response,dict) or set(response)!={
+    if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!={
             "lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
             or response["state"]!="NOT_ACTIVE" or response["owner_id"]!=owner
             or response["server_epoch"]!=server_epoch
@@ -1146,10 +1163,15 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
             or not isinstance(response["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",response["scope_digest"])
             or type(response["expires_at"]) is not int or not int(time.time())<response["expires_at"]<=int(time.time())+3600):
         raise MgmtAmbiguousWriteError("Private relay reservation response invalid; reconcile lease.")
+    if "control_endpoint" in response:
+        try:
+            _validate_shared_relay_reservation_endpoint(response)
+        except (TypeError,ValueError,KeyError):
+            raise MgmtAmbiguousWriteError("Private relay reservation endpoint invalid; reconcile lease.") from None
     return response
 
 
-def request_private_web_relay_material(*,root,lease,control_tls_name):
+def request_private_web_relay_material(*,root,lease,control_tls_name=None):
     """Internal Agent-side acquisition; no disk writes, startup or automatic retry.
 
     The reservation receipt must be the authenticated response to the owner's
@@ -1168,26 +1190,37 @@ def request_private_web_relay_material(*,root,lease,control_tls_name):
         raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
     owner=_agent_identity(root).get("machine_id")
     fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
-    if (not isinstance(lease,dict) or set(lease)!=fields or lease["state"]!="NOT_ACTIVE"
+    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint"}!=fields or lease["state"]!="NOT_ACTIVE"
             or lease["owner_id"]!=owner or type(lease["expires_at"]) is not int
             or not int(time.time())<lease["expires_at"]<=int(time.time())+3600
             or not isinstance(lease["server_epoch"],str)
             or not isinstance(lease["scope_digest"],str)
             or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])):
         raise MgmtSyncError("Private relay reservation scope mismatch.")
+    endpoint=None
     try:
+        if "control_endpoint" in lease:
+            endpoint=_validate_shared_relay_reservation_endpoint(lease)
+            if control_tls_name is not None and control_tls_name!=endpoint["control_tls_name"]:
+                raise ValueError("relay TLS identity differs from signed reservation")
+            control_tls_name=endpoint["control_tls_name"]
         frontend._web_relay_tls_name(control_tls_name)
         key,csr=frontend.new_web_relay_agent_csr(owner,lease["lease_id"])
     except Exception:
         raise MgmtSyncError("Private relay local CSR preparation failed.") from None
     request={"protocol_version":1,"lease_id":lease["lease_id"],
              "server_epoch":lease["server_epoch"],"scope_digest":lease["scope_digest"],"csr_pem":csr}
+    if endpoint is not None:
+        request["control_review_digest"]=endpoint["review_digest"]
     response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/material",request,root=root)
     try:
         if response.get("expires_at")!=lease["expires_at"]:
             raise ValueError("relay expiry mismatch")
         if "connection" not in response:
             raise ValueError("authenticated relay connection projection unavailable")
+        if endpoint is not None and any(response["connection"].get(k)!=endpoint[k]
+                for k in ("control_host","control_port","control_tls_name")):
+            raise ValueError("relay connection differs from signed reservation")
         return frontend.validate_web_relay_agent_material(key,response,owner_id=owner,
             lease_id=lease["lease_id"],server_epoch=lease["server_epoch"],scope_digest=lease["scope_digest"],
             control_tls_name=control_tls_name,now=int(time.time()))

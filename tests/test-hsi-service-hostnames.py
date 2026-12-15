@@ -677,7 +677,11 @@ class HsiServiceHostnames(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         issue(self.plane,verifier,{},json.dumps({**body,**change}).encode(),
                               control_tls_name="control.example.com")
-                issued=issue(self.plane,verifier,{},json.dumps(body).encode(),shared_control=True)
+                shared_body={**body,"control_review_digest":control["digest"]}
+                with self.assertRaisesRegex(ValueError,"review changed"):
+                    issue(self.plane,verifier,{},json.dumps({**shared_body,
+                        "control_review_digest":"0"*64}).encode(),shared_control=True)
+                issued=issue(self.plane,verifier,{},json.dumps(shared_body).encode(),shared_control=True)
                 self.assertEqual(consume.call_args.args,(verifier,auth))
                 with self.assertRaisesRegex(ValueError,"already issued"):
                     issue(self.plane,verifier,{},json.dumps(body).encode(),
