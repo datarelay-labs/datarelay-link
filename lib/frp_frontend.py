@@ -1974,8 +1974,9 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port):
-        import tempfile
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256):
+        import secrets
+        import drlink_mcp_tls as tls
         from copy import deepcopy
         root=Path(plane.root or '/').resolve(strict=True)
         workspace=Path(workspace)
@@ -2010,9 +2011,13 @@ class NativeWebIngressResources:
         self.plan=deepcopy(plan)
         self.bindings=deepcopy(relay_bindings)
         self.http_port=http_port
-        self.material_dir=Path(tempfile.mkdtemp(prefix='shared-web-',dir=str(workspace)))
-        material_info=self.material_dir.lstat()
-        self.material_identity=(material_info.st_dev,material_info.st_ino)
+        self.transaction_id=secrets.token_hex(16)
+        self.prior_sha256=prior_sha256
+        self.candidate_sha256=None
+        self.material_dir=workspace/('shared-web-'+self.transaction_id)
+        self.material_identity=None
+        self.record_digest=None
+        self.pending={'kind':'directory','path':str(self.material_dir)}
         self.files={}
         self.listeners={}
         self.socket_paths={}
@@ -2021,6 +2026,53 @@ class NativeWebIngressResources:
         self.cert_files={}
         self.trust_files={}
         self.selected=deepcopy(selected)
+        if not isinstance(prior_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',prior_sha256):
+            raise ValueError('invalid prior web generation identity')
+        if tls._read_private_relay_frontend_journal(root) is not None:
+            raise ValueError('prior frontend journal requires recovery')
+        # Persist intent before creating any resource. A crash between an
+        # exclusive create and its inode receipt is explicitly uncertain.
+        self._persist()
+        self.material_dir.mkdir(mode=0o700)
+        material_info=self.material_dir.lstat()
+        self.material_identity=(material_info.st_dev,material_info.st_ino)
+        self._complete_creation(self.material_dir.parent)
+
+    def _record(self):
+        return {'schema_version':1,'transaction_id':self.transaction_id,
+            'plan_digest':self.plan['digest'],'prior_sha256':self.prior_sha256,
+            'candidate_sha256':self.candidate_sha256,
+            'phase':'STAGED' if self.candidate_sha256 is not None else 'STAGING',
+            'directory':str(self.directory),'directory_identity':list(self.directory_identity),
+            'material_dir':str(self.material_dir),
+            'material_identity':list(self.material_identity) if self.material_identity is not None else None,
+            'worker_uid':self.uid,'files':{str(k):list(v) for k,v in self.files.items()},
+            'sockets':{str(k):list(v) for k,v in self.socket_paths.items()},'pending':self.pending}
+
+    def _persist(self):
+        import drlink_mcp_tls as tls
+        self.record_digest=tls._store_web_resource_record(self.root,self._record(),
+            previous_digest=self.record_digest)
+
+    def _complete_creation(self,parent):
+        from frp_control_locks import fsync_dir
+        if not fsync_dir(parent):
+            raise OSError('web resource directory durability unavailable')
+        self.pending=None
+        self._persist()
+
+    def _begin_creation(self,kind,path):
+        if self.pending is not None or self.candidate_sha256 is not None:
+            raise ValueError('web resource creation already pending or sealed')
+        self.pending={'kind':kind,'path':str(path)}
+        self._persist()
+
+    def assert_record_current(self):
+        import drlink_mcp_tls as tls
+        record=tls._read_web_resource_record(self.root)
+        if record is None or record['digest']!=self.record_digest or {
+                k:v for k,v in record.items() if k!='digest'}!=self._record():
+            raise ValueError('durable web resource ownership changed')
 
     def _directory_current(self):
         info=self.directory.lstat()
@@ -2041,6 +2093,7 @@ class NativeWebIngressResources:
             raise ValueError('web resources already provisioned or replaced')
         def write(name,data):
             path=self.material_dir/name
+            self._begin_creation('file',path)
             fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
             with os.fdopen(fd,'wb') as stream:
                 info=os.fstat(stream.fileno())
@@ -2048,6 +2101,7 @@ class NativeWebIngressResources:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            self._complete_creation(self.material_dir)
             return str(path)
         self.cert_files,self.trust_files,_=_materialize_web_ingress_material(
             plane,self.plan,root=self.root,write=write)
@@ -2059,6 +2113,7 @@ class NativeWebIngressResources:
             listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
             self.listeners[rid]=listener
             # bind never replaces a retained filesystem entry.
+            self._begin_creation('socket',path)
             listener.bind(str(path))
             info=path.lstat()
             self.socket_paths[path]=(info.st_dev,info.st_ino)
@@ -2074,12 +2129,16 @@ class NativeWebIngressResources:
                     or info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o600):
                 raise ValueError('web listener permissions unavailable')
             listener.listen(128)
+            self._complete_creation(self.directory)
         assert_pending_web_ingress_plan_current(plane,self.plan)
 
     def review(self,plane):
         from copy import deepcopy
         if Path(plane.root or '/').resolve()!=self.root:
             raise ValueError('web resource control plane changed')
+        self.assert_record_current()
+        if self.pending is not None:
+            raise ValueError('web resource creation remains uncertain')
         assert_pending_web_ingress_plan_current(plane,self.plan)
         if not self._directory_current() or not self._material_current():
             raise ValueError('web resource directory changed')
@@ -2106,13 +2165,17 @@ class NativeWebIngressResources:
     def prepare_peer(self,generation,digest):
         if self.peer is not None or self.transferred:
             raise ValueError('web resources already assigned')
+        self.assert_record_current()
         self.peer=NativeWebIngressFrontendPeer(generation,self.directory,plan=self.plan,
             relay_bindings=self.bindings,config_sha256=digest,worker_uid=self.uid,
             route_listeners=self.listeners)
+        self.candidate_sha256=digest
+        self._persist()
         return self.peer
 
     def transfer(self,peer):
-        if self.transferred or peer is not self.peer or not peer.current():
+        self.assert_record_current()
+        if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
             raise ValueError('web resource handoff lacks verified generation')
         self.transferred=True
 
@@ -2148,6 +2211,11 @@ class NativeWebIngressResources:
 
     def remove_material(self):
         """Caller must first prove no running or recoverable config uses it."""
+        import drlink_mcp_tls as tls
+        from frp_control_locks import fsync_dir
+        self.assert_record_current()
+        if self.pending is not None:
+            raise ValueError('uncertain web resource creation requires recovery')
         if not self._material_current():
             raise ValueError('web material directory changed')
         entries=set(self.material_dir.iterdir())
@@ -2160,6 +2228,11 @@ class NativeWebIngressResources:
         for path in entries:
             path.unlink()
         self.material_dir.rmdir()
+        if not fsync_dir(self.material_dir.parent) or not fsync_dir(self.directory):
+            raise OSError('web resource retirement durability unavailable')
+        if any(path.exists() or path.is_symlink() for path in self.socket_paths):
+            raise ValueError('web resource socket remains')
+        tls._clear_web_resource_record(self.root,self.record_digest)
 
 
 class NativeWebIngressFrontendPeer:

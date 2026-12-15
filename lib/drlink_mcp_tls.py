@@ -2030,7 +2030,8 @@ def refresh_frontend_config(root, *, enabled: bool = True,
             raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
         return None
     old = path.read_bytes()
-    if _private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink():
+    if (_private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink()
+            or _web_resource_record_path(base).exists() or _web_resource_record_path(base).is_symlink()):
         raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
     if (_PRIVATE_RELAY_FRONTEND_MARKER in old or _PRIVATE_WEB_FRONTEND_MARKER in old):
         # Ordinary certificate/ACME regeneration cannot silently remove an
@@ -2215,6 +2216,183 @@ def _write_private_relay_frontend_file(path,raw):
             os.unlink(tmp)
 
 
+def _web_resource_record_path(base):
+    return base/'etc/drlink/private-web-resource-ownership.json'
+
+
+def _read_web_resource_record(base):
+    """Read only the owner-controlled isolated resource ledger."""
+    from frp_frontend import _unique_json,_web_ingress_digest
+    path=_web_resource_record_path(base)
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600:
+            raise ValueError('unsafe web resource ownership record')
+        raw=stream.read(1024*1024+1)
+    if len(raw)>1024*1024:
+        raise ValueError('web resource ownership record exceeds bound')
+    record=json.loads(raw,object_pairs_hook=_unique_json)
+    fields={'schema_version','transaction_id','plan_digest','prior_sha256','candidate_sha256',
+            'phase','directory','directory_identity','material_dir','material_identity',
+            'worker_uid','files','sockets','pending','digest'}
+    if (not isinstance(record,dict) or set(record)!=fields or type(record['schema_version']) is not int
+            or record['schema_version']!=1
+            or record['digest']!=_web_ingress_digest({k:v for k,v in record.items() if k!='digest'})
+            or record['phase'] not in ('STAGING','STAGED')
+            or not re.fullmatch(r'[0-9a-f]{32}',record['transaction_id'])
+            or not all(re.fullmatch(r'[0-9a-f]{64}',record[k]) for k in ('plan_digest','prior_sha256'))
+            or record['candidate_sha256'] is not None and not re.fullmatch(r'[0-9a-f]{64}',record['candidate_sha256'])
+            or type(record['worker_uid']) is not int or record['worker_uid']<=0):
+        raise ValueError('invalid web resource ownership record')
+    def identity(value,length):
+        return isinstance(value,list) and len(value)==length and all(type(v) is int and v>=0 for v in value)
+    for field in ('directory','material_dir'):
+        value=Path(record[field])
+        if not value.is_absolute() or base not in value.parents or '..' in value.parts:
+            raise ValueError('web resource path outside isolated root')
+    directory=Path(record['directory'])
+    material=Path(record['material_dir'])
+    if (not identity(record['directory_identity'],2)
+            or record['material_identity'] is not None and not identity(record['material_identity'],2)
+            or not isinstance(record['files'],dict) or not isinstance(record['sockets'],dict)
+            or len(record['files'])>768 or len(record['sockets'])>256):
+        raise ValueError('invalid web resource identity')
+    for name,value in record['files'].items():
+        if (Path(name).parent!=material or not isinstance(value,list) or len(value)!=3
+                or not identity(value[:2],2) or not re.fullmatch(r'[0-9a-f]{64}',value[2])):
+            raise ValueError('invalid web resource file identity')
+    for name,value in record['sockets'].items():
+        if Path(name).parent!=directory or not re.fullmatch(r'web-[0-9a-f]{24}\.sock',Path(name).name) or not identity(value,2):
+            raise ValueError('invalid web resource socket identity')
+    pending=record['pending']
+    if pending is not None and (not isinstance(pending,dict) or set(pending)!={'kind','path'}
+            or pending['kind'] not in ('directory','file','socket')
+            or (Path(pending['path'])!=material if pending['kind']=='directory' else
+                Path(pending['path']).parent!=(material if pending['kind']=='file' else directory))):
+        raise ValueError('invalid web resource creation intent')
+    if record['phase']=='STAGED' and (pending is not None or record['material_identity'] is None
+            or record['candidate_sha256'] is None or not record['sockets']):
+        raise ValueError('incomplete staged web resource record')
+    return record
+
+
+def _store_web_resource_record(base,record,*,previous_digest):
+    from frp_frontend import _web_ingress_digest
+    path=_web_resource_record_path(base)
+    if base==Path('/') or path.is_symlink():
+        raise ValueError('isolated web resource record required')
+    existing=_read_web_resource_record(base)
+    if (existing['digest'] if existing else None)!=previous_digest:
+        raise ValueError('web resource record changed independently')
+    record=dict(record)
+    record.pop('digest',None)
+    record['digest']=_web_ingress_digest(record)
+    raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii')
+    if len(raw)>1024*1024:
+        raise ValueError('web resource ownership record exceeds bound')
+    _write_private_relay_frontend_file(path,raw)
+    if _read_web_resource_record(base)!=record:
+        raise ValueError('web resource ownership persistence unconfirmed')
+    return record['digest']
+
+
+def _clear_web_resource_record(base,expected_digest):
+    from frp_control_locks import fsync_dir
+    record=_read_web_resource_record(base)
+    if record is None or record['digest']!=expected_digest:
+        raise ValueError('web resource ownership changed before clearance')
+    _web_resource_record_path(base).unlink()
+    if not fsync_dir(_web_resource_record_path(base).parent):
+        raise OSError('web resource record clearance durability unavailable')
+
+
+def _recover_unapplied_web_resource_record(base,record,observed):
+    """Reap an unpublished stage only; never infer ownership of an intent.
+
+    Called under the existing lifecycle lock after lease quarantine. A
+    missing pending path is harmless; a present unreceipted path is not
+    safe to remove. Applied/unknown configurations remain quarantined.
+    """
+    from frp_control_locks import fsync_dir
+    if (base==Path('/') or _read_private_relay_frontend_journal(base) is not None
+            or hashlib.sha256(observed).hexdigest()!=record['prior_sha256']
+            or _web_frontend_marker(observed) is not None
+            or _read_web_resource_record(base)!=record):
+        raise ValueError('web resource generation is not proven unpublished')
+    directory=Path(record['directory'])
+    material=Path(record['material_dir'])
+    def lookup(path):
+        try:
+            return path.lstat()
+        except FileNotFoundError:
+            return None
+    def exact_dir(path,identity,uid):
+        info=lookup(path)
+        return (info is not None and stat.S_ISDIR(info.st_mode)
+                and path.resolve(strict=True)==path and [info.st_dev,info.st_ino]==identity
+                and info.st_uid==uid and stat.S_IMODE(info.st_mode)==0o700)
+    if not exact_dir(directory,record['directory_identity'],record['worker_uid']):
+        raise ValueError('web resource socket directory changed')
+    pending=record['pending']
+    if pending is not None and lookup(Path(pending['path'])) is not None:
+        raise ValueError('unreceipted web resource creation; quarantine retained')
+    # The prior config must not name any of the staged material or sockets.
+    if any(os.fsencode(path) in observed for path in (str(material),*record['sockets'])):
+        raise ValueError('prior frontend references staged web resource')
+    with open('/proc/net/unix',encoding='ascii') as table:
+        live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+    pending_socket={pending['path']} if pending is not None and pending['kind']=='socket' else set()
+    if (set(record['sockets'])|pending_socket)&live:
+        raise ValueError('staged web kernel listener still live')
+    material_info=lookup(material)
+    if material_info is not None:
+        if not exact_dir(material,record['material_identity'],os.geteuid()):
+            raise ValueError('web resource material directory changed')
+        if {str(p) for p in material.iterdir()}-set(record['files']):
+            raise ValueError('unreceipted web material entry; quarantine retained')
+    def assert_owned(path,identity,kind):
+        info=lookup(path)
+        if info is None:
+            return False
+        if (not kind(info.st_mode) or [info.st_dev,info.st_ino]!=identity
+                or path.resolve(strict=True)!=path):
+            raise ValueError('web resource path replaced')
+        return True
+    # Validate every retained object before removing any of them. Missing
+    # objects are allowed for restart after a partially completed cleanup.
+    for name,identity in record['sockets'].items():
+        assert_owned(Path(name),identity,stat.S_ISSOCK)
+    for name,identity in record['files'].items():
+        path=Path(name)
+        if assert_owned(path,identity[:2],stat.S_ISREG):
+            info=path.lstat()
+            if (info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600
+                    or hashlib.sha256(path.read_bytes()).hexdigest()!=identity[2]):
+                raise ValueError('web resource material changed')
+    for name,identity in record['sockets'].items():
+        path=Path(name)
+        if assert_owned(path,identity,stat.S_ISSOCK):
+            path.unlink()
+    for name,identity in record['files'].items():
+        path=Path(name)
+        if assert_owned(path,identity[:2],stat.S_ISREG):
+            path.unlink()
+    if material_info is not None:
+        if not exact_dir(material,record['material_identity'],os.geteuid()):
+            raise ValueError('web resource material directory replaced')
+        material.rmdir()
+    if not fsync_dir(directory) or not fsync_dir(material.parent):
+        raise OSError('web resource cleanup durability unavailable')
+    if (lookup(material) is not None or any(lookup(Path(p)) is not None for p in record['sockets'])
+            or _read_web_resource_record(base)!=record):
+        raise ValueError('web resource cleanup unconfirmed')
+    _clear_web_resource_record(base,record['digest'])
+
+
 def _store_private_relay_frontend_journal(base,record):
     path=_private_relay_frontend_journal_path(base)
     raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('utf-8')
@@ -2251,6 +2429,14 @@ def _read_private_relay_frontend_journal(base):
     if version not in (1,2) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
     if version==2:
+        resources=_read_web_resource_record(base)
+        if resources is not None:
+            web=record['current_web_review']
+            if (resources['phase']!='STAGED' or resources['pending'] is not None
+                    or resources['prior_sha256']!=record['previous_sha256']
+                    or resources['candidate_sha256']!=record['candidate_sha256']
+                    or web is None or resources['plan_digest']!=web['plan_digest']):
+                raise ValueError('web journal/resource generation mismatch')
         retired=record['retired_web_reviews']
         if not isinstance(retired,list) or len(retired)>2 or retired!=_retired_web_reviews(*retired):
             raise ValueError('invalid retired web generation reviews')
@@ -3196,10 +3382,19 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
+        resources=_read_web_resource_record(base)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
+        if resources is not None:
+            if record is not None:
+                raise McpTlsError('applied web resource ownership recovery required; quarantine retained',
+                                  failure_class='PROXY_RELOAD_FAILED')
+            _recover_unapplied_web_resource_record(base,resources,observed)
+            if path.read_bytes()!=observed:
+                raise McpTlsError('frontend changed during resource recovery; quarantine retained',
+                                  failure_class='PROXY_RELOAD_FAILED')
         marker=_relay_frontend_marker(observed)
         web_marker=_web_frontend_marker(observed)
         if record is None and web_marker is not None:
@@ -3338,7 +3533,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return verify_exact(_expected_relay_generation(raw,deepcopy(reviews),
             deepcopy(web_review),deepcopy(retired_web))) is True
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
-        if _read_private_relay_frontend_journal(base) is not None:
+        if (_read_private_relay_frontend_journal(base) is not None
+                or _read_web_resource_record(base) is not None):
             raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
@@ -3407,6 +3603,8 @@ def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool
         return
     if (_private_relay_frontend_journal_path(_root(root)).exists()
             or _private_relay_frontend_journal_path(_root(root)).is_symlink()
+            or _web_resource_record_path(_root(root)).exists()
+            or _web_resource_record_path(_root(root)).is_symlink()
             or any(marker in Path(snapshot['path']).read_bytes()
                    for marker in (_PRIVATE_RELAY_FRONTEND_MARKER,_PRIVATE_WEB_FRONTEND_MARKER))):
         raise McpTlsError('private relay frontend transition owns this mapping',

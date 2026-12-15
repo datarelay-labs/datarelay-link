@@ -975,7 +975,9 @@ class PrivateWebRelaySupervisor:
             raise ValueError("private relay ingress absence proof required")
         with self._lock:
             lane=self._lanes.get(lease_id)
-            if getattr(self,"_web_resources",None) is not None:
+            import drlink_mcp_tls as tls
+            if (getattr(self,"_web_resources",None) is not None
+                    or tls._read_web_resource_record(Path(self._plane.root).resolve()) is not None):
                 raise ValueError("shared web generation resource retirement unconfirmed")
             ingress=getattr(self,"_ingress",None)
             if (ingress is not None and ingress.owns_lease(lease_id)
@@ -1195,8 +1197,10 @@ class PrivateWebRelaySupervisor:
         with self._lock:
             issued=None
             try:
+                import drlink_mcp_tls as tls
                 if shared_frontend is not None and (shared_frontend.blocked
-                        or getattr(shared_frontend,"_web_stage",None) is not None) and path in (
+                        or getattr(shared_frontend,"_web_stage",None) is not None
+                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None) and path in (
                         '/v1/web-relay/session','/v1/web-relay/material'):
                     raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
@@ -1465,6 +1469,7 @@ class SharedRelayFrontendOwner:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
                     or tls._web_frontend_marker(raw) is not None
+                    or tls._read_web_resource_record(generation.base) is not None
                     or tls._read_private_relay_frontend_journal(generation.base) is not None
                     or supervisor.shared_control_reviews()):
                 raise ValueError("shared relay requires recovered empty frontend")
@@ -1519,7 +1524,8 @@ class SharedRelayFrontendOwner:
         import drlink_mcp_tls as tls
         import frp_frontend as frontend
         from frp_server_config import load_config
-        with self.supervisor._lock:
+        from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+        with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
             if (self.blocked or self._web_stage is not None
                     or getattr(self.supervisor,"_ingress",None) is not None
                     or self.generation.web_probe is not None
@@ -1559,7 +1565,8 @@ class SharedRelayFrontendOwner:
             resources=frontend.NativeWebIngressResources(plane,plan,
                 workspace=self.supervisor._workspace,relay_bindings=bindings,
                 directory=cfg["isolated_source_socket_dir"],
-                worker_uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid,http_port=http_port)
+                worker_uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid,http_port=http_port,
+                prior_sha256=self.sha256)
             self._web_stage={"resources":resources,"prior_sha256":self.sha256,
                              "candidate_sha256":None,"peer":None}
             self.supervisor._web_resources=resources
@@ -1579,7 +1586,7 @@ class SharedRelayFrontendOwner:
             except BaseException:
                 # Preserve explicit owner on cleanup failure; never infer
                 # absence from an incomplete construction.
-                self.discard_staged_web_ingress()
+                self.blocked=True
                 raise
 
     def retire_web_resources(self):
@@ -1608,7 +1615,8 @@ class SharedRelayFrontendOwner:
         """Discard only a candidate whose original generation still owns config."""
         import hashlib
         import drlink_mcp_tls as tls
-        with self.supervisor._lock:
+        from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+        with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
             stage=self._web_stage
             if stage is None:
                 return False

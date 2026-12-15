@@ -1284,6 +1284,57 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(path.read_bytes(),b"canonical empty")
         self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
 
+    @unittest.skipUnless(sys.platform=="linux","Linux durable web resource recovery")
+    def test_unapplied_web_resource_recovery_retains_uncertain_creation(self):
+        import hashlib
+        import socket
+        tls=drlink_mcp_tls
+        if os.geteuid()==0:
+            self.skipTest("requires unprivileged fixture worker")
+        root=Path(self.tmp).resolve()
+        directory=root/"web-sockets"
+        material=root/"shared-web-fixture"
+        directory.mkdir(mode=0o700)
+        material.mkdir(mode=0o700)
+        def identity(path):
+            info=path.lstat()
+            return [info.st_dev,info.st_ino]
+        prior=b"prior frontend"
+        path=Path(frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"}))
+        key=material/"fixture.key"
+        key.write_bytes(b"fixture only")
+        key.chmod(0o600)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            record=dict(schema_version=1,transaction_id="a"*32,plan_digest="b"*64,
+                prior_sha256=hashlib.sha256(prior).hexdigest(),candidate_sha256=None,
+                phase="STAGING",directory=str(directory),directory_identity=identity(directory),
+                material_dir=str(material),material_identity=identity(material),
+                worker_uid=os.geteuid(),files={str(key):identity(key)+[
+                    hashlib.sha256(key.read_bytes()).hexdigest()]},
+                sockets={str(path):identity(path)},pending=None)
+            digest=tls._store_web_resource_record(root,record,previous_digest=None)
+            retained=tls._read_web_resource_record(root)
+            with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                tls._recover_unapplied_web_resource_record(root,retained,prior)
+        unknown=material/"unknown.key"
+        unknown.write_bytes(b"not owned")
+        record["pending"]={"kind":"file","path":str(unknown)}
+        digest=tls._store_web_resource_record(root,record,previous_digest=digest)
+        with self.assertRaisesRegex(ValueError,"unreceipted"):
+            tls._recover_unapplied_web_resource_record(root,tls._read_web_resource_record(root),prior)
+        self.assertTrue(path.exists())
+        self.assertTrue(key.exists())
+        self.assertEqual(unknown.read_bytes(),b"not owned")
+        unknown.unlink()
+        with self.assertRaisesRegex(ValueError,"not proven unpublished"):
+            tls._recover_unapplied_web_resource_record(root,tls._read_web_resource_record(root),b"other config")
+        tls._recover_unapplied_web_resource_record(root,tls._read_web_resource_record(root),prior)
+        self.assertFalse(path.exists())
+        self.assertFalse(material.exists())
+        self.assertIsNone(tls._read_web_resource_record(root))
+
     @unittest.skipUnless(sys.platform=="linux","Linux Unix listener ownership contract")
     def test_web_resource_retirement_preserves_replaced_path(self):
         import socket
