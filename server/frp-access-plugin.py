@@ -997,7 +997,38 @@ class PrivateWebRelaySupervisor:
             bindings=lane.get("source_bindings") if lane else None
             if not isinstance(bindings,frontend.NativeWebIngressSourceBindings) or not self._authority_current(lane):
                 raise ValueError("isolated ingress source authority unavailable")
-        key,ingress,upstream=bindings.accept_direct(listener,proxy_name)
+        accepted=bindings.accept_direct(listener,proxy_name)
+        return self._relay_admitted_ingress(lane,bindings,accepted)
+
+    def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode):
+        """Only a reviewed, isolated Unix worker can supply a source frame."""
+        import frp_frontend as frontend
+        with self._lock:
+            lane=self._lanes.get(lease_id)
+            bindings=lane.get("source_bindings") if lane else None
+            if (not isinstance(bindings,frontend.NativeWebIngressSourceBindings)
+                    or not isinstance(frontend_peer,frontend.NativeWebIngressFrontendPeer)
+                    or frontend_peer.generation.base!=Path(self._plane.root).resolve()
+                    or not self._authority_current(lane)):
+                raise ValueError("isolated frontend ingress authority unavailable")
+            plan=frontend.plan_pending_web_ingress(self._plane)
+            candidates=[r for r in plan["routes"] if r.get("proxy_name")==proxy_name
+                        and r["owner_id"]==lane["lease"]["scope"]["owner_id"]
+                        and r["state"]=="REVIEWED_INTENT"]
+            if len(candidates)!=1:
+                raise ValueError("frontend ingress route no longer reviewed")
+            route=candidates[0]
+            expected=("TLS_PASSTHROUGH" if route["tls_mode"]=="passthrough" else
+                      "HTTP" if route["application"]=="http" else None)
+            if mode!=expected or expected is None:
+                raise ValueError("frontend ingress protocol mismatch")
+        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode)
+        return self._relay_admitted_ingress(lane,bindings,accepted)
+
+    def _relay_admitted_ingress(self,lane,bindings,accepted):
+        import frp_frontend as frontend
+        import frp_egress_runtime as runtime
+        key,ingress,upstream=accepted
         try:
             if not bindings.wait_admission(key,ingress,upstream):
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}

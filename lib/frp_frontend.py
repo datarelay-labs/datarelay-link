@@ -371,7 +371,7 @@ def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=
 def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None,
                                  origin_trust_files=None, http_port, https_port,
                                  tls_internal_port, stream_module_path,
-                                 pid_path, temp_root, error_log='stderr'):
+                                 pid_path, temp_root, error_log='stderr', native_socket_dir=None):
     """Pure nginx renderer for an isolated IPv4 loopback qualification lane.
 
     Explicit candidate bindings represent separately provisioned test TCP
@@ -399,15 +399,30 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
     origin_trust_files = origin_trust_files or {}
     stream_routes, blocks = [], []
     names = set()
+    native=native_socket_dir is not None
+    if native:
+        native_socket_dir=_candidate_path(str(native_socket_dir),'native ingress directory')
+        # This renderer remains a fixture candidate. The runtime separately
+        # verifies the dedicated worker directory and exact generation.
+        if any(r['application']=='https' and r['tls_mode']!='passthrough' for r in selected):
+            raise ValueError('native HTTPS origin transport not yet qualified')
+        tls_socket=_candidate_path(str(Path(native_socket_dir)/'web-tls.sock'),'native TLS termination socket')
+        if len(os.fsencode(tls_socket))>100:
+            raise ValueError('native TLS termination socket path too long')
+    stream_protocol='        proxy_protocol on;\n' if native else '        proxy_bind $remote_addr;\n'
+    internal_listen='unix:'+tls_socket+' ssl proxy_protocol' if native else '127.0.0.1:%d ssl'%tls_internal_port
     for route in sorted(selected,key=lambda r:r['hostname']):
         hostname = _web_ingress_name(route['hostname'])
         if hostname in names:
             raise ValueError('duplicate candidate hostname')
         names.add(hostname)
         port = relay_bindings[route['id']]['port']
+        endpoint='127.0.0.1:%d'%port
+        if native:
+            endpoint='unix:'+native_ingress_socket_path(native_socket_dir,{'publication_id':route['id']})
         scheme, mode, app = route['public_scheme'],route['tls_mode'],route['application']
         if scheme == 'https' and mode == 'passthrough' and app == 'https':
-            stream_routes.append('        %s 127.0.0.1:%d;' % (hostname,port))
+            stream_routes.append('        %s %s;' % (hostname,endpoint))
             continue
         if not ((scheme == 'http' and mode is None) or (scheme == 'https' and mode == 'server')):
             raise ValueError('invalid web ingress candidate protocol')
@@ -417,8 +432,9 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         cert_config = ''
         listen = '127.0.0.1:%d' % http_port
         if scheme == 'https':
-            stream_routes.append('        %s 127.0.0.1:%d;' % (hostname,tls_internal_port))
-            listen = '127.0.0.1:%d ssl' % tls_internal_port
+            stream_routes.append('        %s %s;' % (hostname,
+                'unix:'+tls_socket if native else '127.0.0.1:%d'%tls_internal_port))
+            listen = internal_listen
             expected = route['certificate']
             files = certificate_files.get(expected['scope_id'])
             if not isinstance(files,dict) or set(files) != {'certificate','private_key'}:
@@ -459,12 +475,12 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
     server {
         listen %(listen)s;
         server_name %(host)s;
-%(cert)s\
+%(source_restore)s%(cert)s\
         if ($host != %(host)s) { return 421; }
         if ($http_host !~* "^%(host_regex)s(?::[0-9]{1,5})?$") { return 421; }
         location / {
-            proxy_pass %(application)s://127.0.0.1:%(port)d;
-            proxy_bind $remote_addr;
+            proxy_pass %(application)s://%(endpoint)s;
+%(proxy_bind)s
             proxy_http_version 1.1;
             proxy_set_header Host %(origin_host)s;
             proxy_set_header Forwarded "";
@@ -482,10 +498,13 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         }
     }
 ''' % {'listen':listen,'host':hostname,'host_regex':re.escape(hostname),'cert':cert_config,
-       'application':app,'port':port,'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
+       'application':app,'endpoint':endpoint+(':' if native else ''),'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
+       'proxy_bind':'' if native else '            proxy_bind $remote_addr;',
+       'source_restore':('        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n' if native and scheme=='https' else ''),
        'origin_host':origin['origin_host']})
-    # Bind both hops to the actual socket peer for TLS termination.
-    # No keepalive pool, real_ip/PROXY-protocol trust or header-based admission.
+    # The legacy loopback fixture binds both hops to the actual socket peer.
+    # Native candidate mode instead uses isolated Unix worker-only transport
+    # and no upstream keepalive pool; never trust public forwarded headers.
     return '''load_module %(module)s;
 pid %(pid)s;
 error_log %(error)s warn;
@@ -500,8 +519,7 @@ stream {
     server {
         listen 127.0.0.1:%(https)d;
         ssl_preread on;
-        proxy_bind $remote_addr;
-        proxy_pass $web_upstream;
+%(stream_protocol)s        proxy_pass $web_upstream;
         proxy_connect_timeout 5s;
         proxy_timeout %(idle)ds;
     }
@@ -521,13 +539,14 @@ http {
         return 421;
     }
     server {
-        listen 127.0.0.1:%(internal)d ssl default_server;
+        listen %(internal_listen)s default_server;
         ssl_reject_handshake on;
     }
 %(blocks)s
 }
 ''' % {'module':module,'pid':pid_path,'error':error_log,'stream':'\n'.join(stream_routes),
-       'https':https_port,'http':http_port,'internal':tls_internal_port,
+       'https':https_port,'http':http_port,'internal_listen':internal_listen,
+       'stream_protocol':stream_protocol,
        'temp':temp_root,'blocks':''.join(blocks),'idle':idle}
 
 
@@ -1910,6 +1929,155 @@ class LinuxRelayProcessPeer:
 
 
 
+
+def native_ingress_socket_path(directory,route):
+    name='web-'+hashlib.sha256(route['publication_id'].encode()).hexdigest()[:24]+'.sock'
+    path=_candidate_path(str(Path(directory)/name),'native ingress socket')
+    if len(os.fsencode(path))>100:
+        raise ValueError('native ingress socket path too long')
+    return path
+
+
+class NativeWebIngressFrontendPeer:
+    """A dedicated isolated Unix listener, restricted to owned nginx workers."""
+    def __init__(self,generation,directory,*,config_sha256,worker_uid):
+        import drlink_mcp_tls as tls
+        self.directory=Path(directory)
+        if (not isinstance(generation,tls.NativeRelayFrontendGeneration)
+                or generation.base==Path('/') or type(worker_uid) is not int or worker_uid<=0
+                or not isinstance(config_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',config_sha256)
+                or self.directory.resolve(strict=True)!=self.directory
+                or generation.base not in self.directory.parents):
+            raise ValueError('native ingress requires exact isolated frontend authority')
+        self.generation=generation
+        self.digest=config_sha256
+        self.uid=worker_uid
+        info=self.directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=worker_uid or stat.S_IMODE(info.st_mode)!=0o700:
+            raise ValueError('native ingress requires worker-only directory')
+        self.identity=(info.st_dev,info.st_ino)
+        for parent in self.directory.parents:
+            info=parent.stat()
+            if info.st_uid not in (0,worker_uid) or (
+                    info.st_mode&0o022 and not (info.st_uid==0 and info.st_mode&stat.S_ISVTX)):
+                raise ValueError('native ingress socket ancestry unavailable')
+
+    def current(self):
+        info=self.directory.lstat()
+        return (self.directory.resolve(strict=True)==self.directory
+                and (info.st_dev,info.st_ino)==self.identity
+                and info.st_uid==self.uid and stat.S_IMODE(info.st_mode)==0o700
+                and not self.generation.reload_pending
+                and self.generation.verified_generation==(self.digest,frozenset(self.generation._workers()))
+                and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.digest)
+
+    def receipt(self,connection,route):
+        import socket
+        import struct
+        from drlink_frpc_supervisor import process_start
+        if (not self.current() or connection.family!=socket.AF_UNIX
+                or connection.getsockname()!=native_ingress_socket_path(self.directory,route)):
+            raise ValueError('native ingress peer route mismatch')
+        pid,uid,_=struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        start=process_start(pid)
+        if uid!=self.uid or not start or (pid,start) not in self.generation._workers():
+            raise ValueError('native ingress peer is not owned frontend worker')
+        return pid,uid,start
+
+    def accept(self,listener,route):
+        import socket
+        if (not self.current() or listener.family!=socket.AF_UNIX
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1
+                or listener.getsockname()!=native_ingress_socket_path(self.directory,route)):
+            raise ValueError('native ingress listener mismatch')
+        info=Path(listener.getsockname()).lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0,self.uid):
+            raise ValueError('native ingress listener ownership unavailable')
+        connection,_=listener.accept()
+        try:
+            return connection,self.receipt(connection,route)
+        except BaseException:
+            connection.close()
+            raise
+
+    def verify(self,connection,route,receipt):
+        try:
+            return self.receipt(connection,route)==receipt
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+
+
+def _read_native_ingress_source(connection,mode):
+    """Source framing only after exact Unix peer authentication.
+
+    Strip the stream PROXY v1 envelope; HTTP uses the worker-generated
+    X-Real-IP header, read without consuming request bytes. No HTTPS-origin
+    HTTP proxy or upstream connection pool is eligible for this adapter.
+    """
+    import socket
+    import time
+    deadline=time.monotonic()+3
+    previous=connection.gettimeout()
+    try:
+        if mode=='TLS_PASSTHROUGH':
+            data=bytearray()
+            while len(data)<108:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:
+                    raise ValueError('native ingress frame timeout')
+                connection.settimeout(remaining)
+                byte=connection.recv(1)
+                if not byte:
+                    break
+                data.extend(byte)
+                if data.endswith(b'\r\n'):
+                    break
+            match=re.fullmatch(rb'PROXY (TCP4|TCP6) ([0-9A-Fa-f:.]+) ([0-9A-Fa-f:.]+) ([0-9]{1,5}) ([0-9]{1,5})\r\n',bytes(data))
+            if not match:
+                raise ValueError('invalid native ingress PROXY frame')
+            family=4 if match[1]==b'TCP4' else 6
+            source,dest=(ipaddress.ip_address(v.decode('ascii')) for v in (match[2],match[3]))
+            if source.version!=family or dest.version!=family or not all(1<=int(p)<=65535 for p in (match[4],match[5])):
+                raise ValueError('native ingress PROXY tuple mismatch')
+        elif mode=='HTTP':
+            while time.monotonic()<deadline:
+                connection.settimeout(max(.001,deadline-time.monotonic()))
+                data=connection.recv(16385,socket.MSG_PEEK)
+                end=data.find(b'\r\n\r\n')
+                if end>=0:
+                    if end>16384:
+                        raise ValueError('native ingress header exceeds bound')
+                    break
+                if not data or len(data)>=16385:
+                    raise ValueError('native ingress header unavailable')
+                time.sleep(.01)
+            else:
+                raise ValueError('native ingress header timeout')
+            lines=data[:end].split(b'\r\n')
+            if not re.fullmatch(rb'[A-Z]{1,32} [^\x00-\x20\x7f]+ HTTP/1\.[01]',lines[0]):
+                raise ValueError('invalid native ingress request line')
+            values=[]
+            for line in lines[1:]:
+                name,sep,value=line.partition(b':')
+                if not sep or not re.fullmatch(rb"[!#$%&'*+.^_|\x60~0-9A-Za-z-]+",name):
+                    raise ValueError('invalid native ingress header')
+                if name.lower()==b'x-real-ip':
+                    values.append(value.strip().decode('ascii'))
+            if len(values)!=1 or '%' in values[0]:
+                raise ValueError('ambiguous native ingress source')
+            source=ipaddress.ip_address(values[0])
+        else:
+            raise ValueError('unsupported native ingress framing')
+        if isinstance(source,ipaddress.IPv6Address) and source.ipv4_mapped is not None:
+            source=source.ipv4_mapped
+        if source.is_unspecified or source.is_multicast or source.is_loopback or source.is_link_local:
+            raise ValueError('nonlocal ingress source unavailable')
+        return str(source)
+    finally:
+        connection.settimeout(previous)
+
+
 class NativeWebIngressSourceBindings:
     """Exact one-use ingress-to-stock-FRPS TCP source correlation.
 
@@ -1984,7 +2152,24 @@ class NativeWebIngressSourceBindings:
             conn.close()
             raise
 
-    def _connect(self,ingress,proxy_name,source):
+    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode):
+        if (not isinstance(frontend_peer,NativeWebIngressFrontendPeer)
+                or self.closed or proxy_name not in self.scope['routes']
+                or self.authority_current() is not True):
+            raise ValueError('native frontend ingress authority unavailable')
+        route=self.scope['routes'][proxy_name]
+        ingress,receipt=frontend_peer.accept(listener,route)
+        try:
+            source=_read_native_ingress_source(ingress,mode)
+            if not frontend_peer.verify(ingress,route,receipt):
+                raise ValueError('native frontend ingress peer changed')
+            return self._connect(ingress,proxy_name,source,
+                source_proof=lambda:frontend_peer.verify(ingress,route,receipt))
+        except BaseException:
+            ingress.close()
+            raise
+
+    def _connect(self,ingress,proxy_name,source,*,source_proof=None):
         import socket
         import time
         route=self.scope['routes'].get(proxy_name)
@@ -2002,7 +2187,7 @@ class NativeWebIngressSourceBindings:
             import threading
             record={'ingress':ingress,'upstream':upstream,'source':source,
                     'route':route,'deadline':time.monotonic()+10,'consumed':False,
-                    'decision':None,'decided':threading.Event()}
+                    'decision':None,'decided':threading.Event(),'source_proof':source_proof}
             with self.lock:
                 if self.closed or len(self.pending)>=self.capacity or key in self.pending:
                     raise ValueError('ingress source correlation capacity unavailable')
@@ -2042,7 +2227,8 @@ class NativeWebIngressSourceBindings:
             peer=self.peer_current()
             if (self.authority_current() is not True
                     or not isinstance(peer,LinuxRelayProcessPeer)
-                    or self._tcp_source(ingress)!=record['source']
+                    or (record['source_proof']() is not True if record.get('source_proof') is not None
+                        else self._tcp_source(ingress)!=record['source'])
                     or upstream.getsockname()!=('127.0.0.1',key[1])
                     or not peer.owns(upstream,peer_port=route['relay_port'],expected_local_port=key[1])):
                 raise ValueError('ingress callback kernel peer proof failed')

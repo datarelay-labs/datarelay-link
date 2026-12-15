@@ -450,6 +450,17 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertNotIn("proxy_protocol",text)
         self.assertNotIn("real_ip_header",text)
         self.assertNotIn("listen 80;",text)
+        directory=Path(self.tmp,"web-source")
+        native=frp_frontend.render_web_ingress_candidate(plan,relay_bindings=bindings,
+            native_socket_dir=directory,**args)
+        endpoint=frp_frontend.native_ingress_socket_path(directory,{"publication_id":https["id"]})
+        http_endpoint=frp_frontend.native_ingress_socket_path(directory,{"publication_id":http["id"]})
+        self.assertIn("secure.web.example.com unix:"+endpoint+";",native)
+        self.assertIn("proxy_pass http://unix:"+http_endpoint+":;",native)
+        self.assertIn("proxy_protocol on;",native)
+        self.assertNotIn("proxy_bind $remote_addr;",native)
+        self.assertNotIn("listen 127.0.0.1:18443 proxy_protocol;",native)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;",native)
         for invalid in ({"owner_id":"other"},{"generation":0},{"address":"0.0.0.0"},
                         {"port":18080},{"port":16002},{"proxy_name":"other"},{"selector_digest":"stale"}):
             bad=dict(bindings)
@@ -1175,6 +1186,27 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"REMOVED_PRIVATE_ROUTES")
         self.assertEqual(path.read_bytes(),b"canonical empty")
         self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
+
+    def test_native_frontend_source_frames_preserve_application_payload(self):
+        from unittest import mock
+        import socket
+        frame=b"PROXY TCP6 2001:db8::1 2001:db8::2 49300 443\r\n"
+        connection=mock.Mock()
+        connection.gettimeout.return_value=None
+        connection.recv.side_effect=[bytes([b]) for b in frame]
+        self.assertEqual(frp_frontend._read_native_ingress_source(connection,"TLS_PASSTHROUGH"),
+                         "2001:db8::1")
+        self.assertEqual(connection.recv.call_count,len(frame))
+        connection.reset_mock()
+        connection.recv.side_effect=None
+        connection.recv.return_value=b"GET / HTTP/1.1\r\nHost: origin.test\r\nX-Real-IP: 192.0.2.1\r\n\r\n"
+        self.assertEqual(frp_frontend._read_native_ingress_source(connection,"HTTP"),"192.0.2.1")
+        connection.recv.assert_called_once_with(16385,socket.MSG_PEEK)
+        for headers in (b"X-Real-IP: 127.0.0.1",b"X-Real-IP: 192.0.2.1\r\nX-Real-IP: 192.0.2.2",
+                        b"X-Forwarded-For: 192.0.2.1"):
+            connection.recv.return_value=b"GET / HTTP/1.1\r\n"+headers+b"\r\n\r\n"
+            with self.assertRaises(ValueError):
+                frp_frontend._read_native_ingress_source(connection,"HTTP")
 
     def test_isolated_native_source_observation_reuses_backend_trust_rule(self):
         from email.message import Message

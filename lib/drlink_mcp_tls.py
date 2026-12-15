@@ -2559,6 +2559,7 @@ class NativeRelayFrontendGeneration:
         self.timeout=timeout
         self.previous_workers=set()
         self.reload_pending=False
+        self.verified_generation=None
         self.pidfd=os.pidfd_open(process.pid)
         try:
             if not self._master_current():
@@ -2695,6 +2696,7 @@ class NativeRelayFrontendGeneration:
         if not workers:
             raise ValueError('native frontend has no verified prior workers')
         self.previous_workers.update(workers)
+        self.verified_generation=None
         self.reload_pending=True
         if not self._master_current():
             raise ValueError('native frontend master changed before reload')
@@ -2702,6 +2704,7 @@ class NativeRelayFrontendGeneration:
 
     def verify_exact(self,expected):
         from drlink_frpc_supervisor import process_start
+        self.verified_generation=None
         deadline=time.monotonic()+self.timeout
         while time.monotonic()<deadline:
             if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
@@ -2716,6 +2719,7 @@ class NativeRelayFrontendGeneration:
                         and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
                     self.previous_workers.clear()
                     self.reload_pending=False
+                    self.verified_generation=(expected['config_sha256'],frozenset(workers))
                     return True
             time.sleep(0.05)
         return False
