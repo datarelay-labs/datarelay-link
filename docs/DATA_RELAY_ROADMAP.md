@@ -42,6 +42,12 @@ SIEM/reporting
 broad vendor destination catalogs
 ```
 
+### P0 — Windows RDP Zero-Touch readiness (2026-12-15 owner scope, OPEN)
+
+- RDP wizard/CLI default Yes, explicit No; retain one short locator, existing verified Bootstrap and enrollment scope.
+- Existing Windows PowerShell lifecycle: policy-aware enablement, service/listener readiness and protected retry state; preserve NLA, firewall, GPO and accounts; no new process or boot policy enforcement.
+- Qualify exact candidate on native Windows: disabled/enabled/No, unsupported and policy denial, retry/reinstall/upgrade/reboot, non-RDP, actual authenticated RDP through relay, unchanged security settings and hash verification. Do not mark native E2E complete from TCP or mocked evidence.
+
 ### P0 — fixed short Zero-Touch entry (OPEN)
 
 1. Replace customer-facing commands with the fixed eight-character root-path entry templates in `ZERO_TOUCH_REGRESSION_CONTROL.md`; same form for public/private HTTPS, no prerequisite or extra fields.

@@ -678,7 +678,12 @@ function Invoke-FrpEntryRegistration {
         throw 'ERROR: invalid enrollment response'
     }
     $parts = $code.Split('.', 2)
-    return @{EnrollmentId=$parts[0]; EnrollmentSecret=$parts[1]; Services=@($result.services)}
+    $choice = $null
+    if (Test-FrpObjectHasProperty -Object $result -Name 'auto_enable_rdp') {
+        if ($result.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid RDP auto-enable registration response' }
+        $choice = $result.auto_enable_rdp
+    }
+    return @{EnrollmentId=$parts[0]; EnrollmentSecret=$parts[1]; Services=@($result.services); AutoEnableRdp=$choice}
 }
 
 function Invoke-FrpBootstrapRedeem {
@@ -829,6 +834,127 @@ function Get-FrpDefaultServices {
     return @($ssh)
 }
 
+function Get-FrpZeroTouchRdpPort {
+    param($Services)
+    $map = ConvertTo-FrpServiceMap -Services $Services
+    # Only the explicit ticket-backed RDP preset is eligible. Never infer
+    # host configuration permission from an arbitrary TCP/3389 service.
+    if ($map.Count -ne 1 -or -not $map.Contains('rdp')) { return $null }
+    $rdp = $map['rdp']
+    if (-not $rdp.enabled -or $rdp.local_ip -cne '127.0.0.1' -or
+        $rdp.preset -notin @('custom','rdp') -or $rdp.local_port -lt 1 -or $rdp.local_port -gt 65535) { return $null }
+    return [int]$rdp.local_port
+}
+
+function Assert-FrpRdpHostPrerequisites {
+    if (-not (Test-FrpIsWindowsHost)) {
+        throw 'ERROR: RDP_HOST_UNSUPPORTED: Remote Desktop host preparation requires native Windows.'
+    }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'ERROR: RDP_ADMIN_REQUIRED: run the Zero-Touch command in elevated PowerShell.'
+    }
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $edition = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction Stop).EditionID
+    if ($os.ProductType -notin @(2,3) -and ($os.ProductType -ne 1 -or
+        $edition -notmatch '^(Professional(N|EducationN?|WorkstationN?)?|Enterprise(N|S|SN|G|GN|Eval|NEval|SEval|SNEval)?|EducationN?|IoTEnterprise(S|SK|K)?|ServerRdsh)$')) {
+        throw ("ERROR: RDP_HOST_UNSUPPORTED: Windows edition {0} does not support the Remote Desktop host or is not qualified. Use a supported Pro, Enterprise, Education or Server edition, or choose Auto-enable No." -f $edition)
+    }
+}
+
+function Get-FrpRdpHostSetting {
+    $setting = @(Get-CimInstance -Namespace 'root/cimv2/TerminalServices' -ClassName Win32_TerminalServiceSetting -ErrorAction Stop)
+    if ($setting.Count -ne 1 -or $null -eq $setting[0].AllowTSConnections -or $null -eq $setting[0].PolicySourceAllowTSConnections) {
+        throw 'ERROR: RDP_HOST_UNSUPPORTED: Windows Remote Desktop host configuration is unavailable.'
+    }
+    return $setting[0]
+}
+
+function Assert-FrpRdpHostPolicy {
+    param($Setting)
+    # Read effective policy from the Windows provider; also reject explicit
+    # deny in the policy registry before asking the provider to enable it.
+    $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name fDenyTSConnections -ErrorAction SilentlyContinue
+    if (($null -ne $policy -and $policy.fDenyTSConnections -ne 0) -or
+        ($Setting.PolicySourceAllowTSConnections -ne 0 -and $Setting.AllowTSConnections -ne 1)) {
+        throw 'ERROR: RDP_POLICY_DENIED: Remote Desktop is disabled by policy; contact your Windows administrator. No policy override attempted.'
+    }
+}
+
+function Test-FrpRdpListener {
+    param([int]$Port)
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='TermService'" -ErrorAction Stop
+    if ($service.State -ne 'Running' -or [int]$service.ProcessId -le 0) { return $false }
+    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+    if (-not @($listeners | Where-Object { $_.OwningProcess -eq $service.ProcessId -and $_.LocalAddress -in @('0.0.0.0','127.0.0.1','::') }).Count) {
+        return $false
+    }
+    $tcp = New-Object Net.Sockets.TcpClient
+    try {
+        $result = $tcp.BeginConnect('127.0.0.1',$Port,$null,$null)
+        try {
+            if (-not $result.AsyncWaitHandle.WaitOne(500)) { return $false }
+            $tcp.EndConnect($result)
+            return $tcp.Connected
+        } finally { $result.AsyncWaitHandle.Close() }
+    } catch { return $false }
+    finally { $tcp.Dispose() }
+}
+
+function Initialize-FrpZeroTouchRdpHost {
+    param([int]$Port)
+    Assert-FrpRdpHostPrerequisites
+    $setting = Get-FrpRdpHostSetting
+    Assert-FrpRdpHostPolicy $setting
+    $listener = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name PortNumber -ErrorAction Stop
+    if ([int]$listener.PortNumber -ne $Port) {
+        throw ("ERROR: RDP_PORT_MISMATCH: Windows RDP uses TCP {0}, but this relay targets {1}. Select the existing port; the installer will not change it." -f $listener.PortNumber,$Port)
+    }
+    $service = Get-Service -Name TermService -ErrorAction Stop
+    if ($service.StartType -eq 'Disabled') {
+        throw 'ERROR: RDP_SERVICE_DISABLED: TermService is disabled; contact your Windows administrator. Startup policy is unchanged.'
+    }
+    if ($setting.AllowTSConnections -ne 1) {
+        # Official Windows API refuses policy-owned changes. The second
+        # argument explicitly prevents changing firewall exceptions.
+        $result = Invoke-CimMethod -InputObject $setting -MethodName SetAllowTSConnections -Arguments @{AllowTSConnections=[uint32]1;ModifyFirewallException=[uint32]0} -ErrorAction Stop
+        if ($result.ReturnValue -ne 0) {
+            throw ("ERROR: RDP_ENABLE_FAILED: Windows refused Remote Desktop enablement (code {0}); check effective policy." -f $result.ReturnValue)
+        }
+    }
+    $setting = Get-FrpRdpHostSetting
+    Assert-FrpRdpHostPolicy $setting
+    if ($setting.AllowTSConnections -ne 1) { throw 'ERROR: RDP_ENABLE_FAILED: Windows did not retain the requested setting.' }
+    if ($service.Status -ne 'Running') { Start-Service -Name TermService -ErrorAction Stop }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (Test-FrpRdpListener -Port $Port) {
+            $setting = Get-FrpRdpHostSetting
+            Assert-FrpRdpHostPolicy $setting
+            if ($setting.AllowTSConnections -ne 1) { throw 'ERROR: RDP_POLICY_DENIED: Remote Desktop became disabled.' }
+            Write-Host ("Remote Desktop ready: TermService listening on 127.0.0.1:{0}. Existing Windows logon policy and firewall unchanged." -f $Port)
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    } while ($timer.Elapsed.TotalSeconds -lt 30)
+    throw ("ERROR: RDP_LISTENER_NOT_READY: TermService did not listen on 127.0.0.1:{0}. Check Windows configuration and policy, then retry the incomplete setup." -f $Port)
+}
+
+function Complete-FrpPendingRdpHostPreparation {
+    # Only an unfinished, explicitly authorized RDP install may change the
+    # OS setting. Ordinary boot, update and resume do not enforce RDP policy.
+    $rdpState = Read-FrpClientState
+    if ($rdpState.install_status -ne 'enrolled_incomplete' -or
+        -not (Test-FrpObjectHasProperty -Object $rdpState -Name 'auto_enable_rdp')) { return }
+    if ($rdpState.auto_enable_rdp -eq $true) {
+        $rdpPort = Get-FrpZeroTouchRdpPort -Services $rdpState.services
+        if ($null -eq $rdpPort) { throw 'ERROR: RDP_SCOPE_MISMATCH: saved RDP deployment scope no longer matches the local service.' }
+        Initialize-FrpZeroTouchRdpHost -Port $rdpPort
+    } else {
+        Write-Host 'Remote Desktop auto-enable: No. Windows configuration unchanged; ensure the selected RDP listener is ready.'
+    }
+}
+
 function Complete-FrpZeroTouchPostEnroll {
     param(
         [switch]$SkipStart,
@@ -919,6 +1045,10 @@ function Complete-FrpZeroTouchPostEnroll {
         }
     }
 
+    # Persist verified installer/CLI first so an incomplete RDP host can be
+    # repaired using the existing local resume command, without a new ticket.
+    Complete-FrpPendingRdpHostPreparation
+
     if ($enabledCount -le 0) {
         try {
             Install-FrpLifecycleTask | Out-Null
@@ -975,7 +1105,7 @@ function Complete-FrpZeroTouchPostEnroll {
         Start-FrpClient | Out-Null
     }
 
-    Set-FrpInstallStatus -Status 'installed'
+    Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified
     Write-Host ''
     Write-Host 'Enrollment complete. Use drlink system info for connection details.'
     Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
@@ -1881,6 +2011,7 @@ function Invoke-FrpZeroTouch {
         $services = $null
         $publicPem = $null
         $operationId = $null
+        $autoEnableRdp = $null
 
         if ($resumePending) {
             Write-Host 'A previous enrollment did not finish (response lost or interrupted).'
@@ -1892,6 +2023,7 @@ function Invoke-FrpZeroTouch {
                 throw 'ERROR: local recovery state is present but unusable. Create a new Enrollment Code and re-enroll this Agent Host.'
             }
             $services = @($pending.Services)
+            $autoEnableRdp = $pending.AutoEnableRdp
             # Identity was generated and saved to disk before the pending
             # record moved to phase=redeemed; reuse it (a fresh keypair would
             # not match what the allocator may have already bound on an
@@ -1925,6 +2057,7 @@ function Invoke-FrpZeroTouch {
             # ticket. Get-FrpDefaultServices stays for the explicit local
             # guided UX only.
             $services = @($redeem.Services)
+            $autoEnableRdp = $redeem.AutoEnableRdp
             if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
                 Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
             }
@@ -1942,6 +2075,9 @@ function Invoke-FrpZeroTouch {
             $operationId = [guid]::NewGuid().ToString('N').ToLowerInvariant()
         }
 
+        if ($null -ne $autoEnableRdp -and $null -eq (Get-FrpZeroTouchRdpPort -Services $services)) {
+            throw 'ERROR: RDP_SCOPE_MISMATCH: RDP auto-enable option requires the authorized local RDP service.'
+        }
         $enrollResult = $null
         if ($resumePending -and [string]$pending.Phase -eq 'enrolled' -and $pending.EnrollMeta -and @($pending.AllocatedServices).Count -gt 0) {
             # The server-committed /enroll response was cached locally before
@@ -1967,7 +2103,7 @@ function Invoke-FrpZeroTouch {
             # by an exact replay instead of requiring a new Enrollment Code.
             Save-FrpPendingEnroll -Phase 'redeemed' -MachineId $machineId -Hostname $Hostname `
                 -AllocatorUrl $AllocatorUrl -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
-                -Services $services -OperationId $operationId | Out-Null
+                -Services $services -OperationId $operationId -AutoEnableRdp $autoEnableRdp | Out-Null
 
             Write-Host 'Enrolling with allocator...'
             $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
@@ -1986,7 +2122,7 @@ function Invoke-FrpZeroTouch {
             }
             Save-FrpPendingEnroll -Phase 'enrolled' -MachineId $machineId -Hostname $Hostname `
                 -AllocatorUrl $AllocatorUrl -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
-                -Services $services -OperationId $operationId -EnrollMeta $enrollMeta -AllocatedServices $enrollResult.Services | Out-Null
+                -Services $services -OperationId $operationId -EnrollMeta $enrollMeta -AllocatedServices $enrollResult.Services -AutoEnableRdp $autoEnableRdp | Out-Null
 
             if ($env:FRP_WINDOWS_HOOK_CRASH_AFTER_ENROLL -eq '1') {
                 # Test-only: simulate a crash/lost response after the
@@ -2012,7 +2148,7 @@ function Invoke-FrpZeroTouch {
         Save-FrpClientState -AllocatorUrl $AllocatorUrl -FrpServer $enrollResult.FrpServer `
             -FrpServerPort $enrollResult.FrpServerPort -Hostname $Hostname -MachineId $machineId `
             -HostId $hostId -Services $merged -Transport $enrollResult.FrpTransport `
-            -InstallStatus 'enrolled_incomplete' @saveHostname | Out-Null
+            -InstallStatus 'enrolled_incomplete' -AutoEnableRdp $autoEnableRdp @saveHostname | Out-Null
 
         New-FrpClientToml -ServerAddr $enrollResult.FrpServer -ServerPort $enrollResult.FrpServerPort `
             -Token $token -HostId $hostId -Services $merged -Transport $enrollResult.FrpTransport | Out-Null
