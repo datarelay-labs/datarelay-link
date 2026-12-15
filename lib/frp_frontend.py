@@ -39,6 +39,60 @@ ALLOCATOR_BACKEND_TLS_NAME = 'localhost'
 _SAFE_HOST = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
 
 
+class InstalledNativeSourceTopology:
+    """Exact pre-provisioned source socket boundary for an installed owner.
+
+    This is an observation of a dedicated worker, not an installer or an
+    activation/permission decision. Never borrow the ordinary nginx account
+    or change the shared /run/drlink ancestry used by other services.
+    """
+    DIRECTORY=Path('/run/drlink-frontend-source')
+    ACCOUNT='drlink-frontend-source'
+
+    def __init__(self):
+        self.identity=self._observe()
+
+    @classmethod
+    def _observe(cls):
+        import grp
+        import pwd
+        if sys.platform!='linux':
+            raise ValueError('installed source topology requires native Linux')
+        account=pwd.getpwnam(cls.ACCOUNT)
+        group=grp.getgrgid(account.pw_gid)
+        if (account.pw_name!=cls.ACCOUNT or group.gr_name!=cls.ACCOUNT
+                or account.pw_uid<=0 or account.pw_gid<=0):
+            raise ValueError('installed source worker must have dedicated non-root identity')
+        for parent in cls.DIRECTORY.parents:
+            info=parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                    or info.st_mode&0o022 or parent.resolve(strict=True)!=parent):
+                raise ValueError('installed source socket ancestry untrusted')
+        info=cls.DIRECTORY.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or cls.DIRECTORY.resolve(strict=True)!=cls.DIRECTORY
+                or (info.st_uid,info.st_gid)!=(account.pw_uid,account.pw_gid)
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError('installed source directory must be worker-only')
+        for name in ('management.sock','relay.sock','web-tls.sock'):
+            try:
+                item=(cls.DIRECTORY/name).lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISSOCK(item.st_mode) or item.st_uid not in (0,account.pw_uid):
+                raise ValueError('unsafe retained installed source socket')
+        return (account.pw_uid,account.pw_gid,info.st_dev,info.st_ino)
+
+    @property
+    def uid(self):
+        return self.identity[0]
+
+    def current(self):
+        try:
+            return self._observe()==self.identity
+        except (OSError,ValueError,KeyError):
+            return False
+
+
 def normalize_deployment_mode(value):
     text = str(value or 'direct').strip().lower().replace('-', '').replace('_', '')
     if text in ('single443', 'enterprise', 'enterprisesingle443'):
@@ -4135,6 +4189,7 @@ def render_nginx_conf(
     relay_control_reviews=None,
     isolated_source_socket_dir=None,
     isolated_source_worker=None,
+    installed_source_topology=None,
     reviewed_web_ingress=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
@@ -4212,7 +4267,20 @@ def render_nginx_conf(
             or not relay_control_reviews or not isolated_source_socket_dir
             or not isolated_source_worker or service_sni_routes or external):
         raise ValueError('reviewed web ingress requires isolated shared source topology')
-    if isolated_source_socket_dir is not None or isolated_source_worker is not None:
+    if installed_source_topology is not None:
+        # This internal typed input cannot be selected by ordinary config,
+        # CLI or a request. Existing installed web/activation gates remain.
+        if (type(installed_source_topology) is not InstalledNativeSourceTopology
+                or external_root is None or Path(external_root).resolve()!=Path('/')
+                or not relay_control_reviews or reviewed_web_ingress is not None
+                or service_sni_routes or external
+                or isolated_source_socket_dir is not None or isolated_source_worker is not None
+                or not installed_source_topology.current()):
+            raise ValueError('installed private control source topology unavailable')
+        source_dir=installed_source_topology.DIRECTORY
+        worker_directive=('user '+installed_source_topology.ACCOUNT+' '+
+                          installed_source_topology.ACCOUNT+';\n')
+    elif isolated_source_socket_dir is not None or isolated_source_worker is not None:
         # Only a separately provisioned isolated worker/socket directory is
         # eligible. No installed trust or worker permissions are changed here.
         import grp

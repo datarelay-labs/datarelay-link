@@ -1946,7 +1946,8 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
 
 
 def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostname=None,
-                                    relay_control_reviews=None, reviewed_web_ingress=None):
+                                    relay_control_reviews=None, reviewed_web_ingress=None,
+                                    installed_source_topology=None):
     """Canonical frontend rendering; no file replacement or reload.
 
     The optional web review is internal isolated candidate input. No
@@ -1978,6 +1979,13 @@ def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostna
         if service_sni_routes:
             stream_module_path = frontend.find_stream_module_path()
     source_options={}
+    if installed_source_topology is not None:
+        if (base!=Path('/') or type(installed_source_topology) is not frontend.InstalledNativeSourceTopology
+                or not installed_source_topology.current() or reviewed_web_ingress is not None):
+            raise McpTlsError('installed control generation topology unavailable',
+                              failure_class='PROXY_CONFIG_INVALID')
+        if relay_control_reviews:
+            source_options={'installed_source_topology':installed_source_topology}
     if relay_control_reviews:
         if base!=Path('/') and (cfg.get('isolated_source_socket_dir') is not None
                 or cfg.get('isolated_source_worker') is not None):
@@ -3701,6 +3709,16 @@ class NativeRelayFrontendGeneration:
         self.process=process
         self.binary_identity=(info.st_dev,info.st_ino)
         self.start=process_start(process.pid)
+        self._initialize_generation_state(verify_routes,timeout)
+        self.pidfd=os.pidfd_open(process.pid)
+        try:
+            if not self._master_current():
+                raise ValueError('native frontend master identity mismatch')
+        except BaseException:
+            self.close()
+            raise
+
+    def _initialize_generation_state(self,verify_routes,timeout):
         self.verify_routes=verify_routes
         self.timeout=timeout
         self.previous_workers=set()
@@ -3709,13 +3727,6 @@ class NativeRelayFrontendGeneration:
         self.verified_web_review=None
         self.verified_web_peer=None
         self.web_probe=None
-        self.pidfd=os.pidfd_open(process.pid)
-        try:
-            if not self._master_current():
-                raise ValueError('native frontend master identity mismatch')
-        except BaseException:
-            self.close()
-            raise
 
     def close(self):
         if self.pidfd is not None:
@@ -3735,6 +3746,25 @@ class NativeRelayFrontendGeneration:
             raise ValueError('native frontend master changed during worker observation')
         return workers
 
+    def _source_topology(self):
+        import pwd
+        from frp_server_config import load_config
+        cfg=load_config(self.base/'etc/drlink/config.json')
+        raw_dir=cfg.get('isolated_source_socket_dir')
+        user=cfg.get('isolated_source_worker')
+        if not isinstance(raw_dir,str) or not isinstance(user,str):
+            raise ValueError('isolated source topology unavailable')
+        directory=Path(raw_dir)
+        if (not directory.is_absolute() or directory.resolve(strict=True)!=directory
+                or self.base not in directory.parents):
+            raise ValueError('isolated source socket outside owned root')
+        uid=pwd.getpwnam(user).pw_uid
+        info=directory.lstat()
+        if (uid==0 or not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError('isolated source socket directory not worker-only')
+        return directory,uid,(info.st_dev,info.st_ino)
+
     def _source_boundary_current(self,workers,expected):
         """Confirm private Unix listeners are held by the exact generation.
 
@@ -3743,28 +3773,14 @@ class NativeRelayFrontendGeneration:
         worker to hold both listener descriptors. No privilege changes,
         process injection, or scanning unrelated process descriptors.
         """
-        import pwd
         from drlink_frpc_supervisor import process_start
-        from frp_server_config import load_config
         try:
-            cfg=load_config(self.base/'etc/drlink/config.json')
-            raw_dir=cfg.get('isolated_source_socket_dir')
-            user=cfg.get('isolated_source_worker')
             if not expected['reviews']:
                 # Empty mappings can use the ordinary direct HTTPS listener.
                 # Previous-worker retirement and negative SNI probes provide
                 # the independent absence proof.
                 return True
-            if not isinstance(raw_dir,str) or not isinstance(user,str):
-                return False
-            directory=Path(raw_dir)
-            if (not directory.is_absolute() or directory.resolve(strict=True)!=directory
-                    or self.base not in directory.parents):
-                return False
-            uid=pwd.getpwnam(user).pw_uid
-            info=directory.stat()
-            if uid==0 or info.st_uid!=uid or stat.S_IMODE(info.st_mode)!=0o700:
-                return False
+            directory,uid,identity=self._source_topology()
             paths={str(directory/name) for name in ('management.sock','relay.sock')}
             web=expected.get('web_review')
             if web is not None and any(r['tls_mode']=='server' for r in web['routes']):
@@ -3795,7 +3811,7 @@ class NativeRelayFrontendGeneration:
                     return False
                 uids=[line.split()[1:] for line in (proc/'status').read_text().splitlines()
                       if line.startswith('Uid:')]
-                if len(uids)!=1 or len(uids[0])!=4 or int(uids[0][1])!=uid:
+                if uids!=[[str(uid)]*4]:
                     return False
                 found=set()
                 with os.scandir(proc/'fd') as entries:
@@ -3808,7 +3824,8 @@ class NativeRelayFrontendGeneration:
                             found.add(target)
                 if found!=targets or process_start(pid)!=start:
                     return False
-            return self._workers()==workers
+            return (self._workers()==workers
+                    and self._source_topology()==(directory,uid,identity))
         except (OSError,ValueError,KeyError,TypeError,IndexError):
             return False
 
@@ -3915,6 +3932,87 @@ class NativeRelayFrontendGeneration:
                 self.verified_generation=None
                 self.verified_web_review=None
                 self.verified_web_peer=None
+
+
+
+class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
+    """Canonical installed control generation; never selected implicitly.
+
+    Reuse the exact reload/worker retirement/route proof implementation, but
+    capture the systemd-owned master instead of launching a second nginx.
+    No service start, account/directory provisioning, or public admission.
+    Existing installed transition/recovery and web resource guards remain.
+    """
+    def __init__(self,*,verify_routes,timeout=15):
+        import signal
+        from frp_frontend import InstalledNativeSourceTopology
+        if (not isinstance(verify_routes,NativeRelayRouteProof)
+                or not isinstance(verify_routes.management_contract,NativeRelayManagementContract)
+                or not isinstance(verify_routes.management_contract.source_observer,NativeManagementSourceObservers)
+                or verify_routes.management_contract.source_observer.root!=Path('/')
+                or type(timeout) not in (int,float) or not 0<timeout<=60
+                or not hasattr(signal,'pidfd_send_signal')):
+            raise ValueError('installed relay requires canonical native observation contract')
+        _require_installed_source_service('drlink-allocator.service')
+        self.base=Path('/')
+        self.path=NativeSystemdFrontendIdentity.CONFIG
+        self.topology=InstalledNativeSourceTopology()
+        self._initialize_generation_state(verify_routes,timeout)
+        self.owner=NativeSystemdFrontendIdentity()
+        self.pidfd=self.owner.pidfd
+        try:
+            if not self._master_current():
+                raise ValueError('installed relay frontend generation unavailable')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.owner.close()
+        self.pidfd=None
+        self.verified_generation=None
+        self.verified_web_review=None
+        self.verified_web_peer=None
+
+    def _master_current(self):
+        return (self.pidfd is not None and self.pidfd==self.owner.pidfd
+                and installed_native_source_peer_current(os.getpid(),'drlink-allocator.service')
+                and self.topology.current() and self.owner.current())
+
+    def _workers(self):
+        if not self._master_current():
+            raise ValueError('installed relay frontend owner changed')
+        workers=self.owner.workers()
+        if not self._master_current():
+            raise ValueError('installed relay frontend owner changed during worker observation')
+        return workers
+
+    def _source_topology(self):
+        if not self._master_current():
+            raise ValueError('installed relay source topology changed')
+        return (self.topology.DIRECTORY,self.topology.uid,self.topology.identity[2:])
+
+    def render_candidate(self,control_reviews):
+        if not self._master_current():
+            raise ValueError('installed relay frontend owner changed')
+        result=render_reviewed_relay_generation(self.base,control_reviews,
+                                               installed_source_topology=self.topology)
+        if not self._master_current():
+            raise ValueError('installed relay frontend owner changed during render')
+        return result
+
+    def verify_exact(self,expected):
+        # Only the control-only generation can be qualified by this adapter
+        # until installed Web resource ownership and retirement are wired.
+        if expected.get('web_review') is not None or expected.get('retired_web_reviews'):
+            self.verified_generation=None
+            self.verified_web_review=None
+            self.verified_web_peer=None
+            return False
+        return super().verify_exact(expected)
+
+    def prepare_web_probe(self,*args,**kwargs):
+        raise ValueError('installed web ingress resource ownership not yet qualified')
 
 
 def _retire_bound_web_resources(base,record,target,generation,reviews):
@@ -4078,11 +4176,15 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 
 
-def render_reviewed_relay_generation(base,control_reviews,web_input=None):
+def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None):
     """Canonical marked candidate bytes shared by staging and transaction."""
+    if installed_source_topology is not None and web_input is not None:
+        raise ValueError('installed web generation not yet qualified')
     web=_web_frontend_review(web_input,control_reviews) if web_input is not None else None
     if web is None:
-        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews)
+        options=({'installed_source_topology':installed_source_topology}
+                 if installed_source_topology is not None else {})
+        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,**options)
     else:
         rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,
                                                        reviewed_web_ingress=web_input)

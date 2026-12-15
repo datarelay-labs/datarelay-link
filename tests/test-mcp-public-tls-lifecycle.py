@@ -1723,5 +1723,137 @@ class TestNativeSystemdFrontendIdentity(unittest.TestCase):
                 self.assertIs(owner.current(),expected)
 
 
+class TestInstalledRelayFrontendGeneration(unittest.TestCase):
+    def setUp(self):
+        import frp_frontend as fe
+        self.fe=fe
+        self.topology=object.__new__(fe.InstalledNativeSourceTopology)
+        self.topology.identity=(1234,1234,1,2)
+        self.generation=object.__new__(mcp_tls.NativeInstalledRelayFrontendGeneration)
+        self.generation.base=Path('/')
+        self.generation.path=mcp_tls.NativeSystemdFrontendIdentity.CONFIG
+        self.generation.owner=mock.Mock(spec=mcp_tls.NativeSystemdFrontendIdentity)
+        self.generation.owner.pidfd=42
+        self.generation.owner.current.return_value=True
+        self.generation.owner.workers.return_value={(123,'456')}
+        self.generation.pidfd=42
+        self.generation.topology=self.topology
+        self.generation._initialize_generation_state(mock.Mock(),15)
+
+    def test_topology_identity_replacement_is_not_current(self):
+        with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity):
+            self.assertTrue(self.topology.current())
+        with mock.patch.object(self.topology,'_observe',return_value=(1234,1234,1,3)):
+            self.assertFalse(self.topology.current())
+        with mock.patch.object(self.topology,'_observe',side_effect=KeyError('account absent')):
+            self.assertFalse(self.topology.current())
+
+    def test_owner_and_source_topology_are_required_at_every_observation(self):
+        with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True), \
+                mock.patch.object(self.topology,'current',return_value=True):
+            self.assertEqual(self.generation._workers(),{(123,'456')})
+            self.assertEqual(self.generation._source_topology(),
+                (self.topology.DIRECTORY,1234,(1,2)))
+            self.generation.owner.current.return_value=False
+            with self.assertRaises(ValueError):
+                self.generation._workers()
+        self.generation.owner.current.return_value=True
+        with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=False), \
+                mock.patch.object(self.topology,'current',return_value=True):
+            self.assertFalse(self.generation._master_current())
+        with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True), \
+                mock.patch.object(self.topology,'current',return_value=False):
+            self.assertFalse(self.generation._master_current())
+
+    def test_reload_fences_prior_workers_and_exact_pidfd(self):
+        import signal
+        with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True), \
+                mock.patch.object(self.topology,'current',return_value=True), \
+                mock.patch.object(signal,'pidfd_send_signal',create=True) as send:
+            self.generation.reload_exact()
+            send.assert_called_once_with(42,signal.SIGHUP)
+            self.assertEqual(self.generation.previous_workers,{(123,'456')})
+            self.assertTrue(self.generation.reload_pending)
+            self.assertIsNone(self.generation.verified_generation)
+            self.generation.owner.pidfd=43
+            with self.assertRaises(ValueError):
+                self.generation.reload_exact()
+            self.assertEqual(send.call_count,1)
+
+    def test_render_uses_same_captured_topology_and_refuses_changed_owner(self):
+        with mock.patch.object(self.generation,'_master_current',side_effect=[True,True]), \
+                mock.patch.object(mcp_tls,'render_reviewed_relay_generation',return_value=(b'candidate',443)) as render:
+            self.assertEqual(self.generation.render_candidate([]),(b'candidate',443))
+            render.assert_called_once_with(Path('/'),[],installed_source_topology=self.topology)
+        with mock.patch.object(self.generation,'_master_current',side_effect=[True,False]), \
+                mock.patch.object(mcp_tls,'render_reviewed_relay_generation',return_value=(b'candidate',443)):
+            with self.assertRaises(ValueError):
+                self.generation.render_candidate([])
+
+    def test_renderer_uses_canonical_unix_boundary_not_public_proxy_protocol(self):
+        fe=self.fe
+        control=dict(schema_version=1,activation='NOT_ACTIVE',
+            deployment_mode='single443',lease_id='a'*32,owner_id='b'*32,
+            server_epoch='fixture',scope_digest='c'*64,
+            control_host='control.example.com',control_port=443,
+            control_tls_name='drlink-relay-'+'a'*32+'.control.example.com',
+            private_port=18000)
+        control['digest']=fe._web_ingress_digest(control)
+        with tempfile.TemporaryDirectory() as tmp:
+            module=Path(tmp)/'ngx_stream_module.so'
+            module.touch()
+            args=dict(public_host=control['control_host'],frontend_port=443,
+                allocator_listen_port=6099,control_listen_port=7000,
+                ca_cert='/etc/drlink/pki/ca.crt',server_cert='/etc/drlink/pki/server.crt',
+                server_key='/etc/drlink/pki/server.key',external_root=Path('/'),
+                relay_control_reviews=[control],stream_module_path=str(module),
+                installed_source_topology=self.topology)
+            with mock.patch.object(fe,'load_external_vhosts',return_value=[]), \
+                    mock.patch.object(self.topology,'current',return_value=True):
+                text=fe.render_nginx_conf(**args)
+                self.assertIn('user drlink-frontend-source drlink-frontend-source;',text)
+                self.assertIn('listen unix:/run/drlink-frontend-source/management.sock ssl proxy_protocol;',text)
+                self.assertIn('listen unix:/run/drlink-frontend-source/relay.sock proxy_protocol;',text)
+                self.assertIn('set_real_ip_from unix:;',text)
+                self.assertNotIn('listen 443 proxy_protocol;',text)
+                self.assertNotIn('listen 18000;',text)
+                for overrides in ({'external_root':Path(tmp)},
+                                  {'isolated_source_socket_dir':Path(tmp)},
+                                  {'service_sni_routes':{'other.example.com':18001}},
+                                  {'installed_source_topology':object()}):
+                    with self.subTest(overrides=overrides),self.assertRaises(ValueError):
+                        fe.render_nginx_conf(**{**args,**overrides})
+            with mock.patch.object(fe,'load_external_vhosts',return_value=[]), \
+                    mock.patch.object(self.topology,'current',return_value=False):
+                with self.assertRaises(ValueError):
+                    fe.render_nginx_conf(**args)
+
+    def test_installed_web_and_transition_remain_unavailable(self):
+        with self.assertRaises(ValueError):
+            self.generation.prepare_web_probe(None)
+        self.generation.verified_generation=('prior',frozenset())
+        self.assertFalse(self.generation.verify_exact({'web_review':{}}))
+        self.assertIsNone(self.generation.verified_generation)
+        with self.assertRaises(ValueError):
+            mcp_tls.render_reviewed_relay_generation(Path('/'),[],{},installed_source_topology=self.topology)
+        with self.assertRaises(mcp_tls.McpTlsError):
+            mcp_tls.transition_private_relay_frontend('/',expected_sha256='a'*64,
+                previous_reviews=[],current_reviews=[],review_current=lambda:[],
+                reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact)
+
+    def test_unqualified_installed_generation_does_not_capture_systemd_owner(self):
+        with mock.patch.object(mcp_tls,'NativeSystemdFrontendIdentity') as owner:
+            with self.assertRaises(ValueError):
+                mcp_tls.NativeInstalledRelayFrontendGeneration(verify_routes=lambda _:True)
+            owner.assert_not_called()
+
+    def test_close_clears_proof_and_closes_owned_pidfd_once(self):
+        self.generation.verified_generation=('hash',frozenset())
+        self.generation.close()
+        self.assertIsNone(self.generation.pidfd)
+        self.assertIsNone(self.generation.verified_generation)
+        self.generation.owner.close.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()
