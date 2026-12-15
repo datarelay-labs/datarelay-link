@@ -61,7 +61,7 @@ AGENT_SECTIONS = ("remoteServices",)
 
 NETWORK_OBJECT_KEYS = frozenset({"name", "type", "value", "state"})
 NETWORK_GROUP_KEYS = frozenset({"name", "members", "state"})
-SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "state"})
+SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "application", "state"})
 SERVICE_GROUP_KEYS = frozenset({"name", "members", "state"})
 PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
@@ -285,7 +285,10 @@ def _validate_service_object_item(item: dict) -> dict:
             "Service Object '%s' has invalid type '%s'.\n\nAccepted: tcp, udp, fixed-tcp."
             % (name, item.get("type"))
         )
-    return {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    result = {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    if "application" in item:
+        result["application"] = v24.validate_service_application(stype, item["application"])
+    return result
 
 
 def _validate_group_item(item: dict, *, kind: str, keys: frozenset, member_field: str = "members") -> dict:
@@ -426,8 +429,8 @@ def _validate_remote_service_item(item: dict) -> dict:
     if not isinstance(svc, str) or not svc.strip():
         _bundle_error("Remote Service '%s' is missing required field 'service'." % name)
     if "publicHostname" in item:
-        if not isinstance(item["publicHostname"], str):
-            _bundle_error("Remote Service '%s': public hostname must be a string" % name)
+        if item["publicHostname"] is not None and not isinstance(item["publicHostname"], str):
+            _bundle_error("Remote Service '%s': public hostname must be a string or null" % name)
     out = {
         "name": name,
         "destination": dest.strip(),
@@ -436,7 +439,9 @@ def _validate_remote_service_item(item: dict) -> dict:
     if "enabled" in item:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
     if "publicHostname" in item:
-        out["publicHostname"] = item["publicHostname"]
+        # Omission preserves the stored alias; explicit YAML null is the
+        # documented clear operation, equivalent to the legacy empty string.
+        out["publicHostname"] = "" if item["publicHostname"] is None else item["publicHostname"]
     return out
 
 
@@ -1587,6 +1592,7 @@ def prepare_v24_plan(
                 existing
                 and existing["type"] == str(item.get("type") or "").lower()
                 and int(existing["port"]) == int(item.get("port"))
+                and ("application" not in item or existing["application"] == item["application"])
             ):
                 changes.append({"op": "NO_CHANGE", "kind": "service-object", "name": name})
             else:
@@ -2255,7 +2261,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
             v24.unset_service_object(plane, name)
         else:
             v24.set_service_object(
-                plane, name, type=item.get("type"), port=int(item.get("port")), oneshot=True
+                plane, name, type=item.get("type"), port=int(item.get("port")),
+                application=item.get("application"), oneshot=True
             )
     elif kind == "service-group":
         if op == "DELETE":
@@ -2433,6 +2440,12 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
             body[key] = target_items + extras
 
     if context == "agent":
+        # Canonical historical Agent snapshots omit an unset public hostname.
+        # Materialize it only for rollback (exact state), not normal merge
+        # Bundles. Never add a present-state field to an absent record.
+        for item in body.get("remoteServices") or []:
+            if isinstance(item, dict) and str(item.get("state") or "").strip().lower() != "absent":
+                item.setdefault("publicHostname", None)
         reconcile_named_list("remoteServices")
     else:
         for key in (
@@ -2609,8 +2622,11 @@ def export_configuration_v24(plane: ControlPlane) -> str:
         if ngs:
             body["networkGroups"] = ngs
         sos = []
-        for row in plane.conn.execute("SELECT name, type, port FROM service_objects ORDER BY name"):
-            sos.append({"name": row["name"], "type": row["type"], "port": int(row["port"])})
+        for row in plane.conn.execute("SELECT name, type, port, application FROM service_objects ORDER BY name"):
+            item = {"name": row["name"], "type": row["type"], "port": int(row["port"])}
+            if row["application"] is not None:
+                item["application"] = row["application"]
+            sos.append(item)
         if sos:
             body["serviceObjects"] = sos
         sgs = []

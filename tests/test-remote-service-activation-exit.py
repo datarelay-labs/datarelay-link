@@ -15,6 +15,7 @@ import drlink_v24 as v24
 class ActivationExitSemantics(unittest.TestCase):
     def test_online_activation_failed_exit_nonzero(self):
         plane = mock.Mock(root="/disposable")
+        plane.conn.execute.return_value = []
         result = {"activation_failed": True, "view": {
             "name": "ssh", "destination": "this-host", "service": "ssh",
             "status": "DEGRADED", "endpoint": "127.0.0.1:6001",
@@ -30,6 +31,7 @@ class ActivationExitSemantics(unittest.TestCase):
 
     def test_paused_or_offline_saved_intent_retains_zero_exit(self):
         plane = mock.Mock(root="/disposable")
+        plane.conn.execute.return_value = []
         for reason in ("Agent runtime is intentionally paused.", "Server temporarily unreachable"):
             result = {"activation_failed": False, "view": {
                 "name": "ssh", "destination": "this-host", "service": "ssh",

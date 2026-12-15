@@ -547,14 +547,14 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
     method_u = str(method or "").upper()
     if method_u == "GET" and parsed == "/v1/catalog":
         return MGMT.MGMT_OP_CATALOG_READ, parsed
-    if method_u == "POST" and parsed == "/v1/remote-services":
+    if method_u == "POST" and parsed in ("/v1/remote-services", "/v1/web-publications"):
         return MGMT.MGMT_OP_REMOTE_SERVICE_SET, parsed
     if method_u == "POST" and parsed == "/v1/remote-services-status":
         return MGMT.MGMT_OP_REMOTE_SERVICE_STATUS, parsed
     if method_u == "POST" and parsed == "/v1/agent-lifecycle":
         return MGMT.MGMT_OP_AGENT_LIFECYCLE, parsed
-    if method_u == "DELETE" and parsed.startswith("/v1/remote-services/"):
-        name = parsed[len("/v1/remote-services/") :]
+    if method_u == "DELETE" and parsed.startswith(("/v1/remote-services/", "/v1/web-publications/")):
+        name = parsed.split("/", 3)[3]
         if not name or "/" in name:
             return None
         return MGMT.MGMT_OP_REMOTE_SERVICE_DELETE, parsed
@@ -852,6 +852,45 @@ def fetch_server_catalog(root: Optional[str] = None) -> dict:
     if terminal:
         print("Server catalog received.", file=sys.stderr, flush=True)
     return catalog
+
+
+def _pending_web_base(root, expected_epoch):
+    # A live authenticated capability is required. A distinct endpoint avoids
+    # silent downgrade to a legacy Server that ignores unknown JSON fields.
+    base = resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError("No Server management URL for pending FQDN publication")
+    if not _load_response_mac(root):
+        raise MgmtSyncError("Pending FQDN publication requires an enrolled response key")
+    catalog = fetch_server_catalog(root=root)
+    if type(catalog.get("pendingWebPublicationCAS")) is not int or catalog["pendingWebPublicationCAS"] != 1:
+        raise MgmtSyncError("Server does not support pending FQDN publication protocol")
+    if not isinstance(expected_epoch,str) or not expected_epoch or catalog.get("pendingWebPublicationEpoch") != expected_epoch:
+        raise MgmtSyncError("PUBLICATION_CONFLICT: Server epoch changed; review current publication")
+    return base
+
+
+def reserve_pending_web_on_server(*, root=None, name, destination, service, enabled,
+                                  expected_publication_version, expected_server_epoch, application=None,
+                                  hostname=None, public_scheme=None, tls_mode=None):
+    expected = _parse_expected_publication_version(expected_publication_version)
+    body = {"protocol_version":1,"name":name,"destination":destination,"service":service,
+            "enabled":enabled,"expected_publication_version":expected,
+            "expected_server_epoch":expected_server_epoch}
+    for key,value in (("application",application),("hostname",hostname),
+                      ("public_scheme",public_scheme),("tls_mode",tls_mode)):
+        if value is not None:
+            body[key] = value
+    return _request_json("POST", _pending_web_base(root, expected_server_epoch)+"/v1/web-publications", body, root=root)
+
+
+def cancel_pending_web_on_server(*, root=None, name, expected_publication_version, expected_server_epoch):
+    expected = _parse_expected_publication_version(expected_publication_version)
+    if expected["id"] is None:
+        raise MgmtSyncError("Cancellation requires an observed publication identity")
+    return _request_json("DELETE", _pending_web_base(root, expected_server_epoch)+"/v1/web-publications/"+quote(name,safe=""),
+                         {"protocol_version":1,"expected_publication_version":expected,
+                          "expected_server_epoch":expected_server_epoch}, root=root)
 
 
 def upsert_remote_service_on_server(
@@ -1411,7 +1450,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         network_objects.append(entry)
     service_objects = []
     for sobj in plane.conn.execute(
-        "SELECT id, name, type, port, row_version FROM service_objects ORDER BY name"
+        "SELECT id, name, type, port, application, row_version FROM service_objects ORDER BY name"
     ):
         generation = 1
         try:
@@ -1426,6 +1465,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "port": int(sobj["port"]),
                 "generation": generation,
                 "pool_class": "fixed-tcp" if sobj["type"] == "fixed-tcp" else "normal",
+                **({"application": sobj["application"]} if sobj["application"] is not None else {}),
             }
         )
     managed_hosts = []
@@ -1467,6 +1507,26 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     }
     if machine_id is not None:
         payload["publicationVersionCAS"] = 1
+        epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+        if epoch is None:
+            raise MgmtSyncError("Server publication epoch unavailable")
+        payload["pendingWebPublicationCAS"] = 1
+        payload["pendingWebPublicationEpoch"] = str(epoch[0])
+        payload["ownedPendingWebPublications"] = [
+            {"id":row["id"],"name":row["name"],"generation":int(row["row_version"]),
+             "public_hostname":row["public_hostname"],"public_port":None,
+             "publication_mode":"fqdn","state":"PENDING_INGRESS",
+             "destination":row["destination_name"],"service":row["service_name"],
+             "server_epoch":str(epoch[0]),
+             **{key:json.loads(row["publication_intent_json"])[key] for key in
+                ("application","public_scheme","tls_mode","hostname_intent","desired_enabled")}}
+            for row in plane.conn.execute(
+                "SELECT p.*,m.destination_name,o.name AS service_name FROM published_services p "
+                "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.released=0 AND p.publication_mode='fqdn' ORDER BY p.name",
+                (machine_id,))
+        ]
         # Read-only projection of this authenticated host's existing bindings.
         # Include unresolved rows too, so an Agent cannot guess a replacement
         # for an existing publication with an incomplete reference.
@@ -1491,7 +1551,8 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "target_port": row["target_port"],
                 "target_mode": row["target_mode"],
                 "enabled": bool(row["enabled"]),
-                "endpoint_host": endpoint_host,
+                "endpoint_host": row["public_hostname"] or endpoint_host,
+                "public_hostname": row["public_hostname"] or None,
                 "endpoint_port": row["public_port"],
                 "pool_class": row["pool_class"],
                 "pending_allocation": row["pending_allocation"],
@@ -1504,19 +1565,79 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "FROM published_services p "
                 "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
                 "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-                "WHERE p.client_id=? AND p.released=0 ORDER BY p.name",
+                "WHERE p.client_id=? AND p.released=0 AND p.publication_mode='port' ORDER BY p.name",
                 (machine_id,),
             )
         ]
     return payload
 
 
+def cached_pending_web_publications(plane_db) -> list[dict]:
+    """Last observed Server reservations, never Agent runtime definitions."""
+    return [json.loads(row["payload"]) for row in plane_db.conn.execute(
+        "SELECT payload FROM agent_object_catalog WHERE kind='pending-web-publication' ORDER BY name")]
+
+
+def pending_web_catalog_records(catalog):
+    if type(catalog.get("pendingWebPublicationCAS")) is not int or catalog["pendingWebPublicationCAS"] != 1:
+        raise MgmtSyncError("Server does not support pending FQDN publication protocol")
+    epoch = catalog.get("pendingWebPublicationEpoch")
+    records = catalog.get("ownedPendingWebPublications")
+    if not isinstance(epoch,str) or not epoch or not isinstance(records,list):
+        raise MgmtSyncError("Invalid pending FQDN catalog")
+    seen = set()
+    for row in records:
+        if (not isinstance(row,dict) or not isinstance(row.get("name"),str)
+                or not row["name"] or row["name"].casefold() in seen
+                or not isinstance(row.get("id"),str) or not row["id"]
+                or type(row.get("generation")) is not int or row["generation"] < 1
+                or row.get("server_epoch") != epoch or row.get("state") != "PENDING_INGRESS"
+                or row.get("publication_mode") != "fqdn" or "public_port" not in row
+                or row["public_port"] is not None or type(row.get("desired_enabled")) is not bool
+                or not isinstance(row.get("public_hostname"),str) or not row["public_hostname"]
+                or row.get("application") not in ("http","https")
+                or row.get("public_scheme") not in ("http","https")
+                or row.get("hostname_intent") not in ("auto","explicit")
+                or "tls_mode" not in row
+                or (row["public_scheme"] == "http" and row["tls_mode"] is not None)
+                or (row["public_scheme"] == "https" and row["tls_mode"] not in ("server","passthrough"))
+                or (row["tls_mode"] == "passthrough" and row["application"] != "https")
+                or any(key not in row or (row[key] is not None and not isinstance(row[key],str))
+                       for key in ("destination","service"))):
+            raise MgmtSyncError("Invalid pending FQDN catalog record")
+        seen.add(row["name"].casefold())
+    fields = ("id","name","generation","server_epoch","state","publication_mode",
+              "public_port","public_hostname","application","public_scheme","tls_mode",
+              "hostname_intent","desired_enabled","destination","service")
+    return epoch,[{key:row[key] for key in fields} for row in records]
+
+
+def _replace_pending_web_projection(plane_db, catalog, now):
+    # An old Server or older catalog is not evidence of deletion.
+    if "pendingWebPublicationCAS" not in catalog:
+        return 0
+    _,records = pending_web_catalog_records(catalog)
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+        for row in records:
+            plane_db.conn.execute(
+                "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                ("pending-web-publication",row["name"],json.dumps(row,sort_keys=True),now))
+    return len(records)
+
+
+def refresh_pending_web_projection(plane_db, catalog):
+    with plane_db.batch():
+        _replace_pending_web_projection(plane_db,catalog,utc_now_iso())
+    plane_db.commit_if_autonomous()
+
+
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
     """Replace Agent local synchronized catalog from Server payload."""
     now = utc_now_iso()
     with plane_db.batch():
-        plane_db.conn.execute("DELETE FROM agent_object_catalog")
-        count = 0
+        plane_db.conn.execute("DELETE FROM agent_object_catalog WHERE kind<>'pending-web-publication'")
+        count = _replace_pending_web_projection(plane_db,catalog,now)
         for obj in catalog.get("networkObjects") or []:
             if not isinstance(obj, dict) or not obj.get("name"):
                 continue
@@ -1549,6 +1670,7 @@ def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
                     "generation": sobj.get("generation"),
                     "id": sobj.get("id"),
                     "pool_class": sobj.get("pool_class"),
+                    **({"application": sobj["application"]} if "application" in sobj else {}),
                 },
                 sort_keys=True,
             )
@@ -1777,8 +1899,80 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
     return row["id"]
 
 
+def _pending_web_wire_version(body, *, required, optional=()):
+    if not isinstance(body, dict) or set(body)-set(required)-set(optional)-{"protocol_version","expected_publication_version","expected_server_epoch"}:
+        raise MgmtSyncError("Unsupported pending web publication fields")
+    if type(body.get("protocol_version")) is not int or body["protocol_version"] != 1:
+        raise MgmtSyncError("Unsupported pending web publication protocol version")
+    if not set(required).issubset(body):
+        raise MgmtSyncError("Required pending web publication fields missing")
+    if not isinstance(body.get("expected_server_epoch"),str) or not body["expected_server_epoch"]:
+        raise MgmtSyncError("Expected Server epoch is required")
+    return _parse_expected_publication_version(body.get("expected_publication_version"))
+
+
+def _check_pending_web_epoch(plane, expected):
+    epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if epoch is None or expected != epoch[0]:
+        raise MgmtSyncError("PUBLICATION_CONFLICT: Server epoch changed; review current publication")
+
+
+def _assert_pending_web_registry_clear(auth, name):
+    # Called under the existing allocator's registry -> SQLite lock order.
+    # Standalone management fixtures have no allocator, and cannot expose ports.
+    allocator = auth.allocator
+    if allocator is None:
+        return
+    from drlink_v24_runtime import remote_service_proxy_id
+    state = allocator.load_registry()
+    client = state.get("clients", {}).get(auth.machine_id, {})
+    services = client.get("services", {})
+    aliases = {name.casefold(), remote_service_proxy_id(name).casefold()}
+    for sid, rec in services.items():
+        if str(sid).casefold() in aliases or str(rec.get("name") or "").casefold() in aliases:
+            raise MgmtSyncError("Pending FQDN conflicts with existing registry service")
+
+
+def server_reserve_pending_web(plane, auth, body):
+    from drlink_v24 import validate_public_name
+    required = ("name","destination","service","enabled")
+    optional = ("application","hostname","public_scheme","tls_mode")
+    expected = _pending_web_wire_version(body, required=required, optional=optional)
+    if any(not isinstance(body[key], str) or not body[key].strip()
+           for key in ("name","destination","service")) or type(body["enabled"]) is not bool:
+        raise MgmtSyncError("Invalid pending web publication definition")
+    if any(key in body and not isinstance(body[key],str) for key in optional):
+        raise MgmtSyncError("Invalid pending web publication field type")
+    _require_managed_host(plane,auth.machine_id)
+    name = validate_public_name(body["name"],"Remote Service name")
+    guard = getattr(auth.allocator,"remote_service_transaction",None)
+    with guard() if callable(guard) else nullcontext():
+        _assert_pending_web_registry_clear(auth,name)
+        return plane.reserve_pending_web_publication(auth.machine_id,name,
+            destination=body["destination"],service=body["service"],enabled=body["enabled"],
+            expected_version=expected,expected_epoch=body["expected_server_epoch"],
+            **{key:body[key] for key in optional if key in body})
+
+
+def server_cancel_pending_web(plane,auth,name,body):
+    from drlink_v24 import validate_public_name
+    expected = _pending_web_wire_version(body, required=())
+    name = validate_public_name(name,"Remote Service name")
+    _require_managed_host(plane,auth.machine_id)
+    guard = getattr(auth.allocator,"remote_service_transaction",None)
+    with guard() if callable(guard) else nullcontext():
+        _assert_pending_web_registry_clear(auth,name)
+        return plane.cancel_pending_web_publication(auth.machine_id,name,expected_version=expected,
+                                                    expected_epoch=body["expected_server_epoch"])
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
+    if set(body) & {"application", "publication", "publication_mode", "hostname_intent",
+                    "hostnameIntent", "hostname", "public_scheme", "publicScheme", "tls_mode",
+                    "tlsMode", "origin_host", "originHost", "origin_tls_name", "originTlsName",
+                    "origin_trust", "originTrustRef", "origin_trust_ref"}:
+        raise MgmtSyncError("Explicit web publication fields not supported by the legacy Agent protocol")
     name = str(body.get("name") or "").strip()
     destination = str(body.get("destination") or "").strip()
     destination_client_id = str(body.get("destination_client_id") or "").strip() or None
@@ -1796,11 +1990,13 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     host_label = client["label"] or client["hostname"] or machine_id
 
     existing = plane.conn.execute(
-        "SELECT s.id, s.public_port, m.pool_class, m.status, m.destination_client_id FROM published_services s "
+        "SELECT s.id, s.public_port, s.publication_mode, m.pool_class, m.status, m.destination_client_id FROM published_services s "
         "LEFT JOIN remote_service_meta m ON m.service_id = s.id "
         "WHERE s.client_id = ? AND s.name = ? COLLATE NOCASE AND s.released = 0",
         (client["id"], name),
     ).fetchone()
+    if existing is not None and existing["publication_mode"] == "fqdn":
+        raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
     agent_supplied_client_id = destination_client_id
     prior_client_id = None
     if existing is not None:
@@ -1946,10 +2142,12 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
         existing = plane.conn.execute(
-            "SELECT s.id, s.public_port, s.public_hostname FROM published_services s "
+            "SELECT s.id, s.public_port, s.public_hostname, s.publication_mode FROM published_services s "
             "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
             (client["id"], name),
         ).fetchone()
+        if existing is not None and existing["publication_mode"] == "fqdn":
+            raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
         from frp_hostname import normalize_public_hostname_change
         hostname_input = (
             body.get("public_hostname") if "public_hostname" in body
@@ -2223,6 +2421,8 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
         # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        if pub["publication_mode"] == "fqdn":
+            raise MgmtSyncError("Pending FQDN publication requires explicit web lifecycle handling")
         _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
@@ -2473,6 +2673,13 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     (client["id"], name),
                 ).fetchone()
                 if pub is None:
+                    continue
+                if pub["publication_mode"] == "fqdn":
+                    projection = _canonical_status_projection(name, pub, None,
+                        "DEGRADED", "Shared web ingress not qualified.")
+                    projection.update(runtime_verified=False, publication_id=pub["id"],
+                                      publication_generation=int(pub["row_version"]))
+                    updated.append(projection)
                     continue
                 # New clients bind a health claim to a specific publication
                 # and row version. Older clients omit both fields; retain
@@ -2938,6 +3145,13 @@ def handle_allocator_http(
             # Never publish authority metadata in an unsigned compatibility reply.
             owner = auth.machine_id if auth.client.get("mgmt_mac_key") else None
             return 200, _with_response_mac(build_catalog_payload(plane, machine_id=owner), auth)
+        if method.upper() == "POST" and parsed == "/v1/web-publications":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            return 200, _with_response_mac(server_reserve_pending_web(plane,auth,data),auth)
+        if method.upper() == "DELETE" and parsed.startswith("/v1/web-publications/"):
+            name = unquote(parsed[len("/v1/web-publications/"):])
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            return 200, _with_response_mac(server_cancel_pending_web(plane,auth,name,data),auth)
         if method.upper() == "POST" and parsed == "/v1/remote-services":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             if not isinstance(data, dict):
