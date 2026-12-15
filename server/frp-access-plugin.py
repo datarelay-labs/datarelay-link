@@ -983,6 +983,22 @@ class PrivateWebRelaySupervisor:
             return reviews
 
 
+    def transition_shared_control_frontend(self,*,expected_sha256,previous_reviews,
+                                           reload_exact,verify_exact):
+        """Apply only the current supervised control mapping in an isolated root.
+
+        The lifecycle's native frontend owner supplies exact reload and
+        generation/worker verification; no caller-supplied HTTP flags.
+        Never return Agent credentials from this operation.
+        """
+        import drlink_mcp_tls as tls
+        with self._lock:
+            current=self.shared_control_reviews()
+            return tls.transition_private_relay_frontend(self._plane.root,
+                expected_sha256=expected_sha256,previous_reviews=previous_reviews,
+                current_reviews=current,review_current=self.shared_control_reviews,
+                reload_exact=reload_exact,verify_exact=verify_exact)
+
     def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
         """Isolated lifecycle dispatch; installed allocator does not call this.
 

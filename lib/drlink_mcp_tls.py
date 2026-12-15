@@ -1921,25 +1921,12 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
         raise McpTlsError("insufficient permission to reload frontend", failure_class="PROXY_RELOAD_FAILED") from exc
 
 
-def refresh_frontend_config(root, *, enabled: bool = True,
-                            acme_challenge_hostname: Optional[str] = None) -> Optional[dict]:
-    """Converge the installed derived frontend using the canonical renderer.
-
-    Isolated material-only fixtures have no installed frontend. Live activation
-    requires one. The returned snapshot restores configuration with certificates
-    if validation, reload or peer verification fails.
-    """
+def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostname=None,
+                                    relay_control_reviews=None):
+    """Canonical frontend rendering; no file replacement or reload."""
     import frp_frontend as frontend
     import frp_server_config as server_config
-
-    base = _root(root)
-    path = base / 'etc/drlink/frontend.conf'
-    if not path.is_file():
-        if base == Path('/'):
-            raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
-        return None
     cfg = server_config.load_config(base / 'etc/drlink/config.json')
-    old = path.read_bytes()
     def local_path(value):
         value = Path(value)
         return str(value if base == Path('/') or value == base or base in value.parents else base / str(value).lstrip('/'))
@@ -1959,6 +1946,10 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         service_sni_routes = frontend.service_sni_routes_from_db(str(base))
         if service_sni_routes:
             stream_module_path = frontend.find_stream_module_path()
+    if relay_control_reviews:
+        if frontend.normalize_deployment_mode(cfg.get('deployment_mode')) != 'single443':
+            raise McpTlsError('private relay requires single443', failure_class='PROXY_CONFIG_INVALID')
+        stream_module_path = frontend.find_stream_module_path()
     try:
         roles = frontend.external_reserved_roles(base)
         rendered = frontend.render_nginx_conf(
@@ -1979,15 +1970,21 @@ def refresh_frontend_config(root, *, enabled: bool = True,
             acme_http_hostname=acme_challenge_hostname or '',
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
             service_sni_routes=service_sni_routes,
+            relay_control_reviews=relay_control_reviews,
             stream_module_path=stream_module_path,
             service_idle_timeout_seconds=(
                 frontend.remote_service_idle_timeout_seconds(cfg)
-                if service_sni_routes
+                if service_sni_routes or relay_control_reviews
                 else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
             ),
         )
     except (OSError, ValueError) as exc:
         raise McpTlsError(str(exc), failure_class='PROXY_CONFIG_INVALID') from exc
+    return rendered,port
+
+
+def _validate_frontend_candidate(path,rendered):
+    import frp_frontend as frontend
     nginx = shutil.which('nginx')
     if not nginx:
         raise McpTlsError('nginx is required to validate certificate routing', failure_class='PROXY_CONFIG_INVALID')
@@ -2000,16 +1997,144 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         result = subprocess.run([nginx, '-t', '-c', candidate], capture_output=True, timeout=15)
         if result.returncode:
             raise McpTlsError('regenerated frontend configuration is invalid', failure_class='PROXY_CONFIG_INVALID')
-        _write_public_file(path, rendered, 0o600)
     finally:
         Path(candidate).unlink()
-    return {'path': path, 'previous': old, 'port': port}
+
+
+def refresh_frontend_config(root, *, enabled: bool = True,
+                            acme_challenge_hostname: Optional[str] = None) -> Optional[dict]:
+    """Converge the installed derived frontend using the canonical renderer.
+
+    Isolated material-only fixtures have no installed frontend. Live activation
+    requires one. The returned snapshot restores configuration with certificates
+    if validation, reload or peer verification fails.
+    """
+    base = _root(root)
+    path = base / 'etc/drlink/frontend.conf'
+    if not path.is_file():
+        if base == Path('/'):
+            raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
+        return None
+    old = path.read_bytes()
+    if b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in old:
+        # Ordinary certificate/ACME regeneration cannot silently remove an
+        # owned mapping. The relay lifecycle must retire it first.
+        raise McpTlsError('private relay frontend transition owns this mapping',
+                          failure_class='PROXY_CONFIG_INVALID')
+    rendered,port = _render_current_frontend_config(base,enabled=enabled,
+        acme_challenge_hostname=acme_challenge_hostname)
+    _validate_frontend_candidate(path,rendered)
+    if path.read_bytes()!=old:
+        raise McpTlsError('frontend configuration changed during review',failure_class='PROXY_CONFIG_INVALID')
+    _write_public_file(path,rendered,0o600)
+    return {'path':path,'previous':old,'port':port}
+
+
+
+_PRIVATE_RELAY_FRONTEND_MARKER = b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256='
+
+
+def _relay_frontend_review_digest(reviews):
+    import frp_frontend as frontend
+    if not isinstance(reviews,(list,tuple)) or any(not isinstance(r,dict) for r in reviews):
+        raise ValueError('invalid private relay frontend reviews')
+    return frontend._web_ingress_digest(sorted(reviews,key=lambda r:r['lease_id']))
+
+
+def _relay_frontend_marker(raw):
+    lines=[line for line in raw.splitlines() if line.startswith(_PRIVATE_RELAY_FRONTEND_MARKER)]
+    if not lines:
+        return None
+    if len(lines)!=1:
+        raise ValueError('ambiguous private relay frontend marker')
+    value=lines[0][len(_PRIVATE_RELAY_FRONTEND_MARKER):].decode('ascii')
+    if not re.fullmatch(r'[0-9a-f]{64}',value):
+        raise ValueError('invalid private relay frontend marker')
+    return value
+
+
+def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
+                                      review_current,reload_exact,verify_exact):
+    """Apply an isolated, reviewed frontend generation and compensate on failure.
+
+    The native lifecycle owns all three adapters, not an HTTP request.
+    reload_exact must reload the exact supervised nginx instance.
+    verify_exact must establish the running generation and retired-worker
+    absence, including unchanged management routes, not just a config hash
+    or successful signal. No installed production caller is enabled here.
+    This synchronous transaction cannot prove recovery after process crash;
+    uncertainty must retain the lease/port quarantine.
+    """
+    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+    from copy import deepcopy
+    base=_root(root).resolve(strict=True)
+    if (base==Path('/') or not all(callable(fn) for fn in
+            (review_current,reload_exact,verify_exact))
+            or not isinstance(expected_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',expected_sha256)):
+        raise McpTlsError('private relay transition requires isolated native authority',
+                          failure_class='PROXY_CONFIG_INVALID')
+    path=base/'etc/drlink/frontend.conf'
+    if not path.is_file() or path.is_symlink() or path.resolve()!=path:
+        raise McpTlsError('private relay frontend configuration unavailable',failure_class='PROXY_CONFIG_INVALID')
+    previous=deepcopy(list(previous_reviews))
+    current=deepcopy(list(current_reviews))
+    previous_digest=_relay_frontend_review_digest(previous)
+    current_digest=_relay_frontend_review_digest(current)
+    def confirm(raw,reviews,digest):
+        return verify_exact({'config_sha256':hashlib.sha256(raw).hexdigest(),
+            'review_digest':digest,'reviews':deepcopy(reviews)}) is True
+    with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        old=path.read_bytes()
+        if (hashlib.sha256(old).hexdigest()!=expected_sha256
+                or _relay_frontend_marker(old)!=(previous_digest if previous else None)):
+            raise McpTlsError('private relay prior frontend changed',failure_class='PROXY_CONFIG_INVALID')
+        if not confirm(old,previous,previous_digest):
+            raise McpTlsError('private relay prior running frontend unconfirmed',
+                              failure_class='PROXY_CONFIG_INVALID')
+        if _relay_frontend_review_digest(review_current())!=current_digest:
+            raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
+        rendered,port=_render_current_frontend_config(base,relay_control_reviews=current)
+        candidate=rendered.encode('utf-8')
+        if current:
+            candidate=_PRIVATE_RELAY_FRONTEND_MARKER+current_digest.encode('ascii')+b'\n'+candidate
+        _validate_frontend_candidate(path,candidate.decode('utf-8'))
+        if path.read_bytes()!=old or _relay_frontend_review_digest(review_current())!=current_digest:
+            raise McpTlsError('private relay frontend changed before replacement',
+                              failure_class='PROXY_CONFIG_INVALID')
+        try:
+            _write_public_file(path,candidate,0o600)
+            reload_exact()
+            if (path.read_bytes()!=candidate or not confirm(candidate,current,current_digest)
+                    or _relay_frontend_review_digest(review_current())!=current_digest):
+                raise McpTlsError('private relay running frontend unconfirmed',
+                                  failure_class='PROXY_RELOAD_FAILED')
+        except Exception:
+            try:
+                # Never overwrite an independent writer's configuration.
+                observed=path.read_bytes()
+                if observed not in (old,candidate):
+                    raise ValueError('frontend replaced by another writer')
+                if observed!=old:
+                    _write_public_file(path,old,0o600)
+                reload_exact()
+                if path.read_bytes()!=old or not confirm(old,previous,previous_digest):
+                    raise ValueError('prior running frontend unconfirmed')
+            except Exception:
+                raise McpTlsError('private relay frontend rollback unconfirmed; quarantine required',
+                                  failure_class='PROXY_RELOAD_FAILED') from None
+            raise McpTlsError('private relay frontend transition failed; previous generation restored',
+                              failure_class='PROXY_RELOAD_FAILED') from None
+        return {'config_sha256':hashlib.sha256(candidate).hexdigest(),
+                'review_digest':current_digest,'port':port,'activation':'NOT_ACTIVE'}
 
 
 def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
     """Roll back a temporary HTTP-01 nginx route; never touch TLS key material."""
     if not snapshot:
         return
+    if b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in Path(snapshot['path']).read_bytes():
+        raise McpTlsError('private relay frontend transition owns this mapping',
+                          failure_class='PROXY_CONFIG_INVALID')
     _write_public_file(snapshot['path'], snapshot['previous'], 0o600)
     if reload:
         reload_frontend(root)

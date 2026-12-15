@@ -1014,6 +1014,42 @@ class HsiServiceHostnames(unittest.TestCase):
         generated = Path(self.tmp, "etc/drlink/frontend.conf").read_text()
         self.assertIn("proxy_timeout 7200s;", generated)
 
+    def test_private_relay_frontend_transition_cas_and_rollback(self):
+        import hashlib
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        original=b"prior frontend"
+        path.write_bytes(original)
+        review={"lease_id":"a"*32}
+        expected=hashlib.sha256(original).hexdigest()
+        tls=drlink_mcp_tls
+        reload=mock.Mock()
+        verification=mock.Mock(side_effect=[True,False,True])
+        kwargs=dict(expected_sha256=expected,previous_reviews=[],current_reviews=[review],
+            review_current=lambda:[review],reload_exact=reload,verify_exact=verification)
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+             mock.patch.object(tls,"_validate_frontend_candidate"):
+            with self.assertRaisesRegex(tls.McpTlsError,"previous generation restored"):
+                tls.transition_private_relay_frontend(root,**kwargs)
+            self.assertEqual(path.read_bytes(),original)
+            self.assertEqual(reload.call_count,2)
+            self.assertEqual(verification.call_args.args[0]["config_sha256"],expected)
+            reload.reset_mock()
+            kwargs["verify_exact"]=mock.Mock(return_value=True)
+            result=tls.transition_private_relay_frontend(root,**kwargs)
+            self.assertEqual(result["activation"],"NOT_ACTIVE")
+            self.assertEqual(result["config_sha256"],hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertIn(b"DRLINK_PRIVATE_RELAY_CONTROL_SHA256=",path.read_bytes())
+            with self.assertRaisesRegex(tls.McpTlsError,"prior frontend changed"):
+                tls.transition_private_relay_frontend(root,**kwargs)
+            with self.assertRaisesRegex(tls.McpTlsError,"owns this mapping"):
+                tls.refresh_frontend_config(root)
+            # Retirement is an explicit empty review, not an implicit fallback.
+            removal=dict(kwargs,expected_sha256=result["config_sha256"],
+                previous_reviews=[review],current_reviews=[],review_current=lambda:[])
+            tls.transition_private_relay_frontend(root,**removal)
+            self.assertNotIn(b"DRLINK_PRIVATE_RELAY_CONTROL_SHA256=",path.read_bytes())
+
     def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
         args = {
             "public_host": "control.example.test",
