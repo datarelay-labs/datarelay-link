@@ -906,6 +906,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                lambda:frp_frontend._web_relay_store_lease(self.plane,retained))
             ports.add(18481)
             self.assertEqual(frp_frontend.read_web_relay_leased_ports(self.tmp),ports)
+            self.assertEqual(frp_frontend.read_web_relay_port_inventory(self.tmp),
+                             (ports-{18481},{18481}))
             retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
             self.assertEqual(retired["direct_ingress"],retained["direct_ingress"])
             self.assertEqual(retired["runtime_claim"],claimed["runtime_claim"])
@@ -966,9 +968,15 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(frp_frontend.web_relay_protected_ports(self.plane),set(range(18000,18010)))
         with self.assertRaisesRegex(ControlPlaneError,"private web relay"):
             self.plane.set_published_service(OWNER_A,"pool-conflict",public_port=18004)
-        with mock.patch.object(frp_frontend,"read_web_relay_leased_ports",return_value={18004}):
+        with mock.patch.object(frp_frontend,"read_web_relay_port_inventory",return_value=({18004},set())):
             with self.assertRaisesRegex(ConfigError,"retired"):
                 assert_private_web_relay_config_change(path,{"role":"server"})
+        with mock.patch.object(frp_frontend,"read_web_relay_port_inventory",
+                               return_value=({18004},{18481})):
+            assert_private_web_relay_config_change(path,{"role":"server",**cfg})
+            with self.assertRaisesRegex(ConfigError,"retained Direct"):
+                assert_private_web_relay_config_change(path,{"role":"server",
+                    "web_relay_port_start":18000,"web_relay_port_end":18481})
         for bad in ({"web_relay_port_start":18000},
                     {**cfg,"web_relay_port_start":True},
                     {**cfg,"port_start":18000,"port_end":18009},

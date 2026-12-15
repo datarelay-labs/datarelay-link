@@ -773,6 +773,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
         owner.supervisor=supervisor
         owner.blocked=False
+        owner._web_stage=None
+        owner.generation=mock.Mock(base=self.root.resolve())
         lease={"lease_id":"lease","scope":{"digest":"scope"}}
         issued={"lease":lease,"server_material":{},"agent_response":{"token":"fixture-secret"}}
         supervisor._lanes={"lease":{"lease":lease}}
@@ -797,6 +799,33 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             code,_=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",**kwargs)
             self.assertEqual(code,409)
             issue.assert_called_once()
+
+    def test_shared_relay_revoke_returns_durable_retirement_while_generation_drains(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(self.root))
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._lanes={"lease":{}}
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.blocked=False
+        owner._web_stage={"owned":True}
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        receipt={"lease_id":"lease","phase":"RETIRING","authority_current":False}
+        with mock.patch.object(frontend,"authenticated_web_relay_lease_action",return_value=receipt), \
+             mock.patch.object(owner,"reconcile_lifecycle",return_value={"state":"DRAINING"}) as reconcile, \
+             mock.patch.object(owner,"refresh") as refresh, mock.patch.object(supervisor,"stop") as stop:
+            code,reply=supervisor.handle_private_management("POST","/v1/web-relay/revoke",{},b"{}",
+                verifier=verifier,private_ports=range(18000,18010),transport_check=lambda:True,
+                shared_frontend=owner)
+            self.assertEqual((code,reply),(200,receipt))
+            reconcile.assert_called_once_with()
+            refresh.assert_not_called()
+            stop.assert_not_called()
 
     def test_healthz_503_when_policy_missing(self):
         from http.client import HTTPConnection

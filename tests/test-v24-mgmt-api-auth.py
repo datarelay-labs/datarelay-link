@@ -188,6 +188,75 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             for plane in reversed(opened):
                 plane.close()
 
+    def test_native_relay_allocator_attachment_requires_verified_owner_and_uses_tls_dispatch(self):
+        import http.client
+        import threading
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        root=Path(self.tmp.name).resolve()
+        self.mod.atomic_write_json(self.cfg["registry_file"],self.mod.empty_registry())
+        pki=frp_pki.ensure_pki(str(root/"pki"),"127.0.0.1")
+        context=self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                                "tls_server_key":pki["server_key"]})
+        trust=ssl.create_default_context(cafile=pki["ca_crt"])
+        observer=tls.NativeManagementSourceObserver(root)
+        observers=mock.Mock(spec=tls.NativeManagementSourceObservers)
+        observers.allocator=observer
+        contract=mock.Mock(spec=tls.NativeRelayManagementContract)
+        contract.source_observer=observers
+        proof=mock.Mock(spec=tls.NativeRelayRouteProof)
+        proof.management_contract=contract
+        generation=mock.Mock(spec=tls.NativeRelayFrontendGeneration)
+        generation.base=root
+        generation.verify_routes=proof
+        generation.reload_pending=False
+        generation.verified_generation=None
+        owner=mock.Mock()
+        owner.generation=generation
+        owner.supervisor._allocator=self.allocator
+        owner.supervisor._plane.root=str(root)
+        owner.blocked=False
+        owner._web_stage=None
+        owner.sha256="a"*64
+        owner.reconcile_lifecycle.return_value={"state":"RECONCILED"}
+        def dispatch(method,path,headers,body,**kwargs):
+            self.assertEqual((method,path,body),("POST","/v1/web-relay/status",b"{}"))
+            self.assertTrue(kwargs["transport_check"]())
+            self.assertIs(kwargs["verifier"].allocator,self.allocator)
+            self.assertIs(kwargs["shared_frontend"],owner)
+            return 200,{"state":"fixture","activation":"NOT_ACTIVE"}
+        owner.supervisor.handle_private_management.side_effect=dispatch
+        server=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+                                             native_source_observer=observer)
+        thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02})
+        thread.start()
+        def request():
+            conn=http.client.HTTPSConnection("127.0.0.1",server.server_address[1],
+                                             context=trust,timeout=5)
+            try:
+                conn.request("POST","/v1/web-relay/status",body=b"{}",
+                             headers={"Content-Type":"application/json"})
+                response=conn.getresponse()
+                return response.status,json.loads(response.read())
+            finally:
+                conn.close()
+        try:
+            self.assertEqual(request()[0],404)
+            owner.supervisor.handle_private_management.assert_not_called()
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                server.attach_native_relay_owner(owner)
+            generation.verified_generation=(owner.sha256,frozenset({(123,456)}))
+            server.attach_native_relay_owner(owner)
+            self.assertEqual(request(),(200,{"state":"fixture","activation":"NOT_ACTIVE"}))
+            owner.supervisor.handle_private_management.assert_called_once()
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                server.attach_native_relay_owner(owner)
+        finally:
+            server.shutdown()
+            thread.join(5)
+            server.server_close()
+        owner.fence_service_shutdown.assert_called_once_with()
+
     def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
         import http.client
         import threading

@@ -1165,7 +1165,9 @@ class PrivateWebRelaySupervisor:
             # when selected); not the Egress policy evaluator. The canonical
             # Remote Access decision was made above by the native callback.
             def authorized():
-                return (self._authority_current(lane) and
+                scheduler=getattr(self,"_ingress",None)
+                return (self._authority_current(lane) and scheduler is not None
+                        and not scheduler._stop.is_set() and
                         (frontend_peer is None or (
                             frontend_peer.current(frontend_peer.route)
                             if isinstance(frontend_peer,frontend.NativeDirectIngressListener)
@@ -1304,10 +1306,10 @@ class PrivateWebRelaySupervisor:
             issued=None
             try:
                 import drlink_mcp_tls as tls
-                if shared_frontend is not None and (shared_frontend.blocked
+                if (path in ('/v1/web-relay/session','/v1/web-relay/material')
+                        and shared_frontend is not None and (shared_frontend.blocked
                         or getattr(shared_frontend,"_web_stage",None) is not None
-                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None) and path in (
-                        '/v1/web-relay/session','/v1/web-relay/material'):
+                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None)):
                     raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
                     plan=frontend.plan_pending_web_ingress(self._plane)
@@ -1336,13 +1338,21 @@ class PrivateWebRelaySupervisor:
                 reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
                                                                     action=action)
                 if action=='revoke' and reply['lease_id'] in self._lanes:
-                    try:
-                        if shared_frontend is not None:
-                            # Durable revoke precedes removal; keep the old
-                            # child available only for TLS generation proof.
-                            shared_frontend.refresh()
-                    finally:
-                        self.stop(reply['lease_id'])
+                    # The signed reply acknowledges durable retirement, not
+                    # listener absence or port release. An owned Web stage
+                    # requires generation drain/recovery, not control refresh.
+                    if shared_frontend is not None:
+                        try:
+                            shared_frontend.reconcile_lifecycle()
+                        except Exception:
+                            shared_frontend.blocked=True
+                            shared_frontend.retire_ingress()
+                            _LOG.warning('private relay retirement incomplete; ports quarantined')
+                    else:
+                        try:
+                            self.stop(reply['lease_id'])
+                        except Exception:
+                            _LOG.warning('private relay retirement incomplete; ports quarantined')
                 return 200,reply
             except Exception:
                 if issued is not None:
@@ -1668,6 +1678,79 @@ class SharedRelayFrontendOwner:
                 self.blocked=True
                 self.retire_ingress()
                 raise
+
+    def fence_service_shutdown(self):
+        """Stop owned children without claiming an unavailable frontend proof.
+
+        The allocator is closing, so a full management verification cannot
+        be inferred. Retain journal and leases for cold recovery.
+        """
+        with self.supervisor._lock:
+            self.blocked=True
+            self.retire_ingress()
+            if self._web_stage is not None and not self._web_stage["resources"].transferred:
+                self._web_stage["resources"].close_untransferred()
+            errors=[]
+            for lease_id in list(self.supervisor._lanes):
+                try:
+                    self.supervisor.stop(lease_id)
+                except Exception:
+                    errors.append(lease_id)
+            if errors:
+                raise ValueError("native relay shutdown incomplete; leases quarantined")
+            return {"state":"RETIRE_REQUIRED","activation":"NOT_ACTIVE"}
+
+    def reconcile_lifecycle(self):
+        """One supervised operational pass; never reissue a lease or replay a stage.
+
+        The existing service owner calls this on expiry, revoke or a scheduled
+        reconciliation. A Web generation is atomic: fence and drain all its
+        listeners before removing its configuration and stopping remaining
+        children. A control-only generation can remove retired SNI first.
+        No uncertain port is reclaimed here.
+        """
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stale=[lease_id for lease_id,lane in self.supervisor._lanes.items()
+                   if not self.supervisor._authority_current(lane)]
+            stage=self._web_stage
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if stage is not None:
+                if (self.blocked or stale or
+                        scheduler is not None and not scheduler.current()):
+                    self.blocked=True
+                    return self.retire_web_generation()
+                try:
+                    if scheduler is not None:
+                        return self.recheck_web_ingress()
+                    stage["resources"].review(self.supervisor._plane)
+                    if self.generation.web_probe is None:
+                        raise ValueError("staged Web generation proof unavailable")
+                    return {"state":"STAGED","activation":"NOT_ACTIVE"}
+                except Exception:
+                    self.blocked=True
+                    self.retire_ingress()
+                    return self.retire_web_generation()
+            if self.blocked or tls._read_web_resource_record(self.generation.base) is not None:
+                self.blocked=True
+                self.retire_ingress()
+                self.supervisor.reconcile()
+                return {"state":"RECOVERY_REQUIRED","activation":"NOT_ACTIVE"}
+            try:
+                # Refresh retains the old child only for independent
+                # negative SNI proof; it cannot re-authorize a retired lane.
+                if stale:
+                    self.refresh()
+                elif (self.reviews or scheduler is not None) and not self.generation.verify_exact(self._expected()):
+                    raise ValueError("control generation proof unavailable")
+            except Exception:
+                self.blocked=True
+                self.retire_ingress()
+                raise
+            finally:
+                if stale:
+                    self.supervisor.reconcile()
+            return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale)}
 
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.

@@ -5467,7 +5467,10 @@ def make_handler(allocator,*,native_source_observer=None):
                     return
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
-                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                relay_path=path in ('/v1/web-relay/session','/v1/web-relay/material',
+                                    '/v1/web-relay/status','/v1/web-relay/revoke')
+                max_len = (4096 if relay_path and native_source_observer is not None else
+                           1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
                         400, {'error': 'invalid request body length'}, length
@@ -5481,6 +5484,31 @@ def make_handler(allocator,*,native_source_observer=None):
                     )
                     return
                 try:
+                    if relay_path:
+                        native_relay_owner=(getattr(self.server,'native_relay_owner',None)
+                                            if native_source_observer is not None else None)
+                        if native_relay_owner is None:
+                            self.send_json(404, {'error':'not found'})
+                            return
+                        if (self.server.native_relay_closing or
+                                Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()!=native_source_observer.root):
+                            self.send_json(503, {'error':'private relay lifecycle unavailable'},close=True)
+                            return
+                        def transport_check():
+                            return (isinstance(self.request,ssl.SSLSocket)
+                                    and self.request.server_side
+                                    and self.request.context is self.server.ssl_context
+                                    and self.request.version() is not None)
+                        from frp_infrastructure_ports import web_relay_port_pool
+                        handled=native_relay_owner.supervisor.handle_private_management(
+                            'POST',path,self.headers,body,
+                            verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                            private_ports=sorted(web_relay_port_pool(allocator.cfg)),
+                            transport_check=transport_check,shared_frontend=native_relay_owner)
+                        if handled is None:
+                            raise ValueError('private relay dispatch unavailable')
+                        self.send_json(handled[0],handled[1],close=True)
+                        return
                     if path == '/enroll/preflight':
                         code, result = allocator.preflight_enrollment(
                             self.headers.get('X-Enrollment-ID', ''),
@@ -5739,8 +5767,11 @@ def allocator_ssl_context(cfg):
     return context
 
 
-def make_allocator_server(allocator, host, port, context):
-    handler = make_handler(allocator)
+def make_allocator_server(allocator, host, port, context,*,native_source_observer=None):
+    # Start the actual isolated backend before constructing the frontend
+    # owner: its baseline verification needs the live health/source probe.
+    # The installed main() supplies neither observer nor owner.
+    handler = make_handler(allocator,native_source_observer=native_source_observer)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)
 
@@ -5757,18 +5788,81 @@ def make_allocator_server(allocator, host, port, context):
         reject_callback = staticmethod(_reject)
         ssl_context = context
         idle_probe_reader = None
+        native_relay_owner = None
+        native_relay_closing = False
+        _relay_job = None
+        _relay_next = 0.0
+        _relay_recovery_required = False
+
+        def attach_native_relay_owner(self,owner):
+            from drlink_mcp_tls import (NativeRelayFrontendGeneration,NativeRelayRouteProof,
+                NativeRelayManagementContract,NativeManagementSourceObservers)
+            root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
+            generation=owner.generation
+            supervisor=owner.supervisor
+            if (self.native_relay_owner is not None or self.native_relay_closing
+                    or root==Path('/') or native_source_observer is None
+                    or not isinstance(context,ssl.SSLContext) or context.protocol!=ssl.PROTOCOL_TLS_SERVER
+                    or not isinstance(generation,NativeRelayFrontendGeneration)
+                    or generation.base!=root or supervisor._allocator is not allocator
+                    or Path(supervisor._plane.root).resolve()!=root
+                    or not isinstance(generation.verify_routes,NativeRelayRouteProof)
+                    or not isinstance(generation.verify_routes.management_contract,NativeRelayManagementContract)
+                    or not isinstance(generation.verify_routes.management_contract.source_observer,
+                                      NativeManagementSourceObservers)
+                    or generation.verify_routes.management_contract.source_observer.allocator is not native_source_observer
+                    or owner.blocked or owner._web_stage is not None
+                    or generation.reload_pending or generation.verified_generation is None
+                    or not generation.verified_generation[1]
+                    or generation.verified_generation[0]!=owner.sha256):
+                raise ValueError('native relay requires exact verified isolated generation owner')
+            self.native_relay_owner=owner
+
+        def _reconcile_native_relay(self):
+            owner=self.native_relay_owner
+            try:
+                result=owner.reconcile_lifecycle()
+                if result.get('state')=='RECOVERY_REQUIRED':
+                    self._relay_recovery_required=True
+            except Exception:
+                # Do not retry an ambiguous frontend transition as a new
+                # admission. Retain the generation/lease recovery records.
+                self._relay_recovery_required=True
+                owner.blocked=True
+                owner.retire_ingress()
+                print('WARNING: native relay reconciliation requires recovery',flush=True)
 
         def service_actions(self):
             if self.idle_probe_reader is not None:
                 self.idle_probe_reader.retire_idle()
+            if (self.native_relay_owner is not None and not self.native_relay_closing
+                    and not self._relay_recovery_required
+                    and time.monotonic()>=self._relay_next
+                    and (self._relay_job is None or not self._relay_job.is_alive())):
+                # Never run a TLS/worker-drain proof on the accept loop.
+                # One bounded outstanding reconciliation, no queued retries.
+                self._relay_next=time.monotonic()+5
+                self._relay_job=threading.Thread(target=self._reconcile_native_relay,
+                    name='drlink-native-relay-reconcile',daemon=True)
+                self._relay_job.start()
             super().service_actions()
 
         def server_close(self):
+            self.native_relay_closing=True
             try:
-                super().server_close()
+                if self.native_relay_owner is not None:
+                    job=self._relay_job
+                    if job is not None:
+                        job.join(timeout=65)
+                        if job.is_alive():
+                            raise RuntimeError('native relay reconciliation shutdown unconfirmed')
+                    self.native_relay_owner.fence_service_shutdown()
             finally:
-                if self.idle_probe_reader is not None:
-                    self.idle_probe_reader.close()
+                try:
+                    super().server_close()
+                finally:
+                    if self.idle_probe_reader is not None:
+                        self.idle_probe_reader.close()
 
         def prepare_request(self, request, client_address):
             """Wrap + handshake in the worker so accept() stays non-blocking."""

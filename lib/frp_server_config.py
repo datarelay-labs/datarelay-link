@@ -571,8 +571,9 @@ def assert_private_web_relay_config_change(path,cfg):
     """Validate the configured pool before canonical Server config replacement.
 
     Caller owns lifecycle serialization. No activation or port allocation.
-    Retiring leases also reserve their ports. Changes that move any leased
-    port outside the pool are rejected until confirmed teardown.
+    Retiring leases also reserve their ports. Private scope ports must stay
+    inside the pool; auxiliary Direct receipts stay outside all conflicting
+    listener/range authorities until confirmed teardown.
     """
     path=Path(path)
     root=path.resolve().parent.parent.parent
@@ -580,12 +581,20 @@ def assert_private_web_relay_config_change(path,cfg):
     fields=("web_relay_port_start","web_relay_port_end")
     if not any(k in old or k in cfg for k in fields):
         return
-    from frp_infrastructure_ports import web_relay_port_pool,coerce_port
-    from frp_frontend import read_web_relay_leased_ports,load_external_vhosts
+    from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,infrastructure_ports,
+                                          service_port_range,tcp_relay_port_range)
+    from frp_frontend import read_web_relay_port_inventory,load_external_vhosts,_external_reserved_ports
     pool=web_relay_port_pool(cfg)
-    leased=read_web_relay_leased_ports(str(root))
+    leased,direct=read_web_relay_port_inventory(str(root))
     if not leased<=pool:
         raise ConfigError("private relay leases must be retired before changing pool")
+    if direct:
+        forbidden=infrastructure_ports(cfg)|{80,443}|pool
+        forbidden.update(_external_reserved_ports(cfg,include_web_relay_pool=False))
+        for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
+            forbidden.update(range(lo,hi+1))
+        if direct&forbidden:
+            raise ConfigError("configuration overlaps retained Direct ingress reservation")
     if not pool:
         return
     registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
@@ -599,10 +608,10 @@ def assert_private_web_relay_config_change(path,cfg):
         for client in state["clients"].values():
             for svc in client.get("services",{}).values():
                 occupied.add(coerce_port(svc.get("remote_port")))
-        if pool&occupied:
-            raise ConfigError("private relay pool overlaps an existing public reservation")
-    if pool&{v["backend_port"] for v in load_external_vhosts(root)}:
-        raise ConfigError("private relay pool overlaps external vhost backend")
+        if (pool|direct)&occupied:
+            raise ConfigError("private relay reservation overlaps an existing public reservation")
+    if (pool|direct)&{v["backend_port"] for v in load_external_vhosts(root)}:
+        raise ConfigError("private relay reservation overlaps external vhost backend")
     # Include canonical public-port ownership, not just registry projection.
     import sqlite3
     from contextlib import closing
@@ -613,8 +622,8 @@ def assert_private_web_relay_config_change(path,cfg):
             for table in ("port_reservations","published_services"):
                 occupied={r[0] for r in conn.execute(
                     "SELECT public_port FROM "+table+" WHERE released=0 AND public_port IS NOT NULL")}
-                if pool&occupied:
-                    raise ConfigError("private relay pool overlaps existing SQLite public port")
+                if (pool|direct)&occupied:
+                    raise ConfigError("private relay reservation overlaps existing SQLite public port")
 
 
 def atomic_write_config(path, cfg):

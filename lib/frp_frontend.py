@@ -876,13 +876,12 @@ def web_relay_protected_ports(plane):
     return configured|web_relay_leased_ports(plane)
 
 
-def read_web_relay_leased_ports(root):
-    """Allocator-side read of the same durable SQLite operational reservations.
+def read_web_relay_port_inventory(root):
+    """One read-only snapshot of private pool ports and auxiliary Direct ports.
 
-    Called under its existing registry transaction. No DB initialization,
-    mutation, migration or policy-plane construction on the allocation path.
-    Missing DB is the pre-initialization case; malformed/unreadable existing
-    DB never becomes an empty reservation set.
+    Both remain protected by the allocator. Only the original private relay
+    scope must be contained in its configured pool; Direct fixture ports
+    must stay disjoint. No DB initialization or policy-plane construction.
     """
     import sqlite3
     from contextlib import closing
@@ -892,11 +891,19 @@ def read_web_relay_leased_ports(root):
     try:
         path.stat()
     except FileNotFoundError:
-        return set()
+        return set(),set()
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',
                                  uri=True,timeout=2)) as conn:
         conn.row_factory=sqlite3.Row
-        return web_relay_leased_ports(SimpleNamespace(conn=conn))
+        records,used=_web_relay_leases_locked(SimpleNamespace(conn=conn))
+        pool_ports={port for lease in records.values() for port in _web_relay_scope_ports(lease['scope'])}
+        return pool_ports,used-pool_ports
+
+
+def read_web_relay_leased_ports(root):
+    """Protect all durable ports, including quarantined Direct reservations."""
+    private,direct=read_web_relay_port_inventory(root)
+    return private|direct
 
 
 def _web_relay_store_lease(plane,lease):
