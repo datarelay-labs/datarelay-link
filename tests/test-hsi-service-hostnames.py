@@ -936,6 +936,14 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(retired["runtime_claim"],claimed["runtime_claim"])
             self.assertEqual(retired["phase"],"RETIRING")
             self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            with self.assertRaisesRegex(ValueError,"retirement receipt conflict"):
+                frp_frontend.record_web_relay_runtime_retired(self.plane,allocator,retired,
+                    local_absence=lambda _:False)
+            retired=frp_frontend.record_web_relay_runtime_retired(self.plane,allocator,retired,
+                local_absence=lambda _:True)
+            self.assertEqual(retired["retirement_receipt"]["claim_id"],claimed["runtime_claim"]["claim_id"])
+            self.assertEqual(frp_frontend.recover_web_relay_leases(self.plane,allocator),[retired])
+            self.assertEqual(frp_frontend.read_web_relay_leased_ports(self.tmp),ports)
             with self.assertRaisesRegex(ValueError,"not confirmed"):
                 frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
                     supervisor_absence=lambda _:False)
@@ -955,6 +963,39 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),set())
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+
+    @unittest.skipUnless(os.name=="posix","native POSIX material ownership")
+    def test_private_relay_material_cleanup_refuses_unknown_and_replaced_files(self):
+        import gc
+        base=Path(self.tmp)/"owned-material"
+        base.mkdir(mode=0o700)
+        directory=frp_frontend.PrivateRelayMaterialDirectory(base)
+        token=Path(directory.write_file("token",b"synthetic"))
+        config=Path(directory.write_file("frpc.toml",b"fixture"))
+        unknown=Path(directory.name)/"foreign"
+        unknown.write_bytes(b"unowned")
+        with self.assertRaisesRegex(ValueError,"unknown or missing"):
+            directory.cleanup()
+        self.assertTrue(token.exists())
+        self.assertTrue(config.exists())
+        unknown.unlink()
+        # Retain the original file inode, replace the expected pathname.
+        saved=token.with_name("saved")
+        token.rename(saved)
+        token.write_bytes(b"synthetic")
+        token.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"unknown or missing"):
+            directory.cleanup()
+        self.assertTrue(config.exists())
+        saved.unlink()
+        with self.assertRaisesRegex(ValueError,"replaced or modified"):
+            directory.cleanup()
+        self.assertTrue(config.exists())
+        path=Path(directory.name)
+        del directory
+        gc.collect()
+        self.assertTrue(path.exists())
+        self.assertTrue(token.exists())
 
     def test_private_agent_relay_ambiguous_acquisition_never_retries(self):
         from drlink_frpc_supervisor import PrivateWebRelayAgent

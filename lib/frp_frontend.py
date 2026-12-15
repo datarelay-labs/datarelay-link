@@ -811,7 +811,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -847,6 +847,18 @@ def _web_relay_leases_locked(plane):
                     or type(claim['claimed_at']) is not int
                     or not lease['material_receipt']['issued_at']<=claim['claimed_at']<lease['expires_at']):
                 raise ValueError('invalid durable relay runtime claim')
+        if 'retirement_receipt' in lease:
+            receipt=lease['retirement_receipt']
+            if (lease['phase']!='RETIRING' or 'runtime_claim' not in lease
+                    or not isinstance(receipt,dict) or set(receipt)!={'claim_id','scope_digest',
+                        'material_digest','direct_digest','retired_at'}
+                    or receipt['claim_id']!=lease['runtime_claim']['claim_id']
+                    or receipt['scope_digest']!=lease['scope']['digest']
+                    or receipt['material_digest']!=_web_ingress_digest(lease['material_receipt'])
+                    or receipt['direct_digest']!=_web_ingress_digest(lease.get('direct_ingress',{}))
+                    or type(receipt['retired_at']) is not int
+                    or receipt['retired_at']<lease['runtime_claim']['claimed_at']):
+                raise ValueError('invalid durable relay retirement receipt')
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -1356,6 +1368,36 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
             plane.conn.execute('ROLLBACK')
 
 
+def record_web_relay_runtime_retired(plane,allocator,lease,*,local_absence):
+    """Record completed owned runtime teardown, not frontend or policy authority.
+
+    Persist only after exact local child, callback, scheduler, material and
+    Direct listener retirement. A cold owner still needs fresh frontend
+    and port absence evidence. A crash before this commit stays quarantined.
+    """
+    import time
+    if plane.conn.in_transaction or not callable(local_absence):
+        raise ValueError('relay retirement receipt requires supervised teardown')
+    with allocator.registry_lock():
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            current=records.get(lease['lease_id'])
+            if (current!=lease or current['phase']!='RETIRING'
+                    or 'runtime_claim' not in current or local_absence(current) is not True):
+                raise ValueError('relay retirement receipt conflict')
+            if 'retirement_receipt' in current:
+                return current
+            current={**current,'retirement_receipt':{
+                'claim_id':current['runtime_claim']['claim_id'],
+                'scope_digest':current['scope']['digest'],
+                'material_digest':_web_ingress_digest(current['material_receipt']),
+                'direct_digest':_web_ingress_digest(current.get('direct_ingress',{})),
+                'retired_at':max(int(time.time()),current['runtime_claim']['claimed_at'])}}
+            _web_relay_store_lease(plane,current)
+            return current
+        return plane.operate('web-relay-runtime-retired','Recorded completed private runtime teardown',writer)
+
+
 def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
     """Reclaim only after trusted supervisor confirms the exact lane is gone.
 
@@ -1793,6 +1835,100 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
 
 
 
+class PrivateRelayMaterialDirectory:
+    """Explicit owner-only POSIX resources; no recursive/finalizer deletion.
+
+    The owner must prove child retirement before calling cleanup. A replaced
+    file, unknown entry or incomplete write retains the directory for recovery.
+    """
+    _names=frozenset(('token','session.crt','session.key','peer-ca.crt','frpc.toml','frps.toml'))
+
+    def __init__(self,workspace):
+        import tempfile
+        from frp_control_locks import fsync_dir
+        self.base=Path(workspace)
+        self.base_identity=self._directory_identity(self.base)
+        self.name=tempfile.mkdtemp(prefix='relay-',dir=self.base)
+        self.path=Path(self.name)
+        self.identity=self._directory_identity(self.path)
+        self.files={}
+        self.removed=False
+        if not fsync_dir(self.base):
+            raise ValueError('relay material directory durability unavailable')
+
+    @staticmethod
+    def _directory_identity(path):
+        info=path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o700 or path.resolve(strict=True)!=path):
+            raise ValueError('relay material directory identity unavailable')
+        return info.st_dev,info.st_ino
+
+    def _check_directory(self):
+        if (self._directory_identity(self.base)!=self.base_identity
+                or self._directory_identity(self.path)!=self.identity):
+            raise ValueError('relay material directory replaced')
+
+    def write_file(self,name,payload):
+        from frp_control_locks import fsync_dir
+        if name not in self._names or name in self.files or not isinstance(payload,bytes) or len(payload)>1024*1024:
+            raise ValueError('invalid relay material write')
+        self._check_directory()
+        path=self.path/name
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            info=os.fstat(stream.fileno())
+        self.files[name]=(info.st_dev,info.st_ino,hashlib.sha256(payload).hexdigest())
+        if not fsync_dir(self.path):
+            raise ValueError('relay material durability unavailable')
+        return str(path)
+
+    def _check_file(self,name):
+        fd=os.open(self.path/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as stream:
+            info=os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                    or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1
+                    or info.st_size>1024*1024):
+                raise ValueError('relay material file ownership changed')
+            value=stream.read(1024*1024+1)
+            after=os.fstat(stream.fileno())
+        if ((info.st_dev,info.st_ino,hashlib.sha256(value).hexdigest())!=self.files[name]
+                or (after.st_size,after.st_mtime_ns)!=(info.st_size,info.st_mtime_ns)):
+            raise ValueError('relay material file replaced or modified')
+
+    def cleanup(self):
+        from frp_control_locks import fsync_dir
+        if self._directory_identity(self.base)!=self.base_identity:
+            raise ValueError('relay material workspace replaced')
+        if not self.removed:
+            self._check_directory()
+            if {entry.name for entry in self.path.iterdir()}!=set(self.files):
+                raise ValueError('unknown or missing relay material entry')
+            # Validate the complete set before deleting any object.
+            for name in self.files:
+                self._check_file(name)
+            for name in list(self.files):
+                self._check_file(name)
+                (self.path/name).unlink()
+                del self.files[name]
+            if not fsync_dir(self.path):
+                raise ValueError('relay material retirement durability unavailable')
+            self.path.rmdir()
+            self.removed=True
+        try:
+            self.path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('relay material path remains')
+        if not fsync_dir(self.base):
+            raise ValueError('relay material retirement durability unavailable')
+
+
 def stage_private_web_relay_material(workspace,material,*,expected_certificate_sha256):
     """Stage validated material in a supervisor-owned ephemeral POSIX directory.
 
@@ -1803,7 +1939,6 @@ def stage_private_web_relay_material(workspace,material,*,expected_certificate_s
     before cleanup. On Windows a native ACL-owned staging path is required;
     never fall back to a potentially world-readable POSIX emulation.
     """
-    import tempfile
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes,serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -1841,20 +1976,10 @@ def stage_private_web_relay_material(workspace,material,*,expected_certificate_s
                  serialization.PrivateFormat.PKCS8,serialization.NoEncryption()),
               'peer_ca':ca.public_bytes(serialization.Encoding.PEM)}
     names={'token':'token','certificate':'session.crt','private_key':'session.key','peer_ca':'peer-ca.crt'}
-    directory=tempfile.TemporaryDirectory(prefix='relay-',dir=base)
+    directory=PrivateRelayMaterialDirectory(base)
     try:
-        private=Path(directory.name)
-        if stat.S_IMODE(private.stat().st_mode)!=0o700:
-            raise ValueError('relay session directory is not private')
-        paths={}
-        for field,payload in payloads.items():
-            path=private/names[field]
-            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-            with os.fdopen(fd,'wb') as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            paths[field]=str(path)
+        paths={field:directory.write_file(names[field],payload)
+               for field,payload in payloads.items()}
         return directory,paths
     except BaseException:
         directory.cleanup()

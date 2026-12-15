@@ -134,6 +134,7 @@ class PrivateWebRelayAgent:
         self._expires_at=None
         self._directory=None
         self._process=None
+        self._child_group=None
         self._retired=False
 
     def start(self,lease,*,control_tls_name=None):
@@ -163,12 +164,7 @@ class PrivateWebRelayAgent:
                 self.workspace,issued,expected_certificate_sha256=leaf.fingerprint(hashes.SHA256()).hex())
             text=frontend.render_web_relay_agent_connection(connection,
                 owner_id=lease['owner_id'],agent_material=paths)
-            path=Path(self._directory.name)/'frpc.toml'
-            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-            with os.fdopen(fd,'w',encoding='utf-8') as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
+            path=self._directory.write_file('frpc.toml',text.encode('utf-8'))
             info=self.binary.stat()
             if ((info.st_dev,info.st_ino)!=self._binary_identity or info.st_uid!=0
                     or info.st_mode&0o022):
@@ -177,7 +173,8 @@ class PrivateWebRelayAgent:
                 raise ValueError('private Agent relay lease expired before launch')
             self._process=subprocess.Popen([str(self.binary),'-c',str(path)],
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                cwd=self._directory.name,close_fds=True)
+                cwd=self._directory.name,close_fds=True,start_new_session=True)
+            self._child_group=self._process.pid
             # Child creation is not proof of authenticated Login or Proxy
             # registration. The Server's native inventory owns that evidence.
             if self._process.poll() is not None:
@@ -200,6 +197,14 @@ class PrivateWebRelayAgent:
                 process.wait(timeout=3)
         if process is not None and process.poll() is None:
             raise ValueError('private Agent relay exit unconfirmed')
+        group=getattr(self,'_child_group',None)
+        if group is not None:
+            try:
+                os.killpg(group,0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise ValueError('private Agent process group remains')
         if self._directory is not None:
             self._directory.cleanup()
             if Path(self._directory.name).exists():

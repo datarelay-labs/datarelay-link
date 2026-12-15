@@ -814,6 +814,7 @@ class PrivateWebRelaySupervisor:
             lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
                   "stopping":threading.Event(),"peer":None,"process":None,
                   "server":None,"thread":None,"closed_callback":None,"directory":None,"inventory_password":None,
+                  "material_staged":False,"material_removed":False,"child_group":None,
                   "server_ca_pem":issued["agent_response"].get("peer_ca"),"source_bindings":None}
             if "control_review" in claimed["material_receipt"]:
                 lane["source_bindings"]=frontend.NativeWebIngressSourceBindings(scope,
@@ -824,15 +825,11 @@ class PrivateWebRelaySupervisor:
                 directory,paths=frontend.stage_private_web_relay_material(self._workspace,material,
                     expected_certificate_sha256=claimed["material_receipt"]["server_certificate_sha256"])
                 lane["directory"]=directory
+                lane["material_staged"]=True
                 config=frontend.render_web_relay_server_config(scope,server_material=paths,
                     callback_path=material["callback_path"],inventory_password=material["inventory_password"])
                 lane["inventory_password"]=material["inventory_password"]
-                path=Path(directory.name)/"frps.toml"
-                fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-                with os.fdopen(fd,"w",encoding="utf-8") as handle:
-                    handle.write(config)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                path=directory.write_file("frps.toml",config.encode("utf-8"))
                 handler=make_handler(self._cache,material["callback_path"],
                     relay_session_fence=lane["fence"],
                     relay_transport_check=lambda connection:self._transport(lane,connection),
@@ -853,8 +850,9 @@ class PrivateWebRelaySupervisor:
                 lane["thread"]=thread
                 process=subprocess.Popen([str(self._binary),"-c",str(path)],
                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                    cwd=directory.name,close_fds=True)
+                    cwd=directory.name,close_fds=True,start_new_session=True)
                 lane["process"]=process
+                lane["child_group"]=process.pid
                 deadline=time.monotonic()+startup_timeout
                 while time.monotonic()<deadline:
                     if process.poll() is not None or not thread.is_alive():
@@ -937,6 +935,14 @@ class PrivateWebRelaySupervisor:
                     process.wait(timeout=3)
             if process is not None and process.poll() is None:
                 raise ValueError("private relay child teardown unconfirmed")
+            group=lane.get("child_group")
+            if group is not None:
+                try:
+                    os.killpg(group,0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise ValueError("private relay process group remains")
             server,thread=lane["server"],lane["thread"]
             if server is not None:
                 if thread is not None and thread.is_alive():
@@ -962,6 +968,7 @@ class PrivateWebRelaySupervisor:
                 if Path(directory.name).exists():
                     raise ValueError("private relay material teardown unconfirmed")
                 lane["directory"]=None
+                lane["material_removed"]=True
             lane["peer"]=None
             lane["inventory_password"]=None
             if authority_error:
@@ -981,6 +988,43 @@ class PrivateWebRelaySupervisor:
                 if lane["stopping"].is_set() or not self._authority_current(lane):
                     retired.append(self.stop(lease_id))
             return retired
+
+    def _local_retirement_complete(self,lease):
+        """Nonblocking exact owned resource evidence; never infer cold absence."""
+        lane=self._lanes.get(lease["lease_id"])
+        if (lane is None or lane["lease"]!=lease or lease["phase"]!="RETIRING"
+                or not lane["stopping"].is_set() or not lane["fence"].retired
+                or not lane.get("material_staged") or not lane.get("material_removed")
+                or lane["server"] is not None or lane.get("thread") is not None
+                or lane.get("closed_callback") is not None or lane["directory"] is not None
+                or lane.get("peer") is not None
+                or (lane["process"] is not None and lane["process"].poll() is None)
+                or (lane.get("source_bindings") is not None and not lane["source_bindings"].empty())):
+            return False
+        group=lane.get("child_group")
+        if group is not None:
+            try:
+                os.killpg(group,0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return False
+            else:
+                return False
+        scheduler=getattr(self,"_ingress",None)
+        if scheduler is not None and scheduler.owns_lease(lease["lease_id"]):
+            if not scheduler.reaped() or not scheduler.paths_absent():
+                return False
+        return all(owner.absent() for key,owner in self._direct_ingress.items()
+                   if key[0]==lease["lease_id"])
+
+    def persist_local_retirement(self,lease):
+        import frp_frontend as frontend
+        with self._lock:
+            updated=frontend.record_web_relay_runtime_retired(self._plane,self._allocator,lease,
+                local_absence=self._local_retirement_complete)
+            self._lanes[lease["lease_id"]]["lease"]=updated
+            return updated
 
     def release(self,lease_id,*,ingress_absence):
         """Release only a locally owned, durably retired and fully reaped lane."""
@@ -1792,8 +1836,11 @@ class SharedRelayFrontendOwner:
                 or tls._read_web_resource_record(self.generation.base) is not None
                 or tls._read_private_relay_frontend_journal(self.generation.base) is not None):
             return 0
-        retired=[lane["lease"] for lane in supervisor._lanes.values()
-                 if lane["lease"]["phase"]=="RETIRING"]
+        import frp_frontend as frontend
+        with supervisor._allocator.registry_lock():
+            records,_=frontend._web_relay_leases_locked(supervisor._plane)
+        retired=[lease for lease in records.values() if lease["phase"]=="RETIRING"
+                 and (lease["lease_id"] in supervisor._lanes or "retirement_receipt" in lease)]
         if not retired:
             return 0
         scheduler=getattr(supervisor,"_ingress",None)
@@ -1814,7 +1861,8 @@ class SharedRelayFrontendOwner:
         def absence(lease):
             review=lease.get("material_receipt",{}).get("control_review")
             lane=supervisor._lanes.get(lease["lease_id"])
-            if (lane is None or lane["lease"]!=lease or review is None
+            if ((lane is not None and lane["lease"]!=lease)
+                    or "retirement_receipt" not in lease or review is None
                     or any(r["lease_id"]==lease["lease_id"] for r in self.reviews)
                     or self.blocked or self.generation.reload_pending
                     or self.generation.verified_generation!=receipt or receipt is None):
@@ -1831,7 +1879,16 @@ class SharedRelayFrontendOwner:
         released=0
         for lease in retired:
             try:
-                supervisor.release(lease["lease_id"],ingress_absence=absence)
+                if lease["lease_id"] in supervisor._lanes:
+                    # Record the completed teardown before the separate port
+                    # release transaction, so a crash between them is recoverable.
+                    supervisor.persist_local_retirement(lease)
+                    supervisor.release(lease["lease_id"],ingress_absence=absence)
+                else:
+                    # The reader validates the exact claim/material binding.
+                    # No old PID, path or credentials are replayed.
+                    frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
+                        lease,supervisor_absence=absence)
                 released+=1
             except ValueError:
                 # Exact process/callback/port/route absence still pending.

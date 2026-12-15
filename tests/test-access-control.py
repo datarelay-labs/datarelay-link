@@ -629,8 +629,10 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from unittest import mock
         import hashlib
         import drlink_mcp_tls as tls
+        import frp_frontend as frontend
         owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
         supervisor=mock.Mock()
+        supervisor._allocator.registry_lock=mock.MagicMock()
         owner.supervisor=supervisor
         owner.blocked=False
         owner._web_stage=None
@@ -639,6 +641,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         supervisor._ingress=None
         lease={"lease_id":"lease","phase":"RETIRING",
                "material_receipt":{"control_review":{"lease_id":"lease"}}}
+        retired={**lease,"retirement_receipt":{"claim_id":"fixture"}}
         supervisor._lanes={"lease":{"lease":lease}}
         owner.generation=mock.Mock()
         owner.generation.base=self.root
@@ -651,13 +654,31 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner.generation.verify_exact.return_value=True
         owner.generation._workers.return_value=workers
         owner.generation._source_boundary_current.return_value=True
+        def persist(current):
+            supervisor._lanes["lease"]["lease"]=retired
+            return retired
         def release(lease_id,*,ingress_absence):
             self.assertEqual(lease_id,"lease")
-            if not ingress_absence(lease):
+            if not ingress_absence(retired):
                 raise ValueError("receipt changed")
+        supervisor.persist_local_retirement.side_effect=persist
         supervisor.release.side_effect=release
         with mock.patch.object(tls,"_read_web_resource_record",return_value=None), \
-             mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=None):
+             mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=None), \
+             mock.patch.object(frontend,"_web_relay_leases_locked",
+                               return_value=({"lease":lease},set())) as ledger, \
+             mock.patch.object(frontend,"release_retired_web_relay_lease") as cold_release:
+            self.assertEqual(owner._release_retired_lanes(),1)
+            supervisor.persist_local_retirement.assert_called_once_with(lease)
+            # Only the receipted record is eligible after owner restart.
+            supervisor._lanes={}
+            self.assertEqual(owner._release_retired_lanes(),0)
+            cold_release.assert_not_called()
+            ledger.return_value=({"lease":retired},set())
+            def release_cold(plane,allocator,record,*,supervisor_absence):
+                if not supervisor_absence(record):
+                    raise ValueError("receipt changed")
+            cold_release.side_effect=release_cold
             self.assertEqual(owner._release_retired_lanes(),1)
             owner.generation._workers.return_value={(789,123)}
             self.assertEqual(owner._release_retired_lanes(),0)

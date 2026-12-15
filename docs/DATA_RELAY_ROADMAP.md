@@ -818,6 +818,8 @@ WP1 lifecycle checkpoint: signed owner-only review and explicit isolated POSIX/W
 
 WP1 local retirement checkpoint: issued owned lanes now use current-generation negative control proof, bounded callback/ingress drain and existing compare-and-release. Explicit cold startup quarantines retained records before constructing a recovered owner; unowned issued records remain quarantined. Native functional qualification and installed activation design/wiring are still open.
 
+WP1 retirement durability checkpoint: exact owned POSIX material and process-group teardown, existing lease-bound completion receipt, and cold release only after fresh native frontend and port proof. Crashes before receipt remain quarantined; no blind old-process cleanup. Installed service selection remains unimplemented and native tests are pending.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:
