@@ -1842,6 +1842,7 @@ frp_acquire_server_lock() {
 
 frp_release_server_lock() {
   local lock
+  frp_release_tls_maintenance_lock
   if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
@@ -2618,6 +2619,7 @@ frp_server_main() {
     return 1
   fi
   trap 'frp_server_lock_return_trap' RETURN
+  frp_acquire_tls_maintenance_lock "$(frp_server_fs /var/lib/drlink/mcp-tls-issuance.lock)" || return 1
 
   if ! frp_require_single_host_role server; then
     frp_emit_failure_class INSTALL_PRECHECK_FAILED

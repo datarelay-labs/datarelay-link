@@ -3,6 +3,7 @@
 
 Lock order (mandatory whenever an operation takes multiple locks):
 
+  0. mcp-tls-issuance.lock (TLS issuance and maintenance only)
   1. server-lifecycle.lock
   2. control-state.lock
   3. registry.lock
@@ -30,9 +31,9 @@ durable files that are only meaningful together, so it takes the full
 lifecycle → control-state → registry set via acquire_state_dir_control_locks
 and runs retention cleanup with already_locked=True.
 
-Backup and restore take lifecycle then control-state then registry, with a
-timeout, so they cannot block network operations indefinitely if a lifecycle
-holder is stuck.
+Backup and restore exclude TLS issuance first, then take lifecycle,
+control-state and registry. The issuance lock is never waited on while holding
+these locks, and the issuer releases lifecycle during external ACME I/O.
 
 durable_replace() lives here for the same reason: authoritative writers need
 one agreed answer for how a state file becomes visible, both against other
@@ -48,6 +49,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+TLS_ISSUANCE_LOCK_REL = "var/lib/drlink/mcp-tls-issuance.lock"
 LIFECYCLE_LOCK_REL = "var/lib/drlink/server-lifecycle.lock"
 CONTROL_STATE_LOCK_REL = "var/lib/drlink/control-state.lock"
 DEFAULT_TIMEOUT_SEC = 30
@@ -225,6 +227,30 @@ def mutation_lock(root=None, timeout=None, state_path=None):
     root = Path(root) if root is not None else control_root_from_env()
     with acquire_control_state_lock(root, timeout=timeout) as lock:
         yield lock
+
+
+@contextmanager
+def acquire_tls_issuance_lock(root):
+    """Exclude the external TLS issuer before any lifecycle/DB writer lock."""
+    if _held_lifecycle() or _held_control_state():
+        raise LockTimeout("TLS issuance lock must precede lifecycle/control-state locks")
+    try:
+        lock = ExclusiveFileLock(Path(root) / TLS_ISSUANCE_LOCK_REL, timeout=0)
+        lock.__enter__()
+    except LockTimeout as exc:
+        raise LockTimeout("TLS issuance or maintenance in progress; retry later") from exc
+    try:
+        yield lock
+    finally:
+        lock.__exit__(None, None, None)
+
+
+@contextmanager
+def acquire_maintenance_locks(root, timeout=DEFAULT_TIMEOUT_SEC):
+    """A consistent TLS filesystem + DB snapshot or replacement, not an issuer wait."""
+    with acquire_tls_issuance_lock(root) as issuance:
+        with acquire_control_locks(root, timeout=timeout) as locks:
+            yield (issuance, *locks)
 
 
 @contextmanager

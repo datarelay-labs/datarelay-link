@@ -1650,7 +1650,7 @@ def main() -> int:
         manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
         assert_same_version_restore(root, manifest)
         timeout = float(os.environ.get("FRP_RESTORE_LOCK_TIMEOUT", "30"))
-        lock_cm = locks.acquire_control_locks(root, timeout=timeout)
+        lock_cm = locks.acquire_maintenance_locks(root, timeout=timeout)
         lock_cm.__enter__()
         try:
             assert_restore_relay_quiescent(root,legacy_current=True)

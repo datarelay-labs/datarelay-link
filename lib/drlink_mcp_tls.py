@@ -36,7 +36,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from frp_control_locks import ExclusiveFileLock, LockTimeout, durable_replace, acquire_lifecycle_lock
+from frp_control_locks import (ExclusiveFileLock, LockTimeout, durable_replace,
+                               acquire_lifecycle_lock, acquire_tls_issuance_lock)
 
 _LOG = logging.getLogger(__name__)
 
@@ -85,7 +86,6 @@ META_KEY = "mcp_tls"
 # The lock survives a purge of certificate/account material; unlinking a held
 # lock would let a concurrent renewal acquire a second inode.
 LOCK_REL = "var/lib/drlink/mcp-tls.lock"
-ISSUANCE_LOCK_REL = "var/lib/drlink/mcp-tls-issuance.lock"
 STATE_TREE_REL = "var/lib/drlink/tls/mcp"
 
 _HOSTNAME_RE = re.compile(
@@ -4824,6 +4824,29 @@ def _assert_issuance_owner(plane, expected):
                           failure_class="TLS_ISSUANCE_SUPERSEDED")
 
 
+def _converge_superseded_acme_frontend(root, snapshot, *, reload):
+    """Remove our obsolete temporary route using *current* canonical intent.
+
+    Never restore the old snapshot across a changed intent. A different
+    frontend generation (including retained Relay ownership) is not ours.
+    Caller holds lifecycle and the external issuance lock.
+    """
+    if not snapshot:
+        return
+    try:
+        _assert_ordinary_frontend_candidate(root, snapshot)
+    except McpTlsError:
+        # Another writer has replaced or retired our exact candidate.
+        return
+    # This is reconciliation, not compensation. Once current intent is
+    # rendered, a reload failure cannot justify reviving an obsolete route.
+    current = refresh_frontend_config(root)
+    if current and reload and current["candidate"] != current["previous"]:
+        _assert_ordinary_frontend_candidate(root, current)
+        reload_frontend(root)
+        _assert_ordinary_frontend_candidate(root, current)
+
+
 def issue_and_activate(plane, root=None, *, reload: bool = True, health_port: Optional[int] = None,
                        health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None,
                        directory_url_override: Optional[str] = None,
@@ -4836,7 +4859,7 @@ def issue_and_activate(plane, root=None, *, reload: bool = True, health_port: Op
     try:
         # Separate process-death-released lock, never the SQLite writer,
         # registry or lifecycle lock during external DNS/ACME polling.
-        with ExclusiveFileLock(root / ISSUANCE_LOCK_REL, timeout=0):
+        with acquire_tls_issuance_lock(root):
             return _issue_and_activate_owned(
                 plane, root, reload=reload, health_port=health_port,
                 health_ca=health_ca, validate_proxy_cfg=validate_proxy_cfg,
@@ -4929,7 +4952,19 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
         with acquire_lifecycle_lock(root):
             # Both compensation and failure bookkeeping are owned writes.
             # A clear/reconfigure/import or restore must never be overwritten.
-            _assert_issuance_owner(plane, state)
+            try:
+                _assert_issuance_owner(plane, state)
+            except McpTlsError as superseded:
+                try:
+                    _converge_superseded_acme_frontend(root, acme_frontend_snapshot,
+                                                       reload=reload)
+                except Exception as recovery_exc:
+                    _audit(plane, "acme_superseded_frontend_recovery", hostname=host,
+                           mode=mode, result="failed",
+                           failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+                    raise McpTlsError("obsolete issuance discarded; current frontend reconciliation required",
+                                      failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from recovery_exc
+                raise superseded
             rollback_error = None
             if acme_frontend_snapshot:
                 try:
@@ -5141,7 +5176,7 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
         return state
     if purge_secrets:
         try:
-            with ExclusiveFileLock(root / ISSUANCE_LOCK_REL, timeout=0):
+            with acquire_tls_issuance_lock(root):
                 return _with_tls_lock(root, clear)
         except LockTimeout as exc:
             raise McpTlsError("TLS issuance in progress; retry certificate purge",

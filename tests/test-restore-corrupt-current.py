@@ -254,6 +254,22 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         snaps = list((self.root / "var/lib/drlink/backups").glob("pre-restore-*.tar.gz"))
         self.assertTrue(snaps, "expected pre-restore snapshot")
 
+    def test_restore_refuses_active_tls_issuance_before_snapshot(self):
+        from frp_control_locks import acquire_tls_issuance_lock
+        archive = self._make_valid_backup()
+        before = self._client_label()
+        snapshot_dir = self.root / "var/lib/drlink/backups"
+        snapshots = list(snapshot_dir.glob("pre-restore-*"))
+        with acquire_tls_issuance_lock(self.root):
+            result = subprocess.run(
+                [sys.executable, str(self.restore_tool), str(archive)],
+                env=self.env, capture_output=True, text=True, timeout=15,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TLS issuance", result.stderr)
+        self.assertEqual(self._client_label(), before)
+        self.assertEqual(list(snapshot_dir.glob("pre-restore-*")), snapshots)
+
     def test_valid_backup_missing_registry(self):
         archive = self._make_valid_backup()
         (self.root / "var/lib/drlink/registry.json").unlink(missing_ok=True)

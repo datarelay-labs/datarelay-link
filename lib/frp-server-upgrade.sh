@@ -1811,6 +1811,7 @@ frp_server_apply_project_upgrade() {
 
   frp_acquire_server_lock || return 1
   trap 'frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
+  frp_acquire_tls_maintenance_lock "$(frp_server_fs /var/lib/drlink/mcp-tls-issuance.lock)" || return 1
   backups="$(frp_server_fs /var/lib/drlink/backups)"
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
