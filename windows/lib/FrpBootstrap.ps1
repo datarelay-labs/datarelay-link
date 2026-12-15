@@ -1105,7 +1105,7 @@ function Complete-FrpZeroTouchPostEnroll {
         Start-FrpClient | Out-Null
     }
 
-    Set-FrpInstallStatus -Status 'installed'
+    Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified
     Write-Host ''
     Write-Host 'Enrollment complete. Use drlink system info for connection details.'
     Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'

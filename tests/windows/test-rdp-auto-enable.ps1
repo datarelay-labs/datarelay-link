@@ -87,6 +87,13 @@ try {
     Complete-FrpPendingRdpHostPreparation
     Assert-FrpEqual ($before+1) $script:preflightCalls 'incomplete Yes performs readiness'
     Set-FrpInstallStatus -Status installed
+    Assert-FrpEqual 'enrolled_incomplete' (Read-FrpClientState).install_status 'runtime reconciliation cannot mark pending RDP complete'
+    $ordinaryRewrite = $base.Clone()
+    $ordinaryRewrite.InstallStatus = 'installed'
+    Save-FrpClientState @ordinaryRewrite | Out-Null
+    Assert-FrpEqual 'enrolled_incomplete' (Read-FrpClientState).install_status 'ordinary service rewrite preserves incomplete RDP'
+    Set-FrpInstallStatus -Status installed -RdpPreparationVerified
+    Assert-FrpEqual 'installed' (Read-FrpClientState).install_status 'verified bootstrap can finish'
     Complete-FrpPendingRdpHostPreparation
     Assert-FrpEqual ($before+1) $script:preflightCalls 'installed state not enforced again'
     # Persist the explicit boolean independently of service normalization,

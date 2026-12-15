@@ -646,6 +646,16 @@ function Save-FrpClientState {
               (Test-FrpObjectHasProperty -Object $previousState -Name 'auto_enable_rdp')) {
         $state['auto_enable_rdp'] = $previousState.auto_enable_rdp
     }
+    # Ordinary configuration rewrites must not turn a pending, explicitly
+    # requested RDP preparation into a completed installation. Only the
+    # verified Bootstrap/resume completion path owns that transition.
+    if ($state.install_status -eq 'installed' -and $state['auto_enable_rdp'] -eq $true -and
+        $null -ne $previousState -and $previousState.install_status -eq 'enrolled_incomplete' -and
+        [string]$previousState.machine_id -ceq $MachineId -and
+        [string]$previousState.allocator_url -ceq $AllocatorUrl -and
+        [string]$previousState.host_id -ceq $HostId) {
+        $state.install_status = 'enrolled_incomplete'
+    }
     $hostnamePresent = $PSBoundParameters.ContainsKey('PublicHostname')
     if ($hostnamePresent) {
         $alias = ([string]$PublicHostname).Trim()
@@ -756,13 +766,21 @@ function Set-FrpInstallStatus {
     param(
         [Parameter(Mandatory = $true)]
         [ValidateSet('enrolling', 'enrolled_incomplete', 'installed', 'management_only')]
-        [string]$Status
+        [string]$Status,
+        [switch]$RdpPreparationVerified
     )
     $path = Get-FrpStatePath
     if (-not (Test-Path -LiteralPath $path)) {
         throw 'ERROR: client-state.json is missing; cannot set install_status'
     }
     $state = Read-FrpClientState
+    if ($Status -eq 'installed' -and $state.install_status -eq 'enrolled_incomplete' -and
+        (Test-FrpObjectHasProperty -Object $state -Name 'auto_enable_rdp') -and
+        $state.auto_enable_rdp -eq $true -and -not $RdpPreparationVerified) {
+        # Reconciliation can still apply revocations and update relay state;
+        # it cannot claim the OS preparation succeeded.
+        return
+    }
     $ht = ConvertTo-FrpPlainObject $state
     $ht['install_status'] = $Status
     if ($Status -eq 'management_only') {

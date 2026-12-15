@@ -1551,9 +1551,13 @@ switch ($Command) {
             $st = Get-FrpClientStatus
             $autoOn = Test-FrpAutostartTaskExists
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            if ($finishRdpInstall) {
+                $autoOn = Test-FrpAutostartHealthy
+                $lifecycleOn = Test-FrpLifecycleTaskHealthy
+            }
             if ($st.Running -and $autoOn -and $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent active
-                if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' }
+                if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
@@ -1568,7 +1572,14 @@ switch ($Command) {
                 exit 1
             }
             Start-FrpClient -Force:$Force | Out-Null
-            if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' }
+            if ($finishRdpInstall) {
+                if (-not (Test-FrpAutostartHealthy) -or -not (Test-FrpLifecycleTaskHealthy) -or
+                    -not (Get-FrpClientStatus).Running) {
+                    Write-Host 'ERROR: RDP_INSTALL_INCOMPLETE: Agent runtime or SYSTEM boot tasks not verified. Retry system resume.'
+                    exit 1
+                }
+                Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified
+            }
             Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'
