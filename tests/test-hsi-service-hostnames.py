@@ -153,6 +153,27 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"PENDING_INGRESS")
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],1)
 
+    def test_pending_reservation_uses_same_authorities_as_ingress_review(self):
+        root=Path(self.tmp)
+        cfg=root/"etc/drlink/config.json"
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+            "public_ip":"control.example.com","public_url_host":"entry.example.com"}))
+        # Protected external vhost fixture, never an installed vhost or TLS file.
+        external=root/"etc/drlink/frontend-external-vhosts.json"
+        external.write_text(json.dumps({"schema_version":1,"vhosts":[{"hostname":"portal.web.example.com",
+            "certificate":"/fixture/cert.pem","private_key":"/fixture/key.pem","backend_port":18555}]}))
+        external.chmod(0o600)
+        before=self.plane.current_revision()
+        for name in ("entry.example.com","portal.web.example.com"):
+            with self.subTest(name=name),self.assertRaisesRegex(ControlPlaneError,"reserved"):
+                self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+                    destination="this-host",service="http",enabled=True,hostname=name)
+        self.assertEqual(self.plane.current_revision(),before)
+        result=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True)
+        self.assertNotEqual(result["public_hostname"],"portal.web.example.com")
+        self.assertEqual(frp_frontend.plan_pending_web_ingress(self.plane)["routes"][0]["state"],"REVIEWED_INTENT")
+
     def test_old_agent_cannot_convert_or_release_pending_fqdn(self):
         import drlink_mgmt_sync as mgmt
         cfg=Path(self.tmp,"etc/drlink/config.json")

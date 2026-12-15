@@ -3238,9 +3238,8 @@ class ControlPlane:
         """
         from drlink_upgrade_reconcile import resolve_authoritative_remote_target
         from frp_server_config import load_config, publication_domain
-        from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
-        import drlink_mcp_tls
-        from urllib.parse import urlsplit
+        from frp_hostname import normalize_public_hostname
+        from frp_frontend import web_ingress_reserved_hosts
 
         name = _validate_name(name, "Remote Service name")
         if type(enabled) is not bool:
@@ -3265,14 +3264,6 @@ class ControlPlane:
                 return normalize_public_hostname(value)
             except (TypeError, ValueError) as exc:
                 raise ControlPlaneError(str(exc)) from exc
-
-        def optional_control_hostname(value):
-            try:
-                return normalize_stored_public_hostname(value)
-            except ValueError:
-                # An IP literal or non-DNS legacy identity cannot collide with
-                # a canonical FQDN reservation.
-                return None
 
         def write():
             nonlocal receipt
@@ -3340,17 +3331,7 @@ class ControlPlane:
             try:
                 cfg = load_config(cfg_path)
                 domain = publication_domain(cfg)
-                reserved = set()
-                for value in (cfg.get("public_ip"), cfg.get("public_host"), cfg.get("public_hostname"),
-                              cfg.get("bootstrap_hostname"), drlink_mcp_tls.load_state(self).get("hostname")):
-                    if value:
-                        reserved.add(optional_control_hostname(value))
-                for field in ("allocator_public_url","bootstrap_public_url"):
-                    value = cfg.get(field)
-                    if value:
-                        host = urlsplit(value).hostname
-                        if host:
-                            reserved.add(optional_control_hostname(host))
+                reserved = web_ingress_reserved_hosts(self,config=cfg)
             except Exception as exc:
                 raise ControlPlaneError("Cannot validate Server publication domain/control identities") from exc
             def unavailable(candidate):

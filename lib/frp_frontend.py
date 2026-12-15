@@ -136,22 +136,44 @@ def _web_ingress_name(value):
     return name
 
 
-def _web_ingress_reserved_hosts(plane):
-    """Recheck all reserved authorities, not just names seen at reservation."""
+def web_ingress_reserved_hosts(plane, *, config=None):
+    """Shared reservation/reconciliation authority inventory.
+
+    Use the caller's existing database snapshot, and include every configured,
+    pending and active control alias as well as operator-managed vhosts.
+    """
     import drlink_mcp_tls as tls
-    root = Path(plane.root or '/')
-    hosts, ports = external_reserved_roles(root)
-    reserved = {str(h).strip().lower().rstrip('.') for h in hosts if h}
     import frp_server_config as server_config
+    from frp_hostname import normalize_stored_public_hostname
     from urllib.parse import urlsplit
-    config=server_config.load_config(root/'etc/drlink/config.json')
+    root = Path(plane.root or '/')
+    if config is None:
+        config = server_config.load_config(root/'etc/drlink/config.json')
+    reserved = set()
+    def add(value):
+        if value is None or value == '':
+            return
+        if not isinstance(value,str):
+            raise ValueError('Server authority hostname invalid')
+        try:
+            host = normalize_stored_public_hostname(value)
+        except ValueError:
+            # IP literals and legacy single-label control identities cannot
+            # collide with a canonical FQDN reservation.
+            return
+        if host:
+            reserved.add(host)
+    for key in ('public_ip','public_host','public_hostname','bootstrap_hostname',
+                'public_url_host','enrollment_public_host'):
+        add(config.get(key))
     for key in ('allocator_public_url','bootstrap_public_url'):
         value=config.get(key)
         if value:
             parsed=urlsplit(value)
             if not parsed.hostname:
                 raise ValueError('invalid Server public URL authority')
-            reserved.add(parsed.hostname.lower().rstrip('.'))
+            add(parsed.hostname)
+    ports = _external_reserved_ports(config)
     # Do not use the display reader's fallback to default on malformed data.
     state_row = plane.conn.execute("SELECT value FROM system_meta WHERE key=?", (tls.META_KEY,)).fetchone()
     state = json.loads(state_row[0], object_pairs_hook=_unique_json) if state_row else {}
@@ -167,14 +189,15 @@ def _web_ingress_reserved_hosts(plane):
     for name in (state.get('hostname'), pending.get('hostname'), active.get('hostname')):
         if name is not None and not isinstance(name,str):
             raise ValueError('MCP TLS authority hostname invalid')
-        if name:
-            reserved.add(name.strip().lower().rstrip('.'))
+        add(name)
+    # MCP authority was checked using this connection's snapshot above.
+    # Do not reopen the DB on a different snapshot while holding a write lock.
     external = load_external_vhosts(root, reserved_hosts=reserved, reserved_ports=ports)
-    validate_external_mcp_authority(external, root)
     reserved.update(entry['hostname'] for entry in external)
-    reserved.update(str(row['public_hostname']).lower().rstrip('.') for row in plane.conn.execute(
+    for row in plane.conn.execute(
         "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
-        "AND released=0 AND public_hostname IS NOT NULL"))
+        "AND released=0 AND public_hostname IS NOT NULL"):
+        add(row['public_hostname'])
     return reserved
 
 
@@ -199,9 +222,9 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         if not epoch_row or not epoch_row[0]:
             raise ValueError('Server epoch unavailable for web ingress review')
         revision = plane.current_revision()
-        reserved = _web_ingress_reserved_hosts(plane)
-        proxies = policy.build_proxy_map(plane)
         cfg = server_config.load_config(Path(plane.root or '/') / 'etc/drlink/config.json')
+        reserved = web_ingress_reserved_hosts(plane,config=cfg)
+        proxies = policy.build_proxy_map(plane)
         topology = {'deployment_mode': normalize_deployment_mode(cfg.get('deployment_mode')),
                     'reserved_authorities': sorted(reserved),
                     'idle_timeout_seconds': remote_service_idle_timeout_seconds(cfg)}
@@ -1103,6 +1126,10 @@ def external_reserved_roles(root):
     cfg = server_config.load_config(path)
     hosts = (server_config.control_host(cfg), server_config.public_hostname(cfg),
              server_config.bootstrap_hostname(cfg), server_config.public_url_host(cfg))
+    return hosts, _external_reserved_ports(cfg)
+
+
+def _external_reserved_ports(cfg):
     from frp_infrastructure_ports import infrastructure_ports, tcp_relay_port_range
     ports = list(infrastructure_ports(cfg))
     lo, hi = tcp_relay_port_range(cfg)
@@ -1114,7 +1141,7 @@ def external_reserved_roles(root):
         if cfg.get(start) and cfg.get(end):
             lo, hi = _require_port(cfg[start], start), _require_port(cfg[end], end)
             ports.extend(range(lo, hi + 1))
-    return hosts, ports
+    return ports
 
 
 def external_vhost_digest(entries):
