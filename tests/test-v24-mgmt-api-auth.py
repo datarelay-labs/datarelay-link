@@ -326,6 +326,28 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             factory.assert_not_called()
             handler.assert_not_called()
 
+    def test_installed_recovery_factory_defers_canonical_contract_and_never_replays_failure(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(tls,'installed_relay_management_contract',
+                                  side_effect=ValueError('no assigned source')) as build:
+            factory=self.mod._InstalledRelayRecoveryFactory(allocator,observer)
+            build.assert_not_called()
+            with self.assertRaisesRegex(ValueError,'no assigned source'):
+                factory()
+            build.assert_called_once_with(observer)
+            with self.assertRaisesRegex(ValueError,'cannot be replayed'):
+                factory()
+            build.assert_called_once_with(observer)
+
     def test_installed_recovery_factory_binds_exact_observer_and_releases_resources(self):
         from unittest import mock
         import drlink_mcp_tls as tls

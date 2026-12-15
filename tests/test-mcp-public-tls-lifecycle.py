@@ -1977,6 +1977,112 @@ spec:
         self.assertIn("ACME account material removed", out.getvalue())
 
 
+class TestInstalledManagementContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ca_key,ca_cert=_make_ca()
+        cls.ca=ca_cert.public_bytes(serialization.Encoding.PEM)
+        cls.control,_=_synth_leaf('control.example.com',ca_key=ca_key,ca_cert=ca_cert)
+        cls.mcp,_=_synth_leaf('mcp.example.com',ca_key=ca_key,ca_cert=ca_cert)
+        cls.replacement,_=_synth_leaf('control.example.com',ca_key=ca_key,ca_cert=ca_cert)
+        cls.expired,_=_synth_leaf('mcp.example.com',ca_key=ca_key,ca_cert=ca_cert,expired=True)
+
+    def setUp(self):
+        self.plane=mock.Mock()
+        self.plane.mcp_public_url.return_value='https://mcp.example.com/mcp'
+        self.cfg={'deployment_mode':'single443','public_host':'control.example.com',
+                  'frp_control_public_port':443}
+        self.state={'mode':mcp_tls.MODE_PRIVATE_CA,'hostname':'mcp.example.com',
+                    'fingerprint_sha256':mcp_tls.fingerprint_pem(self.mcp)}
+        self.files={Path('/etc/drlink/pki/ca.crt'):self.ca,
+                    Path('/etc/drlink/pki/server.crt'):self.control,
+                    mcp_tls.active_dir('/')/'fullchain.pem':self.mcp}
+
+    def specs(self):
+        with mock.patch.object(mcp_tls,'load_state',return_value=self.state), \
+                mock.patch.object(mcp_tls,'_read_installed_public_certificate',
+                                  side_effect=lambda p:self.files[Path(p)]) as read:
+            result=mcp_tls._installed_management_peer_specs(self.plane,self.cfg)
+            self.assertTrue(all('key' not in str(c.args[0]) for c in read.call_args_list))
+            return result
+
+    def test_canonical_control_and_distinct_committed_mcp_leaf(self):
+        port,control,mcp=self.specs()
+        self.assertEqual(port,443)
+        self.assertEqual(control,{'hostname':'control.example.com','ca_pem':self.ca.decode(),
+                                 'fingerprint':mcp_tls.fingerprint_pem(self.control)})
+        self.assertEqual(mcp,{'hostname':'mcp.example.com','ca_pem':self.ca.decode(),
+                             'fingerprint':mcp_tls.fingerprint_pem(self.mcp)})
+
+    def test_refuses_uncommitted_expired_or_conflicting_leaf(self):
+        self.state['fingerprint_sha256']='0'*64
+        with self.assertRaisesRegex(ValueError,'committed TLS state'):
+            self.specs()
+        self.files[mcp_tls.active_dir('/')/'fullchain.pem']=self.expired
+        self.state['fingerprint_sha256']=mcp_tls.fingerprint_pem(self.expired)
+        with self.assertRaisesRegex(ValueError,'validity mismatch'):
+            self.specs()
+        self.files[mcp_tls.active_dir('/')/'fullchain.pem']=self.replacement
+        self.state.update(hostname='control.example.com',
+                          fingerprint_sha256=mcp_tls.fingerprint_pem(self.replacement))
+        self.plane.mcp_public_url.return_value='https://control.example.com/mcp'
+        with self.assertRaisesRegex(ValueError,'replace existing FRP trust identity'):
+            self.specs()
+
+    def test_refuses_direct_port_mismatch_pending_and_unbound_mcp(self):
+        self.cfg['deployment_mode']='direct'
+        with self.assertRaisesRegex(ValueError,'single443'):
+            self.specs()
+        self.cfg['deployment_mode']='single443'
+        self.plane.mcp_public_url.return_value='https://mcp.example.com:8443/mcp'
+        with self.assertRaisesRegex(ValueError,'frontend port'):
+            self.specs()
+        self.plane.mcp_public_url.return_value='https://mcp.example.com/mcp'
+        self.state['pending_intent']={'attempt_id':'a'*32}
+        with self.assertRaisesRegex(ValueError,'issuance pending'):
+            self.specs()
+        self.state={}
+        with self.assertRaisesRegex(ValueError,'committed TLS material'):
+            self.specs()
+        self.plane.mcp_public_url.return_value='https://control.example.com/mcp'
+        _,control,mcp=self.specs()
+        self.assertEqual(control,mcp)
+
+    def test_assigned_source_is_deterministic_and_rejects_loopback_only(self):
+        with mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={
+            '127.0.0.1','169.254.1.2','192.168.10.2','10.0.0.5','10.0.0.1','::1','8.8.8.8'}):
+            self.assertEqual(mcp_tls._installed_management_source(),'10.0.0.1')
+        with mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={
+            '127.0.0.1','169.254.1.2','::1','8.8.8.8','192.0.2.77'}):
+            with self.assertRaisesRegex(ValueError,'assigned private IPv4'):
+                mcp_tls._installed_management_source()
+
+    def test_installed_builder_binds_both_observers_without_network_probe(self):
+        observer=object.__new__(mcp_tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        mcp_observer=object.__new__(mcp_tls.NativeMcpSourceObserverClient)
+        mcp_observer.root=Path('/')
+        mcp_observer.installed=True
+        specs=self.specs()
+        with mock.patch.object(mcp_tls,'_require_installed_source_service'), \
+                mock.patch('frp_server_config.load_config',return_value=self.cfg), \
+                mock.patch('drlink_control_plane.ControlPlane',return_value=self.plane), \
+                mock.patch.object(mcp_tls,'_installed_management_peer_specs',return_value=specs), \
+                mock.patch.object(mcp_tls,'_installed_management_source',return_value='10.0.0.1'), \
+                mock.patch.object(mcp_tls.NativeMcpSourceObserverClient,'__new__',
+                                  return_value=mcp_observer), \
+                mock.patch.object(mcp_tls.NativeMcpSourceObserverClient,'__init__',return_value=None), \
+                mock.patch.object(mcp_tls.socket,'create_connection') as connect:
+            contract=mcp_tls.installed_relay_management_contract(observer)
+        self.assertIs(contract.source_observer.allocator,observer)
+        self.assertIs(contract.source_observer.mcp,mcp_observer)
+        self.assertEqual(contract.control,specs[1])
+        self.assertEqual(contract.source_address,'10.0.0.1')
+        self.plane.close.assert_called_once_with()
+        connect.assert_not_called()
+
+
 class TestInstalledFrontendReloadAuthority(unittest.TestCase):
     def test_installed_reload_uses_service_even_if_pid_file_exists(self):
         with mock.patch.object(mcp_tls.subprocess,'run') as run, mock.patch.object(mcp_tls.os,'kill') as kill:

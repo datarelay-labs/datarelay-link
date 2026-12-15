@@ -5787,11 +5787,12 @@ def allocator_ssl_context(cfg):
 class _InstalledRelayRecoveryFactory:
     """Own the installed supervisor and generation from the allocator worker.
 
-    Construction is internal. The caller must supply the exact installed
-    source-observation contract. This is recovery-only until installed Web
-    resources and Agent admission are qualified; main() does not select it.
+    Construction is internal. By default derive the exact installed
+    source-observation contract in the existing lifecycle worker, not on
+    the accept loop. This is recovery-only until installed Web resources
+    and Agent admission are qualified; main() does not select it.
     """
-    def __init__(self, allocator, observer, contract):
+    def __init__(self, allocator, observer, contract=None):
         self.allocator=allocator
         self.observer=observer
         self.contract=contract
@@ -5806,10 +5807,11 @@ class _InstalledRelayRecoveryFactory:
                 or type(self.observer) is not tls.NativeManagementSourceObserver
                 or self.observer.root!=Path('/')
                 or self.observer.installed_service!='drlink-allocator.service'
-                or type(self.contract) is not tls.NativeRelayManagementContract
-                or type(self.contract.source_observer) is not tls.NativeManagementSourceObservers
-                or self.contract.source_observer.allocator is not self.observer
-                or self.contract.source_observer.root!=Path('/')):
+                or (self.contract is not None and (
+                    type(self.contract) is not tls.NativeRelayManagementContract
+                    or type(self.contract.source_observer) is not tls.NativeManagementSourceObservers
+                    or self.contract.source_observer.allocator is not self.observer
+                    or self.contract.source_observer.root!=Path('/')))):
             raise ValueError('installed relay recovery requires canonical allocator observation contract')
         tls._require_installed_source_service('drlink-allocator.service')
 
@@ -5819,6 +5821,9 @@ class _InstalledRelayRecoveryFactory:
         if self._attempted:
             raise ValueError('installed relay recovery cannot be replayed')
         self._attempted=True
+        if self.contract is None:
+            self.contract=tls.installed_relay_management_contract(self.observer)
+            self.assert_current()
         path=Path('/usr/local/lib/drlink/frp-access-plugin.py')
         info=path.lstat()
         if (path.resolve(strict=True)!=path or not stat.S_ISREG(info.st_mode)

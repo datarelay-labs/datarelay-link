@@ -3065,10 +3065,8 @@ class NativeRelayManagementContract:
             return False
 
 
-def _assert_local_web_destinations(destinations,*,timeout=2):
-    """Require actual assigned addresses, not merely a successful route lookup."""
-    if not destinations:
-        return
+def _native_assigned_addresses(*,timeout=2):
+    """Read actual local interface addresses without changing networking."""
     binary=next((p for p in ('/usr/sbin/ip','/usr/bin/ip','/sbin/ip') if Path(p).is_file()),None)
     if binary is None:
         raise ValueError('local interface inventory unavailable')
@@ -3083,8 +3081,135 @@ def _assert_local_web_destinations(destinations,*,timeout=2):
             if {'tentative','dadfailed'}&set(item.get('flags',[])):
                 continue
             assigned.add(str(ipaddress.ip_address(item['local'])))
-    if not set(destinations.values())<=assigned:
+    return assigned
+
+
+def _assert_local_web_destinations(destinations,*,timeout=2):
+    """Require actual assigned addresses, not merely a successful route lookup."""
+    if destinations and not set(destinations.values())<=_native_assigned_addresses(timeout=timeout):
         raise ValueError('web destination is not assigned to a local interface')
+
+
+def _installed_management_source():
+    # Select deterministically from the actual assigned non-loopback
+    # addresses, using the same admissibility rule as the route probe.
+    candidates=[]
+    for raw in _native_assigned_addresses():
+        address=ipaddress.ip_address(raw)
+        if (address.version==4 and address.is_private and not address.is_loopback
+                and not address.is_unspecified and not address.is_multicast
+                and not address.is_link_local and not address.is_reserved
+                and str(address)!='192.0.2.77'):
+            candidates.append(address)
+    if not candidates:
+        raise ValueError('installed management source proof requires assigned private IPv4')
+    return str(min(candidates))
+
+
+def _read_installed_public_certificate(path):
+    """Read only exact, root-controlled public PEM material (never keys)."""
+    path=Path(path)
+    if not path.is_absolute() or path.resolve(strict=True)!=path:
+        raise ValueError('installed certificate path is not canonical')
+    for parent in path.parents:
+        info=parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError('installed certificate ancestry untrusted')
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as handle:
+        info=os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or info.st_size>1024*1024):
+            raise ValueError('installed public certificate is not root controlled')
+        raw=handle.read(1024*1024+1)
+    if len(raw)>1024*1024 or b'PRIVATE KEY' in raw:
+        raise ValueError('installed public certificate material unavailable')
+    return raw
+
+
+def _installed_management_peer_specs(plane,cfg):
+    """Derive peers from the same config and TLS state as the frontend."""
+    from urllib.parse import urlsplit
+    from frp_server_config import control_host
+    from frp_frontend import normalize_deployment_mode
+    from frp_hostname import normalize_public_hostname
+    if normalize_deployment_mode(cfg.get('deployment_mode'))!='single443':
+        raise ValueError('installed relay proof requires existing single443 topology')
+    host=control_host(cfg)
+    port=cfg.get('frp_control_public_port',443)
+    if (normalize_public_hostname(host)!=host or type(port) is not int
+            or not 1<=port<=65535):
+        raise ValueError('installed relay proof requires canonical control FQDN and port')
+    read=_read_installed_public_certificate
+    ca=read(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt').decode('ascii')
+    leaf=read(cfg.get('tls_server_cert') or '/etc/drlink/pki/server.crt')
+    def peer(name,raw,trust):
+        meta=parse_cert_meta(raw)
+        if meta['expired'] or meta['not_yet_valid'] or name not in meta['sans']:
+            raise ValueError('installed management leaf identity or validity mismatch')
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=trust)
+        return {'hostname':name,'ca_pem':trust,'fingerprint':meta['fingerprint_sha256']}
+    control=peer(host,leaf,ca)
+    state=load_state(plane)
+    if state.get('pending_intent'):
+        raise ValueError('installed management TLS issuance pending')
+    url=urlsplit(plane.mcp_public_url(cfg))
+    mcp_host=url.hostname
+    if (url.scheme!='https' or not mcp_host or url.username or url.password
+            or url.query or url.fragment or url.path!='/mcp' or (url.port or 443)!=port):
+        raise ValueError('installed MCP authority does not match frontend port')
+    if state.get('mode'):
+        if state.get('hostname')!=mcp_host:
+            raise ValueError('installed MCP TLS intent does not match public authority')
+        active=read(active_dir('/')/'fullchain.pem')
+        if fingerprint_pem(active)!=state.get('fingerprint_sha256'):
+            raise ValueError('installed MCP leaf differs from committed TLS state')
+        if state['mode']==MODE_PRIVATE_CA:
+            trust=ca
+        elif state['mode'] in (MODE_AUTO_ACME,MODE_USER_CERTIFICATE):
+            # Existing platform trust, not an untrusted leaf or supplied chain
+            # promoted to an independent CA. Exact leaf pin checked on wire.
+            trust=''.join(ssl.DER_cert_to_PEM_cert(item) for item in
+                          ssl.create_default_context().get_ca_certs(binary_form=True))
+            if not trust:
+                raise ValueError('installed public CA trust unavailable')
+        else:
+            raise ValueError('installed MCP certificate mode unavailable')
+        mcp=peer(mcp_host,active,trust)
+        if mcp_host==host and mcp['fingerprint']!=control['fingerprint']:
+            raise ValueError('shared control hostname would replace existing FRP trust identity')
+    else:
+        if mcp_host!=host:
+            raise ValueError('distinct MCP hostname requires committed TLS material')
+        mcp=dict(control)
+    return port,control,mcp
+
+
+def installed_relay_management_contract(observer):
+    """Read-only construction from canonical installed authority.
+
+    No public request/config override, login, listener, permission or
+    certificate change. Actual route probes still have to succeed.
+    """
+    from drlink_control_plane import ControlPlane
+    from frp_server_config import load_config
+    if (type(observer) is not NativeManagementSourceObserver
+            or observer.root!=Path('/')
+            or observer.installed_service!='drlink-allocator.service'):
+        raise ValueError('installed management proof requires canonical allocator observer')
+    _require_installed_source_service('drlink-allocator.service')
+    cfg=load_config(Path('/etc/drlink/config.json'))
+    plane=ControlPlane('/',read_only=True)
+    try:
+        port,control,mcp=_installed_management_peer_specs(plane,cfg)
+    finally:
+        plane.close()
+    source=_installed_management_source()
+    observers=NativeManagementSourceObservers(observer,NativeMcpSourceObserverClient(
+        '/',_INSTALLED_MCP_CONTROL_SOCKET,installed=True))
+    _require_installed_source_service('drlink-allocator.service')
+    return NativeRelayManagementContract(port=port,control=control,mcp=mcp,
+        source_address=source,source_observer=observers)
 
 
 class NativeWebRouteProof:
