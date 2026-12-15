@@ -606,6 +606,44 @@ class HsiServiceHostnames(unittest.TestCase):
                 fence.callback_binding(op,bad)
         accepted_binding=fence.callback_binding("NewUserConn",dict(callback,remote_addr="192.0.2.1:443"))
         self.assertEqual(accepted_binding["owner_id"],OWNER_A)
+        # Correlate IPv4/IPv6 ingress to the exact reserved downstream tuple,
+        # without opening any sockets in this deterministic source regression.
+        import socket
+        import threading
+        import time
+        peer=mock.Mock(spec=frp_frontend.LinuxRelayProcessPeer)
+        peer.owns.return_value=True
+        source_bindings=frp_frontend.NativeWebIngressSourceBindings(scope,
+            authority_current=lambda:True,peer_current=lambda:peer)
+        for family,address,expected in (
+            (socket.AF_INET,("192.0.2.1",49200),"192.0.2.1"),
+            (socket.AF_INET6,("2001:db8::1",49200,0,0),"2001:db8::1"),
+            (socket.AF_INET6,("::ffff:192.0.2.1",49200,0,0),"192.0.2.1")):
+            ingress=mock.Mock()
+            ingress.family=family
+            ingress.getpeername.return_value=address
+            ingress.getsockopt.side_effect=lambda level,option: {
+                socket.SO_TYPE:socket.SOCK_STREAM,socket.SO_PROTOCOL:socket.IPPROTO_TCP,
+                socket.SO_ACCEPTCONN:0}[option]
+            self.assertEqual(source_bindings._tcp_source(ingress),expected)
+            upstream=mock.Mock()
+            upstream.getsockname.return_value=("127.0.0.1",49201)
+            key=(proxy,49201)
+            source_bindings.pending[key]={"ingress":ingress,"upstream":upstream,
+                "source":expected,"route":accepted_binding,"deadline":time.monotonic()+10,
+                "consumed":False,"decision":None,"decided":threading.Event()}
+            with self.assertRaises(ValueError):
+                source_bindings.consume(accepted_binding,"127.0.0.1:49202")
+            self.assertEqual(source_bindings.consume(accepted_binding,"127.0.0.1:49201"),expected)
+            with self.assertRaises(ValueError):
+                source_bindings.consume(accepted_binding,"127.0.0.1:49201")
+            self.assertTrue(source_bindings.complete(accepted_binding,"127.0.0.1:49201",False))
+            self.assertFalse(source_bindings.wait_admission(key,ingress,upstream))
+            source_bindings.close_connection(key,ingress,upstream)
+        self.assertTrue(source_bindings.empty())
+        ingress.getpeername.return_value=("::1",49200,0,0)
+        with self.assertRaises(ValueError):
+            source_bindings._tcp_source(ingress)
         import drlink_runtime_policy as policy
         verdict=policy.authorize_remote(self.plane,proxy_name=proxy,source_ip="192.0.2.1:443",
             expected_relay_binding=accepted_binding)

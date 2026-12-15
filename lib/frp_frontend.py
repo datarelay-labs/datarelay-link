@@ -1909,6 +1909,212 @@ class LinuxRelayProcessPeer:
             return False
 
 
+
+class NativeWebIngressSourceBindings:
+    """Exact one-use ingress-to-stock-FRPS TCP source correlation.
+
+    The broker owns the actual accepted ingress socket and the downstream
+    socket. Register the reserved ephemeral source port before connect: the
+    native FRP callback may arrive before connect() returns. A matching
+    callback is usable only while both sockets are owned and the downstream
+    socket is connected to the exact supervised FRPS child. No HTTP header,
+    caller-supplied address or loopback fallback supplies a policy identity.
+
+    This is an isolated source path, not an activation grant. The common
+    Remote Access evaluator still denies pending publications.
+    """
+    def __init__(self,scope,*,authority_current,peer_current,capacity=128):
+        import threading
+        _validate_web_relay_scope(scope)
+        if (not callable(authority_current) or not callable(peer_current)
+                or type(capacity) is not int or not 1<=capacity<=256):
+            raise ValueError('invalid ingress source binding authority')
+        from copy import deepcopy
+        self.scope=deepcopy(scope)
+        self.authority_current=authority_current
+        self.peer_current=peer_current
+        self.capacity=capacity
+        self.lock=threading.Lock()
+        self.pending={}
+        self.closed=False
+
+    @staticmethod
+    def _tcp_source(connection):
+        import socket
+        if (connection.family not in (socket.AF_INET,socket.AF_INET6)
+                or connection.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
+                or connection.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP
+                or connection.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)):
+            raise ValueError('ingress source requires a connected TCP socket')
+        addr=connection.getpeername()
+        ip=ipaddress.ip_address(addr[0])
+        if isinstance(ip,ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip=ip.ipv4_mapped
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local:
+            raise ValueError('nonlocal ingress source unavailable')
+        if not 1<=addr[1]<=65535:
+            raise ValueError('invalid accepted ingress peer port')
+        return str(ip)
+
+    def accept_direct(self,listener,proxy_name):
+        """Accept one connection on an owned, already provisioned TCP listener.
+
+        The caller selects the reviewed per-route listener. This method does
+        not bind, publish, or choose a public port. No source metadata is
+        accepted from the client. Hostname multiplexing needs a separate
+        trusted transport adapter.
+        """
+        import socket
+        if (proxy_name not in self.scope['routes'] or self.closed
+                or listener.family not in (socket.AF_INET,socket.AF_INET6)
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP
+                or self.authority_current() is not True):
+            raise ValueError('direct ingress listener or authority unavailable')
+        conn,_=listener.accept()
+        try:
+            source=self._tcp_source(conn)
+            local=conn.getsockname()
+            bound=listener.getsockname()
+            if local[1]!=bound[1] or (
+                    not ipaddress.ip_address(bound[0]).is_unspecified and local[0]!=bound[0]):
+                raise ValueError('accepted ingress listener changed')
+            return self._connect(conn,proxy_name,source)
+        except BaseException:
+            conn.close()
+            raise
+
+    def _connect(self,ingress,proxy_name,source):
+        import socket
+        import time
+        route=self.scope['routes'].get(proxy_name)
+        if route is None or self.authority_current() is not True:
+            raise ValueError('ingress route authority unavailable')
+        upstream=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        record=None
+        try:
+            upstream.settimeout(3)
+            # Explicitly do not use SO_REUSEADDR/PORT: ownership of this
+            # reserved source port must remain exclusive through callback.
+            upstream.bind(('127.0.0.1',0))
+            local=upstream.getsockname()
+            key=(proxy_name,local[1])
+            import threading
+            record={'ingress':ingress,'upstream':upstream,'source':source,
+                    'route':route,'deadline':time.monotonic()+10,'consumed':False,
+                    'decision':None,'decided':threading.Event()}
+            with self.lock:
+                if self.closed or len(self.pending)>=self.capacity or key in self.pending:
+                    raise ValueError('ingress source correlation capacity unavailable')
+                self.pending[key]=record
+            upstream.connect(('127.0.0.1',route['relay_port']))
+            if self.authority_current() is not True:
+                raise ValueError('ingress route authority changed')
+            return key,ingress,upstream
+        except BaseException:
+            if record is not None:
+                with self.lock:
+                    if self.pending.get(key) is record:
+                        self.pending.pop(key)
+            upstream.close()
+            raise
+
+    def consume(self,route,remote_addr):
+        """Consume the exact native NewUserConn correlation, never a grant."""
+        import time
+        if not isinstance(route,dict) or not isinstance(remote_addr,str):
+            raise ValueError('invalid ingress callback correlation')
+        match=re.fullmatch(r'127\.0\.0\.1:([0-9]{1,5})',remote_addr)
+        if not match or not 1<=int(match[1])<=65535:
+            raise ValueError('ingress callback has no owned downstream socket')
+        key=(route.get('proxy_name'),int(match[1]))
+        with self.lock:
+            record=self.pending.get(key)
+            if (self.closed or record is None or record['consumed']
+                    or record['deadline']<=time.monotonic()
+                    or record['route']!=route or self.scope['routes'].get(key[0])!=route):
+                raise ValueError('ingress callback correlation unavailable')
+            # Consume before external checks. A failed or duplicate callback
+            # can never re-use the same reservation.
+            record['consumed']=True
+            upstream=record['upstream']
+            ingress=record['ingress']
+            peer=self.peer_current()
+            if (self.authority_current() is not True
+                    or not isinstance(peer,LinuxRelayProcessPeer)
+                    or self._tcp_source(ingress)!=record['source']
+                    or upstream.getsockname()!=('127.0.0.1',key[1])
+                    or not peer.owns(upstream,peer_port=route['relay_port'],expected_local_port=key[1])):
+                raise ValueError('ingress callback kernel peer proof failed')
+            return record['source']
+
+    def complete(self,route,remote_addr,allowed):
+        """Record only the existing policy evaluator's decision."""
+        import time
+        match=re.fullmatch(r'127\.0\.0\.1:([0-9]{1,5})',remote_addr)
+        if not match or type(allowed) is not bool:
+            return False
+        key=(route.get('proxy_name'),int(match[1]))
+        with self.lock:
+            record=self.pending.get(key)
+            if (self.closed or record is None or record['route']!=route
+                    or not record['consumed'] or record['decision'] is not None
+                    or record['deadline']<=time.monotonic()):
+                return False
+            record['decision']=allowed
+            record['decided'].set()
+            return True
+
+    def wait_admission(self,key,ingress,upstream):
+        """Do not copy any application data before canonical admission."""
+        import time
+        with self.lock:
+            record=self.pending.get(key)
+            if (self.closed or record is None or record['ingress'] is not ingress
+                    or record['upstream'] is not upstream):
+                return False
+            event=record['decided']
+            remaining=max(0,record['deadline']-time.monotonic())
+        if not event.wait(remaining):
+            return False
+        with self.lock:
+            return (not self.closed and self.pending.get(key) is record
+                    and record['consumed'] and record['decision'] is True
+                    and record['deadline']>time.monotonic()
+                    and self.authority_current() is True)
+
+    def empty(self):
+        with self.lock:
+            return not self.pending
+
+    def close_connection(self,key,ingress,upstream):
+        with self.lock:
+            record=self.pending.get(key)
+            if (record is None or record['ingress'] is not ingress
+                    or record['upstream'] is not upstream):
+                raise ValueError('ingress connection ownership mismatch')
+            self.pending.pop(key)
+            # Close while holding the correlation lock so a consumed port
+            # cannot be reassigned while another callback is checking it.
+            for conn in (ingress,upstream):
+                conn.close()
+
+    def retire(self):
+        import socket
+        with self.lock:
+            self.closed=True
+            for record in self.pending.values():
+                record['decided'].set()
+                # Wake the owner without closing an fd while its native
+                # relay might still be using it. The owning worker closes
+                # both sockets; release must observe the registry empty.
+                for conn in (record['ingress'],record['upstream']):
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+
 def read_private_native_relay_inventory(scope,peer,*,inventory_password):
     """Read only the exact supervised FRPS's private native client registry.
 

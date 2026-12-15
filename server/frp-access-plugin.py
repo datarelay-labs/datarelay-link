@@ -386,7 +386,8 @@ class PolicyCache:
 
 def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=None,
                  relay_session_fence=None, relay_transport_check=None,
-                 relay_authority_check=None, relay_native_inventory=None):
+                 relay_authority_check=None, relay_native_inventory=None,
+                 relay_source_bindings=None):
     # The ordinary installed handler never receives these internal callbacks.
     # An isolated session supervisor must provide all three trusted adapters.
     # Neither loopback nor a caller's headers are transport authentication.
@@ -395,6 +396,10 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
     if (session_lane and (relay_fixture_binding is not None or not all(callable(a) for a in adapters))
             or not session_lane and any(a is not None for a in adapters)):
         raise ValueError("incomplete private relay session callback boundary")
+    if relay_source_bindings is not None:
+        import frp_frontend as frontend
+        if (not session_lane or not isinstance(relay_source_bindings,frontend.NativeWebIngressSourceBindings)):
+            raise ValueError("invalid private relay ingress source boundary")
     # An isolated native fixture can further restrict the existing handler
     # to one reviewed publication/proxy. This is not a production CLI option,
     # identity credential, activation receipt or alternate policy engine.
@@ -612,6 +617,13 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                 reusable = False
                 proxy_name = str(content.get("proxy_name") or "")
                 remote_addr = str(content.get("remote_addr") or "")
+                downstream_addr=remote_addr
+                if relay_source_bindings is not None:
+                    try:
+                        remote_addr=relay_source_bindings.consume(request_scope,downstream_addr)
+                    except Exception:
+                        self._send_json(200,{"reject":True,"reject_reason":"ingress source unavailable","unchange":True})
+                        return
                 try:
                     plane, load_error, cfg = cache.open_isolated()
 
@@ -666,6 +678,16 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                             },
                         )
                         return
+                    # A lost correlation must not produce an ALLOW audit.
+                    allowed=verdict.get("decision")==RP.DECISION_ALLOW
+                    if relay_source_bindings is not None:
+                        try:
+                            completed=relay_source_bindings.complete(request_scope,downstream_addr,allowed)
+                        except Exception:
+                            completed=False
+                        if not completed:
+                            allowed=False
+                            verdict={**verdict,"decision":RP.DECISION_DENY,"reason":"INGRESS_SOURCE_CORRELATION_LOST"}
                     # Logging must not affect allow/deny.
                     reusable = str(verdict.get("reason") or "") not in _REUSE_FAULT_REASONS
                     if ACL is not None:
@@ -673,7 +695,7 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                             ACL.emit_conn_log(verdict, cfg=cfg)
                         except Exception as exc:
                             _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
-                    if verdict.get("decision") == RP.DECISION_ALLOW:
+                    if allowed:
                         self._send_json(200, {"reject": False, "unchange": True})
                     else:
                         reason = str(verdict.get("reason") or "denied")
@@ -790,7 +812,11 @@ class PrivateWebRelaySupervisor:
             lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
                   "stopping":threading.Event(),"peer":None,"process":None,
                   "server":None,"thread":None,"directory":None,"inventory_password":None,
-                  "server_ca_pem":issued["agent_response"].get("peer_ca")}
+                  "server_ca_pem":issued["agent_response"].get("peer_ca"),"source_bindings":None}
+            if "control_review" in claimed["material_receipt"]:
+                lane["source_bindings"]=frontend.NativeWebIngressSourceBindings(scope,
+                    authority_current=lambda:self._authority_current(lane),
+                    peer_current=lambda:lane.get("peer"))
             self._lanes[lease_id]=lane
             try:
                 directory,paths=frontend.stage_private_web_relay_material(self._workspace,material,
@@ -809,7 +835,8 @@ class PrivateWebRelaySupervisor:
                     relay_session_fence=lane["fence"],
                     relay_transport_check=lambda connection:self._transport(lane,connection),
                     relay_authority_check=lambda:self._authority_current(lane),
-                    relay_native_inventory=lambda:self._inventory(lane))
+                    relay_native_inventory=lambda:self._inventory(lane),
+                    relay_source_bindings=lane["source_bindings"])
                 # Shared policy cache; reuse bounded worker implementation.
                 # Keep a small per-lane budget, not 512 workers per owner.
                 class PrivateAccessServer(AccessServer):
@@ -879,6 +906,9 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("private relay runtime not owned by this supervisor")
             lane["stopping"].set()
             lane["fence"].retire()
+            bindings=lane.get("source_bindings")
+            if bindings is not None:
+                bindings.retire()
             retired=None
             authority_error=False
             try:
@@ -942,6 +972,7 @@ class PrivateWebRelaySupervisor:
             if (lane is None or not lane["stopping"].is_set()
                     or lane["lease"]["phase"]!="RETIRING"
                     or lane["server"] is not None or lane["directory"] is not None
+                    or (lane.get("source_bindings") is not None and not lane["source_bindings"].empty())
                     or (lane["process"] is not None and lane["process"].poll() is None)):
                 raise ValueError("private relay teardown is not confirmed")
             result=frontend.release_retired_web_relay_lease(self._plane,self._allocator,lane["lease"],
@@ -950,6 +981,35 @@ class PrivateWebRelaySupervisor:
             return result
 
 
+
+    def relay_direct_ingress(self,lease_id,*,listener,proxy_name):
+        """Owned per-route native TCP accept path for isolated qualification.
+
+        No listener is created here and no application bytes are relayed
+        until the stock FRPS callback obtains the common policy decision.
+        Shared hostname and HTTP termination adapters must select the route
+        independently before entering a corresponding transport seam.
+        """
+        import frp_frontend as frontend
+        import frp_egress_runtime as runtime
+        with self._lock:
+            lane=self._lanes.get(lease_id)
+            bindings=lane.get("source_bindings") if lane else None
+            if not isinstance(bindings,frontend.NativeWebIngressSourceBindings) or not self._authority_current(lane):
+                raise ValueError("isolated ingress source authority unavailable")
+        key,ingress,upstream=bindings.accept_direct(listener,proxy_name)
+        try:
+            if not bindings.wait_admission(key,ingress,upstream):
+                return {"state":"DENIED","activation":"NOT_ACTIVE"}
+            # Reuse the existing bounded transport (native implementation
+            # when selected); not the Egress policy evaluator. The canonical
+            # Remote Access decision was made above by the native callback.
+            outcome=runtime.relay_bidirectional(ingress,upstream,
+                authorize_fn=lambda:self._authority_current(lane),
+                idle_timeout=frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS)
+            return {"state":"CLOSED","outcome":outcome,"activation":"NOT_ACTIVE"}
+        finally:
+            bindings.close_connection(key,ingress,upstream)
 
     def shared_control_reviews(self):
         """Snapshot current private children for a reviewed frontend transition.
