@@ -2168,6 +2168,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         self.fe=fe
         self.topology=object.__new__(fe.InstalledNativeSourceTopology)
         self.topology.identity=(1234,1234,1,2)
+        self.topology.temp_identity=tuple((1,n) for n in range(10,16))
         self.generation=object.__new__(mcp_tls.NativeInstalledRelayFrontendGeneration)
         self.generation.base=Path('/')
         self.generation.path=mcp_tls.NativeSystemdFrontendIdentity.CONFIG
@@ -2180,12 +2181,43 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         self.generation._initialize_generation_state(mock.Mock(),15)
 
     def test_topology_identity_replacement_is_not_current(self):
-        with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity):
+        with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity), \
+                mock.patch.object(self.topology,'_observe_temp',return_value=self.topology.temp_identity):
             self.assertTrue(self.topology.current())
+        with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity), \
+                mock.patch.object(self.topology,'_observe_temp',return_value=((1,999),)):
+            self.assertFalse(self.topology.current())
         with mock.patch.object(self.topology,'_observe',return_value=(1234,1234,1,3)):
             self.assertFalse(self.topology.current())
         with mock.patch.object(self.topology,'_observe',side_effect=KeyError('account absent')):
             self.assertFalse(self.topology.current())
+
+    def test_scratch_topology_refuses_wrong_owner_mode_or_replaced_directory(self):
+        # Pure observation of a synthetic stat inventory; no installed
+        # permission changes or filesystem access to the actual /run paths.
+        from types import SimpleNamespace
+        cls=self.fe.InstalledNativeSourceTopology
+        paths={p:SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0,
+                                st_dev=1,st_ino=n)
+               for n,p in enumerate(cls.TEMP_DIRECTORY.parents,1)}
+        paths[cls.TEMP_DIRECTORY]=SimpleNamespace(st_mode=stat.S_IFDIR|0o750,
+            st_uid=0,st_gid=1234,st_dev=1,st_ino=10)
+        for n,name in enumerate(cls.TEMP_SUBDIRS,11):
+            paths[cls.TEMP_DIRECTORY/name]=SimpleNamespace(st_mode=stat.S_IFDIR|0o700,
+                st_uid=1234,st_gid=1234,st_dev=1,st_ino=n)
+        with mock.patch.object(Path,'lstat',autospec=True,side_effect=lambda p:paths[p]), \
+                mock.patch.object(Path,'resolve',autospec=True,side_effect=lambda p,**kw:p):
+            self.assertEqual(cls._observe_temp(1234,1234),self.topology.temp_identity)
+            item=paths[cls.TEMP_DIRECTORY/'body']
+            for field,bad in (('st_uid',0),('st_gid',0),('st_mode',stat.S_IFDIR|0o777),
+                              ('st_mode',stat.S_IFLNK|0o700)):
+                old=getattr(item,field)
+                setattr(item,field,bad)
+                with self.subTest(field=field,bad=bad), self.assertRaises(ValueError):
+                    cls._observe_temp(1234,1234)
+                setattr(item,field,old)
+            item.st_ino=100
+            self.assertNotEqual(cls._observe_temp(1234,1234),self.topology.temp_identity)
 
     def test_owner_and_source_topology_are_required_at_every_observation(self):
         with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True), \
@@ -2251,6 +2283,9 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     mock.patch.object(self.topology,'current',return_value=True):
                 text=fe.render_nginx_conf(**args)
                 self.assertIn('user drlink-frontend-source drlink-frontend-source;',text)
+                self.assertIn('client_body_temp_path /run/drlink-frontend-source-tmp/body;',text)
+                self.assertIn('proxy_temp_path /run/drlink-frontend-source-tmp/proxy;',text)
+                self.assertNotIn('/var/lib/drlink/nginx/',text)
                 self.assertIn('listen unix:/run/drlink-frontend-source/management.sock ssl proxy_protocol;',text)
                 self.assertIn('listen unix:/run/drlink-frontend-source/relay.sock proxy_protocol;',text)
                 self.assertIn('set_real_ip_from unix:;',text)

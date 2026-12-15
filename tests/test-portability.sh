@@ -126,6 +126,10 @@ frp_write_compatible_systemd_unit \
   "$ROOT/server/drlink-frontend.service" \
   "$WORKDIR/frontend-252.service"
 grep -q '^ProtectSystem=strict' "$WORKDIR/frontend-252.service" || fail "frontend modern unit lost strict"
+for unit in allocator frontend; do
+  grep -q '^ReadWritePaths=-/run/drlink-frontend-source -/run/drlink-frontend-source-tmp$' \
+    "$WORKDIR/$unit-252.service" || fail "dedicated source topology writable paths missing"
+done
 export FRP_TEST_SYSTEMD_VERSION=219
 frp_write_compatible_systemd_unit \
   "$ROOT/server/drlink-frontend.service" \

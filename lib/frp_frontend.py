@@ -47,10 +47,13 @@ class InstalledNativeSourceTopology:
     or change the shared /run/drlink ancestry used by other services.
     """
     DIRECTORY=Path('/run/drlink-frontend-source')
+    TEMP_DIRECTORY=Path('/run/drlink-frontend-source-tmp')
+    TEMP_SUBDIRS=('body','proxy','fastcgi','uwsgi','scgi')
     ACCOUNT='drlink-frontend-source'
 
     def __init__(self):
         self.identity=self._observe()
+        self.temp_identity=self._observe_temp(self.identity[0],self.identity[1])
 
     @classmethod
     def _observe(cls):
@@ -82,13 +85,37 @@ class InstalledNativeSourceTopology:
                 raise ValueError('unsafe retained installed source socket')
         return (account.pw_uid,account.pw_gid,info.st_dev,info.st_ino)
 
+    @classmethod
+    def _observe_temp(cls,uid,gid):
+        # The root master uses a separate scratch tree, not the worker-owned
+        # socket directory or a path below the root-only persistent state.
+        # The worker may write only the five request-buffer subdirectories.
+        # Require pre-existing exact directories; never mkdir/chown here.
+        identities=[]
+        for parent in cls.TEMP_DIRECTORY.parents:
+            info=parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                    or info.st_mode&0o022 or parent.resolve(strict=True)!=parent):
+                raise ValueError('installed frontend scratch ancestry untrusted')
+        for path,owner,mode in (
+                (cls.TEMP_DIRECTORY,(0,gid),0o750),
+                *((cls.TEMP_DIRECTORY/name,(uid,gid),0o700) for name in cls.TEMP_SUBDIRS)):
+            info=path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True)!=path
+                    or (info.st_uid,info.st_gid)!=owner
+                    or stat.S_IMODE(info.st_mode)!=mode):
+                raise ValueError('installed frontend scratch directory ownership mismatch')
+            identities.append((info.st_dev,info.st_ino))
+        return tuple(identities)
+
     @property
     def uid(self):
         return self.identity[0]
 
     def current(self):
         try:
-            return self._observe()==self.identity
+            return (self._observe()==self.identity
+                    and self._observe_temp(*self.identity[:2])==self.temp_identity)
         except (OSError,ValueError,KeyError):
             return False
 
@@ -4278,6 +4305,7 @@ def render_nginx_conf(
                 or not installed_source_topology.current()):
             raise ValueError('installed private control source topology unavailable')
         source_dir=installed_source_topology.DIRECTORY
+        temp_root=_require_abs_path(installed_source_topology.TEMP_DIRECTORY,'installed_source_temp_root')
         worker_directive=('user '+installed_source_topology.ACCOUNT+' '+
                           installed_source_topology.ACCOUNT+';\n')
     elif isolated_source_socket_dir is not None or isolated_source_worker is not None:

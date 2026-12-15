@@ -26,5 +26,8 @@ ProtectSystem=strict
 # does not cause status=226/NAMESPACE and lets ExecStartPre chmod the parent.
 ReadWritePaths=/var/lib/drlink /var/log/drlink /etc/drlink /etc/frp /run/drlink
 
+# Optional, explicitly provisioned native source topology only.
+ReadWritePaths=-/run/drlink-frontend-source -/run/drlink-frontend-source-tmp
+
 [Install]
 WantedBy=multi-user.target
