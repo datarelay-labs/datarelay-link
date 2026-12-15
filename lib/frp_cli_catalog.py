@@ -818,14 +818,19 @@ def find(tokens, role=None, include_aliases=False):
         args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
                 _arg("<NAME>", C_CLIENT_SERVICE))
         best = dict(best, args=args, tail="any" if setting else None,
-                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    tail_fields={"destination": None, "service": None, "hostname": None,
+                                 "publication": ["fqdn","port"], "application": ["http","https"],
+                                 "public-scheme": ["http","https"], "tls": ["server","passthrough"],
+                                 "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
-                    detail="The request is applied by the authenticated owning Agent. "
-                           "PENDING is not active. Remote Access policy is unchanged.",
+                    detail="Port requests are applied by the authenticated owning Agent. "
+                           "Explicit FQDN reservations are Server-owned and not exposed. "
+                           "New services default to this-host; existing edits preserve destination. "
+                           "Remote Access policy is unchanged.",
                     examples=(("set managed-host ubuntu-prod remote-service https",
-                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                               "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
@@ -1589,7 +1594,7 @@ def domain_help(topic, role):
             return "Managed Services inventory is available on a Data Relay Link server.\n"
         return ("Managed Services\n================\n\n"
                 "  show managed-services\n\n"
-                "List all Server port mappings with host, service, target and status.\n"
+                "List Server port mappings and pending FQDN reservations with host, service, target and status.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
@@ -1600,7 +1605,10 @@ def domain_help(topic, role):
                 "  show managed-host <HOST> remote-services\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
-                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
+                "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
+                "  set managed-host <HOST> remote-service <NAME> service https publication fqdn enabled\n"
+                "Port requests are applied by the owning Agent; pending FQDNs are Server reservations.\n"
+                "New services default to this-host; PENDING is not active.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1619,8 +1627,10 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> publication fqdn hostname <auto|FQDN> enabled|disabled\n"
+            "  set remote-service <NAME> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> service https publication fqdn enabled\n"
+            "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
+            "  Existing edits preserve omitted fields.\n"
             "  FQDN is a pending Server reservation only; online changes require authenticated Server support.\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )

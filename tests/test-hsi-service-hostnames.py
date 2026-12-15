@@ -578,6 +578,74 @@ class HsiServiceHostnames(unittest.TestCase):
             ])
         self.assertEqual(setter.call_args.kwargs["public_hostname"], "")
 
+    def test_short_legacy_managed_request_defaults_to_self(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
+                "remote-service","ssh-access","service","ssh","enabled"]),0)
+        row=self.plane.conn.execute("SELECT desired_json FROM managed_remote_service_requests WHERE name='ssh-access'").fetchone()
+        self.assertEqual(json.loads(row[0])["destination"],"this-host")
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+
+    def test_managed_server_pending_fqdn_cli_and_reviewed_cancel(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{
+            OWNER_A:{"services":{}},OWNER_B:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        original=registry.read_bytes()
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal",
+                "service","https","publication","fqdn","tls","passthrough","enabled"]),0)
+            self.assertEqual(cli.handle_show(self.plane,["managed-host",OWNER_A,"remote-services"]),0)
+        self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertNotIn("HEALTHY",output.getvalue())
+        row=self.plane.conn.execute("SELECT * FROM published_services WHERE client_id=? AND name='portal'",(OWNER_A,)).fetchone()
+        self.assertEqual((row["publication_mode"],row["enabled"],row["public_port"]),("fqdn",0,None))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal","disabled"]),0)
+        rev=self.plane.current_revision()
+        with mock.patch("drlink_control_cli._confirm_from_stdin",return_value=False),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),1)
+        self.assertEqual(self.plane.current_revision(),rev)
+        def concurrent_edit(_message):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",{"enabled":"yes"})
+            return True
+        with mock.patch("drlink_control_cli._confirm_from_stdin",side_effect=concurrent_edit):
+            with self.assertRaisesRegex(ControlPlaneError,"PUBLICATION_CONFLICT"):
+                cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"])
+        with mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertEqual(registry.read_bytes(),original)
+
+    def test_managed_pending_fqdn_registry_and_queue_conflicts(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com","registry_file":str(registry)}))
+        fields={"destination":"this-host","service":"https","publication":"fqdn","enabled":"yes"}
+        rev=self.plane.current_revision()
+        with self.assertRaisesRegex(ControlPlaneError,"registry"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{
+            "rs-portal":{"name":"portal","remote_port":6000}}}}}))
+        with self.assertRaisesRegex(ControlPlaneError,"registry"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        self.assertEqual(self.plane.current_revision(),rev)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        v24.queue_managed_remote_service(self.plane,OWNER_A,"portal",destination="this-host",service="https",enabled=True)
+        rev=self.plane.current_revision()
+        with self.assertRaisesRegex(ControlPlaneError,"managed request"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        self.assertEqual(self.plane.current_revision(),rev)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+
     def test_managed_host_one_shot_command_queues_hostname_and_clear(self):
         with mock.patch.object(cli, "_require_server"), \
              mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:

@@ -701,6 +701,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 plane, clients[cid], enabled=bool(row["enabled"]),
                 stored_status=row["service_status"] or "", runtime_verified=bool(row["runtime_verified"]),
             )
+            if row["publication_mode"] == "fqdn":
+                public = row["public_hostname"] + " (reserved)"
+                status = "PENDING_INGRESS"
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
@@ -763,7 +766,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         client = plane.require_client(rest[1])
         if view == "remote-services":
             services = plane.conn.execute(
-                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, m.destination_name, m.status, "
+                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, m.destination_name, m.status, "
                 "m.service_object_id, m.pending_allocation, m.runtime_verified "
                 "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id = s.id "
                 "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
@@ -803,6 +806,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     stored_status=s["status"] or "",
                     runtime_verified=verified,
                 )
+                if s["publication_mode"] == "fqdn":
+                    endpoint = "Not exposed"
+                    status = "PENDING_INGRESS"
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
@@ -1451,12 +1457,23 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
+        pending = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],name)
         if len(rest) == 4:
+            if pending:
+                raise ControlPlaneError("Pending FQDN edit: specify the fields to change")
             from drlink_v24_wizard import run_managed_remote_service_wizard
             return run_managed_remote_service_wizard(plane, host, name)
         kv = v24.parse_kv_tokens(
-            rest[4:], allowed={"destination", "service", "enabled", "hostname"},
-            resource="Remote Service", allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled")
+            rest[4:], allowed={"destination", "service", "enabled", "hostname","publication","application","public-scheme","tls"},
+            resource="Remote Service", allowed_hint="service, destination, publication fqdn|port, hostname, application, public-scheme, tls, enabled|disabled")
+        if kv.get("publication","port") not in ("port","fqdn"):
+            raise ControlPlaneError("Publication must be fqdn or port")
+        if pending or kv.get("publication") == "fqdn":
+            result = v24.change_pending_web_managed(plane,host,name,kv)
+            _print_pending_web(result)
+            return 0
+        if set(kv) & {"application","public-scheme","tls"} or kv.get("hostname") == "auto":
+            raise ControlPlaneError("Web publication fields require explicit publication fqdn")
         enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
         hostname_arg = None
         if "hostname" in kv:
@@ -1996,6 +2013,15 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             from drlink_control_cli import _confirm_from_stdin
             host = plane.require_client(rest[1])
             name = v24.validate_public_name(rest[3], "Remote Service name")
+            pending = v24.pending_web_managed_record(plane,host["id"],name)
+            if pending:
+                if not _confirm_from_stdin("Cancel unexposed FQDN reservation %s (%s)? [y/N]:" %
+                                           (name,pending["public_hostname"])):
+                    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                    return 1
+                v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
+                sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+                return 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")

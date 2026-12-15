@@ -2840,7 +2840,9 @@
     "detail": "Create or edit a Service Object. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
     "examples": [
       "set service-object <NAME>",
-      "set service-object postgres type tcp port 5432"
+      "set service-object postgres type tcp port 5432",
+      "set service-object portal application https",
+      "set service-object web8080 application http port 8080"
     ],
     "args": [
       {
@@ -3189,7 +3191,7 @@
     "examples": [
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
-      "set managed-host ubuntu-prod remote-service https destination this-host service https enabled"
+      "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled"
     ],
     "args": [
       {
@@ -3695,9 +3697,9 @@
     "detail": "Create or edit a Remote Service. A new name creates a service; an existing name opens its reviewed edit wizard. SERVICE selects a Server-defined TCP or Fixed TCP Service Object; the Server allocates/reserves the public endpoint, so the Agent does not choose a public port. Use destination this-host for the Agent itself or a supported destination object. Use enabled or disabled in the complete form to change activation. Editing or disabling can interrupt access to the service. The explicit complete command authorizes that change without an additional confirmation prompt; the wizard reviews the change before apply.",
     "examples": [
       "set remote-service <NAME>",
-      "set remote-service ssh-access destination this-host service ssh enabled",
+      "set remote-service ssh-access service ssh enabled",
       "set remote-service vendor-api destination this-host service vendor-fixed-tcp enabled",
-      "set remote-service portal destination this-host service https publication fqdn enabled",
+      "set remote-service portal service https publication fqdn enabled",
       "show remote-service <NAME>"
     ],
     "args": [

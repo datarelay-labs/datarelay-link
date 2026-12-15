@@ -2991,6 +2991,13 @@ def set_service_object(
 ) -> dict:
     name = validate_public_name(name, "Service Object name")
     existing = get_service_object(plane_db, name)
+    # Only explicit new application intent supplies defaults. Never infer web
+    # semantics from a name or port, or change an existing object's port.
+    if oneshot and existing is None and application in ("http", "https"):
+        if type is None:
+            type = "tcp"
+        if port is None and type == "tcp":
+            port = 80 if application == "http" else 443
     if oneshot or (type and port is not None) or (existing and port is not None):
         if existing:
             # Existing-resource partial edit: omitted type keeps current type;
@@ -7456,6 +7463,83 @@ def deliver_pending_remote_service_requests(plane, client_id: str) -> list[dict]
 _UNREVIEWED_REMOTE_SERVICE = object()
 
 
+def pending_web_managed_record(plane, client_id, name):
+    row = plane.conn.execute(
+        "SELECT s.*,m.destination_name,o.name AS object_name,e.epoch "
+        "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id=s.id "
+        "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+        "JOIN server_epoch e ON e.id=1 WHERE s.client_id=? AND s.name=? COLLATE NOCASE "
+        "AND s.released=0 AND s.publication_mode='fqdn'", (client_id,name)).fetchone()
+    if row is None:
+        return None
+    return {"id":row["id"],"name":row["name"],"generation":int(row["row_version"]),
+            "server_epoch":row["epoch"],"public_hostname":row["public_hostname"],
+            "destination":row["destination_name"],"service":row["object_name"],
+            **json.loads(row["publication_intent_json"])}
+
+
+def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None):
+    """Server-owned reservation, not an Agent application or port request."""
+    from frp_control_locks import ExclusiveFileLock, LockTimeout, registry_lock_path
+    from frp_server_config import load_config
+    from drlink_mgmt_sync import _require_managed_host
+    from drlink_v24_runtime import remote_service_proxy_id
+
+    if detect_cli_role(plane.root) == "agent":
+        raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
+    client_id = plane.require_client(host)["id"]
+    name = validate_public_name(name,"Remote Service name")
+    root = Path(plane.root or "/")
+    try:
+        cfg = load_config(root / "etc/drlink/config.json")
+        registry = Path(cfg["registry_file"])
+        if not registry.is_absolute():
+            raise ValueError("registry path must be absolute")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ControlPlaneError("Authoritative registry configuration unavailable") from exc
+    try:
+        with ExclusiveFileLock(registry_lock_path(root,registry)):
+            try:
+                state = json.loads(registry.read_text(encoding="utf-8"))
+                if state.get("schema_version") != 2 or not isinstance(state["clients"],dict):
+                    raise ValueError("invalid registry schema")
+                services = state["clients"][client_id]["services"]
+                if not isinstance(services,dict) or any(not isinstance(rec,dict) for rec in services.values()):
+                    raise ValueError("invalid registry service inventory")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ControlPlaneError("Authoritative registry unavailable or invalid") from exc
+            aliases = {name.casefold(),remote_service_proxy_id(name).casefold()}
+            if any(str(sid).casefold() in aliases or str(rec.get("name") or "").casefold() in aliases
+                   for sid,rec in services.items()):
+                raise ControlPlaneError("Pending FQDN conflicts with existing registry service")
+            _require_managed_host(plane,client_id)
+            current = pending_web_managed_record(plane,client_id,name)
+            epoch = current_server_epoch(plane)
+            if cancel:
+                if not observed:
+                    raise ControlPlaneError("Cancellation requires observed FQDN reservation")
+                return plane.cancel_pending_web_publication(client_id,name,
+                    expected_version={"id":observed["id"],"generation":observed["generation"]},
+                    expected_epoch=observed["server_epoch"])
+            if fields.get("publication","fqdn") != "fqdn":
+                raise ControlPlaneError("FQDN to port migration is not implemented")
+            if not current and any(key not in fields for key in ("service","enabled")):
+                raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
+            if not current and _managed_remote_service_definition(plane,client_id,name):
+                raise ControlPlaneError("Existing port publication requires reviewed migration")
+            prior = current or {}
+            expected = {"id":prior.get("id"),"generation":prior.get("generation")}
+            return plane.reserve_pending_web_publication(client_id,name,
+                destination=fields.get("destination",prior.get("destination","this-host")),
+                service=fields.get("service",prior.get("service")),
+                enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
+                expected_version=expected,expected_epoch=epoch,
+                **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
+                    ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
+    except LockTimeout as exc:
+        raise ControlPlaneError("Authoritative registry busy; retry after the current operation") from exc
+
+
 def queue_managed_remote_service(plane, host: str, name: str, *,
                                  destination: Optional[str] = None,
                                  service: Optional[str] = None,
@@ -7499,10 +7583,10 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
             desired = {}
         else:
-            if existing is None and (destination is None or service is None or enabled is None):
-                raise ControlPlaneError("New Remote Service requires destination, service and enabled|disabled.")
+            if existing is None and (service is None or enabled is None):
+                raise ControlPlaneError("New Remote Service requires service and enabled|disabled; destination defaults to this-host.")
             desired = {
-                "destination": destination if destination is not None else existing["destination"],
+                "destination": destination if destination is not None else existing["destination"] if existing else "this-host",
                 "service": service if service is not None else existing["service"],
                 "enabled": enabled if enabled is not None else existing["enabled"],
             }
@@ -8732,12 +8816,12 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
                     expected_publication_version=expected,expected_server_epoch=epoch)
             else:
                 prior = current or {}
-                if not current and any(key not in fields for key in ("destination","service","enabled")):
-                    raise ControlPlaneError("New FQDN requires destination, service and enabled|disabled")
+                if not current and any(key not in fields for key in ("service","enabled")):
+                    raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
                 if fields.get("publication","fqdn") != "fqdn":
                     raise ControlPlaneError("FQDN to port migration is not implemented; no changes applied")
                 result = mgmt.reserve_pending_web_on_server(root=root,name=name,
-                    destination=fields.get("destination",prior.get("destination")),
+                    destination=fields.get("destination",prior.get("destination","this-host")),
                     service=fields.get("service",prior.get("service")),
                     enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
                     expected_publication_version=expected,expected_server_epoch=epoch,
@@ -8859,9 +8943,9 @@ def set_remote_service_agent(
         )
 
     if oneshot and existing is None:
-        missing = []
         if destination is None:
-            missing.append("destination")
+            destination = "this-host"
+        missing = []
         if service is None:
             missing.append("service")
         if enabled is None:

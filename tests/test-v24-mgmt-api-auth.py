@@ -757,7 +757,7 @@ class MgmtApiAuthTests(unittest.TestCase):
             '{"role":"server","publication_domain":"web.example.com"}')
         agent=ControlPlane(self.agent_tmp)
         self.addCleanup(agent.close)
-        command=["set","remote-service","portal","destination","this-host",
+        command=["set","remote-service","portal",
                  "service","https","publication","fqdn","tls","passthrough","enabled"]
         self.assertEqual(grammar.match(command,"client")["status"],"ok")
         output=io.StringIO()

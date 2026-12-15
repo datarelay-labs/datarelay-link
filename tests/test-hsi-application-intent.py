@@ -45,6 +45,18 @@ class ApplicationIntentTests(unittest.TestCase):
         self.set_object("custom80", type="tcp", port=80, application="tcp")
         self.assertEqual(self.get_object("custom80")["application"], "tcp")
 
+    def test_short_web_object_cli_defaults_only_on_creation(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["service-object","portal","application","http"]),0)
+            self.assertEqual(cli.handle_set(self.plane,["service-object","api","application","https","port","8443"]),0)
+            self.assertEqual(cli.handle_set(self.plane,["service-object","api","application","http"]),0)
+        self.assertEqual((self.get_object("portal")["type"],self.get_object("portal")["port"]),("tcp",80))
+        self.assertEqual((self.get_object("api")["application"],self.get_object("api")["port"]),("http",8443))
+        with self.assertRaises(ControlPlaneError):
+            cli.handle_set(self.plane,["service-object","custom","application","tcp"])
+        with self.assertRaises(ControlPlaneError):
+            cli.handle_set(self.plane,["service-object","unknown","port","443"])
+
     def test_explicit_application_edit_and_omission(self):
         self.set_object("portal", type="tcp", port=8080, application="http")
         before = self.get_object("portal")
