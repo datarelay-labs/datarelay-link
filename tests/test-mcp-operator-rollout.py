@@ -36,6 +36,26 @@ class NativePreviewRolloutTests(unittest.TestCase):
         self.assertNotIn("ExecStart=/usr/bin/python3", text)
         self.assertNotIn("Environment=DRLINK_MCP_SERVER_EXEC_USER=", text)
 
+    def test_semantic_preview_template_and_single_public_resource(self):
+        release=rollout.ROOT_INSTALL / ("a"*40)
+        expected=rollout.unit_content(release)
+        lines=expected.splitlines()
+        env=[line for line in lines if line.startswith("Environment=")]
+        formatted=iter(reversed(env))
+        changed="\n".join(("  "+next(formatted).replace("Environment=", "Environment = ",1)+"  ")
+                          if line.startswith("Environment=") else line for line in lines)+"\n"
+        self.assertTrue(rollout.equivalent_managed_unit(changed,expected))
+        self.assertEqual(rollout.managed_unit_source_sha(changed),"a"*40)
+        for modified in (changed.replace("User=root","User=nobody"),
+                         changed.replace("NoNewPrivileges=true","NoNewPrivileges=false"),
+                         changed.replace("[Install]","Environment=DRLINK_MCP_SERVER_SELF_ENABLED=1\n[Install]"),
+                         changed.replace("[Install]","ExecStartPre=/bin/true\n[Install]")):
+            self.assertFalse(rollout.equivalent_managed_unit(modified,expected))
+        resource=rollout.unit_with_public_resource(release,"https://fixture.invalid/mcp")
+        self.assertEqual(resource.count("Environment=DRLINK_MCP_NATIVE_PUBLIC_URL="),1)
+        self.assertIn("Environment=DRLINK_MCP_NATIVE_PUBLIC_URL=https://fixture.invalid/mcp",resource)
+        self.assertEqual(rollout.managed_unit_source_sha(resource),"a"*40)
+
     def test_candidate_snapshot_is_tracked_and_readable(self):
         with tempfile.TemporaryDirectory(prefix="drlink-preview-archive-") as directory:
             with patch.object(rollout, "ROOT_INSTALL", Path(directory)):
