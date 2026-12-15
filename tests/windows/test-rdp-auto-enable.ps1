@@ -89,5 +89,46 @@ try {
     Set-FrpInstallStatus -Status installed
     Complete-FrpPendingRdpHostPreparation
     Assert-FrpEqual ($before+1) $script:preflightCalls 'installed state not enforced again'
+    # Persist the explicit boolean independently of service normalization,
+    # including false and absent values across both crash-recovery phases.
+    $pending=@{MachineId=('a'*32);Hostname='win';AllocatorUrl='https://example.test/enroll';EnrollmentId='fixture-enroll';EnrollmentSecret='fixture-not-a-credential';Services=@($rdp.rdp);OperationId=('b'*32)}
+    foreach ($choice in @($true,$false,$null)) {
+        Clear-FrpPendingEnroll
+        Save-FrpPendingEnroll @pending -Phase redeemed -AutoEnableRdp $choice | Out-Null
+        $receipt=Read-FrpPendingEnroll
+        Assert-FrpEqual $choice $receipt.AutoEnableRdp 'redeemed phase preserves explicit choice'
+        if ($null -ne $choice) {
+            Assert-FrpTrue ($receipt.AutoEnableRdp -is [bool]) 'choice is a Boolean'
+        } else {
+            Assert-FrpTrue ($null -eq $receipt.AutoEnableRdp) 'legacy choice remains absent'
+        }
+        Save-FrpPendingEnroll @pending -Phase enrolled -EnrollMeta @{frp_server='example.test'} -AllocatedServices @(@{id='rdp';remote_port=60101}) | Out-Null
+        $receipt=Read-FrpPendingEnroll
+        Assert-FrpEqual $choice $receipt.AutoEnableRdp 'enrolled phase preserves choice without reissuing ticket'
+        Assert-FrpEqual 'enrolled' $receipt.Phase 'recovery phase advanced'
+        Assert-FrpEqual ('b'*32) $receipt.OperationId 'same enrollment operation'
+    }
+    Clear-FrpPendingEnroll
+    Save-FrpPendingEnroll @pending -Phase redeemed -AutoEnableRdp $true | Out-Null
+    Save-FrpPendingEnroll @pending -Phase enrolled -AutoEnableRdp $null | Out-Null
+    Assert-FrpTrue ($null -eq (Read-FrpPendingEnroll).AutoEnableRdp) 'explicit legacy choice never inherits Yes'
+    Save-FrpPendingEnroll @pending -Phase redeemed -AutoEnableRdp $true | Out-Null
+    $foreign = $pending.Clone()
+    $foreign.EnrollmentId='different-fixture'
+    $foreign.OperationId=('c'*32)
+    Save-FrpPendingEnroll @foreign -Phase redeemed | Out-Null
+    Assert-FrpTrue ($null -eq (Read-FrpPendingEnroll).AutoEnableRdp) 'new enrollment cannot inherit prior RDP permission'
+    Clear-FrpPendingEnroll
+    Save-FrpClientState @base -AutoEnableRdp $true | Out-Null
+    Save-FrpClientState @base -AutoEnableRdp $null | Out-Null
+    Assert-FrpTrue (-not (Test-FrpObjectHasProperty -Object (Read-FrpClientState) -Name 'auto_enable_rdp')) 'explicit legacy registration clears previous choice'
+    # A stale/mismatched RDP deployment cannot turn an unrelated service
+    # into an authorization to modify Windows Remote Desktop.
+    $base.Services=$other
+    Save-FrpClientState @base -AutoEnableRdp $true | Out-Null
+    $before=$script:preflightCalls
+    Assert-RdpFailure RDP_SCOPE_MISMATCH { Complete-FrpPendingRdpHostPreparation }
+    Assert-FrpEqual $before $script:preflightCalls 'mismatch does not access OS settings'
+    Assert-FrpEqual 'enrolled_incomplete' (Read-FrpClientState).install_status 'failure remains incomplete'
     Write-FrpTestPass 'test-rdp-auto-enable'
 } finally { Remove-FrpWindowsTestRoot }

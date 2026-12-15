@@ -2194,9 +2194,9 @@ frpctl_zt_run_rdp() {
   done
   while true; do
     auto_enable_rdp="$(frpctl_read_step "Auto-enable Remote Desktop [Y/n]: " "yes")" || { frpctl_zt_nested_abort $?; return $?; }
-    case "${auto_enable_rdp,,}" in
-      y|yes) auto_enable_rdp=yes; break ;;
-      n|no) auto_enable_rdp=no; break ;;
+    case "$auto_enable_rdp" in
+      [Yy]|[Yy][Ee][Ss]) auto_enable_rdp=yes; break ;;
+      [Nn]|[Nn][Oo]) auto_enable_rdp=no; break ;;
       *) echo "Enter Yes or No." ;;
     esac
   done

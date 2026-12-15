@@ -638,7 +638,12 @@ function Save-FrpClientState {
     }
     if ($null -ne $AutoEnableRdp) {
         $state['auto_enable_rdp'] = [bool]$AutoEnableRdp
-    } elseif ($null -ne $previousState -and (Test-FrpObjectHasProperty -Object $previousState -Name 'auto_enable_rdp')) {
+    } elseif (-not $PSBoundParameters.ContainsKey('AutoEnableRdp') -and
+              $null -ne $previousState -and
+              [string]$previousState.machine_id -ceq $MachineId -and
+              [string]$previousState.allocator_url -ceq $AllocatorUrl -and
+              [string]$previousState.host_id -ceq $HostId -and
+              (Test-FrpObjectHasProperty -Object $previousState -Name 'auto_enable_rdp')) {
         $state['auto_enable_rdp'] = $previousState.auto_enable_rdp
     }
     $hostnamePresent = $PSBoundParameters.ContainsKey('PublicHostname')
@@ -895,7 +900,13 @@ function Save-FrpPendingEnroll {
     }
     if ($null -ne $AutoEnableRdp) {
         $record['auto_enable_rdp'] = [bool]$AutoEnableRdp
-    } elseif ($existing -and (Test-FrpObjectHasProperty -Object $existing -Name 'auto_enable_rdp')) {
+    } elseif (-not $PSBoundParameters.ContainsKey('AutoEnableRdp') -and $existing -and
+              [string]$existing.machine_id -ceq $MachineId -and
+              [string]$existing.allocator_url -ceq $AllocatorUrl -and
+              [string]$existing.enroll_id -ceq $EnrollmentId -and
+              [string]$existing.services_digest -ceq $digest -and
+              [string]$existing.operation_id -ceq $OperationId -and
+              (Test-FrpObjectHasProperty -Object $existing -Name 'auto_enable_rdp')) {
         if ($existing.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid pending RDP auto-enable choice' }
         $record['auto_enable_rdp'] = $existing.auto_enable_rdp
     }

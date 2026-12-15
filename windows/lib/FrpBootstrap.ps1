@@ -2058,9 +2058,6 @@ function Invoke-FrpZeroTouch {
             # guided UX only.
             $services = @($redeem.Services)
             $autoEnableRdp = $redeem.AutoEnableRdp
-            if ($null -ne $autoEnableRdp -and $null -eq (Get-FrpZeroTouchRdpPort -Services $services)) {
-                throw 'ERROR: RDP_SCOPE_MISMATCH: RDP auto-enable option requires the authorized local RDP service.'
-            }
             if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
                 Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
             }
@@ -2078,6 +2075,9 @@ function Invoke-FrpZeroTouch {
             $operationId = [guid]::NewGuid().ToString('N').ToLowerInvariant()
         }
 
+        if ($null -ne $autoEnableRdp -and $null -eq (Get-FrpZeroTouchRdpPort -Services $services)) {
+            throw 'ERROR: RDP_SCOPE_MISMATCH: RDP auto-enable option requires the authorized local RDP service.'
+        }
         $enrollResult = $null
         if ($resumePending -and [string]$pending.Phase -eq 'enrolled' -and $pending.EnrollMeta -and @($pending.AllocatedServices).Count -gt 0) {
             # The server-committed /enroll response was cached locally before
