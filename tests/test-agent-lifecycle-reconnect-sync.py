@@ -227,6 +227,101 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertTrue(relay.finished)
             self.assertTrue((workspace/'relay-attempt.json').exists())
 
+    def test_managed_relay_renews_only_after_confirmed_retirement_and_fresh_review(self):
+        import drlink_mgmt_sync as mgmt
+        import os
+        root=Path(self.root)
+        (root/'etc/frp').mkdir(parents=True)
+        base=root/'private'
+        base.mkdir(mode=0o700)
+        agents=[]
+        def create():
+            workspace=base/('attempt-%032x'%len(agents))
+            workspace.mkdir(mode=0o700)
+            agent=mock.Mock(root=root,workspace=workspace,installed=False)
+            agent.reconcile.return_value={'state':'CHILD_STARTED'}
+            agents.append(agent)
+            return agent
+        relay=lifecycle.ManagedPrivateRelayLifecycle(self.root,create,retry_seconds=0)
+        reviews=[{'state':'REVIEWED_INTENT','managed_lifecycle':True,'retained_lease':None,
+                  'server_epoch':'epoch','plan_digest':digest*64} for digest in ('a','b')]
+        leases=[{'lease_id':'a'*32},{'lease_id':'b'*32}]
+        with mock.patch.object(mgmt,'request_private_web_relay_review',
+                side_effect=[reviews[0],reviews[0],reviews[1],reviews[1]]) as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation',side_effect=leases) as reserve, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            relay.tick()
+            reserve.assert_not_called()  # paused before first healthy heartbeat
+            relay.resume()
+            relay.tick()
+            self.assertEqual(relay.session.lease,leases[0])
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            agents[0].reconcile.return_value={'state':'RETIRE_REQUIRED'}
+            relay.tick()
+            self.assertIsNone(relay.session)
+            self.assertTrue(lifecycle._managed_relay_history_clear(base))
+            revoke.assert_called_once_with(root=self.root,lease=leases[0],action='revoke')
+            relay.tick()
+            self.assertEqual(relay.session.lease,leases[1])
+            self.assertEqual(reserve.call_args.kwargs['plan_digest'],'b'*64)
+            self.assertEqual(review.call_count,4)
+            relay.suspend()
+            self.assertIsNone(relay.session)
+            self.assertTrue(lifecycle._managed_relay_history_clear(base))
+            relay.tick()
+            self.assertEqual(reserve.call_count,2)
+            self.assertEqual(revoke.call_count,2)
+
+    def test_managed_relay_never_retries_ambiguous_reservation_or_revoke(self):
+        import drlink_mgmt_sync as mgmt
+        for failure in ('reserve','revoke'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                (root/'etc/frp').mkdir(parents=True)
+                base=root/'private'
+                base.mkdir(mode=0o700)
+                workspace=base/('attempt-'+'a'*32)
+                workspace.mkdir(mode=0o700)
+                agent=mock.Mock(root=root,workspace=workspace,installed=False)
+                agent.reconcile.return_value={'state':'RETIRE_REQUIRED'}
+                create=mock.Mock(return_value=agent)
+                relay=lifecycle.ManagedPrivateRelayLifecycle(tmp,create,retry_seconds=0)
+                relay.resume()
+                review={'state':'REVIEWED_INTENT','managed_lifecycle':True,'retained_lease':None,
+                        'server_epoch':'epoch','plan_digest':'a'*64}
+                with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
+                        mock.patch.object(mgmt,'request_private_web_relay_reservation',
+                            side_effect=OSError('lost reserve') if failure=='reserve' else None,
+                            return_value={'lease_id':'b'*32}) as reserve, \
+                        mock.patch.object(mgmt,'request_private_web_relay_lease_action',
+                            side_effect=OSError('lost revoke') if failure=='revoke' else None):
+                    relay.tick()
+                    self.assertTrue(relay.finished)
+                    self.assertFalse(lifecycle._managed_relay_history_clear(base))
+                    relay.tick()
+                    relay.resume()
+                    relay.tick()
+                    reserve.assert_called_once()
+                    create.assert_called_once()
+                    self.assertTrue(agent.stop.called)
+
+    def test_managed_relay_requires_selected_signed_public_review(self):
+        import drlink_mgmt_sync as mgmt
+        create=mock.Mock()
+        relay=lifecycle.ManagedPrivateRelayLifecycle(self.root,create,retry_seconds=0)
+        relay.resume()
+        for receipt in ({'managed_lifecycle':False,'state':'NOT_READY'},
+                        {'managed_lifecycle':True,'state':'RETIRE_REQUIRED','retained_lease':{'lease_id':'old'}},
+                        {'managed_lifecycle':True,'state':'NOT_READY'}):
+            with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=receipt):
+                relay.tick()
+        create.assert_not_called()
+        with mock.patch.object(lifecycle,'installed_managed_relay_start',return_value=0) as managed:
+            self.assertEqual(lifecycle.main(['worker','--private-relay-managed']),0)
+            managed.assert_called_once()
+            with self.assertRaises(SystemExit):
+                lifecycle.main(['worker','--private-relay-managed','--private-relay-attempt','a'*32])
+
     def test_shared_relay_pending_enrollment_and_pause_do_not_reserve(self):
         import drlink_mgmt_sync as mgmt
         relay,agent,state,workspace=self._shared_fixture()

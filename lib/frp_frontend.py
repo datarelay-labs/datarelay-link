@@ -1370,9 +1370,10 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
             not isinstance(raw,bytes) or len(raw)>4096 or type(available) is not bool):
         raise ValueError('invalid private relay review')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
-    if (not isinstance(request,dict) or request!={'protocol_version':1}
-            or type(request['protocol_version']) is not int):
+    if (not isinstance(request,dict) or set(request)!={'protocol_version'}
+            or type(request['protocol_version']) is not int or request['protocol_version'] not in (1,2)):
         raise ValueError('invalid private relay review request')
+    version=request['protocol_version']
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_REVIEW,
                                     method='POST',path='/v1/web-relay/review')
     mgmt._require_managed_host(plane,auth.machine_id)
@@ -1409,9 +1410,19 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
                 retained={'lease_id':existing['lease_id'],'owner_id':auth.machine_id,
                     'server_epoch':scope['server_epoch'],'scope_digest':scope['digest'],
                     'expires_at':existing['expires_at']}
-            return mgmt._with_response_mac({'protocol_version':1,'owner_id':auth.machine_id,
+            reply={'protocol_version':version,'owner_id':auth.machine_id,
                 'server_epoch':plan['server_epoch'],'plan_digest':plan['digest'],'state':result,
-                'route_count':len(selected),'activation':'NOT_ACTIVE','retained_lease':retained},auth)
+                'route_count':len(selected),'activation':'NOT_ACTIVE','retained_lease':retained}
+            if version==2:
+                # New managed lifecycle is selected only for the exact installed
+                # public candidate, never for an isolated/high-port fixture.
+                managed=(Path(plane.root or '/').resolve()==Path('/')
+                         and relay_installed_http_port(cfg)==80
+                         and installed_relay_selection()==80)
+                reply['managed_lifecycle']=managed
+                if not managed and result=='REVIEWED_INTENT':
+                    reply['state']='NOT_READY'
+            return mgmt._with_response_mac(reply,auth)
         finally:
             plane.conn.execute('ROLLBACK')
 

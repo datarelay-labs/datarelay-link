@@ -687,11 +687,11 @@ class HsiServiceHostnames(unittest.TestCase):
         # No real socket binding is needed in this deterministic lifecycle test.
         pool=range(18000,18010)
         verifier=sync.AllocatorMgmtVerifier(allocator)
-        def review(available=True):
+        def review(available=True,version=1):
             with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
                  mock.patch.object(sync,"_commit_auth_nonce") as nonce:
                 reply=frp_frontend.review_authenticated_web_relay_plan(self.plane,verifier,{},
-                    b'{"protocol_version":1}',private_ports=pool,available=available)
+                    json.dumps({'protocol_version':version}).encode(),private_ports=pool,available=available)
                 nonce.assert_called_once()
                 mac=reply.pop("response_hmac")
                 self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
@@ -704,6 +704,10 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(reviewed["plan_digest"],plan["digest"])
         self.assertIsNone(reviewed["retained_lease"])
         self.assertEqual(review(False)["state"],"NOT_READY")
+        managed=review(version=2)
+        self.assertEqual(managed["protocol_version"],2)
+        self.assertFalse(managed["managed_lifecycle"])
+        self.assertEqual(managed["state"],"NOT_READY")
         self.assertEqual(self.plane.current_revision(),revision)
         with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True):
             lease=frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,

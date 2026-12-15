@@ -227,9 +227,11 @@ def _relay_pending(state):
                for name in ('apply-pending.json','enroll-pending.json'))
 
 
-def _store_relay_receipt(base,value,*,initial=False):
+def _store_relay_receipt(base,value,*,initial=False,marker=None):
     from frp_control_locks import fsync_dir
-    path=base/('relay-attempt.json' if initial else 'relay-receipt.json')
+    if marker not in (None,'managed-attempt.json','relay-retired.json'):
+        raise ValueError('invalid private Relay receipt marker')
+    path=base/(marker or ('relay-attempt.json' if initial else 'relay-receipt.json'))
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,'w',encoding='utf-8') as stream:
         json.dump(value,stream,sort_keys=True,separators=(',',':'))
@@ -239,10 +241,11 @@ def _store_relay_receipt(base,value,*,initial=False):
         raise ValueError('private Relay attempt durability unavailable')
 
 
-def _review_relay_start(agent,epoch,digest):
+def _review_relay_start(agent,epoch,digest,*,managed=False):
     import drlink_mgmt_sync as mgmt
-    receipt=mgmt.request_private_web_relay_review(root=str(agent.root))
-    if (receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
+    receipt=mgmt.request_private_web_relay_review(root=str(agent.root),**({'managed':True} if managed else {}))
+    if (managed and receipt.get('managed_lifecycle') is not True
+            or receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
             or receipt['plan_digest']!=digest or load_lifecycle_intent(str(agent.root))!='running'):
         raise ValueError('explicit private Relay plan is not current')
     _store_relay_receipt(agent.workspace,receipt,initial=True)
@@ -256,7 +259,7 @@ class SharedPrivateRelaySession:
     barriers. The separate owner lock excludes another local Relay owner,
     not ordinary synchronization or maintenance.
     """
-    def __init__(self,agent,*,epoch,digest):
+    def __init__(self,agent,*,epoch,digest,managed=False):
         self.agent=agent
         self.state=_relay_state_path(agent)
         self.epoch=epoch
@@ -265,6 +268,10 @@ class SharedPrivateRelaySession:
         self.finished=False
         self.attempted=False
         self.release_owner=None
+        self.managed=managed
+        self.reserve_started=False
+        self.local_stopped=False
+        self.revocation_confirmed=False
 
     def retire(self):
         # Stop the exact child before asking the Server to retire its lease.
@@ -276,12 +283,14 @@ class SharedPrivateRelaySession:
         try:
             self.agent.stop()
             stopped=True
+            self.local_stopped=True
         finally:
             try:
                 if self.lease is not None:
                     import drlink_mgmt_sync as mgmt
                     mgmt.request_private_web_relay_lease_action(
                         root=str(self.agent.root),lease=self.lease,action='revoke')
+                    self.revocation_confirmed=True
             finally:
                 # Retained Server leases can be explicitly retired after
                 # local exit, even while the ordinary worker continues.
@@ -304,10 +313,11 @@ class SharedPrivateRelaySession:
                     return
                 if not self.attempted:
                     self.attempted=True
-                    _review_relay_start(self.agent,self.epoch,self.digest)
+                    _review_relay_start(self.agent,self.epoch,self.digest,managed=self.managed)
                     if stopping():
                         self.retire()
                         return
+                    self.reserve_started=True
                     self.lease=mgmt.request_private_web_relay_reservation(
                         root=str(self.agent.root),server_epoch=self.epoch,plan_digest=self.digest)
                     _store_relay_receipt(self.agent.workspace,self.lease)
@@ -324,6 +334,166 @@ class SharedPrivateRelaySession:
         except BaseException:
             self.retire()
             raise
+
+
+class ManagedPrivateRelayLifecycle:
+    """Opt-in installed owner: fresh signed review for every new lease.
+
+    Never replay a write or reuse an attempt. A completed retirement permits
+    another review; an uncertain local child or ambiguous write consumes the
+    managed run. Durable unfinished markers also fence restart.
+    """
+    def __init__(self,root,agent_factory,*,retry_seconds=30):
+        self.root=str(root)
+        self.agent_factory=agent_factory
+        self.retry_seconds=retry_seconds
+        self.session=None
+        self.finished=False
+        self.suspended=True
+        self.next_review=0
+        self.release_owner=None
+
+    def _release_stopped_owner(self):
+        if self.release_owner is not None:
+            self.release_owner()
+            self.release_owner=None
+
+    def _finish(self):
+        session=self.session
+        if session is None:
+            return
+        try:
+            session.retire()
+        except Exception:
+            self.finished=True
+            if not session.local_stopped:
+                raise
+            # A lost revoke response leaves the attempt unfinished. No
+            # automatic replacement. Release only the confirmed local
+            # owner so an explicit recovery operation can inspect the lease.
+            self._release_stopped_owner()
+            return
+        if not session.local_stopped:
+            self.finished=True
+            raise ValueError('managed Relay local retirement unconfirmed')
+        if session.reserve_started and not session.revocation_confirmed:
+            self.finished=True
+            self._release_stopped_owner()
+            return
+        try:
+            _store_relay_receipt(session.agent.workspace,
+                {'state':'RETIRED','lease_id':session.lease.get('lease_id') if session.lease else None},
+                marker='relay-retired.json')
+        except Exception:
+            self.finished=True
+            raise
+        self.session=None
+        self.next_review=time.monotonic()+self.retry_seconds
+
+    def suspend(self):
+        self.suspended=True
+        self._finish()
+
+    def resume(self):
+        self.suspended=False
+
+    def retire(self):
+        self.finished=True
+        self._finish()
+
+    def tick(self,*,stopping=lambda:False):
+        if self.finished or self.suspended or stopping():
+            return
+        import drlink_mgmt_sync as mgmt
+        if self.session is None:
+            if load_lifecycle_intent(self.root)!='running' or time.monotonic()<self.next_review:
+                return
+            self.next_review=time.monotonic()+self.retry_seconds
+            try:
+                review=mgmt.request_private_web_relay_review(root=self.root,managed=True)
+            except Exception:
+                return  # read-only review; no attempted mutation
+            if (review.get('managed_lifecycle') is not True
+                    or review.get('state')!='REVIEWED_INTENT'
+                    or review.get('retained_lease') is not None):
+                return
+            agent=self.agent_factory()
+            _store_relay_receipt(agent.workspace,
+                {'state':'ATTEMPT','server_epoch':review['server_epoch'],
+                 'plan_digest':review['plan_digest']},marker='managed-attempt.json')
+            self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
+                                                   digest=review['plan_digest'],managed=True)
+        try:
+            self.session.tick(stopping=stopping)
+        except Exception:
+            # Only the exact completed local stop and confirmed revocation
+            # allow a new attempt. Never swallow an unknown local child.
+            self._finish()
+            return
+        if self.session.finished:
+            self._finish()
+
+
+def _managed_relay_history_clear(base):
+    """Reject unfinished managed attempts; do not repair or delete history."""
+    import stat
+    if not base.exists():
+        return not base.is_symlink()
+    info=base.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+            or stat.S_IMODE(info.st_mode)!=0o700 or base.resolve(strict=True)!=base):
+        return False
+    for attempt in base.iterdir():
+        if not attempt.name.startswith('attempt-'):
+            continue
+        info=attempt.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o700 or attempt.resolve(strict=True)!=attempt):
+            return False
+        marker=attempt/'managed-attempt.json'
+        if not os.path.lexists(marker):
+            continue
+        for receipt in (marker,attempt/'relay-retired.json'):
+            try:
+                info=receipt.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                        or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1):
+                    return False
+            except OSError:
+                return False
+        try:
+            if json.loads((attempt/'relay-retired.json').read_text())['state']!='RETIRED':
+                return False
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+    return True
+
+
+def installed_managed_relay_start():
+    """Internal selected Linux worker; no unit/default activation change."""
+    import secrets
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    from drlink_mgmt_sync import agent_management_transport
+    from drlink_v24_runtime import _client_state_path
+    import sys
+    state=_client_state_path('/')
+    if sys.platform!='linux' or os.geteuid()!=0 or state!=Path('/etc/frp/client-state.json'):
+        raise ValueError('managed Relay requires canonical Agent state')
+    with ExitStack() as owner:
+        owner.enter_context(_relay_lock(state.with_name('client-private-relay-owner.lock')))
+        if not _managed_relay_history_clear(PrivateWebRelayAgent.INSTALLED_WORKSPACE):
+            # Ordinary heartbeat remains available; incomplete attempt needs
+            # explicit recovery, not automated replacement.
+            owner.close()
+            return worker('/')
+        def create():
+            workspace=PrivateWebRelayAgent.provision_installed_attempt(secrets.token_hex(16))
+            return PrivateWebRelayAgent('/',workspace=workspace,
+                binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
+        relay=ManagedPrivateRelayLifecycle('/',create)
+        relay.release_owner=owner.close
+        with agent_management_transport():
+            return _worker_loop('/',relay=relay)
 
 
 def installed_private_relay_start(attempt_id, *, epoch, digest):
@@ -381,7 +551,12 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                     publish_runtime_metrics()
                     status = "OFFLINE"
                 failed = status in ("OFFLINE", "DEGRADED", "DEFERRED")
-                if relay is not None and (failed or status == "PAUSED"):
+                if isinstance(relay,ManagedPrivateRelayLifecycle):
+                    if failed or status=="PAUSED":
+                        relay.suspend()
+                    else:
+                        relay.resume()
+                elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.
                     relay.retire()
                 if failed:
@@ -398,7 +573,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                 relay.tick(stopping=lambda:stopping)
             if not stopping:
                 delay=max(0,next_reconcile-time.monotonic())
-                if relay is not None:
+                if relay is not None and not relay.finished:
                     delay=min(delay,1)  # bounded lease/SIGTERM observation
                 time.sleep(delay)
         return 0
@@ -498,6 +673,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     worker_cmd = sub.add_parser("worker")
     worker_cmd.add_argument("--private-relay-attempt", help=argparse.SUPPRESS)
+    worker_cmd.add_argument("--private-relay-managed",action="store_true",help=argparse.SUPPRESS)
     worker_cmd.add_argument("--epoch", help=argparse.SUPPRESS)
     worker_cmd.add_argument("--digest", help=argparse.SUPPRESS)
     once_cmd = sub.add_parser("once")
@@ -531,6 +707,10 @@ def main(argv=None) -> int:
         return 0
     if args.command == "worker":
         selected = (args.private_relay_attempt, args.epoch, args.digest)
+        if args.private_relay_managed:
+            if any(item is not None for item in selected) or args.root not in (None,'/'):
+                parser.error("managed installed Relay is exclusive with explicit attempts")
+            return installed_managed_relay_start()
         if any(item is not None for item in selected):
             if not all(selected) or args.root not in (None, '/'):
                 parser.error("installed Relay worker requires explicit attempt, epoch and digest")

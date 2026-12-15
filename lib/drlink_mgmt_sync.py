@@ -1136,7 +1136,7 @@ def _validate_shared_relay_reservation_endpoint(lease):
     return endpoint
 
 
-def request_private_web_relay_review(*,root):
+def request_private_web_relay_review(*,root,managed=False):
     """Read the exact signed owner readiness; never reserve or activate."""
     import re
     base=resolve_mgmt_base_url(root)
@@ -1148,11 +1148,19 @@ def request_private_web_relay_review(*,root):
     owner=_agent_identity(root).get("machine_id")
     if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
         raise MgmtSyncError("Private relay owner identity unavailable.")
+    if type(managed) is not bool:
+        raise MgmtSyncError("Invalid private relay review protocol.")
+    version=2 if managed else 1
     reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/review",
-                        {"protocol_version":1},root=root)
-    if (not isinstance(reply,dict) or set(reply)!={"protocol_version","owner_id","server_epoch",
-            "plan_digest","state","activation","route_count","retained_lease"} or
-            type(reply["protocol_version"]) is not int or reply["protocol_version"]!=1 or
+                        {"protocol_version":version},root=root)
+    fields={"protocol_version","owner_id","server_epoch",
+            "plan_digest","state","activation","route_count","retained_lease"}
+    if managed:
+        fields.add("managed_lifecycle")
+    if (not isinstance(reply,dict) or set(reply)!=fields or
+            type(reply["protocol_version"]) is not int or reply["protocol_version"]!=version or
+            managed and (type(reply["managed_lifecycle"]) is not bool or
+                         not reply["managed_lifecycle"] and reply["state"]=="REVIEWED_INTENT") or
             reply["owner_id"]!=owner or not isinstance(reply["server_epoch"],str) or not reply["server_epoch"] or
             not isinstance(reply["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",reply["plan_digest"]) or
             reply["state"] not in ("REVIEWED_INTENT","NOT_READY","RETIRE_REQUIRED") or
