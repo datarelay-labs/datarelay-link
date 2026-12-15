@@ -2297,10 +2297,10 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         self.assertIsNone(fe.relay_installed_http_port(base))
         selected=dict(base,web_relay_public_ingress=True)
         self.assertEqual(fe.relay_installed_http_port(selected),80)
+        self.assertEqual(fe.relay_installed_http_port(dict(selected,remote_service_sni_enabled=True)),80)
         for override in ({'deployment_mode':'direct'},{'frp_control_public_port':8443},
                          {'web_relay_qualification_http_port':18480},
-                         {'port_start':80,'port_end':99},{'web_relay_public_ingress':'true'},
-                         {'remote_service_sni_enabled':True}):
+                         {'port_start':80,'port_end':99},{'web_relay_public_ingress':'true'}):
             with self.subTest(override=override),self.assertRaises(ValueError):
                 fe.relay_installed_http_port(dict(selected,**override))
 
@@ -2424,6 +2424,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 relay_control_reviews=[control],stream_module_path=str(module),
                 installed_source_topology=self.topology)
             with mock.patch.object(fe,'load_external_vhosts',return_value=[]), \
+                    mock.patch.object(fe,'installed_relay_selection',return_value=18480), \
                     mock.patch.object(self.topology,'current',return_value=True):
                 text=fe.render_nginx_conf(**args)
                 self.assertIn('user drlink-frontend-source drlink-frontend-source;',text)
@@ -2498,7 +2499,8 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     owner._review_owned_resources.return_value=candidate
                     with self.subTest(port=port),self.assertRaises(ValueError):
                         fe.render_nginx_conf(**dict(args,reviewed_web_ingress=candidate))
-                public_plan=dict(plan,topology=dict(plan['topology'],public_http=True))
+                public_plan=dict(plan,topology=dict(plan['topology'],public_http=True,
+                    existing_frontend={'legacy_sni':{},'external_digest':'ABSENT'}))
                 public_plan['digest']=fe._web_ingress_digest({k:v for k,v in public_plan.items() if k!='digest'})
                 public=dict(web,plan=public_plan,http_port=80,public_http=True)
                 owner._review_owned_resources.return_value=public
@@ -2515,6 +2517,33 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     review=mcp_tls._web_frontend_review(public,[control])
                     self.assertTrue(review['public_http'])
                     self.assertEqual(review['http_port'],80)
+                    legacy={'old.example.com':16000}
+                    external=[{'hostname':'external.example.com','backend_port':19000,
+                               'certificate':'/etc/ssl/external.crt','private_key':'/etc/ssl/external.key'}]
+                    combined_plan=dict(public_plan,topology=dict(public_plan['topology'],
+                        existing_frontend={'legacy_sni':legacy,'external_digest':fe.external_vhost_digest(external)}))
+                    combined_plan['digest']=fe._web_ingress_digest({k:v for k,v in combined_plan.items() if k!='digest'})
+                    combined=dict(public,plan=combined_plan)
+                    owner._review_owned_resources.return_value=combined
+                    with mock.patch.object(fe,'load_external_vhosts',return_value=external), \
+                            mock.patch.object(fe,'validate_external_vhost_material'), \
+                            mock.patch.object(fe,'validate_external_mcp_authority'):
+                        mixed=fe.render_nginx_conf(**dict(public_args,reviewed_web_ingress=combined,
+                            service_sni_routes=legacy))
+                        self.assertIn('old.example.com unix:/run/drlink-frontend-source/relay.sock;',mixed)
+                        self.assertIn('old.example.com 127.0.0.1:16000;',mixed)
+                        self.assertIn('external.example.com unix:/run/drlink-frontend-source/management.sock;',mixed)
+                        self.assertIn('proxy_pass http://127.0.0.1:19000;',mixed)
+                        self.assertIn('server_name external.example.com;',mixed)
+                        self.assertIn('set_real_ip_from unix:;',mixed)
+                        self.assertNotIn('listen 443 ssl;',mixed)
+                        with self.assertRaisesRegex(ValueError,'differ from reviewed'):
+                            fe.render_nginx_conf(**dict(public_args,reviewed_web_ingress=combined,
+                                service_sni_routes={'old.example.com':16001}))
+                        with self.assertRaises(ValueError):
+                            fe.render_nginx_conf(**dict(public_args,reviewed_web_ingress=combined,
+                                service_sni_routes={'external.example.com':16000}))
+                    owner._review_owned_resources.return_value=public
                     with self.assertRaises(ValueError):
                         mcp_tls._web_frontend_review_digest(dict(review,public_http=False))
                     with self.assertRaises(ValueError):

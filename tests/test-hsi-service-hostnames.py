@@ -1201,6 +1201,47 @@ class HsiServiceHostnames(unittest.TestCase):
         )
         self.assertIn("proxy_timeout 7200s;", configured)
 
+    def test_legacy_and_external_sni_use_one_frontend_listener(self):
+        module=Path(self.tmp,"ngx_stream_module.so")
+        module.touch()
+        external=[{"hostname":"external.example.test","backend_port":19000,
+                   "certificate":"/etc/ssl/external.crt","private_key":"/etc/ssl/external.key"}]
+        args={"public_host":"control.example.test","frontend_port":443,
+              "allocator_listen_port":6099,"control_listen_port":7000,
+              "ca_cert":"/etc/drlink/pki/ca.crt","server_cert":"/etc/drlink/pki/server.crt",
+              "server_key":"/etc/drlink/pki/server.key","external_root":Path(self.tmp),
+              "stream_module_path":str(module),
+              "service_sni_routes":{"old.example.test":6013}}
+        with mock.patch.object(frp_frontend,"load_external_vhosts",return_value=external):
+            rendered=frp_frontend.render_nginx_conf(**args)
+            self.assertIn("external.example.test 127.0.0.1:6443;",rendered)
+            self.assertIn("old.example.test 127.0.0.1:6013;",rendered)
+            self.assertNotIn("listen 443 ssl;",rendered)
+            self.assertIn("proxy_pass http://127.0.0.1:19000;",rendered)
+            self.assertIn("if ($host != $ssl_server_name)",rendered)
+            with self.assertRaises(ValueError):
+                frp_frontend.render_nginx_conf(**dict(args,service_sni_routes={"external.example.test":6013}))
+
+    def test_public_plan_binds_legacy_and_external_route_inventory(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","deployment_mode":"single443",
+            "public_ip":"control.example.com","publication_domain":"web.example.com",
+            "web_relay_port_start":18000,"web_relay_port_end":18099,
+            "web_relay_public_ingress":True,"remote_service_sni_enabled":True}))
+        self._service(OWNER_A,"old",public_hostname="old.example.com")
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        self.assertEqual(plan["topology"]["existing_frontend"],{
+            "legacy_sni":{"old.example.com":6000},"external_digest":"ABSENT"})
+        external=[{"hostname":"external.example.com","backend_port":19000,
+                   "certificate":"/etc/ssl/external.crt","private_key":"/etc/ssl/external.key"}]
+        with mock.patch.object(frp_frontend,"load_external_vhosts",return_value=external):
+            changed=frp_frontend.plan_pending_web_ingress(self.plane)
+            self.assertNotEqual(plan["digest"],changed["digest"])
+            self.assertEqual(changed["topology"]["existing_frontend"]["external_digest"],
+                             frp_frontend.external_vhost_digest(external))
+            with self.assertRaisesRegex(ValueError,"stale"):
+                frp_frontend.assert_pending_web_ingress_plan_current(self.plane,plan)
+
     def test_shared443_idle_timeout_has_a_bounded_optional_config(self):
         self.assertEqual(frp_frontend.remote_service_idle_timeout_seconds({}), 3600)
         self.assertEqual(

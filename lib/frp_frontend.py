@@ -76,8 +76,7 @@ def relay_installed_http_port(cfg):
             or not web_relay_port_pool(cfg)
             or any(lo<=80<=hi or lo<=443<=hi for lo,hi in
                    (service_port_range(cfg),tcp_relay_port_range(cfg)))
-            or 80 in infrastructure_ports(cfg)
-            or cfg.get('remote_service_sni_enabled') is True):
+            or 80 in infrastructure_ports(cfg)):
         raise ValueError('public Web ingress requires disjoint canonical single443 topology')
     return 80
 
@@ -334,17 +333,33 @@ def service_sni_routes_from_db(root):
         return {}
     plane = ControlPlane(str(root), read_only=True)
     try:
-        return {
-            str(row['public_hostname']): int(row['public_port'])
-            for row in plane.conn.execute(
-                "SELECT public_hostname, public_port FROM published_services "
-                "WHERE service_type='https' AND enabled=1 AND released=0 "
-                "AND public_hostname IS NOT NULL AND public_port IS NOT NULL "
-                "ORDER BY public_hostname COLLATE NOCASE"
-            )
-        }
+        return _legacy_service_sni_routes(plane)
     finally:
         plane.close()
+
+
+def _legacy_service_sni_routes(plane):
+    result={}
+    for row in plane.conn.execute(
+            "SELECT public_hostname, public_port FROM published_services "
+            "WHERE service_type='https' AND enabled=1 AND released=0 "
+            "AND public_hostname IS NOT NULL AND public_port IS NOT NULL "
+            "ORDER BY public_hostname COLLATE NOCASE"):
+        name=_require_host(row['public_hostname'],'legacy HTTPS hostname').lower()
+        if name in result:
+            raise ValueError('duplicate legacy HTTPS authority')
+        result[name]=_require_port(row['public_port'],'legacy HTTPS port')
+    return result
+
+
+def existing_web_frontend_review(plane,cfg):
+    """Non-secret exact existing route identities from the same DB snapshot."""
+    root=Path(plane.root or '/')
+    legacy=(_legacy_service_sni_routes(plane) if
+            cfg.get('remote_service_sni_enabled') is True else {})
+    if any(_web_ingress_name(name)!=name for name in legacy):
+        raise ValueError('invalid legacy SNI identity for public Web coexistence')
+    return {'legacy_sni':legacy,'external_digest':external_vhost_digest(load_external_vhosts(root))}
 
 
 
@@ -459,6 +474,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
             if relay_installed_http_port(cfg)!=80:
                 raise ValueError('public Web topology unavailable')
             topology['public_http']=True
+            topology['existing_frontend']=existing_web_frontend_review(plane,cfg)
         if records is _UNREAD_WEB_INGRESS_CERTS:
             try:
                 records = tls.remote_service_certificate_status(plane.root)
@@ -4475,16 +4491,16 @@ def external_vhost_digest(entries):
     return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def external_vhost_blocks(entries, port):
+def external_vhost_blocks(entries, port, *, source_restore="", host_binding="", listen_suffix="ssl"):
     return ''.join("""
     # Operator-managed HTTPS virtual host, rendered from protected JSON.
     server {
-        listen %(port)s ssl;
+        listen %(port)s %(listen_suffix)s;
         server_name %(hostname)s;
         ssl_certificate %(certificate)s;
         ssl_certificate_key %(private_key)s;
         ssl_protocols TLSv1.2 TLSv1.3;
-        location / {
+%(source_restore)s%(host_binding)s        location / {
             proxy_pass http://127.0.0.1:%(backend_port)s;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
@@ -4497,7 +4513,8 @@ def external_vhost_blocks(entries, port):
             proxy_buffering off;
         }
     }
-""" % dict(entry, port=port) for entry in entries)
+""" % dict(entry, port=port, source_restore=source_restore, host_binding=host_binding,
+           listen_suffix=listen_suffix) for entry in entries)
 
 
 def render_nginx_conf(
@@ -4565,6 +4582,7 @@ def render_nginx_conf(
         webroot = _require_abs_path(webroot, 'acme_webroot')
     public_mcp = bool(mcp_host and mcp_cert and mcp_key)
     external = ''
+    entries = ()
     if external_root is not None:
         entries = load_external_vhosts(
             external_root, reserved_hosts=(host, mcp_host, challenge_host, *external_reserved_hosts),
@@ -4586,14 +4604,28 @@ def render_nginx_conf(
     # Control-only mTLS lanes are distinct from service passthrough routes.
     # The installed writer does not supply these reviews until the lifecycle
     # and original-source coexistence qualification is complete.
+    legacy_routes=dict(routes)
+    external_names={entry['hostname'] for entry in entries}
+    coexistence=installed_source_topology is not None
+    if relay_control_reviews and coexistence and (legacy_routes or entries):
+        if installed_relay_selection()!=80:
+            raise ValueError('existing frontend coexistence requires explicit public selection')
+        if any(_web_ingress_name(name)!=name for name in legacy_routes):
+            raise ValueError('invalid legacy service SNI authority')
+        if set(legacy_routes.values()) & {frontend_port,allocator_listen_port,
+                    control_listen_port,mcp_bridge_port,http_port,sni_http_port,
+                    *(entry['backend_port'] for entry in entries)}:
+            raise ValueError('legacy service SNI conflicts with infrastructure port')
+    if external_names & set(legacy_routes):
+        raise ValueError('external vhost conflicts with legacy service SNI')
     if relay_control_reviews:
-        if external:
+        if external and not coexistence:
             raise ValueError('private relay shared frontend with external vhosts not qualified')
         relay_routes=validate_web_relay_control_routes(relay_control_reviews,
             public_host=host,frontend_port=frontend_port,
-            reserved_hosts=(mcp_host,challenge_host,*external_reserved_hosts,*routes),
+            reserved_hosts=(mcp_host,challenge_host,*external_reserved_hosts,*external_names,*routes),
             reserved_ports=(allocator_listen_port,control_listen_port,mcp_bridge_port,http_port,
-                            sni_http_port,*routes.values()))
+                            sni_http_port,*routes.values(),*(e["backend_port"] for e in entries)))
         routes.update(relay_routes)
     source_dir=None
     worker_directive=''
@@ -4608,7 +4640,8 @@ def render_nginx_conf(
             or reviewed_web_ingress is None):
         raise ValueError('installed Web render requires exact resource and topology owner')
     if reviewed_web_ingress is not None and (
-            external_root is None or not relay_control_reviews or service_sni_routes or external
+            external_root is None or not relay_control_reviews
+            or (not coexistence and (service_sni_routes or external))
             or (not installed_web and (Path(external_root).resolve()==Path('/')
                 or not isolated_source_socket_dir or not isolated_source_worker))):
         raise ValueError('reviewed web ingress requires exact shared source topology')
@@ -4620,7 +4653,6 @@ def render_nginx_conf(
         if (type(installed_source_topology) is not InstalledNativeSourceTopology
                 or external_root is None or Path(external_root).resolve()!=Path('/')
                 or not relay_control_reviews or (reviewed_web_ingress is not None and not installed_web)
-                or service_sni_routes or external
                 or isolated_source_socket_dir is not None or isolated_source_worker is not None
                 or not installed_source_topology.current()):
             raise ValueError('installed private control source topology unavailable')
@@ -4700,6 +4732,11 @@ def render_nginx_conf(
                                                      reserved_ports=reserved|{web_port})
         if public_http!=(web['plan']['topology'].get('public_http') is True):
             raise ValueError('Web listener scope differs from reviewed plan')
+        if public_http and web['plan']['topology'].get('existing_frontend')!={
+                'legacy_sni':legacy_routes,'external_digest':external_vhost_digest(entries)}:
+            raise ValueError('existing frontend routes differ from reviewed public plan')
+        if not public_http and (legacy_routes or entries):
+            raise ValueError('high-port Web qualification does not coexist with legacy routes')
         if web['plan']['topology']['deployment_mode']!='single443':
             raise ValueError('shared web ingress requires single443 plan')
         reviewed_owners={r['owner_id'] for r in relay_control_reviews
@@ -4712,7 +4749,7 @@ def render_nginx_conf(
         if set(web['certificate_files'])!=required_certs or set(web['origin_trust_files'])!=required_trust:
             raise ValueError('shared web material set must match reviewed routes')
         occupied={host.lower(),mcp_host.lower(),challenge_host.lower(),
-                  *routes,*(str(h).lower() for h in external_reserved_hosts)}
+                  *routes,*external_names,*(str(h).lower() for h in external_reserved_hosts)}
         if any(r['hostname'] in occupied for r in selected):
             raise ValueError('shared web hostname conflicts with control authority')
         if any(r['application']=='https' and r['tls_mode']!='passthrough'
@@ -4790,6 +4827,9 @@ def render_nginx_conf(
             control_names.add(mcp_host.lower())
         if set(routes).intersection(control_names):
             raise ValueError('service SNI hostname conflicts with a control hostname')
+        if external_names & (set(routes)|control_names):
+            raise ValueError('external vhost conflicts with shared TLS authority')
+        control_names.update(external_names)
         route_lines = [
             '        %s 127.0.0.1:%s;' % (name, port)
             for name, port in sorted(routes.items())
@@ -4815,6 +4855,8 @@ def render_nginx_conf(
 }
 ''' % ('\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
         http_frontend_listen = '127.0.0.1:%s' % sni_http_port
+        if entries:
+            host_binding='        if ($host != $ssl_server_name) { return 421; }\n'
         if source_dir is not None:
             # A private Unix boundary is essential: no TCP listener accepts
             # untrusted client-supplied PROXY headers. Stock FRPS receives
@@ -4898,6 +4940,12 @@ stream {
 ''' % (http_port, challenge_host or mcp_host or host, webroot)
 
     tls_listen_suffix='ssl proxy_protocol' if source_dir is not None else 'ssl'
+    if entries:
+        external_binding=('        if ($host != $ssl_server_name) { return 421; }\n'
+                          if routes else '')
+        external='\n    # DRLINK_EXTERNAL_VHOST_SHA256='+external_vhost_digest(entries)+'\n'+external_vhost_blocks(
+            entries,http_frontend_listen,source_restore=source_restore,
+            host_binding=external_binding,listen_suffix=tls_listen_suffix)
     host_binding=source_restore+host_binding
     public_mcp_server = ''
     if public_mcp and mcp_host != host:

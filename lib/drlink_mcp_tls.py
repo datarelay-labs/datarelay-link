@@ -1092,6 +1092,29 @@ def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
         result["publication_domain"] = "INVALID"
         result["next_action"] = "Correct Server publication-domain configuration."
         return result
+    # Topology is independent of certificate coverage. In Direct, FRPS
+    # owns its existing control listener, not the project-owned Nginx.
+    # Report this explicitly instead of suggesting certificate import
+    # alone can activate HTTPS or changing the existing control endpoint.
+    from frp_frontend import normalize_deployment_mode, relay_installed_http_port
+    from frp_infrastructure_ports import cfg_frp_control_listen_port
+    mode=normalize_deployment_mode(cfg.get('deployment_mode'))
+    if mode=='direct':
+        control_port=cfg_frp_control_listen_port(cfg)
+        result["topology_readiness"]={
+            "state":"DIRECT_SHARED_FRONTEND_UNAVAILABLE",
+            "control_listen_port":control_port,
+            "https_port":443,
+            "conflict":"FRPS_OWNS_443" if control_port==443 else "NO_SHARED_FRONTEND",
+            "next_action":"Preserve existing Direct control; reviewed compatible topology required."}
+    else:
+        try:
+            selection=relay_installed_http_port(cfg)
+            result["topology_readiness"]={
+                "state":"PUBLIC_CANDIDATE_NOT_QUALIFIED" if selection==80 else
+                        "HIGH_PORT_QUALIFICATION_ONLY" if selection is not None else "NOT_SELECTED"}
+        except ValueError:
+            result["topology_readiness"]={"state":"INVALID_SELECTION"}
     if not domain:
         return result
     result["publication_domain"] = domain

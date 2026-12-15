@@ -234,7 +234,7 @@ class ScopeTests(unittest.TestCase):
             root=Path(tmp)
             (root/"etc/drlink").mkdir(parents=True)
             cfg=root/"etc/drlink/config.json"
-            cfg.write_text('{"role":"server","publication_domain":"example.com","deployment_mode":"direct"}')
+            cfg.write_text('{"role":"server","publication_domain":"example.com","deployment_mode":"direct","frp_control_listen_port":443}')
             cert_path,key_path,chain_path=(root/n for n in ("cert.pem","key.pem","chain.pem"))
             def stage(names):
                 for path,data in zip((cert_path,key_path,chain_path),self.material(names)):
@@ -256,6 +256,8 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(result["ingress"],"NOT_QUALIFIED")
             self.assertEqual(result["browser_trust"],"NOT_TESTED")
             self.assertEqual(result["deployment_mode"],"direct")
+            self.assertEqual(result["topology_readiness"]["state"],"DIRECT_SHARED_FRONTEND_UNAVAILABLE")
+            self.assertEqual(result["topology_readiness"]["conflict"],"FRPS_OWNS_443")
             self.assertNotIn("PRIVATE KEY",json.dumps(result))
             # Corrupt selected scope cannot silently fall back to a wildcard.
             store=root/"var/lib/drlink/tls/remote-service"
