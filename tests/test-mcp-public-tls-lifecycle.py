@@ -2453,6 +2453,103 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                         installed_generation=self.generation)
             write.assert_not_called()
 
+    def _installed_web_peer_fixture(self):
+        generation=self.generation
+        directory=self.topology.DIRECTORY
+        owner=object.__new__(self.fe.NativeWebIngressResources)
+        peer=object.__new__(self.fe.NativeWebIngressFrontendPeer)
+        listener=mock.Mock()
+        path=str(directory/'web-111111111111111111111111.sock')
+        owner.root=Path('/')
+        owner.installed_generation=generation
+        owner.directory=directory
+        owner.directory_identity=(1,2)
+        owner.uid=1234
+        owner.plan={'digest':'b'*64}
+        owner.pending=None
+        owner.candidate_sha256='a'*64
+        owner.listeners={'pub':listener}
+        owner.socket_paths={Path(path):(1,3)}
+        owner.peer=peer
+        owner.transferred=False
+        owner._directory_current=mock.Mock(return_value=True)
+        owner.assert_record_current=mock.Mock()
+        peer.generation=generation
+        peer.installed_resources=owner
+        peer.directory=directory
+        peer.identity=(1,2)
+        peer.uid=1234
+        peer.digest='a'*64
+        peer.plan_digest='b'*64
+        peer.listeners={'pub':(listener,path,(1,3,1,4))}
+        return peer,owner
+
+    def test_installed_peer_requires_exact_sealed_receipt(self):
+        peer,owner=self._installed_web_peer_fixture()
+        self.assertTrue(peer._installed_receipt_current())
+        self.assertEqual(owner.assert_record_current.call_count,1)
+        for attr,bad in (('candidate_sha256','c'*64),('peer',None),('pending',{}),
+                         ('directory_identity',(1,5)),('socket_paths',{}),
+                         ('listeners',{'pub':mock.Mock()})):
+            prior=getattr(owner,attr)
+            setattr(owner,attr,bad)
+            with self.subTest(attr=attr):
+                self.assertFalse(peer._installed_receipt_current())
+            setattr(owner,attr,prior)
+        owner.assert_record_current.side_effect=ValueError('record replaced')
+        self.assertFalse(peer._installed_receipt_current())
+        self.assertFalse(peer.current())
+
+    def test_installed_web_probe_is_bound_to_assigned_management_source(self):
+        peer,owner=self._installed_web_peer_fixture()
+        generation=self.generation
+        proof=object.__new__(mcp_tls.NativeRelayRouteProof)
+        contract=object.__new__(mcp_tls.NativeRelayManagementContract)
+        contract.source_address='10.0.0.1'
+        contract.port=443
+        proof.management_contract=contract
+        generation.verify_routes=proof
+        with mock.patch.object(generation,'_master_current',return_value=True), \
+                mock.patch.object(generation,'_source_topology',
+                    return_value=(peer.directory,1234,(1,2))), \
+                mock.patch('frp_server_config.load_config',return_value={'frp_control_public_port':443}), \
+                mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={'10.0.0.1','fd00::1'}):
+            for kwargs in ({'source_address':'10.0.0.2','port':443},
+                           {'source_address':'10.0.0.1','port':8443},
+                           {'source_address':'10.0.0.1','port':443,'ipv6_source':'fd00::2'}):
+                with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):
+                    generation.prepare_web_probe(peer,**kwargs)
+                self.assertIsNone(generation.web_probe)
+            owner.transferred=True
+            with self.assertRaisesRegex(ValueError,'exact staged resource owner'):
+                generation.prepare_web_probe(peer,source_address='10.0.0.1',port=443)
+            owner.transferred=False
+            generation.prepare_web_probe(peer,source_address='10.0.0.1',port=443,
+                                          ipv6_source='fd00::1')
+            self.assertIs(generation.web_probe.peer,peer)
+            self.assertEqual(generation.web_probe.sources,['10.0.0.1','fd00::1'])
+            with self.assertRaises(ValueError):
+                generation.prepare_web_probe(peer,source_address='10.0.0.1',port=443)
+        # Do not claim installed apply or activation from probe preparation.
+        self.assertFalse(generation.verify_exact({'web_review':{}}))
+
+    def test_installed_peer_constructor_refuses_foreign_resources_before_io(self):
+        generation=self.generation
+        peer,owner=self._installed_web_peer_fixture()
+        cls=self.fe.NativeWebIngressFrontendPeer
+        kwargs=dict(plan=owner.plan,relay_bindings={},config_sha256=peer.digest,
+                    worker_uid=owner.uid,route_listeners=owner.listeners)
+        with mock.patch.object(Path,'lstat') as stat_call:
+            with self.assertRaisesRegex(ValueError,'exact staged Web resource owner'):
+                cls(generation,owner.directory,**kwargs)
+            owner.bindings={}
+            owner.peer=None
+            owner.candidate_sha256=None
+            with self.assertRaisesRegex(ValueError,'exact staged Web resource owner'):
+                cls(generation,owner.directory,**dict(kwargs,route_listeners=dict(owner.listeners)),
+                    installed_resources=owner)
+            stat_call.assert_not_called()
+
     def test_installed_control_transaction_refuses_web_and_lost_owner(self):
         generation=self.generation
         guard=mcp_tls._require_installed_control_only

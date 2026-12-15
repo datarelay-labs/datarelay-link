@@ -3275,9 +3275,15 @@ class NativeWebRouteProof:
         from frp_server_config import load_config
         if (not isinstance(generation,NativeRelayFrontendGeneration)
                 or not isinstance(peer,frontend.NativeWebIngressFrontendPeer)
-                or peer.generation is not generation or generation.base==Path('/')
+                or peer.generation is not generation
                 or type(port) is not int or not 1<=port<=65535):
-            raise ValueError('isolated web probe authority unavailable')
+            raise ValueError('native web probe authority unavailable')
+        installed=generation.base==Path('/')
+        if installed and (type(generation) is not NativeInstalledRelayFrontendGeneration
+                or type(peer) is not frontend.NativeWebIngressFrontendPeer
+                or not peer._installed_receipt_current()
+                or peer.installed_resources.transferred):
+            raise ValueError('installed web probe requires exact staged resource owner')
         address=ipaddress.ip_address(source_address)
         if (address.version!=4 or not address.is_private or address.is_loopback
                 or address.is_unspecified or address.is_link_local or address.is_multicast
@@ -3286,10 +3292,17 @@ class NativeWebRouteProof:
         cfg=load_config(generation.base/'etc/drlink/config.json')
         if port!=int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT):
             raise ValueError('web probe port differs from reviewed frontend')
-        import pwd
-        if (str(peer.directory)!=cfg.get('isolated_source_socket_dir')
-                or pwd.getpwnam(cfg['isolated_source_worker']).pw_uid!=peer.uid):
-            raise ValueError('web probe socket directory or worker differs from reviewed frontend')
+        if installed:
+            contract=generation.verify_routes.management_contract
+            directory,uid,identity=generation._source_topology()
+            if (source_address!=contract.source_address or port!=contract.port
+                    or (peer.directory,peer.uid,peer.identity)!=(directory,uid,identity)):
+                raise ValueError('installed web probe differs from canonical management authority')
+        else:
+            import pwd
+            if (str(peer.directory)!=cfg.get('isolated_source_socket_dir')
+                    or pwd.getpwnam(cfg['isolated_source_worker']).pw_uid!=peer.uid):
+                raise ValueError('web probe socket directory or worker differs from reviewed frontend')
         self.generation=generation
         self.peer=peer
         self.source=str(address)
@@ -3300,6 +3313,8 @@ class NativeWebRouteProof:
         if set(self.sources)&set(self.destinations.values()):
             raise ValueError('web proof source and nonloopback destination must differ')
         _assert_local_web_destinations(self.destinations)
+        if installed and not set(self.sources)<=_native_assigned_addresses():
+            raise ValueError('installed web proof source is not assigned locally')
         self.destination=None
         self.port=port
         self.used=False
@@ -3351,7 +3366,8 @@ class NativeWebRouteProof:
         listeners=[item[0] for item in self.peer.listeners.values()]
         listener=self.peer.listeners[route['publication_id']][0]
         binding={**route,'server_epoch':expected['web_review']['server_epoch']}
-        if not self.peer._route_listener_current(binding,listener):
+        if (self.generation.base==Path('/') and not self.peer._installed_receipt_current()
+                or not self.peer._route_listener_current(binding,listener)):
             raise ValueError('web probe listener changed')
         ready,_,_=select.select(listeners,[],[],self._budget())
         if ready!=[listener]:
@@ -3360,6 +3376,7 @@ class NativeWebRouteProof:
         try:
             pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if (uid!=self.peer.uid or (pid,process_start(pid)) not in workers
+                    or self.generation.base==Path('/') and not self.peer._installed_receipt_current()
                     or conn.getsockname()!=frontend.native_ingress_socket_path(self.peer.directory,route)
                     or self.generation._workers()!=workers
                     or hashlib.sha256(self.generation.path.read_bytes()).hexdigest()!=expected['config_sha256']):
@@ -3513,6 +3530,11 @@ class NativeWebRouteProof:
                 return False
             self.used=True
             self.deadline=min(time.monotonic()+self.generation.timeout,deadline) if deadline is not None else time.monotonic()+self.generation.timeout
+            if self.generation.base==Path('/') and (
+                    not self.peer._installed_receipt_current()
+                    or self.peer.installed_resources.transferred
+                    or not set(self.sources)<=_native_assigned_addresses(timeout=self._budget())):
+                return False
             _assert_local_web_destinations(self.destinations,timeout=self._budget())
             info=self.peer.directory.lstat()
             if ((info.st_dev,info.st_ino)!=self.peer.identity or info.st_uid!=self.peer.uid
@@ -3540,6 +3562,7 @@ class NativeWebRouteProof:
                         return False
             self._budget()
             return (self.generation._workers()==workers
+                    and (self.generation.base!=Path('/') or self.peer._installed_receipt_current())
                     and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.peer.digest)
         except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
             return False
@@ -4215,8 +4238,15 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             return False
         return super().verify_exact(expected)
 
-    def prepare_web_probe(self,*args,**kwargs):
-        raise ValueError('installed web ingress resource ownership not yet qualified')
+    def prepare_web_probe(self,peer,*,source_address=None,port=None,ipv6_source=None,destinations=None):
+        import frp_frontend as frontend
+        if (type(peer) is not frontend.NativeWebIngressFrontendPeer
+                or peer.generation is not self or not peer._installed_receipt_current()
+                or peer.installed_resources.transferred or not self._master_current()):
+            raise ValueError('installed web probe requires exact staged resource owner')
+        # Read-only preparation; installed apply and retirement remain gated.
+        return super().prepare_web_probe(peer,source_address=source_address,port=port,
+            ipv6_source=ipv6_source,destinations=destinations)
 
 
 def _retire_bound_web_resources(base,record,target,generation,reviews):

@@ -2636,7 +2636,7 @@ class NativeWebIngressResources:
         self.assert_record_current()
         self.peer=NativeWebIngressFrontendPeer(generation,self.directory,plan=self.plan,
             relay_bindings=self.bindings,config_sha256=digest,worker_uid=self.uid,
-            route_listeners=self.listeners)
+            route_listeners=self.listeners,installed_resources=self if self.root==Path('/') else None)
         self.candidate_sha256=digest
         self._persist()
         return self.peer
@@ -2704,17 +2704,37 @@ class NativeWebIngressResources:
 
 
 class NativeWebIngressFrontendPeer:
-    """A dedicated isolated Unix listener, restricted to owned nginx workers."""
-    def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners):
+    """A dedicated Unix listener, restricted to owned nginx workers."""
+    def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners,installed_resources=None):
         import drlink_mcp_tls as tls
         self.directory=Path(directory)
-        if (not isinstance(generation,tls.NativeRelayFrontendGeneration)
-                or generation.base==Path('/') or type(worker_uid) is not int or worker_uid<=0
+        if not isinstance(generation,tls.NativeRelayFrontendGeneration):
+            raise ValueError('native ingress requires exact frontend authority')
+        if generation.base==Path('/'):
+            if (type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                    or type(installed_resources) is not NativeWebIngressResources
+                    or installed_resources.installed_generation is not generation
+                    or installed_resources.root!=Path('/')
+                    or installed_resources.directory!=self.directory
+                    or installed_resources.uid!=worker_uid
+                    or installed_resources.plan!=plan or installed_resources.bindings!=relay_bindings
+                    or installed_resources.listeners is not route_listeners
+                    or installed_resources.pending is not None
+                    or installed_resources.peer is not None
+                    or installed_resources.transferred
+                    or installed_resources.candidate_sha256 is not None
+                    or not installed_resources._directory_current()):
+                raise ValueError('installed ingress requires exact staged Web resource owner')
+            installed_resources.assert_record_current()
+        elif installed_resources is not None:
+            raise ValueError('installed Web resources cannot bind isolated peer')
+        if (type(worker_uid) is not int or worker_uid<=0
                 or not isinstance(config_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',config_sha256)
                 or self.directory.resolve(strict=True)!=self.directory
                 or generation.base not in self.directory.parents):
             raise ValueError('native ingress requires exact isolated frontend authority')
         self.generation=generation
+        self.installed_resources=installed_resources
         self.digest=config_sha256
         self.uid=worker_uid
         info=self.directory.lstat()
@@ -2743,6 +2763,31 @@ class NativeWebIngressFrontendPeer:
                 raise ValueError('duplicate native ingress listener identity')
             self.listeners[publication_id]=(listener,path,identity)
 
+    def _installed_receipt_current(self):
+        # Shared immutable receipt; not proof of candidate activation.
+        if self.generation.base!=Path('/'):
+            return True
+        import drlink_mcp_tls as tls
+        try:
+            owner=self.installed_resources
+            if (type(owner) is not NativeWebIngressResources
+                    or owner.installed_generation is not self.generation
+                    or owner.peer is not self or owner.candidate_sha256!=self.digest
+                    or owner.pending is not None or owner.plan['digest']!=self.plan_digest
+                    or owner.directory!=self.directory or owner.uid!=self.uid
+                    or owner.directory_identity!=self.identity
+                    or not owner._directory_current()
+                    or set(owner.listeners)!=set(self.listeners)
+                    or set(owner.socket_paths)!={Path(item[1]) for item in self.listeners.values()}
+                    or any(owner.listeners[rid] is not item[0]
+                           or owner.socket_paths.get(Path(item[1]))!=item[2][:2]
+                           for rid,item in self.listeners.items())):
+                return False
+            owner.assert_record_current()
+            return True
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,tls.McpTlsError):
+            return False
+
     def _listener_identity(self,listener,path):
         import socket
         if (not isinstance(listener,socket.socket) or listener.family!=socket.AF_UNIX
@@ -2753,6 +2798,9 @@ class NativeWebIngressFrontendPeer:
         info=Path(path).lstat()
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0,self.uid):
             raise ValueError('native ingress listener ownership unavailable')
+        if getattr(self,'installed_resources',None) is not None and (
+                info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o600):
+            raise ValueError('installed ingress listener permissions changed')
         kernel=os.fstat(listener.fileno())
         # Refuse path replacement or ambiguous kernel listeners. A UNIX
         # filesystem inode is distinct from the kernel socket inode.
@@ -2779,6 +2827,8 @@ class NativeWebIngressFrontendPeer:
             return False
 
     def current(self):
+        if not self._installed_receipt_current():
+            return False
         info=self.directory.lstat()
         review=self.generation.verified_web_review
         if not isinstance(review,dict) or review['plan_digest']!=self.plan_digest:
