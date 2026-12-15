@@ -3390,6 +3390,181 @@ class NativeRelayRouteProof:
             return False
 
 
+def _native_frontend_process_matches(pid,start,binary_identity,config_path):
+    """Shared exact executable, start-time, argv and network namespace fence."""
+    from drlink_frpc_supervisor import process_start
+    try:
+        proc=Path('/proc')/str(pid)
+        info=(proc/'exe').stat()
+        args=(proc/'cmdline').read_bytes().split(b'\0')
+        path=os.fsencode(config_path)
+        # nginx rewrites argv to its master process title after startup.
+        # Choose exactly one representation; reject duplicate config switches.
+        selected=args[0].split(b' ') if args[0].startswith(b'nginx: master process ') else args
+        config_matches=(selected.count(b'-c')==1
+                        and selected[selected.index(b'-c')+1]==path)
+        return (bool(start) and process_start(pid)==start
+                and (info.st_dev,info.st_ino)==binary_identity
+                and (proc/'ns/net').stat().st_ino==Path('/proc/self/ns/net').stat().st_ino
+                and config_matches)
+    except (OSError,ValueError,IndexError):
+        return False
+
+
+class NativeSystemdFrontendIdentity:
+    """Read-only installed frontend ownership, independent of an isolated child.
+
+    Capture the canonical unit and its process generation. A restart, changed
+    executable, PID reuse, cgroup change, or failed query invalidates the
+    receipt. This observer cannot reload, signal, attach or activate a relay.
+    The installed activation contract must qualify that separately.
+    """
+    UNIT='drlink-frontend.service'
+    CONFIG=Path('/etc/drlink/frontend.conf')
+    BINARY=Path('/usr/sbin/nginx')
+    PROPERTIES=('Id','ActiveState','SubState','Type','MainPID','InvocationID','ControlGroup')
+
+    @classmethod
+    def _parse_unit(cls,output):
+        fields={}
+        for line in output.splitlines():
+            key,sep,value=line.partition('=')
+            if not sep or key not in cls.PROPERTIES or key in fields:
+                raise ValueError('invalid systemd frontend identity response')
+            fields[key]=value
+        if (set(fields)!=set(cls.PROPERTIES) or fields['Id']!=cls.UNIT
+                or fields['ActiveState']!='active' or fields['SubState']!='running'
+                or fields['Type']!='simple'
+                or not re.fullmatch(r'[1-9][0-9]{0,9}',fields['MainPID'])
+                or int(fields['MainPID'])<=1
+                or not re.fullmatch(r'[0-9a-f]{32}',fields['InvocationID'])
+                or fields['InvocationID']=='0'*32
+                or fields['ControlGroup']!='/system.slice/'+cls.UNIT):
+            raise ValueError('systemd frontend generation unavailable')
+        return (int(fields['MainPID']),fields['InvocationID'],fields['ControlGroup'])
+
+    @classmethod
+    def _unit(cls):
+        result=subprocess.run(['/usr/bin/systemctl','--system','show',cls.UNIT,
+            '--no-pager',*[f'--property={key}' for key in cls.PROPERTIES]],
+            check=True,capture_output=True,text=True,timeout=5)
+        return cls._parse_unit(result.stdout)
+
+    @staticmethod
+    def _cgroup_matches(pid,expected):
+        # On hybrid/v1 systems the name=systemd hierarchy owns unit membership;
+        # otherwise use the unified v2 hierarchy. Ambiguous rows fail closed.
+        try:
+            named=[]
+            unified=[]
+            for line in (Path('/proc')/str(pid)/'cgroup').read_text().splitlines():
+                hierarchy,controllers,path=line.split(':',2)
+                if 'name=systemd' in controllers.split(','):
+                    named.append(path)
+                elif hierarchy=='0' and not controllers:
+                    unified.append(path)
+            selected=named if named else unified
+            return selected==[expected]
+        except (OSError,ValueError):
+            return False
+
+    @staticmethod
+    def _pidfd_live(fd):
+        import select
+        if fd is None:
+            return False
+        try:
+            poller=select.poll()
+            poller.register(fd,select.POLLIN|select.POLLHUP|select.POLLERR)
+            return not poller.poll(0)
+        except (OSError,ValueError):
+            return False
+
+    def __init__(self):
+        from drlink_frpc_supervisor import process_start
+        if sys.platform!='linux' or not hasattr(os,'pidfd_open'):
+            raise ValueError('systemd frontend identity unavailable')
+        self.binary_identity=self._installed_files()
+        self.unit=self._unit()
+        self.pid=self.unit[0]
+        self.start=process_start(self.pid)
+        self.pidfd=os.pidfd_open(self.pid)
+        try:
+            if not self.current():
+                raise ValueError('installed frontend generation changed during capture')
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def _installed_files(cls):
+        info=cls.BINARY.stat()
+        config=cls.CONFIG.lstat()
+        if (cls.BINARY.resolve(strict=True)!=cls.BINARY
+                or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or cls.CONFIG.resolve(strict=True)!=cls.CONFIG
+                or not stat.S_ISREG(config.st_mode) or config.st_uid!=0 or config.st_mode&0o022):
+            raise ValueError('untrusted installed frontend executable or configuration')
+        return (info.st_dev,info.st_ino)
+
+    @staticmethod
+    def _root_master(pid):
+        try:
+            rows=[line.split()[1:] for line in (Path('/proc')/str(pid)/'status').read_text().splitlines()
+                  if line.startswith('Uid:')]
+            return rows==[['0','0','0','0']]
+        except OSError:
+            return False
+
+    def current(self):
+        try:
+            return (self._pidfd_live(self.pidfd) and self._unit()==self.unit
+                    and self._installed_files()==self.binary_identity and self._root_master(self.pid)
+                    and _native_frontend_process_matches(self.pid,self.start,self.binary_identity,self.CONFIG)
+                    and self._cgroup_matches(self.pid,self.unit[2])
+                    and self._unit()==self.unit and self._pidfd_live(self.pidfd))
+        except (OSError,ValueError,subprocess.SubprocessError):
+            return False
+
+    def workers(self):
+        from drlink_frpc_supervisor import process_start
+        if not self.current():
+            raise ValueError('installed frontend generation no longer current')
+        workers=_native_frontend_workers(self.pid,self.binary_identity,
+            lambda pid: self._cgroup_matches(pid,self.unit[2]))
+        if (not self.current() or any(process_start(pid)!=start or
+                not self._cgroup_matches(pid,self.unit[2]) for pid,start in workers)):
+            raise ValueError('installed frontend generation changed during worker observation')
+        return workers
+
+    def close(self):
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+            self.pidfd=None
+
+
+def _native_frontend_workers(pid,binary_identity,member=lambda pid: True):
+    """Inspect only direct children of the selected master, not system-wide PIDs."""
+    from drlink_frpc_supervisor import process_start
+    children=(Path('/proc')/str(pid)/'task'/str(pid)/'children').read_text().split()
+    workers=set()
+    for value in children:
+        child=int(value)
+        proc=Path('/proc')/value
+        try:
+            title=(proc/'cmdline').read_bytes().split(b'\0',1)[0]
+            info=(proc/'exe').stat()
+            start=process_start(child)
+            if ((info.st_dev,info.st_ino)==binary_identity
+                    and title.startswith(b'nginx: worker process') and start and member(child)):
+                workers.add((child,start))
+            else:
+                raise ValueError('unrecognized native frontend child')
+        except FileNotFoundError:
+            continue
+    return workers
+
+
 class NativeRelayFrontendGeneration:
     """Fence the exact isolated nginx master and worker generation.
 
@@ -3438,44 +3613,14 @@ class NativeRelayFrontendGeneration:
             self.pidfd=None
 
     def _master_current(self):
-        from drlink_frpc_supervisor import process_start
-        try:
-            proc=Path('/proc')/str(self.process.pid)
-            info=(proc/'exe').stat()
-            args=(proc/'cmdline').read_bytes().split(b'\0')
-            path=os.fsencode(self.path)
-            title=args[0].split(b' ')
-            config_matches=(b'-c' in args and args[args.index(b'-c')+1]==path
-                            or b'-c' in title and title[title.index(b'-c')+1]==path)
-            return (self.pidfd is not None and self.process.poll() is None
-                and bool(self.start) and process_start(self.process.pid)==self.start
-                and (info.st_dev,info.st_ino)==self.binary_identity
-                and (proc/'ns/net').stat().st_ino==Path('/proc/self/ns/net').stat().st_ino
-                and config_matches)
-        except (OSError,ValueError,IndexError):
-            return False
+        return (self.pidfd is not None and self.process.poll() is None
+                and _native_frontend_process_matches(self.process.pid,self.start,
+                    self.binary_identity,self.path))
 
     def _workers(self):
-        from drlink_frpc_supervisor import process_start
         if not self._master_current():
             raise ValueError('native frontend master no longer owned')
-        pid=self.process.pid
-        children=(Path('/proc')/str(pid)/'task'/str(pid)/'children').read_text().split()
-        workers=set()
-        for value in children:
-            child=int(value)
-            proc=Path('/proc')/value
-            try:
-                title=(proc/'cmdline').read_bytes().split(b'\0',1)[0]
-                info=(proc/'exe').stat()
-                start=process_start(child)
-                if ((info.st_dev,info.st_ino)==self.binary_identity
-                        and title.startswith(b'nginx: worker process') and start):
-                    workers.add((child,start))
-                else:
-                    raise ValueError('unrecognized native frontend child')
-            except FileNotFoundError:
-                continue
+        workers=_native_frontend_workers(self.process.pid,self.binary_identity)
         if not self._master_current():
             raise ValueError('native frontend master changed during worker observation')
         return workers

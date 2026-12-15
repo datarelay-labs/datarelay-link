@@ -1573,5 +1573,67 @@ spec:
         self.assertIn("ACME account material removed", out.getvalue())
 
 
+class TestNativeSystemdFrontendIdentity(unittest.TestCase):
+    def setUp(self):
+        self.owner=mcp_tls.NativeSystemdFrontendIdentity
+        self.fields={
+            'Id':self.owner.UNIT,'ActiveState':'active','SubState':'running',
+            'Type':'simple','MainPID':'123','InvocationID':'a'*32,
+            'ControlGroup':'/system.slice/'+self.owner.UNIT,
+        }
+
+    def unit_output(self,**overrides):
+        return '\n'.join(f'{key}={value}' for key,value in
+            {**self.fields,**overrides}.items())
+
+    def test_exact_unit_identity_and_reject_ambiguous_response(self):
+        self.assertEqual(self.owner._parse_unit(self.unit_output()),
+            (123,'a'*32,self.fields['ControlGroup']))
+        for overrides in ({'MainPID':'0'},{'MainPID':'0123'},{'InvocationID':'0'*32},
+                {'ActiveState':'inactive'},{'Type':'forking'},
+                {'ControlGroup':'/system.slice/nginx.service'},{'Id':'nginx.service'}):
+            with self.subTest(overrides=overrides),self.assertRaises(ValueError):
+                self.owner._parse_unit(self.unit_output(**overrides))
+        with self.assertRaises(ValueError):
+            self.owner._parse_unit(self.unit_output()+'\nMainPID=456')
+        with self.assertRaises(ValueError):
+            self.owner._parse_unit(self.unit_output()+'\nUnexpected=1')
+
+    def test_current_rejects_restart_between_observations(self):
+        owner=object.__new__(self.owner)
+        owner.pidfd=42
+        owner.pid=123
+        owner.start='234'
+        owner.binary_identity=(1,2)
+        owner.unit=self.owner._parse_unit(self.unit_output())
+        changed=(123,'b'*32,owner.unit[2])
+        with mock.patch.object(owner,'_pidfd_live',return_value=True), \
+                mock.patch.object(owner,'_unit',side_effect=[owner.unit,changed]), \
+                mock.patch.object(owner,'_cgroup_matches',return_value=True), \
+                mock.patch.object(owner,'_installed_files',return_value=owner.binary_identity), \
+                mock.patch.object(owner,'_root_master',return_value=True), \
+                mock.patch.object(mcp_tls,'_native_frontend_process_matches',return_value=True):
+            self.assertFalse(owner.current())
+
+    def test_current_requires_pidfd_cgroup_and_process(self):
+        owner=object.__new__(self.owner)
+        owner.pidfd=42
+        owner.pid=123
+        owner.start='234'
+        owner.binary_identity=(1,2)
+        owner.unit=self.owner._parse_unit(self.unit_output())
+        for live,group,process,expected in (
+                (True,True,True,True),(False,True,True,False),
+                (True,False,True,False),(True,True,False,False)):
+            with self.subTest(live=live,group=group,process=process), \
+                    mock.patch.object(owner,'_pidfd_live',return_value=live), \
+                    mock.patch.object(owner,'_unit',return_value=owner.unit), \
+                    mock.patch.object(owner,'_cgroup_matches',return_value=group), \
+                    mock.patch.object(owner,'_installed_files',return_value=owner.binary_identity), \
+                    mock.patch.object(owner,'_root_master',return_value=True), \
+                    mock.patch.object(mcp_tls,'_native_frontend_process_matches',return_value=process):
+                self.assertIs(owner.current(),expected)
+
+
 if __name__ == "__main__":
     unittest.main()
