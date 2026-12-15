@@ -965,6 +965,8 @@ def effective_remote_service_status(
     """
     if pub is None:
         return "DEGRADED", "Published Service is missing.", False
+    if "publication_mode" in pub.keys() and pub["publication_mode"] == "fqdn":
+        return "DEGRADED", "Shared web ingress not qualified.", False
     if not pub["enabled"]:
         return "DISABLED", "", False
     dest = str(meta["destination_name"] if meta else "") or ""
@@ -1051,6 +1053,28 @@ def effective_remote_service_status(
     return "DEGRADED", reason, False
 
 
+def _pending_web_registry_conflicts(plane: ControlPlane, registry: dict) -> list[dict]:
+    """A pending FQDN must never acquire an old registry port or alias."""
+    conflicts = []
+    for row in plane.conn.execute(
+        "SELECT client_id,name FROM published_services WHERE publication_mode='fqdn' AND released=0"
+    ):
+        client = (registry.get("clients") or {}).get(row["client_id"]) or {}
+        if not isinstance(client, dict):
+            continue
+        services = client.get("services") or {}
+        if not isinstance(services, dict):
+            continue
+        aliases = {row["name"].casefold(), remote_service_proxy_id(row["name"]).casefold()}
+        for sid, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            if str(sid).casefold() in aliases or str(svc.get("name") or "").casefold() in aliases:
+                conflicts.append({"client_id": row["client_id"], "name": row["name"],
+                                  "proxy_id": str(sid), "remote_port": svc.get("remote_port")})
+    return conflicts
+
+
 def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
     clients = registry.get("clients") if isinstance(registry.get("clients"), dict) else {}
     owners = registry_endpoint_owners(registry)
@@ -1062,6 +1086,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
     stale_reservations = []
     health_repairs = []
     preserved_endpoints = []
+    pending_web_conflicts = _pending_web_registry_conflicts(plane, registry)
 
     sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
     for cid, rec in clients.items():
@@ -1152,6 +1177,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
         or duplicate_projections
         or stale_reservations
         or health_repairs
+        or pending_web_conflicts
         or legacy_metadata.get("pending")
     )
     return {
@@ -1168,6 +1194,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
         "stale_reservations": stale_reservations,
         "health_repairs": health_repairs,
         "preserved_endpoints": preserved_endpoints,
+        "pending_web_conflicts": pending_web_conflicts,
         "legacy_client_metadata": legacy_metadata,
         "has_work": has_work,
         "endpoint_owners": {str(k): v for k, v in owners.items()},
@@ -1916,6 +1943,8 @@ def apply_upgrade_reconciliation(
     if not isinstance(registry, dict) or not isinstance(registry.get("clients"), dict):
         raise ControlPlaneError("upgrade reconcile: registry is missing a clients object")
     plan = preview_upgrade_reconciliation(plane, registry)
+    if plan["pending_web_conflicts"]:
+        raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
     policy_pending = legacy_policy_pending(plane, registry)
     legacy_lan_repairs = legacy_enrolled_lan_projection_repairs(plane, registry)
     if not plan["has_work"] and not policy_pending and not legacy_lan_repairs:
@@ -1923,6 +1952,8 @@ def apply_upgrade_reconciliation(
 
     def write():
         with plane.batch():
+            if _pending_web_registry_conflicts(plane, registry):
+                raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():

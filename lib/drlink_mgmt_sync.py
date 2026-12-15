@@ -1506,7 +1506,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "FROM published_services p "
                 "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
                 "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-                "WHERE p.client_id=? AND p.released=0 ORDER BY p.name",
+                "WHERE p.client_id=? AND p.released=0 AND p.publication_mode='port' ORDER BY p.name",
                 (machine_id,),
             )
         ]
@@ -1782,6 +1782,11 @@ def _validate_managed_publication(plane, client_id, name, operation, context, *,
 
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
+    if set(body) & {"application", "publication", "publication_mode", "hostname_intent",
+                    "hostnameIntent", "hostname", "public_scheme", "publicScheme", "tls_mode",
+                    "tlsMode", "origin_host", "originHost", "origin_tls_name", "originTlsName",
+                    "origin_trust", "originTrustRef", "origin_trust_ref"}:
+        raise MgmtSyncError("Explicit web publication fields not supported by the legacy Agent protocol")
     name = str(body.get("name") or "").strip()
     destination = str(body.get("destination") or "").strip()
     destination_client_id = str(body.get("destination_client_id") or "").strip() or None
@@ -1799,11 +1804,13 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     host_label = client["label"] or client["hostname"] or machine_id
 
     existing = plane.conn.execute(
-        "SELECT s.id, s.public_port, m.pool_class, m.status, m.destination_client_id FROM published_services s "
+        "SELECT s.id, s.public_port, s.publication_mode, m.pool_class, m.status, m.destination_client_id FROM published_services s "
         "LEFT JOIN remote_service_meta m ON m.service_id = s.id "
         "WHERE s.client_id = ? AND s.name = ? COLLATE NOCASE AND s.released = 0",
         (client["id"], name),
     ).fetchone()
+    if existing is not None and existing["publication_mode"] == "fqdn":
+        raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
     agent_supplied_client_id = destination_client_id
     prior_client_id = None
     if existing is not None:
@@ -1949,10 +1956,12 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
         existing = plane.conn.execute(
-            "SELECT s.id, s.public_port, s.public_hostname FROM published_services s "
+            "SELECT s.id, s.public_port, s.public_hostname, s.publication_mode FROM published_services s "
             "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
             (client["id"], name),
         ).fetchone()
+        if existing is not None and existing["publication_mode"] == "fqdn":
+            raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
         from frp_hostname import normalize_public_hostname_change
         hostname_input = (
             body.get("public_hostname") if "public_hostname" in body
@@ -2226,6 +2235,8 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
         # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        if pub["publication_mode"] == "fqdn":
+            raise MgmtSyncError("Pending FQDN publication requires explicit web lifecycle handling")
         _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
@@ -2476,6 +2487,13 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     (client["id"], name),
                 ).fetchone()
                 if pub is None:
+                    continue
+                if pub["publication_mode"] == "fqdn":
+                    projection = _canonical_status_projection(name, pub, None,
+                        "DEGRADED", "Shared web ingress not qualified.")
+                    projection.update(runtime_verified=False, publication_id=pub["id"],
+                                      publication_generation=int(pub["row_version"]))
+                    updated.append(projection)
                     continue
                 # New clients bind a health claim to a specific publication
                 # and row version. Older clients omit both fields; retain

@@ -445,6 +445,15 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
     published_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(published_services)")}
     if "public_hostname" not in published_cols:
         conn.execute("ALTER TABLE published_services ADD COLUMN public_hostname TEXT")
+    # A pending FQDN reservation is never an enabled legacy port publication.
+    # This database constraint also fences older reconciliation writers.
+    if "publication_mode" not in published_cols:
+        conn.execute("ALTER TABLE published_services ADD COLUMN publication_mode TEXT "
+                     "NOT NULL DEFAULT 'port' CHECK(publication_mode='port' OR "
+                     "(publication_mode='fqdn' AND public_port IS NULL AND enabled=0 "
+                     "AND public_hostname IS NOT NULL AND length(public_hostname)>0))")
+    if "publication_intent_json" not in published_cols:
+        conn.execute("ALTER TABLE published_services ADD COLUMN publication_intent_json TEXT")
     ensure_partial_unique_index(
         conn,
         "published_services_public_hostname_unique",
@@ -7462,6 +7471,9 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
 
     def write():
         _require_managed_host(plane, client_id)
+        if plane.conn.execute("SELECT 1 FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+                "AND publication_mode='fqdn' AND released=0", (client_id,name)).fetchone():
+            raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
         if plane.conn.execute(
             "SELECT 1 FROM managed_remote_service_requests "
             "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",

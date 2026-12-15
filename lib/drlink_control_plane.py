@@ -3104,6 +3104,176 @@ class ControlPlane:
         return self._mutate("unset client-group %s" % name, "delete client group", write)
 
     # --- published services / presets -------------------------------------
+    def reserve_pending_web_publication(
+        self, client_sel: str, name: str, *, destination: str, service: str,
+        enabled: bool, application: Optional[str] = None,
+        hostname: Optional[str] = None, public_scheme: Optional[str] = None,
+        tls_mode: Optional[str] = None,
+    ) -> dict:
+        """Reserve a new FQDN in the authoritative publication transaction.
+
+        Internal HSI staging boundary only: no socket, FRP reservation, active
+        route, or Agent wire exposure. Existing port migration is deliberately
+        rejected until reviewed runtime cutover and rollback are implemented.
+        """
+        from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+        from frp_server_config import load_config, publication_domain
+        from frp_hostname import normalize_public_hostname, normalize_stored_public_hostname
+        import drlink_mcp_tls
+        from urllib.parse import urlsplit
+
+        name = _validate_name(name, "Remote Service name")
+        if type(enabled) is not bool:
+            raise ControlPlaneError("Remote Service enabled must be boolean")
+        if any(value is not None and not isinstance(value, str)
+               for value in (application, hostname, public_scheme, tls_mode)):
+            raise ControlPlaneError("Web publication fields must be strings")
+        owner_id = self.require_client(client_sel)["id"]
+        receipt = {}
+
+        def canonical(value):
+            try:
+                return normalize_public_hostname(value)
+            except (TypeError, ValueError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+
+        def optional_control_hostname(value):
+            try:
+                return normalize_stored_public_hostname(value)
+            except ValueError:
+                # An IP literal or non-DNS legacy identity cannot collide with
+                # a canonical FQDN reservation.
+                return None
+
+        def write():
+            nonlocal receipt
+            owner = self.conn.execute("SELECT * FROM clients WHERE id=?", (owner_id,)).fetchone()
+            if owner is None or (owner["trust_status"] or "trusted") != "trusted" or str(owner["status"]).lower() in ("retired","removed","deleted"):
+                raise ControlPlaneError("Managed Host is not eligible for publication")
+            old = self.conn.execute(
+                "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE",
+                (owner_id, name)).fetchone()
+            if old is not None and (old["publication_mode"] != "fqdn" or old["released"]):
+                raise ControlPlaneError("Existing port publication requires reviewed migration; no changes applied")
+            if self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
+                    "AND name=? COLLATE NOCASE AND status='PENDING'", (owner_id,name)).fetchone():
+                raise ControlPlaneError("Pending managed request conflicts with FQDN reservation")
+            prior = json.loads(old["publication_intent_json"]) if old else {}
+            if old and not isinstance(prior, dict):
+                raise ControlPlaneError("Invalid stored web publication intent")
+            target = resolve_authoritative_remote_target(self, destination=destination,
+                owner_client_id=owner_id, service_name=service)
+            sobj = target["service_object"]
+            from drlink_v24 import _managed_remote_service_duplicate, _pending_remote_service_duplicate
+            duplicate = (_managed_remote_service_duplicate(self, owner_id, name, destination, service,
+                            target.get("destination_client_id") or "")
+                         or _pending_remote_service_duplicate(self, owner_id, name, destination, service,
+                            target.get("destination_client_id") or ""))
+            if duplicate:
+                raise ControlPlaneError("Destination and Service binding already uses Remote Service %s" % duplicate)
+            app = application if application is not None else prior.get("application", sobj["application"])
+            if sobj["type"] != "tcp" or app not in ("http", "https"):
+                raise ControlPlaneError("FQDN publication requires explicit HTTP/HTTPS ordinary TCP intent")
+            scheme = public_scheme if public_scheme is not None else prior.get("public_scheme", app)
+            tls = tls_mode if tls_mode is not None else prior.get("tls_mode") if public_scheme is None and old else ("server" if scheme == "https" else None)
+            if scheme not in ("http","https") or (scheme == "http" and tls is not None) or (
+                    scheme == "https" and tls not in ("server","passthrough")) or (
+                    tls == "passthrough" and app != "https"):
+                raise ControlPlaneError("Invalid public scheme/TLS mode for origin application")
+            # A plaintext frontend over a TLS origin is not implicitly selected.
+            if (app == "https" and scheme == "http" and public_scheme != "http"
+                    and not (prior.get("application") == "https" and prior.get("public_scheme") == "http")):
+                raise ControlPlaneError("HTTPS origin requires explicit HTTP public scheme")
+            if hostname == "none":
+                raise ControlPlaneError("FQDN publication requires a hostname")
+            cfg_path = Path(self.root or "/") / "etc/drlink/config.json"
+            try:
+                cfg = load_config(cfg_path)
+                domain = publication_domain(cfg)
+                reserved = set()
+                for value in (cfg.get("public_ip"), cfg.get("public_host"), cfg.get("public_hostname"),
+                              cfg.get("bootstrap_hostname"), drlink_mcp_tls.load_state(self).get("hostname")):
+                    if value:
+                        reserved.add(optional_control_hostname(value))
+                for field in ("allocator_public_url","bootstrap_public_url"):
+                    value = cfg.get(field)
+                    if value:
+                        host = urlsplit(value).hostname
+                        if host:
+                            reserved.add(optional_control_hostname(host))
+            except Exception as exc:
+                raise ControlPlaneError("Cannot validate Server publication domain/control identities") from exc
+            def unavailable(candidate):
+                return candidate in reserved or self.conn.execute(
+                    "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE "
+                    "AND released=0 AND id<>? LIMIT 1",
+                    (candidate, old["id"] if old else "")).fetchone() is not None
+
+            if old and (hostname is None or (hostname == "auto" and prior.get("hostname_intent") == "auto")):
+                assigned, host_intent = old["public_hostname"], prior["hostname_intent"]
+                if unavailable(assigned):
+                    raise ControlPlaneError("Existing FQDN now conflicts with Server control identity")
+            elif hostname is None or hostname == "auto":
+                if not domain:
+                    raise ControlPlaneError("Set Server publication-domain before automatic FQDN allocation")
+                label = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or "service"
+                # DNS label and full-name limits both apply. Keep the first
+                # candidate human-readable; a stable owner/name digest resolves
+                # collisions without moving a previous reservation.
+                room = min(63, 252-len(domain))
+                if room < 16:
+                    raise ControlPlaneError("Publication domain leaves insufficient room for a DNS label")
+                assigned = None
+                for attempt in range(17):
+                    suffix = "" if attempt == 0 else "-" + hashlib.sha256(
+                        ("%s:%s:%d" % (owner_id,name.casefold(),attempt)).encode()).hexdigest()[:12]
+                    candidate = canonical(label[:room-len(suffix)].rstrip("-") + suffix + "." + domain)
+                    if not unavailable(candidate):
+                        assigned = candidate
+                        break
+                if not assigned:
+                    raise ControlPlaneError("Unable to reserve a unique automatic FQDN")
+                host_intent = "auto"
+            else:
+                assigned = canonical(hostname)
+                if not assigned or unavailable(assigned):
+                    raise ControlPlaneError("Public hostname is reserved or already assigned")
+                host_intent = "explicit"
+            intent = {"application":app,"public_scheme":scheme,"tls_mode":tls,
+                      "hostname_intent":host_intent,"desired_enabled":enabled}
+            raw = json.dumps(intent, sort_keys=True, separators=(",",":"))
+            sid = old["id"] if old else _new_id("svc")
+            receipt = {"id":sid,"name":old["name"] if old else name,"public_hostname":assigned,
+                       "public_port":None,"publication_mode":"fqdn","state":"PENDING_INGRESS",**intent}
+            meta = self.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?", (sid,)).fetchone()
+            if old and meta and old["publication_intent_json"] == raw and old["public_hostname"] == assigned and (
+                old["target_host"],old["target_port"],old["target_mode"],meta["service_object_id"],
+                meta["destination_name"],meta["destination_client_id"]) == (
+                target["target_host"],target["target_port"],target["target_mode"],sobj["id"],
+                destination,target.get("destination_client_id")):
+                raise NoOpMutation("Pending web publication unchanged")
+            now = utc_now_iso()
+            if old:
+                self.conn.execute("UPDATE published_services SET target_host=?,target_port=?,target_mode=?,"
+                    "public_hostname=?,publication_intent_json=?,row_version=row_version+1,updated_at=? WHERE id=?",
+                    (target["target_host"],target["target_port"],target["target_mode"],assigned,raw,now,sid))
+            else:
+                self.conn.execute("INSERT INTO published_services(id,client_id,name,service_type,target_mode,"
+                    "target_host,target_port,public_hostname,enabled,released,publication_mode,publication_intent_json,"
+                    "created_at,updated_at) VALUES(?,?,?,'tcp',?,?,?,?,0,0,'fqdn',?,?,?)",
+                    (sid,owner_id,name,target["target_mode"],target["target_host"],target["target_port"],assigned,raw,now,now))
+            self.conn.execute("INSERT OR REPLACE INTO remote_service_meta(service_id,status,pool_class,service_object_id,"
+                "destination_name,destination_client_id,pending_allocation,delete_pending,reason,runtime_verified) "
+                "VALUES(?,'DEGRADED','normal',?,?,?,1,0,'Shared web ingress not qualified.',0)",
+                (sid,sobj["id"],destination,target.get("destination_client_id")))
+            return {"entity":{"type":"published-service","id":sid,"name":name},"operation":"reserve-fqdn",
+                    "after":"Pending FQDN %s; no public port or active route" % assigned}
+        try:
+            self._mutate("reserve pending web publication %s" % name, "reserve pending web publication", write)
+        except NoOpMutation:
+            return receipt
+        return receipt
+
     def set_published_service(
         self,
         client_sel: str,
@@ -3130,6 +3300,10 @@ class ControlPlane:
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
             ).fetchone()
+            if self.conn.execute(
+                    "SELECT 1 FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+                    "AND publication_mode='fqdn'", (client["id"], name)).fetchone():
+                raise ControlPlaneError("Pending FQDN publication cannot use the legacy port setter")
             now = utc_now_iso()
             stype = (service_type or (existing["service_type"] if existing else "tcp")).lower()
             if stype not in ("ssh", "http", "https", "tcp"):
@@ -3290,6 +3464,8 @@ class ControlPlane:
             ).fetchone()
             if existing is None:
                 raise ControlPlaneError("Published Service not found: %s" % name)
+            if existing["publication_mode"] == "fqdn":
+                raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
             refresh_sni = bool(existing["public_hostname"])
             if release:
                 if existing["public_port"]:
@@ -3354,7 +3530,18 @@ class ControlPlane:
             lines.append("Via              : %s" % endpoint_name)
         lines.append("Public Port      : %s" % (svc["public_port"] or "-"))
         lines.append("Public Hostname  : %s" % (svc["public_hostname"] or "-"))
-        lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
+        if "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn":
+            intent = json.loads(svc["publication_intent_json"])
+            lines.extend([
+                "Publication      : FQDN (pending ingress)",
+                "Application      : %s" % intent["application"],
+                "Public Scheme    : %s" % intent["public_scheme"],
+                "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
+                "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
+                "Status           : PENDING_INGRESS (not exposed)",
+            ])
+        else:
+            lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
         return "\n".join(lines) + "\n"
 
     def set_service_preset(self, name: str, **fields) -> dict:
