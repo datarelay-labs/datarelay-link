@@ -970,6 +970,127 @@ def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
     return result
 
 
+
+def _origin_trust_reference(value):
+    if not isinstance(value,str) or value == "none" or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}",value):
+        raise McpTlsError("Origin trust reference must be a lowercase Server-owned name",
+                          failure_class="INVALID_TRUST_REF")
+    return value
+
+
+def _validated_origin_trust(raw):
+    """Canonical CA-only PEM bundle, separate from public TLS key material."""
+    x509, hashes, serialization, *_ = _load_cryptography()
+    certificates = {}
+    now = datetime.now(timezone.utc)
+    for pem in _strict_remote_service_chain(raw):
+        cert = x509.load_pem_x509_certificate(pem)
+        try:
+            if not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+                raise ValueError("not a CA")
+            try:
+                if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+                    raise ValueError("not permitted to sign certificates")
+            except x509.ExtensionNotFound:
+                pass
+        except (ValueError,x509.ExtensionNotFound) as exc:
+            raise McpTlsError("Origin trust accepts CA certificates only",
+                              failure_class="INVALID_TRUST_CA") from exc
+        start = getattr(cert,"not_valid_before_utc",None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
+        end = getattr(cert,"not_valid_after_utc",None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
+        if not start <= now < end:
+            raise McpTlsError("Origin trust CA is outside its validity period",
+                              failure_class="CERT_EXPIRED")
+        certificates[cert.fingerprint(hashes.SHA256()).hex()] = cert.public_bytes(serialization.Encoding.PEM)
+    canonical = b"".join(certificates[k] for k in sorted(certificates))
+    return canonical, {"sha256":hashlib.sha256(canonical).hexdigest(),
+                       "ca_fingerprints":sorted(certificates),"ca_count":len(certificates)}
+
+
+def _origin_trust_store(root):
+    return _remote_service_store(root) / "origin-trust"
+
+
+def _read_origin_trust_file(root, reference):
+    reference = _origin_trust_reference(reference)
+    store = _origin_trust_store(root)
+    try:
+        _check_remote_service_store(store.parent)
+        _check_remote_service_store(store)
+        path = store / (reference+".pem")
+        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode)&0o077 or info.st_nlink!=1 or info.st_size>1024*1024):
+                raise McpTlsError("Unsafe Server-owned origin trust record",failure_class="INVALID_TRUST_CA")
+            raw = stream.read(1024*1024+1)
+    except OSError as exc:
+        raise McpTlsError("Server-owned origin trust reference is unavailable",
+                          failure_class="TRUST_REF_UNAVAILABLE") from exc
+    return raw
+
+
+def _read_reviewed_origin_trust(root, reference, *, expected_sha256=None):
+    """Read and verify the Server-owned trust scope; no caller-supplied path."""
+    raw = _read_origin_trust_file(root,reference)
+    canonical, view = _validated_origin_trust(raw)
+    if canonical!=raw or (expected_sha256 is not None and expected_sha256!=view["sha256"]):
+        raise McpTlsError("Reviewed origin trust material changed or is not canonical",
+                          failure_class="TRUST_REF_CONFLICT")
+    return canonical, {"reference":reference,"state":"STAGED","activation":"NOT_ACTIVE",**view}
+
+
+def remote_service_origin_trust_status(root=None):
+    store = _origin_trust_store(root)
+    if not store.exists() and not store.is_symlink():
+        return []
+    _check_remote_service_store(store.parent)
+    _check_remote_service_store(store)
+    output=[]
+    for path in sorted(store.glob("*.pem")):
+        try:
+            _, view = _read_reviewed_origin_trust(root,path.stem)
+        except (McpTlsError,OSError,ValueError):
+            view={"reference":path.stem,"state":"INVALID","activation":"NOT_ACTIVE"}
+        output.append(view)
+    return output
+
+
+def stage_remote_service_origin_trust(root, *, reference, ca_path):
+    """Atomically stage a CA-only trust reference; never alter live TLS trust."""
+    reference = _origin_trust_reference(reference)
+    canonical, view = _validated_origin_trust(_read_remote_service_material(ca_path))
+    store = _origin_trust_store(root)
+    from frp_control_locks import lifecycle_lock_path, fsync_dir
+    try:
+        with ExclusiveFileLock(lifecycle_lock_path(_root(root)),timeout=30):
+            store.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            _check_remote_service_store(store.parent)
+            store.mkdir(mode=0o700,exist_ok=True)
+            _check_remote_service_store(store)
+            fsync_dir(store.parent)
+            path = store/(reference+".pem")
+            if path.exists() or path.is_symlink():
+                # A valid replacement must also repair an expired or invalid
+                # previous CA bundle. Still refuse unsafe files/symlinks.
+                prior = _read_origin_trust_file(root,reference)
+                if prior==canonical:
+                    return {"reference":reference,"state":"STAGED","activation":"NOT_ACTIVE",**view}
+            fd,tmp = tempfile.mkstemp(prefix=".trust-",dir=store)
+            try:
+                with os.fdopen(fd,"wb") as stream:
+                    stream.write(canonical)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                durable_replace(tmp,path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+    except (OSError,LockTimeout) as exc:
+        raise McpTlsError("Unable to stage Server origin trust",failure_class="STAGING_FAILED") from exc
+    return {"reference":reference,"state":"STAGED","activation":"NOT_ACTIVE",**view}
+
+
 def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
     """Validate and atomically replace one *staged* SAN scope, never activate it.
 

@@ -314,6 +314,50 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_origin_trust_stage_is_ca_only_named_and_nonactive(self):
+        from drlink_control_cli import dispatch
+        from drlink_control_plane import ControlPlane
+        import frp_ctl_grammar as grammar
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            ca_path=root/"origin-ca.pem"
+            ca_path.write_bytes(pem(self.ca))
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    cmd=["system","certificate","remote-service","import-origin-trust","private-origin",str(ca_path)]
+                    self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+                    self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                    output=io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(dispatch(cmd,plane=plane),0)
+                    first=tls.remote_service_origin_trust_status(root)[0]
+                    self.assertEqual(first["reference"],"private-origin")
+                    self.assertEqual(first["state"],"STAGED")
+                    self.assertEqual(first["activation"],"NOT_ACTIVE")
+                    self.assertEqual(first["ca_count"],1)
+                    self.assertNotIn("BEGIN CERTIFICATE",output.getvalue())
+                    _,view=tls._read_reviewed_origin_trust(root,"private-origin",expected_sha256=first["sha256"])
+                    self.assertEqual(first,view)
+                    self.assertEqual(tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path),first)
+                    for ref in ("../outside","none","/absolute"):
+                        with self.subTest(ref=ref),self.assertRaises(tls.McpTlsError):
+                            tls.stage_remote_service_origin_trust(root,reference=ref,ca_path=ca_path)
+                    ca_path.write_bytes(self.material(("portal.example.com",))[0])
+                    with self.assertRaisesRegex(tls.McpTlsError,"CA certificates only"):
+                        tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path)
+                    self.assertEqual(tls.remote_service_origin_trust_status(root),[first])
+                    ca_path.write_bytes(pem(self.other_ca))
+                    replaced=tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path)
+                    self.assertNotEqual(replaced["sha256"],first["sha256"])
+                    with self.assertRaisesRegex(tls.McpTlsError,"changed"):
+                        tls._read_reviewed_origin_trust(root,"private-origin",expected_sha256=first["sha256"])
+                    self.assertFalse(tls.active_dir(root).exists())
+                finally:
+                    plane.close()
+
     def test_public_dispatch_and_read_only_status(self):
         from drlink_control_cli import dispatch, _public_command_is_read_only
         from drlink_control_plane import ControlPlane

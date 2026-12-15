@@ -1765,6 +1765,7 @@ def domain_help(topic, role):
                     "  system certificate remote-service status",
                     "  system certificate remote-service preflight",
                     "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
+                    "  system certificate remote-service import-origin-trust <NAME> <CA>",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
                     "  set server publication-domain <FQDN>",
@@ -2552,6 +2553,7 @@ NAVIGATION_TREE = {
         ("remote_certificate_status", "Remote Service Certificate Status", "Show staged web certificates, not active listeners.", "command", "system certificate remote-service status"),
         ("remote_certificate_preflight", "Remote Service Certificate Preflight", "Check staged certificate coverage and unresolved ingress prerequisites.", "command", "system certificate remote-service preflight"),
         ("remote_certificate_import", "Stage Remote Service Certificate", "Validate and store a matching web certificate/key without activating ingress.", "workflow", "import_remote_service_certificate"),
+        ("remote_origin_trust_import", "Stage Remote Service Origin Trust", "Store a named CA-only bundle without activating ingress.", "workflow", "import_remote_service_origin_trust"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (

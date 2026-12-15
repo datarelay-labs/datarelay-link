@@ -1412,6 +1412,13 @@ frpctl_nav_workflow() {
     import_remote_service_certificate)
       frpctl_nav_import_certificate remote-service
       ;;
+    import_remote_service_origin_trust)
+      id="$(frpctl_nav_prompt_id "Origin trust reference (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      value="$(frpctl_nav_prompt_id "CA PEM bundle path (0 cancels): " true)" || return 1
+      [[ -n "$value" ]] || return 0
+      frpctl_dispatch system certificate remote-service import-origin-trust "$id" "$value"
+      ;;
     create_group)
       id="$(frpctl_nav_prompt_id "Group name: ")" || return 1
       frpctl_dispatch set managed-host-group "$id" || true

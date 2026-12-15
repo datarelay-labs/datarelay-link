@@ -2220,7 +2220,8 @@
       "system certificate preflight",
       "system certificate remote-service status",
       "system certificate remote-service preflight",
-      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
+      "system certificate remote-service import <CERT> <KEY> [CHAIN]",
+      "system certificate remote-service import-origin-trust <NAME> <CA>"
     ],
     "args": [
       {
@@ -2453,6 +2454,27 @@
         "complete": "path",
         "required": false
       }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": ["system", "certificate", "remote-service", "import-origin-trust"],
+    "roles": "server",
+    "category": "System",
+    "summary": "Stage a named Remote Service origin trust bundle",
+    "detail": "Validate and atomically stage a CA-only PEM trust reference without activating ingress or changing MCP trust.",
+    "examples": ["system certificate remote-service import-origin-trust <NAME> <CA>"],
+    "args": [
+      {"name": "<NAME>", "complete": null, "required": true},
+      {"name": "<CA>", "complete": "path", "required": true}
     ],
     "tail": null,
     "internal": null,

@@ -1546,12 +1546,20 @@ def _remote_service_certificate(plane: ControlPlane, rest):
     try:
         if rest == ["status"]:
             sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
-                mcp_tls.remote_service_certificate_status(plane.root)}, indent=2) + "\n")
+                mcp_tls.remote_service_certificate_status(plane.root),
+                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
             return 0
         if rest == ["preflight"]:
             report = mcp_tls.remote_service_certificate_preflight(plane.root, plane=plane)
             sys.stdout.write(json.dumps(report, indent=2) + "\n")
             return 1
+        if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
+            view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
+            mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
+                           extra={"sha256":view["sha256"]},purpose="remote-service")
+            sys.stdout.write("Origin trust staged; NOT ACTIVE. No frontend or MCP change.\n")
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
         if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
             view = mcp_tls.stage_remote_service_certificate(
                 plane.root, cert_path=rest[1], key_path=rest[2],
@@ -1563,7 +1571,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
-        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN]")
+        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN] | import-origin-trust <NAME> <CA>")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
 
@@ -1581,6 +1589,7 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate remote-service status\n"
             "  system certificate remote-service preflight\n"
             "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
+            "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
         )
     op = rest[0]
     root = plane.root
