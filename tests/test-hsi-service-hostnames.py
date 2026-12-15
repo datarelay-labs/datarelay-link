@@ -475,6 +475,102 @@ class HsiServiceHostnames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unresolved"):
             frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=bindings,**args)
 
+    def test_authenticated_owner_relay_scope_and_one_shot_native_control(self):
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        root=Path(self.tmp)
+        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+            "public_ip":"control.example.com","publication_domain":"web.example.com"}))
+        v24.set_service_object(self.plane,"relay-http",type="tcp",port=19080,application="http",oneshot=True)
+        v24.set_service_object(self.plane,"relay-alt",type="tcp",port=19081,application="http",oneshot=True)
+        first=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="relay-http",enabled=True)
+        second=self.plane.reserve_pending_web_publication(OWNER_A,"alternate",
+            destination="this-host",service="relay-alt",enabled=True)
+        foreign=self.plane.reserve_pending_web_publication(OWNER_B,"portal",
+            destination="this-host",service="relay-http",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        registry={"clients":{OWNER_A:dict(identity)}}
+        allocator.load_registry.return_value=registry
+        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        by_id={r["id"]:r for r in plan["routes"]}
+        def binding(receipt,port):
+            r=by_id[receipt["id"]]
+            return dict(owner_id=r["owner_id"],generation=r["generation"],
+                proxy_name=r["proxy_name"],selector_digest=r["selector_digest"],address="127.0.0.1",port=port)
+        bindings={first["id"]:binding(first,16001),second["id"]:binding(second,16002)}
+        args=dict(relay_bindings=bindings,control_port=17001,callback_port=17101)
+        revision=self.plane.current_revision()
+        scope=frp_frontend.review_authenticated_web_relay_scope(self.plane,auth,plan,**args)
+        self.assertEqual(len(scope["routes"]),2)
+        self.assertNotIn(foreign["id"],json.dumps(scope))
+        self.assertNotIn(identity["mgmt_mac_key"],json.dumps(scope))
+        frp_frontend.assert_web_relay_scope_current(self.plane,auth,plan,scope)
+        for bad in ({**bindings,foreign["id"]:binding(foreign,16003)},
+                    {first["id"]:binding(first,17001),second["id"]:binding(second,16002)}):
+            with self.assertRaises(ValueError):
+                frp_frontend.review_authenticated_web_relay_scope(self.plane,auth,plan,**dict(args,relay_bindings=bad))
+        material={k:"/private/server/"+k for k in ("token","certificate","private_key","peer_ca")}
+        agent={k:"C:/private/agent/"+k for k in material}
+        server,client=frp_frontend.render_web_relay_session_configs(scope,
+            control_host="control.example.com",control_public_port=443,control_tls_name="control.example.com",
+            server_material=material,agent_material=agent,callback_path="/fixture-private-callback")
+        self.assertIn('proxyBindAddr = "127.0.0.1"',server)
+        self.assertIn('maxPortsPerClient = 2',server)
+        self.assertIn('transport.tls.trustedCaFile',server)
+        self.assertIn('clientID = "'+OWNER_A+'"',client)
+        self.assertNotIn(foreign["id"],client)
+        fence=frp_frontend.WebRelaySessionFence(scope)
+        proxy=by_id[first["id"]]["proxy_name"]
+        callback={"user":{"user":"","run_id":"run-1"},"proxy_name":proxy,
+                  "proxy_type":"tcp","remote_port":16001}
+        with self.assertRaises(ValueError):
+            fence.callback_binding("NewProxy",callback)
+        fence.review_login({"client_id":OWNER_A})
+        with self.assertRaises(ValueError):
+            fence.review_login({"client_id":OWNER_A,"run_id":"run-1"})
+        fence.bind_native_control([{"online":True,"user":"","clientID":OWNER_A,"runID":"run-1"}])
+        self.assertEqual(fence.callback_binding("NewProxy",callback)["publication_id"],first["id"])
+        for op,bad in (("NewProxy",dict(callback,remote_port=16002)),
+                       ("NewProxy",dict(callback,group="other")),
+                       ("NewUserConn",dict(callback,remote_addr="192.0.2.1")),
+                       ("NewWorkConn",dict(callback,run_id="run-2")),
+                       ("Ping",dict(callback,user={"user":"","run_id":"run-2"})),
+                       ("NewProxy",dict(callback,proxy_name=by_id[foreign["id"]]["proxy_name"]))):
+            with self.subTest(op=op,bad=bad),self.assertRaises(ValueError):
+                fence.callback_binding(op,bad)
+        accepted_binding=fence.callback_binding("NewUserConn",dict(callback,remote_addr="192.0.2.1:443"))
+        self.assertEqual(accepted_binding["owner_id"],OWNER_A)
+        import drlink_runtime_policy as policy
+        verdict=policy.authorize_remote(self.plane,proxy_name=proxy,source_ip="192.0.2.1:443",
+            expected_relay_binding=accepted_binding)
+        self.assertEqual(verdict["decision"],policy.DECISION_DENY)
+        # Binding verification is only an additional restriction; pending rows
+        # must stay denied even with a valid native owner scope.
+        self.assertFalse(policy.build_proxy_map(self.plane)[proxy]["enabled"])
+        with self.assertRaises(ValueError):
+            fence.bind_native_control([{"online":True,"user":"","clientID":OWNER_A,"runID":"run-2"}])
+        with self.assertRaises(ValueError):
+            fence.callback_binding("NewProxy",callback)
+        registry["clients"][OWNER_A]["mgmt_mac_key"]="b"*64
+        with self.assertRaisesRegex(ValueError,"enrollment changed"):
+            frp_frontend.assert_web_relay_scope_current(self.plane,auth,plan,scope)
+        registry["clients"][OWNER_A]=dict(identity)
+        registry["clients"][OWNER_B]=dict(identity)
+        with self.assertRaisesRegex(ValueError,"shared across owners"):
+            frp_frontend.review_authenticated_web_relay_scope(self.plane,auth,plan,**args)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+
     def test_web_relay_fixture_keeps_control_and_tcp_ports_internal(self):
         import hashlib
         root=Path(self.tmp)

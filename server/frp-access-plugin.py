@@ -384,7 +384,17 @@ class PolicyCache:
             return None
 
 
-def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=None):
+def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=None,
+                 relay_session_fence=None, relay_transport_check=None,
+                 relay_authority_check=None, relay_native_inventory=None):
+    # The ordinary installed handler never receives these internal callbacks.
+    # An isolated session supervisor must provide all three trusted adapters.
+    # Neither loopback nor a caller's headers are transport authentication.
+    session_lane = relay_session_fence is not None
+    adapters = (relay_transport_check, relay_authority_check, relay_native_inventory)
+    if (session_lane and (relay_fixture_binding is not None or not all(callable(a) for a in adapters))
+            or not session_lane and any(a is not None for a in adapters)):
+        raise ValueError("incomplete private relay session callback boundary")
     # An isolated native fixture can further restrict the existing handler
     # to one reviewed publication/proxy. This is not a production CLI option,
     # identity credential, activation receipt or alternate policy engine.
@@ -409,7 +419,11 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
 
         def log_message(self, fmt, *args):
             # Keep journal noise low; authorization events go to access-conn.jsonl.
-            sys.stderr.write("[drlink-access] %s - %s\n" % (self.address_string(), fmt % args))
+            if session_lane:
+                # Private callback paths and auth payloads must not enter logs.
+                sys.stderr.write("[drlink-access] private relay callback\n")
+            else:
+                sys.stderr.write("[drlink-access] %s - %s\n" % (self.address_string(), fmt % args))
 
         def _read_json(self):
             lengths = self.headers.get_all("Content-Length") or []
@@ -472,6 +486,9 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
 
         def do_GET(self):
             def _handle():
+                if session_lane:
+                    self._send_json(404, {"ok":False,"error":"not found"})
+                    return
                 parsed = urlparse(self.path)
                 if parsed.path in ("/healthz", "/health"):
                     plane, load_error, _cfg = cache.open_isolated()
@@ -507,6 +524,20 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
         def do_POST(self):
             def _handle():
                 parsed = urlparse(self.path)
+                if session_lane:
+                    try:
+                        if relay_transport_check(self.request) is not True:
+                            raise ValueError("private relay transport identity unavailable")
+                    except Exception:
+                        self._send_json(403, {"reject":True,"reject_reason":"relay session unavailable","unchange":True})
+                        return
+                    try:
+                        if relay_authority_check() is not True:
+                            raise ValueError("private relay authority no longer current")
+                    except Exception:
+                        relay_session_fence.retire()
+                        self._send_json(403, {"reject":True,"reject_reason":"relay session unavailable","unchange":True})
+                        return
                 if parsed.path.rstrip("/") != plugin_path.rstrip("/"):
                     self._send_json(404, {"reject": True, "reject_reason": "not found"})
                     return
@@ -519,6 +550,32 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                         {"reject": True, "reject_reason": "malformed request", "unchange": True},
                     )
                     return
+                request_scope = scope
+                if session_lane:
+                    try:
+                        content=req.get("content")
+                        if req.get("op")!=op or not isinstance(content,dict):
+                            raise ValueError("relay callback operation mismatch")
+                        if op=="Login":
+                            # Pre-auth, one-shot reservation only; no RunID adoption.
+                            relay_session_fence.review_login(content)
+                            self._send_json(200, {"reject":False,"unchange":True})
+                            return
+                        # Inventory comes from the exact private native process,
+                        # never from the callback body. Loss retires this lane.
+                        try:
+                            inventory=relay_native_inventory()
+                        except Exception:
+                            relay_session_fence.retire()
+                            raise
+                        relay_session_fence.bind_native_control(inventory)
+                        request_scope=relay_session_fence.callback_binding(op,content)
+                        if op!="NewUserConn":
+                            self._send_json(200, {"reject":False,"unchange":True})
+                            return
+                    except Exception:
+                        self._send_json(200, {"reject":True,"reject_reason":"relay session binding mismatch","unchange":True})
+                        return
                 if scope is not None:
                     # NewProxy is registered only on the isolated FRPS lane.
                     # Reject unsupported operations, cross-route names, group
@@ -587,7 +644,9 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                         validated = getattr(plane, "_access_validated_revision", None)
                         if validated is not None:
                             extra["validated_revision"] = validated
-                        if scope is not None:
+                        if session_lane:
+                            extra["expected_relay_binding"] = request_scope
+                        elif scope is not None:
                             extra["expected_fixture_binding"] = scope
                         verdict = RP.authorize_remote(
                             plane,

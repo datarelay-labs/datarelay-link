@@ -533,6 +533,299 @@ http {
 
 
 
+
+def _relay_management_identity(client):
+    """Private enrollment binding, never a credential or public receipt."""
+    import frp_mgmt_auth as mgmt
+    if not isinstance(client,dict) or client.get('mgmt_status')!='enrolled':
+        raise ValueError('relay requires explicitly enrolled management identity')
+    if client.get('mgmt_alg')!=mgmt.MGMT_ALG:
+        raise ValueError('relay management identity algorithm mismatch')
+    try:
+        fingerprint=mgmt.pubkey_fingerprint(client.get('mgmt_pubkey') or '')
+    except (ValueError,TypeError,RuntimeError,OSError) as exc:
+        raise ValueError('invalid relay management public key') from exc
+    mac=client.get('mgmt_mac_key')
+    if (fingerprint!=client.get('mgmt_fingerprint') or not isinstance(mac,str)
+            or not re.fullmatch(r'[0-9a-f]{64}',mac)):
+        raise ValueError('invalid relay management identity')
+    return _web_ingress_digest({'fingerprint':fingerprint,
+        'enrolled_at':client.get('mgmt_enrolled_at'),
+        'response_key_digest':hashlib.sha256(mac.encode('ascii')).hexdigest()})
+
+
+def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
+                                         control_port, callback_port):
+    """Review one private stock-FRP lane per authenticated owner/session.
+
+    Internal management lifecycle caller must consume the signed nonce before
+    any effect and establish session-exclusive TLS/token material. This function
+    performs no allocation, credential issuance or activation.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_server_config as server_config
+    from frp_infrastructure_ports import infrastructure_ports, service_port_range, tcp_relay_port_range
+    if not isinstance(auth,mgmt.MgmtAuthContext) or auth.allocator is None:
+        raise ValueError('relay scope requires authenticated enrolled owner context')
+    if plane.conn.in_transaction:
+        raise ValueError('relay scope requires registry lock before SQLite snapshot')
+    owner_id=auth.machine_id
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        clients=state.get('clients')
+        if not isinstance(clients,dict):
+            raise ValueError('relay management identity inventory unavailable')
+        client=clients.get(owner_id)
+        identity=_relay_management_identity(client)
+        if identity!=_relay_management_identity(auth.client):
+            raise ValueError('relay owner enrollment changed after authentication')
+        if any(mid!=owner_id and isinstance(other,dict)
+               and other.get('mgmt_status')=='enrolled'
+               and other.get('mgmt_fingerprint')==client['mgmt_fingerprint']
+               for mid,other in clients.items()):
+            raise ValueError('relay management identity is shared across owners')
+        plane.conn.execute('BEGIN')
+        try:
+            mgmt._require_managed_host(plane,owner_id)
+            assert_pending_web_ingress_plan_current(plane,plan)
+            cfg=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+            forbidden=infrastructure_ports(cfg) | {80,443}
+            for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
+                forbidden.update(range(lo,hi+1))
+            forbidden.update(int(row[0]) for row in plane.conn.execute(
+                "SELECT public_port FROM port_reservations WHERE released=0 AND public_port IS NOT NULL"))
+            forbidden.update(_external_reserved_ports(cfg))
+            external=load_external_vhosts(Path(plane.root or '/'))
+            forbidden.update(entry['backend_port'] for entry in external)
+            ports=(control_port,callback_port)
+            if (any(type(x) is not int or not 1024<x<=65535 or x in forbidden for x in ports)
+                    or control_port==callback_port):
+                raise ValueError('relay control/callback port is reserved or duplicated')
+            forbidden.update(ports)
+            selected=[r for r in plan['routes'] if r['owner_id']==owner_id
+                      and r['state']!='DESIRED_DISABLED']
+            if not selected:
+                raise ValueError('owner has no reviewed enabled web publication')
+            owner_plan={**plan,'routes':selected}
+            owner_plan['digest']=_web_ingress_digest({k:v for k,v in owner_plan.items() if k!='digest'})
+            selected=validate_web_ingress_relay_bindings(owner_plan,relay_bindings,reserved_ports=forbidden)
+            routes={}
+            for route in selected:
+                proxy=route['proxy_name']
+                if proxy in routes or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',proxy):
+                    raise ValueError('invalid or duplicate canonical relay proxy name')
+                target=route['selector']['destination']
+                routes[proxy]={'publication_id':route['id'],'owner_id':owner_id,
+                    'generation':route['generation'],'server_epoch':plan['server_epoch'],
+                    'proxy_name':proxy,'selector_digest':route['selector_digest'],
+                    'relay_port':relay_bindings[route['id']]['port'],
+                    'target_mode':target['target_mode'],'target_host':target['target_host'],
+                    'target_port':route['selector']['service']['port']}
+            scope={'schema_version':1,'state':'NOT_ACTIVE','owner_id':owner_id,
+                   'enrollment_binding':identity,'server_epoch':plan['server_epoch'],
+                   'plan_digest':plan['digest'],'control_port':control_port,
+                   'callback_port':callback_port,'routes':routes}
+            scope['digest']=_web_ingress_digest(scope)
+            return scope
+        finally:
+            plane.conn.execute('ROLLBACK')
+
+
+def assert_web_relay_scope_current(plane,auth,plan,scope):
+    """Rebuild private scope from current authority before provisioning."""
+    _validate_web_relay_scope(scope)
+    bindings={r['publication_id']:{'owner_id':r['owner_id'],
+        'generation':r['generation'],'proxy_name':r['proxy_name'],
+        'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
+        for r in scope['routes'].values()}
+    current=review_authenticated_web_relay_scope(plane,auth,plan,relay_bindings=bindings,
+        control_port=scope['control_port'],callback_port=scope['callback_port'])
+    if current!=scope:
+        raise ValueError('relay owner scope changed after review')
+
+
+def _validate_web_relay_scope(scope):
+    """Validate an internal scope object, not an external authentication proof."""
+    if (not isinstance(scope,dict) or scope.get('schema_version')!=1
+            or scope.get('state')!='NOT_ACTIVE'
+            or scope.get('digest')!=_web_ingress_digest({k:v for k,v in scope.items() if k!='digest'})
+            or not isinstance(scope.get('routes'),dict) or not scope['routes']):
+        raise ValueError('invalid reviewed relay owner scope')
+
+
+def render_web_relay_session_configs(scope, *, control_host, control_public_port,
+                                     control_tls_name, server_material, agent_material,
+                                     callback_path):
+    """Render separate stock FRP session lane; no files, processes or grants.
+
+    The lifecycle must establish exclusive per-session mTLS/token material
+    and private authenticated callback transport before starting. Rendering
+    paths is not proof of material ownership or transport security.
+    """
+    _validate_web_relay_scope(scope)
+    host=_require_host(control_host,'relay control host')
+    port=_require_port(control_public_port,'relay control port')
+    tls_name=_require_host(control_tls_name,'relay TLS identity')
+    if not isinstance(callback_path,str) or not re.fullmatch(r'/[a-zA-Z0-9_-]{16,128}',callback_path):
+        raise ValueError('relay callback path must be scoped')
+    required={'token','certificate','private_key','peer_ca'}
+    def material(m):
+        if not isinstance(m,dict) or set(m)!=required:
+            raise ValueError('relay session TLS/token material incomplete')
+        result={}
+        for k,v in m.items():
+            if (not isinstance(v,str) or not (v.startswith('/') or re.match(r'^[A-Za-z]:[\\/]',v))
+                    or any(ord(c)<32 or ord(c)==127 for c in v)
+                    or '..' in re.split(r'[\\/]',v)):
+                raise ValueError('invalid absolute relay session material path')
+            result[k]=v
+        if len(set(result.values()))!=len(required):
+            raise ValueError('relay session material paths overlap')
+        return result
+    sm,am=material(server_material),material(agent_material)
+    q=json.dumps
+    def auth_tls(m):
+        return ['auth.method = "token"',
+                'auth.tokenSource.type = "file"',
+                'auth.tokenSource.file.path = '+q(m['token']),
+                'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]',
+                'transport.tls.certFile = '+q(m['certificate']),
+                'transport.tls.keyFile = '+q(m['private_key']),
+                'transport.tls.trustedCaFile = '+q(m['peer_ca'])]
+    routes=scope['routes']
+    server=['bindAddr = "127.0.0.1"','bindPort = %d'%scope['control_port'],
+            'maxPortsPerClient = %d'%len(routes),'detailedErrorsToClient = false',
+            'proxyBindAddr = "127.0.0.1"','transport.tls.force = true',
+            'transport.heartbeatTimeout = 90',
+            'allowPorts = [%s]'%', '.join('{ single = %d }'%r['relay_port'] for r in routes.values()),
+            *auth_tls(sm),'[[httpPlugins]]','name = "drlink-session-access"',
+            'addr = "127.0.0.1:%d"'%scope['callback_port'],'path = '+q(callback_path),
+            'ops = ["Login", "Ping", "NewWorkConn", "NewProxy", "CloseProxy", "NewUserConn"]']
+    agent=['serverAddr = '+q(host),'serverPort = %d'%port,
+           'clientID = '+q(scope['owner_id']),
+           'transport.tls.enable = true','transport.tls.serverName = '+q(tls_name),
+           'transport.heartbeatInterval = 30','transport.heartbeatTimeout = 90',
+           *auth_tls(am)]
+    for proxy,r in sorted(routes.items()):
+        agent+=['[[proxies]]','name = '+q(proxy),'type = "tcp"',
+                'localIP = '+q(r['target_host']),'localPort = %d'%r['target_port'],
+                'remotePort = %d'%r['relay_port']]
+    return '\n'.join(server)+'\n','\n'.join(agent)+'\n'
+
+
+def web_relay_callback_binding(scope, *, authenticated_run_id, op, content):
+    """Exact RunID/proxy admission for a future private session callback.
+
+    The RunID must come from trusted native control ownership after successful
+    Login. Never learn it from HTTP UserInfo, Login hooks or claimed metadata.
+    Returns a route binding, not policy ALLOW. Login itself is not admitted
+    here because the stock FRP hook precedes its authentication verifier.
+    """
+    _validate_web_relay_scope(scope)
+    if (not isinstance(authenticated_run_id,str) or not authenticated_run_id
+            or not isinstance(content,dict) or op not in
+            ('Ping','NewWorkConn','NewProxy','CloseProxy','NewUserConn')):
+        raise ValueError('relay callback requires verified control session')
+    user=content.get('user')
+    if (not isinstance(user,dict) or user.get('run_id')!=authenticated_run_id
+            or user.get('user') not in ('',None)):
+        raise ValueError('relay callback control session mismatch')
+    if op=='NewWorkConn' and content.get('run_id')!=authenticated_run_id:
+        raise ValueError('relay work connection control session mismatch')
+    if op in ('Ping','NewWorkConn'):
+        return None
+    route=scope['routes'].get(content.get('proxy_name'))
+    if route is None:
+        raise ValueError('relay callback proxy is not owned by this session')
+    if op in ('NewProxy','NewUserConn') and content.get('proxy_type')!='tcp':
+        raise ValueError('relay callback proxy type mismatch')
+    if op=='NewProxy' and (type(content.get('remote_port')) is not int
+            or content['remote_port']!=route['relay_port']
+            or any(content.get(k) for k in ('group','group_key','custom_domains','subdomain',
+                    'locations','sk','allow_users','multiplexer'))):
+        raise ValueError('relay callback port or proxy mode mismatch')
+    if op=='NewUserConn':
+        addr=content.get('remote_addr')
+        if not isinstance(addr,str) or not addr:
+            raise ValueError('relay callback socket source unavailable')
+        if addr.startswith('['):
+            match=re.fullmatch(r'\[([0-9a-fA-F:]+)\]:([0-9]+)',addr)
+        else:
+            match=re.fullmatch(r'([0-9.]+):([0-9]+)',addr)
+        if not match or not 1<=int(match[2])<=65535:
+            raise ValueError('invalid relay callback socket source')
+        ipaddress.ip_address(match[1])
+    return dict(route)
+
+
+class WebRelaySessionFence:
+    """One-shot native session state, used only behind a private callback boundary.
+
+    A failed Login consumes the lane, not an owner's enrollment. The supervisor
+    must retire and reprovision the isolated lane on disconnect, rejection or
+    restart. Do not construct this from a callback request. Native inventory
+    must be obtained from that exact FRPS process over an authenticated local
+    channel; a payload supplied by frpc is not inventory.
+    """
+    def __init__(self,scope):
+        import threading
+        from copy import deepcopy
+        _validate_web_relay_scope(scope)
+        self._scope=deepcopy(scope)
+        self._lock=threading.RLock()
+        self._login_seen=False
+        self._run_id=None
+        self._retired=False
+
+    def retire(self):
+        with self._lock:
+            self._retired=True
+
+    def review_login(self,content):
+        """Pre-auth hook: reject reuse; never infer authenticated RunID."""
+        with self._lock:
+            if self._retired or self._login_seen:
+                raise ValueError('relay session must be reprovisioned before Login')
+            if (not isinstance(content,dict) or content.get('client_id')!=self._scope['owner_id']
+                    or content.get('user') not in ('',None) or content.get('run_id')
+                    or content.get('client_spec') not in (None,{})):
+                raise ValueError('relay Login identity or reconnect mismatch')
+            self._login_seen=True
+
+    def bind_native_control(self,inventory):
+        """Bind only one exact online FRP native client registry record.
+
+        The native API exposes online and RunID but not ControlID. This is why
+        every subsequent Login, including a same-RunID reconnect, is refused
+        in the one-shot lane. Inventory loss or disagreement retires it.
+        """
+        with self._lock:
+            if self._retired or not self._login_seen:
+                raise ValueError('relay Login not reviewed or lane retired')
+            if not isinstance(inventory,list) or any(not isinstance(r,dict) for r in inventory):
+                self._retired=True
+                raise ValueError('native relay inventory unavailable')
+            online=[r for r in inventory if r.get('online') is True]
+            if len(online)!=1:
+                self._retired=True
+                raise ValueError('native relay control is not exclusive and online')
+            row=online[0]
+            run_id=row.get('runID')
+            if (row.get('clientID')!=self._scope['owner_id'] or row.get('user')!=''
+                    or not isinstance(run_id,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',run_id)
+                    or (self._run_id is not None and self._run_id!=run_id)):
+                self._retired=True
+                raise ValueError('native relay control identity changed')
+            self._run_id=run_id
+
+    def callback_binding(self,op,content):
+        with self._lock:
+            if self._retired or not self._run_id:
+                raise ValueError('relay callback has no verified online control')
+            return web_relay_callback_binding(self._scope,authenticated_run_id=self._run_id,
+                                              op=op,content=content)
+
+
 def prepare_web_relay_fixture(plane, plan, *, workspace, relay_bindings, control_ports,
                               access_ports, reserved_ports=()):
     """Materialize isolated FRPS/frpc configs for native transport qualification.

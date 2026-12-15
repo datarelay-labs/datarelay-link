@@ -332,6 +332,7 @@ def authorize_remote(
     source_ip: str,
     validated_revision: Optional[int] = None,
     expected_fixture_binding: Optional[dict] = None,
+    expected_relay_binding: Optional[dict] = None,
 ) -> dict:
     """Authorize an inbound NewUserConn using canonical Remote Access rules.
 
@@ -377,6 +378,45 @@ def authorize_remote(
     if mapped is None:
         result["reason"] = REASON_UNMAPPED_PROXY
         return result
+
+    if expected_relay_binding is not None:
+        # A private native callback carries an additional exact route binding.
+        # It is never an activation grant. Keep pending FQDN deny in the common
+        # map and use the same canonical Remote Access evaluator.
+        try:
+            from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+            from drlink_mgmt_sync import pending_web_service_review, pending_web_destination_review
+            binding=expected_relay_binding
+            if expected_fixture_binding is not None or not isinstance(binding,dict):
+                raise ValueError("ambiguous relay scope")
+            publication=plane.conn.execute(
+                "SELECT * FROM published_services WHERE id=? AND released=0",
+                (mapped["published_id"],)).fetchone()
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            if (publication is None or publication["publication_mode"]!="fqdn"
+                    or publication["public_port"] is not None or epoch is None
+                    or binding.get("server_epoch")!=epoch[0]
+                    or binding.get("publication_id")!=mapped["published_id"]
+                    or binding.get("generation")!=int(publication["row_version"])
+                    or binding.get("owner_id")!=mapped["client_id"]
+                    or binding.get("proxy_name")!=proxy_name
+                    or any(binding.get(k)!=mapped[k] for k in ("target_mode","target_host","target_port"))):
+                raise ValueError("relay route binding mismatch")
+            obj=plane.conn.execute("SELECT name FROM service_objects WHERE id=?",
+                                   (mapped["service_object_id"],)).fetchone()
+            if obj is None:
+                raise ValueError("relay Service Object unavailable")
+            target=resolve_authoritative_remote_target(plane,destination=mapped["destination_name"],
+                owner_client_id=mapped["client_id"],service_name=obj[0])
+            review={"service":pending_web_service_review(target["service_object"]),
+                    "destination":pending_web_destination_review(plane,mapped["client_id"],
+                        mapped["destination_name"],resolved=target)}
+            from frp_frontend import _web_ingress_digest
+            if _web_ingress_digest(review)!=binding.get("selector_digest"):
+                raise ValueError("relay selector changed")
+        except Exception:
+            result["reason"]="RELAY_SESSION_BINDING_MISMATCH"
+            return result
 
     if expected_fixture_binding is not None:
         # Additional restriction only; never grants a pending service or
