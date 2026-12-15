@@ -475,6 +475,58 @@ class HsiServiceHostnames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unresolved"):
             frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=bindings,**args)
 
+    @unittest.skipUnless(sys.platform=="linux","Linux INET_DIAG contract")
+    def test_private_relay_kernel_socket_identity_contract(self):
+        import socket
+        import struct
+        diag=mock.MagicMock()
+        diag.__enter__.return_value=diag
+        diag.getsockname.return_value=(1234,0)
+        def response(*,wrong_tuple=False,wrong_seq=False,truncated=False):
+            packet=diag.sendto.call_args.args[0]
+            length,kind,flags,seq,pid=struct.unpack_from("=IHHII",packet)
+            self.assertEqual((length,kind,flags,pid),(72,20,1,1234))
+            sid=packet[24:72]
+            msg=bytearray(72)
+            msg[0]=socket.AF_INET
+            msg[1]=1
+            msg[4:52]=sid
+            if wrong_tuple:
+                msg[4:6]=struct.pack("!H",4444)
+            struct.pack_into("=II",msg,44,123,456)
+            struct.pack_into("=II",msg,64,0,9876)
+            header=struct.pack("=IHHII",88,20,0,seq+(1 if wrong_seq else 0),1234)
+            return header+msg,[],socket.MSG_TRUNC if truncated else 0,(0,0)
+        with mock.patch.object(socket,"socket",return_value=diag):
+            diag.recvmsg.side_effect=lambda *_:response()
+            self.assertEqual(frp_frontend._linux_tcp_socket_identity(
+                ("127.0.0.1",19000),("127.0.0.1",19001)),(0,9876,(123,456)))
+            for failure in ("wrong_tuple","wrong_seq","truncated"):
+                diag.recvmsg.side_effect=lambda *_,failure=failure:response(**{failure:True})
+                with self.subTest(failure=failure),self.assertRaises(ValueError):
+                    frp_frontend._linux_tcp_socket_identity(("127.0.0.1",19000),("127.0.0.1",19001))
+
+    @unittest.skipUnless(sys.platform=="linux","Linux native process socket contract")
+    def test_private_relay_peer_rejects_socket_cookie_change(self):
+        import socket
+        peer=object.__new__(frp_frontend.LinuxRelayProcessPeer)
+        peer._pid=123
+        peer._uid=0
+        conn=mock.Mock()
+        conn.family=socket.AF_INET
+        conn.getsockopt.side_effect=lambda level,option:socket.SOCK_STREAM if option==socket.SO_TYPE else socket.IPPROTO_TCP
+        conn.getsockname.return_value=("127.0.0.1",19001)
+        conn.getpeername.return_value=("127.0.0.1",19000)
+        entries=mock.MagicMock()
+        entries.__enter__.return_value=[mock.Mock(path="/proc/123/fd/8")]
+        with mock.patch.object(peer,"_current",return_value=True), \
+             mock.patch.object(os,"scandir",return_value=entries), \
+             mock.patch.object(os,"readlink",return_value="socket:[9876]"), \
+             mock.patch.object(frp_frontend,"_linux_tcp_socket_identity",side_effect=[(0,9876,(1,2)),(0,9876,(1,3))]):
+            self.assertFalse(peer.callback(conn,callback_port=19001))
+        with mock.patch.object(peer,"_current",return_value=False):
+            self.assertFalse(peer.callback(conn,callback_port=19001))
+
     def test_authenticated_owner_relay_scope_and_one_shot_native_control(self):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
@@ -508,7 +560,7 @@ class HsiServiceHostnames(unittest.TestCase):
             return dict(owner_id=r["owner_id"],generation=r["generation"],
                 proxy_name=r["proxy_name"],selector_digest=r["selector_digest"],address="127.0.0.1",port=port)
         bindings={first["id"]:binding(first,16001),second["id"]:binding(second,16002)}
-        args=dict(relay_bindings=bindings,control_port=17001,callback_port=17101)
+        args=dict(relay_bindings=bindings,control_port=17001,callback_port=17101,inventory_port=17201)
         revision=self.plane.current_revision()
         scope=frp_frontend.review_authenticated_web_relay_scope(self.plane,auth,plan,**args)
         self.assertEqual(len(scope["routes"]),2)
@@ -523,9 +575,12 @@ class HsiServiceHostnames(unittest.TestCase):
         agent={k:"C:/private/agent/"+k for k in material}
         server,client=frp_frontend.render_web_relay_session_configs(scope,
             control_host="control.example.com",control_public_port=443,control_tls_name="control.example.com",
-            server_material=material,agent_material=agent,callback_path="/fixture-private-callback")
+            server_material=material,agent_material=agent,callback_path="/fixture-private-callback",inventory_password="d"*64)
         self.assertIn('proxyBindAddr = "127.0.0.1"',server)
         self.assertIn('maxPortsPerClient = 2',server)
+        self.assertIn('webServer.addr = "127.0.0.1"',server)
+        self.assertIn('webServer.port = 17201',server)
+        self.assertNotIn("d"*64,json.dumps(scope))
         self.assertIn('transport.tls.trustedCaFile',server)
         self.assertIn('clientID = "'+OWNER_A+'"',client)
         self.assertNotIn(foreign["id"],client)

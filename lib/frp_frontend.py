@@ -555,7 +555,7 @@ def _relay_management_identity(client):
 
 
 def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
-                                         control_port, callback_port):
+                                         control_port, callback_port, inventory_port):
     """Review one private stock-FRP lane per authenticated owner/session.
 
     Internal management lifecycle caller must consume the signed nonce before
@@ -597,10 +597,10 @@ def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
             forbidden.update(_external_reserved_ports(cfg))
             external=load_external_vhosts(Path(plane.root or '/'))
             forbidden.update(entry['backend_port'] for entry in external)
-            ports=(control_port,callback_port)
+            ports=(control_port,callback_port,inventory_port)
             if (any(type(x) is not int or not 1024<x<=65535 or x in forbidden for x in ports)
-                    or control_port==callback_port):
-                raise ValueError('relay control/callback port is reserved or duplicated')
+                    or len(set(ports))!=len(ports)):
+                raise ValueError('relay control/callback/inventory port is reserved or duplicated')
             forbidden.update(ports)
             selected=[r for r in plan['routes'] if r['owner_id']==owner_id
                       and r['state']!='DESIRED_DISABLED']
@@ -624,7 +624,7 @@ def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
             scope={'schema_version':1,'state':'NOT_ACTIVE','owner_id':owner_id,
                    'enrollment_binding':identity,'server_epoch':plan['server_epoch'],
                    'plan_digest':plan['digest'],'control_port':control_port,
-                   'callback_port':callback_port,'routes':routes}
+                   'callback_port':callback_port,'inventory_port':inventory_port,'routes':routes}
             scope['digest']=_web_ingress_digest(scope)
             return scope
         finally:
@@ -639,7 +639,8 @@ def assert_web_relay_scope_current(plane,auth,plan,scope):
         'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
         for r in scope['routes'].values()}
     current=review_authenticated_web_relay_scope(plane,auth,plan,relay_bindings=bindings,
-        control_port=scope['control_port'],callback_port=scope['callback_port'])
+        control_port=scope['control_port'],callback_port=scope['callback_port'],
+        inventory_port=scope['inventory_port'])
     if current!=scope:
         raise ValueError('relay owner scope changed after review')
 
@@ -655,7 +656,7 @@ def _validate_web_relay_scope(scope):
 
 def render_web_relay_session_configs(scope, *, control_host, control_public_port,
                                      control_tls_name, server_material, agent_material,
-                                     callback_path):
+                                     callback_path, inventory_password):
     """Render separate stock FRP session lane; no files, processes or grants.
 
     The lifecycle must establish exclusive per-session mTLS/token material
@@ -668,6 +669,8 @@ def render_web_relay_session_configs(scope, *, control_host, control_public_port
     tls_name=_require_host(control_tls_name,'relay TLS identity')
     if not isinstance(callback_path,str) or not re.fullmatch(r'/[a-zA-Z0-9_-]{16,128}',callback_path):
         raise ValueError('relay callback path must be scoped')
+    if not isinstance(inventory_password,str) or not re.fullmatch(r'[0-9a-f]{64}',inventory_password):
+        raise ValueError('private native inventory requires a session-specific password')
     required={'token','certificate','private_key','peer_ca'}
     def material(m):
         if not isinstance(m,dict) or set(m)!=required:
@@ -698,7 +701,10 @@ def render_web_relay_session_configs(scope, *, control_host, control_public_port
             'proxyBindAddr = "127.0.0.1"','transport.tls.force = true',
             'transport.heartbeatTimeout = 90',
             'allowPorts = [%s]'%', '.join('{ single = %d }'%r['relay_port'] for r in routes.values()),
-            *auth_tls(sm),'[[httpPlugins]]','name = "drlink-session-access"',
+            *auth_tls(sm),'webServer.addr = "127.0.0.1"',
+            'webServer.port = %d'%scope['inventory_port'],
+            'webServer.user = "drlink-relay"','webServer.password = '+q(inventory_password),
+            '[[httpPlugins]]','name = "drlink-session-access"',
             'addr = "127.0.0.1:%d"'%scope['callback_port'],'path = '+q(callback_path),
             'ops = ["Login", "Ping", "NewWorkConn", "NewProxy", "CloseProxy", "NewUserConn"]']
     agent=['serverAddr = '+q(host),'serverPort = %d'%port,
@@ -756,6 +762,192 @@ def web_relay_callback_binding(scope, *, authenticated_run_id, op, content):
             raise ValueError('invalid relay callback socket source')
         ipaddress.ip_address(match[1])
     return dict(route)
+
+
+
+def _linux_tcp_socket_identity(local, remote):
+    """Exact Linux INET_DIAG query (not a host-wide /proc/net/tcp scan).
+
+    Only the IPv4 loopback control/callback lane is supported here. Return
+    socket uid/inode/cookie, or fail closed on an ambiguous kernel response.
+    This is a local control-plane operation, not a payload inspection path.
+    """
+    import socket
+    import struct
+    import secrets
+    if sys.platform!='linux' or not hasattr(socket,'AF_NETLINK'):
+        raise ValueError('native relay peer verification requires Linux')
+    def endpoint(value):
+        if (not isinstance(value,tuple) or len(value)!=2
+                or value[0]!='127.0.0.1' or type(value[1]) is not int
+                or not 1<=value[1]<=65535):
+            raise ValueError('relay peer must be exact IPv4 loopback socket')
+        return value[1]
+    sport,dport=endpoint(local),endpoint(remote)
+    if sport==dport:
+        raise ValueError('invalid relay socket tuple')
+    # linux/sock_diag.h, linux/inet_diag.h, linux/netlink.h.
+    # SOCK_DIAG_BY_FAMILY=20, NETLINK_SOCK_DIAG=4, TCP_ESTABLISHED=1.
+    # inet_diag_sockid uses network-order ports/addresses, native if/cookie.
+    sockid=(struct.pack('!HH',sport,dport)
+            +socket.inet_aton(local[0])+bytes(12)
+            +socket.inet_aton(remote[0])+bytes(12)
+            +struct.pack('=III',0,0xffffffff,0xffffffff))
+    request=struct.pack('=BBBBI',socket.AF_INET,socket.IPPROTO_TCP,0,0,1<<1)+sockid
+    seq=secrets.randbits(32) or 1
+    with socket.socket(socket.AF_NETLINK,socket.SOCK_RAW,4) as diag:
+        diag.settimeout(0.5)
+        diag.bind((0,0))
+        # The kernel supplies the reply port ID. Do not use a caller-provided
+        # process address or netlink multicast membership.
+        port_id=diag.getsockname()[0]
+        packet=struct.pack('=IHHII',16+len(request),20,1,seq,port_id)+request
+        diag.sendto(packet,(0,0))
+        response,ancillary,flags,sender=diag.recvmsg(65536)
+    if (sender!=(0,0) or ancillary or flags & (socket.MSG_TRUNC|socket.MSG_CTRUNC)
+            or len(response)<16):
+        raise ValueError('invalid kernel relay socket receipt')
+    length,kind,nflags,rseq,rpid=struct.unpack_from('=IHHII',response)
+    # A point query must return one inet_diag_msg, not a dump/multipart reply.
+    if (kind!=20 or nflags&2 or rseq!=seq or rpid not in (0,port_id)
+            or length<16+72 or length>len(response)
+            or len(response)!=((length+3)&~3)):
+        raise ValueError('relay TCP socket is unavailable or ambiguous')
+    msg=response[16:length]
+    if (msg[0]!=socket.AF_INET or msg[1]!=1
+            or msg[4:8]!=sockid[:4]
+            or msg[8:40]!=sockid[4:36]):
+        raise ValueError('kernel relay socket tuple mismatch')
+    cookie=struct.unpack_from('=II',msg,44)
+    uid,inode=struct.unpack_from('=II',msg,64)
+    if inode==0 or cookie==(0xffffffff,0xffffffff):
+        raise ValueError('kernel relay socket identity unavailable')
+    return uid,inode,cookie
+
+
+class LinuxRelayProcessPeer:
+    """Bind an existing callback/inventory socket to one supervised FRPS process.
+
+    Construct from the actual child process and executable identity, never a
+    PID supplied by a remote client. No ptrace, process signaling, namespace
+    changes, permission changes or socket duplication is performed. The native
+    supervisor must retire this object when the child exits. Existing procfs
+    and sock_diag access must suffice; otherwise deny, never loosen permissions.
+    """
+    def __init__(self,pid,*,expected_executable,expected_uid):
+        from drlink_frpc_supervisor import process_start
+        if (sys.platform!='linux' or type(pid) is not int or pid<=1
+                or type(expected_uid) is not int or not 0<=expected_uid<2**32-1):
+            raise ValueError('invalid supervised native relay identity')
+        self._pid=pid
+        self._uid=expected_uid
+        executable=Path(expected_executable)
+        if not executable.is_absolute():
+            raise ValueError('native relay executable path must be absolute')
+        info=executable.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode&0o022
+                or info.st_uid!=0):
+            raise ValueError('native relay executable is not root-controlled')
+        self._exe=(info.st_dev,info.st_ino)
+        self._start=process_start(pid)
+        self._netns=os.stat('/proc/self/ns/net').st_ino
+        if not self._start or not self._current():
+            raise ValueError('native relay process identity unavailable')
+
+    def _current(self):
+        from drlink_frpc_supervisor import process_start
+        try:
+            base=Path('/proc')/str(self._pid)
+            info=(base/'exe').stat()
+            return (process_start(self._pid)==self._start
+                and (info.st_dev,info.st_ino)==self._exe
+                and (base/'ns/net').stat().st_ino==self._netns)
+        except (OSError,ValueError,IndexError):
+            return False
+
+    def owns(self,connection,*,peer_port,expected_local_port=None):
+        """True only if the exact reverse TCP tuple is still owned by FRPS."""
+        import socket
+        try:
+            if (not self._current() or connection.family!=socket.AF_INET
+                    or connection.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
+                    or connection.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP):
+                return False
+            local,remote=connection.getsockname(),connection.getpeername()
+            if (local[0]!='127.0.0.1' or remote[0]!='127.0.0.1'
+                    or type(peer_port) is not int or remote[1]!=peer_port
+                    or (expected_local_port is not None and local[1]!=expected_local_port)):
+                return False
+            identity=_linux_tcp_socket_identity(remote,local)
+            if identity[0]!=self._uid:
+                return False
+            # Inspect only this supervised process's descriptor links. Recheck
+            # the kernel cookie and process generation after the lookup.
+            target='socket:[%d]'%identity[1]
+            found=False
+            with os.scandir('/proc/%d/fd'%self._pid) as entries:
+                for entry in entries:
+                    try:
+                        if os.readlink(entry.path)==target:
+                            found=True
+                            break
+                    except FileNotFoundError:
+                        continue
+            return (found and self._current()
+                and _linux_tcp_socket_identity(remote,local)==identity)
+        except (OSError,ValueError,TypeError,IndexError,AttributeError):
+            return False
+
+    def callback(self,connection,*,callback_port):
+        """Transport adapter for make_handler's private relay session lane."""
+        try:
+            return self.owns(connection,peer_port=connection.getpeername()[1],
+                             expected_local_port=callback_port)
+        except (OSError,TypeError,ValueError,IndexError):
+            return False
+
+
+def read_private_native_relay_inventory(scope,peer,*,inventory_password):
+    """Read only the exact supervised FRPS's private native client registry.
+
+    Authenticate the connected kernel socket before sending the Basic secret.
+    Never follow redirects, environment proxy configuration or reconnect to a
+    replacement process. The password is passed only in memory from the
+    owner-only session configuration; never expose it in a receipt or log.
+    """
+    import base64
+    import http.client
+    _validate_web_relay_scope(scope)
+    if not isinstance(peer,LinuxRelayProcessPeer):
+        raise ValueError('native inventory requires supervised process identity')
+    if not isinstance(inventory_password,str) or not re.fullmatch(r'[0-9a-f]{64}',inventory_password):
+        raise ValueError('invalid private native inventory credentials')
+    port=scope['inventory_port']
+    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+    try:
+        conn.connect()
+        conn.auto_open=0
+        if not peer.owns(conn.sock,peer_port=port):
+            raise ValueError('native inventory process identity mismatch')
+        authorization='Basic '+base64.b64encode(
+            ('drlink-relay:'+inventory_password).encode('ascii')).decode('ascii')
+        conn.request('GET','/api/clients',headers={'Authorization':authorization,
+            'Accept':'application/json','Connection':'keep-alive'})
+        response=conn.getresponse()
+        if response.status!=200 or conn.sock is None or not peer.owns(conn.sock,peer_port=port):
+            raise ValueError('native inventory response is not authenticated')
+        raw=response.read(1024*1024+1)
+        if len(raw)>1024*1024:
+            raise ValueError('native inventory response exceeds bound')
+        inventory=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+        if not isinstance(inventory,list) or len(inventory)>32:
+            raise ValueError('invalid native inventory response')
+        return inventory
+    except (OSError,ValueError,http.client.HTTPException) as exc:
+        # Do not propagate HTTP payloads, credentials or private paths.
+        raise ValueError('private native relay inventory unavailable') from exc
+    finally:
+        conn.close()
 
 
 class WebRelaySessionFence:
