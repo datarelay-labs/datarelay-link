@@ -1589,6 +1589,123 @@ class SharedRelayFrontendOwner:
                 self.blocked=True
                 raise
 
+    def apply_staged_web_ingress(self,*,capacity=128):
+        """Apply one isolated staged candidate, then exclusively hand off.
+
+        Pending publication policy remains authoritative. No installed
+        endpoint or public API calls this lifecycle.
+        """
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stage=self._web_stage
+            if (self.blocked or stage is None or stage["peer"] is None
+                    or getattr(self.supervisor,"_ingress",None) is not None
+                    or type(capacity) is not int or not 1<=capacity<=256):
+                raise ValueError("shared web stage unavailable")
+            resources=stage["resources"]
+            plane=self.supervisor._plane
+            def current_review():
+                current=self.supervisor.shared_control_reviews()
+                if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
+                    raise ValueError("shared web control review changed")
+                return resources.review(plane)
+            try:
+                web=current_review()
+                result=tls.transition_private_relay_frontend(self.generation.base,
+                    expected_sha256=self.sha256,previous_reviews=self.reviews,
+                    current_reviews=self.reviews,review_current=self.supervisor.shared_control_reviews,
+                    reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
+                    reviewed_web_ingress=web,web_review_current=current_review,web_resources=resources)
+                if result["config_sha256"]!=stage["candidate_sha256"]:
+                    raise ValueError("shared web generation receipt mismatch")
+                self.sha256=result["config_sha256"]
+                scheduled=self.start_ingress(stage["peer"],capacity=capacity)
+                return {**scheduled,"config_sha256":self.sha256,"web_review_digest":result["web_review_digest"]}
+            except BaseException:
+                self.blocked=True
+                self.retire_ingress()
+                # A fully compensated transaction may have removed all
+                # resources. Otherwise keep the owner for explicit recovery.
+                if (tls._read_web_resource_record(self.generation.base) is None
+                        and tls._read_private_relay_frontend_journal(self.generation.base) is None):
+                    self._web_stage=None
+                    self.supervisor._web_resources=None
+                raise
+
+    def recheck_web_ingress(self):
+        """Recheck authority without accepting on scheduler-owned listeners."""
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stage=self._web_stage
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            try:
+                if (self.blocked or stage is None or scheduler is None
+                        or stage["peer"] is not scheduler.peer or not scheduler.current()):
+                    raise ValueError("shared web scheduler unavailable")
+                resources=stage["resources"]
+                web=resources.review(self.supervisor._plane)
+                current=self.supervisor.shared_control_reviews()
+                if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
+                    raise ValueError("shared web lease review changed")
+                review=tls._web_frontend_review(web,current)
+                record=tls._read_private_relay_frontend_journal(self.generation.base)
+                raw=self.generation.path.read_bytes()
+                if (record is None or record["schema_version"]!=3
+                        or record["resource_phase"]!="APPLYING"
+                        or record["current_web_review"]!=review
+                        or record["candidate_sha256"]!=self.sha256
+                        or record["candidate"]!=raw
+                        or not self.generation.verify_exact(tls._expected_relay_generation(raw,current,review))):
+                    raise ValueError("shared web generation recheck failed")
+                return {"state":"VERIFIED","activation":"NOT_ACTIVE","config_sha256":self.sha256}
+            except BaseException:
+                self.blocked=True
+                self.retire_ingress()
+                raise
+
+    def retire_web_generation(self):
+        """Fence entire Web generation, retire leases, then recover clean.
+
+        Never join ingress workers while holding the supervisor lock. A
+        caller retries only after actual scheduler drain, not on a timer.
+        """
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            self.blocked=True
+            stage=self._web_stage
+            if stage is None:
+                raise ValueError("shared web generation owner missing")
+            scheduler=self.retire_ingress()
+            if scheduler is not None and not scheduler.reaped():
+                return {"state":"DRAINING","activation":"NOT_ACTIVE"}
+            if not stage["resources"].transferred:
+                stage["resources"].close_untransferred()
+            self.generation.web_probe=None
+            retained=[]
+            def quarantine():
+                for lease_id in list(self.supervisor._lanes):
+                    self.supervisor.stop(lease_id)
+                retained.extend(frontend.recover_web_relay_leases(
+                    self.supervisor._plane,self.supervisor._allocator))
+                return True
+            def reviews():
+                return [lease["material_receipt"]["control_review"] for lease in retained
+                        if "control_review" in lease.get("material_receipt",{})]
+            result=tls.recover_private_relay_frontend(self.generation.base,
+                quarantine=quarantine,reload_exact=self.generation.reload_exact,
+                verify_exact=self.generation.verify_exact,retained_reviews=reviews)
+            if (tls._read_web_resource_record(self.generation.base) is not None
+                    or tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                    or scheduler is not None and not scheduler.paths_absent()):
+                raise ValueError("shared web retirement remains unconfirmed")
+            self.supervisor._ingress=None
+            self.supervisor._web_resources=None
+            self._web_stage=None
+            self.sha256=result.get("config_sha256",self.sha256)
+            self.reviews=[]
+            return result
+
     def retire_web_resources(self):
         """Close unpublished listeners or remove reaped scheduler paths.
 
@@ -1598,6 +1715,10 @@ class SharedRelayFrontendOwner:
             stage=self._web_stage
             if stage is None:
                 return False
+            import drlink_mcp_tls as tls
+            if (tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                    or tls._web_frontend_marker(self.generation.path.read_bytes()) is not None):
+                raise ValueError("applied web resources require generation retirement")
             resources=stage["resources"]
             scheduler=getattr(self.supervisor,"_ingress",None)
             if resources.transferred:

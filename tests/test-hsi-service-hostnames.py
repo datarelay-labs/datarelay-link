@@ -1230,6 +1230,65 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(proof.call_args.args[0]["retired_web_reviews"],[result["web_review"]])
             self.assertIsNone(tls._read_private_relay_frontend_journal(root))
 
+    def test_bound_web_journal_keeps_original_resource_identity_through_retirement(self):
+        import base64
+        import hashlib
+        from copy import deepcopy
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        prior=b"prior frontend"
+        path.write_bytes(prior)
+        review={"lease_id":"c"*32,"owner_id":"a"*32,"server_epoch":"epoch"}
+        web={"schema_version":1,"plan_digest":"b"*64,"server_epoch":"epoch",
+             "http_port":18480,"ipv6":False,"routes":[
+                 {"publication_id":"pub","hostname":"portal.example.test","owner_id":"a"*32,
+                  "proxy_name":"proxy","generation":1,"selector_digest":"d"*64,
+                  "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
+                  "application":"http","tls_mode":None,"certificate":None,
+                  "origin_tls_name":None,"origin_trust_sha256":None}]}
+        candidate=(tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(web).encode()+b"\n"+
+            tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\ncandidate")
+        directory=root/"web-sockets"
+        material=root/"shared-web-test"
+        socket_path=frp_frontend.native_ingress_socket_path(directory,web["routes"][0])
+        resource=dict(schema_version=1,transaction_id="e"*32,plan_digest=web["plan_digest"],
+            prior_sha256=hashlib.sha256(prior).hexdigest(),
+            candidate_sha256=hashlib.sha256(candidate).hexdigest(),phase="STAGED",
+            directory=str(directory),directory_identity=[1,2],material_dir=str(material),
+            material_identity=[1,3],worker_uid=1000,files={},sockets={socket_path:[1,4]},pending=None)
+        digest=tls._store_web_resource_record(root,resource,previous_digest=None)
+        snapshot=tls._read_web_resource_record(root)
+        journal=dict(schema_version=3,previous=base64.b64encode(prior).decode(),
+            candidate=base64.b64encode(candidate).decode(),previous_sha256=resource["prior_sha256"],
+            candidate_sha256=resource["candidate_sha256"],previous_reviews=[],current_reviews=[review],
+            previous_web_review=None,current_web_review=web,retired_web_reviews=[],
+            resource_record=snapshot,resource_phase="APPLYING",termination_identity=None)
+        tls._store_private_relay_frontend_journal(root,journal)
+        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_record"],snapshot)
+        # The retirement transaction has different config hashes, but the
+        # original immutable resource snapshot is not rewritten.
+        clean=b"canonical clean frontend"
+        retirement=dict(journal,previous=journal["candidate"],previous_sha256=journal["candidate_sha256"],
+            candidate=base64.b64encode(clean).decode(),candidate_sha256=hashlib.sha256(clean).hexdigest(),
+            previous_reviews=[review],current_reviews=[],previous_web_review=web,current_web_review=None,
+            retired_web_reviews=[web],resource_phase="RETIRING")
+        tls._store_private_relay_frontend_journal(root,retirement)
+        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_record"],snapshot)
+        tampered=deepcopy(retirement)
+        tampered["resource_record"]["sockets"]={}
+        tls._store_private_relay_frontend_journal(root,tampered)
+        with self.assertRaises(ValueError):
+            tls._read_private_relay_frontend_journal(root)
+        tls._store_private_relay_frontend_journal(root,retirement)
+        # Simulate the crash window after cleanup and resource record
+        # clearance, but before journal clearance.
+        tls._clear_web_resource_record(root,digest)
+        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_record"],snapshot)
+        tls._store_private_relay_frontend_journal(root,journal)
+        with self.assertRaisesRegex(ValueError,"resource binding mismatch"):
+            tls._read_private_relay_frontend_journal(root)
+
     def test_private_relay_frontend_crash_journal_retains_uncertain_state(self):
         import hashlib
         root=Path(self.tmp).resolve()

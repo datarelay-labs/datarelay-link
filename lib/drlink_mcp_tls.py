@@ -2236,6 +2236,11 @@ def _read_web_resource_record(base):
     if len(raw)>1024*1024:
         raise ValueError('web resource ownership record exceeds bound')
     record=json.loads(raw,object_pairs_hook=_unique_json)
+    return _validate_web_resource_record(base,record)
+
+
+def _validate_web_resource_record(base,record):
+    from frp_frontend import _web_ingress_digest
     fields={'schema_version','transaction_id','plan_digest','prior_sha256','candidate_sha256',
             'phase','directory','directory_identity','material_dir','material_identity',
             'worker_uid','files','sockets','pending','digest'}
@@ -2323,6 +2328,15 @@ def _recover_unapplied_web_resource_record(base,record,observed):
             or _web_frontend_marker(observed) is not None
             or _read_web_resource_record(base)!=record):
         raise ValueError('web resource generation is not proven unpublished')
+    _remove_retired_web_resources(base,record,observed)
+    _clear_web_resource_record(base,record['digest'])
+
+
+def _remove_retired_web_resources(base,record,observed):
+    # Only called under lifecycle lock after unpublished proof or exact
+    # non-Web generation retirement. This helper never clears evidence.
+    from frp_control_locks import fsync_dir
+    _validate_web_resource_record(base,record)
     directory=Path(record['directory'])
     material=Path(record['material_dir'])
     def lookup(path):
@@ -2388,9 +2402,8 @@ def _recover_unapplied_web_resource_record(base,record,observed):
     if not fsync_dir(directory) or not fsync_dir(material.parent):
         raise OSError('web resource cleanup durability unavailable')
     if (lookup(material) is not None or any(lookup(Path(p)) is not None for p in record['sockets'])
-            or _read_web_resource_record(base)!=record):
+            or _read_web_resource_record(base) not in (None,record)):
         raise ValueError('web resource cleanup unconfirmed')
-    _clear_web_resource_record(base,record['digest'])
 
 
 def _store_private_relay_frontend_journal(base,record):
@@ -2424,13 +2437,46 @@ def _read_private_relay_frontend_journal(base):
     if not isinstance(record,dict) or type(record.get('schema_version')) is not int:
         raise ValueError('invalid private relay frontend recovery journal')
     version=record['schema_version']
-    if version==2:
+    if version in (2,3):
         fields|={'previous_web_review','current_web_review','retired_web_reviews'}
-    if version not in (1,2) or set(record)!=fields:
+    if version==3:
+        fields|={'resource_record','resource_phase','termination_identity'}
+    if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
-    if version==2:
+    if version in (2,3):
         resources=_read_web_resource_record(base)
-        if resources is not None:
+        if version==3:
+            snapshot=_validate_web_resource_record(base,record['resource_record'])
+            if (snapshot['phase']!='STAGED' or snapshot['pending'] is not None
+                    or record['resource_phase'] not in ('APPLYING','RETIRING')
+                    or (resources!=snapshot and not (
+                        resources is None and record['resource_phase']=='RETIRING'))):
+                raise ValueError('web journal durable resource binding mismatch')
+            if record['resource_phase']=='APPLYING':
+                web=record['current_web_review']
+                if (web is None or snapshot['plan_digest']!=web['plan_digest']
+                        or snapshot['prior_sha256']!=record['previous_sha256']
+                        or snapshot['candidate_sha256']!=record['candidate_sha256']):
+                    raise ValueError('web journal initial generation mismatch')
+            else:
+                if (record['current_web_review'] is not None
+                        or not any(w['plan_digest']==snapshot['plan_digest']
+                                   for w in record['retired_web_reviews'])):
+                    raise ValueError('web journal retirement identity mismatch')
+            from frp_frontend import native_ingress_socket_path
+            matching=[w for w in (record['previous_web_review'],record['current_web_review'],
+                                  *record['retired_web_reviews'])
+                      if w is not None and w['plan_digest']==snapshot['plan_digest']]
+            if not matching or any(set(snapshot['sockets'])!={
+                    native_ingress_socket_path(snapshot['directory'],r) for r in w['routes']}
+                    for w in matching):
+                raise ValueError('web journal resource route set mismatch')
+            termination=record['termination_identity']
+            if termination is not None and (not any(r['tls_mode']=='server'
+                    for w in matching for r in w['routes']) or not isinstance(termination,list)
+                    or len(termination)!=2 or any(type(v) is not int or v<0 for v in termination)):
+                raise ValueError('invalid web termination socket receipt')
+        elif resources is not None:
             web=record['current_web_review']
             if (resources['phase']!='STAGED' or resources['pending'] is not None
                     or resources['prior_sha256']!=record['previous_sha256']
@@ -3140,6 +3186,7 @@ class NativeRelayFrontendGeneration:
         self.reload_pending=False
         self.verified_generation=None
         self.verified_web_review=None
+        self.verified_web_peer=None
         self.web_probe=None
         self.pidfd=os.pidfd_open(process.pid)
         try:
@@ -3282,6 +3329,7 @@ class NativeRelayFrontendGeneration:
         self.previous_workers.update(workers)
         self.verified_generation=None
         self.verified_web_review=None
+        self.verified_web_peer=None
         self.reload_pending=True
         if not self._master_current():
             raise ValueError('native frontend master changed before reload')
@@ -3308,11 +3356,22 @@ class NativeRelayFrontendGeneration:
             return False
         if web is not None:
             probe=self.web_probe
+            if probe is None:
+                # Same immutable worker generation only. Scheduler owns
+                # accepts; never compete for its listeners with a probe.
+                peer=self.verified_web_peer
+                return (self.verified_web_review==web and peer is not None
+                        and peer.digest==expected['config_sha256'] and peer.current()
+                        and all(peer._route_listener_current(
+                            {**r,'server_epoch':web['server_epoch']})
+                            for r in web['routes']))
             if not isinstance(probe,NativeWebRouteProof) or probe.generation is not self:
                 return False
-            # One-shot: a repeated attempt must obtain a new exact receipt.
             self.web_probe=None
-            return probe.observe(expected)
+            if not probe.observe(expected):
+                return False
+            self.verified_web_peer=probe.peer
+            return True
         return _retired_web_routes_absent(self,expected,proof.management,proof.port)
 
     def verify_exact(self,expected):
@@ -3337,13 +3396,15 @@ class NativeRelayFrontendGeneration:
                 if self.reload_pending or self.verified_generation!=identity:
                     self.verified_generation=None
                     self.verified_web_review=None
+                    self.verified_web_peer=None
                 retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
                 if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
                     if (self._source_boundary_current(workers,expected)
                             and self._verify_route_behavior(expected) is True
                             and self._source_boundary_current(workers,expected)
                             and self._workers()==workers
-                            and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
+                            and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']
+                            and time.monotonic()<=deadline):
                         self.previous_workers.clear()
                         self.reload_pending=False
                         from copy import deepcopy
@@ -3353,12 +3414,59 @@ class NativeRelayFrontendGeneration:
                         return True
                     self.verified_generation=None
                     self.verified_web_review=None
+                    self.verified_web_peer=None
                 time.sleep(0.05)
             return False
         finally:
             if not confirmed:
                 self.verified_generation=None
                 self.verified_web_review=None
+                self.verified_web_peer=None
+
+
+def _retire_bound_web_resources(base,record,target,generation,reviews):
+    """After exact clean generation proof, remove only receipted resources.
+
+    The journal snapshot survives an interrupted deletion/record clearance.
+    A stale unreceipted Nginx termination socket is never auto-unlinked.
+    """
+    from frp_control_locks import fsync_dir
+    if (not isinstance(generation,NativeRelayFrontendGeneration)
+            or generation.base!=base or record['schema_version']!=3
+            or record['resource_phase']!='RETIRING'
+            or generation.path.read_bytes()!=target or _web_frontend_marker(target) is not None
+            or generation.verify_exact(_expected_relay_generation(target,reviews)) is not True):
+        raise ValueError('clean native generation retirement unconfirmed')
+    resources=record['resource_record']
+    if _read_web_resource_record(base) not in (None,resources):
+        raise ValueError('retired resource record changed')
+    directory=Path(resources['directory'])
+    info=directory.lstat()
+    if (directory.resolve(strict=True)!=directory or not stat.S_ISDIR(info.st_mode)
+            or [info.st_dev,info.st_ino]!=resources['directory_identity']
+            or info.st_uid!=resources['worker_uid'] or stat.S_IMODE(info.st_mode)!=0o700):
+        raise ValueError('retired web socket directory changed')
+    path=directory/'web-tls.sock'
+    if os.fsencode(path) in target:
+        raise ValueError('clean generation references web termination socket')
+    with open('/proc/net/unix',encoding='ascii') as table:
+        live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+    if str(path) in live:
+        raise ValueError('retired web termination socket remains live')
+    try:
+        info=path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if (record['termination_identity']!=[info.st_dev,info.st_ino]
+                or not stat.S_ISSOCK(info.st_mode) or path.resolve(strict=True)!=path):
+            raise ValueError('unreceipted or replaced web termination socket')
+        path.unlink()
+        if not fsync_dir(directory):
+            raise OSError('web termination retirement durability unavailable')
+    _remove_retired_web_resources(base,resources,target)
+    if generation.path.read_bytes()!=target:
+        raise ValueError('frontend changed during resource retirement')
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
@@ -3387,14 +3495,14 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
-        if resources is not None:
-            if record is not None:
-                raise McpTlsError('applied web resource ownership recovery required; quarantine retained',
-                                  failure_class='PROXY_RELOAD_FAILED')
+        if resources is not None and record is None:
             _recover_unapplied_web_resource_record(base,resources,observed)
             if path.read_bytes()!=observed:
                 raise McpTlsError('frontend changed during resource recovery; quarantine retained',
                                   failure_class='PROXY_RELOAD_FAILED')
+        if resources is not None and record is not None and record['schema_version']!=3:
+            raise McpTlsError('legacy journal lacks durable resource binding; quarantine retained',
+                              failure_class='PROXY_RELOAD_FAILED')
         marker=_relay_frontend_marker(observed)
         web_marker=_web_frontend_marker(observed)
         if record is None and web_marker is not None:
@@ -3417,7 +3525,7 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                   failure_class='PROXY_RELOAD_FAILED')
         observed_web=None
         retired_web=[]
-        if record is not None and record['schema_version']==2:
+        if record is not None and record['schema_version'] in (2,3):
             observed_web=(record['previous_web_review'] if observed==record['previous']
                           else record['current_web_review'])
             retired_web=_retired_web_reviews(record['previous_web_review'],
@@ -3450,14 +3558,29 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         if retired_web:
             journal.update(schema_version=2,previous_web_review=observed_web,
                            current_web_review=None,retired_web_reviews=retired_web)
+        bound=record is not None and record['schema_version']==3
+        generation=getattr(verify_exact,'__self__',None)
+        if bound:
+            if (not isinstance(generation,NativeRelayFrontendGeneration)
+                    or generation.base!=base or reload_exact!=generation.reload_exact):
+                raise McpTlsError('bound web retirement requires native generation authority',
+                                  failure_class='PROXY_RELOAD_FAILED')
+            journal.update(schema_version=3,resource_record=record['resource_record'],
+                           resource_phase='RETIRING',termination_identity=record['termination_identity'])
         _store_private_relay_frontend_journal(base,journal)
         if observed!=target:
             _write_private_relay_frontend_file(path,target)
         reload_exact()
+        if bound:
+            _retire_bound_web_resources(base,_read_private_relay_frontend_journal(base),target,generation,[])
         if path.read_bytes()!=target or verify_exact(
                 _expected_relay_generation(target,[],retired_web=retired_web)) is not True:
             raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
+        if bound:
+            resources=_read_web_resource_record(base)
+            if resources is not None:
+                _clear_web_resource_record(base,journal['resource_record']['digest'])
         _clear_private_relay_frontend_journal(base)
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 
@@ -3482,7 +3605,8 @@ def render_reviewed_relay_generation(base,control_reviews,web_input=None):
 
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
                                       review_current,reload_exact,verify_exact,
-                                      reviewed_web_ingress=None,web_review_current=None):
+                                      reviewed_web_ingress=None,web_review_current=None,
+                                      web_resources=None):
     """Apply an isolated, reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -3515,11 +3639,20 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         raise McpTlsError('shared web generation requires current review authority',
                           failure_class='PROXY_CONFIG_INVALID')
     generation=getattr(verify_exact,'__self__',None)
-    if web is not None and isinstance(generation,NativeRelayFrontendGeneration):
-        # The concrete one-shot probe exists but the owner has not yet
-        # integrated material/listener provisioning and proof handoff.
-        # Do not replace an active config until that lifecycle is wired.
-        raise McpTlsError('native web generation owner integration incomplete',
+    native=isinstance(generation,NativeRelayFrontendGeneration)
+    if web is not None and native:
+        from frp_frontend import NativeWebIngressResources
+        if (not isinstance(web_resources,NativeWebIngressResources)
+                or web_resources.root!=base or web_resources.transferred
+                or web_resources.peer is None or web_resources.peer.generation is not generation
+                or reload_exact!=generation.reload_exact
+                or not isinstance(generation.web_probe,NativeWebRouteProof)
+                or generation.web_probe.peer is not web_resources.peer
+                or generation.web_probe.used or web['ipv6']):
+            raise McpTlsError('native web generation requires exact staged resource owner',
+                              failure_class='PROXY_CONFIG_INVALID')
+    elif web_resources is not None:
+        raise McpTlsError('web resources require native generation authority',
                           failure_class='PROXY_CONFIG_INVALID')
     def current_matches():
         if _relay_frontend_review_digest(review_current())!=current_digest:
@@ -3533,8 +3666,17 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return verify_exact(_expected_relay_generation(raw,deepcopy(reviews),
             deepcopy(web_review),deepcopy(retired_web))) is True
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
-        if (_read_private_relay_frontend_journal(base) is not None
-                or _read_web_resource_record(base) is not None):
+        if _read_private_relay_frontend_journal(base) is not None:
+            raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
+        resources=_read_web_resource_record(base)
+        if web_resources is not None:
+            web_resources.assert_record_current()
+            if (resources is None or resources['phase']!='STAGED'
+                    or resources['digest']!=web_resources.record_digest
+                    or resources['plan_digest']!=web['plan_digest']
+                    or resources['prior_sha256']!=expected_sha256):
+                raise McpTlsError('native web staged ownership changed',failure_class='PROXY_CONFIG_INVALID')
+        elif resources is not None:
             raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
@@ -3547,6 +3689,23 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
         candidate,port=render_reviewed_relay_generation(base,current,web_input)
+        if resources is not None:
+            if (hashlib.sha256(candidate).hexdigest()!=resources['candidate_sha256']
+                    or generation.web_probe.peer.digest!=resources['candidate_sha256']
+                    or generation.web_probe.port!=port):
+                raise McpTlsError('native web staged candidate changed',failure_class='PROXY_CONFIG_INVALID')
+            termination=Path(resources['directory'])/'web-tls.sock'
+            # Never adopt a stale socket as our future Nginx listener.
+            try:
+                termination.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise McpTlsError('prior web termination path exists',failure_class='PROXY_CONFIG_INVALID')
+            with open('/proc/net/unix',encoding='ascii') as table:
+                if any(len(parts)==8 and parts[7]==str(termination)
+                       for parts in (line.split() for line in table)):
+                    raise McpTlsError('prior web termination listener exists',failure_class='PROXY_CONFIG_INVALID')
         _validate_frontend_candidate(path,candidate.decode('utf-8'))
         if path.read_bytes()!=old or not current_matches():
             raise McpTlsError('private relay frontend changed before replacement',
@@ -3560,13 +3719,30 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if web is not None:
             journal.update(schema_version=2,previous_web_review=None,
                            current_web_review=web,retired_web_reviews=[])
+        if resources is not None:
+            journal.update(schema_version=3,resource_record=resources,
+                           resource_phase='APPLYING',termination_identity=None)
         _store_private_relay_frontend_journal(base,journal)
         try:
             _write_private_relay_frontend_file(path,candidate)
             reload_exact()
-            if (path.read_bytes()!=candidate or not confirm(candidate,current,web)
-                    or not current_matches()):
+            if path.read_bytes()!=candidate or not confirm(candidate,current,web):
                 raise McpTlsError('private relay running frontend unconfirmed',
+                                  failure_class='PROXY_RELOAD_FAILED')
+            if resources is not None and any(r['tls_mode']=='server' for r in web['routes']):
+                # verify_exact established worker ownership of this exact
+                # termination listener. Persist its filesystem receipt.
+                info=termination.lstat()
+                workers=generation._workers()
+                if (generation.verified_generation!=(resources['candidate_sha256'],frozenset(workers))
+                        or not stat.S_ISSOCK(info.st_mode)
+                        or not generation._source_boundary_current(workers,
+                            _expected_relay_generation(candidate,current,web))):
+                    raise ValueError('web termination ownership unconfirmed')
+                journal['termination_identity']=[info.st_dev,info.st_ino]
+                _store_private_relay_frontend_journal(base,journal)
+            if not current_matches():
+                raise McpTlsError('private relay running frontend review changed',
                                   failure_class='PROXY_RELOAD_FAILED')
         except Exception:
             try:
@@ -3574,11 +3750,30 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 observed=path.read_bytes()
                 if observed not in (old,candidate):
                     raise ValueError('frontend replaced by another writer')
+                if resources is not None:
+                    # Stop local acceptance before rollback. Retain the
+                    # original resource snapshot across journal rewrites.
+                    web_resources.close_untransferred()
+                    generation.web_probe=None
+                    journal.update(previous=base64.b64encode(observed).decode('ascii'),
+                        candidate=base64.b64encode(old).decode('ascii'),
+                        previous_sha256=hashlib.sha256(observed).hexdigest(),
+                        candidate_sha256=hashlib.sha256(old).hexdigest(),
+                        previous_reviews=current if observed==candidate else previous,
+                        current_reviews=previous,
+                        previous_web_review=web if observed==candidate else None,
+                        current_web_review=None,retired_web_reviews=_retired_web_reviews(web),
+                        resource_phase='RETIRING')
+                    _store_private_relay_frontend_journal(base,journal)
                 if observed!=old:
                     _write_private_relay_frontend_file(path,old)
                 reload_exact()
+                if resources is not None:
+                    _retire_bound_web_resources(base,_read_private_relay_frontend_journal(base),old,generation,previous)
                 if path.read_bytes()!=old or not confirm(old,previous,retired_web=_retired_web_reviews(web)):
                     raise ValueError('prior running frontend unconfirmed')
+                if resources is not None:
+                    _clear_web_resource_record(base,resources['digest'])
                 _clear_private_relay_frontend_journal(base)
             except Exception:
                 raise McpTlsError('private relay frontend rollback unconfirmed; quarantine required',
