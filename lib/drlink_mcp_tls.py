@@ -2722,23 +2722,101 @@ def _web_resource_record_path(base):
     return base/'etc/drlink/private-web-resource-ownership.json'
 
 
-def _read_web_resource_record(base):
-    """Read only the owner-controlled isolated resource ledger."""
+def _validate_web_resource_inventory(base,records):
+    """Bounded predecessor/successor inventory; never share a resource path."""
+    if not isinstance(records,dict) or not 1<=len(records)<=2:
+        raise ValueError('invalid web generation inventory size')
+    occupied=set()
+    for generation,record in records.items():
+        _validate_web_resource_record(base,record)
+        if len(json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii'))>1024*1024:
+            raise ValueError('web generation resource record exceeds bound')
+        if generation!=record['transaction_id']:
+            raise ValueError('web generation inventory key mismatch')
+        paths={record['material_dir'],*record['files'],*record['sockets'],
+               _record_web_tls_socket(record)}
+        if record['pending'] is not None:
+            paths.add(record['pending']['path'])
+        if occupied&paths:
+            raise ValueError('overlapping web generation resources')
+        occupied.update(paths)
+    if len(records)==2:
+        first,second=records.values()
+        if any(not r.get('socket_generation') for r in (first,second)):
+            raise ValueError('overlap requires independent socket generations')
+        links=[(old,new) for old,new in ((first,second),(second,first))
+               if old['phase']=='STAGED' and old['candidate_sha256']==new['prior_sha256']
+               and old['candidate_sha256']!=new['candidate_sha256']]
+        if len(links)!=1:
+            raise ValueError('invalid web generation predecessor binding')
+        if any(first.get(k)!=second.get(k) for k in (
+                'directory','directory_identity','worker_uid','boot_id')):
+            raise ValueError('web generations require the same source topology')
+        first_material,second_material=Path(first['material_dir']),Path(second['material_dir'])
+        if first_material in second_material.parents or second_material in first_material.parents:
+            raise ValueError('overlapping web generation material directories')
+    return records
+
+
+def _read_web_resource_inventory(base):
+    """Read the existing owner-controlled ledger, including legacy singletons."""
     from frp_frontend import _unique_json,_web_ingress_digest
     path=_web_resource_record_path(base)
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
     except FileNotFoundError:
-        return None
+        return {}
     with os.fdopen(fd,'rb') as stream:
         info=os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600:
             raise ValueError('unsafe web resource ownership record')
-        raw=stream.read(1024*1024+1)
-    if len(raw)>1024*1024:
+        raw=stream.read(2*1024*1024+1)
+    if len(raw)>2*1024*1024:
         raise ValueError('web resource ownership record exceeds bound')
     record=json.loads(raw,object_pairs_hook=_unique_json)
-    return _validate_web_resource_record(base,record)
+    if isinstance(record,dict) and record.get('schema_version')==2:
+        if (set(record)!={'schema_version','records','digest'}
+                or record['digest']!=_web_ingress_digest({k:v for k,v in record.items() if k!='digest'})):
+            raise ValueError('invalid web generation inventory digest')
+        return _validate_web_resource_inventory(base,record['records'])
+    _validate_web_resource_record(base,record)
+    return _validate_web_resource_inventory(base,{record['transaction_id']:record})
+
+
+def _read_web_resource_record(base,generation_id=None):
+    records=_read_web_resource_inventory(base)
+    if generation_id is not None:
+        return records.get(generation_id)
+    if len(records)>1:
+        # A legacy single-owner caller cannot select or retire arbitrarily.
+        raise ValueError('multiple web generations require exact ownership selection')
+    return next(iter(records.values()),None)
+
+
+def _write_web_resource_inventory(base,records):
+    from frp_control_locks import fsync_dir
+    from frp_frontend import _web_ingress_digest
+    path=_web_resource_record_path(base)
+    if path.is_symlink():
+        raise ValueError('unsafe web resource record path')
+    if not records:
+        path.unlink()
+        if not fsync_dir(path.parent):
+            raise OSError('web resource record clearance durability unavailable')
+    else:
+        _validate_web_resource_inventory(base,records)
+        # Preserve existing single-record disk format, including downgrade
+        # readability when no overlapping generations remain.
+        record=next(iter(records.values()))
+        if len(records)>1:
+            record={'schema_version':2,'records':records}
+            record['digest']=_web_ingress_digest(record)
+        raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii')
+        if len(raw)>2*1024*1024:
+            raise ValueError('web resource ownership record exceeds bound')
+        _write_private_relay_frontend_file(path,raw)
+    if _read_web_resource_inventory(base)!=records:
+        raise ValueError('web resource ownership persistence unconfirmed')
 
 
 def _native_boot_id():
@@ -2840,8 +2918,10 @@ def _installed_web_resource_owner(base,record,generation):
         raise ValueError('installed web resource directory identity changed')
 
 
-def _store_web_resource_record(base,record,*,previous_digest,installed_generation=None):
+def _store_web_resource_record(base,record,*,previous_digest,installed_generation=None,
+                               predecessor_digest=None):
     from frp_frontend import _web_ingress_digest
+    from frp_control_locks import ExclusiveFileLock
     if base==Path('/') and type(installed_generation) is not NativeInstalledRelayFrontendGeneration:
         raise ValueError('installed web resources require exact native owner')
     path=_web_resource_record_path(base)
@@ -2854,44 +2934,122 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
     record['digest']=_web_ingress_digest(record)
     _validate_web_resource_record(base,record)
     _installed_web_resource_owner(base,record,installed_generation)
-    existing=_read_web_resource_record(base)
-    if (existing['digest'] if existing else None)!=previous_digest:
-        raise ValueError('web resource record changed independently')
-    if existing is not None and record.get('socket_generation')!=existing.get('socket_generation'):
-        raise ValueError('Web resource socket generation cannot change ownership')
-    if base==Path('/') and existing is not None:
-        # The stage advances its own receipt; it cannot take ownership of
-        # a different transaction or rewrite already captured inodes.
-        immutable=('transaction_id','plan_digest','prior_sha256','directory',
-                   'directory_identity','material_dir','worker_uid')
-        if (record.get('boot_id')!=existing.get('boot_id')
-                or any(record[k]!=existing[k] for k in immutable)
-                or existing['material_identity'] is not None
-                    and record['material_identity']!=existing['material_identity']
-                or existing['candidate_sha256'] is not None
-                    and record['candidate_sha256']!=existing['candidate_sha256']
-                or any(record[k].get(name)!=value
-                       for k in ('files','sockets') for name,value in existing[k].items())
-                or existing['phase']=='STAGED' and record!=existing):
-            raise ValueError('installed web resource receipt cannot change ownership')
-    _installed_web_resource_owner(base,record,installed_generation)
-    raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii')
-    if len(raw)>1024*1024:
-        raise ValueError('web resource ownership record exceeds bound')
-    _write_private_relay_frontend_file(path,raw)
-    if _read_web_resource_record(base)!=record:
-        raise ValueError('web resource ownership persistence unconfirmed')
+    # Lifecycle callers already own the outer lifecycle lock. This narrow
+    # ledger lock serializes the per-generation CAS without acquiring it
+    # in reverse order or blocking ordinary registry readers.
+    with ExclusiveFileLock(path.with_suffix('.json.lock')):
+        records=_read_web_resource_inventory(base)
+        generation=record['transaction_id']
+        existing=records.get(generation)
+        if existing is None and previous_digest is not None:
+            if any(r['digest']==previous_digest for r in records.values()):
+                raise ValueError('Web resource socket generation cannot change ownership')
+            raise ValueError('web resource record changed independently')
+        if (existing['digest'] if existing else None)!=previous_digest:
+            raise ValueError('web resource record changed independently')
+        if existing is None and records:
+            if len(records)!=1 or predecessor_digest is None:
+                raise ValueError('web generation predecessor authority required')
+            predecessor=next(iter(records.values()))
+            _assert_web_candidate_predecessor(base,predecessor,record,predecessor_digest,
+                                             installed_generation=installed_generation)
+        elif predecessor_digest is not None:
+            raise ValueError('unexpected web generation predecessor')
+        if existing is not None and len(records)==2 and existing['phase']!='STAGED':
+            predecessor=next(r for key,r in records.items() if key!=generation)
+            _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
+                                             installed_generation=installed_generation)
+        if existing is not None and record.get('socket_generation')!=existing.get('socket_generation'):
+            raise ValueError('Web resource socket generation cannot change ownership')
+        if existing is not None and (base==Path('/') or record.get('socket_generation') is not None):
+            # The stage advances its own receipt; it cannot take ownership
+            # of another transaction or rewrite already captured inodes.
+            immutable=('transaction_id','plan_digest','prior_sha256','directory',
+                       'directory_identity','material_dir','worker_uid')
+            if (record.get('boot_id')!=existing.get('boot_id')
+                    or any(record[k]!=existing[k] for k in immutable)
+                    or existing['material_identity'] is not None
+                        and record['material_identity']!=existing['material_identity']
+                    or existing['candidate_sha256'] is not None
+                        and record['candidate_sha256']!=existing['candidate_sha256']
+                    or any(record[k].get(name)!=value
+                           for k in ('files','sockets') for name,value in existing[k].items())
+                    or existing['phase']=='STAGED' and record!=existing):
+                raise ValueError('web resource receipt cannot change ownership')
+        _installed_web_resource_owner(base,record,installed_generation)
+        _write_web_resource_inventory(base,{**records,generation:record})
     return record['digest']
 
 
-def _clear_web_resource_record(base,expected_digest):
-    from frp_control_locks import fsync_dir
-    record=_read_web_resource_record(base)
-    if record is None or record['digest']!=expected_digest:
-        raise ValueError('web resource ownership changed before clearance')
-    _web_resource_record_path(base).unlink()
-    if not fsync_dir(_web_resource_record_path(base).parent):
-        raise OSError('web resource record clearance durability unavailable')
+def _assert_web_candidate_predecessor(base,predecessor,candidate,expected_digest,*,installed_generation=None):
+    journal=_read_private_relay_frontend_journal(base)
+    observed=(base/'etc/drlink/frontend.conf').read_bytes()
+    if (journal is None or journal['schema_version']!=3 or journal['resource_phase']!='ACTIVE'
+            or journal['resource_record']!=predecessor or predecessor['digest']!=expected_digest
+            or observed!=journal['candidate']
+            or candidate['prior_sha256']!=journal['candidate_sha256']
+            or candidate['transaction_id']==predecessor['transaction_id']
+            or not predecessor.get('socket_generation') or not candidate.get('socket_generation')):
+        raise ValueError('web generation predecessor authority changed')
+    if base==Path('/'):
+        _require_installed_web_transaction(installed_generation,journal,predecessor)
+        _installed_web_resource_owner(base,candidate,installed_generation)
+
+
+def _clear_web_resource_record(base,expected_digest,*,generation_id=None,installed_generation=None):
+    from frp_control_locks import ExclusiveFileLock
+    path=_web_resource_record_path(base)
+    with ExclusiveFileLock(path.with_suffix('.json.lock')):
+        records=_read_web_resource_inventory(base)
+        if generation_id is None:
+            if len(records)>1:
+                raise ValueError('multiple web generations require exact ownership selection')
+            record=next(iter(records.values()),None)
+        else:
+            record=records.get(generation_id)
+        if record is None or record['digest']!=expected_digest:
+            raise ValueError('web resource ownership changed before clearance')
+        remaining={k:v for k,v in records.items() if k!=record['transaction_id']}
+        if len(records)==2:
+            predecessor=next(iter(remaining.values()))
+            # Only an unpublished successor is removable in the current
+            # transaction model. Do not clear the serving predecessor.
+            _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
+                                             installed_generation=installed_generation)
+            paths={record['material_dir'],*record['files'],*record['sockets'],
+                   _record_web_tls_socket(record)}
+            if record['pending'] is not None:
+                paths.add(record['pending']['path'])
+            with open('/proc/net/unix',encoding='ascii') as table:
+                live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+            if paths&live or any(os.path.lexists(path) for path in paths):
+                raise ValueError('unpublished successor resource absence unconfirmed')
+        _write_web_resource_inventory(base,remaining)
+
+
+def _discard_unpublished_web_candidate(base,record,observed,*,installed_generation=None):
+    """Recover a staged successor without retiring its serving predecessor."""
+    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+    with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        inventory=_read_web_resource_inventory(base)
+        others=[r for r in inventory.values() if r['transaction_id']!=record['transaction_id']]
+        if len(others)!=1 or inventory.get(record['transaction_id'])!=record:
+            raise ValueError('unpublished successor ownership changed')
+        predecessor=others[0]
+        _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
+                                         installed_generation=installed_generation)
+        path=base/'etc/drlink/frontend.conf'
+        if path.read_bytes()!=observed or hashlib.sha256(observed).hexdigest()!=record['prior_sha256']:
+            raise ValueError('unpublished successor frontend changed')
+        if base==Path('/'):
+            _installed_web_resource_owner(base,record,installed_generation)
+        _remove_retired_web_resources(base,record,observed)
+        _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
+                                         installed_generation=installed_generation)
+        if _read_web_resource_inventory(base)!=inventory or path.read_bytes()!=observed:
+            raise ValueError('unpublished successor cleanup ownership changed')
+        _clear_web_resource_record(base,record['digest'],generation_id=record['transaction_id'],
+                                   installed_generation=installed_generation)
 
 
 def _record_web_tls_socket(record):
@@ -3039,7 +3197,7 @@ def _remove_retired_web_resources(base,record,observed):
     if not fsync_dir(directory) or not fsync_dir(material.parent):
         raise OSError('web resource cleanup durability unavailable')
     if (lookup(material) is not None or any(lookup(Path(p)) is not None for p in record['sockets'])
-            or _read_web_resource_record(base) not in (None,record)):
+            or _read_web_resource_record(base,record['transaction_id']) not in (None,record)):
         raise ValueError('web resource cleanup unconfirmed')
 
 
@@ -3081,9 +3239,9 @@ def _read_private_relay_frontend_journal(base):
     if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
     if version in (2,3):
-        resources=_read_web_resource_record(base)
         if version==3:
             snapshot=_validate_web_resource_record(base,record['resource_record'])
+            resources=_read_web_resource_record(base,snapshot['transaction_id'])
             if (snapshot['phase']!='STAGED' or snapshot['pending'] is not None
                     or record['resource_phase'] not in ('APPLYING','ACTIVE','RETIRING')
                     or (resources!=snapshot and not (
@@ -3119,7 +3277,7 @@ def _read_private_relay_frontend_journal(base):
                     for w in matching for r in w['routes']) or not isinstance(termination,list)
                     or len(termination)!=2 or any(type(v) is not int or v<0 for v in termination)):
                 raise ValueError('invalid web termination socket receipt')
-        elif resources is not None:
+        elif (resources:=_read_web_resource_record(base)) is not None:
             web=record['current_web_review']
             if (resources['phase']!='STAGED' or resources['pending'] is not None
                     or resources['prior_sha256']!=record['previous_sha256']
@@ -4888,9 +5046,9 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             if not self._master_current():
                 return False
             record=_read_private_relay_frontend_journal(self.base)
-            resources=_read_web_resource_record(self.base)
             if record is None or record['schema_version']!=3:
                 return False
+            resources=_read_web_resource_record(self.base,record['resource_record']['transaction_id'])
             _require_installed_web_transaction(self,record=record,resources=resources)
             web=expected.get('web_review')
             if web is not None:

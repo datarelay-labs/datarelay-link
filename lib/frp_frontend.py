@@ -3170,7 +3170,7 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -3254,8 +3254,22 @@ class NativeWebIngressResources:
         self.selected=deepcopy(selected)
         if not isinstance(prior_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',prior_sha256):
             raise ValueError('invalid prior web generation identity')
-        if tls._read_private_relay_frontend_journal(root) is not None:
-            raise ValueError('prior frontend journal requires recovery')
+        self.predecessor_digest=None
+        if predecessor is None:
+            if tls._read_private_relay_frontend_journal(root) is not None:
+                raise ValueError('prior frontend journal requires recovery')
+        else:
+            # The existing resource owner, not a requested digest alone,
+            # must still serve the exact committed predecessor.
+            if (type(predecessor) is not NativeWebIngressResources
+                    or predecessor.root!=root or predecessor.directory!=directory
+                    or predecessor.uid!=worker_uid or not predecessor.transferred
+                    or predecessor.peer is None or predecessor.candidate_sha256!=prior_sha256
+                    or predecessor.installed_generation is not installed_generation
+                    or not predecessor.peer.current()):
+                raise ValueError('web successor requires exact serving predecessor')
+            predecessor.assert_record_current()
+            self.predecessor_digest=predecessor.record_digest
         # Persist intent before creating any resource. A crash between an
         # exclusive create and its inode receipt is explicitly uncertain.
         self._persist()
@@ -3282,7 +3296,8 @@ class NativeWebIngressResources:
     def _persist(self):
         import drlink_mcp_tls as tls
         self.record_digest=tls._store_web_resource_record(self.root,self._record(),
-            previous_digest=self.record_digest,installed_generation=getattr(self,'installed_generation',None))
+            previous_digest=self.record_digest,installed_generation=getattr(self,'installed_generation',None),
+            predecessor_digest=(getattr(self,'predecessor_digest',None) if self.record_digest is None else None))
 
     def _complete_creation(self,parent):
         from frp_control_locks import fsync_dir
@@ -3299,7 +3314,7 @@ class NativeWebIngressResources:
 
     def assert_record_current(self):
         import drlink_mcp_tls as tls
-        record=tls._read_web_resource_record(self.root)
+        record=tls._read_web_resource_record(self.root,self.transaction_id)
         if record is None or record['digest']!=self.record_digest or {
                 k:v for k,v in record.items() if k!='digest'}!=self._record():
             raise ValueError('durable web resource ownership changed')
@@ -3461,6 +3476,18 @@ class NativeWebIngressResources:
             raise ValueError('web listeners belong to ingress scheduler')
         for listener in self.listeners.values():
             listener.close()
+
+    def discard_unpublished_successor(self):
+        """Close this candidate only, preserving its still-serving predecessor."""
+        import drlink_mcp_tls as tls
+        if not self.predecessor_digest or self.transferred:
+            raise ValueError('web resource is not an unpublished successor')
+        self.assert_record_current()
+        self.close_untransferred()
+        record=tls._read_web_resource_record(self.root,self.transaction_id)
+        observed=(self.root/'etc/drlink/frontend.conf').read_bytes()
+        tls._discard_unpublished_web_candidate(self.root,record,observed,
+            installed_generation=self.installed_generation)
 
     def remove_closed_listeners(self):
         """Remove only our recorded inodes after the owning FD has closed."""

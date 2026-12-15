@@ -2165,6 +2165,140 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual((identity(new),identity(new_tls)),before)
             self.assertEqual(replacement.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
 
+    @unittest.skipUnless(sys.platform=="linux","Linux durable generation ledger")
+    def test_active_and_unpublished_candidate_have_independent_durable_ownership(self):
+        import base64
+        import hashlib
+        import socket
+        from copy import deepcopy
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        directory=root/"sockets"
+        directory.mkdir(mode=0o700)
+        path=root/"etc/drlink/frontend.conf"
+        def sha(raw):
+            return hashlib.sha256(raw).hexdigest()
+        def identity(p):
+            info=Path(p).lstat()
+            return [info.st_dev,info.st_ino]
+        prior=b"prior frontend"
+        review={"lease_id":"c"*32,"owner_id":"a"*32,"server_epoch":"epoch"}
+        web={"schema_version":1,"plan_digest":"b"*64,"server_epoch":"epoch",
+             "http_port":18480,"ipv6":False,"socket_generation":"a"*32,"routes":[
+                 {"publication_id":"pub","hostname":"portal.example.com","owner_id":"a"*32,
+                  "proxy_name":"proxy","generation":1,"selector_digest":"d"*64,
+                  "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
+                  "application":"http","tls_mode":None,"certificate":None,
+                  "origin_tls_name":None,"origin_trust_sha256":None}]}
+        active=(tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(web).encode()+b"\n"+
+                tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nactive")
+        path.write_bytes(active)
+        def resource(generation,base_bytes,candidate_bytes,listener):
+            material=root/("shared-web-"+generation)
+            material.mkdir(mode=0o700)
+            listener_path=frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                socket_generation=generation)
+            listener.bind(listener_path)
+            listener.listen(1)
+            return dict(schema_version=1,transaction_id=generation,socket_generation=generation,
+                plan_digest=web["plan_digest"],prior_sha256=sha(base_bytes),
+                candidate_sha256=sha(candidate_bytes),phase="STAGED",directory=str(directory),
+                directory_identity=identity(directory),material_dir=str(material),
+                material_identity=identity(material),worker_uid=os.geteuid(),
+                files={},sockets={listener_path:identity(listener_path)},pending=None)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as old, \
+                socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as new:
+            first=resource("a"*32,prior,active,old)
+            first_digest=tls._store_web_resource_record(root,first,previous_digest=None)
+            snapshot=tls._read_web_resource_record(root)
+            journal=dict(schema_version=3,previous=base64.b64encode(prior).decode(),
+                candidate=base64.b64encode(active).decode(),previous_sha256=sha(prior),
+                candidate_sha256=sha(active),previous_reviews=[],current_reviews=[review],
+                previous_web_review=None,current_web_review=web,retired_web_reviews=[],
+                resource_record=snapshot,resource_phase="ACTIVE",termination_identity=None)
+            tls._store_private_relay_frontend_journal(root,journal)
+            second=resource("b"*32,active,b"candidate",new)
+            with self.assertRaises(ValueError):
+                tls._store_web_resource_record(root,second,previous_digest=None)
+            with self.assertRaises(ValueError):
+                tls._store_web_resource_record(root,second,previous_digest=None,
+                    predecessor_digest="f"*64)
+            second_digest=tls._store_web_resource_record(root,second,previous_digest=None,
+                predecessor_digest=first_digest)
+            self.assertEqual(tls._read_web_resource_record(root,"a"*32),snapshot)
+            retained=tls._read_web_resource_record(root,"b"*32)
+            self.assertEqual(retained["digest"],second_digest)
+            self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_record"],snapshot)
+            with self.assertRaises(ValueError):
+                tls._read_web_resource_record(root)
+            with self.assertRaises(ValueError):
+                tls._clear_web_resource_record(root,first_digest)
+            with self.assertRaises(ValueError):
+                tls._clear_web_resource_record(root,first_digest,generation_id="a"*32)
+            with self.assertRaisesRegex(ValueError,"absence unconfirmed"):
+                tls._clear_web_resource_record(root,second_digest,generation_id="b"*32)
+            third=dict(second,transaction_id="d"*32,socket_generation="d"*32)
+            with self.assertRaises(ValueError):
+                tls._store_web_resource_record(root,third,previous_digest=None,
+                    predecessor_digest=first_digest)
+            with self.assertRaises(ValueError):
+                tls._store_web_resource_record(root,dict(second,prior_sha256="f"*64),
+                    previous_digest=second_digest)
+            with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                tls._discard_unpublished_web_candidate(root,retained,active)
+            new.close()
+            tls._discard_unpublished_web_candidate(root,retained,active)
+            self.assertEqual(tls._read_web_resource_record(root),snapshot)
+            self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],"ACTIVE")
+            self.assertEqual(path.read_bytes(),active)
+            self.assertFalse(Path(second["material_dir"]).exists())
+            self.assertFalse(Path(next(iter(second["sockets"]))).exists())
+            self.assertEqual(identity(next(iter(first["sockets"]))),next(iter(first["sockets"].values())))
+            self.assertEqual(old.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
+
+            # Exercise the existing resource owner, not just raw ledger CAS.
+            predecessor=object.__new__(frp_frontend.NativeWebIngressResources)
+            predecessor.root=root
+            predecessor.directory=directory
+            predecessor.uid=os.geteuid()
+            predecessor.transferred=True
+            predecessor.peer=mock.Mock()
+            predecessor.peer.current.return_value=True
+            predecessor.candidate_sha256=sha(active)
+            predecessor.installed_generation=None
+            predecessor.transaction_id="a"*32
+            predecessor.record_digest=first_digest
+            predecessor._record=mock.Mock(return_value={k:v for k,v in snapshot.items() if k!="digest"})
+            workspace=root/"workspace"
+            workspace.mkdir(mode=0o700)
+            route=dict(id="pub",owner_id="a"*32,hostname="portal.example.com",
+                proxy_name="proxy",generation=1,selector_digest="d"*64,
+                state="REVIEWED_INTENT",blockers=[],application="http",
+                public_scheme="http",tls_mode=None)
+            plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+                server_epoch="epoch",topology={},routes=[route])
+            plan["digest"]=frp_frontend._web_ingress_digest(plan)
+            bindings={"pub":dict(owner_id="a"*32,generation=1,proxy_name="proxy",
+                selector_digest="d"*64,address="127.0.0.1",port=18001)}
+            with mock.patch.object(frp_frontend,"assert_pending_web_ingress_plan_current"):
+                successor=frp_frontend.NativeWebIngressResources(self.plane,plan,
+                    workspace=workspace,relay_bindings=bindings,directory=directory,
+                    worker_uid=os.geteuid(),http_port=18480,prior_sha256=sha(active),
+                    predecessor=predecessor)
+                successor.provision(self.plane)
+                generation=object.__new__(tls.NativeRelayFrontendGeneration)
+                generation.base=root
+                generation.path=path
+                successor.prepare_peer(generation,sha(b"next candidate"))
+                predecessor.assert_record_current()
+                successor.assert_record_current()
+                self.assertEqual(len(tls._read_web_resource_inventory(root)),2)
+                successor.discard_unpublished_successor()
+                predecessor.assert_record_current()
+                self.assertEqual(tls._read_web_resource_record(root),snapshot)
+                self.assertEqual(old.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
+                self.assertFalse(successor.material_dir.exists())
+
     @unittest.skipUnless(sys.platform=="linux","Linux generation socket namespace")
     def test_same_publication_can_own_distinct_generation_socket_paths(self):
         import socket

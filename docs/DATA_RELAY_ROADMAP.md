@@ -1007,3 +1007,7 @@ UNVERIFIED list in the report remains open.
   handling, documentation consistency).
 - Recorded design decision, not a defect: the fixed Zero-Touch entry uses
   `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.
+
+### Batch A — Independent durable resource ownership (2026-12-16)
+
+The existing Web resource ledger supports a bounded predecessor/successor pair under per-generation CAS. A successor must bind the exact ACTIVE predecessor journal, prior configuration digest, source topology and independent socket namespace. Each resource record remains immutable after sealing; a singleton retains its original disk format. Unqualified single-owner operations reject overlapping records. A staged successor can be discarded only after exact resource absence is established, preserving the serving predecessor and its journal. The resource constructor, installed ownership proof and exact resource lookup use this model. Live successor activation, predecessor worker draining, overlapping managed Server/Agent leases and cold multi-generation recovery remain pending; no overlap is selected by the current scheduler or installed lifecycle.

@@ -3110,7 +3110,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
     def test_installed_web_proof_requires_exact_journal_target_and_owner(self):
         generation=self.generation
         peer,stage=self._installed_web_peer_fixture()
-        resources={'digest':'e'*64}
+        resources={'digest':'e'*64,'transaction_id':'a'*32}
         web={'plan_digest':peer.plan_digest}
         record=dict(schema_version=3,resource_record=resources,resource_phase='APPLYING',
             candidate=b'candidate',candidate_sha256=peer.digest,current_reviews=[],
