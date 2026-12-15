@@ -586,7 +586,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from threading import Event,RLock
         import frp_frontend as frontend
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
-        supervisor._plane=mock.Mock()
+        supervisor._plane=mock.Mock(root=str(self.root))
         supervisor._allocator=mock.Mock()
         supervisor._lock=RLock()
         fence=mock.Mock()
@@ -807,6 +807,118 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             finally:
                 scheduler.retire()
                 scheduler._thread.join(5)
+
+    def test_admitted_connection_cannot_inherit_replacement_scheduler(self):
+        from unittest import mock
+        import frp_egress_runtime as runtime
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        scheduler=mock.Mock()
+        scheduler.connection_current.return_value=True
+        replacement=mock.Mock()
+        replacement.connection_current.return_value=True
+        supervisor._ingress=scheduler
+        lane={"lease":{"lease_id":"lease"}}
+        bindings=mock.Mock()
+        bindings.wait_admission.return_value=True
+        ingress,upstream,listener=mock.Mock(),mock.Mock(),mock.Mock()
+        def relay(*args,**kwargs):
+            authorize=kwargs["authorize_fn"]
+            self.assertTrue(authorize())
+            supervisor._ingress=replacement
+            self.assertFalse(authorize())
+            replacement.connection_current.assert_not_called()
+            return "fixture"
+        with mock.patch.object(supervisor,"_authority_current",return_value=True), \
+                mock.patch.object(runtime,"relay_bidirectional",side_effect=relay):
+            result=supervisor._relay_admitted_ingress(lane,bindings,("key",ingress,upstream),
+                scheduler=scheduler,listener=listener,proxy_name="proxy")
+            self.assertEqual(result["state"],"CLOSED")
+            bindings.close_connection.assert_called_once_with("key",ingress,upstream)
+
+    @unittest.skipUnless(sys.platform=="linux","native per-lease ingress ownership")
+    def test_shared_scheduler_exact_connection_fence_preserves_other_lease(self):
+        import socket
+        import threading
+        import time
+        from unittest import mock
+        import frp_frontend as frontend
+        from contextlib import ExitStack
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(self.root))
+        peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.generation=mock.Mock(base=self.root.resolve())
+        peer.current.return_value=True
+        peer._route_listener_current.return_value=True
+        routes={name:{"lease_id":"lease-"+name,"route":{"publication_id":name,
+            "proxy_name":"proxy-"+name},"mode":"HTTP"} for name in ("a","b")}
+        entered={name:threading.Event() for name in routes}
+        closed={name:threading.Event() for name in routes}
+        received={}
+        with ExitStack() as stack:
+            listeners={}
+            clients={}
+            for name in routes:
+                path=str(self.root/("slot-"+name+".sock"))
+                listener=stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                listener.bind(path)
+                listener.listen(4)
+                listeners[name]=(listener,path,(1,2,3,4))
+                clients[name]=stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                clients[name].settimeout(5)
+            peer.listeners=listeners
+            peer.accept.side_effect=lambda l,r:(l.accept()[0],("fixture",))
+            scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,routes,capacity=4)
+            supervisor._ingress=scheduler
+            def relay(lease_id,**kwargs):
+                conn,_=kwargs["accepted"]
+                name=lease_id[-1]
+                received[name]=conn
+                entered[name].set()
+                try:
+                    while conn.recv(1):
+                        conn.sendall(b"y")
+                finally:
+                    closed[name].set()
+            supervisor.relay_frontend_ingress=mock.Mock(side_effect=relay)
+            scheduler.start()
+            try:
+                for name in routes:
+                    clients[name].connect(listeners[name][1])
+                    self.assertTrue(entered[name].wait(5))
+                    self.assertTrue(scheduler.connection_current(received[name],"lease-"+name,
+                        listeners[name][0],"proxy-"+name))
+                self.assertFalse(scheduler.connection_current(received["a"],"lease-b",
+                    listeners["b"][0],"proxy-b"))
+                self.assertFalse(scheduler.connection_current(received["a"],"lease-a",
+                    listeners["b"][0],"proxy-a"))
+                self.assertTrue(scheduler.fence_lease("lease-a"))
+                self.assertTrue(closed["a"].wait(5))
+                deadline=time.monotonic()+5
+                while not scheduler.lease_connections_drained("lease-a") and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertTrue(scheduler.lease_connections_drained("lease-a"))
+                self.assertFalse(scheduler.lease_admission_current("lease-a"))
+                self.assertTrue(scheduler.lease_admission_current("lease-b"))
+                self.assertFalse(scheduler.connection_current(received["a"],"lease-a",
+                    listeners["a"][0],"proxy-a"))
+                self.assertTrue(scheduler.connection_current(received["b"],"lease-b",
+                    listeners["b"][0],"proxy-b"))
+                clients["b"].sendall(b"x")
+                self.assertEqual(clients["b"].recv(1),b"y")
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as denied:
+                    denied.settimeout(5)
+                    denied.connect(listeners["a"][1])
+                    self.assertEqual(denied.recv(1),b"")
+                self.assertEqual(supervisor.relay_frontend_ingress.call_count,2)
+                self.assertTrue(scheduler.current())
+                self.assertTrue(scheduler.owns_lease("lease-a"))
+                self.assertFalse(scheduler.paths_absent())
+                self.assertFalse(scheduler.fence_lease("unknown"))
+            finally:
+                scheduler.retire()
+                scheduler._thread.join(5)
+            self.assertTrue(scheduler.reaped())
+            self.assertTrue(closed["b"].is_set())
 
     @unittest.skipUnless(sys.platform=="linux","native mixed ingress scheduler")
     def test_mixed_ingress_scheduler_shares_capacity_and_accept_owner(self):

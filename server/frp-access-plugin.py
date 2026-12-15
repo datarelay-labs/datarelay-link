@@ -985,8 +985,11 @@ class PrivateWebRelaySupervisor:
             lane["fence"].retire()
             ingress=getattr(self,"_ingress",None)
             if ingress is not None and ingress.owns_lease(lease_id):
-                # Stop all routes of this generation: its review is atomic.
-                # Never wait for ingress workers while holding supervisor lock.
+                # Fence exact lease connections before child shutdown.
+                # The current frontend journal is still atomic, so retain
+                # its existing full-generation retirement until handover
+                # can prove independent resource ownership.
+                ingress.fence_lease(lease_id)
                 ingress.retire()
             for (owned_lease,_),owner in getattr(self,"_direct_ingress",{}).items():
                 if owned_lease==lease_id:
@@ -1242,10 +1245,11 @@ class PrivateWebRelaySupervisor:
                     or not isinstance(owner,frontend.NativeDirectIngressListener)
                     or owner.listener is not listener or not self._authority_current(lane)
                     or self._ingress is not scheduler or scheduler.direct.get((lease_id,proxy_name)) is not owner
-                    or scheduler._stop.is_set()):
+                    or not scheduler.connection_current(accepted[0],lease_id,listener,proxy_name)):
                 raise ValueError("isolated ingress source authority unavailable")
         accepted=bindings.accept_direct(listener,proxy_name,owner=owner,scheduler=scheduler,accepted=accepted)
-        return self._relay_admitted_ingress(lane,bindings,accepted,frontend_peer=owner)
+        return self._relay_admitted_ingress(lane,bindings,accepted,scheduler=scheduler,
+            listener=listener,proxy_name=proxy_name,frontend_peer=owner)
 
     def _verified_public_web_lease(self,lane,route):
         """Only the current, proven installed public scheduler can enter policy.
@@ -1273,6 +1277,7 @@ class PrivateWebRelaySupervisor:
                     or type(peer.generation) is not tls.NativeInstalledRelayFrontendGeneration
                     or not peer.installed_resources.transferred
                     or not scheduler.current()
+                    or not scheduler.lease_admission_current(lease["lease_id"])
                     or item is None or item["lease_id"]!=lease["lease_id"] or item["route"]!=route
                     or not peer._route_listener_current(route)
                     or not self._authority_current(lane)):
@@ -1323,7 +1328,7 @@ class PrivateWebRelaySupervisor:
                     or frontend_peer.generation.base!=Path(self._plane.root).resolve()
                     or not self._authority_current(lane)
                     or self._ingress is not scheduler or scheduler.peer is not frontend_peer
-                    or scheduler._stop.is_set()):
+                    or not scheduler.connection_current(accepted[0],lease_id,listener,proxy_name)):
                 raise ValueError("isolated frontend ingress authority unavailable")
             plane,error,_=self._cache.open_isolated()
             try:
@@ -1347,11 +1352,12 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("frontend ingress protocol mismatch")
             tls_origin=(route if expected=="HTTP" and route["application"]=="https" else None)
         accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted)
-        return self._relay_admitted_ingress(lane,bindings,accepted,
-            frontend_peer=frontend_peer,tls_origin=tls_origin,
+        return self._relay_admitted_ingress(lane,bindings,accepted,scheduler=scheduler,
+            listener=listener,proxy_name=proxy_name,frontend_peer=frontend_peer,tls_origin=tls_origin,
             idle_timeout=plan["topology"]["idle_timeout_seconds"])
 
-    def _relay_admitted_ingress(self,lane,bindings,accepted,*,frontend_peer=None,tls_origin=None,idle_timeout=None):
+    def _relay_admitted_ingress(self,lane,bindings,accepted,*,scheduler,listener,proxy_name,
+                                frontend_peer=None,tls_origin=None,idle_timeout=None):
         import frp_frontend as frontend
         import frp_egress_runtime as runtime
         key,ingress,upstream=accepted
@@ -1362,9 +1368,9 @@ class PrivateWebRelaySupervisor:
             # when selected); not the Egress policy evaluator. The canonical
             # Remote Access decision was made above by the native callback.
             def authorized():
-                scheduler=getattr(self,"_ingress",None)
-                return (self._authority_current(lane) and scheduler is not None
-                        and not scheduler._stop.is_set() and
+                return (self._authority_current(lane)
+                        and getattr(self,"_ingress",None) is scheduler
+                        and scheduler.connection_current(ingress,lane["lease"]["lease_id"],listener,proxy_name) and
                         (frontend_peer is None or (
                             frontend_peer.current(frontend_peer.route)
                             if isinstance(frontend_peer,frontend.NativeDirectIngressListener)
@@ -1660,7 +1666,11 @@ class SharedRelayIngressScheduler:
         self._web_listeners=peer.listeners if peer is not None else {}
         self._lock=threading.Lock()
         self._stop=threading.Event()
+        # Listener generation and accepted connection ownership are separate.
+        # A fenced lease cannot acquire a new connection on this scheduler;
+        # its recorded listeners remain owned until the generation retires.
         self._active={}
+        self._fenced_leases=set()
         self._capacity=capacity
         self._closed=False
         self._failed=False
@@ -1729,6 +1739,48 @@ class SharedRelayIngressScheduler:
         return (any(item["lease_id"]==lease_id for item in self.routes.values())
                 or any(key[0]==lease_id for key in self.direct))
 
+    def lease_admission_current(self,lease_id):
+        with self._lock:
+            return (not self._stop.is_set() and not self._failed
+                    and lease_id not in self._fenced_leases and self.owns_lease(lease_id))
+
+    def connection_current(self,conn,lease_id,listener,proxy_name):
+        """Pin every accepted socket to its original scheduler and exact route."""
+        with self._lock:
+            if (self._stop.is_set() or self._failed or lease_id in self._fenced_leases
+                    or self._active.get(conn)!=(lease_id,listener,proxy_name)):
+                return False
+            direct=self.direct.get((lease_id,proxy_name))
+            if direct is not None and direct.listener is listener:
+                return True
+            return any(item["lease_id"]==lease_id and item["route"]["proxy_name"]==proxy_name
+                       and self._web_listeners[rid][0] is listener
+                       for rid,item in self.routes.items())
+
+    def fence_lease(self,lease_id):
+        """Reject new traffic and interrupt only this lease's accepted sockets.
+
+        Listener ownership and durable port quarantine are NOT released by
+        this operation. The frontend owner still controls generation teardown.
+        """
+        import socket
+        with self._lock:
+            if not self.owns_lease(lease_id):
+                return False
+            self._fenced_leases.add(lease_id)
+            for conn,identity in self._active.items():
+                if identity[0]==lease_id:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            return True
+
+    def lease_connections_drained(self,lease_id):
+        with self._lock:
+            return (lease_id in self._fenced_leases
+                    and not any(identity[0]==lease_id for identity in self._active.values()))
+
     def _authority_current(self):
         return ((self.peer is None or self.peer.current())
                 and all(owner.current(owner.route) for owner in self.direct.values()))
@@ -1772,10 +1824,11 @@ class SharedRelayIngressScheduler:
                         try:
                             conn.settimeout(3)
                             with self._lock:
-                                if self._stop.is_set() or len(self._active)>=self._capacity:
+                                if (self._stop.is_set() or item["lease_id"] in self._fenced_leases
+                                        or len(self._active)>=self._capacity):
                                     conn.close()
                                     continue
-                                self._active[conn]=item["lease_id"]
+                                self._active[conn]=(item["lease_id"],listener,item["route"]["proxy_name"])
                             if not self._pool.submit(lambda c=conn,r=receipt,l=listener,i=item:
                                                      self._serve(c,r,l,i)):
                                 with self._lock:
@@ -1800,7 +1853,7 @@ class SharedRelayIngressScheduler:
 
     def _serve(self,conn,receipt,listener,item):
         try:
-            if self._stop.is_set():
+            if not self.connection_current(conn,item["lease_id"],listener,item["route"]["proxy_name"]):
                 return
             if item["mode"]=="DIRECT":
                 self.supervisor.relay_direct_ingress(item["lease_id"],listener=listener,
