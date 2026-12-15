@@ -73,6 +73,133 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.worker(self.root),0)
         self.assertEqual(events,["open","close"])
 
+    def test_normal_worker_selects_only_canonical_installed_managed_lifecycle(self):
+        import drlink_mgmt_sync as mgmt
+        from contextlib import nullcontext
+        with mock.patch.object(mgmt,"agent_management_transport",return_value=nullcontext()), \
+                mock.patch.object(lifecycle,"_normal_installed_managed_state",return_value=Path("/etc/frp/client-state.json")), \
+                mock.patch.object(lifecycle,"_relay_lock") as lock, \
+                mock.patch.object(lifecycle,"_worker_loop",return_value=0) as loop:
+            self.assertEqual(lifecycle.worker(None),0)
+            relay=loop.call_args.kwargs["relay"]
+            self.assertIsInstance(relay,lifecycle.ManagedPrivateRelayLifecycle)
+            self.assertTrue(relay.require_hint)
+            self.assertTrue(relay.suspended)
+            lock.assert_not_called()
+        self.assertIsNone(lifecycle._normal_installed_managed_state(self.root))
+        with mock.patch.object(sys,"platform","darwin"):
+            self.assertIsNone(lifecycle._normal_installed_managed_state(None))
+
+    def test_normal_worker_hint_requires_fresh_review_and_releases_lazy_owner(self):
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        from frp_control_locks import ExclusiveFileLock,LockTimeout
+        root=Path(self.root)
+        state=root/"etc/frp/client-state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text("{}")
+        base=root/"private"
+        base.mkdir(mode=0o700)
+        attempt=base/("attempt-"+"a"*32)
+        def provision(_):
+            attempt.mkdir(mode=0o700)
+            return attempt
+        agent=mock.Mock(root=root,workspace=attempt,installed=False)
+        agent.reconcile.return_value={"state":"CHILD_STARTED"}
+        review={"state":"REVIEWED_INTENT","managed_lifecycle":True,"retained_lease":None,
+                "server_epoch":"epoch","plan_digest":"b"*64,"managed_next_sequence":1}
+        lease={"lease_id":"c"*32}
+        owner_lock=state.with_name("client-private-relay-owner.lock")
+        with mock.patch.object(lifecycle,"_normal_installed_managed_state",return_value=state), \
+                mock.patch.object(PrivateWebRelayAgent,"INSTALLED_WORKSPACE",base), \
+                mock.patch.object(PrivateWebRelayAgent,"provision_installed_attempt",side_effect=provision) as create, \
+                mock.patch("drlink_frpc_supervisor.PrivateWebRelayAgent",wraps=PrivateWebRelayAgent) as factory, \
+                mock.patch.object(mgmt,"request_private_web_relay_review",return_value=review) as inspect, \
+                mock.patch.object(mgmt,"request_private_web_relay_reservation",return_value=lease) as reserve, \
+                mock.patch.object(mgmt,"request_private_web_relay_lease_action") as revoke:
+            # Use real lock and history handling in the isolated fixture.
+            factory.INSTALLED_WORKSPACE=base
+            factory.INSTALLED_BINARY=PrivateWebRelayAgent.INSTALLED_BINARY
+            factory.provision_installed_attempt=create
+            factory.return_value=agent
+            relay=lifecycle._normal_installed_managed_relay(self.root)
+            relay.root=self.root
+            relay.retry_seconds=0
+            relay.tick()
+            inspect.assert_not_called()
+            self.assertFalse(owner_lock.exists())
+            relay.resume()
+            with ExclusiveFileLock(owner_lock,timeout=0):
+                relay.tick()
+                create.assert_not_called()
+                reserve.assert_not_called()
+            (state.parent/"apply-pending.json").write_text("retained")
+            relay.tick()
+            create.assert_not_called()
+            (state.parent/"apply-pending.json").unlink()
+            # Unknown historical material is not erased or adopted.
+            old=base/("attempt-"+"d"*32)
+            old.mkdir(mode=0o700)
+            (old/"unknown").write_text("retained")
+            relay.tick()
+            create.assert_not_called()
+            self.assertEqual((old/"unknown").read_text(),"retained")
+            (old/"unknown").unlink()  # test fixture only
+            old.rmdir()
+            relay.tick()
+            reserve.assert_called_once()
+            self.assertEqual(relay.session.lease,lease)
+            with self.assertRaises(LockTimeout),ExclusiveFileLock(owner_lock,timeout=0):
+                pass
+            relay.suspend()
+            agent.stop.assert_called_once()
+            revoke.assert_called_once_with(root=self.root,lease=lease,action="revoke")
+            self.assertIsNone(relay.session)
+            self.assertTrue(lifecycle._managed_relay_history_clear(base))
+            with ExclusiveFileLock(owner_lock,timeout=0):
+                pass
+
+    def test_normal_worker_uses_latest_heartbeat_hint_without_changing_legacy_loop(self):
+        import drlink_mcp_runtime as runtime
+        relay=lifecycle.ManagedPrivateRelayLifecycle(self.root,mock.Mock(),require_hint=True)
+        events=[]
+        def tick(**kwargs):
+            events.append(relay.suspended)
+        results=iter([{"status":"HEARTBEAT"},
+            {"status":"HEARTBEAT","web_relay_review_v3":True},
+            {"status":"DEFERRED","web_relay_review_v3":True},
+            {"status":"HEARTBEAT","web_relay_review_v3":True},
+            {"status":"HEARTBEAT"}])
+        def heartbeat(_):
+            try:
+                return next(results)
+            except StopIteration:
+                raise KeyboardInterrupt
+        with mock.patch.object(relay,"tick",side_effect=tick), \
+                mock.patch.object(lifecycle,"reconcile_once",side_effect=heartbeat), \
+                mock.patch.object(runtime,"publish_runtime_metrics"), \
+                mock.patch.object(lifecycle.time,"monotonic",side_effect=range(0,10000,60)), \
+                mock.patch.object(lifecycle.time,"sleep"):
+            self.assertEqual(lifecycle._worker_loop(self.root,relay=relay),0)
+        self.assertEqual(events,[True,False,True,False,True])
+
+    def test_heartbeat_hint_survives_normal_reconciliation_only_when_true(self):
+        with mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+                mock.patch.object(lifecycle,"heartbeat_once",side_effect=[
+                    {"web_relay_review_v3":True},{"web_relay_review_v3":False},
+                    {"web_relay_review_v3":True,"reconcile_required":True}]), \
+                mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+                mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+                mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+                mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+                mock.patch.object(v24,"synchronize_agent_remote_services",
+                                  return_value={"status":"SYNCHRONIZED"}) as sync:
+            self.assertIs(lifecycle.reconcile_once(self.root)["web_relay_review_v3"],True)
+            self.assertNotIn("web_relay_review_v3",lifecycle.reconcile_once(self.root))
+            result=lifecycle.reconcile_once(self.root)
+            self.assertEqual(result,{"status":"SYNCHRONIZED","web_relay_review_v3":True})
+            sync.assert_called_once()
+
     def test_pending_apply_prevents_worker_runtime_mutation(self):
         etc = Path(self.root) / "etc/frp"
         etc.mkdir(parents=True)

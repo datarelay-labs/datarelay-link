@@ -3388,7 +3388,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "AND COALESCE(m.runtime_verified, 0) = 0 LIMIT 1",
         (machine_id,),
     ).fetchone() is not None
-    return {
+    result = {
         "ok": True,
         "state": client["agent_lifecycle_state"] if client else state,
         "heartbeat_at": client["agent_heartbeat_at"] if client else None,
@@ -3402,6 +3402,22 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "server_epoch": (requests[0]["epoch"] if requests else v24.current_server_epoch(plane))
                         if "epoch_v1" in negotiated else None,
     }
+    # Additive owner-only discovery hint, not a grant or activation receipt.
+    # The signed v3 review still checks exact selection, plan, identity,
+    # retained lease, issuance fence and capacity before reservation.
+    if state=="connected" and auth.client.get("mgmt_mac_key"):
+        from frp_frontend import _managed_relay_selected
+        from frp_server_config import load_config
+        try:
+            candidate=plane.conn.execute(
+                "SELECT 1 FROM published_services WHERE client_id=? AND released=0 "
+                "AND publication_mode='fqdn' LIMIT 1",(machine_id,)).fetchone()
+            if candidate and _managed_relay_selected(plane,load_config(
+                    Path(plane.root or '/')/'etc/drlink/config.json')):
+                result["web_relay_review_v3"]=True
+        except (OSError,ValueError,TypeError,KeyError):
+            pass  # optional Relay discovery must not suppress ordinary presence
+    return result
 
 
 DEFERRED_CLAIM = object()

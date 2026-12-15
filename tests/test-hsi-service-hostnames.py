@@ -729,6 +729,27 @@ class HsiServiceHostnames(unittest.TestCase):
         row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(publication["id"],)).fetchone()
         self.assertEqual(tuple(row),(0,None))
 
+    def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
+        import drlink_mgmt_sync as mgmt
+        cfg={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+            "deployment_mode":"single443","frp_control_public_port":443,
+            "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(cfg))
+        self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True)
+        auth=mgmt.MgmtAuthContext(OWNER_A,{"mgmt_mac_key":"a"*64},"fixture",1)
+        other=mgmt.MgmtAuthContext(OWNER_B,{"mgmt_mac_key":"b"*64},"fixture",1)
+        legacy=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1)
+        with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=True):
+            response=mgmt.server_report_agent_lifecycle(self.plane,auth,{"state":"connected"})
+            self.assertIs(response["web_relay_review_v3"],True)
+            for identity,state in ((other,"connected"),(legacy,"connected"),(auth,"disconnected")):
+                response=mgmt.server_report_agent_lifecycle(self.plane,identity,{"state":state})
+                self.assertNotIn("web_relay_review_v3",response)
+        with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=False):
+            self.assertNotIn("web_relay_review_v3",mgmt.server_report_agent_lifecycle(
+                self.plane,auth,{"state":"connected"}))
+
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket
         import struct

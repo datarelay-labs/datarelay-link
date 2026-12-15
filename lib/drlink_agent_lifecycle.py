@@ -165,10 +165,19 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 heartbeat = retried
                 server_requests_reconciliation = (server_requests_reconciliation or
                                                   bool(heartbeat.get("reconcile_required")))
+        # An additive hint avoids probing legacy Servers on every heartbeat.
+        # It is not reservation authority: a fresh signed v3 review is still
+        # required before any local private material or remote write.
+        def relay_hint(result):
+            if ((heartbeat or {}).get("web_relay_review_v3") is True
+                    and isinstance(result,dict)):
+                return {**result,"web_relay_review_v3":True}
+            return result
+
         requests = (heartbeat or {}).get("remote_service_requests") or []
         if requests:
             from drlink_v24 import apply_managed_remote_service_requests
-            return apply_managed_remote_service_requests(plane, requests, root=root)
+            return relay_hint(apply_managed_remote_service_requests(plane, requests, root=root))
         local_reconciliation_needed = reconciliation_needed(plane)
         local_verification_retry = (
             not local_reconciliation_needed
@@ -177,7 +186,7 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         )
         if (not server_requests_reconciliation and not local_reconciliation_needed
                 and not local_verification_retry and not reconnect_sync):
-            return {"status": "HEARTBEAT", "updated": 0}
+            return relay_hint({"status": "HEARTBEAT", "updated": 0})
         # A verification retry must not replay unchanged desired
         # services or replace a currently verified FRP generation. The signed
         # no-op path checks the current Agent runtime and every Server ACK;
@@ -185,23 +194,26 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         # full reconciliation with its original concurrency/rollback guards.
         if ((server_requests_reconciliation or local_verification_retry)
                 and not local_reconciliation_needed and not reconnect_sync):
-            return synchronize_agent_remote_services(
+            return relay_hint(synchronize_agent_remote_services(
                 plane, root=root, force_runtime=False,
                 server_verification_only=True,
-            )
+            ))
         # Reconnect after a lost heartbeat: the Server catalog may have changed
         # meanwhile, so run the normal full reconciliation exactly once.
         result = synchronize_agent_remote_services(plane, root=root, force_runtime=False)
         if reconnect_sync and str((result or {}).get("status") or "").upper() != "OFFLINE":
             _reconnect_sync_pending = False
-        return result
+        return relay_hint(result)
     finally:
         plane.close()
 
 def worker(root: Optional[str] = None) -> int:
     from drlink_mgmt_sync import agent_management_transport
     with agent_management_transport():
-        return _worker_loop(root)
+        relay=_normal_installed_managed_relay(root)
+        if relay is None:
+            return _worker_loop(root)
+        return _worker_loop(root,relay=relay)
 
 
 def _relay_lock(path):
@@ -357,9 +369,11 @@ class ManagedPrivateRelayLifecycle:
     another review; an uncertain local child or ambiguous write consumes the
     managed run. Durable unfinished markers also fence restart.
     """
-    def __init__(self,root,agent_factory,*,retry_seconds=30):
+    def __init__(self,root,agent_factory,*,retry_seconds=30,prepare_owner=None,require_hint=False):
         self.root=str(root)
         self.agent_factory=agent_factory
+        self.prepare_owner=prepare_owner
+        self.require_hint=require_hint
         self.retry_seconds=retry_seconds
         self.session=None
         self.finished=False
@@ -375,6 +389,8 @@ class ManagedPrivateRelayLifecycle:
     def _finish(self):
         session=self.session
         if session is None:
+            if self.prepare_owner is not None:
+                self._release_stopped_owner()
             return
         try:
             session.retire()
@@ -403,6 +419,8 @@ class ManagedPrivateRelayLifecycle:
             raise
         self.session=None
         self.next_review=time.monotonic()+self.retry_seconds
+        if self.prepare_owner is not None:
+            self._release_stopped_owner()
 
     def suspend(self):
         self.suspended=True
@@ -432,14 +450,25 @@ class ManagedPrivateRelayLifecycle:
                     or review.get('retained_lease') is not None):
                 return
             from frp_frontend import _managed_relay_identity
-            agent=self.agent_factory()
-            attempt=_managed_relay_identity({'attempt_id':agent.workspace.name.removeprefix('attempt-'),
-                'sequence':review.get('managed_next_sequence')})
-            _store_relay_receipt(agent.workspace,
-                {'state':'ATTEMPT','server_epoch':review['server_epoch'],
-                 'plan_digest':review['plan_digest'],'managed_attempt':attempt},marker='managed-attempt.json')
-            self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
-                digest=review['plan_digest'],managed=True,managed_attempt=attempt)
+            try:
+                if self.prepare_owner is not None:
+                    self.release_owner=self.prepare_owner()
+                    if self.release_owner is None:
+                        return  # busy or unfinished history; ordinary worker continues
+                agent=self.agent_factory()
+                attempt=_managed_relay_identity({'attempt_id':agent.workspace.name.removeprefix('attempt-'),
+                    'sequence':review.get('managed_next_sequence')})
+                _store_relay_receipt(agent.workspace,
+                    {'state':'ATTEMPT','server_epoch':review['server_epoch'],
+                     'plan_digest':review['plan_digest'],'managed_attempt':attempt},marker='managed-attempt.json')
+                self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
+                    digest=review['plan_digest'],managed=True,managed_attempt=attempt)
+            except (OSError,ValueError,TypeError,KeyError):
+                # No reserve or child start took place. Preserve incomplete
+                # local evidence, do not terminate ordinary reconciliation.
+                self.finished=True
+                self._release_stopped_owner()
+                return
         try:
             self.session.tick(stopping=stopping)
         except Exception:
@@ -492,6 +521,10 @@ def _managed_relay_attempts(base):
             raise ValueError('managed Relay attempt ownership unavailable')
         marker=attempt/'managed-attempt.json'
         if not os.path.lexists(marker):
+            # Cold explicit attempts may have material but no managed
+            # marker. Never treat nonempty unknown history as absence.
+            if any(attempt.iterdir()):
+                raise ValueError('unidentified private Relay attempt history')
             continue
         intent=_managed_receipt(marker)
         if (set(intent)-{'managed_attempt'}!={'state','server_epoch','plan_digest'} or intent['state']!='ATTEMPT'
@@ -644,6 +677,68 @@ def installed_managed_relay_recover():
             return reconcile_stopped_managed_relay('/',PrivateWebRelayAgent.INSTALLED_WORKSPACE)
 
 
+def _normal_installed_managed_state(root):
+    """Only canonical root-owned installed Linux Agent, never fixture/macOS/Windows."""
+    import sys
+    import stat
+    from drlink_control_db import resolve_root
+    from drlink_v24 import detect_cli_role
+    from drlink_v24_runtime import _client_state_path
+    if (sys.platform!='linux' or os.geteuid()!=0 or root not in (None,'','/')
+            or resolve_root(None) not in ('','/') or detect_cli_role('/')!='agent'):
+        return None
+    state=_client_state_path('/')
+    if state!=Path('/etc/frp/client-state.json'):
+        return None
+    try:
+        for parent in state.parents:
+            info=parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                    or info.st_mode&0o022 or parent.resolve(strict=True)!=parent):
+                return None
+        info=state.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or state.resolve(strict=True)!=state):
+            return None
+    except OSError:
+        return None
+    return state
+
+
+def _normal_installed_managed_relay(root):
+    """Lazy normal-worker integration; no new service, unit flag or policy."""
+    state=_normal_installed_managed_state(root)
+    if state is None:
+        return None
+    import secrets
+    from frp_control_locks import LockTimeout
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    def prepare():
+        owner=ExitStack()
+        try:
+            if _normal_installed_managed_state(root)!=state:
+                return None
+            owner.enter_context(_relay_lock(state.with_name('client-private-relay-owner.lock')))
+            # Never race a maintenance writer while inspecting local state.
+            # Session tick rechecks both locks and pending state before reserve.
+            with ExitStack() as locks:
+                for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                    locks.enter_context(_relay_lock(state.with_name(name)))
+                if (_relay_pending(state) or not _managed_relay_history_clear(
+                        PrivateWebRelayAgent.INSTALLED_WORKSPACE)):
+                    owner.close()
+                    return None
+            return owner.close
+        except (OSError,ValueError,LockTimeout):
+            owner.close()
+            return None
+    def create():
+        workspace=PrivateWebRelayAgent.provision_installed_attempt(secrets.token_hex(16))
+        return PrivateWebRelayAgent('/',workspace=workspace,
+            binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
+    return ManagedPrivateRelayLifecycle('/',create,prepare_owner=prepare,require_hint=True)
+
+
 def installed_managed_relay_start():
     """Internal selected Linux worker; no unit/default activation change."""
     import secrets
@@ -727,7 +822,8 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                     status = "OFFLINE"
                 failed = status in ("OFFLINE", "DEGRADED", "DEFERRED")
                 if isinstance(relay,ManagedPrivateRelayLifecycle):
-                    if failed or status=="PAUSED":
+                    if (failed or status=="PAUSED"
+                            or relay.require_hint and (result or {}).get("web_relay_review_v3") is not True):
                         relay.suspend()
                     else:
                         relay.resume()
@@ -749,7 +845,13 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
             if not stopping:
                 delay=max(0,next_reconcile-time.monotonic())
                 if relay is not None and not relay.finished:
-                    delay=min(delay,1)  # bounded lease/SIGTERM observation
+                    if isinstance(relay,ManagedPrivateRelayLifecycle) and relay.require_hint:
+                        if relay.session is not None:
+                            delay=min(delay,1)
+                        elif not relay.suspended:
+                            delay=min(delay,max(0,relay.next_review-time.monotonic()))
+                    else:
+                        delay=min(delay,1)  # bounded lease/SIGTERM observation
                 time.sleep(delay)
         return 0
     finally:
