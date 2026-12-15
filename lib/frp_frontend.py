@@ -1974,7 +1974,7 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -1986,7 +1986,7 @@ class NativeWebIngressResources:
                 or not directory.is_absolute() or directory.resolve(strict=True)!=directory
                 or root not in directory.parents or type(worker_uid) is not int or worker_uid<=0
                 or os.geteuid() not in (0,worker_uid)
-                or type(http_port) is not int or not 1024<http_port<=65535):
+                or type(http_port) is not int or not 1024<http_port<=65535 or type(ipv6) is not bool):
             raise ValueError('isolated web resource ownership unavailable')
         info=workspace.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
@@ -2011,6 +2011,7 @@ class NativeWebIngressResources:
         self.plan=deepcopy(plan)
         self.bindings=deepcopy(relay_bindings)
         self.http_port=http_port
+        self.ipv6=ipv6
         self.transaction_id=secrets.token_hex(16)
         self.prior_sha256=prior_sha256
         self.candidate_sha256=None
@@ -2160,7 +2161,7 @@ class NativeWebIngressResources:
                 raise ValueError('web listener identity changed')
         return deepcopy({'plan':self.plan,'relay_bindings':self.bindings,
             'certificate_files':self.cert_files,'origin_trust_files':self.trust_files,
-            'http_port':self.http_port,'ipv6':False})
+            'http_port':self.http_port,'ipv6':self.ipv6})
 
     def prepare_peer(self,generation,digest):
         if self.peer is not None or self.transferred:
@@ -2356,7 +2357,7 @@ class NativeWebIngressFrontendPeer:
             return False
 
 
-def _read_native_ingress_source(connection,mode):
+def _read_native_ingress_source(connection,mode,*,deadline=None):
     """Source framing only after exact Unix peer authentication.
 
     Strip the stream PROXY v1 envelope; HTTP uses the worker-generated
@@ -2366,7 +2367,7 @@ def _read_native_ingress_source(connection,mode):
     """
     import socket
     import time
-    deadline=time.monotonic()+3
+    deadline=min(time.monotonic()+3,deadline) if deadline is not None else time.monotonic()+3
     previous=connection.gettimeout()
     try:
         if mode=='TLS_PASSTHROUGH':

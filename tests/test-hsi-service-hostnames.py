@@ -1546,6 +1546,42 @@ class HsiServiceHostnames(unittest.TestCase):
                 # The probe only sent its ClientHello; no application origin
                 # response or policy decision is fabricated.
 
+    def test_native_web_probe_ipv6_source_and_total_deadline(self):
+        import socket
+        import time
+        from contextlib import closing
+        tls=drlink_mcp_tls
+        probe=object.__new__(tls.NativeWebRouteProof)
+        self.assertEqual(probe.validate_ipv6_source("FD00:0:0::1"),"fd00::1")
+        for invalid in ("::1","::","::ffff:10.1.1.1","fe80::1","fd00::1%eth0","8.8.8.8"):
+            with self.assertRaises(ValueError):
+                probe.validate_ipv6_source(invalid)
+        probe.source="fd00::1"
+        probe.port=443
+        probe.deadline=time.monotonic()+10
+        route={"hostname":"portal.example.test","tls_mode":"passthrough","public_scheme":"https"}
+        expected={"web_review":{"http_port":18480}}
+        hello=probe._hello(route["hostname"])
+        for source,accepted in (("fd00::1",True),("fd00::2",False)):
+            client,remote=socket.socketpair()
+            ingress,writer=socket.socketpair()
+            with closing(client),closing(remote),closing(ingress),closing(writer):
+                writer.sendall(("PROXY TCP6 "+source+" ::1 49200 443\r\n").encode()+hello)
+                with mock.patch.object(probe,"_hello",return_value=hello), \
+                     mock.patch.object(probe,"_open",return_value=client), \
+                     mock.patch.object(probe,"_accept",return_value=ingress):
+                    self.assertEqual(probe._positive(route,expected,set()),accepted)
+        with mock.patch.object(tls.socket,"create_connection") as connect:
+            connect.return_value.getsockname.return_value=("fd00::1",49200,0,0)
+            probe._open(443)
+            self.assertEqual(connect.call_args.args[0],("::1",443))
+            self.assertEqual(connect.call_args.kwargs["source_address"],("fd00::1",0))
+            probe.deadline=time.monotonic()-1
+            connect.reset_mock()
+            with self.assertRaisesRegex(ValueError,"deadline"):
+                probe._open(443)
+            connect.assert_not_called()
+
     def test_native_web_probe_http_rejects_forged_source_and_forwarded(self):
         import socket
         from contextlib import closing

@@ -1513,7 +1513,7 @@ class SharedRelayFrontendOwner:
                 self.retire_ingress()
                 raise
 
-    def stage_web_ingress(self,*,http_port):
+    def stage_web_ingress(self,*,http_port,ipv6_source=None):
         """Derive all resources from current supervised leases, not request data.
 
         Staging alone never writes frontend.conf, reloads nginx, or delivers
@@ -1561,12 +1561,14 @@ class SharedRelayFrontendOwner:
                         "address":"127.0.0.1","port":r["relay_port"]}
             if http_port in reserved:
                 raise ValueError("shared web HTTP port conflicts with a leased port")
+            if ipv6_source is not None:
+                ipv6_source=tls.NativeWebRouteProof.validate_ipv6_source(ipv6_source)
             cfg=load_config(self.generation.base/"etc/drlink/config.json")
             resources=frontend.NativeWebIngressResources(plane,plan,
                 workspace=self.supervisor._workspace,relay_bindings=bindings,
                 directory=cfg["isolated_source_socket_dir"],
                 worker_uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid,http_port=http_port,
-                prior_sha256=self.sha256)
+                prior_sha256=self.sha256,ipv6=ipv6_source is not None)
             self._web_stage={"resources":resources,"prior_sha256":self.sha256,
                              "candidate_sha256":None,"peer":None}
             self.supervisor._web_resources=resources
@@ -1579,7 +1581,7 @@ class SharedRelayFrontendOwner:
                 self._web_stage.update(candidate_sha256=digest,peer=peer)
                 self.generation.prepare_web_probe(peer,
                     source_address=self.generation.verify_routes.management_contract.source_address,
-                    port=port)
+                    port=port,ipv6_source=ipv6_source)
                 return {"state":"STAGED","activation":"NOT_ACTIVE","config_sha256":digest,
                         "review_digest":tls._web_frontend_review_digest(tls._web_frontend_review(web,reviews)),
                         "routes":len(bindings),"port":port}
