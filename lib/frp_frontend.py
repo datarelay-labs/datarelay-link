@@ -37,8 +37,6 @@ MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 86400
 ALLOCATOR_BACKEND_TLS_NAME = 'localhost'
 
 _SAFE_HOST = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
-_LISTEN_SSL_RE = re.compile(r'^(\s*)listen\s+\S+\s+ssl( proxy_protocol)?;', re.M)
-_LISTEN_PLAIN_RE = re.compile(r'^(\s*)listen\s+(\S+);', re.M)
 
 
 def normalize_deployment_mode(value):
@@ -368,57 +366,19 @@ def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=
     return selected
 
 
-def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None,
-                                 origin_trust_files=None, http_port, https_port,
-                                 tls_internal_port, stream_module_path,
-                                 pid_path, temp_root, error_log='stderr', native_socket_dir=None, native_ipv6=False):
-    """Pure nginx renderer for an isolated loopback qualification lane.
+def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files,
+                                  origin_trust_files, http_port, internal_listen,
+                                  tls_socket, tls_internal_port, native_socket_dir,
+                                  http_v6, idle):
+    """One route renderer for both isolated candidate and shared frontend.
 
-    Explicit candidate bindings represent separately provisioned test TCP
-    relays, not allocation authority. No public listener, transparent/nonlocal
-    binding, firewall, kernel routes, or live frontend is modified. The
-    existing FRP NewUserConn policy must admit each backend connection.
+    The callers own listener topology, exact reviewed binding validation,
+    certificate material lifetime and generation transactions.
     """
     import drlink_mcp_tls as tls
     from frp_hostname import normalize_web_origin_fields
-    listeners = [http_port,https_port,tls_internal_port]
-    if any(type(port) is not int or not 1024 < port <= 65535 for port in listeners) or len(set(listeners)) != 3:
-        raise ValueError('qualification listeners require distinct unprivileged ports')
-    selected = validate_web_ingress_relay_bindings(plan,relay_bindings,reserved_ports=listeners)
-    idle = remote_service_idle_timeout_seconds({'remote_service_idle_timeout_seconds':
-                                                plan['topology']['idle_timeout_seconds']})
-    module = _candidate_path(stream_module_path,'stream_module_path')
-    if not Path(module).is_file():
-        raise ValueError('nginx stream module unavailable')
-    pid_path = _candidate_path(pid_path,'pid_path')
-    temp_root = _candidate_path(temp_root,'temp_root')
-    error_log = _require_error_log(error_log)
-    if error_log not in ('stderr','/dev/stderr','stdout','/dev/stdout'):
-        error_log = _candidate_path(error_log,'error_log')
-    certificate_files = certificate_files or {}
-    origin_trust_files = origin_trust_files or {}
-    stream_routes, blocks = [], []
-    names = set()
     native=native_socket_dir is not None
-    if type(native_ipv6) is not bool or (native_ipv6 and not native):
-        raise ValueError('IPv6 candidate requires native source transport')
-    http_v6='        listen [::1]:%d;\n'%http_port if native_ipv6 else ''
-    default_http_v6='        listen [::1]:%d default_server ipv6only=on;\n'%http_port if native_ipv6 else ''
-    https_v6='        listen [::1]:%d ipv6only=on;\n'%https_port if native_ipv6 else ''
-    if native:
-        native_socket_dir=_candidate_path(str(native_socket_dir),'native ingress directory')
-        # This renderer remains a fixture candidate. The runtime separately
-        # verifies the dedicated worker directory and exact generation.
-        if any(r['application']=='https' and r['tls_mode']!='passthrough'
-               and (r.get('origin_trust')!='SERVER_MANAGED'
-                    or not r.get('origin_trust_ref')
-                    or not r.get('origin_trust_sha256')) for r in selected):
-            raise ValueError('native HTTPS origin requires reviewed Server-managed trust')
-        tls_socket=_candidate_path(str(Path(native_socket_dir)/'web-tls.sock'),'native TLS termination socket')
-        if len(os.fsencode(tls_socket))>100:
-            raise ValueError('native TLS termination socket path too long')
-    stream_protocol='        proxy_protocol on;\n' if native else '        proxy_bind $remote_addr;\n'
-    internal_listen='unix:'+tls_socket+' ssl proxy_protocol' if native else '127.0.0.1:%d ssl'%tls_internal_port
+    stream_routes,blocks,names=[],[],set()
     for route in sorted(selected,key=lambda r:r['hostname']):
         hostname = _web_ingress_name(route['hostname'])
         if hostname in names:
@@ -515,6 +475,62 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
        'proxy_bind':'' if native else '            proxy_bind $remote_addr;',
        'source_restore':('        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n' if native and scheme=='https' else ''),
        'origin_host':origin['origin_host']})
+    return stream_routes,blocks,names
+
+
+def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None,
+                                 origin_trust_files=None, http_port, https_port,
+                                 tls_internal_port, stream_module_path,
+                                 pid_path, temp_root, error_log='stderr', native_socket_dir=None, native_ipv6=False):
+    """Pure nginx renderer for an isolated loopback qualification lane.
+
+    Explicit candidate bindings represent separately provisioned test TCP
+    relays, not allocation authority. No public listener, transparent/nonlocal
+    binding, firewall, kernel routes, or live frontend is modified. The
+    existing FRP NewUserConn policy must admit each backend connection.
+    """
+    listeners = [http_port,https_port,tls_internal_port]
+    if any(type(port) is not int or not 1024 < port <= 65535 for port in listeners) or len(set(listeners)) != 3:
+        raise ValueError('qualification listeners require distinct unprivileged ports')
+    selected = validate_web_ingress_relay_bindings(plan,relay_bindings,reserved_ports=listeners)
+    idle = remote_service_idle_timeout_seconds({'remote_service_idle_timeout_seconds':
+                                                plan['topology']['idle_timeout_seconds']})
+    module = _candidate_path(stream_module_path,'stream_module_path')
+    if not Path(module).is_file():
+        raise ValueError('nginx stream module unavailable')
+    pid_path = _candidate_path(pid_path,'pid_path')
+    temp_root = _candidate_path(temp_root,'temp_root')
+    error_log = _require_error_log(error_log)
+    if error_log not in ('stderr','/dev/stderr','stdout','/dev/stdout'):
+        error_log = _candidate_path(error_log,'error_log')
+    certificate_files = certificate_files or {}
+    origin_trust_files = origin_trust_files or {}
+    native=native_socket_dir is not None
+    if type(native_ipv6) is not bool or (native_ipv6 and not native):
+        raise ValueError('IPv6 candidate requires native source transport')
+    http_v6='        listen [::1]:%d;\n'%http_port if native_ipv6 else ''
+    default_http_v6='        listen [::1]:%d default_server ipv6only=on;\n'%http_port if native_ipv6 else ''
+    https_v6='        listen [::1]:%d ipv6only=on;\n'%https_port if native_ipv6 else ''
+    if native:
+        native_socket_dir=_candidate_path(str(native_socket_dir),'native ingress directory')
+        # This renderer remains a fixture candidate. The runtime separately
+        # verifies the dedicated worker directory and exact generation.
+        if any(r['application']=='https' and r['tls_mode']!='passthrough'
+               and (r.get('origin_trust')!='SERVER_MANAGED'
+                    or not r.get('origin_trust_ref')
+                    or not r.get('origin_trust_sha256')) for r in selected):
+            raise ValueError('native HTTPS origin requires reviewed Server-managed trust')
+        tls_socket=_candidate_path(str(Path(native_socket_dir)/'web-tls.sock'),'native TLS termination socket')
+        if len(os.fsencode(tls_socket))>100:
+            raise ValueError('native TLS termination socket path too long')
+    stream_protocol='        proxy_protocol on;\n' if native else '        proxy_bind $remote_addr;\n'
+    internal_listen='unix:'+tls_socket+' ssl proxy_protocol' if native else '127.0.0.1:%d ssl'%tls_internal_port
+    stream_routes,blocks,_=_render_web_ingress_fragments(selected,
+        relay_bindings=relay_bindings,certificate_files=certificate_files,
+        origin_trust_files=origin_trust_files,http_port=http_port,
+        internal_listen=internal_listen,tls_socket=tls_socket if native else None,
+        tls_internal_port=tls_internal_port,native_socket_dir=native_socket_dir,
+        http_v6=http_v6,idle=idle)
     # The legacy loopback fixture binds both hops to the actual socket peer.
     # Native candidate mode instead uses isolated Unix worker-only transport
     # and no upstream keepalive pool; never trust public forwarded headers.
@@ -3355,6 +3371,7 @@ def render_nginx_conf(
     relay_control_reviews=None,
     isolated_source_socket_dir=None,
     isolated_source_worker=None,
+    reviewed_web_ingress=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
     service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
@@ -3423,6 +3440,14 @@ def render_nginx_conf(
         routes.update(relay_routes)
     source_dir=None
     worker_directive=''
+    web_stream=[]
+    web_http=''
+    web_tls_socket=None
+    if reviewed_web_ingress is not None and (
+            external_root is None or Path(external_root).resolve()==Path('/')
+            or not relay_control_reviews or not isolated_source_socket_dir
+            or not isolated_source_worker or service_sni_routes or external):
+        raise ValueError('reviewed web ingress requires isolated shared source topology')
     if isolated_source_socket_dir is not None or isolated_source_worker is not None:
         # Only a separately provisioned isolated worker/socket directory is
         # eligible. No installed trust or worker permissions are changed here.
@@ -3464,6 +3489,76 @@ def render_nginx_conf(
             if not stat.S_ISSOCK(st.st_mode) or st.st_uid not in (0,account.pw_uid):
                 raise ValueError('unsafe retained private source socket')
         worker_directive='user '+isolated_source_worker+' '+group+';\n'
+    if reviewed_web_ingress is not None:
+        # Internal candidate input, never an installed config setting.
+        # Public plan/bindings must be re-read by the lifecycle owner.
+        web=reviewed_web_ingress
+        if (not isinstance(web,dict) or set(web)!={
+                'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
+                or type(web['ipv6']) is not bool
+                or not isinstance(web['certificate_files'],dict)
+                or not isinstance(web['origin_trust_files'],dict)
+                or type(web['http_port']) is not int or not 1024<web['http_port']<=65535):
+            raise ValueError('invalid isolated shared web ingress review')
+        web_port=web['http_port']
+        reserved={frontend_port,allocator_listen_port,control_listen_port,mcp_bridge_port,
+                  http_port,sni_http_port,*routes.values(),*external_reserved_ports}
+        if web_port in reserved:
+            raise ValueError('shared web HTTP port conflicts with reserved listener')
+        selected=validate_web_ingress_relay_bindings(web['plan'],web['relay_bindings'],
+                                                     reserved_ports=reserved|{web_port})
+        if web['plan']['topology']['deployment_mode']!='single443':
+            raise ValueError('shared web ingress requires single443 plan')
+        reviewed_owners={r['owner_id'] for r in relay_control_reviews
+                         if r['server_epoch']==web['plan']['server_epoch']}
+        if (reviewed_owners!={r['owner_id'] for r in selected}
+                or len(reviewed_owners)!=len(relay_control_reviews)):
+            raise ValueError('shared web ingress owner or Server epoch mismatch')
+        required_certs={r['certificate']['scope_id'] for r in selected if 'certificate' in r}
+        required_trust={r['id'] for r in selected if r.get('origin_tls_name')}
+        if set(web['certificate_files'])!=required_certs or set(web['origin_trust_files'])!=required_trust:
+            raise ValueError('shared web material set must match reviewed routes')
+        occupied={host.lower(),mcp_host.lower(),challenge_host.lower(),
+                  *routes,*(str(h).lower() for h in external_reserved_hosts)}
+        if any(r['hostname'] in occupied for r in selected):
+            raise ValueError('shared web hostname conflicts with control authority')
+        if any(r['application']=='https' and r['tls_mode']!='passthrough'
+               and (r.get('origin_trust')!='SERVER_MANAGED'
+                    or not r.get('origin_trust_ref') or not r.get('origin_trust_sha256')) for r in selected):
+            raise ValueError('native HTTPS origin requires reviewed Server-managed trust')
+        web_tls_socket=_candidate_path(str(source_dir/'web-tls.sock'),'shared web termination socket')
+        if len(os.fsencode(web_tls_socket))>100:
+            raise ValueError('shared web termination socket path too long')
+        # No caller-supplied material outside this fixture. The shared route
+        # helper still validates exact staged fingerprints and trust digest.
+        material=list(web['origin_trust_files'].values())
+        for files in web['certificate_files'].values():
+            if not isinstance(files,dict):
+                raise ValueError('invalid shared web certificate material')
+            material.extend(files.values())
+        for value in material:
+            path=Path(value)
+            if (not path.is_absolute() or path.resolve(strict=True)!=path
+                    or root not in path.parents or not path.is_file()):
+                raise ValueError('shared web material must belong to isolated fixture')
+        listen='unix:'+web_tls_socket+' ssl proxy_protocol'
+        http_v6='        listen [::1]:%d;\n'%web_port if web['ipv6'] else ''
+        web_stream,blocks,_=_render_web_ingress_fragments(selected,
+            relay_bindings=web['relay_bindings'],certificate_files=web['certificate_files'],
+            origin_trust_files=web['origin_trust_files'],http_port=web_port,
+            internal_listen=listen,tls_socket=web_tls_socket,tls_internal_port=None,
+            native_socket_dir=source_dir,http_v6=http_v6,
+            idle=remote_service_idle_timeout_seconds({
+                'remote_service_idle_timeout_seconds':web['plan']['topology']['idle_timeout_seconds']}))
+        web_http=''.join(blocks)
+        if any(r['public_scheme']=='http' for r in selected):
+            web_http=('\n    server {\n        listen 127.0.0.1:%d default_server;\n%s'
+                      '        server_name _;\n        return 421;\n    }\n'
+                      %(web_port,'        listen [::1]:%d default_server ipv6only=on;\n'%web_port
+                        if web['ipv6'] else ''))+web_http
+        if any(r['tls_mode']=='server' for r in selected):
+            web_http=('\n    server {\n        listen %s default_server;\n'
+                      '        ssl_reject_handshake on;\n    }\n'%listen)+web_http
     stream_block = ''
     load_module = ''
     http_frontend_listen = str(frontend_port)
@@ -3523,7 +3618,10 @@ def render_nginx_conf(
             relay_socket='unix:'+str(source_dir/'relay.sock')
             first=['        %s %s;'%(name,relay_socket) for name in sorted(routes)]
             first.extend('        %s %s;'%(name,management_socket) for name in sorted(control_names))
+            first.extend(web_stream)
             second=['        %s 127.0.0.1:%d;'%(name,port) for name,port in sorted(routes.items())]
+            shared_v6=('        listen [::1]:%d ipv6only=on;\n'%frontend_port
+                       if reviewed_web_ingress is not None and reviewed_web_ingress['ipv6'] else '')
             stream_block = '''
 stream {
     map $ssl_preread_server_name $drlink_sni_upstream {
@@ -3536,7 +3634,7 @@ stream {
     }
     server {
         listen %s;
-        ssl_preread on;
+%s        ssl_preread on;
         proxy_pass $drlink_sni_upstream;
         proxy_protocol on;
         proxy_connect_timeout 5s;
@@ -3551,7 +3649,7 @@ stream {
         proxy_timeout %ss;
     }
 }
-''' % ('\n'.join(first),'\n'.join(second),frontend_port,service_idle_timeout_seconds,
+''' % ('\n'.join(first),'\n'.join(second),frontend_port,shared_v6,service_idle_timeout_seconds,
        relay_socket,service_idle_timeout_seconds)
             http_frontend_listen=management_socket
             source_restore='        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n'
@@ -3710,7 +3808,7 @@ http {
         allocator_block,
         control_mcp,
         public_mcp_server,
-        external,
+        external+web_http,
         stream_block,
     )
 
@@ -3803,39 +3901,33 @@ def rewrite_listen_for_syntax_check(text, listen_host='127.0.0.1', listen_port=4
     """
     host = _require_host(listen_host, 'syntax_check_listen_host')
     port = _require_port(listen_port, 'syntax_check_listen_port')
-    # Preserve virtual hosts sharing the same listener in validation.
-    ssl_ports = {}
-
-    def _ssl_sub(match):
-        target = match.group(0).strip()
-        p = ssl_ports.setdefault(target, port + len(ssl_ports))
-        return '%slisten %s:%s ssl%s;' % (match.group(1), host, p, match.group(2) or '')
-
-    rewritten = _LISTEN_SSL_RE.sub(_ssl_sub, text)
-    if not ssl_ports:
+    # Preserve endpoint identity across virtual hosts, including the default
+    # server and proxy_protocol options. Never touch an owned Unix socket.
+    # All candidate listeners become distinct loopback TCP endpoints.
+    assigned={}
+    found_ssl=False
+    def substitute(match):
+        nonlocal found_ssl
+        indent,target,options=match.groups()
+        flags=options.split()
+        found_ssl=found_ssl or 'ssl' in flags
+        endpoint=target
+        if target.isdigit():
+            endpoint='0.0.0.0:'+target
+        if endpoint not in assigned:
+            candidate=port+len(assigned)
+            if candidate>65535:
+                raise ValueError('syntax-check listener range exhausted')
+            assigned[endpoint]=candidate
+        # All syntax-only listeners are IPv4; ipv6only is no longer applicable.
+        flags=[f for f in flags if not f.startswith('ipv6only=')]
+        suffix=' '+ ' '.join(flags) if flags else ''
+        return '%slisten %s:%s%s;'%(indent,host,assigned[endpoint],suffix)
+    rewritten=re.sub(r'^([ \t]*)listen[ \t]+([^;\s]+)([^;\n]*);',
+                     substitute,text,flags=re.M)
+    if not found_ssl:
         raise ValueError('frontend config is missing a listen ... ssl directive')
-
-    # Plain HTTP (ACME) listens — bind loopback only for syntax check.
-    http_offset = 0
-
-    def _plain_sub(match):
-        nonlocal http_offset
-        indent, target = match.group(1), match.group(2)
-        # Skip already-rewritten ssl listens (pattern is non-ssl only).
-        if 'ssl' in target:
-            return match.group(0)
-        p = port + 100 + http_offset
-        http_offset += 1
-        return '%slisten %s:%s;' % (indent, host, p)
-
-    rewritten = _LISTEN_PLAIN_RE.sub(_plain_sub, rewritten)
-    # Never open the owned private Unix listener during syntax-only validation.
-    def _private_sub(match):
-        nonlocal http_offset
-        p=port+100+http_offset
-        http_offset+=1
-        return '%slisten %s:%s proxy_protocol;'%(match.group(1),host,p)
-    return re.sub(r'^(\s*)listen\s+unix:[^;\s]+\s+proxy_protocol;',_private_sub,rewritten,flags=re.M)
+    return rewritten
 
 
 def write_syntax_check_conf(src, dest, listen_host='127.0.0.1', listen_port=49152):

@@ -1922,8 +1922,15 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
 
 
 def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostname=None,
-                                    relay_control_reviews=None):
-    """Canonical frontend rendering; no file replacement or reload."""
+                                    relay_control_reviews=None, reviewed_web_ingress=None):
+    """Canonical frontend rendering; no file replacement or reload.
+
+    The optional web review is internal isolated candidate input. No
+    installed config or ordinary refresh selects it.
+    """
+    if reviewed_web_ingress is not None and (base==Path('/') or not relay_control_reviews):
+        raise McpTlsError('shared web candidate requires isolated relay control reviews',
+                          failure_class='PROXY_CONFIG_INVALID')
     import frp_frontend as frontend
     import frp_server_config as server_config
     cfg = server_config.load_config(base / 'etc/drlink/config.json')
@@ -1976,6 +1983,7 @@ def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostna
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
             service_sni_routes=service_sni_routes,
             relay_control_reviews=relay_control_reviews,
+            reviewed_web_ingress=reviewed_web_ingress,
             **source_options,
             stream_module_path=stream_module_path,
             service_idle_timeout_seconds=(

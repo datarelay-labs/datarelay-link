@@ -733,6 +733,38 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertIn("proxy_protocol on;",source)
                 self.assertIn("proxy_protocol off;",source)
                 self.assertNotIn("listen 443 proxy_protocol;",source)
+                # Pure renderer test: isolate owner A's reviewed routes,
+                # recompute the candidate digest, use actual scoped ports.
+                # The lifecycle must still re-read the complete plan.
+                from copy import deepcopy
+                web_plan=deepcopy(plan)
+                web_plan["routes"]=[r for r in web_plan["routes"] if r["owner_id"]==OWNER_A]
+                web_plan.pop("digest")
+                web_plan["digest"]=frp_frontend._web_ingress_digest(web_plan)
+                web_bindings={r["publication_id"]:dict(owner_id=r["owner_id"],
+                    generation=r["generation"],proxy_name=r["proxy_name"],
+                    selector_digest=r["selector_digest"],address="127.0.0.1",port=r["relay_port"])
+                    for r in lease["scope"]["routes"].values()}
+                web=dict(plan=web_plan,relay_bindings=web_bindings,certificate_files={},
+                    origin_trust_files={},http_port=18480,ipv6=True)
+                combined=frp_frontend.render_nginx_conf(**opts,reviewed_web_ingress=web)
+                self.assertIn("listen [::1]:443 ipv6only=on;",combined)
+                self.assertIn("listen [::1]:18480 default_server ipv6only=on;",combined)
+                self.assertIn("listen 127.0.0.1:18480 default_server;",combined)
+                self.assertIn("proxy_set_header X-Real-IP $remote_addr;",combined)
+                self.assertIn("proxy_pass http://unix:",combined)
+                self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",combined)
+                self.assertEqual(combined.count("stream {"),1)
+                self.assertEqual(combined.count("\nhttp {"),1)
+                for port in (443,18000,6099):
+                    with self.assertRaises(ValueError):
+                        frp_frontend.render_nginx_conf(**opts,reviewed_web_ingress=dict(web,http_port=port))
+                with self.assertRaises(ValueError):
+                    frp_frontend.render_nginx_conf(**render_args,reviewed_web_ingress=web)
+                combined_check=frp_frontend.rewrite_listen_for_syntax_check(combined)
+                self.assertNotIn("listen unix:",combined_check)
+                self.assertNotIn("ipv6only=",combined_check)
+                self.assertIn("default_server;",combined_check)
                 check=frp_frontend.rewrite_listen_for_syntax_check(source)
                 self.assertNotIn("listen unix:",check)
                 self.assertIn("ssl proxy_protocol;",check)
