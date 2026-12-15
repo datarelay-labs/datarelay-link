@@ -1560,6 +1560,7 @@ class HsiServiceHostnames(unittest.TestCase):
         listener.family=socket.AF_INET
         listener.getsockname.return_value=("10.254.0.2",18481)
         listener.getsockopt.return_value=0
+        listener.gettimeout.return_value=0.0
         with mock.patch.object(frp_frontend.NativeDirectIngressListener,
                                "_identity",return_value=(1,2)) as identity:
             owner=frp_frontend.NativeDirectIngressListener(listener,route)

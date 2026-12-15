@@ -2636,6 +2636,8 @@ class NativeDirectIngressListener:
         self.listener=listener
         self.route=deepcopy(route)
         self.retired=threading.Event()
+        self._accept_lock=threading.Lock()
+        self._scheduler=None
         self.endpoint=listener.getsockname()
         self.family=listener.family
         self.identity=self._identity()
@@ -2668,6 +2670,7 @@ class NativeDirectIngressListener:
         try:
             return (not self.retired.is_set() and route==self.route
                     and self.listener.family==self.family
+                    and self.listener.gettimeout()==0.0
                     and self.listener.getsockname()==self.endpoint
                     and self._identity()==self.identity
                     and not self.listener.getsockopt(socket.SOL_SOCKET,socket.SO_REUSEPORT)
@@ -2676,9 +2679,41 @@ class NativeDirectIngressListener:
         except (OSError,ValueError):
             return False
 
+    def claim_scheduler(self,scheduler):
+        with self._accept_lock:
+            if self._scheduler is not None or not self.current(self.route):
+                raise ValueError('direct fixture already scheduled or retired')
+            self._scheduler=scheduler
+
+    def accept(self,route,scheduler):
+        with self._accept_lock:
+            if self._scheduler is not scheduler or scheduler is None or not self.current(route):
+                raise ValueError('direct fixture accept owner unavailable')
+            conn,_=self.listener.accept()
+            try:
+                conn.settimeout(3)
+                receipt=(os.fstat(conn.fileno()).st_ino,conn.getsockname(),conn.getpeername())
+                if not self.verify(conn,route,receipt,scheduler):
+                    raise ValueError('direct fixture connection receipt unavailable')
+                return conn,receipt
+            except BaseException:
+                conn.close()
+                raise
+
+    def verify(self,conn,route,receipt,scheduler):
+        try:
+            local=conn.getsockname()
+            return (self._scheduler is scheduler and scheduler is not None
+                    and self.current(route) and conn.family==self.family
+                    and local==self.endpoint
+                    and receipt==(os.fstat(conn.fileno()).st_ino,local,conn.getpeername()))
+        except (OSError,ValueError):
+            return False
+
     def retire(self):
         self.retired.set()
-        self.listener.close()
+        with self._accept_lock:
+            self.listener.close()
 
     def absent(self):
         # Closed local descriptor is insufficient if a duplicated or
@@ -2746,7 +2781,7 @@ class NativeWebIngressSourceBindings:
             raise ValueError('invalid accepted ingress peer port')
         return str(ip)
 
-    def accept_direct(self,listener,proxy_name,*,owner):
+    def accept_direct(self,listener,proxy_name,*,owner,scheduler,accepted):
         """Accept one connection on an owned, already provisioned TCP listener.
 
         The caller selects the reviewed per-route listener. This method does
@@ -2763,9 +2798,10 @@ class NativeWebIngressSourceBindings:
                 or listener.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP
                 or self.authority_current() is not True):
             raise ValueError('direct ingress listener or authority unavailable')
-        conn,_=listener.accept()
+        conn,receipt=accepted
         try:
-            conn.settimeout(3)
+            if not owner.verify(conn,route,receipt,scheduler):
+                raise ValueError('direct ingress connection ownership changed')
             source=self._tcp_source(conn)
             local=conn.getsockname()
             bound=listener.getsockname()
@@ -2773,7 +2809,7 @@ class NativeWebIngressSourceBindings:
                     not ipaddress.ip_address(bound[0]).is_unspecified and local[0]!=bound[0]):
                 raise ValueError('accepted ingress listener changed')
             def source_proof():
-                return owner.current(route) and self._tcp_source(conn)==source
+                return owner.verify(conn,route,receipt,scheduler) and self._tcp_source(conn)==source
             if not source_proof():
                 raise ValueError('direct ingress ownership changed')
             return self._connect(conn,proxy_name,source,source_proof=source_proof)
@@ -2781,16 +2817,13 @@ class NativeWebIngressSourceBindings:
             conn.close()
             raise
 
-    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode,accepted=None):
+    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode,accepted):
         if (not isinstance(frontend_peer,NativeWebIngressFrontendPeer)
                 or self.closed or proxy_name not in self.scope['routes']
                 or self.authority_current() is not True):
             raise ValueError('native frontend ingress authority unavailable')
         route=self.scope['routes'][proxy_name]
-        if accepted is None:
-            ingress,receipt=frontend_peer.accept(listener,route)
-        else:
-            ingress,receipt=accepted
+        ingress,receipt=accepted
         try:
             if not frontend_peer._route_listener_current(route,listener) or not frontend_peer.verify(ingress,route,receipt):
                 raise ValueError('native frontend ingress ownership changed')

@@ -687,6 +687,79 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 scheduler.retire()
                 scheduler._thread.join(5)
 
+    @unittest.skipUnless(sys.platform=="linux","native mixed ingress scheduler")
+    def test_mixed_ingress_scheduler_shares_capacity_and_accept_owner(self):
+        import socket
+        import threading
+        import time
+        from unittest import mock
+        import frp_frontend as frontend
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(self.root))
+        peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.generation=mock.Mock(base=self.root.resolve())
+        peer.current.return_value=True
+        peer._route_listener_current.return_value=True
+        route={"publication_id":"pub","proxy_name":"proxy"}
+        routes={"pub":{"lease_id":"lease","route":route,"mode":"HTTP"}}
+        path=str(self.root/"mixed-scheduler.sock")
+        entered=threading.Event()
+        released=threading.Event()
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as web, \
+             socket.socket(socket.AF_INET,socket.SOCK_STREAM) as direct, \
+             socket.socket(socket.AF_INET,socket.SOCK_STREAM) as client, \
+             socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as excess:
+            web.bind(path)
+            web.listen(4)
+            direct.bind(("127.0.0.1",0))
+            direct.listen(4)
+            # A local synthetic scheduler test, not nonloopback qualification.
+            with mock.patch.object(frontend,"validate_isolated_web_destinations"):
+                owner=frontend.NativeDirectIngressListener(direct,route)
+            supervisor._direct_ingress={("lease","proxy"):owner}
+            peer.listeners={"pub":(web,path,(1,2,3,4))}
+            peer.accept.side_effect=lambda l,r:(l.accept()[0],("fixture",))
+            def relay(*args,**kwargs):
+                conn,receipt=kwargs["accepted"]
+                self.assertTrue(owner.verify(conn,route,receipt,kwargs["scheduler"]))
+                entered.set()
+                try:
+                    conn.recv(1)
+                finally:
+                    released.set()
+            supervisor.relay_direct_ingress=mock.Mock(side_effect=relay)
+            supervisor.relay_frontend_ingress=mock.Mock()
+            scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,routes,capacity=1,
+                direct=supervisor._direct_ingress)
+            supervisor._ingress=scheduler
+            with self.assertRaisesRegex(ValueError,"already scheduled"):
+                owner.claim_scheduler(object())
+            with self.assertRaisesRegex(ValueError,"accept owner"):
+                owner.accept(route,object())
+            scheduler.start()
+            try:
+                client.settimeout(5)
+                excess.settimeout(5)
+                client.connect(owner.endpoint)
+                self.assertTrue(entered.wait(5))
+                excess.connect(path)
+                self.assertEqual(excess.recv(1),b"")
+                supervisor.relay_frontend_ingress.assert_not_called()
+                self.assertEqual(supervisor.relay_direct_ingress.call_count,1)
+                self.assertTrue(scheduler.owns_lease("lease"))
+                scheduler.retire()
+                self.assertTrue(released.wait(5))
+                deadline=time.monotonic()+5
+                while not scheduler.reaped() and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertTrue(scheduler.reaped())
+                self.assertFalse(scheduler.paths_absent())
+                os.unlink(path)
+                self.assertTrue(scheduler.paths_absent())
+            finally:
+                scheduler.retire()
+                scheduler._thread.join(5)
+
     def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
         from unittest import mock
         from threading import RLock
