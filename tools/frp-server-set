@@ -39,6 +39,9 @@ def _load(name, rel):
         candidates.insert(1, Path(root) / 'usr/local/lib/drlink' / rel)
     for path in candidates:
         if path.is_file():
+            # Sibling modules are part of this selected installed/source tree.
+            if str(path.parent) not in sys.path:
+                sys.path.insert(0,str(path.parent))
             spec = importlib.util.spec_from_file_location(name, str(path))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)

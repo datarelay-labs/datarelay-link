@@ -567,8 +567,90 @@ def _reapply_config_egress_permissions(path):
         return
 
 
+def assert_private_web_relay_config_change(path,cfg):
+    """Validate the configured pool before canonical Server config replacement.
+
+    Caller owns lifecycle serialization. No activation or port allocation.
+    Retiring leases also reserve their ports. Changes that move any leased
+    port outside the pool are rejected until confirmed teardown.
+    """
+    path=Path(path)
+    root=path.resolve().parent.parent.parent
+    old=load_config(path) if path.is_file() else {}
+    fields=("web_relay_port_start","web_relay_port_end")
+    if not any(k in old or k in cfg for k in fields):
+        return
+    from frp_infrastructure_ports import web_relay_port_pool,coerce_port
+    from frp_frontend import read_web_relay_leased_ports,load_external_vhosts
+    pool=web_relay_port_pool(cfg)
+    leased=read_web_relay_leased_ports(str(root))
+    if not leased<=pool:
+        raise ConfigError("private relay leases must be retired before changing pool")
+    if not pool:
+        return
+    registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
+    if not registry.is_absolute() or (root!=Path("/") and root not in registry.resolve().parents):
+        raise ConfigError("private relay registry path differs from Server root")
+    if registry.exists():
+        state=json.loads(registry.read_text(encoding="utf-8"))
+        if not isinstance(state,dict) or not isinstance(state.get("clients"),dict):
+            raise ConfigError("invalid private relay registry inventory")
+        occupied={coerce_port(p) for p in state.get("reserved",[])}
+        for client in state["clients"].values():
+            for svc in client.get("services",{}).values():
+                occupied.add(coerce_port(svc.get("remote_port")))
+        if pool&occupied:
+            raise ConfigError("private relay pool overlaps an existing public reservation")
+    if pool&{v["backend_port"] for v in load_external_vhosts(root)}:
+        raise ConfigError("private relay pool overlaps external vhost backend")
+    # Include canonical public-port ownership, not just registry projection.
+    import sqlite3
+    from contextlib import closing
+    from drlink_control_db import db_path
+    db=db_path(str(root))
+    if db.exists():
+        with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+            for table in ("port_reservations","published_services"):
+                occupied={r[0] for r in conn.execute(
+                    "SELECT public_port FROM "+table+" WHERE released=0 AND public_port IS NOT NULL")}
+                if pool&occupied:
+                    raise ConfigError("private relay pool overlaps existing SQLite public port")
+
+
 def atomic_write_config(path, cfg):
-    path = Path(path)
+    path=Path(path)
+    old=load_config(path) if path.name=="config.json" and path.parent.name=="drlink" and path.is_file() else {}
+    fields=("web_relay_port_start","web_relay_port_end")
+    if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
+        return _atomic_write_config_unlocked(path,cfg)
+    # The existing caller owns the lifecycle lock. Serialize the check and
+    # rename against lease admission and the legacy public-port writers.
+    import sqlite3
+    from contextlib import ExitStack,closing
+    from frp_control_locks import ExclusiveFileLock
+    from drlink_control_db import db_path
+    root=path.resolve().parent.parent.parent
+    default=root/"var/lib/drlink/runtime/client-inventory.json"
+    registry=Path(old.get("registry_file") or default).resolve()
+    if Path(cfg.get("registry_file") or default).resolve()!=registry:
+        raise ConfigError("private relay configuration cannot move registry authority")
+    if root!=Path("/") and root not in registry.parents:
+        raise ConfigError("private relay registry path differs from Server root")
+    with ExitStack() as stack:
+        stack.enter_context(ExclusiveFileLock(registry.parent/"registry.lock"))
+        if path.is_file() and load_config(path)!=old:
+            raise ConfigError("Server configuration changed before private relay review")
+        db=db_path(str(root))
+        if db.exists():
+            conn=stack.enter_context(closing(sqlite3.connect(db.resolve().as_uri()+"?mode=rw",
+                uri=True,timeout=2)))
+            conn.execute("BEGIN IMMEDIATE")
+            stack.callback(conn.rollback)
+        assert_private_web_relay_config_change(path,cfg)
+        return _atomic_write_config_unlocked(path,cfg)
+
+
+def _atomic_write_config_unlocked(path,cfg):
     payload = json.dumps(cfg, indent=2, sort_keys=True) + '\n'
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))

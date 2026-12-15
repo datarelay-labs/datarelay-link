@@ -782,6 +782,29 @@ class HsiServiceHostnames(unittest.TestCase):
             request.assert_called_once()
             spawn.assert_not_called()
 
+    def test_private_relay_pool_explicit_and_disjoint(self):
+        from frp_infrastructure_ports import web_relay_port_pool,protected_listen_ports
+        self.assertEqual(web_relay_port_pool({}),set())
+        cfg={"web_relay_port_start":18000,"web_relay_port_end":18009}
+        self.assertEqual(web_relay_port_pool(cfg),set(range(18000,18010)))
+        self.assertTrue(web_relay_port_pool(cfg)<=protected_listen_ports(cfg))
+        from frp_server_config import assert_private_web_relay_config_change,ConfigError
+        path=Path(self.tmp,"etc/drlink/config.json")
+        path.write_text(json.dumps({"role":"server",**cfg}))
+        self.assertEqual(frp_frontend.web_relay_protected_ports(self.plane),set(range(18000,18010)))
+        with self.assertRaisesRegex(ControlPlaneError,"private web relay"):
+            self.plane.set_published_service(OWNER_A,"pool-conflict",public_port=18004)
+        with mock.patch.object(frp_frontend,"read_web_relay_leased_ports",return_value={18004}):
+            with self.assertRaisesRegex(ConfigError,"retired"):
+                assert_private_web_relay_config_change(path,{"role":"server"})
+        for bad in ({"web_relay_port_start":18000},
+                    {**cfg,"web_relay_port_start":True},
+                    {**cfg,"port_start":18000,"port_end":18009},
+                    {**cfg,"tcp_relay_port_start":18000,"tcp_relay_port_end":18009},
+                    {**cfg,"allocator_public_port":18004}):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                web_relay_port_pool(bad)
+
     def test_web_relay_fixture_keeps_control_and_tcp_ports_internal(self):
         import hashlib
         root=Path(self.tmp)

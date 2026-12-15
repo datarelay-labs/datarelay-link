@@ -1926,7 +1926,7 @@ INFRA = _load_infrastructure_ports()
 def infrastructure_protected_ports(cfg):
     """Canonical infrastructure ports that must never be allocated as services."""
     if INFRA is not None:
-        return set(INFRA.infrastructure_ports(cfg))
+        return set(INFRA.infrastructure_ports(cfg)) | INFRA.web_relay_port_pool(cfg)
     protected = set()
     for port in (
         cfg_allocator_listen_port(cfg) if cfg else None,
@@ -2377,7 +2377,16 @@ class Allocator:
             from frp_frontend import read_web_relay_leased_ports
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
-            protected.update(read_web_relay_leased_ports(RP.root_from_cfg(self.cfg)))
+            root=RP.root_from_cfg(self.cfg)
+            # Read current pool authority even if the allocator's in-memory
+            # config snapshot predates a canonical config rename.
+            from frp_server_config import load_config
+            path=Path(root or '/')/'etc/drlink/config.json'
+            try:
+                protected.update(INFRA.web_relay_port_pool(load_config(path)))
+            except FileNotFoundError:
+                pass
+            protected.update(read_web_relay_leased_ports(root))
         except Exception as exc:
             raise RegistrySchemaError("Private web relay port inventory unavailable") from exc
         return protected

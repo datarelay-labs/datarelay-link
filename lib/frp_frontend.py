@@ -589,7 +589,7 @@ def _web_relay_forbidden_ports(plane, *, registry=None):
         "SELECT public_port FROM port_reservations WHERE released=0 AND public_port IS NOT NULL"))
     forbidden.update(int(row[0]) for row in plane.conn.execute(
         "SELECT public_port FROM published_services WHERE released=0 AND public_port IS NOT NULL"))
-    forbidden.update(_external_reserved_ports(cfg))
+    forbidden.update(_external_reserved_ports(cfg,include_web_relay_pool=False))
     if registry is not None:
         from frp_infrastructure_ports import coerce_port
         for item in registry.get('reserved') or []:
@@ -758,6 +758,18 @@ def web_relay_leased_ports(plane):
     return _web_relay_leases_locked(plane)[1]
 
 
+def web_relay_protected_ports(plane):
+    """Pool plus retained leases, including quarantine outside current config."""
+    from frp_infrastructure_ports import web_relay_port_pool
+    from frp_server_config import load_config
+    path=Path(plane.root or '/')/'etc/drlink/config.json'
+    try:
+        configured=web_relay_port_pool(load_config(path))
+    except FileNotFoundError:
+        configured=set()
+    return configured|web_relay_leased_ports(plane)
+
+
 def read_web_relay_leased_ports(root):
     """Allocator-side read of the same durable SQLite operational reservations.
 
@@ -843,6 +855,15 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds):
                 raise ValueError('owner relay routes are not ready for lease review')
             if not isinstance(state.get('clients'),dict):
                 raise ValueError('relay management identity inventory unavailable')
+            from frp_infrastructure_ports import web_relay_port_pool
+            from frp_server_config import load_config
+            cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+            configured=web_relay_port_pool(cfg)
+            # Fixture callers may supply an isolated explicit pool. An
+            # installed root must have an exact configured pool.
+            if configured or Path(plane.root or '/').resolve()==Path('/'):
+                if not configured or set(private_ports)!=configured:
+                    raise ValueError('private relay pool differs from Server configuration')
             reserved=_web_relay_forbidden_ports(plane,registry=state)
             forbidden=reserved|used
             if set(private_ports)&reserved:
@@ -1290,6 +1311,12 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
     if (lease['phase']!='RESERVED' or scope['owner_id']!=auth.machine_id
             or not lease['created_at']<=int(time.time())<lease['expires_at']):
         raise ValueError('relay lease is not current')
+    from frp_infrastructure_ports import web_relay_port_pool
+    from frp_server_config import load_config
+    configured=web_relay_port_pool(load_config(Path(plane.root or '/')/'etc/drlink/config.json'))
+    if configured or Path(plane.root or '/').resolve()==Path('/'):
+        if not set(_web_relay_scope_ports(scope))<=configured:
+            raise ValueError('relay lease ports no longer belong to configured pool')
     plan=plan_pending_web_ingress(plane)
     bindings={r['publication_id']:{'owner_id':r['owner_id'],
         'generation':r['generation'],'proxy_name':r['proxy_name'],
@@ -2495,9 +2522,11 @@ def external_reserved_roles(root):
     return hosts, _external_reserved_ports(cfg)
 
 
-def _external_reserved_ports(cfg):
-    from frp_infrastructure_ports import infrastructure_ports, tcp_relay_port_range
+def _external_reserved_ports(cfg, *, include_web_relay_pool=True):
+    from frp_infrastructure_ports import infrastructure_ports, tcp_relay_port_range, web_relay_port_pool
     ports = list(infrastructure_ports(cfg))
+    if include_web_relay_pool:
+        ports.extend(web_relay_port_pool(cfg))
     lo, hi = tcp_relay_port_range(cfg)
     ports.extend(range(lo, hi + 1))
     for key in ('egress_listen_port', 'allocator_public_port', 'listen_port'):
