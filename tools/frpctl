@@ -2174,7 +2174,7 @@ frpctl_zt_run_ssh() {
 }
 
 frpctl_zt_run_rdp() {
-  local rdp_port=""
+  local rdp_port="" auto_enable_rdp=""
   _FRP_ZT_PLATFORM=windows
   if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
     _FRP_ZT_CLIENT_NAME=""
@@ -2185,14 +2185,22 @@ frpctl_zt_run_rdp() {
   echo "RDP"
   echo "==="
   echo
-  echo "This installer does not enable Remote Desktop or change Windows Firewall."
+  echo "Remote Desktop can be enabled by the installer; Windows Firewall and authentication stay unchanged."
   while true; do
     rdp_port="$(frpctl_read_step "RDP port [3389]: " "3389")" || { frpctl_zt_nested_abort $?; return $?; }
     if rdp_port="$(frpctl_zt_validate_field target_port "$rdp_port")"; then
       break
     fi
   done
-  frpctl_zt_invoke_create_client --one-line --rdp --rdp-port "$rdp_port"
+  while true; do
+    auto_enable_rdp="$(frpctl_read_step "Auto-enable Remote Desktop [Y/n]: " "yes")" || { frpctl_zt_nested_abort $?; return $?; }
+    case "${auto_enable_rdp,,}" in
+      y|yes) auto_enable_rdp=yes; break ;;
+      n|no) auto_enable_rdp=no; break ;;
+      *) echo "Enter Yes or No." ;;
+    esac
+  done
+  frpctl_zt_invoke_create_client --one-line --rdp --rdp-port "$rdp_port" --auto-enable-rdp "$auto_enable_rdp"
 }
 
 frpctl_zt_run_management() {

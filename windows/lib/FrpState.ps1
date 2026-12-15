@@ -592,7 +592,8 @@ function Save-FrpClientState {
         [string]$ProjectVersion,
         [string]$FrpVersion,
         [string]$InstallStatus,
-        [string]$PublicHostname
+        [string]$PublicHostname,
+        [Nullable[bool]]$AutoEnableRdp
     )
     # Inspect existing persisted schema before any write, even when the
     # caller explicitly supplies an alias or a replacement service map.
@@ -635,6 +636,11 @@ function Save-FrpClientState {
         platform         = 'windows'
         install_status   = $(if ($InstallStatus) { $InstallStatus } elseif (-not $enabledAny) { 'management_only' } else { 'installed' })
     }
+    if ($null -ne $AutoEnableRdp) {
+        $state['auto_enable_rdp'] = [bool]$AutoEnableRdp
+    } elseif ($null -ne $previousState -and (Test-FrpObjectHasProperty -Object $previousState -Name 'auto_enable_rdp')) {
+        $state['auto_enable_rdp'] = $previousState.auto_enable_rdp
+    }
     $hostnamePresent = $PSBoundParameters.ContainsKey('PublicHostname')
     if ($hostnamePresent) {
         $alias = ([string]$PublicHostname).Trim()
@@ -676,6 +682,9 @@ function Read-FrpClientState {
         if (($version -isnot [int] -and $version -isnot [long]) -or $version -notin @(0,1)) {
             throw 'ERROR: STATE_SCHEMA_UNSUPPORTED: unknown Agent state schema; use a compatible product version and preserve the state.'
         }
+    }
+    if ((Test-FrpObjectHasProperty -Object $state -Name 'auto_enable_rdp') -and $state.auto_enable_rdp -isnot [bool]) {
+        throw 'ERROR: invalid persisted RDP auto-enable choice; preserve Agent state for recovery.'
     }
     return $state
 }
@@ -857,7 +866,8 @@ function Save-FrpPendingEnroll {
         [Parameter(Mandatory = $true)]$Services,
         [string]$OperationId,
         [hashtable]$EnrollMeta,
-        $AllocatedServices
+        $AllocatedServices,
+        [Nullable[bool]]$AutoEnableRdp
     )
     Initialize-FrpDirectories
     $path = Get-FrpPendingEnrollPath
@@ -882,6 +892,12 @@ function Save-FrpPendingEnroll {
         enroll_id       = $EnrollmentId
         services        = $servicesPlain
         services_digest = $digest
+    }
+    if ($null -ne $AutoEnableRdp) {
+        $record['auto_enable_rdp'] = [bool]$AutoEnableRdp
+    } elseif ($existing -and (Test-FrpObjectHasProperty -Object $existing -Name 'auto_enable_rdp')) {
+        if ($existing.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid pending RDP auto-enable choice' }
+        $record['auto_enable_rdp'] = $existing.auto_enable_rdp
     }
     $operationValue = ''
     if (-not [string]::IsNullOrWhiteSpace($OperationId)) {
@@ -950,7 +966,13 @@ function Read-FrpPendingEnroll {
     } elseif ($propNames -contains 'enroll_secret') {
         $secret = [string]$raw.enroll_secret
     }
+    $autoEnableRdp = $null
+    if ($propNames -contains 'auto_enable_rdp') {
+        if ($raw.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid pending RDP auto-enable choice' }
+        $autoEnableRdp = $raw.auto_enable_rdp
+    }
     return @{
+        AutoEnableRdp     = $autoEnableRdp
         Phase             = [string]$raw.phase
         MachineId         = [string]$raw.machine_id
         Hostname          = [string]$raw.hostname

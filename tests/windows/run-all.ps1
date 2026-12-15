@@ -26,6 +26,7 @@ $tests = @(
     'test-frpclient-entrypoint.ps1',
     'test-interactive-cli.ps1',
     'test-rdp-service.ps1',
+    'test-rdp-auto-enable.ps1',
     'test-zero-service.ps1',
     'test-ticket-scope.ps1',
     'test-backup-acl.ps1',

@@ -1539,11 +1539,21 @@ switch ($Command) {
                 Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
                 exit 1
             }
+            $finishRdpInstall = $false
+            if (Test-FrpCanResumeInstall) {
+                $savedState = Read-FrpClientState
+                $finishRdpInstall = (Test-FrpObjectHasProperty -Object $savedState -Name 'auto_enable_rdp')
+                if ($finishRdpInstall) {
+                    try { Complete-FrpPendingRdpHostPreparation }
+                    catch { Write-Host $_.Exception.Message; exit 1 }
+                }
+            }
             $st = Get-FrpClientStatus
             $autoOn = Test-FrpAutostartTaskExists
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent active
+                if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
@@ -1558,6 +1568,7 @@ switch ($Command) {
                 exit 1
             }
             Start-FrpClient -Force:$Force | Out-Null
+            if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' }
             Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'

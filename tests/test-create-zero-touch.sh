@@ -213,13 +213,19 @@ pass "MACOS_MENU_DEAD_END_NO"
 
 # --- Guided: Windows RDP custom TCP preset ---
 run_repl "$SERVER" "$WORKDIR/zt-rdp.out" \
-  "set enrollment zero-touch" 2 office-rdp "Windows desktop" "" 1 3389 exit \
+  "set enrollment zero-touch" 2 office-rdp "Windows desktop" "" 1 3389 "" exit \
   || fail "zero-touch Windows RDP guided"
 grep -qiE 'Windows|Connect a Managed Host|RDP|Managed Host details' "$WORKDIR/zt-rdp.out" \
   || fail "Windows platform menu"
-grep -q 'DISPATCH frp-create-client --platform windows --one-line --rdp --rdp-port 3389 --client-name office-rdp --note Windows desktop' \
+grep -q 'DISPATCH frp-create-client --platform windows --one-line --rdp --rdp-port 3389 --auto-enable-rdp yes --client-name office-rdp --note Windows desktop' \
   "$WORKDIR/zt-rdp.out" || fail "Windows RDP dispatch"
 pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
+run_repl "$SERVER" "$WORKDIR/zt-rdp-no.out" \
+  "set enrollment zero-touch" 2 office-rdp-no "" "" 1 3389 no exit \
+  || fail "zero-touch Windows RDP opt-out"
+grep -q 'DISPATCH frp-create-client --platform windows --one-line --rdp --rdp-port 3389 --auto-enable-rdp no --client-name office-rdp-no' \
+  "$WORKDIR/zt-rdp-no.out" || fail "Windows RDP opt-out dispatch"
+pass "ZERO_TOUCH_WINDOWS_RDP_OPT_OUT"
 
 # --- Guided menu: management-only initial onboarding removed ---
 run_repl "$SERVER" "$WORKDIR/zt-mgmt-menu.out" \

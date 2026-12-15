@@ -93,7 +93,9 @@ mstsc /v:PUBLIC_HOST:REMOTE_PORT
 
 ### Security caveats (honest)
 
-- This tool does **not** enable Remote Desktop, open firewall rules, or set Windows credentials.
+- In Windows Zero-Touch → RDP, **Auto-enable Remote Desktop [Y/n]** defaults to Yes. The verified installer checks the Windows edition and elevation, enables RDP through the supported Windows API, starts TermService when permitted and verifies the configured TCP listener on loopback (3389 by default). No changes to Windows Firewall, NLA, existing users, credentials, GPO or RDP port configuration.
+- Choose No to leave Windows configuration untouched. Windows Home and other unsupported host editions cannot accept inbound RDP; choose a supported edition or a different service. A policy denial, disabled TermService, mismatched port or absent listener is reported as incomplete setup, not successful RDP. After the administrator resolves the cause, use the installed elevated `drlink system resume` to retry without changing Agent identity or redeeming another ticket. Existing Remote Access Rules and Windows logon rights still apply.
+- The RDP configuration persists normally across Windows reboot. Agent updates and ordinary runtime startup do not re-enable RDP if an administrator later disables it. The short Zero-Touch command and verified installer hash checks are unchanged.
 - Prefer **Network Level Authentication (NLA)** and strong local/domain accounts.
 - Treat the public mapping like any internet-exposed RDP service; use VPN or allowlists when possible.
 - The FRP token and bootstrap ticket are secrets — never paste them into tickets, chat, or logs.
@@ -171,7 +173,7 @@ under `ProgramData` persists across reboot.
 
 - ARM64 Windows packages (amd64 only in this release)
 - Automatic firewall changes
-- Automatic RDP enablement or credential provisioning
+- Credential provisioning, unsupported RDP host editions and bypassing Windows policy
 - Forked Windows-only enrollment APIs
 
 ## Security summary

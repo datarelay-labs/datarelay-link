@@ -49,6 +49,8 @@ Sensitive files: ACL for `SYSTEM` + `Administrators` only.
 
 ## Zero-touch UX
 
+RDP-only preparation uses the existing authenticated entry registration response and protected pending-enrollment/client state. Default Yes for new explicit RDP preset enrollments; No and legacy responses leave Windows unchanged. Existing PowerShell Bootstrap performs the native policy-aware RDP host operation using Win32_TerminalServiceSetting.SetAllowTSConnections with ModifyFirewallException=0, then verifies TermService and the selected local listener. No additional daemon, firewall modification, NLA/account change, or automatic policy reapplication on update/boot. A failure leaves the existing enrollment incomplete and resumable with the installed CLI; no additional enrollment or port allocation. The configured RDP port is verified, never rewritten.
+
 `set enrollment zero-touch` → platform menu → Linux or Windows (RDP-first).
 
 Fixed Windows entry target: `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
