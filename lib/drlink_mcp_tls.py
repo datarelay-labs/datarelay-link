@@ -2704,25 +2704,37 @@ class NativeRelayFrontendGeneration:
 
     def verify_exact(self,expected):
         from drlink_frpc_supervisor import process_start
-        self.verified_generation=None
+        confirmed=False
         deadline=time.monotonic()+self.timeout
-        while time.monotonic()<deadline:
-            if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
-                return False
-            workers=self._workers()
-            retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
-            if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
-                if (self._source_boundary_current(workers,expected)
-                        and self.verify_routes(expected) is True
-                        and self._source_boundary_current(workers,expected)
-                        and self._workers()==workers
-                        and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
-                    self.previous_workers.clear()
-                    self.reload_pending=False
-                    self.verified_generation=(expected['config_sha256'],frozenset(workers))
-                    return True
-            time.sleep(0.05)
-        return False
+        try:
+            while time.monotonic()<deadline:
+                if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
+                    return False
+                workers=self._workers()
+                identity=(expected['config_sha256'],frozenset(workers))
+                # A same-generation recheck must not briefly invalidate the
+                # already verified ingress scheduler. New or changed workers
+                # receive no inherited proof; failure clears the receipt.
+                if self.reload_pending or self.verified_generation!=identity:
+                    self.verified_generation=None
+                retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
+                if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
+                    if (self._source_boundary_current(workers,expected)
+                            and self.verify_routes(expected) is True
+                            and self._source_boundary_current(workers,expected)
+                            and self._workers()==workers
+                            and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
+                        self.previous_workers.clear()
+                        self.reload_pending=False
+                        self.verified_generation=identity
+                        confirmed=True
+                        return True
+                    self.verified_generation=None
+                time.sleep(0.05)
+            return False
+        finally:
+            if not confirmed:
+                self.verified_generation=None
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,

@@ -751,6 +751,7 @@ class PrivateWebRelaySupervisor:
         self._binary_identity=(info.st_dev,info.st_ino)
         self._lanes={}
         self._lock=threading.RLock()
+        self._ingress=None
 
     def _authority_current(self,lane):
         import frp_frontend as frontend
@@ -906,6 +907,11 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("private relay runtime not owned by this supervisor")
             lane["stopping"].set()
             lane["fence"].retire()
+            ingress=getattr(self,"_ingress",None)
+            if ingress is not None and ingress.owns_lease(lease_id):
+                # Stop all routes of this generation: its review is atomic.
+                # Never wait for ingress workers while holding supervisor lock.
+                ingress.retire()
             bindings=lane.get("source_bindings")
             if bindings is not None:
                 bindings.retire()
@@ -969,6 +975,10 @@ class PrivateWebRelaySupervisor:
             raise ValueError("private relay ingress absence proof required")
         with self._lock:
             lane=self._lanes.get(lease_id)
+            ingress=getattr(self,"_ingress",None)
+            if (ingress is not None and ingress.owns_lease(lease_id)
+                    and (not ingress.reaped() or not ingress.paths_absent())):
+                raise ValueError("private relay ingress workers or listeners remain owned")
             if (lane is None or not lane["stopping"].is_set()
                     or lane["lease"]["phase"]!="RETIRING"
                     or lane["server"] is not None or lane["directory"] is not None
@@ -1000,7 +1010,7 @@ class PrivateWebRelaySupervisor:
         accepted=bindings.accept_direct(listener,proxy_name)
         return self._relay_admitted_ingress(lane,bindings,accepted)
 
-    def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode):
+    def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode,accepted=None):
         """Only a reviewed, isolated Unix worker can supply a source frame."""
         import frp_frontend as frontend
         with self._lock:
@@ -1032,7 +1042,7 @@ class PrivateWebRelaySupervisor:
             if mode!=expected or expected is None:
                 raise ValueError("frontend ingress protocol mismatch")
             tls_origin=(route if expected=="HTTP" and route["application"]=="https" else None)
-        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode)
+        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted)
         return self._relay_admitted_ingress(lane,bindings,accepted,
             frontend_peer=frontend_peer,tls_origin=tls_origin,
             idle_timeout=plan["topology"]["idle_timeout_seconds"])
@@ -1255,6 +1265,174 @@ class PrivateWebRelaySupervisor:
 
 
 
+class SharedRelayIngressScheduler:
+    """One isolated generation owns a bounded set of accepted connections.
+
+    Existing bounded workers execute the same policy/admission transport.
+    A single readiness loop consumes listeners; no per-route accept thread,
+    no unbounded executor backlog and no direct-to-FRPS fallback. The caller
+    transfers pre-provisioned listeners; no account or permission mutation.
+    """
+    def __init__(self,supervisor,peer,routes,*,capacity=128):
+        import socket
+        import frp_frontend as frontend
+        from copy import deepcopy
+        if (not isinstance(supervisor,PrivateWebRelaySupervisor)
+                or not isinstance(peer,frontend.NativeWebIngressFrontendPeer)
+                or peer.generation.base!=Path(supervisor._plane.root).resolve()
+                or not isinstance(routes,dict) or set(routes)!=set(peer.listeners)
+                or type(capacity) is not int or not 1<=capacity<=256
+                or len(routes)>256):
+            raise ValueError("invalid shared ingress scheduler authority")
+        self.supervisor=supervisor
+        self.peer=peer
+        self.routes=deepcopy(routes)
+        self._lock=threading.Lock()
+        self._stop=threading.Event()
+        self._active={}
+        self._capacity=capacity
+        self._pool=_BOUNDED.IngressWorkers(capacity)
+        self._closed=False
+        self._failed=False
+        self._thread=threading.Thread(target=self._dispatch,name="drlink-web-ingress",daemon=True)
+        for publication_id,(listener,_,_) in peer.listeners.items():
+            route=self.routes[publication_id]["route"]
+            if not peer._route_listener_current(route,listener):
+                raise ValueError("shared ingress listener review changed")
+            if listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1:
+                raise ValueError("shared ingress listener unavailable")
+        # All listener ownership checks precede nonblocking accept mode.
+        changed=[]
+        try:
+            for listener,_,_ in peer.listeners.values():
+                previous=listener.gettimeout()
+                listener.setblocking(False)
+                changed.append((listener,previous))
+        except BaseException:
+            for listener,previous in changed:
+                listener.settimeout(previous)
+            self._pool.close()
+            raise
+
+    def start(self):
+        try:
+            self._thread.start()
+        except BaseException:
+            self._failed=True
+            self.retire()
+            for listener,_,_ in self.peer.listeners.values():
+                listener.close()
+            self._pool.close()
+            with self._lock:
+                self._closed=True
+            raise
+
+    def owns_lease(self,lease_id):
+        return any(item["lease_id"]==lease_id for item in self.routes.values())
+
+    def current(self):
+        return (not self._stop.is_set() and not self._failed
+                and self._thread.is_alive() and self.peer.current())
+
+    def _dispatch(self):
+        import selectors
+        try:
+            with selectors.DefaultSelector() as selector:
+                for publication_id,(listener,_,_) in self.peer.listeners.items():
+                    selector.register(listener,selectors.EVENT_READ,publication_id)
+                while not self._stop.is_set():
+                    if not self.peer.current():
+                        break
+                    for key,_ in selector.select(timeout=0.1):
+                        if self._stop.is_set():
+                            break
+                        item=self.routes[key.data]
+                        listener=key.fileobj
+                        try:
+                            conn,receipt=self.peer.accept(listener,item["route"])
+                        except BlockingIOError:
+                            continue
+                        except (OSError,ValueError):
+                            # An invalid peer is not a valid application
+                            # connection. If the owned listener changed,
+                            # stop the whole generation instead of spinning.
+                            if not self.peer._route_listener_current(item["route"],listener):
+                                raise ValueError("shared ingress listener replaced")
+                            continue
+                        try:
+                            conn.settimeout(3)
+                            with self._lock:
+                                if self._stop.is_set() or len(self._active)>=self._capacity:
+                                    conn.close()
+                                    continue
+                                self._active[conn]=item["lease_id"]
+                            if not self._pool.submit(lambda c=conn,r=receipt,l=listener,i=item:
+                                                     self._serve(c,r,l,i)):
+                                with self._lock:
+                                    self._active.pop(conn,None)
+                                conn.close()
+                        except BaseException:
+                            with self._lock:
+                                self._active.pop(conn,None)
+                            conn.close()
+                            raise
+        except Exception as exc:
+            self._failed=True
+            _LOG.warning("shared ingress scheduler stopped (%s)",type(exc).__name__)
+        finally:
+            self.retire()
+            # No worker accepts from a listener. The dispatch owner alone
+            # closes them; queued sockets are tracked until worker cleanup.
+            for listener,_,_ in self.peer.listeners.values():
+                listener.close()
+            self._pool.close()
+            with self._lock:
+                self._closed=True
+
+    def _serve(self,conn,receipt,listener,item):
+        try:
+            if self._stop.is_set():
+                return
+            self.supervisor.relay_frontend_ingress(item["lease_id"],
+                listener=listener,proxy_name=item["route"]["proxy_name"],
+                frontend_peer=self.peer,mode=item["mode"],accepted=(conn,receipt))
+        except (OSError,ValueError):
+            # No raw fallback; reject this connection.
+            pass
+        finally:
+            conn.close()
+            with self._lock:
+                self._active.pop(conn,None)
+
+    def retire(self):
+        import socket
+        self._stop.set()
+        with self._lock:
+            for conn in self._active:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def reaped(self):
+        with self._lock:
+            return (self._closed and not self._active and not self._thread.is_alive()
+                    and all(listener.fileno()==-1 for listener,_,_ in self.peer.listeners.values()))
+
+    def paths_absent(self):
+        # lstat distinguishes a missing path from inaccessible or replaced
+        # filesystem entries; permission failures must not imply absence.
+        for _,path,_ in self.peer.listeners.values():
+            try:
+                Path(path).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        return True
+
+
 class SharedRelayFrontendOwner:
     """One isolated supervisor owns a verified frontend generation.
 
@@ -1306,6 +1484,10 @@ class SharedRelayFrontendOwner:
                     if self.generation.verify_exact(self._expected()) is not True:
                         raise ValueError("shared relay current generation unconfirmed")
                     return self._expected()
+                # A generation transition invalidates its public ingress
+                # receipt. Fence before replacement; worker drain is
+                # observed separately, never joined under this lock.
+                self.retire_ingress()
                 result=self.supervisor.transition_shared_control_frontend(
                     expected_sha256=self.sha256,previous_reviews=self.reviews,
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact)
@@ -1316,7 +1498,81 @@ class SharedRelayFrontendOwner:
                 return self._expected()
             except Exception:
                 self.blocked=True
+                self.retire_ingress()
                 raise
+
+    def start_ingress(self,peer,*,capacity=128):
+        """Adopt exact reviewed listeners for the already verified generation.
+
+        This isolated seam does not render or publish a route. Public route
+        behavior qualification must precede production activation.
+        """
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            prior=getattr(self.supervisor,"_ingress",None)
+            if (self.blocked or prior is not None
+                    or not isinstance(peer,frontend.NativeWebIngressFrontendPeer)
+                    or peer.generation is not self.generation
+                    or peer.digest!=self.sha256 or not peer.current()):
+                raise ValueError("shared ingress generation unavailable")
+            plan=frontend.plan_pending_web_ingress(self.supervisor._plane)
+            if peer.plan_digest!=plan["digest"]:
+                raise ValueError("shared ingress plan changed")
+            reviewed={r["id"]:r for r in plan["routes"] if r["state"]=="REVIEWED_INTENT"}
+            if set(peer.listeners)!=set(reviewed):
+                raise ValueError("shared ingress publication set changed")
+            routes={}
+            for lease_id,lane in self.supervisor._lanes.items():
+                if not self.supervisor._authority_current(lane) or not self.contains(lane["lease"]):
+                    continue
+                if not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings):
+                    raise ValueError("shared ingress source binding unavailable")
+                for route in lane["lease"]["scope"]["routes"].values():
+                    publication_id=route["publication_id"]
+                    item=reviewed.get(publication_id)
+                    if item is None or publication_id in routes or not peer._route_listener_current(route):
+                        raise ValueError("shared ingress lease route mismatch")
+                    routes[publication_id]={"lease_id":lease_id,"route":route,
+                        "mode":"TLS_PASSTHROUGH" if item["tls_mode"]=="passthrough" else "HTTP"}
+            if set(routes)!=set(reviewed):
+                raise ValueError("shared ingress lease set incomplete")
+            scheduler=SharedRelayIngressScheduler(self.supervisor,peer,routes,capacity=capacity)
+            self.supervisor._ingress=scheduler
+            try:
+                scheduler.start()
+            except BaseException:
+                scheduler.retire()
+                self.blocked=True
+                raise
+            return {"state":"SCHEDULED","activation":"NOT_ACTIVE","routes":len(routes)}
+
+    def retire_ingress(self):
+        """Nonblocking fence; port release still requires independent absence."""
+        with self.supervisor._lock:
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if scheduler is not None:
+                scheduler.retire()
+            return scheduler
+
+    def reap_ingress(self,*,absence):
+        """Forget the retired scheduler only after independent route absence.
+
+        Never unlink a path by name or infer absence from a closed FD.
+        The isolated lifecycle owner must remove/verify the old generation
+        and exact socket paths before installing a replacement scheduler.
+        """
+        if not callable(absence):
+            raise ValueError("shared ingress absence proof required")
+        with self.supervisor._lock:
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if scheduler is None:
+                return False
+            if not scheduler.reaped() or absence(scheduler) is not True:
+                raise ValueError("shared ingress teardown unconfirmed")
+            if not scheduler.paths_absent():
+                raise ValueError("shared ingress socket path remains")
+            self.supervisor._ingress=None
+            return True
 
     def contains(self,lease):
         review=lease.get("material_receipt",{}).get("control_review")

@@ -629,6 +629,64 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             self.assertEqual(code,403)
             issue.assert_called_once()
 
+    @unittest.skipUnless(sys.platform=="linux","native Unix ingress scheduler")
+    def test_shared_ingress_scheduler_capacity_and_retirement(self):
+        import socket
+        import threading
+        import time
+        from unittest import mock
+        import frp_frontend as frontend
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(self.root))
+        peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.generation=mock.Mock(base=self.root.resolve())
+        peer.current.return_value=True
+        peer._route_listener_current.return_value=True
+        path=str(self.root/"scheduler.sock")
+        route={"publication_id":"pub","proxy_name":"proxy"}
+        routes={"pub":{"lease_id":"lease","route":route,"mode":"HTTP"}}
+        entered=threading.Event()
+        released=threading.Event()
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener, \
+             socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client, \
+             socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as excess:
+            listener.bind(path)
+            listener.listen(4)
+            peer.listeners={"pub":(listener,path,(1,2,3,4))}
+            peer.accept.side_effect=lambda l,r:(l.accept()[0],("fixture",))
+            def relay(*args,**kwargs):
+                conn,_=kwargs["accepted"]
+                entered.set()
+                try:
+                    conn.recv(1)
+                finally:
+                    released.set()
+            supervisor.relay_frontend_ingress=mock.Mock(side_effect=relay)
+            scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,routes,capacity=1)
+            scheduler.start()
+            try:
+                client.settimeout(5)
+                excess.settimeout(5)
+                client.connect(path)
+                self.assertTrue(entered.wait(5))
+                excess.connect(path)
+                self.assertEqual(excess.recv(1),b"")
+                self.assertEqual(supervisor.relay_frontend_ingress.call_count,1)
+                self.assertTrue(scheduler.owns_lease("lease"))
+                self.assertFalse(scheduler.reaped())
+                scheduler.retire()
+                self.assertTrue(released.wait(5))
+                deadline=time.monotonic()+5
+                while not scheduler.reaped() and time.monotonic()<deadline:
+                    time.sleep(0.01)
+                self.assertTrue(scheduler.reaped())
+                self.assertFalse(scheduler.paths_absent())
+                os.unlink(path)
+                self.assertTrue(scheduler.paths_absent())
+            finally:
+                scheduler.retire()
+                scheduler._thread.join(5)
+
     def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
         from unittest import mock
         from threading import RLock

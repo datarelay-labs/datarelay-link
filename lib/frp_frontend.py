@@ -2381,14 +2381,19 @@ class NativeWebIngressSourceBindings:
             conn.close()
             raise
 
-    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode):
+    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode,accepted=None):
         if (not isinstance(frontend_peer,NativeWebIngressFrontendPeer)
                 or self.closed or proxy_name not in self.scope['routes']
                 or self.authority_current() is not True):
             raise ValueError('native frontend ingress authority unavailable')
         route=self.scope['routes'][proxy_name]
-        ingress,receipt=frontend_peer.accept(listener,route)
+        if accepted is None:
+            ingress,receipt=frontend_peer.accept(listener,route)
+        else:
+            ingress,receipt=accepted
         try:
+            if not frontend_peer._route_listener_current(route,listener) or not frontend_peer.verify(ingress,route,receipt):
+                raise ValueError('native frontend ingress ownership changed')
             source=_read_native_ingress_source(ingress,mode)
             if not frontend_peer.verify(ingress,route,receipt):
                 raise ValueError('native frontend ingress peer changed')
