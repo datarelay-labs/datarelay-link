@@ -372,13 +372,17 @@ class ManagedPrivateRelayLifecycle:
 
     Never replay a write or reuse an attempt. A completed retirement permits
     another review; an uncertain local child or ambiguous write consumes the
-    managed run. Durable unfinished markers also fence restart.
+    explicit run. The normal installed worker can recover fenced attempts
+    only through durable local stop evidence and confirmed Server absence.
     """
-    def __init__(self,root,agent_factory,*,retry_seconds=30,prepare_owner=None,require_hint=False):
+    def __init__(self,root,agent_factory,*,retry_seconds=30,prepare_owner=None,require_hint=False,recover_stopped=False):
         self.root=str(root)
         self.agent_factory=agent_factory
         self.prepare_owner=prepare_owner
         self.require_hint=require_hint
+        if recover_stopped and (prepare_owner is None or not require_hint):
+            raise ValueError('automatic stopped recovery requires normal installed owner')
+        self.recover_stopped=recover_stopped
         self.renewable=False
         self.retry_seconds=retry_seconds
         self.session=None
@@ -392,6 +396,17 @@ class ManagedPrivateRelayLifecycle:
             self.release_owner()
             self.release_owner=None
 
+    def _await_stopped_recovery(self):
+        # Only the normal installed owner may re-enter via the existing
+        # durable stopped-attempt recovery. The consumed session is never
+        # ticked again. Shutdown must not restart a finished worker.
+        if self.recover_stopped and not self.finished:
+            self.session=None
+            self.next_review=time.monotonic()+self.retry_seconds
+        else:
+            self.finished=True
+        self._release_stopped_owner()
+
     def _finish(self):
         session=self.session
         if session is None:
@@ -401,20 +416,18 @@ class ManagedPrivateRelayLifecycle:
         try:
             session.retire()
         except Exception:
-            self.finished=True
             if not session.local_stopped:
+                self.finished=True
                 raise
-            # A lost revoke response leaves the attempt unfinished. No
-            # automatic replacement. Release only the confirmed local
-            # owner so an explicit recovery operation can inspect the lease.
-            self._release_stopped_owner()
+            # No replay of the lost write. A new attempt can only follow
+            # the durable stop proof and exact Server retirement fence.
+            self._await_stopped_recovery()
             return
         if not session.local_stopped:
             self.finished=True
             raise ValueError('managed Relay local retirement unconfirmed')
         if session.reserve_started and not session.revocation_confirmed:
-            self.finished=True
-            self._release_stopped_owner()
+            self._await_stopped_recovery()
             return
         try:
             _store_relay_receipt(session.agent.workspace,
@@ -448,16 +461,27 @@ class ManagedPrivateRelayLifecycle:
                 return
             self.next_review=time.monotonic()+self.retry_seconds
             try:
+                if self.recover_stopped:
+                    # Retained leases return RETIRE_REQUIRED on review.
+                    # Recover the exact locally stopped attempt first;
+                    # otherwise review alone would permanently block recovery.
+                    self.release_owner=self.prepare_owner()
+                    if self.release_owner is None:
+                        return
                 review=mgmt.request_private_web_relay_review(root=self.root,managed=True,fenced=True)
             except Exception:
-                return  # read-only review; no attempted mutation
+                if self.recover_stopped:
+                    self._release_stopped_owner()
+                return  # no new reservation attempted
             if (review.get('managed_lifecycle') is not True
                     or review.get('state')!='REVIEWED_INTENT'
                     or review.get('retained_lease') is not None):
+                if self.recover_stopped:
+                    self._release_stopped_owner()
                 return
             from frp_frontend import _managed_relay_identity
             try:
-                if self.prepare_owner is not None:
+                if self.prepare_owner is not None and not self.recover_stopped:
                     self.release_owner=self.prepare_owner()
                     if self.release_owner is None:
                         return  # busy or unfinished history; ordinary worker continues
@@ -757,19 +781,33 @@ def _normal_installed_managed_relay(root):
             with ExitStack() as locks:
                 for name in ('client-software-upgrade.lock','client-synchronize.lock'):
                     locks.enter_context(_relay_lock(state.with_name(name)))
-                if (_relay_pending(state) or not _managed_relay_history_clear(
-                        PrivateWebRelayAgent.INSTALLED_WORKSPACE)):
+                if _relay_pending(state):
                     owner.close()
                     return None
+                base=PrivateWebRelayAgent.INSTALLED_WORKSPACE
+                attempts=list(_managed_relay_attempts(base))
+                if attempts:
+                    # Only sequence-fenced, durably stopped attempts can
+                    # participate in normal recovery. Historical unfenced
+                    # ambiguity and unknown children remain explicit.
+                    if (len(attempts)!=1 or 'managed_attempt' not in attempts[0][1]
+                            or not os.path.lexists(attempts[0][0]/'relay-local-stopped.json')
+                            or reconcile_stopped_managed_relay(root,base).get('state')!='CLEAR'
+                            or not _managed_relay_history_clear(base)):
+                        owner.close()
+                        return None
             return owner.close
-        except (OSError,ValueError,LockTimeout):
+        except (OSError,ValueError,TypeError,KeyError,LockTimeout):
             owner.close()
             return None
+        except BaseException:
+            owner.close()
+            raise
     def create():
         workspace=PrivateWebRelayAgent.provision_installed_attempt(secrets.token_hex(16))
         return PrivateWebRelayAgent('/',workspace=workspace,
             binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
-    return ManagedPrivateRelayLifecycle('/',create,prepare_owner=prepare,require_hint=True)
+    return ManagedPrivateRelayLifecycle('/',create,prepare_owner=prepare,require_hint=True,recover_stopped=True)
 
 
 def installed_managed_relay_start():
@@ -785,8 +823,8 @@ def installed_managed_relay_start():
     with ExitStack() as owner:
         owner.enter_context(_relay_lock(state.with_name('client-private-relay-owner.lock')))
         if not _managed_relay_history_clear(PrivateWebRelayAgent.INSTALLED_WORKSPACE):
-            # Ordinary heartbeat remains available; incomplete attempt needs
-            # explicit recovery, not automated replacement.
+            # The normal worker may reconcile only exact, fenced stopped
+            # history; unknown or unfenced evidence remains explicit.
             owner.close()
             return worker('/')
         def create():
@@ -872,9 +910,9 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                     backoff = retry
                 next_reconcile = time.monotonic() + delay
             if relay is not None and not relay.finished and not stopping:
-                # A failed/ambiguous Relay operation consumes this selection.
-                # Do not replay it; propagate teardown errors for systemd
-                # cgroup cleanup instead of keeping an unknown local child.
+                # Never replay a failed/ambiguous reservation. Normal
+                # installed recovery may reconcile a durable stopped attempt.
+                # Unknown local child errors propagate for cgroup cleanup.
                 relay.tick(stopping=lambda:stopping)
             if not stopping:
                 delay=max(0,next_reconcile-time.monotonic())
