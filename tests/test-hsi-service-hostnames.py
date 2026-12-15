@@ -649,6 +649,36 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertIn('default "";',rendered)
             self.assertIn("control.example.com 127.0.0.1:6443;",rendered)
             self.assertNotIn("listen 18000;",rendered)
+            # Source-only regression: mock a separately provisioned worker
+            # identity; never create an account or change fixture ownership.
+            from types import SimpleNamespace
+            worker_dir=root/"source"
+            worker_dir.mkdir(mode=0o700)
+            uid=os.geteuid() or 12345
+            original_stat=Path.stat
+            def worker_stat(path,*args,**kwargs):
+                info=original_stat(path,*args,**kwargs)
+                if path==worker_dir:
+                    return SimpleNamespace(st_uid=uid,st_mode=info.st_mode)
+                return info
+            opts=dict(render_args,external_root=root,
+                isolated_source_socket_dir=worker_dir,isolated_source_worker="fixture-worker")
+            with mock.patch("pwd.getpwnam",return_value=SimpleNamespace(pw_uid=uid,pw_gid=uid)), \
+                 mock.patch("grp.getgrgid",return_value=SimpleNamespace(gr_name="fixture-worker")), \
+                 mock.patch.object(Path,"stat",worker_stat):
+                source=frp_frontend.render_nginx_conf(**opts)
+                self.assertIn("listen unix:"+str(worker_dir/"management.sock")+" ssl proxy_protocol;",source)
+                self.assertIn("listen unix:"+str(worker_dir/"relay.sock")+" proxy_protocol;",source)
+                self.assertIn("set_real_ip_from unix:;",source)
+                self.assertIn("real_ip_header proxy_protocol;",source)
+                self.assertIn("proxy_protocol on;",source)
+                self.assertIn("proxy_protocol off;",source)
+                self.assertNotIn("listen 443 proxy_protocol;",source)
+                check=frp_frontend.rewrite_listen_for_syntax_check(source)
+                self.assertNotIn("listen unix:",check)
+                self.assertIn("ssl proxy_protocol;",check)
+                with self.assertRaisesRegex(ValueError,"isolated dedicated topology"):
+                    frp_frontend.render_nginx_conf(**opts,service_sni_routes={"legacy.example.com":6013})
             for conflict in ({control["control_tls_name"]:6013},{"legacy.example.com":18000}):
                 with self.assertRaises(ValueError):
                     frp_frontend.render_nginx_conf(**render_args,service_sni_routes=conflict)
@@ -1107,6 +1137,25 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"REMOVED_PRIVATE_ROUTES")
         self.assertEqual(path.read_bytes(),b"canonical empty")
         self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
+
+    def test_isolated_native_source_observation_reuses_backend_trust_rule(self):
+        from email.message import Message
+        observer=drlink_mcp_tls.NativeManagementSourceObserver(self.tmp)
+        headers=Message()
+        headers["X-DRLink-Native-Probe"]="a"*32
+        headers["X-Forwarded-For"]="192.0.2.77, 10.254.0.1"
+        headers["X-Real-IP"]="192.0.2.77"
+        observer.arm("a"*32,"/healthz")
+        observer.observe("127.0.0.1",headers,"/healthz")
+        self.assertEqual(observer("a"*32,"/healthz"),"10.254.0.1")
+        self.assertIsNone(observer("a"*32,"/healthz"))
+        observer.arm("a"*32,"/healthz")
+        observer.observe("127.0.0.1",headers,"/healthz")
+        observer.observe("127.0.0.1",headers,"/healthz")
+        self.assertIsNone(observer("a"*32,"/healthz"))
+        observer.arm("a"*32,"/healthz")
+        observer.observe("10.254.0.2",headers,"/healthz")
+        self.assertEqual(observer("a"*32,"/healthz"),"10.254.0.2")
 
     def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
         tls=drlink_mcp_tls

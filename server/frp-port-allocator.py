@@ -4879,7 +4879,13 @@ class DeferredAllocatorClaim:
                         self.handler.server.shutdown_request(self.handler.request)
 
 
-def make_handler(allocator):
+def make_handler(allocator,*,native_source_observer=None):
+    if native_source_observer is not None:
+        from drlink_mcp_tls import NativeManagementSourceObserver
+        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
+        if (root==Path('/') or not isinstance(native_source_observer,NativeManagementSourceObserver)
+                or native_source_observer.root!=root):
+            raise ValueError('native source observer requires isolated allocator authority')
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
         timeout = ALLOCATOR_REQUEST_TIMEOUT_SEC
@@ -5214,6 +5220,8 @@ def make_handler(allocator):
                 if self._handle_artifact_get(path):
                     return
                 if path == '/healthz':
+                    if native_source_observer is not None:
+                        native_source_observer.observe(self.client_address[0],self.headers,path)
                     try:
                         allocator.load_registry()
                     except RegistrySchemaError as exc:

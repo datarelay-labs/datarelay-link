@@ -1946,7 +1946,12 @@ def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostna
         service_sni_routes = frontend.service_sni_routes_from_db(str(base))
         if service_sni_routes:
             stream_module_path = frontend.find_stream_module_path()
+    source_options={}
     if relay_control_reviews:
+        if base!=Path('/') and (cfg.get('isolated_source_socket_dir') is not None
+                or cfg.get('isolated_source_worker') is not None):
+            source_options={'isolated_source_socket_dir':cfg.get('isolated_source_socket_dir'),
+                            'isolated_source_worker':cfg.get('isolated_source_worker')}
         if frontend.normalize_deployment_mode(cfg.get('deployment_mode')) != 'single443':
             raise McpTlsError('private relay requires single443', failure_class='PROXY_CONFIG_INVALID')
         stream_module_path = frontend.find_stream_module_path()
@@ -1971,6 +1976,7 @@ def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostna
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
             service_sni_routes=service_sni_routes,
             relay_control_reviews=relay_control_reviews,
+            **source_options,
             stream_module_path=stream_module_path,
             service_idle_timeout_seconds=(
                 frontend.remote_service_idle_timeout_seconds(cfg)
@@ -2229,6 +2235,58 @@ def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2)
 
 
 
+
+class NativeManagementSourceObserver:
+    """One-use, in-process observation of an isolated backend's trust rule.
+
+    No HTTP diagnostic endpoint, credential or policy exception. The native
+    fixture arms a nonce before sending the exact read-only probe. Only an
+    instrumented backend request can record a source; the caller never
+    supplies the expected address as the recorded value.
+    """
+    def __init__(self,root):
+        import threading
+        self.root=_root(root).resolve(strict=True)
+        if self.root==Path('/'):
+            raise ValueError('native source observation requires isolated root')
+        self.lock=threading.Lock()
+        self.pending={}
+
+    def arm(self,nonce,path):
+        if (not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce)
+                or path not in ('/healthz','/.well-known/oauth-protected-resource/mcp')):
+            raise ValueError('invalid native source observation probe')
+        with self.lock:
+            now=time.monotonic()
+            self.pending={k:v for k,v in self.pending.items() if v['deadline']>now}
+            if nonce in self.pending or len(self.pending)>=64:
+                raise ValueError('native source observation capacity unavailable')
+            self.pending[nonce]={'path':path,'deadline':now+10,'source':None,'observed':False}
+
+    def observe(self,peer,headers,path):
+        from frp_client_registry import request_source_ip
+        values=headers.get_all('X-DRLink-Native-Probe') or []
+        if len(values)!=1:
+            return
+        with self.lock:
+            item=self.pending.get(values[0])
+            if item is None or item['path']!=path or item['deadline']<=time.monotonic():
+                return
+            if item['observed']:
+                item['source']=None
+                return
+            item['source']=request_source_ip(peer,headers)
+            item['observed']=True
+
+    def __call__(self,nonce,path):
+        with self.lock:
+            item=self.pending.pop(nonce,None)
+            if (item is None or item['path']!=path or item['deadline']<=time.monotonic()
+                    or not item['observed']):
+                return None
+            return item['source']
+
+
 class NativeRelayManagementContract:
     """Independent isolated WSS, MCP metadata and source-preservation probes.
 
@@ -2244,8 +2302,12 @@ class NativeRelayManagementContract:
         if type(port) is not int or not 1<=port<=65535 or not callable(source_observer):
             raise ValueError('invalid native management contract authority')
         address=ipaddress.ip_address(source_address)
-        if address.version!=4 or not address.is_loopback or str(address)=='127.0.0.1':
-            raise ValueError('isolated source proof requires distinct IPv4 loopback address')
+        # The existing trusted-peer contract deliberately discards loopback
+        # hops. A 127/8 alias cannot prove original-source preservation.
+        if (address.version!=4 or not address.is_private or address.is_loopback
+                or address.is_unspecified or address.is_multicast or address.is_link_local
+                or address.is_reserved or str(address)=='192.0.2.77'):
+            raise ValueError('isolated source proof requires assigned non-loopback private IPv4 address')
         for peer in (control,mcp):
             if (not isinstance(peer,dict) or set(peer)!={'hostname','ca_pem','fingerprint'}
                     or normalize_public_hostname(peer['hostname'])!=peer['hostname']
@@ -2275,6 +2337,8 @@ class NativeRelayManagementContract:
                       'Sec-WebSocket-Version: 13','Sec-WebSocket-Key: '+key]
         else:
             headers+=['Connection: close','Accept: application/json']
+        if not websocket and isinstance(self.source_observer,NativeManagementSourceObserver):
+            self.source_observer.arm(nonce,path)
         with socket.create_connection(('127.0.0.1',self.port),timeout=2,
                                       source_address=(self.source_address,0)) as raw:
             if raw.getsockname()[0]!=self.source_address:
@@ -2288,6 +2352,8 @@ class NativeRelayManagementContract:
                 if websocket:
                     accept=base64.b64encode(hashlib.sha1((key+
                         '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')).digest()).decode('ascii')
+                    # Stock FRP WSS handshake is only transport compatibility;
+                    # it is not an authoritative original-source receipt.
                     return (response.status==101
                         and response.getheader('Upgrade','').lower()=='websocket'
                         and 'upgrade' in {v.strip().lower() for v in response.getheader('Connection','').split(',')}

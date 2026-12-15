@@ -37,7 +37,7 @@ MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 86400
 ALLOCATOR_BACKEND_TLS_NAME = 'localhost'
 
 _SAFE_HOST = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
-_LISTEN_SSL_RE = re.compile(r'^(\s*)listen\s+\S+\s+ssl;', re.M)
+_LISTEN_SSL_RE = re.compile(r'^(\s*)listen\s+\S+\s+ssl( proxy_protocol)?;', re.M)
 _LISTEN_PLAIN_RE = re.compile(r'^(\s*)listen\s+(\S+);', re.M)
 
 
@@ -2716,6 +2716,8 @@ def render_nginx_conf(
     external_reserved_ports=(),
     service_sni_routes=None,
     relay_control_reviews=None,
+    isolated_source_socket_dir=None,
+    isolated_source_worker=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
     service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
@@ -2782,10 +2784,54 @@ def render_nginx_conf(
             reserved_ports=(allocator_listen_port,control_listen_port,mcp_bridge_port,http_port,
                             sni_http_port,*routes.values()))
         routes.update(relay_routes)
+    source_dir=None
+    worker_directive=''
+    if isolated_source_socket_dir is not None or isolated_source_worker is not None:
+        # Only a separately provisioned isolated worker/socket directory is
+        # eligible. No installed trust or worker permissions are changed here.
+        import grp
+        import pwd
+        import stat
+        if (not isinstance(isolated_source_socket_dir,(str,Path))
+                or not relay_control_reviews or service_sni_routes or external
+                or external_root is None or Path(external_root).resolve()==Path('/')
+                or not isinstance(isolated_source_worker,str)
+                or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',isolated_source_worker)):
+            raise ValueError('source-preserving private control requires isolated dedicated topology')
+        account=pwd.getpwnam(isolated_source_worker)
+        group=grp.getgrgid(account.pw_gid).gr_name
+        if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',group):
+            raise ValueError('invalid dedicated source worker group')
+        source_dir=Path(isolated_source_socket_dir)
+        root=Path(external_root).resolve()
+        if (account.pw_uid==0 or not source_dir.is_absolute()
+                or source_dir.resolve(strict=True)!=source_dir or root not in source_dir.parents
+                or not re.fullmatch(r'/[A-Za-z0-9_./-]+',str(source_dir))
+                or len(os.fsencode(str(source_dir/'management.sock')))>100):
+            raise ValueError('invalid isolated source socket directory')
+        info=source_dir.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=account.pw_uid
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError('source socket directory must be dedicated worker-only')
+        for parent in source_dir.parents:
+            st=parent.stat()
+            if st.st_uid not in (0,account.pw_uid) or (
+                    st.st_mode&0o022 and not (st.st_uid==0 and st.st_mode&stat.S_ISVTX)):
+                raise ValueError('source socket directory ancestry is not trusted')
+        for name in ('management.sock','relay.sock'):
+            path=source_dir/name
+            try:
+                st=path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid not in (0,account.pw_uid):
+                raise ValueError('unsafe retained private source socket')
+        worker_directive='user '+isolated_source_worker+' '+group+';\n'
     stream_block = ''
     load_module = ''
     http_frontend_listen = str(frontend_port)
     host_binding = ''
+    source_restore=''
     if routes:
         service_idle_timeout_seconds = remote_service_idle_timeout_seconds(
             {'remote_service_idle_timeout_seconds': service_idle_timeout_seconds}
@@ -2832,6 +2878,46 @@ def render_nginx_conf(
 }
 ''' % ('\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
         http_frontend_listen = '127.0.0.1:%s' % sni_http_port
+        if source_dir is not None:
+            # A private Unix boundary is essential: no TCP listener accepts
+            # untrusted client-supplied PROXY headers. Stock FRPS receives
+            # raw TLS after the inner stream removes the trusted envelope.
+            management_socket='unix:'+str(source_dir/'management.sock')
+            relay_socket='unix:'+str(source_dir/'relay.sock')
+            first=['        %s %s;'%(name,relay_socket) for name in sorted(routes)]
+            first.extend('        %s %s;'%(name,management_socket) for name in sorted(control_names))
+            second=['        %s 127.0.0.1:%d;'%(name,port) for name,port in sorted(routes.items())]
+            stream_block = '''
+stream {
+    map $ssl_preread_server_name $drlink_sni_upstream {
+        default "";
+%s
+    }
+    map $ssl_preread_server_name $drlink_relay_raw_upstream {
+        default "";
+%s
+    }
+    server {
+        listen %s;
+        ssl_preread on;
+        proxy_pass $drlink_sni_upstream;
+        proxy_protocol on;
+        proxy_connect_timeout 5s;
+        proxy_timeout %ss;
+    }
+    server {
+        listen %s proxy_protocol;
+        ssl_preread on;
+        proxy_pass $drlink_relay_raw_upstream;
+        proxy_protocol off;
+        proxy_connect_timeout 5s;
+        proxy_timeout %ss;
+    }
+}
+''' % ('\n'.join(first),'\n'.join(second),frontend_port,service_idle_timeout_seconds,
+       relay_socket,service_idle_timeout_seconds)
+            http_frontend_listen=management_socket
+            source_restore='        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n'
         host_binding = '''\
         # Control-plane TLS SNI and HTTP Host must select the same authority.
         if ($host != $ssl_server_name) {
@@ -2869,12 +2955,14 @@ def render_nginx_conf(
     }
 ''' % (http_port, challenge_host or mcp_host or host, webroot)
 
+    tls_listen_suffix='ssl proxy_protocol' if source_dir is not None else 'ssl'
+    host_binding=source_restore+host_binding
     public_mcp_server = ''
     if public_mcp and mcp_host != host:
         public_mcp_server = '''
     # MCP public TLS (SNI). Does not replace the Private CA leaf used by /~!frp.
     server {
-        listen %s ssl;
+        listen %s %s;
         server_name %s;
 
         ssl_certificate %s;
@@ -2888,7 +2976,7 @@ def render_nginx_conf(
             return 404;
         }
     }
-''' % (http_frontend_listen, mcp_host, mcp_cert, mcp_key, host_binding, mcp_block, allocator_block)
+''' % (http_frontend_listen, tls_listen_suffix, mcp_host, mcp_cert, mcp_key, host_binding, mcp_block, allocator_block)
     elif public_mcp and mcp_host == host:
         # Same hostname: present the public MCP certificate on the control
         # server block instead of the private CA leaf for this server_name.
@@ -2906,7 +2994,7 @@ def render_nginx_conf(
 pid %s;
 error_log %s warn;
 worker_processes 1;
-daemon off;
+%sdaemon off;
 
 events {
     worker_connections 1024;
@@ -2928,7 +3016,7 @@ http {
     client_max_body_size 1m;
 %s
     server {
-        listen %s ssl;
+        listen %s %s;
         server_name %s;
 
         ssl_certificate %s;
@@ -2967,6 +3055,7 @@ http {
         load_module,
         pid_path,
         error_log,
+        worker_directive,
         temp_root,
         temp_root,
         temp_root,
@@ -2974,6 +3063,7 @@ http {
         temp_root,
         acme_server,
         http_frontend_listen,
+        tls_listen_suffix,
         host,
         server_cert,
         server_key,
@@ -3082,7 +3172,7 @@ def rewrite_listen_for_syntax_check(text, listen_host='127.0.0.1', listen_port=4
     def _ssl_sub(match):
         target = match.group(0).strip()
         p = ssl_ports.setdefault(target, port + len(ssl_ports))
-        return '%slisten %s:%s ssl;' % (match.group(1), host, p)
+        return '%slisten %s:%s ssl%s;' % (match.group(1), host, p, match.group(2) or '')
 
     rewritten = _LISTEN_SSL_RE.sub(_ssl_sub, text)
     if not ssl_ports:
@@ -3102,7 +3192,13 @@ def rewrite_listen_for_syntax_check(text, listen_host='127.0.0.1', listen_port=4
         return '%slisten %s:%s;' % (indent, host, p)
 
     rewritten = _LISTEN_PLAIN_RE.sub(_plain_sub, rewritten)
-    return rewritten
+    # Never open the owned private Unix listener during syntax-only validation.
+    def _private_sub(match):
+        nonlocal http_offset
+        p=port+100+http_offset
+        http_offset+=1
+        return '%slisten %s:%s proxy_protocol;'%(match.group(1),host,p)
+    return re.sub(r'^(\s*)listen\s+unix:[^;\s]+\s+proxy_protocol;',_private_sub,rewritten,flags=re.M)
 
 
 def write_syntax_check_conf(src, dest, listen_host='127.0.0.1', listen_port=49152):
