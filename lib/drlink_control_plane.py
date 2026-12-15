@@ -3229,6 +3229,8 @@ class ControlPlane:
         expected_epoch: Optional[str] = None, assigned_hostname: Optional[str] = None,
         expected_selector: Optional[dict] = None,
         expected_prior_selector: Optional[dict] = None,
+        origin_fields: Optional[dict] = None,
+        origin_contract: bool = False,
     ) -> dict:
         """Reserve a new FQDN in the authoritative publication transaction.
 
@@ -3238,7 +3240,7 @@ class ControlPlane:
         """
         from drlink_upgrade_reconcile import resolve_authoritative_remote_target
         from frp_server_config import load_config, publication_domain
-        from frp_hostname import normalize_public_hostname
+        from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, normalize_web_origin_fields
         from frp_frontend import web_ingress_reserved_hosts
 
         name = _validate_name(name, "Remote Service name")
@@ -3293,6 +3295,9 @@ class ControlPlane:
             prior = json.loads(old["publication_intent_json"]) if old else {}
             if old and not isinstance(prior, dict):
                 raise ControlPlaneError("Invalid stored web publication intent")
+            old_origin = {k:prior[k] for k in WEB_ORIGIN_FIELDS if k in prior}
+            if (old_origin or origin_fields is not None) and origin_contract is not True:
+                raise ControlPlaneError("Server requires reviewed origin intent capability; upgrade the Agent")
             target = resolve_authoritative_remote_target(self, destination=destination,
                 owner_client_id=owner_id, service_name=service)
             sobj = target["service_object"]
@@ -3378,8 +3383,19 @@ class ControlPlane:
                 if not assigned or unavailable(assigned):
                     raise ControlPlaneError("Public hostname is reserved or already assigned")
                 host_intent = "explicit"
+            try:
+                origin = normalize_web_origin_fields({**old_origin,**(origin_fields or {})},
+                    application=app,tls_mode=tls)
+                if origin.get("origin_trust_ref") and origin.get("origin_trust_ref") != old_origin.get("origin_trust_ref"):
+                    from drlink_mcp_tls import _read_reviewed_origin_trust, McpTlsError
+                    try:
+                        _read_reviewed_origin_trust(self.root,origin["origin_trust_ref"])
+                    except McpTlsError as exc:
+                        raise ValueError(str(exc)) from exc
+            except (ValueError,TypeError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
             intent = {"application":app,"public_scheme":scheme,"tls_mode":tls,
-                      "hostname_intent":host_intent,"desired_enabled":enabled}
+                      "hostname_intent":host_intent,"desired_enabled":enabled,**origin}
             raw = json.dumps(intent, sort_keys=True, separators=(",",":"))
             sid = old["id"] if old else _new_id("svc")
             receipt = {"id":sid,"name":old["name"] if old else name,
@@ -3418,7 +3434,8 @@ class ControlPlane:
         return receipt
 
     def cancel_pending_web_publication(self, client_id: str, name: str, *, expected_version: dict,
-                                       expected_epoch: str, expected_prior_selector: Optional[dict] = None) -> dict:
+                                       expected_epoch: str, expected_prior_selector: Optional[dict] = None,
+                                       origin_contract: bool = False) -> dict:
         """Cancel an unexposed reservation only, under mandatory publication CAS."""
         from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
         from drlink_v24 import validate_public_name
@@ -3437,6 +3454,10 @@ class ControlPlane:
             _check_expected_publication_version(expected, row)
             if row["publication_mode"] != "fqdn" or row["enabled"] or row["public_port"] is not None:
                 raise ControlPlaneError("Only an unexposed pending FQDN can be cancelled")
+            from frp_hostname import WEB_ORIGIN_FIELDS
+            prior=json.loads(row["publication_intent_json"])
+            if any(k in prior for k in WEB_ORIGIN_FIELDS) and origin_contract is not True:
+                raise ControlPlaneError("Server requires reviewed origin intent capability; upgrade the Agent")
             from drlink_mgmt_sync import assert_prior_pending_web_selector
             assert_prior_pending_web_selector(self,row,expected_prior_selector)
             if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "

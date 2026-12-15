@@ -821,6 +821,7 @@ def find(tokens, role=None, include_aliases=False):
                     tail_fields={"destination": None, "service": None, "hostname": None,
                                  "publication": ["fqdn","port"], "application": ["http","https"],
                                  "public-scheme": ["http","https"], "tls": ["server","passthrough"],
+                                 "origin-host":None,"origin-tls-name":None,"origin-trust":None,
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",

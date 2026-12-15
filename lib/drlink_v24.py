@@ -706,8 +706,10 @@ def _pending_web_restore_fields(record):
 def _pending_web_desired(record):
     if record is None:
         return None
-    return {key: record[key] for key in ("destination", "service", "desired_enabled",
-            "application", "public_scheme", "tls_mode", "hostname_intent", "public_hostname")}
+    from frp_hostname import WEB_ORIGIN_FIELDS
+    return {**{key: record[key] for key in ("destination", "service", "desired_enabled",
+            "application", "public_scheme", "tls_mode", "hostname_intent", "public_hostname")},
+            **{k:record[k] for k in WEB_ORIGIN_FIELDS if record.get(k) is not None}}
 
 
 def _record_pending_web_ack(plane_db, name, epoch, prior, result, *, cancel, prior_selector=None):
@@ -761,12 +763,17 @@ def _compensate_pending_web_effect(mgmt, item, *, root=None):
         selector = mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"])
         if not item.get("prior_selector") or selector != item["prior_selector"]:
             raise ControlPlaneError("PUBLICATION_CONFLICT: prior FQDN selector changed; cannot restore previous binding")
+        from frp_hostname import WEB_ORIGIN_FIELDS
+        origin_args = ({"origin_fields":{k:prior.get(k) for k in WEB_ORIGIN_FIELDS}}
+                       if any(k in prior or k in (current or {}) for k in WEB_ORIGIN_FIELDS) else {})
         mgmt.reserve_pending_web_on_server(root=root, name=name,
             expected_publication_version=expected, expected_server_epoch=epoch, expected_selector=selector,
-            **_pending_web_restore_fields(prior))
+            **origin_args, **_pending_web_restore_fields(prior))
     elif current:
+        from frp_hostname import WEB_ORIGIN_FIELDS
         mgmt.cancel_pending_web_on_server(root=root, name=name,
-            expected_publication_version=expected, expected_server_epoch=epoch)
+            expected_publication_version=expected, expected_server_epoch=epoch,
+            origin_contract=any(k in current for k in WEB_ORIGIN_FIELDS))
     refreshed = mgmt.fetch_server_catalog(root=root)
     restored_epoch, records = mgmt.pending_web_catalog_records(refreshed)
     restored = next((r for r in records if r["name"].casefold() == name.casefold()), None)
@@ -7637,6 +7644,7 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
     from frp_server_config import load_config
     from drlink_mgmt_sync import _require_managed_host
     from drlink_v24_runtime import remote_service_proxy_id
+    from frp_hostname import WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS
 
     if detect_cli_role(plane.root) == "agent":
         raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
@@ -7678,7 +7686,8 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                     raise ControlPlaneError("Cancellation requires observed FQDN reservation")
                 return plane.cancel_pending_web_publication(client_id,name,
                     expected_version={"id":observed["id"],"generation":observed["generation"]},
-                    expected_epoch=observed["server_epoch"])
+                    expected_epoch=observed["server_epoch"],
+                    origin_contract=any(k in observed for k in WEB_ORIGIN_FIELDS))
             if fields.get("publication","fqdn") != "fqdn":
                 raise ControlPlaneError("FQDN to port migration is not implemented")
             if not current and any(key not in fields for key in ("service","enabled")):
@@ -7696,8 +7705,10 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                     owner_client_id=client_id,service_name=service)
                 selector_review = {"service":pending_web_service_review(target["service_object"]),
                     "destination":pending_web_destination_review(plane,client_id,destination,resolved=target)}
+            origin={k:fields[v] for k,v in WEB_ORIGIN_CLI_FIELDS.items() if v in fields}
             return plane.reserve_pending_web_publication(client_id,name,
                 destination=destination, service=service, expected_selector=selector_review,
+                origin_fields=origin or None,origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                 enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
                 expected_version=expected,expected_epoch=epoch,
                 **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
@@ -8958,6 +8969,7 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
     import drlink_mgmt_sync as mgmt
     import drlink_v24_runtime as runtime
     from frp_control_locks import ExclusiveFileLock, LockTimeout
+    from frp_hostname import WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS
     name = validate_public_name(name,"Remote Service name")
     root = plane_db.root
     if not _agent_synchronize_lock_held():
@@ -9011,7 +9023,8 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             if not current or not cached:
                 raise ControlPlaneError("No observed pending FQDN reservation to cancel")
             result = mgmt.cancel_pending_web_on_server(root=root,name=name,
-                expected_publication_version=expected,expected_server_epoch=epoch,expected_prior_selector=prior_selector)
+                expected_publication_version=expected,expected_server_epoch=epoch,expected_prior_selector=prior_selector,
+                origin_contract=any(k in current for k in WEB_ORIGIN_FIELDS))
         else:
             prior = current or {}
             if not current and any(key not in fields for key in ("service","enabled")):
@@ -9023,9 +9036,11 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             actual_selector = mgmt.pending_web_selector_review(catalog,destination,service)
             if selector_review is not None and selector_review != actual_selector:
                 raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN selector changed after review")
+            origin={k:fields[v] for k,v in WEB_ORIGIN_CLI_FIELDS.items() if v in fields}
             result = mgmt.reserve_pending_web_on_server(root=root,name=name,
                 destination=destination, service=service, expected_selector=actual_selector,
-                expected_prior_selector=prior_selector,
+                expected_prior_selector=prior_selector,origin_fields=origin or None,
+                origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                 enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
                 expected_publication_version=expected,expected_server_epoch=epoch,
                 **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),

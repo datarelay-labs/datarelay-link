@@ -1842,6 +1842,42 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(tuple(row),("192.0.2.11",9443,None))
         self.assertEqual(self._snapshot()["ports"],before["ports"])
 
+    def test_pending_web_origin_intent_is_negotiated_and_preserved(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebOriginIntent"],1)
+        epoch=catalog["pendingWebPublicationEpoch"]
+        selector=mgmt.pending_web_selector_review(catalog,"this-host","https")
+        origin={"origin_host":"backend.internal:8443","origin_tls_name":"backend.internal"}
+        args=dict(root=self.agent_tmp,name="portal",destination="this-host",service="https",
+            enabled=True,expected_server_epoch=epoch,expected_selector=selector,
+            expected_publication_version={"id":None,"generation":None})
+        first=mgmt.reserve_pending_web_on_server(**args,origin_fields=origin)
+        args["expected_publication_version"]={"id":first["id"],"generation":first["generation"]}
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"origin intent capability"):
+            mgmt.reserve_pending_web_on_server(**args)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"origin intent capability"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+                expected_publication_version=args["expected_publication_version"],expected_server_epoch=epoch)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"passthrough"):
+            mgmt.reserve_pending_web_on_server(**args,tls_mode="passthrough",origin_contract=True)
+        self.assertEqual(self._snapshot(),before)
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        import drlink_v24_bundle as bundle
+        mgmt.refresh_pending_web_projection(agent,mgmt.fetch_server_catalog(root=self.agent_tmp))
+        exported=bundle.export_configuration_v24(agent)
+        self.assertIn("backend.internal:8443",exported)
+        self.assertIn("originTlsName:",exported)
+        cleared=mgmt.reserve_pending_web_on_server(**args,
+            origin_fields={"origin_host":None,"origin_tls_name":None},tls_mode="passthrough")
+        self.assertNotIn("origin_host",cleared)
+        self.assertNotIn("origin_tls_name",cleared)
+        self.assertEqual(cleared["tls_mode"],"passthrough")
+        self.assertIsNone(cleared["public_port"])
+
     def test_pending_web_prior_selector_fences_replace_and_cancel(self):
         import copy
         Path(self.server_tmp,"etc/drlink/config.json").write_text(

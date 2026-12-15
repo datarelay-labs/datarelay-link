@@ -30,6 +30,7 @@ try {
             $catalog['pendingWebAssignedHostname']=1
             $catalog['pendingWebSelectorCAS']=1
             $catalog['pendingWebPriorSelectorCAS']=1
+            $catalog['pendingWebOriginIntent']=1
             $catalog['pendingWebDestinations']=@(@{name='this-host';review=@{
                 object_id=$null;object_generation=$null;object_type=$null;target_host='127.0.0.1';
                 target_mode='self';destination_client_id='fixture-agent'}})
@@ -72,11 +73,20 @@ try {
             elseif ($Body.assigned_hostname) {$Body.assigned_hostname}
             elseif ($script:pending -and $script:pending.hostname_intent -ceq 'auto') {$script:pending.public_hostname}
             else {$Body.name+'.'+$script:domain}
+        $oldOrigin=Get-FrpV24OriginFields -Record $script:pending
+        if ($oldOrigin.Count -or $Body.origin_fields) {Assert-FrpEqual 1 $Body.origin_contract 'negotiated origin intent'}
         $script:pending=@{id=$id;name=$Body.name;generation=$gen;server_epoch=$script:epoch
             state='PENDING_INGRESS';publication_mode='fqdn';public_port=$null
             destination=$Body.destination;service=$Body.service;desired_enabled=$Body.enabled
             application=$Body.application;public_scheme=$Body.public_scheme;tls_mode=$Body.tls_mode
             hostname_intent=$intent;public_hostname=$hostValue}
+        foreach ($key in $oldOrigin.Keys) {$script:pending[$key]=$oldOrigin[$key]}
+        if ($Body.origin_fields) {
+            foreach ($key in $Body.origin_fields.Keys) {
+                if ($null -eq $Body.origin_fields[$key] -or $Body.origin_fields[$key] -ceq 'none') {$script:pending.Remove($key)}
+                else {$script:pending[$key]=$Body.origin_fields[$key]}
+            }
+        }
         if ($script:failProjectionAfterWrite) {
             $script:failProjectionAfterWrite=$false
             $script:failNextCatalog=$true
@@ -221,5 +231,14 @@ configurationBundle:
     Assert-FrpTrue $script:pending.desired_enabled 'Wizard selective edit sets desired state'
     Assert-FrpEqual 'portal.example.com' $script:pending.public_hostname 'Wizard preserves assigned hostname'
     Assert-FrpEqual 'passthrough' $script:pending.tls_mode 'Wizard preserves unrelated TLS intent'
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{
+        tls_mode='server';origin_host='backend.internal:8443';origin_tls_name='backend.internal';origin_trust_ref='private-origin'} -Quiet) 'set advanced origin intent'
+    $snapshot=Export-FrpV24AgentBundleText
+    Assert-FrpTrue ($snapshot -match 'originHost:' -and $snapshot -match 'originTlsName:' -and $snapshot -match 'originTrustRef:') 'export preserves advanced origin'
+    Set-Content -LiteralPath $export -Value $snapshot
+    Assert-FrpEqual 'NO_CHANGE' (Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $export))[0].op 'advanced origin export roundtrip'
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{
+        tls_mode='passthrough';origin_host='none';origin_tls_name='none';origin_trust_ref='none'} -Quiet) 'explicit clear before passthrough'
+    Assert-FrpEqual 0 (Get-FrpV24OriginFields -Record $script:pending).Count 'origin fields cleared'
     Write-FrpTestPass 'test-v24-pending-web'
 } finally { Remove-FrpWindowsTestRoot }

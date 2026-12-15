@@ -212,6 +212,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
     from drlink_control_db import ControlPlaneError
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
     from drlink_v24_runtime import remote_service_proxy_id
+    from frp_hostname import WEB_ORIGIN_FIELDS, normalize_web_origin_fields
     import frp_server_config as server_config
 
     autonomous = not plane.conn.in_transaction
@@ -260,8 +261,9 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                 if row['delete_pending'] or not row['pending_allocation'] or not row['service_name']:
                     raise ValueError('pending publication metadata is incomplete')
                 intent = json.loads(row['publication_intent_json'])
-                if (not isinstance(intent,dict) or set(intent) != {
-                        'application','public_scheme','tls_mode','hostname_intent','desired_enabled'}
+                base_fields={'application','public_scheme','tls_mode','hostname_intent','desired_enabled'}
+                if (not isinstance(intent,dict) or not base_fields.issubset(intent)
+                        or set(intent)-base_fields-set(WEB_ORIGIN_FIELDS)
                         or type(intent['desired_enabled']) is not bool
                         or intent['hostname_intent'] not in ('auto','explicit')):
                     raise ValueError('invalid pending publication intent')
@@ -271,6 +273,9 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                         (scheme == 'https' and mode == 'server') or
                         (scheme == 'https' and mode == 'passthrough' and app == 'https'))):
                     raise ValueError('invalid pending publication protocol combination')
+                origin={k:intent[k] for k in WEB_ORIGIN_FIELDS if k in intent}
+                if normalize_web_origin_fields(origin,application=app,tls_mode=mode)!=origin:
+                    raise ValueError('invalid canonical origin override')
                 route.update(application=app,public_scheme=scheme,tls_mode=mode,
                              desired_enabled=intent['desired_enabled'])
                 owner = mgmt._require_managed_host(plane,row['client_id'])
@@ -302,10 +307,15 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                     if not selected:
                         raise ValueError('covering staged certificate missing')
                     route['certificate'] = {key:selected[key] for key in ('scope_id','fingerprint_sha256','chain_sha256','not_after')}
-                # Until explicit overrides are implemented, re-encryption
-                # verifies the public DNS name using explicit candidate trust.
-                route['origin_tls_name'] = host if app == 'https' and mode != 'passthrough' else None
+                # Origin identity is independent of the public hostname and
+                # transport selector. Overrides never choose another relay.
+                route['origin_host'] = origin.get('origin_host',host) if mode!='passthrough' else None
+                route['origin_tls_name'] = origin.get('origin_tls_name',host) if app=='https' and mode!='passthrough' else None
                 route['origin_trust'] = ('CANDIDATE_MATERIAL_REQUIRED' if route['origin_tls_name'] else 'NOT_REQUIRED')
+                if origin.get('origin_trust_ref'):
+                    _, trust = tls._read_reviewed_origin_trust(plane.root,origin['origin_trust_ref'])
+                    route.update(origin_trust='SERVER_MANAGED',origin_trust_ref=trust['reference'],
+                                 origin_trust_sha256=trust['sha256'])
                 route['state'] = 'REVIEWED_INTENT'
             except (ControlPlaneError, tls.McpTlsError, TypeError, ValueError, KeyError) as exc:
                 route['blockers'].append(str(exc))
@@ -370,6 +380,7 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
     existing FRP NewUserConn policy must admit each backend connection.
     """
     import drlink_mcp_tls as tls
+    from frp_hostname import normalize_web_origin_fields
     listeners = [http_port,https_port,tls_internal_port]
     if any(type(port) is not int or not 1024 < port <= 65535 for port in listeners) or len(set(listeners)) != 3:
         raise ValueError('qualification listeners require distinct unprivileged ports')
@@ -400,6 +411,9 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
             continue
         if not ((scheme == 'http' and mode is None) or (scheme == 'https' and mode == 'server')):
             raise ValueError('invalid web ingress candidate protocol')
+        origin=normalize_web_origin_fields({'origin_host':route.get('origin_host') or hostname,
+            'origin_tls_name':route.get('origin_tls_name'),'origin_trust_ref':route.get('origin_trust_ref')},
+            application=app,tls_mode=mode)
         cert_config = ''
         listen = '127.0.0.1:%d' % http_port
         if scheme == 'https':
@@ -429,7 +443,11 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
             trust = _candidate_path(trust,'origin_trust')
             if not Path(trust).is_file() or Path(trust).is_symlink():
                 raise ValueError('candidate origin trust material unavailable')
-            tls_name = _web_ingress_name(route['origin_tls_name'])
+            if route.get('origin_trust_ref'):
+                _, view=tls._validated_origin_trust(tls._read_remote_service_material(trust,nofollow=True))
+                if view['sha256']!=route.get('origin_trust_sha256'):
+                    raise ValueError('candidate named origin trust does not match reviewed fingerprint')
+            tls_name = origin['origin_tls_name']
             origin_tls = ('            proxy_ssl_server_name on;\n'
                           '            proxy_ssl_name %s;\n'
                           '            proxy_ssl_verify on;\n'
@@ -448,7 +466,7 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
             proxy_pass %(application)s://127.0.0.1:%(port)d;
             proxy_bind $remote_addr;
             proxy_http_version 1.1;
-            proxy_set_header Host %(host)s;
+            proxy_set_header Host %(origin_host)s;
             proxy_set_header Forwarded "";
             proxy_set_header X-Forwarded-For $remote_addr;
             proxy_set_header X-Real-IP $remote_addr;
@@ -464,7 +482,8 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         }
     }
 ''' % {'listen':listen,'host':hostname,'host_regex':re.escape(hostname),'cert':cert_config,
-       'application':app,'port':port,'scheme':scheme,'origin_tls':origin_tls,'idle':idle})
+       'application':app,'port':port,'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
+       'origin_host':origin['origin_host']})
     # Bind both hops to the actual socket peer for TLS termination.
     # No keepalive pool, real_ip/PROXY-protocol trust or header-based admission.
     return '''load_module %(module)s;
@@ -710,7 +729,8 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
         cert_files, trust_files, trust_digests = {}, {}, {}
         supplied = origin_trust_files or {}
         required = {r['id'] for r in plan['routes'] if r['state']=='REVIEWED_INTENT' and r.get('origin_tls_name')}
-        if not isinstance(supplied,dict) or set(supplied)!=required:
+        named = {r['id'] for r in plan['routes'] if r['id'] in required and r.get('origin_trust_ref')}
+        if not isinstance(supplied,dict) or set(supplied)!=required-named:
             raise ValueError('candidate origin trust set must match reviewed HTTPS origins')
         for route in plan['routes']:
             if route['state']!='REVIEWED_INTENT':
@@ -723,13 +743,16 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
                     cert_files[scope] = {'certificate':write(scope+'.crt',cert),
                                          'private_key':write(scope+'.key',key)}
             if route['id'] in required:
-                source = Path(supplied[route['id']]).resolve(strict=True)
-                if root not in source.parents or Path(supplied[route['id']]).is_symlink():
-                    raise ValueError('candidate origin trust file must belong to the fixture root')
-                raw = tls._read_remote_service_material(source,nofollow=True)
-                # Validate PEM chain syntax now; runtime verification remains
-                # nginx's TLS handshake against this exact copied trust file.
-                tls._strict_remote_service_chain(raw)
+                if route['id'] in named:
+                    raw,_ = tls._read_reviewed_origin_trust(plane.root,route['origin_trust_ref'],
+                        expected_sha256=route['origin_trust_sha256'])
+                else:
+                    source = Path(supplied[route['id']]).resolve(strict=True)
+                    if root not in source.parents or Path(supplied[route['id']]).is_symlink():
+                        raise ValueError('candidate origin trust file must belong to the fixture root')
+                    raw = tls._read_remote_service_material(source,nofollow=True)
+                    # Fixture-only explicit CA path; named references cannot be overridden.
+                    tls._strict_remote_service_chain(raw)
                 digest = hashlib.sha256(raw).hexdigest()
                 trust_digests[route['id']] = digest
                 trust_files[route['id']] = write('trust-'+hashlib.sha256(route['id'].encode()).hexdigest()+'.pem',raw)

@@ -1910,7 +1910,7 @@ def _web_object_application(plane, service, *, agent):
 
 def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
-    from frp_hostname import normalize_public_hostname
+    from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
     from drlink_v24_cli import _print_pending_web
     managed = client is not None
@@ -1958,13 +1958,15 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             "Public Scheme: %s" % values["public_scheme"],
             "TLS Mode    : %s" % (values["tls_mode"] or "-"),
             "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
+            *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
         ])
         if action == "cancel":
             sys.stdout.write(_cancel_message())
             return 0
         if action == "edit":
             field = _ask_choice(io,"Change field",["Enabled","Destination","Service Object",
-                                "Hostname","Application","Public Scheme","TLS Mode"])
+                                "Hostname","Application","Public Scheme","TLS Mode",
+                                "Origin Host","Origin TLS Name","Origin Trust"])
             if field == "Enabled":
                 values["desired_enabled"] = _ask_yes_no(io,"Enabled",default=values["desired_enabled"])
             elif field == "Destination":
@@ -1992,6 +1994,9 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
                 if scheme != values["public_scheme"]:
                     values["public_scheme"] = scheme
                     values["tls_mode"] = "server" if scheme=="https" else None
+            elif field in ("Origin Host","Origin TLS Name","Origin Trust"):
+                key=dict(zip(("Origin Host","Origin TLS Name","Origin Trust"),WEB_ORIGIN_FIELDS))[field]
+                values[key]=_ask_text(io,field+" (none clears)",default=values.get(key) or "none")
             elif field == "TLS Mode":
                 if values["public_scheme"] != "https":
                     _emit(io,"TLS Mode requires HTTPS public scheme.")
@@ -2001,7 +2006,16 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         if values["tls_mode"]=="passthrough" and values["application"]!="https":
             _emit(io,"ERROR: Passthrough requires HTTPS origin. Edit or Cancel.")
             continue
+        try:
+            normalize_web_origin_fields({k:values[k] for k in WEB_ORIGIN_FIELDS if k in values},
+                                       application=values["application"],tls_mode=values["tls_mode"])
+        except ValueError as exc:
+            _emit(io,"ERROR: %s. Edit or Cancel." % exc)
+            continue
         fields = {"publication":"fqdn"}
+        for key in WEB_ORIGIN_FIELDS:
+            if values.get(key)!=original.get(key):
+                fields[WEB_ORIGIN_CLI_FIELDS[key]]=values.get(key) or "none"
         for key,field in (("destination","destination"),("service","service"),
                           ("application","application"),("public_scheme","public-scheme"),
                           ("tls_mode","tls"),("desired_enabled","enabled")):

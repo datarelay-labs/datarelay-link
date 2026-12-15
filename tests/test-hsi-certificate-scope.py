@@ -342,6 +342,37 @@ class ScopeTests(unittest.TestCase):
                     _,view=tls._read_reviewed_origin_trust(root,"private-origin",expected_sha256=first["sha256"])
                     self.assertEqual(first,view)
                     self.assertEqual(tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path),first)
+                    import frp_frontend as frontend
+                    (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+                        "publication_domain":"example.com","public_ip":"control.example.com"}))
+                    owner="a"*32
+                    plane.upsert_client(owner,label="one",hostname="one")
+                    receipt=plane.reserve_pending_web_publication(owner,"portal",
+                        destination="this-host",service="https",enabled=True,public_scheme="http",
+                        origin_contract=True,origin_fields={"origin_host":"backend.internal:8443",
+                            "origin_tls_name":"backend.internal","origin_trust_ref":"private-origin"})
+                    plan=frontend.plan_pending_web_ingress(plane)
+                    route=plan["routes"][0]
+                    self.assertEqual(route["state"],"REVIEWED_INTENT")
+                    self.assertEqual(route["origin_trust_sha256"],first["sha256"])
+                    self.assertEqual(route["origin_tls_name"],"backend.internal")
+                    module=root/"ngx_stream_module.so"
+                    module.write_bytes(b"fixture module path")
+                    bindings={receipt["id"]:dict(owner_id=owner,generation=route["generation"],
+                        proxy_name=route["proxy_name"],selector_digest=route["selector_digest"],
+                        address="127.0.0.1",port=16001)}
+                    directory,config,manifest=frontend.prepare_web_ingress_candidate(plane,plan,workspace=root,
+                        relay_bindings=bindings,http_port=18080,https_port=18443,tls_internal_port=16443,
+                        stream_module_path=str(module))
+                    try:
+                        rendered=Path(config).read_text()
+                        self.assertIn("proxy_set_header Host backend.internal:8443;",rendered)
+                        self.assertIn("proxy_ssl_name backend.internal;",rendered)
+                        self.assertIn("proxy_ssl_verify on;",rendered)
+                        self.assertEqual(manifest["origin_trust_sha256"][receipt["id"]],first["sha256"])
+                        self.assertEqual(manifest["state"],"NOT_ACTIVE")
+                    finally:
+                        directory.cleanup()
                     for ref in ("../outside","none","/absolute"):
                         with self.subTest(ref=ref),self.assertRaises(tls.McpTlsError):
                             tls.stage_remote_service_origin_trust(root,reference=ref,ca_path=ca_path)
@@ -352,6 +383,8 @@ class ScopeTests(unittest.TestCase):
                     ca_path.write_bytes(pem(self.other_ca))
                     replaced=tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path)
                     self.assertNotEqual(replaced["sha256"],first["sha256"])
+                    with self.assertRaisesRegex(ValueError,"stale"):
+                        frontend.assert_pending_web_ingress_plan_current(plane,plan)
                     with self.assertRaisesRegex(tls.McpTlsError,"changed"):
                         tls._read_reviewed_origin_trust(root,"private-origin",expected_sha256=first["sha256"])
                     self.assertFalse(tls.active_dir(root).exists())

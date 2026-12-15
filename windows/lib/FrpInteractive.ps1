@@ -172,6 +172,9 @@ function Invoke-FrpInteractivePendingWebWizard {
         Write-Host ('Review pending FQDN: {0}' -f $Name)
         Write-Host ('  Destination: {0}; Service: {1}; Desired: {2}' -f $plan.item.destination,$plan.item.service,$plan.item.enabled)
         Write-Host ('  Application: {0}; Public scheme: {1}; TLS: {2}' -f $plan.item.application,$plan.item.publicScheme,$plan.item.tlsMode)
+        foreach ($field in @('originHost','originTlsName','originTrustRef')) {
+            if ($plan.item.$field) {Write-Host ('  {0}: {1}' -f $field,$plan.item.$field)}
+        }
         Write-Host ('  Hostname: {0} ({1})' -f $(if ($plan.item.publicHostname) {$plan.item.publicHostname} else {'auto assignment on Apply'}),$plan.item.hostnameIntent)
         Write-Host '  PENDING_INGRESS; not exposed. No public port or active route.'
         Write-Host '  1. Apply  2. Edit  0. Cancel'
@@ -193,7 +196,8 @@ function Invoke-FrpInteractivePendingWebWizard {
         }
         if ($choice -ne '2') { continue }
         Write-Host '  1. Destination  2. Service  3. Desired state'
-        Write-Host '  4. Application  5. Hostname  6. Public scheme / TLS  0. Back'
+        Write-Host '  4. Application  5. Hostname  6. Public scheme / TLS'
+        Write-Host '  7. Origin Host  8. Origin TLS name  9. Origin trust  0. Back'
         $edit=Read-FrpInteractiveLine -Prompt 'Edit field: ' -NoCompletion
         if ($null -eq $edit) { Write-Host 'No changes were applied.'; return }
         $candidate=@{} + $draft
@@ -237,6 +241,12 @@ function Invoke-FrpInteractivePendingWebWizard {
                     if ($null -eq $tls) {Write-Host 'No changes were applied.';return}
                     $candidate['tlsMode']=if ($tls) {$tls.ToLowerInvariant()} else {$default}
                 }
+            }
+            { $_ -in @('7','8','9') } {
+                $field=@{'7'='originHost';'8'='originTlsName';'9'='originTrustRef'}[$edit]
+                $value=Read-FrpInteractiveLine -Prompt ('{0} (none clears; blank preserves): ' -f $field) -NoCompletion
+                if ($value -ceq 'none') {$candidate[$field]=$null}
+                elseif ($value) {$candidate[$field]=$value}
             }
             default {continue}
         }

@@ -66,7 +66,8 @@ SERVICE_GROUP_KEYS = frozenset({"name", "members", "state"})
 PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
 REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "publicHostname", "state", "publication"})
-WEB_SERVICE_KEYS = REMOTE_SERVICE_KEYS | frozenset({"application", "publicScheme", "tlsMode", "hostnameIntent"})
+from frp_hostname import WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, WEB_ORIGIN_BUNDLE_FIELDS, normalize_web_origin_fields
+WEB_SERVICE_KEYS = REMOTE_SERVICE_KEYS | frozenset({"application", "publicScheme", "tlsMode", "hostnameIntent", *WEB_ORIGIN_BUNDLE_FIELDS.values()})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
 ACCESS_RULE_KEYS = frozenset(
     {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
@@ -499,6 +500,8 @@ def _prepare_pending_web_change(plane, item, current, catalog):
         _bundle_error("Remote Service '%s': existing port publication requires reviewed migration" % name)
     change["prior_selector_review"] = None
     if current:
+        if any(k in current for k in WEB_ORIGIN_FIELDS) and (type(catalog.get("pendingWebOriginIntent")) is not int or catalog["pendingWebOriginIntent"]!=1):
+            _bundle_error("Server does not support reviewed web origin intent")
         import drlink_mgmt_sync as mgmt
         if type(catalog.get("pendingWebPriorSelectorCAS")) is not int or catalog["pendingWebPriorSelectorCAS"] != 1:
             _bundle_error("Server cannot fence the prior FQDN selector during Bundle Apply")
@@ -535,6 +538,14 @@ def _prepare_pending_web_change(plane, item, current, catalog):
             or (app == "https" and scheme == "http" and "publicScheme" not in item
                 and not (prior.get("application") == "https" and prior.get("public_scheme") == "http"))):
         _bundle_error("Remote Service '%s': invalid or implicit FQDN application/public scheme/TLS mode" % name)
+    origin_patch={k:item[v] for k,v in WEB_ORIGIN_BUNDLE_FIELDS.items() if v in item}
+    origin_prior={k:prior[k] for k in WEB_ORIGIN_FIELDS if k in prior}
+    if (origin_patch or origin_prior) and (type(catalog.get("pendingWebOriginIntent")) is not int or catalog["pendingWebOriginIntent"]!=1):
+        _bundle_error("Server does not support reviewed web origin intent")
+    try:
+        origin=normalize_web_origin_fields({**origin_prior,**origin_patch},application=app,tls_mode=tls)
+    except ValueError as exc:
+        _bundle_error("Remote Service '%s': %s" % (name,exc))
     intent = item.get("hostnameIntent",
                       "explicit" if "publicHostname" in item else prior.get("hostname_intent", "auto"))
     if intent not in ("auto","explicit"):
@@ -561,11 +572,14 @@ def _prepare_pending_web_change(plane, item, current, catalog):
     normalized = {"name":name,"publication":"fqdn","destination":dest,"service":str(obj["name"]),
                   "enabled":enabled,"application":app,"publicScheme":scheme,"tlsMode":tls,
                   "hostnameIntent":intent}
+    for k,v in WEB_ORIGIN_BUNDLE_FIELDS.items():
+        if k in origin or k in origin_prior or k in origin_patch:
+            normalized[v]=origin.get(k)
     if hostname:
         normalized["publicHostname"] = hostname
     desired = {"destination":dest,"service":str(obj["name"]),"desired_enabled":enabled,
                "application":app,"public_scheme":scheme,"tls_mode":tls,
-               "hostname_intent":intent,"public_hostname":hostname}
+               "hostname_intent":intent,"public_hostname":hostname,**origin}
     change.update(op="NO_CHANGE" if current and v24._pending_web_desired(current) == desired else "SET",
                   item=normalized)
     # Final re-diff must not substitute a changed object for a reviewed selector.
@@ -2251,6 +2265,12 @@ def _verify_final_pending_web_bundle(plane, plan):
         if (reviewed_epoch != epoch or key in port_names or
                 v24._pending_web_version(by_name.get(key)) != expected):
             raise ConcurrencyError("PUBLICATION_CONFLICT: pending FQDN changed before Bundle commit; review Server state.")
+        if change["item"].get("state") != "absent":
+            expected_origin = {k:change["item"][v] for k,v in WEB_ORIGIN_BUNDLE_FIELDS.items()
+                               if change["item"].get(v) is not None}
+            actual_origin = {k:by_name[key][k] for k in WEB_ORIGIN_FIELDS if k in by_name[key]}
+            if expected_origin != actual_origin:
+                raise ConcurrencyError("PUBLICATION_CONFLICT: FQDN origin changed before Bundle commit")
         selector = change.get("service_review")
         if selector is not None and mgmt.pending_web_selector_review(catalog,change["item"]["destination"],change["item"]["service"]) != selector:
             raise ConcurrencyError("PUBLICATION_CONFLICT: FQDN selector changed before Bundle commit")
@@ -2643,6 +2663,9 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                       "enabled":"yes" if item["enabled"] else "no","application":item["application"],
                       "public-scheme":item["publicScheme"],
                       "hostname":"auto" if item["hostnameIntent"] == "auto" else item["publicHostname"]}
+            for k,v in WEB_ORIGIN_BUNDLE_FIELDS.items():
+                if v in item:
+                    fields[WEB_ORIGIN_CLI_FIELDS[k]]=item[v] if item[v] is not None else "none"
             if item["tlsMode"] is not None:
                 fields["tls"] = item["tlsMode"]
             if item["hostnameIntent"] == "auto" and "publicHostname" in item:
@@ -2740,9 +2763,16 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
         # Canonical historical Agent snapshots omit an unset public hostname.
         # Materialize it only for rollback (exact state), not normal merge
         # Bundles. Never add a present-state field to an absent record.
+        current_web={str(r.get("name","")).casefold():r for r in current_body.get("remoteServices",[])
+                     if isinstance(r,dict) and r.get("publication")=="fqdn"}
         for item in body.get("remoteServices") or []:
             if isinstance(item, dict) and str(item.get("state") or "").strip().lower() != "absent":
-                if item.get("publication") != "fqdn":
+                if item.get("publication") == "fqdn":
+                    now=current_web.get(str(item.get("name","")).casefold(),{})
+                    for field in WEB_ORIGIN_BUNDLE_FIELDS.values():
+                        if field in now:
+                            item.setdefault(field,None)
+                else:
                     # Historical snapshots describe port publications only.
                     # A rollback must not silently treat one as an FQDN patch.
                     item["publication"] = "port"
@@ -2900,7 +2930,8 @@ def export_configuration_v24(plane: ControlPlane, *, live_pending=False) -> str:
                     "service":row["service"],"enabled":row["desired_enabled"],
                     "application":row["application"],"publicScheme":row["public_scheme"],
                     "tlsMode":row["tls_mode"],"hostnameIntent":row["hostname_intent"],
-                    "publicHostname":row["public_hostname"]}
+                    "publicHostname":row["public_hostname"],
+                    **{v:row[k] for k,v in WEB_ORIGIN_BUNDLE_FIELDS.items() if k in row}}
             services.append(item)
         services.sort(key=lambda r:r["name"].casefold())
         doc = {

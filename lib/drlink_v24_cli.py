@@ -1551,6 +1551,10 @@ def _print_pending_web(record):
                      "Publication: FQDN\nPublic Scheme: %s\nTLS Mode: %s\nDesired State: %s\n"
                      % (record["name"],record["public_hostname"],record["public_scheme"],
                         record["tls_mode"] or "-", "Enabled" if record["desired_enabled"] else "Disabled"))
+    from frp_hostname import WEB_ORIGIN_CLI_FIELDS
+    for key,label in WEB_ORIGIN_CLI_FIELDS.items():
+        if record.get(key):
+            sys.stdout.write("%s: %s\n" % (label,record[key]))
     sys.stdout.write("Proposed endpoint: %s (not exposed)\n" %
                      _fqdn_connection_display(record["public_hostname"], record))
 
@@ -1573,15 +1577,15 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             from drlink_v24_wizard import run_managed_remote_service_wizard
             return run_managed_remote_service_wizard(plane, host, name)
         kv = v24.parse_kv_tokens(
-            rest[4:], allowed={"destination", "service", "enabled", "hostname","publication","application","public-scheme","tls"},
-            resource="Remote Service", allowed_hint="service, destination, publication fqdn|port, hostname, application, public-scheme, tls, enabled|disabled")
+            rest[4:], allowed={"destination", "service", "enabled", "hostname","publication","application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"},
+            resource="Remote Service", allowed_hint="service, destination, publication fqdn|port, hostname, application, public-scheme, tls, origin-host, origin-tls-name, origin-trust, enabled|disabled")
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
             _print_pending_web(result)
             return 0
-        if set(kv) & {"application","public-scheme","tls"} or kv.get("hostname") == "auto":
+        if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn")
         enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
         hostname_arg = None
@@ -1940,9 +1944,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "remote-service", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"destination", "service", "enabled", "hostname", "publication", "application", "public-scheme", "tls"},
+            allowed={"destination", "service", "enabled", "hostname", "publication", "application", "public-scheme", "tls","origin-host","origin-tls-name","origin-trust"},
             resource="Remote Service",
-            allowed_hint="destination, service, publication fqdn|port, application http|https, hostname auto|FQDN|none, public-scheme http|https, tls server|passthrough, enabled|disabled",
+            allowed_hint="destination, service, publication fqdn|port, application http|https, hostname auto|FQDN|none, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust, enabled|disabled",
         )
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
@@ -1952,7 +1956,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             result = v24.change_pending_web_agent(plane,name,kv)
             _print_pending_web(result)
             return 0
-        if set(kv) & {"application","public-scheme","tls"} or kv.get("hostname") == "auto":
+        if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn in this development candidate")
         enabled = None
         if "enabled" in kv:

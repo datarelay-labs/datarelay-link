@@ -212,6 +212,15 @@ function Get-FrpV24PendingWebRecords {
             $row.public_hostname -match '\.(localhost|local|test|invalid|onion)\z') {
             throw 'ERROR: invalid canonical pending FQDN hostname'
         }
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ((Test-FrpObjectHasProperty -Object $row -Name $key) -and
+                ($row.$key -isnot [string] -or -not $row.$key -or $row.$key -ceq 'none')) {
+                throw 'ERROR: invalid pending FQDN origin intent'
+            }
+        }
+        $origin=Get-FrpV24OriginFields -Record $row
+        $canonical=ConvertTo-FrpV24OriginFields -Values $origin -Application $row.application -TlsMode $row.tls_mode
+        if ((Get-FrpCanonicalJson $canonical) -cne (Get-FrpCanonicalJson $origin)) {throw 'ERROR: invalid pending FQDN origin intent'}
         $seen[$row.name] = $true
         $records += $row
     }
@@ -1119,6 +1128,7 @@ function Format-FrpV24RemoteRecord {
 }
 function Format-FrpV24PendingWebRecord {
     param($Row)
+    $origin=Get-FrpV24OriginFields -Record $Row
     return (@(
         ('Remote Service: {0}' -f $Row.name)
         ('  Destination : {0}' -f $Row.destination)
@@ -1129,6 +1139,9 @@ function Format-FrpV24PendingWebRecord {
         ('  Reserved URL: {0}://{1} (not active)' -f $Row.public_scheme,$Row.public_hostname)
         ('  Application : {0}' -f $Row.application)
         ('  TLS Mode    : {0}' -f $(if ($Row.tls_mode) {$Row.tls_mode} else {'none'}))
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ($origin.ContainsKey($key)) {('  {0}: {1}' -f $key,$origin[$key])}
+        }
     ) -join [Environment]::NewLine)
 }
 function Show-FrpV24RemoteServices {
@@ -1451,6 +1464,77 @@ function Test-FrpV24PendingWebVersionEqual {
     return ($Left.id -ceq $Right.id -and $Left.generation -eq $Right.generation)
 }
 
+
+function Get-FrpV24OriginFieldNames {
+    return @('origin_host','origin_tls_name','origin_trust_ref')
+}
+
+function Get-FrpV24OriginFields {
+    param($Record)
+    $out=@{}
+    foreach ($key in (Get-FrpV24OriginFieldNames)) {
+        if ($null -ne $Record -and (Test-FrpObjectHasProperty -Object $Record -Name $key)) {
+            if ($null -ne $Record.$key -and $Record.$key -cne 'none') {$out[$key]=$Record.$key}
+        }
+    }
+    return $out
+}
+
+function ConvertTo-FrpV24OriginFields {
+    param($Values,[string]$Application,$TlsMode)
+    $result=@{}
+    foreach ($key in $Values.Keys) {
+        if ($key -cnotin (Get-FrpV24OriginFieldNames)) {throw 'ERROR: invalid origin override field'}
+        $value=$Values[$key]
+        if ($null -eq $value -or $value -ceq 'none') {continue}
+        if ($value -isnot [string] -or -not $value) {throw 'ERROR: invalid origin override'}
+        if ($key -ceq 'origin_trust_ref') {
+            if ($value -cnotmatch '\A[a-z][a-z0-9-]{0,62}\z') {throw 'ERROR: origin trust requires a named Server reference'}
+        } else {
+            $hostPart=$value
+            $portPart=$null
+            if ($key -ceq 'origin_host' -and $value.StartsWith('[')) {
+                if ($value -cnotmatch '\A\[([0-9a-f:]+)\](?::([1-9][0-9]{0,4}))?\z') {throw 'ERROR: invalid canonical IPv6 origin Host'}
+                $ipText=$Matches[1]; $portPart=$Matches[2]
+                $address=$null
+                if (-not [System.Net.IPAddress]::TryParse($ipText,[ref]$address) -or
+                    $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6 -or
+                    $address.ToString() -cne $ipText) {throw 'ERROR: invalid canonical IPv6 origin Host'}
+                $hostPart=$null
+            } elseif ($key -ceq 'origin_host' -and $value.Contains(':')) {
+                if ($value -cnotmatch '\A([^:]+):([1-9][0-9]{0,4})\z') {throw 'ERROR: invalid origin Host port'}
+                $hostPart=$Matches[1];$portPart=$Matches[2]
+            }
+            if ($hostPart) {
+                if ($hostPart.Length -gt 253) {throw 'ERROR: invalid origin DNS name'}
+                foreach ($label in $hostPart.Split('.')) {
+                    if ($label -cnotmatch '\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z') {throw 'ERROR: invalid canonical origin DNS name'}
+                }
+                if ($key -ceq 'origin_tls_name' -and $hostPart -match '\A(?:[0-9]{1,3}\.){3}[0-9]{1,3}\z') {
+                    $address=$null
+                    if ([System.Net.IPAddress]::TryParse($hostPart,[ref]$address) -and $address.ToString() -ceq $hostPart) {
+                        throw 'ERROR: origin TLS name must be DNS name'
+                    }
+                }
+            }
+            if ($portPart -and [int]$portPart -gt 65535) {throw 'ERROR: invalid origin Host port'}
+        }
+        $result[$key]=$value
+    }
+    if ($result.Count -and $TlsMode -ceq 'passthrough') {throw 'ERROR: origin overrides are not applicable to TLS passthrough'}
+    if ($Application -cne 'https' -and ($result.ContainsKey('origin_tls_name') -or $result.ContainsKey('origin_trust_ref'))) {
+        throw 'ERROR: origin TLS name/trust require HTTPS origin'
+    }
+    return $result
+}
+
+function Test-FrpV24OriginFieldsEqual {
+    param($Record,$Body)
+    $actual=Get-FrpV24OriginFields -Record $Record
+    $wanted=Get-FrpV24OriginFields -Record $Body.origin_fields
+    return ((Get-FrpCanonicalJson $actual) -ceq (Get-FrpCanonicalJson $wanted))
+}
+
 function New-FrpV24PendingWebBody {
     param([string]$Name,$Fields,$Catalog,$Current,$Version,[string]$Epoch)
     $body = [ordered]@{protocol_version=1;expected_publication_version=$Version;expected_server_epoch=$Epoch}
@@ -1499,6 +1583,23 @@ function New-FrpV24PendingWebBody {
     $body['public_scheme']=$scheme
     if ($null -ne $tls) {$body['tls_mode']=$tls}
     $body['hostname']=$hostname
+    $previous=Get-FrpV24OriginFields -Record $Current
+    $origin=@{}+$previous
+    $changed=$false
+    foreach ($key in (Get-FrpV24OriginFieldNames)) {
+        if ($Fields.Contains($key)) {$origin[$key]=$Fields[$key];$changed=$true}
+    }
+    if ($changed -or $previous.Count) {
+        if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebOriginIntent) -or $Catalog.pendingWebOriginIntent -ne 1) {
+            throw 'ERROR: Server does not support reviewed web origin intent'
+        }
+        $canonical=ConvertTo-FrpV24OriginFields -Values $origin -Application $app -TlsMode $tls
+        $body['origin_contract']=1
+        $body['origin_fields']=@{}
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ($origin.ContainsKey($key)) {$body.origin_fields[$key]=$canonical[$key]}
+        }
+    }
     return $body
 }
 
@@ -1530,6 +1631,8 @@ function ConvertTo-FrpV24PendingWebRestoreFields {
         $fields['hostname']='auto'
         $fields['assigned_hostname']=$Record.public_hostname
     } else { $fields['hostname']=$Record.public_hostname }
+    $origin=Get-FrpV24OriginFields -Record $Record
+    foreach ($key in $origin.Keys) {$fields[$key]=$origin[$key]}
     return $fields
 }
 
@@ -1542,7 +1645,8 @@ function Test-FrpV24PendingWebDesired {
     return ($Record.destination -ceq $Body.destination -and $Record.service -ieq $Body.service -and
         $Record.desired_enabled -eq $Body.enabled -and $Record.application -ceq $Body.application -and
         $Record.public_scheme -ceq $Body.public_scheme -and $Record.tls_mode -ceq $Body.tls_mode -and
-        $Record.hostname_intent -ceq $intent -and $Record.public_hostname -ceq $hostValue)
+        $Record.hostname_intent -ceq $intent -and $Record.public_hostname -ceq $hostValue -and
+        (Test-FrpV24OriginFieldsEqual -Record $Record -Body $Body))
 }
 
 function Invoke-FrpV24PendingWebChange {
@@ -1554,7 +1658,7 @@ function Invoke-FrpV24PendingWebChange {
     Assert-FrpV24EngineTransactionClear
     if ($Name -notmatch '^[A-Za-z][A-Za-z0-9._-]*\z') { throw 'ERROR: invalid Remote Service name' }
     foreach ($key in $Fields.Keys) {
-        if ($key -notin @('destination','service','enabled','application','hostname','public_scheme','tls_mode','assigned_hostname')) {
+        if ($key -notin @('destination','service','enabled','application','hostname','public_scheme','tls_mode','assigned_hostname','origin_host','origin_tls_name','origin_trust_ref')) {
             throw 'ERROR: unsupported pending FQDN field'
         }
     }
@@ -1592,6 +1696,12 @@ function Invoke-FrpV24PendingWebChange {
         if (-not $NoConfirm -and -not (Confirm-FrpV24Destructive -Prompt ('Cancel pending FQDN {0} ({1})?' -f $Name,$current.public_hostname))) {
             if (-not $Quiet) { Write-Host 'Cancelled. No changes were applied.' }
             return 0
+        }
+        if ((Get-FrpV24OriginFields -Record $current).Count) {
+            if (-not (Test-FrpV24PositiveInteger $catalog.pendingWebOriginIntent) -or $catalog.pendingWebOriginIntent -ne 1) {
+                throw 'ERROR: Server does not support reviewed web origin intent'
+            }
+            $body['origin_contract']=1
         }
         $path = '/v1/web-publications/' + [Uri]::EscapeDataString($Name)
         $method = 'DELETE'
@@ -1659,7 +1769,8 @@ function Invoke-FrpV24PendingWebChange {
                 $projected.public_scheme -cne $scheme -or $projected.tls_mode -cne $tls -or
                 $projected.hostname_intent -cne $intent -or $projected.public_hostname -cne $ack.public_hostname -or
                 ($body.Contains('assigned_hostname') -and $projected.public_hostname -cne $body.assigned_hostname) -or
-                ($hostname -cne 'auto' -and $hostname -cnotmatch '[^\x00-\x7F]' -and $projected.public_hostname -cne $hostname)) {
+                ($hostname -cne 'auto' -and $hostname -cnotmatch '[^\x00-\x7F]' -and $projected.public_hostname -cne $hostname) -or
+                -not (Test-FrpV24OriginFieldsEqual -Record $projected -Body $body)) {
                 throw 'pending FQDN desired-state acknowledgment differs'
             }
         }
@@ -2265,7 +2376,7 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
         if ($null -eq $item -or $item -isnot [pscustomobject]) { throw 'ERROR: remoteServices entry must be a mapping' }
         $fields = @($item.PSObject.Properties.Name)
         foreach ($field in $fields) {
-            if ($field -cnotin @('name','destination','service','enabled','publicHostname','state','publication','application','hostnameIntent','publicScheme','tlsMode')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
+            if ($field -cnotin @('name','destination','service','enabled','publicHostname','state','publication','application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
         }
         if ($item.name -isnot [string] -or [string]::IsNullOrWhiteSpace($item.name)) { throw 'ERROR: Remote Service name is required' }
         $item.name = $item.name.Trim()
@@ -2289,7 +2400,13 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
                 throw ('ERROR: invalid Remote Service {0}' -f $enum)
             }
         }
-        if ($item.publication -ceq 'port' -and @($fields | Where-Object { $_ -cin @('application','hostnameIntent','publicScheme','tlsMode') }).Count) {
+        foreach ($originField in @('originHost','originTlsName','originTrustRef')) {
+            if ($originField -cin $fields -and $null -ne $item.$originField -and
+                ($item.$originField -isnot [string] -or -not $item.$originField)) {
+                throw ('ERROR: invalid Remote Service {0}' -f $originField)
+            }
+        }
+        if ($item.publication -ceq 'port' -and @($fields | Where-Object { $_ -cin @('application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef') }).Count) {
             throw 'ERROR: pending web fields cannot be supplied for port publication'
         }
         foreach ($field in @('destination','service')) {
@@ -2390,7 +2507,7 @@ function Read-FrpV24AgentBundle {
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
-        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|publicHostname|state|publication|application|hostnameIntent|publicScheme|tlsMode):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|publicHostname|state|publication|application|hostnameIntent|publicScheme|tlsMode|originHost|originTlsName|originTrustRef):[ ]*(?<value>.*?)[ ]*$') {
             $itemIndent = $Matches['indent'].Length
             if ($null -ne $sequenceIndent -and $sequenceIndent -ne $itemIndent) {
                 throw 'ERROR: remoteServices sequence items must use the same indentation'
@@ -2400,13 +2517,13 @@ function Read-FrpV24AgentBundle {
             $current = [ordered]@{}
             $field = $Matches['field']
             $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
-                     elseif ($field -ceq 'tlsMode' -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
+                     elseif ($field -cin @('tlsMode','originHost','originTlsName','originTrustRef') -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
                      else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
             continue
         }
-        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|publicHostname|state|name|publication|application|hostnameIntent|publicScheme|tlsMode):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|publicHostname|state|name|publication|application|hostnameIntent|publicScheme|tlsMode|originHost|originTlsName|originTrustRef):[ ]*(?<value>.*?)[ ]*$') {
             if ($null -eq $current) { throw 'ERROR: remoteServices item must start with a list entry' }
             if ($Matches['indent'].Length -ne ($sequenceIndent + 2)) {
                 throw 'ERROR: remoteServices fields must align with their item'
@@ -2414,7 +2531,7 @@ function Read-FrpV24AgentBundle {
             $field = $Matches['field']
             if ($current.Contains($field)) { throw ('ERROR: duplicate key in Remote Service: {0}' -f $field) }
             $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
-                     elseif ($field -ceq 'tlsMode' -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
+                     elseif ($field -cin @('tlsMode','originHost','originTlsName','originTrustRef') -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
                      else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
@@ -2473,6 +2590,9 @@ function Export-FrpV24AgentBundleText {
         }
         if ($null -eq $row.tls_mode) { [void]$lines.Add('      tlsMode: null') }
         else { [void]$lines.Add(('      tlsMode: {0}' -f (ConvertTo-FrpV24YamlScalar -Text $row.tls_mode))) }
+        foreach ($pair in @(@('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
+            if ($row.($pair[1])) {[void]$lines.Add(('      {0}: {1}' -f $pair[0],(ConvertTo-FrpV24YamlScalar -Text $row.($pair[1]))))}
+        }
         [void]$lines.Add(('      enabled: {0}' -f $(if ($row.desired_enabled) {'true'} else {'false'})))
     }
     if ($count -eq 0) { $lines[$remoteLineIndex] = '  remoteServices: []' }
@@ -2496,7 +2616,7 @@ function Export-FrpV24AgentBundle {
 }
 function Test-FrpV24BundleWebIntent {
     param($Item)
-    return ($Item.publication -ceq 'fqdn' -or @(@('application','hostnameIntent','publicScheme','tlsMode') |
+    return ($Item.publication -ceq 'fqdn' -or @(@('application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef') |
         Where-Object { Test-FrpObjectHasProperty -Object $Item -Name $_ }).Count -gt 0)
 }
 
@@ -2514,6 +2634,10 @@ function New-FrpV24PendingWebBundleChange {
     $version=Get-FrpV24PendingWebVersion -Record $Current
     $review=[pscustomobject]@{epoch=$Catalog.pendingWebPublicationEpoch;version=$version;appliedVersion=$null}
     if ($Current) {
+        if ((Get-FrpV24OriginFields -Record $Current).Count -and
+            (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebOriginIntent) -or $Catalog.pendingWebOriginIntent -ne 1)) {
+            throw 'ERROR: Server does not support reviewed web origin intent'
+        }
         if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebPriorSelectorCAS) -or $Catalog.pendingWebPriorSelectorCAS -ne 1) {
             throw 'ERROR: Server cannot fence prior FQDN selector during Bundle Apply'
         }
@@ -2526,7 +2650,8 @@ function New-FrpV24PendingWebBundleChange {
     }
     $fields=@{}
     foreach ($pair in @(@('destination','destination'),@('service','service'),@('enabled','enabled'),
-                       @('application','application'),@('publicScheme','public_scheme'),@('tlsMode','tls_mode'))) {
+                       @('application','application'),@('publicScheme','public_scheme'),@('tlsMode','tls_mode'),
+                       @('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
         if (Test-FrpObjectHasProperty -Object $Item -Name $pair[0]) { $fields[$pair[1]]=$Item.($pair[0]) }
     }
     if (-not $Current -and -not $fields.Contains('enabled')) { $fields['enabled']=$true }
@@ -2545,10 +2670,20 @@ function New-FrpV24PendingWebBundleChange {
     # Materialize the exact reviewed intent, never recompute defaults at Apply.
     foreach ($key in @('destination','service','enabled','application','public_scheme','hostname')) { $fields[$key]=$body[$key] }
     $fields['tls_mode']=$body.tls_mode
+    if ($body.Contains('origin_fields')) {
+        foreach ($key in $body.origin_fields.Keys) {$fields[$key]=$body.origin_fields[$key]}
+    }
     $op=if (-not $Current) {'CREATE'} elseif (Test-FrpV24PendingWebDesired -Record $Current -Body $body) {'NO_CHANGE'} else {'UPDATE'}
     $normalized=[pscustomobject]@{name=$name;publication='fqdn';destination=$body.destination;service=$body.service;enabled=$body.enabled;
         application=$body.application;publicScheme=$body.public_scheme;tlsMode=$body.tls_mode;hostnameIntent=$intent;
         publicHostname=$(if ($intent -ceq 'auto') {$body.assigned_hostname} else {$body.hostname})}
+    if ($body.Contains('origin_fields')) {
+        foreach ($pair in @(@('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
+            if ($body.origin_fields.ContainsKey($pair[1])) {
+                $normalized | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $body.origin_fields[$pair[1]]
+            }
+        }
+    }
     return [pscustomobject]@{kind='pending-web';name=$name;item=$normalized;before=$Current;review=$review;fields=$fields;op=$op}
 }
 
@@ -2838,6 +2973,9 @@ function Assert-FrpV24PendingWebBundleReview {
         }
         if ($c.item.state -cne 'absent' -and $c.review.selector) {
             $body=New-FrpV24PendingWebBody -Name $c.name -Fields $c.fields -Catalog $catalog -Current $current -Version $version -Epoch $c.review.epoch
+            if ($Final -and -not (Test-FrpV24OriginFieldsEqual -Record $current -Body $body)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: FQDN origin changed before Bundle commit'
+            }
             if ($c.review.selector -cne (Get-FrpV24PendingWebSelectorReview -Body $body -Catalog $catalog)) {
                 throw 'ERROR: PUBLICATION_CONFLICT: FQDN selector changed after Bundle review'
             }
@@ -2863,6 +3001,10 @@ function Restore-FrpV24PendingWebEffect {
     $review=[pscustomobject]@{epoch=$Effect.epoch;version=$Effect.after}
     if ($Effect.before) {
         $fields=ConvertTo-FrpV24PendingWebRestoreFields -Record $Effect.before -Catalog $catalog
+        $originNow=Get-FrpV24OriginFields -Record $current
+        foreach ($key in $originNow.Keys) {
+            if (-not $fields.ContainsKey($key)) {$fields[$key]=$null}
+        }
         $selector=Get-FrpV24PendingWebSelectorReview -Body $Effect.before -Catalog $catalog
         if (-not $Effect.priorSelector -or $selector -cne $Effect.priorSelector) {
             throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed; cannot restore previous binding'

@@ -123,7 +123,7 @@ function Exit-FrpServerOwnedAccessPolicy {
 function Set-FrpV24RemoteTokens {
     $tokens = @((@($Property, $Value, $Extra1, $Extra2, $Extra3, $Extra4) + @($Remaining)) |
         Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($tokens.Count -gt 15) { Write-Host 'ERROR: unexpected extra arguments.'; exit 2 }
+    if ($tokens.Count -gt 21) { Write-Host 'ERROR: unexpected extra arguments.'; exit 2 }
     $seenDestination = $false
     $seenService = $false
     $seenEnabled = $false
@@ -157,8 +157,8 @@ function Set-FrpV24RemoteTokens {
                 $script:V24Publication = ([string]$tokens[++$i]).ToLowerInvariant()
                 if ($script:V24Publication -notin @('port','fqdn')) { Write-Host 'ERROR: publication must be port or fqdn'; exit 2 }
             }
-            { $_ -in @('application','hostname','public-scheme','tls') } {
-                $wire = switch ($token) { 'public-scheme' {'public_scheme'} 'tls' {'tls_mode'} default {$token} }
+            { $_ -in @('application','hostname','public-scheme','tls','origin-host','origin-tls-name','origin-trust') } {
+                $wire = switch ($token) { 'public-scheme' {'public_scheme'} 'tls' {'tls_mode'} 'origin-host' {'origin_host'} 'origin-tls-name' {'origin_tls_name'} 'origin-trust' {'origin_trust_ref'} default {$token} }
                 if ($script:V24WebFields.ContainsKey($wire) -or $i + 1 -ge $tokens.Count) {
                     Write-Host ('ERROR: duplicate or missing {0} field' -f $token); exit 2
                 }
@@ -403,6 +403,7 @@ set
   set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled
     Optional FQDN fields: destination, application http|https, hostname auto|FQDN,
     public-scheme http|https, tls server|passthrough (pending, not exposed)
+    origin-host HOST[:PORT]|none, origin-tls-name DNS|none, origin-trust REF|none
 
 unset
   unset remote-service <NAME>
@@ -451,7 +452,7 @@ function Show-FrpClientContextHelp {
             Write-Host '  show remote-service <NAME>'
             Write-Host '  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled'
             Write-Host '  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled'
-            Write-Host '  FQDN fields: destination, application http|https, hostname auto|FQDN, public-scheme http|https, tls server|passthrough'
+            Write-Host '  FQDN fields: destination, application http|https, hostname auto|FQDN, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust'
             Write-Host '  Pending FQDNs require a live authenticated Server and are not exposed.'
             Write-Host '  unset remote-service <NAME>'
         }

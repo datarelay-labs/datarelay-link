@@ -454,7 +454,7 @@ Service identity and public-port reservation semantics remain stable across ordi
 
 ### Planned HSI-5..9: shared web ingress security boundary
 
-Server-owned HTTPS Origin trust material can now be staged under the existing Remote Service TLS state tree using the Certificates menu or `system certificate remote-service import-origin-trust <NAME> <CA>`. Only CA certificates are accepted; named canonical bundles have a content digest, atomic replacement and no runtime activation. Status exposes metadata only. Binding the trust reference to publication intent and live ingress remains separate.
+Server-owned HTTPS Origin trust material can now be staged under the existing Remote Service TLS state tree using the Certificates menu or `system certificate remote-service import-origin-trust <NAME> <CA>`. Only CA certificates are accepted; named canonical bundles have a content digest, atomic replacement and no runtime activation. Status exposes metadata only. Pending publication intent and the isolated ingress candidate now bind named trust references; the candidate validates the selected CA bundle digest. Production activation and renewal remain separate.
 
 Pending reservation and ingress reconciliation use the same reserved hostname inventory: configured control/entry aliases, configured/pending/active MCP TLS authorities, operator-managed external vhosts and existing port publications. Invalid authority metadata fails closed; automatic names skip reserved authorities rather than reserving a name that cannot be activated.
 

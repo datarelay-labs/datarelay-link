@@ -3748,6 +3748,9 @@
       "application": ["http", "https"],
       "public-scheme": ["http", "https"],
       "tls": ["server", "passthrough"],
+      "origin-host": null,
+      "origin-tls-name": null,
+      "origin-trust": null,
       "enabled": false,
       "disabled": false
     }
