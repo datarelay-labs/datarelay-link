@@ -1134,6 +1134,48 @@ spec:
             lookup.assert_called_once_with(65534)
             owner.close.assert_called_once_with()
 
+    def test_lifecycle_lock_reuse_with_restore_and_reject_reverse_order(self):
+        from frp_control_locks import (acquire_control_locks,acquire_lifecycle_lock,
+            acquire_control_state_lock,ExclusiveFileLock,lifecycle_lock_path,LockTimeout)
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        with acquire_control_locks(base,timeout=0.2) as (life,ctrl,reg):
+            with acquire_lifecycle_lock(base,timeout=0.2) as nested:
+                self.assertIs(life,nested)
+            with mock.patch.object(mcp_tls,'_render_current_frontend_config',
+                                   return_value=('candidate',443)), \
+                    mock.patch.object(mcp_tls,'_validate_frontend_candidate'):
+                snapshot=mcp_tls.refresh_frontend_config(base)
+                self.assertEqual(snapshot['candidate'],b'candidate')
+            with self.assertRaises(LockTimeout):
+                with ExclusiveFileLock(lifecycle_lock_path(base),timeout=0.01):
+                    self.fail('independent fd acquired held lifecycle')
+        with acquire_control_state_lock(base,timeout=0.2):
+            with self.assertRaisesRegex(LockTimeout,'must precede'):
+                with acquire_lifecycle_lock(base,timeout=0.01):
+                    self.fail('reverse order accepted')
+
+    def test_refresh_retained_material_cannot_revive_cleared_tls(self):
+        base=Path(self.tmp)
+        host='mcp.example.test'
+        (base/'etc/drlink/config.json').write_text(json.dumps({
+            'deployment_mode':'single443','public_host':'203.0.113.10'}))
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        cert,key=_synth_leaf(host)
+        meta=mcp_tls.validate_cert_key_pair(cert,key,hostname=host)
+        meta.update(mode=mcp_tls.MODE_USER_CERTIFICATE,hostname=host,fullchain_pem=cert,key_pem=key)
+        with mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(mcp_tls,'reload_frontend'):
+            mcp_tls.activate_material(self.plane,base,meta,reload=False)
+            self.assertIn('server_name '+host+';',path.read_text())
+            mcp_tls.clear_tls(self.plane,base)
+            self.assertTrue((mcp_tls.active_dir(base)/'fullchain.pem').is_file())
+            mcp_tls.refresh_frontend_config(base)
+            self.assertNotIn('server_name '+host+';',path.read_text())
+            self.assertEqual(mcp_tls.load_state(self.plane),mcp_tls.default_state())
+
     def test_ordinary_frontend_rollback_never_overwrites_foreign_generation(self):
         base=Path(self.tmp)
         path=base/'etc/drlink/frontend.conf'

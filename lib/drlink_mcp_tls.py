@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from frp_control_locks import ExclusiveFileLock, LockTimeout, durable_replace
+from frp_control_locks import ExclusiveFileLock, LockTimeout, durable_replace, acquire_lifecycle_lock
 
 _LOG = logging.getLogger(__name__)
 
@@ -1945,7 +1945,7 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
         raise McpTlsError("insufficient permission to reload frontend", failure_class="PROXY_RELOAD_FAILED") from exc
 
 
-def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostname=None,
+def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostname=None,
                                     relay_control_reviews=None, reviewed_web_ingress=None,
                                     installed_source_topology=None):
     """Canonical frontend rendering; no file replacement or reload.
@@ -1964,10 +1964,23 @@ def _render_current_frontend_config(base, *, enabled=True, acme_challenge_hostna
         return str(value if base == Path('/') or value == base or base in value.parents else base / str(value).lstrip('/'))
     active = active_dir(base)
     active_meta = active / 'meta.json'
-    if enabled and not active_meta.is_file() and any(
+    if enabled is not False and not active_meta.is_file() and any(
         (active / name).exists() for name in ('fullchain.pem', 'privkey.pem')
     ):
         raise McpTlsError('active certificate metadata missing', failure_class='PROXY_CONFIG_INVALID')
+    if enabled is None:
+        enabled=True
+        if active_meta.is_file():
+            # Retained material is not permission to resurrect a cleared
+            # TLS intent during ordinary SNI refresh or Relay rendering.
+            # Preserve the prior active leaf during a configured renewal.
+            from drlink_control_plane import ControlPlane
+            plane=ControlPlane(str(base),read_only=True)
+            try:
+                intent=load_state(plane)
+            finally:
+                plane.close()
+            enabled=bool(intent.get('mode') and intent.get('hostname'))
     meta = json.loads(active_meta.read_text()) if enabled and active_meta.is_file() else {}
     host = str(meta.get('hostname') or '')
     port = int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)
@@ -2061,7 +2074,7 @@ def _ordinary_frontend_bytes(base,path):
     return raw
 
 
-def refresh_frontend_config(root, *, enabled: bool = True,
+def refresh_frontend_config(root, *, enabled: Optional[bool] = None,
                             acme_challenge_hostname: Optional[str] = None) -> Optional[dict]:
     """Converge the installed derived frontend using the canonical renderer.
 
@@ -2070,6 +2083,15 @@ def refresh_frontend_config(root, *, enabled: bool = True,
     if validation, reload or peer verification fails.
     """
     base = _root(root)
+    try:
+        with acquire_lifecycle_lock(base):
+            return _refresh_frontend_config_locked(base, enabled=enabled,
+                acme_challenge_hostname=acme_challenge_hostname)
+    except LockTimeout as exc:
+        raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
+
+
+def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname):
     path = base / 'etc/drlink/frontend.conf'
     if not path.is_file():
         if base == Path('/'):
@@ -4420,7 +4442,14 @@ def _restore_ordinary_frontend(root,snapshot,*,reload):
 
 def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
     """Roll back only our temporary HTTP-01 route; never touch TLS keys."""
-    _restore_ordinary_frontend(root,snapshot,reload=reload)
+    if not snapshot:
+        return
+    try:
+        with acquire_lifecycle_lock(_root(root)):
+            _restore_ordinary_frontend(root,snapshot,reload=reload)
+    except LockTimeout as exc:
+        raise McpTlsError('frontend rollback lifecycle busy',
+                          failure_class='PROXY_ROLLBACK_FAILED') from exc
 
 
 def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) -> Optional[dict]:
@@ -4430,6 +4459,14 @@ def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) ->
     an issued MCP certificate nor any private-key exposure. Retain the exact
     prior frontend bytes for rollback on failure; TLS-443 stays unchanged.
     """
+    try:
+        with acquire_lifecycle_lock(_root(root)):
+            return _prepare_acme_http01_frontend_locked(root,hostname,reload=reload)
+    except LockTimeout as exc:
+        raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
+
+
+def _prepare_acme_http01_frontend_locked(root,hostname,*,reload):
     host = canonicalize_hostname(hostname)
     ensure_http01_publish_permissions(root)
     snapshot = refresh_frontend_config(root, acme_challenge_hostname=host)
@@ -4531,7 +4568,30 @@ def configure_intent(
     acme_directory_url: Optional[str] = None,
     actor: str = "operator",
 ) -> dict:
-    """Record non-secret TLS intent. Does not perform ACME network I/O."""
+    """Record non-secret TLS intent outside a caller-owned DB transaction."""
+    if plane.conn.in_transaction:
+        raise McpTlsError('TLS intent requires autonomous transaction',
+                          failure_class='PROXY_CONFIG_INVALID')
+    try:
+        with acquire_lifecycle_lock(_root(getattr(plane,'root',None))):
+            return _configure_intent(plane,mode=mode,hostname=hostname,
+                contact_email=contact_email,acme_environment=acme_environment,
+                acme_directory_url=acme_directory_url,actor=actor)
+    except LockTimeout as exc:
+        raise McpTlsError('TLS intent lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
+
+
+def _configure_intent(
+    plane,
+    *,
+    mode: Optional[str] = None,
+    hostname: Optional[str] = None,
+    contact_email: Optional[str] = None,
+    acme_environment: Optional[str] = None,
+    acme_directory_url: Optional[str] = None,
+    actor: str = "operator",
+) -> dict:
+    """DB-only intent writer for real transactions and scratch previews."""
     state = load_state(plane)
     if mode is not None:
         state["mode"] = normalize_mode(mode)
@@ -4584,10 +4644,13 @@ def configure_intent(
 
 
 def _with_tls_lock(root, fn):
-    ensure_tree(root)
     try:
-        with ExclusiveFileLock(lock_path(root), timeout=30):
-            return fn()
+        # Same outer lifecycle as Relay transitions, upgrade and restore.
+        # Never acquire it while holding a SQLite writer transaction.
+        with acquire_lifecycle_lock(_root(root)):
+            with ExclusiveFileLock(lock_path(root), timeout=30):
+                ensure_tree(root)
+                return fn()
     except LockTimeout as exc:
         raise McpTlsError(
             "another MCP TLS operation is in progress",
@@ -4632,6 +4695,9 @@ def _validate_agent_tls_roles(root, hostname, mode):
 def activate_material(plane, root, meta: dict, *, reload: bool = True, health_port: Optional[int] = None,
                       health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None) -> dict:
     """Stage → validate → activate → reload → health. Preserves previous on failure."""
+    if plane.conn.in_transaction:
+        raise McpTlsError('TLS activation requires autonomous transaction',
+                          failure_class='PROXY_CONFIG_INVALID')
     host = meta.get("hostname") or load_state(plane).get("hostname")
     mode = meta.get("mode") or load_state(plane).get("mode")
     _validate_agent_tls_roles(root, host, mode)
@@ -4662,7 +4728,7 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
         reload_attempted=False
         try:
             _activate_staged(root)
-            frontend_snapshot = refresh_frontend_config(root)
+            frontend_snapshot = refresh_frontend_config(root,enabled=True)
             if reload:
                 if frontend_snapshot:
                     _assert_ordinary_frontend_candidate(root,frontend_snapshot)
@@ -5011,15 +5077,28 @@ def renew_if_due(
         return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class, "state": state}
 
 
+def _disable_tls_frontend(root):
+    snapshot=refresh_frontend_config(root,enabled=False)
+    try:
+        if snapshot:
+            _assert_ordinary_frontend_candidate(root,snapshot)
+            reload_frontend(root)
+            _assert_ordinary_frontend_candidate(root,snapshot)
+    except Exception:
+        if snapshot:
+            _restore_ordinary_frontend(root,snapshot,reload=True)
+        raise
+    return snapshot
+
+
 def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
+    if plane.conn.in_transaction:
+        raise McpTlsError('TLS removal requires autonomous transaction',
+                          failure_class='PROXY_CONFIG_INVALID')
     root = _root(root)
     def clear():
-        frontend_snapshot = refresh_frontend_config(root, enabled=False)
+        frontend_snapshot = _disable_tls_frontend(root)
         try:
-            if frontend_snapshot:
-                _assert_ordinary_frontend_candidate(root,frontend_snapshot)
-                reload_frontend(root)
-                _assert_ordinary_frontend_candidate(root,frontend_snapshot)
             state = default_state()
             save_state(plane, state)
         except Exception:
@@ -5033,6 +5112,29 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
         _audit(plane, "certificate_removed", result="ok")
         return state
     return _with_tls_lock(root, clear)
+
+
+def preflight_bundle_tls_clear(root):
+    """Check retained frontend ownership before a real Bundle writer begins."""
+    base=_root(root)
+    path=base/'etc/drlink/frontend.conf'
+    if path.exists() or path.is_symlink() or base==Path('/'):
+        _ordinary_frontend_bytes(base,path)
+
+
+def converge_bundle_tls_clear(plane, root=None):
+    """Apply a committed absent intent; preview/SQLite writers cannot call it."""
+    if plane.conn.in_transaction:
+        raise McpTlsError('TLS removal requires committed intent',
+                          failure_class='PROXY_CONFIG_INVALID')
+    root=_root(root)
+    def converge():
+        if load_state(plane)!=default_state():
+            raise McpTlsError('committed TLS intent changed before removal',
+                              failure_class='PROXY_CONFIG_INVALID')
+        _disable_tls_frontend(root)
+        _audit(plane,'certificate_removed',result='ok')
+    return _with_tls_lock(root,converge)
 
 
 def status_view(plane, root=None) -> dict:

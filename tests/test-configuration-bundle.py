@@ -64,6 +64,84 @@ class ConfigurationBundleTests(unittest.TestCase):
         self.plane.close()
         os.environ.pop("DRLINK_CONFIRM", None)
 
+    def test_tls_absent_preview_never_changes_frontend_or_live_intent(self):
+        import drlink_mcp_tls as tls
+        tls.configure_intent(self.plane,mode=tls.MODE_PRIVATE_CA,
+                             hostname="mcp.example.com")
+        before=tls.load_state(self.plane)
+        raw=_bundle(mcpTls=[{"state":"absent"}],
+            tests=[{"kind":"remote","source":"203.0.113.9",
+                    "destination":"missing","port":22,"expect":"DENY"}])
+        with patch.object(tls,"refresh_frontend_config") as refresh, \
+             patch.object(tls,"reload_frontend") as reload, \
+             patch("drlink_configuration_bundle.run_embedded_tests") as embedded:
+            def evaluate(pl,_tests):
+                self.assertEqual(tls.load_state(pl),tls.default_state())
+                return [{"name":"preview","ok":True}]
+            embedded.side_effect=evaluate
+            prepare_plan(self.plane,raw)
+            refresh.assert_not_called()
+            reload.assert_not_called()
+        self.assertEqual(tls.load_state(self.plane),before)
+
+    def test_tls_only_bundle_records_revision_and_converges_after_commit(self):
+        import drlink_mcp_tls as tls
+        tls.configure_intent(self.plane,mode=tls.MODE_PRIVATE_CA,
+                             hostname="mcp.example.com")
+        before=self.plane.current_revision()
+        plan=prepare_plan(self.plane,_bundle(mcpTls=[{"state":"absent"}]))
+        with patch.object(tls,"refresh_frontend_config",return_value=None) as refresh:
+            def after_commit(*args,**kwargs):
+                self.assertFalse(self.plane.conn.in_transaction)
+                self.assertEqual(tls.load_state(self.plane),tls.default_state())
+                return None
+            refresh.side_effect=after_commit
+            result=apply_change_plan(self.plane,plan,confirm=True)
+            self.assertEqual(result["status"],"APPLIED")
+            refresh.assert_called_once()
+        self.assertGreater(self.plane.current_revision(),before)
+        self.assertEqual(tls.load_state(self.plane),tls.default_state())
+
+    def test_tls_bundle_clear_commit_failure_never_touches_frontend(self):
+        import drlink_mcp_tls as tls
+        tls.configure_intent(self.plane,mode=tls.MODE_PRIVATE_CA,
+                             hostname="mcp.example.com")
+        before=tls.load_state(self.plane)
+        plan=prepare_plan(self.plane,_bundle(mcpTls=[{"state":"absent"}]))
+        with patch.object(self.plane,"_write_revision",side_effect=RuntimeError("injected commit failure")), \
+             patch.object(tls,"refresh_frontend_config") as refresh:
+            with self.assertRaisesRegex(RuntimeError,"injected commit failure"):
+                apply_change_plan(self.plane,plan,confirm=True)
+            refresh.assert_not_called()
+        self.assertEqual(tls.load_state(self.plane),before)
+
+    def test_tls_bundle_clear_retained_relay_refuses_before_commit(self):
+        import drlink_mcp_tls as tls
+        tls.configure_intent(self.plane,mode=tls.MODE_PRIVATE_CA,
+                             hostname="mcp.example.com")
+        before=tls.load_state(self.plane)
+        revision=self.plane.current_revision()
+        path=Path(self.tmp)/"etc/drlink/frontend.conf"
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(tls._PRIVATE_RELAY_FRONTEND_MARKER+b"a"*64+b"\\n")
+        plan=prepare_plan(self.plane,_bundle(mcpTls=[{"state":"absent"}]))
+        with self.assertRaisesRegex(tls.McpTlsError,"owns this mapping"):
+            apply_change_plan(self.plane,plan,confirm=True)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(tls.load_state(self.plane),before)
+
+    def test_tls_only_present_bundle_is_not_rolled_back_as_no_change(self):
+        import drlink_mcp_tls as tls
+        before=self.plane.current_revision()
+        plan=prepare_plan(self.plane,_bundle(mcpTls=[{"state":"present",
+            "mode":"PRIVATE_CA","hostname":"mcp.example.com"}]))
+        with patch.object(tls,"refresh_frontend_config") as refresh:
+            result=apply_change_plan(self.plane,plan,confirm=True)
+            refresh.assert_not_called()
+        self.assertEqual(result["status"],"APPLIED")
+        self.assertGreater(self.plane.current_revision(),before)
+        self.assertEqual(tls.load_state(self.plane)["mode"],tls.MODE_PRIVATE_CA)
+
     def test_secret_field_rejected(self):
         raw = _bundle(
             objects=[

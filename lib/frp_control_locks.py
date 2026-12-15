@@ -146,6 +146,38 @@ def _control_state_key(root):
     return str(control_state_lock_path(root).resolve())
 
 
+def _held_lifecycle():
+    held = getattr(_TLS, "lifecycle", None)
+    if held is None:
+        held = {}
+        _TLS.lifecycle = held
+    return held
+
+
+@contextmanager
+def _acquire_lifecycle_lock_path(path, timeout=DEFAULT_TIMEOUT_SEC):
+    """Reuse only this thread's actual held lifecycle lock, never a flag."""
+    key = str(Path(path).resolve())
+    held = _held_lifecycle()
+    if key in held:
+        yield held[key]
+        return
+    if _held_control_state():
+        raise LockTimeout("lifecycle lock must precede control-state lock")
+    with ExclusiveFileLock(path, timeout=timeout) as lock:
+        held[key] = lock
+        try:
+            yield lock
+        finally:
+            held.pop(key, None)
+
+
+@contextmanager
+def acquire_lifecycle_lock(root, timeout=DEFAULT_TIMEOUT_SEC):
+    with _acquire_lifecycle_lock_path(lifecycle_lock_path(root), timeout=timeout) as lock:
+        yield lock
+
+
 @contextmanager
 def acquire_control_state_lock(root, timeout=DEFAULT_TIMEOUT_SEC):
     """Acquire the coarse control-state lock for cross-authority mutations.
@@ -198,7 +230,7 @@ def mutation_lock(root=None, timeout=None, state_path=None):
 @contextmanager
 def acquire_control_locks(root, timeout=DEFAULT_TIMEOUT_SEC, registry_rel="var/lib/drlink/runtime/client-inventory.json"):
     """Acquire lifecycle, control-state, then registry. Same order as documented."""
-    with ExclusiveFileLock(lifecycle_lock_path(root), timeout=timeout) as life:
+    with acquire_lifecycle_lock(root, timeout=timeout) as life:
         with acquire_control_state_lock(root, timeout=timeout) as ctrl:
             with ExclusiveFileLock(registry_lock_path(root, registry_rel), timeout=timeout) as reg:
                 yield (life, ctrl, reg)
@@ -213,7 +245,7 @@ def acquire_state_dir_control_locks(state_dir, timeout=DEFAULT_TIMEOUT_SEC):
     with a backup or restore of that directory.
     """
     life_path, _ctrl_path, reg_path = state_dir_lock_paths(state_dir)
-    with ExclusiveFileLock(life_path, timeout=timeout) as life:
+    with _acquire_lifecycle_lock_path(life_path, timeout=timeout) as life:
         with _acquire_control_state_lock_path(_ctrl_path, timeout=timeout) as ctrl:
             with ExclusiveFileLock(reg_path, timeout=timeout) as reg:
                 yield (life, ctrl, reg)
