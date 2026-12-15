@@ -2711,25 +2711,67 @@ def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2,
 
 
 
+_INSTALLED_MCP_CONTROL_SOCKET=Path('/run/drlink/mcp-control.sock')
+_INSTALLED_SOURCE_PATHS={
+    'drlink-allocator.service':'/healthz',
+    'drlink-mcp-bridge.service':'/.well-known/oauth-protected-resource/mcp',
+}
+
+
+def installed_native_source_peer_current(pid,unit):
+    """Read-only canonical systemd membership; no authority to change it."""
+    from drlink_frpc_supervisor import process_start
+    if (sys.platform!='linux' or unit not in _INSTALLED_SOURCE_PATHS
+            or type(pid) is not int or pid<=1):
+        return False
+    start=process_start(pid)
+    group='/system.slice/'+unit
+    return (bool(start) and NativeSystemdFrontendIdentity._root_master(pid)
+            and NativeSystemdFrontendIdentity._cgroup_matches(pid,group)
+            and process_start(pid)==start)
+
+
+def _require_installed_source_service(unit):
+    if os.geteuid()!=0 or not installed_native_source_peer_current(os.getpid(),unit):
+        raise ValueError('installed source observation requires canonical service identity')
+
+
+def _installed_mcp_control_parent(path):
+    """Use existing root-owned control socket ancestry, without chmod/chown."""
+    if path!=_INSTALLED_MCP_CONTROL_SOCKET:
+        raise ValueError('installed MCP observation requires canonical socket')
+    for parent in path.parents:
+        info=parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or parent.resolve(strict=True)!=parent):
+            raise ValueError('installed MCP control socket ancestry untrusted')
+
+
 class NativeManagementSourceObserver:
-    """One-use, in-process observation of an isolated backend's trust rule.
+    """One-use, in-process observation of the existing backend trust rule.
 
     No HTTP diagnostic endpoint, credential or policy exception. The native
-    fixture arms a nonce before sending the exact read-only probe. Only an
+    owner arms a nonce before sending the exact read-only probe. Only an
     instrumented backend request can record a source; the caller never
     supplies the expected address as the recorded value.
     """
-    def __init__(self,root):
+    def __init__(self,root,*,installed_service=None):
         import threading
         self.root=_root(root).resolve(strict=True)
+        self.installed_service=installed_service
         if self.root==Path('/'):
-            raise ValueError('native source observation requires isolated root')
+            _require_installed_source_service(installed_service)
+            self.paths=frozenset((_INSTALLED_SOURCE_PATHS[installed_service],))
+        else:
+            if installed_service is not None:
+                raise ValueError('isolated source observation cannot select installed service')
+            self.paths=frozenset(_INSTALLED_SOURCE_PATHS.values())
         self.lock=threading.Lock()
         self.pending={}
 
     def arm(self,nonce,path,*,deadline=None):
         if (not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce)
-                or path not in ('/healthz','/.well-known/oauth-protected-resource/mcp')):
+                or path not in self.paths):
             raise ValueError('invalid native source observation probe')
         if not self.lock.acquire(timeout=_native_probe_remaining(deadline)):
             raise TimeoutError('native source observer lock deadline exceeded')
@@ -2773,24 +2815,34 @@ class NativeManagementSourceObserver:
 
 
 class NativeMcpSourceObserverClient:
-    """Bounded same-UID private IPC to the explicitly isolated MCP adapter.
+    """Bounded private IPC to the explicitly selected MCP source observer.
 
     No public metadata response carries the observation. The existing
     private control socket retains its normal ownership and peer checks.
+    Installed selection additionally requires the canonical service peers.
     """
-    def __init__(self,root,control_socket):
+    def __init__(self,root,control_socket,*,installed=False):
         self.root=_root(root).resolve(strict=True)
         self.path=Path(control_socket)
-        if (self.root==Path('/') or not self.path.is_absolute()
+        self.installed=installed
+        if self.root==Path('/'):
+            if installed is not True:
+                raise ValueError('installed MCP source observation requires explicit selection')
+            _require_installed_source_service('drlink-allocator.service')
+            _installed_mcp_control_parent(self.path)
+        elif (installed or not self.path.is_absolute()
                 or self.path.parent.resolve(strict=True)!=self.path.parent
                 or self.root not in self.path.parent.parents):
             raise ValueError('native MCP source observer requires isolated socket')
         self.identity=self._socket_identity()
 
     def _socket_identity(self):
+        if self.installed:
+            _require_installed_source_service('drlink-allocator.service')
+            _installed_mcp_control_parent(self.path)
         parent=self.path.parent.stat()
         info=self.path.lstat()
-        if (parent.st_uid!=os.geteuid() or stat.S_IMODE(parent.st_mode)!=0o700
+        if (parent.st_uid!=os.geteuid() or (not self.installed and stat.S_IMODE(parent.st_mode)!=0o700)
                 or not stat.S_ISSOCK(info.st_mode) or info.st_uid!=os.geteuid()
                 or stat.S_IMODE(info.st_mode)!=0o600):
             raise ValueError('native MCP source observer socket is not owner-only')
@@ -2807,8 +2859,9 @@ class NativeMcpSourceObserverClient:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
             conn.settimeout(_native_probe_remaining(deadline))
             conn.connect(str(self.path))
-            _,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-            if uid!=os.geteuid() or self._socket_identity()!=self.identity:
+            pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+            if (uid!=os.geteuid() or self._socket_identity()!=self.identity
+                    or self.installed and not installed_native_source_peer_current(pid,'drlink-mcp-bridge.service')):
                 raise ValueError('native MCP source observer peer changed')
             conn.settimeout(_native_probe_remaining(deadline))
             conn.sendall(json.dumps({'op':op,'nonce':nonce,'path':path}).encode()+b'\n')
@@ -2820,6 +2873,9 @@ class NativeMcpSourceObserverClient:
             reply=json.loads(raw,object_pairs_hook=_unique_json)
             if not isinstance(reply,dict) or reply.get('ok') is not True:
                 raise ValueError('native MCP source observation unavailable')
+            if self.installed and (self._socket_identity()!=self.identity
+                    or not installed_native_source_peer_current(pid,'drlink-mcp-bridge.service')):
+                raise ValueError('installed MCP source observer peer changed')
             _native_probe_remaining(deadline)
             return reply
 
@@ -2839,8 +2895,10 @@ class NativeManagementSourceObservers:
     def __init__(self,allocator,mcp):
         if (not isinstance(allocator,NativeManagementSourceObserver)
                 or not isinstance(mcp,NativeMcpSourceObserverClient)
-                or allocator.root!=mcp.root):
-            raise ValueError('native management source observers require common isolated root')
+                or allocator.root!=mcp.root
+                or (allocator.root==Path('/') and (
+                    allocator.installed_service!='drlink-allocator.service' or mcp.installed is not True))):
+            raise ValueError('native management source observers require common owned root')
         self.root=allocator.root
         self.allocator=allocator
         self.mcp=mcp

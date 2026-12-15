@@ -527,8 +527,9 @@ async fn oauth_metadata(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     let mut request = json!({"op":"oauth_metadata"});
-    // Only the explicitly isolated control adapter can arm/read this
-    // observation. Never echo it in metadata or change OAuth admission.
+    // Only the explicitly selected private control adapter can arm/read
+    // this observation. Installed peers must belong to the canonical
+    // services. Never echo it in metadata or change OAuth admission.
     if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1")
         && uri.path() == "/.well-known/oauth-protected-resource/mcp"
     {

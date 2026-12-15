@@ -35,12 +35,12 @@ class ControlError(Exception):
     pass
 
 
-def _peer_uid(connection: socket.socket) -> int:
+def _peer_identity(connection: socket.socket):
     if not hasattr(socket, "SO_PEERCRED"):
         raise ControlError("peer credentials are unavailable on this platform")
     raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    _pid, uid, _gid = __import__("struct").unpack("3i", raw)
-    return uid
+    pid, uid, _gid = __import__("struct").unpack("3i", raw)
+    return pid, uid
 
 
 def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
@@ -71,8 +71,9 @@ def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
 def _dispatch(bridge, request: dict, *, native_source_observer=None) -> dict:
     op = request.get("op")
     if op in ("native_source_arm", "native_source_read"):
-        # Private, same-UID fixture control socket only. Not an MCP tool
-        # or HTTP operation; installed adapters do not enable the observer.
+        # Private, same-UID control socket only. Not an MCP tool or
+        # HTTP operation. The installed adapter additionally checks the
+        # caller's exact service membership before selecting the observer.
         if native_source_observer is None or set(request)!={"op","nonce","path"}:
             return {"ok":False,"kind":"invalid_request"}
         nonce,path=request["nonce"],request["path"]
@@ -308,6 +309,20 @@ class BoundedControlServer(socketserver.UnixStreamServer):
             self._pool.shutdown(wait=True)
 
 
+def _source_observer_for_peer(observer,pid,request):
+    if observer is None or observer.installed_service is None:
+        return observer
+    from drlink_mcp_tls import installed_native_source_peer_current
+    op=request.get("op")
+    if op in ("native_source_arm","native_source_read"):
+        unit='drlink-allocator.service'
+    elif op=="oauth_metadata" and "native_source_probe" in request:
+        unit='drlink-mcp-bridge.service'
+    else:
+        return None
+    return observer if installed_native_source_peer_current(pid,unit) else None
+
+
 def serve_control_socket(path: str, root: str | None = None, *, observe_native_source=False) -> None:
     # The Rust listener starts only after this authority creates its private
     # socket. Reject invalid retention before DB recovery or socket creation.
@@ -326,23 +341,26 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
 
     observer=None
     if observe_native_source:
-        from drlink_mcp_tls import NativeManagementSourceObserver
-        if root is None:
-            raise SystemExit("native source observer requires explicit isolated root")
-        base=Path(root).resolve(strict=True)
+        from drlink_mcp_tls import NativeManagementSourceObserver,_root,_installed_mcp_control_parent
+        base=_root(root).resolve(strict=True)
         parent=socket_path.parent
-        if (base==Path("/") or parent.resolve(strict=True)!=parent or base not in parent.parents):
-            raise SystemExit("native source observer requires isolated control socket")
-        info=parent.stat()
-        if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
-            raise SystemExit("native source observer requires owner-only socket directory")
-        observer=NativeManagementSourceObserver(base)
+        if base==Path("/"):
+            _installed_mcp_control_parent(socket_path)
+            observer=NativeManagementSourceObserver(base,installed_service='drlink-mcp-bridge.service')
+        else:
+            if root is None or parent.resolve(strict=True)!=parent or base not in parent.parents:
+                raise SystemExit("native source observer requires explicit isolated control socket")
+            info=parent.stat()
+            if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
+                raise SystemExit("native source observer requires owner-only socket directory")
+            observer=NativeManagementSourceObserver(base)
     bridge = bridge_module.MCPBridge(root=root, auto_agents=False)
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             try:
-                if _peer_uid(self.request) != os.geteuid():
+                peer_pid,peer_uid = _peer_identity(self.request)
+                if peer_uid != os.geteuid():
                     return
                 self.request.settimeout(FRAME_TIMEOUT)
                 raw = self.rfile.readline(MAX_FRAME + 1)
@@ -355,12 +373,13 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
                 if not isinstance(request, dict):
                     response = {"ok": False, "kind": "invalid_request"}
                 else:
+                    selected_observer=_source_observer_for_peer(observer,peer_pid,request)
                     scope = getattr(bridge.plane, "request_scope", None)
                     if scope is None:
-                        response = _dispatch(bridge, request, native_source_observer=observer)
+                        response = _dispatch(bridge, request, native_source_observer=selected_observer)
                     else:
                         with scope():
-                            response = _dispatch(bridge, request, native_source_observer=observer)
+                            response = _dispatch(bridge, request, native_source_observer=selected_observer)
                 encoded = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
                 if len(encoded) <= MAX_FRAME:
                     self.request.settimeout(FRAME_TIMEOUT)

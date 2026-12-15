@@ -312,6 +312,20 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         owner.fence_service_shutdown.assert_called_once_with()
         generation.close.assert_called_once_with()
 
+    def test_installed_observer_cannot_select_unqualified_relay_owner_factory(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        factory=mock.Mock()
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(self.mod,'make_handler') as handler:
+            observer=tls.NativeManagementSourceObserver('/',installed_service='drlink-allocator.service')
+            with self.assertRaisesRegex(ValueError,'explicit isolated source observer'):
+                self.mod.make_allocator_server(self.allocator,'127.0.0.1',0,None,
+                    native_source_observer=observer,native_relay_owner_factory=factory)
+            factory.assert_not_called()
+            handler.assert_not_called()
+
     def test_native_relay_failed_start_is_not_replayed(self):
         from unittest import mock
         import drlink_mcp_tls as tls

@@ -1642,6 +1642,73 @@ class HsiServiceHostnames(unittest.TestCase):
         dispatch(metadata)
         self.assertIsNone(dispatch(read)["source"])
 
+    def test_installed_source_observation_requires_explicit_canonical_service(self):
+        tls=drlink_mcp_tls
+        with mock.patch.object(tls.os,'geteuid',return_value=0), \
+                mock.patch.object(tls,'installed_native_source_peer_current',
+                    side_effect=lambda pid,unit: unit=='drlink-allocator.service'):
+            with self.assertRaises(ValueError):
+                tls.NativeManagementSourceObserver('/')
+            with self.assertRaises(ValueError):
+                tls.NativeManagementSourceObserver('/',installed_service='drlink-mcp-bridge.service')
+            observer=tls.NativeManagementSourceObserver('/',installed_service='drlink-allocator.service')
+            observer.arm('a'*32,'/healthz')
+            with self.assertRaises(ValueError):
+                observer.arm('b'*32,'/.well-known/oauth-protected-resource/mcp')
+            with self.assertRaises(ValueError):
+                tls.NativeManagementSourceObserver(self.tmp,installed_service='drlink-allocator.service')
+
+    def test_installed_mcp_observation_uses_distinct_service_peers(self):
+        import drlink_mcp_control as control
+        tls=drlink_mcp_tls
+        with mock.patch.object(tls,'_require_installed_source_service'):
+            observer=tls.NativeManagementSourceObserver('/',installed_service='drlink-mcp-bridge.service')
+        bridge=mock.Mock()
+        bridge.oauth_metadata.return_value={'resource':'https://mcp.example.test/mcp'}
+        bridge.as_metadata.return_value={}
+        bridge.canonical_public_base.return_value='https://mcp.example.test'
+        path='/.well-known/oauth-protected-resource/mcp'
+        arm={'op':'native_source_arm','nonce':'a'*32,'path':path}
+        read={**arm,'op':'native_source_read'}
+        probe={'op':'oauth_metadata','native_source_probe':{
+            'nonce':'a'*32,'path':path,'peer':'127.0.0.1',
+            'forwarded_headers':{'X-Forwarded-For':'10.254.0.1'},
+            'native_source':'10.254.0.1'}}
+        expected_units={101:'drlink-allocator.service',102:'drlink-mcp-bridge.service'}
+        def dispatch(pid,request):
+            selected=control._source_observer_for_peer(observer,pid,request)
+            return control._dispatch(bridge,request,native_source_observer=selected)
+        with mock.patch.object(tls,'installed_native_source_peer_current',
+                side_effect=lambda pid,unit:expected_units.get(pid)==unit):
+            self.assertFalse(dispatch(102,arm)['ok'])
+            self.assertFalse(dispatch(999,arm)['ok'])
+            self.assertTrue(dispatch(101,arm)['ok'])
+            ordinary=control._dispatch(bridge,{'op':'oauth_metadata'})
+            self.assertEqual(dispatch(999,probe),ordinary)
+            self.assertIsNone(dispatch(101,read)['source'])
+            self.assertTrue(dispatch(101,arm)['ok'])
+            self.assertEqual(dispatch(102,probe),ordinary)
+            self.assertFalse(dispatch(102,read)['ok'])
+            self.assertEqual(dispatch(101,read)['source'],'10.254.0.1')
+            self.assertIsNone(dispatch(101,read)['source'])
+
+    def test_installed_mcp_client_requires_canonical_private_socket(self):
+        tls=drlink_mcp_tls
+        with mock.patch.object(tls,'_require_installed_source_service'):
+            with self.assertRaises(ValueError):
+                tls.NativeMcpSourceObserverClient('/',tls._INSTALLED_MCP_CONTROL_SOCKET)
+            with self.assertRaisesRegex(ValueError,'canonical socket'):
+                tls.NativeMcpSourceObserverClient('/','/tmp/foreign.sock',installed=True)
+            with self.assertRaises(ValueError):
+                tls.NativeMcpSourceObserverClient(self.tmp,Path(self.tmp)/'mcp.sock',installed=True)
+        # Do not assume any installed socket exists on the development host.
+        with mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(tls,'_installed_mcp_control_parent') as parent, \
+                mock.patch.object(tls.NativeMcpSourceObserverClient,'_socket_identity',return_value=(1,2)):
+            client=tls.NativeMcpSourceObserverClient('/',tls._INSTALLED_MCP_CONTROL_SOCKET,installed=True)
+            self.assertEqual(client.identity,(1,2))
+            parent.assert_called_once_with(tls._INSTALLED_MCP_CONTROL_SOCKET)
+
     def test_native_web_probe_requires_exact_payload_and_source(self):
         import socket
         from contextlib import closing

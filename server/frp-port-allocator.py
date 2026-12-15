@@ -4883,9 +4883,12 @@ def make_handler(allocator,*,native_source_observer=None):
     if native_source_observer is not None:
         from drlink_mcp_tls import NativeManagementSourceObserver
         root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
-        if (root==Path('/') or not isinstance(native_source_observer,NativeManagementSourceObserver)
-                or native_source_observer.root!=root):
-            raise ValueError('native source observer requires isolated allocator authority')
+        if (not isinstance(native_source_observer,NativeManagementSourceObserver)
+                or native_source_observer.root!=root
+                or (root==Path('/') and (
+                    native_source_observer.installed_service!='drlink-allocator.service'
+                    or Path(allocator.config_path)!=Path('/etc/drlink/config.json')))):
+            raise ValueError('native source observer requires exact allocator authority')
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
         timeout = ALLOCATOR_REQUEST_TIMEOUT_SEC
@@ -5469,7 +5472,8 @@ def make_handler(allocator,*,native_source_observer=None):
                 # AI job completion may carry bounded file payloads (content_b64).
                 relay_path=path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
                                     '/v1/web-relay/status','/v1/web-relay/revoke')
-                max_len = (4096 if relay_path and native_source_observer is not None else
+                max_len = (4096 if relay_path and native_source_observer is not None
+                           and native_source_observer.root!=Path('/') else
                            1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
@@ -5486,7 +5490,8 @@ def make_handler(allocator,*,native_source_observer=None):
                 try:
                     if relay_path:
                         native_relay_owner=(getattr(self.server,'native_relay_owner',None)
-                                            if native_source_observer is not None else None)
+                                            if native_source_observer is not None
+                                            and native_source_observer.root!=Path('/') else None)
                         if native_relay_owner is None:
                             self.send_json(404, {'error':'not found'})
                             return
@@ -5785,8 +5790,9 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
     # from the existing service lifecycle, not the accept loop or an HTTP
     # request. Installed main() still does not select the isolated path.
     if native_relay_owner_factory is not None and (
-            native_source_observer is None or not callable(native_relay_owner_factory)):
-        raise ValueError('native relay startup requires explicit source observer')
+            native_source_observer is None or not callable(native_relay_owner_factory)
+            or Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()==Path('/')):
+        raise ValueError('native relay startup requires explicit isolated source observer')
     handler = make_handler(allocator,native_source_observer=native_source_observer)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)
@@ -6002,9 +6008,17 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
+    parser.add_argument('--observe-native-source',action='store_true')
     args = parser.parse_args()
 
     allocator = Allocator(args.config)
+    observer=None
+    if args.observe_native_source:
+        from drlink_mcp_tls import NativeManagementSourceObserver
+        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve(strict=True)
+        if root!=Path('/') or Path(args.config)!=Path('/etc/drlink/config.json'):
+            raise SystemExit('ERROR: installed source observation requires canonical Server config')
+        observer=NativeManagementSourceObserver(root,installed_service='drlink-allocator.service')
     try:
         allocator.load_registry()
     except RegistrySchemaError as exc:
@@ -6040,7 +6054,8 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    server = make_allocator_server(allocator, host, port, context)
+    # Observation only; no installed relay owner or factory is selected.
+    server = make_allocator_server(allocator, host, port, context,native_source_observer=observer)
     try:
         server.enable_native_ingress()
         server.enable_native_deferred()
