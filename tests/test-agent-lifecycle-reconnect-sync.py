@@ -131,22 +131,141 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         import drlink_mgmt_sync as mgmt
         with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='paused') as intent, \
                 mock.patch.object(PrivateWebRelayAgent,'provision_installed_attempt') as provision, \
-                mock.patch.object(lifecycle,'private_relay_worker') as relay, \
+                mock.patch.object(lifecycle,'worker',return_value=0) as ordinary, \
+                mock.patch.object(lifecycle,'SharedPrivateRelaySession') as shared, \
                 mock.patch.object(mgmt,'agent_management_transport',side_effect=nullcontext):
             with self.assertRaisesRegex(ValueError,'paused'):
                 lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
             provision.assert_not_called()
-            relay.assert_not_called()
+            shared.assert_not_called()
             intent.return_value='running'
             provision.side_effect=FileExistsError('retained attempt')
-            with self.assertRaises(FileExistsError):
-                lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
-            relay.assert_not_called()
-            provision.side_effect=None
-            provision.return_value=Path('/var/lib/drlink/runtime/private-web-relay/attempt-'+'a'*32)
-            lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
-            relay.assert_called_once_with('/',workspace=str(provision.return_value),
-                binary='/usr/local/bin/frpc',epoch='reviewed',digest='b'*64,installed=True)
+            self.assertEqual(lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64),0)
+            ordinary.assert_called_once_with('/')
+            shared.assert_not_called()
+
+    def _shared_fixture(self):
+        root=Path(self.root)
+        state=root/'etc/frp'
+        state.mkdir(parents=True)
+        workspace=root/'private'
+        workspace.mkdir()
+        agent=mock.Mock(root=root,workspace=workspace,installed=False)
+        agent.reconcile.return_value={'state':'CHILD_STARTED'}
+        relay=lifecycle.SharedPrivateRelaySession(agent,epoch='epoch',digest='a'*64)
+        return relay,agent,state,workspace
+
+    def test_shared_relay_releases_writer_barriers_between_ticks_and_retires_on_contention(self):
+        import drlink_mgmt_sync as mgmt
+        from frp_control_locks import ExclusiveFileLock, LockTimeout
+        relay,agent,state,workspace=self._shared_fixture()
+        review={'state':'REVIEWED_INTENT','server_epoch':'epoch','plan_digest':'a'*64}
+        lease={'lease_id':'b'*32}
+        locks=[state/'client-software-upgrade.lock',state/'client-synchronize.lock']
+        def assert_owned(*args,**kwargs):
+            for lock in locks:
+                with self.assertRaises(LockTimeout):
+                    with ExclusiveFileLock(lock,timeout=0):
+                        self.fail('Relay operation lost writer barrier')
+        agent.start.side_effect=assert_owned
+        with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation',return_value=lease) as reserve, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            relay.tick()
+            self.assertTrue((workspace/'relay-attempt.json').is_file())
+            self.assertTrue((workspace/'relay-receipt.json').is_file())
+            self.assertFalse(relay.finished)
+            with ExclusiveFileLock(locks[0],timeout=0), ExclusiveFileLock(locks[1],timeout=0):
+                relay.tick()
+                self.assertTrue(relay.finished)
+            agent.stop.assert_called_once()
+            revoke.assert_called_once_with(root=self.root,lease=lease,action='revoke')
+            relay.tick()
+            reserve.assert_called_once()
+
+    def test_shared_owner_released_only_after_local_exit(self):
+        import drlink_mgmt_sync as mgmt
+        relay,agent,state,workspace=self._shared_fixture()
+        relay.release_owner=mock.Mock()
+        relay.lease={'lease_id':'b'*32}
+        with mock.patch.object(mgmt,'request_private_web_relay_lease_action',
+                side_effect=OSError('ambiguous revoke')):
+            with self.assertRaises(OSError):
+                relay.retire()
+            self.assertIsNone(relay.release_owner)
+        relay=lifecycle.SharedPrivateRelaySession(agent,epoch='epoch',digest='a'*64)
+        release=mock.Mock()
+        relay.release_owner=release
+        agent.stop.side_effect=ValueError('unknown local child')
+        with self.assertRaisesRegex(ValueError,'unknown local child'):
+            relay.retire()
+        release.assert_not_called()
+
+    def test_normal_worker_defers_pending_enrollment(self):
+        state=Path(self.root)/'etc/frp'
+        state.mkdir(parents=True)
+        marker=state/'enroll-pending.json'
+        marker.write_text('retained')
+        with mock.patch.object(lifecycle,'_reconcile_once') as reconcile:
+            self.assertEqual(lifecycle.reconcile_once(self.root)['reason'],'pending enrollment recovery')
+            reconcile.assert_not_called()
+        self.assertEqual(marker.read_text(),'retained')
+
+    def test_shared_relay_ambiguous_reserve_is_consumed_without_retry(self):
+        import drlink_mgmt_sync as mgmt
+        relay,agent,state,workspace=self._shared_fixture()
+        review={'state':'REVIEWED_INTENT','server_epoch':'epoch','plan_digest':'a'*64}
+        with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation',side_effect=OSError('lost response')) as reserve, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            with self.assertRaises(OSError):
+                relay.tick()
+            relay.tick()
+            reserve.assert_called_once()
+            revoke.assert_not_called()
+            agent.start.assert_not_called()
+            self.assertTrue(relay.finished)
+            self.assertTrue((workspace/'relay-attempt.json').exists())
+
+    def test_shared_relay_pending_enrollment_and_pause_do_not_reserve(self):
+        import drlink_mgmt_sync as mgmt
+        relay,agent,state,workspace=self._shared_fixture()
+        (state/'enroll-pending.json').write_text('retained')
+        with mock.patch.object(mgmt,'request_private_web_relay_review') as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            relay.tick()
+            review.assert_not_called()
+            reserve.assert_not_called()
+            self.assertTrue(relay.finished)
+            self.assertEqual((state/'enroll-pending.json').read_text(),'retained')
+        (state/'enroll-pending.json').unlink()
+        relay=lifecycle.SharedPrivateRelaySession(agent,epoch='epoch',digest='a'*64)
+        with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='paused'), \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            relay.tick()
+            reserve.assert_not_called()
+            self.assertTrue(relay.finished)
+
+    def test_shared_worker_keeps_ordinary_reconciliation_after_relay_retirement(self):
+        import drlink_mcp_runtime as runtime
+        relay=mock.Mock(finished=False)
+        events=[]
+        def tick(**kwargs):
+            events.append('relay')
+            relay.finished=True
+        relay.tick.side_effect=tick
+        def heartbeat(root):
+            events.append('heartbeat')
+            if len(events)>2:
+                raise KeyboardInterrupt
+            return {'status':'HEARTBEAT'}
+        with mock.patch.object(lifecycle,'reconcile_once',side_effect=heartbeat), \
+                mock.patch.object(runtime,'publish_runtime_metrics'), \
+                mock.patch.object(lifecycle.time,'monotonic',side_effect=range(0,10000,60)), \
+                mock.patch.object(lifecycle.time,'sleep'):
+            self.assertEqual(lifecycle._worker_loop(self.root,relay=relay),0)
+        self.assertEqual(events,['heartbeat','relay','heartbeat'])
+        relay.retire.assert_called_once()
 
     @unittest.skipUnless(sys.platform=='linux','Linux installed runtime only')
     def test_installed_relay_attempt_provisioning_never_reuses_or_repairs(self):

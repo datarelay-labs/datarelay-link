@@ -273,6 +273,8 @@ class PrivateWebRelayAgent:
                 pass
             else:
                 raise ValueError('private Agent process group remains')
+            self._child_group=None
+        self._process=None
         if self._directory is not None:
             self._directory.cleanup()
             if Path(self._directory.name).exists():

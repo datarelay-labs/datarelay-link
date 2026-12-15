@@ -130,9 +130,10 @@ def reconcile_once(root: Optional[str] = None) -> dict:
         # A crashed Apply has released its process lock, but its transaction
         # may still own an unresolved Server generation. Do not let the worker
         # restart or reproject it before explicit authenticated recovery.
-        pending = lock.with_name("apply-pending.json")
-        if os.path.lexists(pending):
-            return {"status": "DEFERRED", "updated": 0, "reason": "pending Apply recovery"}
+        for name, reason in (("apply-pending.json", "pending Apply recovery"),
+                             ("enroll-pending.json", "pending enrollment recovery")):
+            if os.path.lexists(lock.with_name(name)):
+                return {"status": "DEFERRED", "updated": 0, "reason": reason}
         return _reconcile_once(root)
 
 
@@ -203,12 +204,130 @@ def worker(root: Optional[str] = None) -> int:
         return _worker_loop(root)
 
 
-def installed_private_relay_start(attempt_id, *, epoch, digest):
-    """Explicit reviewed startup on the existing lifecycle entrypoint.
+def _relay_lock(path):
+    from frp_control_locks import ExclusiveFileLock
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+        raise ValueError('private Relay lock path invalid')
+    return ExclusiveFileLock(path,timeout=0)
 
-    Qualification only: ordinary heartbeat/reconciliation is unchanged.
-    Never infer a new reservation or attempt identity after a restart.
+
+def _relay_state_path(agent):
+    from drlink_v24_runtime import _client_state_path
+    state = _client_state_path(str(agent.root))
+    if getattr(agent,'installed',False) is True and state != Path('/etc/frp/client-state.json'):
+        raise ValueError('installed private Relay requires canonical Linux Agent state')
+    if (state.parent.resolve(strict=True) != state.parent
+            or agent.root not in state.parent.parents):
+        raise ValueError('private Relay Agent state outside isolated root')
+    return state
+
+
+def _relay_pending(state):
+    return any(os.path.lexists(state.with_name(name))
+               for name in ('apply-pending.json','enroll-pending.json'))
+
+
+def _store_relay_receipt(base,value,*,initial=False):
+    from frp_control_locks import fsync_dir
+    path=base/('relay-attempt.json' if initial else 'relay-receipt.json')
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w',encoding='utf-8') as stream:
+        json.dump(value,stream,sort_keys=True,separators=(',',':'))
+        stream.flush()
+        os.fsync(stream.fileno())
+    if not fsync_dir(base):
+        raise ValueError('private Relay attempt durability unavailable')
+
+
+def _review_relay_start(agent,epoch,digest):
+    import drlink_mgmt_sync as mgmt
+    receipt=mgmt.request_private_web_relay_review(root=str(agent.root))
+    if (receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
+            or receipt['plan_digest']!=digest or load_lifecycle_intent(str(agent.root))!='running'):
+        raise ValueError('explicit private Relay plan is not current')
+    _store_relay_receipt(agent.workspace,receipt,initial=True)
+
+
+class SharedPrivateRelaySession:
+    """One explicitly selected lease in the ordinary Agent worker.
+
+    The Server owns live route authority; the Agent never infers authority
+    from a cached projection. Only short operations take existing writer
+    barriers. The separate owner lock excludes another local Relay owner,
+    not ordinary synchronization or maintenance.
     """
+    def __init__(self,agent,*,epoch,digest):
+        self.agent=agent
+        self.state=_relay_state_path(agent)
+        self.epoch=epoch
+        self.digest=digest
+        self.lease=None
+        self.finished=False
+        self.attempted=False
+        self.release_owner=None
+
+    def retire(self):
+        # Stop the exact child before asking the Server to retire its lease.
+        # An ambiguous reserve never authorizes another attempt.
+        if self.finished:
+            return
+        self.finished=True
+        stopped=False
+        try:
+            self.agent.stop()
+            stopped=True
+        finally:
+            try:
+                if self.lease is not None:
+                    import drlink_mgmt_sync as mgmt
+                    mgmt.request_private_web_relay_lease_action(
+                        root=str(self.agent.root),lease=self.lease,action='revoke')
+            finally:
+                # Retained Server leases can be explicitly retired after
+                # local exit, even while the ordinary worker continues.
+                if stopped and self.release_owner is not None:
+                    self.release_owner()
+                    self.release_owner=None
+
+    def tick(self,*,stopping=lambda:False):
+        if self.finished:
+            return
+        from frp_control_locks import LockTimeout
+        import drlink_mgmt_sync as mgmt
+        try:
+            with ExitStack() as locks:
+                for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                    locks.enter_context(_relay_lock(self.state.with_name(name)))
+                if (stopping() or _relay_pending(self.state)
+                        or load_lifecycle_intent(str(self.agent.root))!='running'):
+                    self.retire()
+                    return
+                if not self.attempted:
+                    self.attempted=True
+                    _review_relay_start(self.agent,self.epoch,self.digest)
+                    if stopping():
+                        self.retire()
+                        return
+                    self.lease=mgmt.request_private_web_relay_reservation(
+                        root=str(self.agent.root),server_epoch=self.epoch,plan_digest=self.digest)
+                    _store_relay_receipt(self.agent.workspace,self.lease)
+                    if stopping() or load_lifecycle_intent(str(self.agent.root))!='running':
+                        self.retire()
+                        return
+                    self.agent.start(self.lease)
+                if self.agent.reconcile()['state']!='CHILD_STARTED':
+                    self.retire()
+        except LockTimeout:
+            # Do not compete with a live writer, and never keep a child
+            # running when a maintenance/synchronization boundary is busy.
+            self.retire()
+        except BaseException:
+            self.retire()
+            raise
+
+
+def installed_private_relay_start(attempt_id, *, epoch, digest):
+    """Select a reviewed Relay attempt within the ordinary Linux worker."""
     from drlink_frpc_supervisor import PrivateWebRelayAgent
     from drlink_mgmt_sync import agent_management_transport
     if not epoch or not digest:
@@ -218,35 +337,79 @@ def installed_private_relay_start(attempt_id, *, epoch, digest):
         raise ValueError('explicit private Relay digest invalid')
     if load_lifecycle_intent('/') != 'running':
         raise ValueError('private Relay Agent is paused')
-    workspace = PrivateWebRelayAgent.provision_installed_attempt(attempt_id)
-    with agent_management_transport():
-        return private_relay_worker('/', workspace=str(workspace),
-            binary=str(PrivateWebRelayAgent.INSTALLED_BINARY),
-            epoch=epoch, digest=digest, installed=True)
+    try:
+        workspace = PrivateWebRelayAgent.provision_installed_attempt(attempt_id)
+    except FileExistsError:
+        # A systemd restart may replay the service arguments, not the
+        # reservation. Ordinary Agent service remains available; unknown
+        # retained material/lease still requires explicit retirement.
+        return worker('/')
+    agent=PrivateWebRelayAgent('/',workspace=workspace,
+        binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
+    relay=SharedPrivateRelaySession(agent,epoch=epoch,digest=digest)
+    with ExitStack() as owner:
+        owner.enter_context(_relay_lock(relay.state.with_name('client-private-relay-owner.lock')))
+        relay.release_owner=owner.close
+        with agent_management_transport():
+            return _worker_loop('/',relay=relay)
 
 
-def _worker_loop(root: Optional[str] = None) -> int:
+def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
     from drlink_mcp_runtime import publish_runtime_metrics
     backoff = retry
-    while True:
+    next_reconcile = 0
+    stopping = False
+    previous = {}
+    if relay is not None:
+        import signal
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+        previous = {sig:signal.signal(sig,stop) for sig in (signal.SIGINT,signal.SIGTERM)}
+    try:
+        while not stopping:
+            if time.monotonic() >= next_reconcile:
+                try:
+                    result = reconcile_once(root)
+                    publish_runtime_metrics()
+                    status = str(result.get("status") or "").upper()
+                except KeyboardInterrupt:
+                    return 0
+                except Exception:
+                    publish_runtime_metrics()
+                    status = "OFFLINE"
+                failed = status in ("OFFLINE", "DEGRADED", "DEFERRED")
+                if relay is not None and (failed or status == "PAUSED"):
+                    # Never catch a failed teardown as a heartbeat failure.
+                    relay.retire()
+                if failed:
+                    delay = backoff
+                    backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
+                else:
+                    delay = idle
+                    backoff = retry
+                next_reconcile = time.monotonic() + delay
+            if relay is not None and not relay.finished and not stopping:
+                # A failed/ambiguous Relay operation consumes this selection.
+                # Do not replay it; propagate teardown errors for systemd
+                # cgroup cleanup instead of keeping an unknown local child.
+                relay.tick(stopping=lambda:stopping)
+            if not stopping:
+                delay=max(0,next_reconcile-time.monotonic())
+                if relay is not None:
+                    delay=min(delay,1)  # bounded lease/SIGTERM observation
+                time.sleep(delay)
+        return 0
+    finally:
         try:
-            result = reconcile_once(root)
-            publish_runtime_metrics()
-            status = str(result.get("status") or "").upper()
-            if status in ("OFFLINE", "DEGRADED", "DEFERRED"):
-                time.sleep(backoff)
-                backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
-            else:
-                backoff = retry
-                time.sleep(idle)
-        except KeyboardInterrupt:
-            return 0
-        except Exception:
-            publish_runtime_metrics()
-            time.sleep(backoff)
-            backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
+            if relay is not None:
+                relay.retire()
+        finally:
+            if previous:
+                for sig,handler in previous.items():
+                    signal.signal(sig,handler)
 
 
 def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, retire_only=False, review_only=False, installed=False):
@@ -255,33 +418,23 @@ def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, re
     Readiness is not authorization to start. No automatic re-reservation,
     startup on the installed root, or cleanup of unknown cold material.
     """
-    from frp_control_locks import ExclusiveFileLock
     from drlink_frpc_supervisor import PrivateWebRelayAgent
-    from drlink_v24_runtime import _client_state_path
     if retire_only and review_only:
         raise ValueError('conflicting private Relay modes')
     options={'installed':True} if installed else {}
     agent=PrivateWebRelayAgent(root,workspace=workspace,binary=binary,**options)
     base=agent.workspace
-    state=_client_state_path(str(agent.root))
-    if installed and state!=Path('/etc/frp/client-state.json'):
-        raise ValueError('installed private Relay requires canonical Linux Agent state')
-    # One isolated qualification owner per Agent, not merely per workspace.
-    # Reuse the ordinary Apply/upgrade -> synchronize ordering. This one-shot
-    # mode owns those barriers for the complete private child lifetime;
-    # ordinary installed workers are not switched to this exclusive mode.
-    if (state.parent.resolve(strict=True)!=state.parent
-            or agent.root not in state.parent.parents):
-        raise ValueError('private Relay Agent state outside isolated root')
+    state=_relay_state_path(agent)
+    # Preserve the exclusive one-shot fixture path. Installed explicit owners
+    # also share the owner lock with the normal lifecycle selection.
     with ExitStack() as locks:
+        if installed:
+            locks.enter_context(_relay_lock(state.with_name('client-private-relay-owner.lock')))
         for path in (state.with_name('client-software-upgrade.lock'),
                      state.with_name('client-synchronize.lock'),
                      base/'relay-owner.lock'):
-            if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
-                raise ValueError('private Relay lock path invalid')
-            locks.enter_context(ExclusiveFileLock(path,timeout=0))
-        if not (retire_only or review_only) and any(os.path.lexists(state.with_name(name))
-                for name in ('apply-pending.json','enroll-pending.json')):
+            locks.enter_context(_relay_lock(path))
+        if not (retire_only or review_only) and _relay_pending(state):
             raise ValueError('pending Agent transaction recovery')
         return _private_relay_worker_owned(agent,epoch=epoch,digest=digest,
             retire_only=retire_only,review_only=review_only)
@@ -289,7 +442,6 @@ def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, re
 
 def _private_relay_worker_owned(agent,*,epoch,digest,retire_only,review_only):
     import signal
-    from frp_control_locks import fsync_dir
     import drlink_mgmt_sync as mgmt
     base=agent.workspace
     receipt=mgmt.request_private_web_relay_review(root=str(agent.root))
@@ -306,19 +458,8 @@ def _private_relay_worker_owned(agent,*,epoch,digest,retire_only,review_only):
     if (receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
             or receipt['plan_digest']!=digest or load_lifecycle_intent(str(agent.root))!='running'):
         raise ValueError('explicit private Relay plan is not current')
-    marker=base/'relay-attempt.json'
-    def store(value,*,initial=False):
-        path=marker if initial else base/'relay-receipt.json'
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-        with os.fdopen(fd,'w',encoding='utf-8') as stream:
-            json.dump(value,stream,sort_keys=True,separators=(',',':'))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if not fsync_dir(base):
-            raise ValueError('private Relay attempt durability unavailable')
-    # Before a potentially ambiguous reserve, consume this workspace.
-    # Recovery never removes the marker or guesses that a child is gone.
-    store(receipt,initial=True)
+    # Consume before any potentially ambiguous reservation.
+    _store_relay_receipt(base,receipt,initial=True)
     stopping=False
     def stop(*_):
         nonlocal stopping
@@ -330,7 +471,7 @@ def _private_relay_worker_owned(agent,*,epoch,digest,retire_only,review_only):
             raise ValueError('private Relay worker stopping')
         lease=mgmt.request_private_web_relay_reservation(root=str(agent.root),
             server_epoch=epoch,plan_digest=digest)
-        store(lease)
+        _store_relay_receipt(base,lease)
         if stopping or load_lifecycle_intent(str(agent.root))!='running':
             raise ValueError('private Relay worker stopping')
         result=agent.start(lease)
@@ -399,8 +540,7 @@ def main(argv=None) -> int:
             except Exception:
                 print("Private Relay retirement or review required.",file=__import__('sys').stderr)
                 return 1
-            print(json.dumps(result,sort_keys=True))
-            return 0
+            return result if isinstance(result,int) else 0
         return worker(args.root)
     if args.command == "once":
         print(json.dumps(reconcile_once(args.root), sort_keys=True))
