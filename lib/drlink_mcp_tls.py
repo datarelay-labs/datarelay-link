@@ -2032,7 +2032,7 @@ def refresh_frontend_config(root, *, enabled: bool = True,
     old = path.read_bytes()
     if _private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink():
         raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
-    if b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in old:
+    if (_PRIVATE_RELAY_FRONTEND_MARKER in old or _PRIVATE_WEB_FRONTEND_MARKER in old):
         # Ordinary certificate/ACME regeneration cannot silently remove an
         # owned mapping. The relay lifecycle must retire it first.
         raise McpTlsError('private relay frontend transition owns this mapping',
@@ -2048,6 +2048,129 @@ def refresh_frontend_config(root, *, enabled: bool = True,
 
 
 _PRIVATE_RELAY_FRONTEND_MARKER = b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256='
+_PRIVATE_WEB_FRONTEND_MARKER = b'# DRLINK_PRIVATE_WEB_INGRESS_SHA256='
+
+
+def _web_frontend_review(web,control_reviews):
+    """Durable non-secret identity; no PEMs or caller material paths."""
+    import frp_frontend as frontend
+    if not isinstance(web,dict) or set(web)!={
+            'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}:
+        raise ValueError('invalid shared web generation input')
+    plan=web['plan']
+    selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
+    owners={r['owner_id']:r for r in control_reviews}
+    if (set(owners)!={r['owner_id'] for r in selected}
+            or len(owners)!=len(control_reviews)
+            or any(r['server_epoch']!=plan['server_epoch'] for r in control_reviews)):
+        raise ValueError('web generation control review mismatch')
+    routes=[]
+    for r in sorted(selected,key=lambda r:r['id']):
+        b=web['relay_bindings'][r['id']]
+        routes.append({'publication_id':r['id'],'hostname':r['hostname'],
+            'owner_id':r['owner_id'],'proxy_name':r['proxy_name'],'generation':r['generation'],
+            'selector_digest':r['selector_digest'],'relay_port':b['port'],
+            'lease_id':owners[r['owner_id']]['lease_id'],'public_scheme':r['public_scheme'],
+            'application':r['application'],'tls_mode':r['tls_mode'],
+            'certificate':r.get('certificate'),'origin_tls_name':r.get('origin_tls_name'),
+            'origin_trust_sha256':r.get('origin_trust_sha256')})
+    result={'schema_version':1,'plan_digest':plan['digest'],'server_epoch':plan['server_epoch'],
+            'http_port':web['http_port'],'ipv6':web['ipv6'],'routes':routes}
+    _web_frontend_review_digest(result)
+    return result
+
+
+def _web_frontend_review_digest(review):
+    from frp_frontend import _web_ingress_digest,_web_ingress_name
+    if review is None:
+        return None
+    fields={'schema_version','plan_digest','server_epoch','http_port','ipv6','routes'}
+    if (not isinstance(review,dict) or set(review)!=fields or type(review['schema_version']) is not int
+            or review['schema_version']!=1 or not isinstance(review['plan_digest'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',review['plan_digest'])
+            or not isinstance(review['server_epoch'],str) or not review['server_epoch']
+            or type(review['http_port']) is not int or not 1024<review['http_port']<=65535
+            or type(review['ipv6']) is not bool or not isinstance(review['routes'],list)
+            or not 1<=len(review['routes'])<=256):
+        raise ValueError('invalid durable web generation review')
+    names=set()
+    ids=set()
+    ports=set()
+    route_fields={'publication_id','hostname','owner_id','proxy_name','generation','selector_digest',
+                  'relay_port','lease_id','public_scheme','application','tls_mode','certificate',
+                  'origin_tls_name','origin_trust_sha256'}
+    for route in review['routes']:
+        if not isinstance(route,dict) or set(route)!=route_fields:
+            raise ValueError('invalid durable web route')
+        if (not all(isinstance(route[k],str) and route[k] for k in (
+                    'publication_id','owner_id','proxy_name','selector_digest','lease_id'))
+                or _web_ingress_name(route['hostname'])!=route['hostname']
+                or route['hostname'] in names or route['publication_id'] in ids
+                or type(route['generation']) is not int or route['generation']<0
+                or type(route['relay_port']) is not int or not 1024<route['relay_port']<=65535
+                or route['relay_port'] in ports
+                or not re.fullmatch(r'[0-9a-f]{64}',route['selector_digest'])
+                or not re.fullmatch(r'[0-9a-f]{32}',route['lease_id'])
+                or not re.fullmatch(r'[0-9a-f]{32}',route['owner_id'])
+                or route['application'] not in ('http','https')
+                or not ((route['public_scheme']=='http' and route['tls_mode'] is None)
+                        or (route['public_scheme']=='https' and route['tls_mode']=='server')
+                        or (route['public_scheme']=='https' and route['tls_mode']=='passthrough'
+                            and route['application']=='https'))):
+            raise ValueError('invalid durable web route identity')
+        certificate=route['certificate']
+        if route['tls_mode']=='server':
+            if (not isinstance(certificate,dict) or set(certificate)!={
+                    'scope_id','fingerprint_sha256','chain_sha256','not_after'}
+                    or not all(isinstance(certificate[k],str) and re.fullmatch(r'[0-9a-f]{64}',certificate[k])
+                               for k in ('scope_id','fingerprint_sha256','chain_sha256'))
+                    or not isinstance(certificate['not_after'],str)):
+                raise ValueError('invalid durable web certificate review')
+        elif certificate is not None:
+            raise ValueError('unexpected durable web certificate review')
+        if route['application']=='https' and route['tls_mode']!='passthrough':
+            if (not isinstance(route['origin_tls_name'],str) or
+                    not isinstance(route['origin_trust_sha256'],str) or
+                    not re.fullmatch(r'[0-9a-f]{64}',route['origin_trust_sha256'])):
+                raise ValueError('invalid durable web origin trust review')
+        elif route['origin_tls_name'] is not None or route['origin_trust_sha256'] is not None:
+            raise ValueError('unexpected durable web origin trust review')
+        names.add(route['hostname'])
+        ids.add(route['publication_id'])
+        ports.add(route['relay_port'])
+    if [r['publication_id'] for r in review['routes']]!=sorted(ids):
+        raise ValueError('unordered durable web route review')
+    return _web_ingress_digest(review)
+
+
+def _web_frontend_marker(raw):
+    lines=[line for line in raw.splitlines() if line.startswith(_PRIVATE_WEB_FRONTEND_MARKER)]
+    if not lines:
+        return None
+    if len(lines)!=1:
+        raise ValueError('ambiguous private web frontend marker')
+    value=lines[0][len(_PRIVATE_WEB_FRONTEND_MARKER):].decode('ascii')
+    if not re.fullmatch(r'[0-9a-f]{64}',value):
+        raise ValueError('invalid private web frontend marker')
+    return value
+
+
+def _retired_web_reviews(*reviews):
+    result={}
+    for review in reviews:
+        if review is not None:
+            result[_web_frontend_review_digest(review)]=review
+    return [result[k] for k in sorted(result)]
+
+
+def _expected_relay_generation(raw,reviews,web=None,retired_web=()):
+    result={'config_sha256':hashlib.sha256(raw).hexdigest(),
+            'review_digest':_relay_frontend_review_digest(reviews),'reviews':reviews}
+    if web is not None or retired_web:
+        result.update(web_review=web,web_review_digest=_web_frontend_review_digest(web),
+                      retired_web_reviews=list(retired_web))
+    return result
+
 
 
 def _relay_frontend_review_digest(reviews):
@@ -2120,14 +2243,31 @@ def _read_private_relay_frontend_journal(base):
     record=json.loads(raw,object_pairs_hook=_unique_json)
     fields={'schema_version','previous','candidate','previous_sha256','candidate_sha256',
             'previous_reviews','current_reviews'}
-    if not isinstance(record,dict) or set(record)!=fields or type(record['schema_version']) is not int or record['schema_version']!=1:
+    if not isinstance(record,dict) or type(record.get('schema_version')) is not int:
         raise ValueError('invalid private relay frontend recovery journal')
+    version=record['schema_version']
+    if version==2:
+        fields|={'previous_web_review','current_web_review','retired_web_reviews'}
+    if version not in (1,2) or set(record)!=fields:
+        raise ValueError('invalid private relay frontend recovery journal')
+    if version==2:
+        retired=record['retired_web_reviews']
+        if not isinstance(retired,list) or len(retired)>2 or retired!=_retired_web_reviews(*retired):
+            raise ValueError('invalid retired web generation reviews')
     for name,reviews in (('previous','previous_reviews'),('candidate','current_reviews')):
         content=base64.b64decode(record[name],validate=True)
         if (hashlib.sha256(content).hexdigest()!=record[name+'_sha256']
                 or _relay_frontend_marker(content)!=(
                     _relay_frontend_review_digest(record[reviews]) if record[reviews] else None)):
             raise ValueError('private relay frontend recovery journal identity mismatch')
+        web=record.get('previous_web_review' if name=='previous' else 'current_web_review')
+        if (_web_frontend_marker(content)!=_web_frontend_review_digest(web)
+                or web is not None and not record[reviews]):
+            raise ValueError('private web frontend recovery journal identity mismatch')
+        if web is not None:
+            owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in record[reviews]}
+            if owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}:
+                raise ValueError('private web frontend journal lease mismatch')
         record[name]=content
     return record
 
@@ -2506,6 +2646,9 @@ class NativeRelayRouteProof:
     def __call__(self,expected):
         try:
             reviews=expected['reviews']
+            # Control-only proof cannot qualify public web routes or absence.
+            if expected.get('web_review') is not None or expected.get('retired_web_reviews'):
+                return False
             if _relay_frontend_review_digest(reviews)!=expected['review_digest']:
                 return False
             names={r['control_tls_name'] for r in reviews}
@@ -2568,6 +2711,7 @@ class NativeRelayFrontendGeneration:
         self.previous_workers=set()
         self.reload_pending=False
         self.verified_generation=None
+        self.verified_web_review=None
         self.pidfd=os.pidfd_open(process.pid)
         try:
             if not self._master_current():
@@ -2705,6 +2849,7 @@ class NativeRelayFrontendGeneration:
             raise ValueError('native frontend has no verified prior workers')
         self.previous_workers.update(workers)
         self.verified_generation=None
+        self.verified_web_review=None
         self.reload_pending=True
         if not self._master_current():
             raise ValueError('native frontend master changed before reload')
@@ -2715,6 +2860,12 @@ class NativeRelayFrontendGeneration:
         confirmed=False
         deadline=time.monotonic()+self.timeout
         try:
+            web=expected.get('web_review')
+            if web is not None and not isinstance(self.verify_routes,NativeRelayRouteProof):
+                return False
+            if (_web_frontend_marker(self.path.read_bytes())!=_web_frontend_review_digest(web)
+                    or expected.get('web_review_digest')!=_web_frontend_review_digest(web)):
+                return False
             while time.monotonic()<deadline:
                 if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
                     return False
@@ -2725,6 +2876,7 @@ class NativeRelayFrontendGeneration:
                 # receive no inherited proof; failure clears the receipt.
                 if self.reload_pending or self.verified_generation!=identity:
                     self.verified_generation=None
+                    self.verified_web_review=None
                 retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
                 if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
                     if (self._source_boundary_current(workers,expected)
@@ -2734,15 +2886,19 @@ class NativeRelayFrontendGeneration:
                             and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
                         self.previous_workers.clear()
                         self.reload_pending=False
+                        from copy import deepcopy
+                        self.verified_web_review=deepcopy(web)
                         self.verified_generation=identity
                         confirmed=True
                         return True
                     self.verified_generation=None
+                    self.verified_web_review=None
                 time.sleep(0.05)
             return False
         finally:
             if not confirmed:
                 self.verified_generation=None
+                self.verified_web_review=None
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
@@ -2771,6 +2927,10 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
         marker=_relay_frontend_marker(observed)
+        web_marker=_web_frontend_marker(observed)
+        if record is None and web_marker is not None:
+            raise McpTlsError('web generation lacks durable journal; quarantine retained',
+                              failure_class='PROXY_RELOAD_FAILED')
         if record is None and marker is None:
             return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
         if record is not None:
@@ -2786,6 +2946,13 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             if not reviews or _relay_frontend_review_digest(reviews)!=marker:
                 raise McpTlsError('private relay mapping lacks exact durable review; quarantine retained',
                                   failure_class='PROXY_RELOAD_FAILED')
+        observed_web=None
+        retired_web=[]
+        if record is not None and record['schema_version']==2:
+            observed_web=(record['previous_web_review'] if observed==record['previous']
+                          else record['current_web_review'])
+            retired_web=_retired_web_reviews(record['previous_web_review'],
+                record['current_web_review'],*record['retired_web_reviews'])
         # Preserve exact empty prior bytes when available. Otherwise use the
         # current canonical renderer with no private control routes.
         if record is not None and not record['previous_reviews']:
@@ -2799,24 +2966,27 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             target=rendered.encode('utf-8')
             _validate_frontend_candidate(path,rendered)
             state='REMOVED_PRIVATE_ROUTES'
-        if _relay_frontend_marker(target) is not None or path.read_bytes()!=observed:
+        if (_relay_frontend_marker(target) is not None or _web_frontend_marker(target) is not None
+                or path.read_bytes()!=observed):
             raise McpTlsError('private relay recovery candidate conflict; quarantine retained',
                               failure_class='PROXY_CONFIG_INVALID')
         digest=hashlib.sha256(target).hexdigest()
         # Keep a recoverable exact two-generation journal even if recovery
         # itself is interrupted. The retained lease ledger separately owns
         # all retired names and ports; never release them from this function.
-        _store_private_relay_frontend_journal(base,{
-            'schema_version':1,'previous':base64.b64encode(observed).decode('ascii'),
+        journal={'schema_version':1,'previous':base64.b64encode(observed).decode('ascii'),
             'candidate':base64.b64encode(target).decode('ascii'),
             'previous_sha256':hashlib.sha256(observed).hexdigest(),
-            'candidate_sha256':digest,'previous_reviews':reviews,'current_reviews':[]})
+            'candidate_sha256':digest,'previous_reviews':reviews,'current_reviews':[]}
+        if retired_web:
+            journal.update(schema_version=2,previous_web_review=observed_web,
+                           current_web_review=None,retired_web_reviews=retired_web)
+        _store_private_relay_frontend_journal(base,journal)
         if observed!=target:
             _write_private_relay_frontend_file(path,target)
         reload_exact()
-        if path.read_bytes()!=target or verify_exact({
-            'config_sha256':digest,'review_digest':_relay_frontend_review_digest([]),
-            'reviews':[]}) is not True:
+        if path.read_bytes()!=target or verify_exact(
+                _expected_relay_generation(target,[],retired_web=retired_web)) is not True:
             raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
         _clear_private_relay_frontend_journal(base)
@@ -2824,7 +2994,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
 
 
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
-                                      review_current,reload_exact,verify_exact):
+                                      review_current,reload_exact,verify_exact,
+                                      reviewed_web_ingress=None,web_review_current=None):
     """Apply an isolated, reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -2850,41 +3021,71 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     current=deepcopy(list(current_reviews))
     previous_digest=_relay_frontend_review_digest(previous)
     current_digest=_relay_frontend_review_digest(current)
-    def confirm(raw,reviews,digest):
-        return verify_exact({'config_sha256':hashlib.sha256(raw).hexdigest(),
-            'review_digest':digest,'reviews':deepcopy(reviews)}) is True
+    web_input=deepcopy(reviewed_web_ingress)
+    web=_web_frontend_review(web_input,current) if web_input is not None else None
+    web_digest=_web_frontend_review_digest(web)
+    if web is not None and not callable(web_review_current):
+        raise McpTlsError('shared web generation requires current review authority',
+                          failure_class='PROXY_CONFIG_INVALID')
+    generation=getattr(verify_exact,'__self__',None)
+    if web is not None and isinstance(generation,NativeRelayFrontendGeneration):
+        # Until the concrete native web proof is implemented, fail before
+        # writing a candidate or signaling the supervised master.
+        raise McpTlsError('native web route proof not yet available',
+                          failure_class='PROXY_CONFIG_INVALID')
+    def current_matches():
+        if _relay_frontend_review_digest(review_current())!=current_digest:
+            return False
+        if web is None:
+            return True
+        latest=web_review_current()
+        return (latest==web_input and _web_frontend_review_digest(
+            _web_frontend_review(latest,current))==web_digest)
+    def confirm(raw,reviews,web_review=None,retired_web=()):
+        return verify_exact(_expected_relay_generation(raw,deepcopy(reviews),
+            deepcopy(web_review),deepcopy(retired_web))) is True
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         if _read_private_relay_frontend_journal(base) is not None:
             raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
-                or _relay_frontend_marker(old)!=(previous_digest if previous else None)):
+                or _relay_frontend_marker(old)!=(previous_digest if previous else None)
+                or _web_frontend_marker(old) is not None):
             raise McpTlsError('private relay prior frontend changed',failure_class='PROXY_CONFIG_INVALID')
-        if not confirm(old,previous,previous_digest):
+        if not confirm(old,previous):
             raise McpTlsError('private relay prior running frontend unconfirmed',
                               failure_class='PROXY_CONFIG_INVALID')
-        if _relay_frontend_review_digest(review_current())!=current_digest:
+        if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
-        rendered,port=_render_current_frontend_config(base,relay_control_reviews=current)
+        if web is None:
+            rendered,port=_render_current_frontend_config(base,relay_control_reviews=current)
+        else:
+            rendered,port=_render_current_frontend_config(base,relay_control_reviews=current,
+                                                           reviewed_web_ingress=web_input)
         candidate=rendered.encode('utf-8')
         if current:
             candidate=_PRIVATE_RELAY_FRONTEND_MARKER+current_digest.encode('ascii')+b'\n'+candidate
+        if web_digest is not None:
+            candidate=_PRIVATE_WEB_FRONTEND_MARKER+web_digest.encode('ascii')+b'\n'+candidate
         _validate_frontend_candidate(path,candidate.decode('utf-8'))
-        if path.read_bytes()!=old or _relay_frontend_review_digest(review_current())!=current_digest:
+        if path.read_bytes()!=old or not current_matches():
             raise McpTlsError('private relay frontend changed before replacement',
                               failure_class='PROXY_CONFIG_INVALID')
         import base64
-        _store_private_relay_frontend_journal(base,{
-            'schema_version':1,'previous':base64.b64encode(old).decode('ascii'),
+        journal={'schema_version':1,'previous':base64.b64encode(old).decode('ascii'),
             'candidate':base64.b64encode(candidate).decode('ascii'),
             'previous_sha256':hashlib.sha256(old).hexdigest(),
             'candidate_sha256':hashlib.sha256(candidate).hexdigest(),
-            'previous_reviews':previous,'current_reviews':current})
+            'previous_reviews':previous,'current_reviews':current}
+        if web is not None:
+            journal.update(schema_version=2,previous_web_review=None,
+                           current_web_review=web,retired_web_reviews=[])
+        _store_private_relay_frontend_journal(base,journal)
         try:
             _write_private_relay_frontend_file(path,candidate)
             reload_exact()
-            if (path.read_bytes()!=candidate or not confirm(candidate,current,current_digest)
-                    or _relay_frontend_review_digest(review_current())!=current_digest):
+            if (path.read_bytes()!=candidate or not confirm(candidate,current,web)
+                    or not current_matches()):
                 raise McpTlsError('private relay running frontend unconfirmed',
                                   failure_class='PROXY_RELOAD_FAILED')
         except Exception:
@@ -2896,7 +3097,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 if observed!=old:
                     _write_private_relay_frontend_file(path,old)
                 reload_exact()
-                if path.read_bytes()!=old or not confirm(old,previous,previous_digest):
+                if path.read_bytes()!=old or not confirm(old,previous,retired_web=_retired_web_reviews(web)):
                     raise ValueError('prior running frontend unconfirmed')
                 _clear_private_relay_frontend_journal(base)
             except Exception:
@@ -2904,9 +3105,16 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                   failure_class='PROXY_RELOAD_FAILED') from None
             raise McpTlsError('private relay frontend transition failed; previous generation restored',
                               failure_class='PROXY_RELOAD_FAILED') from None
-        _clear_private_relay_frontend_journal(base)
-        return {'config_sha256':hashlib.sha256(candidate).hexdigest(),
+        result={'config_sha256':hashlib.sha256(candidate).hexdigest(),
                 'review_digest':current_digest,'port':port,'activation':'NOT_ACTIVE'}
+        if web is None:
+            _clear_private_relay_frontend_journal(base)
+        else:
+            # Keep exact web recovery evidence throughout its lifetime.
+            # Ordinary transitions cannot erase it; quarantine and negative
+            # route proof are required before a new generation.
+            result.update(web_review_digest=web_digest,web_review=web)
+        return result
 
 
 def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
@@ -2915,7 +3123,8 @@ def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool
         return
     if (_private_relay_frontend_journal_path(_root(root)).exists()
             or _private_relay_frontend_journal_path(_root(root)).is_symlink()
-            or b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in Path(snapshot['path']).read_bytes()):
+            or any(marker in Path(snapshot['path']).read_bytes()
+                   for marker in (_PRIVATE_RELAY_FRONTEND_MARKER,_PRIVATE_WEB_FRONTEND_MARKER))):
         raise McpTlsError('private relay frontend transition owns this mapping',
                           failure_class='PROXY_CONFIG_INVALID')
     _write_public_file(snapshot['path'], snapshot['previous'], 0o600)

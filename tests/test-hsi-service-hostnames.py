@@ -1175,6 +1175,61 @@ class HsiServiceHostnames(unittest.TestCase):
             tls.transition_private_relay_frontend(root,**removal)
             self.assertNotIn(b"DRLINK_PRIVATE_RELAY_CONTROL_SHA256=",path.read_bytes())
 
+    def test_shared_web_generation_journal_retains_retired_route_identity(self):
+        import hashlib
+        from copy import deepcopy
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        original=b"prior frontend"
+        path.write_bytes(original)
+        owner="a"*32
+        route=dict(id="pub",owner_id=owner,hostname="portal.example.com",
+            proxy_name="proxy",generation=1,selector_digest="b"*64,
+            state="REVIEWED_INTENT",blockers=[],application="http",public_scheme="http",
+            tls_mode=None)
+        plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+            server_epoch="epoch",routes=[route])
+        plan["digest"]=frp_frontend._web_ingress_digest(plan)
+        bindings={"pub":dict(owner_id=owner,generation=1,proxy_name="proxy",
+            selector_digest="b"*64,address="127.0.0.1",port=18001)}
+        web=dict(plan=plan,relay_bindings=bindings,certificate_files={},origin_trust_files={},
+            http_port=18480,ipv6=False)
+        review={"lease_id":"c"*32,"owner_id":owner,"server_epoch":"epoch"}
+        expected=hashlib.sha256(original).hexdigest()
+        verifier=mock.Mock(return_value=True)
+        kwargs=dict(expected_sha256=expected,previous_reviews=[],current_reviews=[review],
+            review_current=lambda:[review],reload_exact=mock.Mock(),verify_exact=verifier,
+            reviewed_web_ingress=web,web_review_current=lambda:deepcopy(web))
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+             mock.patch.object(tls,"_validate_frontend_candidate"):
+            result=tls.transition_private_relay_frontend(root,**kwargs)
+            journal=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(journal["schema_version"],2)
+            self.assertEqual(journal["current_web_review"],result["web_review"])
+            self.assertEqual(tls._web_frontend_marker(path.read_bytes()),result["web_review_digest"])
+            self.assertEqual(verifier.call_args.args[0]["web_review"],result["web_review"])
+            self.assertNotIn("certificate_files",json.dumps(journal["current_web_review"]))
+            with self.assertRaisesRegex(tls.McpTlsError,"recovery required"):
+                tls.transition_private_relay_frontend(root,**kwargs)
+            with self.assertRaisesRegex(tls.McpTlsError,"recovery required"):
+                tls.refresh_frontend_config(root)
+            # Recovery must not forget public route absence after its first
+            # attempt writes the clean configuration but proof fails.
+            negative=mock.Mock(return_value=False)
+            with self.assertRaisesRegex(tls.McpTlsError,"generation unconfirmed"):
+                tls.recover_private_relay_frontend(root,quarantine=lambda:True,
+                    reload_exact=mock.Mock(),verify_exact=negative)
+            self.assertEqual(path.read_bytes(),original)
+            self.assertEqual(negative.call_args.args[0]["retired_web_reviews"],[result["web_review"]])
+            retained=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(retained["retired_web_reviews"],[result["web_review"]])
+            proof=mock.Mock(return_value=True)
+            tls.recover_private_relay_frontend(root,quarantine=lambda:True,
+                reload_exact=mock.Mock(),verify_exact=proof)
+            self.assertEqual(proof.call_args.args[0]["retired_web_reviews"],[result["web_review"]])
+            self.assertIsNone(tls._read_private_relay_frontend_journal(root))
+
     def test_private_relay_frontend_crash_journal_retains_uncertain_state(self):
         import hashlib
         root=Path(self.tmp).resolve()

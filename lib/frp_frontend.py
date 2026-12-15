@@ -2044,6 +2044,13 @@ class NativeWebIngressFrontendPeer:
 
     def current(self):
         info=self.directory.lstat()
+        review=self.generation.verified_web_review
+        if not isinstance(review,dict) or review['plan_digest']!=self.plan_digest:
+            return False
+        routes={r['publication_id']:(r['owner_id'],r['proxy_name'],r['generation'],
+                    r['selector_digest'],r['relay_port'],review['server_epoch']) for r in review['routes']}
+        if routes!=self.routes:
+            return False
         return (self.directory.resolve(strict=True)==self.directory
                 and (info.st_dev,info.st_ino)==self.identity
                 and info.st_uid==self.uid and stat.S_IMODE(info.st_mode)==0o700

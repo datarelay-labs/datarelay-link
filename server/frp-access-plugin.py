@@ -1460,6 +1460,7 @@ class SharedRelayFrontendOwner:
         with supervisor._lock:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
+                    or tls._web_frontend_marker(raw) is not None
                     or tls._read_private_relay_frontend_journal(generation.base) is not None
                     or supervisor.shared_control_reviews()):
                 raise ValueError("shared relay requires recovered empty frontend")
