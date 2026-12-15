@@ -1136,7 +1136,7 @@ def _validate_shared_relay_reservation_endpoint(lease):
     return endpoint
 
 
-def request_private_web_relay_review(*,root,managed=False):
+def request_private_web_relay_review(*,root,managed=False,fenced=False):
     """Read the exact signed owner readiness; never reserve or activate."""
     import re
     base=resolve_mgmt_base_url(root)
@@ -1148,15 +1148,17 @@ def request_private_web_relay_review(*,root,managed=False):
     owner=_agent_identity(root).get("machine_id")
     if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
         raise MgmtSyncError("Private relay owner identity unavailable.")
-    if type(managed) is not bool:
+    if type(managed) is not bool or type(fenced) is not bool or fenced and not managed:
         raise MgmtSyncError("Invalid private relay review protocol.")
-    version=2 if managed else 1
+    version=3 if fenced else 2 if managed else 1
     reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/review",
                         {"protocol_version":version},root=root)
     fields={"protocol_version","owner_id","server_epoch",
             "plan_digest","state","activation","route_count","retained_lease"}
     if managed:
         fields.add("managed_lifecycle")
+    if fenced:
+        fields.add("managed_next_sequence")
     if (not isinstance(reply,dict) or set(reply)!=fields or
             type(reply["protocol_version"]) is not int or reply["protocol_version"]!=version or
             managed and (type(reply["managed_lifecycle"]) is not bool or
@@ -1168,6 +1170,10 @@ def request_private_web_relay_review(*,root,managed=False):
             not 0<=reply["route_count"]<=256 or
             (reply["state"]=="REVIEWED_INTENT" and reply["route_count"]==0)):
         raise MgmtSyncError("Private relay review receipt differs from owner scope.")
+    if fenced and (reply["managed_lifecycle"] and (
+            type(reply["managed_next_sequence"]) is not int or not 1<=reply["managed_next_sequence"]<=2**63-2)
+            or not reply["managed_lifecycle"] and reply["managed_next_sequence"] is not None):
+        raise MgmtSyncError("Managed relay attempt sequence invalid.")
     retained=reply["retained_lease"]
     if reply["state"]=="RETIRE_REQUIRED":
         if (not isinstance(retained,dict) or set(retained)!={"lease_id","owner_id","server_epoch","scope_digest","expires_at"}
@@ -1182,7 +1188,7 @@ def request_private_web_relay_review(*,root,managed=False):
     return reply
 
 
-def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
+def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None):
     """Reserve an already reviewed plan once through signed management.
 
     The caller supplies the reviewed epoch/digest. No automatic re-review,
@@ -1201,16 +1207,32 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
     owner=_agent_identity(root).get("machine_id")
     if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
         raise MgmtSyncError("Private relay owner identity unavailable.")
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",
-        {"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest},root=root)
-    if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!={
-            "lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
+    body={"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest}
+    fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
+    if managed_attempt is not None:
+        from frp_frontend import _managed_relay_identity
+        body.update(protocol_version=2,managed_attempt=_managed_relay_identity(managed_attempt))
+        fields.add("managed_attempt")
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",body,root=root)
+    if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!=fields
+            or managed_attempt is not None and response.get("managed_attempt")!=managed_attempt
             or response["state"]!="NOT_ACTIVE" or response["owner_id"]!=owner
             or response["server_epoch"]!=server_epoch
             or not isinstance(response["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",response["lease_id"])
             or not isinstance(response["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",response["scope_digest"])
             or type(response["expires_at"]) is not int or not int(time.time())<response["expires_at"]<=int(time.time())+3600):
         raise MgmtAmbiguousWriteError("Private relay reservation response invalid; reconcile lease.")
+    if managed_attempt is not None:
+        try:
+            _managed_relay_identity(response["managed_attempt"])
+        except (ValueError,TypeError,KeyError):
+            raise MgmtAmbiguousWriteError("Managed relay reservation attempt invalid.") from None
+        if "control_endpoint" not in response:
+            raise MgmtAmbiguousWriteError("Managed relay requires signed shared control endpoint.")
+        # Preserve the legacy exact lease/material contract after binding
+        # the signed reservation reply to this operation.
+        response=dict(response)
+        del response["managed_attempt"]
     if "control_endpoint" in response:
         try:
             _validate_shared_relay_reservation_endpoint(response)
@@ -1275,6 +1297,39 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
     except Exception:
         raise MgmtAmbiguousWriteError("Private relay material could not be validated; retire the lease.") from None
 
+
+
+def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_attempt,expected_owner):
+    """Signed exact attempt fence; never sends a replacement reservation."""
+    import re
+    from frp_frontend import _managed_relay_identity
+    attempt=_managed_relay_identity(managed_attempt)
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment):
+        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
+    owner=_agent_identity(root).get("machine_id")
+    if (not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
+            or owner!=expected_owner
+            or not isinstance(server_epoch,str) or not server_epoch
+            or not isinstance(plan_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",plan_digest)):
+        raise MgmtSyncError("Managed relay cancellation scope invalid.")
+    body={"protocol_version":2,"server_epoch":server_epoch,"plan_digest":plan_digest,
+          "managed_attempt":attempt}
+    reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/revoke",body,root=root)
+    expected={**body,"owner_id":owner,"state":"CANCELLED","activation":"NOT_ACTIVE"}
+    if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"lease_id","lease_retained"}
+            or any(reply[k]!=v for k,v in expected.items())
+            or type(reply["protocol_version"]) is not int
+            or type(reply["lease_retained"]) is not bool
+            or reply["lease_id"] is not None and (not isinstance(reply["lease_id"],str)
+                or not re.fullmatch(r"[0-9a-f]{32}",reply["lease_id"]))
+            or reply["lease_retained"] and reply["lease_id"] is None):
+        raise MgmtAmbiguousWriteError("Managed relay cancellation receipt invalid.")
+    _managed_relay_identity(reply["managed_attempt"])
+    return reply
 
 
 def request_private_web_relay_lease_action(*,root,lease,action):

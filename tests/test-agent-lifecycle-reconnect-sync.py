@@ -244,7 +244,8 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             return agent
         relay=lifecycle.ManagedPrivateRelayLifecycle(self.root,create,retry_seconds=0)
         reviews=[{'state':'REVIEWED_INTENT','managed_lifecycle':True,'retained_lease':None,
-                  'server_epoch':'epoch','plan_digest':digest*64} for digest in ('a','b')]
+                  'server_epoch':'epoch','plan_digest':digest*64,'managed_next_sequence':seq}
+                 for seq,digest in enumerate(('a','b'),1)]
         leases=[{'lease_id':'a'*32},{'lease_id':'b'*32}]
         with mock.patch.object(mgmt,'request_private_web_relay_review',
                 side_effect=[reviews[0],reviews[0],reviews[1],reviews[1]]) as review, \
@@ -288,7 +289,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                 relay=lifecycle.ManagedPrivateRelayLifecycle(tmp,create,retry_seconds=0)
                 relay.resume()
                 review={'state':'REVIEWED_INTENT','managed_lifecycle':True,'retained_lease':None,
-                        'server_epoch':'epoch','plan_digest':'a'*64}
+                        'server_epoch':'epoch','plan_digest':'a'*64,'managed_next_sequence':1}
                 with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
                         mock.patch.object(mgmt,'request_private_web_relay_reservation',
                             side_effect=OSError('lost reserve') if failure=='reserve' else None,
@@ -305,7 +306,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                     create.assert_called_once()
                     self.assertTrue(agent.stop.called)
 
-    def _stopped_managed_fixture(self, *, known=True, stopped=True):
+    def _stopped_managed_fixture(self, *, known=True, stopped=True, fenced=False):
         root=Path(self.root)
         base=root/'private'
         base.mkdir(mode=0o700)
@@ -316,8 +317,11 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         prior={'protocol_version':2,'managed_lifecycle':True,'owner_id':lease['owner_id'],
                'state':'REVIEWED_INTENT','retained_lease':None,
                'server_epoch':'epoch','plan_digest':'e'*64}
-        lifecycle._store_relay_receipt(attempt,{'state':'ATTEMPT','server_epoch':'epoch',
-            'plan_digest':'e'*64},marker='managed-attempt.json')
+        intent={'state':'ATTEMPT','server_epoch':'epoch','plan_digest':'e'*64}
+        if fenced:
+            intent['managed_attempt']={'attempt_id':'a'*32,'sequence':1}
+            prior.update(protocol_version=3,managed_next_sequence=1)
+        lifecycle._store_relay_receipt(attempt,intent,marker='managed-attempt.json')
         lifecycle._store_relay_receipt(attempt,prior,initial=True)
         if known:
             lifecycle._store_relay_receipt(attempt,lease)
@@ -356,6 +360,65 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertFalse(lifecycle._managed_relay_history_clear(base))
             review.assert_not_called()
             revoke.assert_not_called()
+            reserve.assert_not_called()
+
+    def test_managed_fence_client_validates_signed_operation_binding(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        owner='a'*32
+        attempt={'attempt_id':'b'*32,'sequence':1}
+        epoch='epoch'
+        digest='c'*64
+        receipt={'protocol_version':2,'server_epoch':epoch,'plan_digest':digest,
+                 'managed_attempt':attempt,'owner_id':owner,'state':'CANCELLED',
+                 'activation':'NOT_ACTIVE','lease_id':None,'lease_retained':False}
+        review={'protocol_version':3,'owner_id':owner,'server_epoch':epoch,'plan_digest':digest,
+                'state':'REVIEWED_INTENT','activation':'NOT_ACTIVE','route_count':1,
+                'retained_lease':None,'managed_lifecycle':True,'managed_next_sequence':1}
+        lease={'lease_id':'d'*32,'owner_id':owner,'server_epoch':epoch,'scope_digest':'e'*64,
+               'state':'NOT_ACTIVE','expires_at':int(time.time())+120,
+               'control_endpoint':{'control_host':'control.example.com','control_port':443,
+                   'control_tls_name':'drlink-relay-'+'d'*32+'.control.example.com','review_digest':'f'*64}}
+        options=dict(root=self.root,server_epoch=epoch,plan_digest=digest,managed_attempt=attempt)
+        with mock.patch.object(mgmt,'resolve_mgmt_base_url',return_value='https://control.example.com'), \
+                mock.patch.object(mgmt,'_agent_identity',return_value={'machine_id':owner}), \
+                mock.patch.object(mgmt,'_request_json',return_value=review) as request:
+            self.assertEqual(mgmt.request_private_web_relay_review(root=self.root,managed=True,fenced=True),review)
+            self.assertEqual(request.call_args.args[2],{'protocol_version':3})
+            request.return_value=dict(review,managed_next_sequence=True)
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt.request_private_web_relay_review(root=self.root,managed=True,fenced=True)
+            request.return_value=dict(lease,managed_attempt=attempt)
+            self.assertEqual(mgmt.request_private_web_relay_reservation(**options),lease)
+            self.assertEqual(request.call_args.args[2]['managed_attempt'],attempt)
+            request.return_value=dict(lease,managed_attempt=dict(attempt,sequence=True))
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                mgmt.request_private_web_relay_reservation(**options)
+            request.return_value=receipt
+            self.assertEqual(mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner),receipt)
+            count=request.call_count
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt.cancel_managed_web_relay_attempt(**options,expected_owner='9'*32)
+            self.assertEqual(request.call_count,count)
+            request.return_value=dict(receipt,managed_attempt=dict(attempt,sequence=2))
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner)
+
+    def test_managed_recovery_fences_lost_reservation_without_replay(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture(known=False,fenced=True)
+        cancelled={'owner_id':prior['owner_id'],'lease_id':lease['lease_id'],'lease_retained':True}
+        with mock.patch.object(mgmt,'cancel_managed_web_relay_attempt',
+                side_effect=[cancelled,dict(cancelled,lease_retained=False)]) as cancel, \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                             'WAITING_SERVER_RETIREMENT')
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],'CLEAR')
+            self.assertTrue(lifecycle._managed_relay_history_clear(base))
+            self.assertEqual(cancel.call_count,2)
+            cancel.assert_called_with(root=self.root,server_epoch='epoch',plan_digest='e'*64,
+                managed_attempt={'attempt_id':'a'*32,'sequence':1},expected_owner=prior['owner_id'])
             reserve.assert_not_called()
 
     def test_managed_recovery_rejects_changed_authority_or_foreign_lease(self):

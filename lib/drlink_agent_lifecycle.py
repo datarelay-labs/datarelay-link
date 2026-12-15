@@ -241,10 +241,14 @@ def _store_relay_receipt(base,value,*,initial=False,marker=None):
         raise ValueError('private Relay attempt durability unavailable')
 
 
-def _review_relay_start(agent,epoch,digest,*,managed=False):
+def _review_relay_start(agent,epoch,digest,*,managed=False,managed_attempt=None):
     import drlink_mgmt_sync as mgmt
-    receipt=mgmt.request_private_web_relay_review(root=str(agent.root),**({'managed':True} if managed else {}))
-    if (managed and receipt.get('managed_lifecycle') is not True
+    options={'managed':True} if managed else {}
+    if managed_attempt is not None:
+        options['fenced']=True
+    receipt=mgmt.request_private_web_relay_review(root=str(agent.root),**options)
+    if (managed_attempt is not None and receipt.get('managed_next_sequence')!=managed_attempt['sequence']
+            or managed and receipt.get('managed_lifecycle') is not True
             or receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
             or receipt['plan_digest']!=digest or load_lifecycle_intent(str(agent.root))!='running'):
         raise ValueError('explicit private Relay plan is not current')
@@ -259,7 +263,7 @@ class SharedPrivateRelaySession:
     barriers. The separate owner lock excludes another local Relay owner,
     not ordinary synchronization or maintenance.
     """
-    def __init__(self,agent,*,epoch,digest,managed=False):
+    def __init__(self,agent,*,epoch,digest,managed=False,managed_attempt=None):
         self.agent=agent
         self.state=_relay_state_path(agent)
         self.epoch=epoch
@@ -269,6 +273,7 @@ class SharedPrivateRelaySession:
         self.attempted=False
         self.release_owner=None
         self.managed=managed
+        self.managed_attempt=managed_attempt
         self.reserve_started=False
         self.local_stopped=False
         self.revocation_confirmed=False
@@ -321,13 +326,14 @@ class SharedPrivateRelaySession:
                     return
                 if not self.attempted:
                     self.attempted=True
-                    _review_relay_start(self.agent,self.epoch,self.digest,managed=self.managed)
+                    _review_relay_start(self.agent,self.epoch,self.digest,managed=self.managed,managed_attempt=self.managed_attempt)
                     if stopping():
                         self.retire()
                         return
                     self.reserve_started=True
                     self.lease=mgmt.request_private_web_relay_reservation(
-                        root=str(self.agent.root),server_epoch=self.epoch,plan_digest=self.digest)
+                        root=str(self.agent.root),server_epoch=self.epoch,plan_digest=self.digest,
+                        **({'managed_attempt':self.managed_attempt} if self.managed_attempt is not None else {}))
                     _store_relay_receipt(self.agent.workspace,self.lease)
                     if stopping() or load_lifecycle_intent(str(self.agent.root))!='running':
                         self.retire()
@@ -418,19 +424,22 @@ class ManagedPrivateRelayLifecycle:
                 return
             self.next_review=time.monotonic()+self.retry_seconds
             try:
-                review=mgmt.request_private_web_relay_review(root=self.root,managed=True)
+                review=mgmt.request_private_web_relay_review(root=self.root,managed=True,fenced=True)
             except Exception:
                 return  # read-only review; no attempted mutation
             if (review.get('managed_lifecycle') is not True
                     or review.get('state')!='REVIEWED_INTENT'
                     or review.get('retained_lease') is not None):
                 return
+            from frp_frontend import _managed_relay_identity
             agent=self.agent_factory()
+            attempt=_managed_relay_identity({'attempt_id':agent.workspace.name.removeprefix('attempt-'),
+                'sequence':review.get('managed_next_sequence')})
             _store_relay_receipt(agent.workspace,
                 {'state':'ATTEMPT','server_epoch':review['server_epoch'],
-                 'plan_digest':review['plan_digest']},marker='managed-attempt.json')
+                 'plan_digest':review['plan_digest'],'managed_attempt':attempt},marker='managed-attempt.json')
             self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
-                                                   digest=review['plan_digest'],managed=True)
+                digest=review['plan_digest'],managed=True,managed_attempt=attempt)
         try:
             self.session.tick(stopping=stopping)
         except Exception:
@@ -485,11 +494,15 @@ def _managed_relay_attempts(base):
         if not os.path.lexists(marker):
             continue
         intent=_managed_receipt(marker)
-        if (set(intent)!={'state','server_epoch','plan_digest'} or intent['state']!='ATTEMPT'
+        if (set(intent)-{'managed_attempt'}!={'state','server_epoch','plan_digest'} or intent['state']!='ATTEMPT'
                 or not isinstance(intent['server_epoch'],str) or not intent['server_epoch']
                 or not isinstance(intent['plan_digest'],str)
                 or not re.fullmatch(r'[0-9a-f]{64}',intent['plan_digest'])):
             raise ValueError('managed Relay attempt identity invalid')
+        if 'managed_attempt' in intent:
+            from frp_frontend import _managed_relay_identity
+            if _managed_relay_identity(intent['managed_attempt'])['attempt_id']!=attempt.name.removeprefix('attempt-'):
+                raise ValueError('managed Relay attempt directory mismatch')
         retired=attempt/'relay-retired.json'
         if os.path.lexists(retired):
             receipt=_managed_receipt(retired)
@@ -548,7 +561,10 @@ def reconcile_stopped_managed_relay(root,base):
             raise ValueError('unexpected reservation receipt')
         if stopped['reserve_started']:
             prior=_managed_receipt(attempt/'relay-attempt.json')
-            if (prior.get('protocol_version')!=2 or prior.get('managed_lifecycle') is not True
+            fenced=intent.get('managed_attempt')
+            if (prior.get('protocol_version')!=(3 if fenced else 2)
+                    or fenced is not None and prior.get('managed_next_sequence')!=fenced['sequence']
+                    or prior.get('managed_lifecycle') is not True
                     or prior.get('state')!='REVIEWED_INTENT' or prior.get('retained_lease') is not None
                     or prior.get('server_epoch')!=intent['server_epoch']
                     or prior.get('plan_digest')!=intent['plan_digest']):
@@ -561,9 +577,23 @@ def reconcile_stopped_managed_relay(root,base):
                         or lease.get('server_epoch')!=intent['server_epoch']):
                     raise ValueError('managed Relay retained receipt mismatch')
                 lease={k:lease[k] for k in fields}
+            elif fenced is not None:
+                # The v3 review / v2 reservation sequence is durable on the
+                # server. Cancellation consumes it before or after reserve.
+                if os.path.lexists(attempt/'relay-receipt.json'):
+                    raise ValueError('ambiguous local Relay receipt')
+                cancelled=mgmt.cancel_managed_web_relay_attempt(root=root,
+                    server_epoch=intent['server_epoch'],plan_digest=intent['plan_digest'],
+                    managed_attempt=fenced,expected_owner=prior['owner_id'])
+                if cancelled['owner_id']!=prior['owner_id']:
+                    raise ValueError('managed Relay recovery owner changed')
+                if cancelled['lease_retained']:
+                    return {'state':'WAITING_SERVER_RETIREMENT','remaining':1}
+                _store_relay_receipt(attempt,{'state':'RETIRED','lease_id':cancelled['lease_id']},
+                                     marker='relay-retired.json')
+                return {'state':'CLEAR','remaining':0}
             else:
-                # No exact reservation acknowledgement: even a subsequent
-                # empty snapshot cannot prove an older request won't arrive.
+                # Historical v1 reservation cannot be fenced by an empty snapshot.
                 return {'state':'AMBIGUOUS_RESERVATION','remaining':1}
             if (not isinstance(lease['owner_id'],str)
                     or not re.fullmatch(r'[0-9a-f]{32}',lease['owner_id'])

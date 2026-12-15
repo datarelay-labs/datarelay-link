@@ -1289,7 +1289,60 @@ def _web_relay_port_unoccupied(port):
             sock.close()
 
 
-def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shared_control=False):
+_MANAGED_RELAY_ATTEMPT_PREFIX='web_relay_attempt:'
+_MANAGED_RELAY_MAX_SEQUENCE=2**63-2
+
+
+def _managed_relay_identity(value):
+    if (not isinstance(value,dict) or set(value)!={'attempt_id','sequence'}
+            or not isinstance(value['attempt_id'],str)
+            or not re.fullmatch(r'[0-9a-f]{32}',value['attempt_id'])
+            or type(value['sequence']) is not int
+            or not 1<=value['sequence']<=_MANAGED_RELAY_MAX_SEQUENCE):
+        raise ValueError('invalid managed relay attempt identity')
+    return value
+
+
+def _managed_relay_head(plane,owner,epoch):
+    row=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",
+                           (_MANAGED_RELAY_ATTEMPT_PREFIX+owner,)).fetchone()
+    if row is None:
+        return None
+    record=json.loads(row[0],object_pairs_hook=_unique_json)
+    if (not isinstance(record,dict) or set(record)!={'server_epoch','owner_binding',
+            'attempt','plan_digest','lease_id','state'}
+            or not isinstance(record['server_epoch'],str) or not record['server_epoch']
+            or not isinstance(record['owner_binding'],str) or not re.fullmatch(r'[0-9a-f]{64}',record['owner_binding'])
+            or not isinstance(record['plan_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',record['plan_digest'])
+            or record['state'] not in ('RESERVED','CANCELLED')
+            or record['lease_id'] is not None and (not isinstance(record['lease_id'],str)
+                or not re.fullmatch(r'[0-9a-f]{32}',record['lease_id']))
+            or record['state']=='RESERVED' and record['lease_id'] is None):
+        raise ValueError('invalid durable managed relay head')
+    _managed_relay_identity(record['attempt'])
+    return record if record['server_epoch']==epoch else None
+
+
+def _managed_relay_store_head(plane,owner,record):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_MANAGED_RELAY_ATTEMPT_PREFIX+owner,json.dumps(record,sort_keys=True,separators=(',',':'))))
+
+
+def _managed_relay_next(head):
+    seq=1 if head is None else head['attempt']['sequence']+1
+    if seq>_MANAGED_RELAY_MAX_SEQUENCE:
+        raise ValueError('managed relay attempt sequence exhausted')
+    return seq
+
+
+def _managed_relay_selected(plane,cfg):
+    return (Path(plane.root or '/').resolve()==Path('/')
+            and relay_installed_http_port(cfg)==80 and installed_relay_selection()==80)
+
+
+def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shared_control=False,
+                              managed_attempt=None):
     """Internal writer after existing management nonce consumption.
 
     private_ports is an explicit Server-owned pool, never supplied by Agent.
@@ -1324,6 +1377,13 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
             from frp_server_config import load_config
             cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
             configured=web_relay_port_pool(cfg)
+            if managed_attempt is not None:
+                _managed_relay_identity(managed_attempt)
+                if not shared_control or not _managed_relay_selected(plane,cfg):
+                    raise ValueError('managed relay lifecycle unavailable')
+                head=_managed_relay_head(plane,auth.machine_id,plan['server_epoch'])
+                if managed_attempt['sequence']!=_managed_relay_next(head):
+                    raise ValueError('managed relay attempt already consumed or stale')
             # Fixture callers may supply an isolated explicit pool. An
             # installed root must have an exact configured pool.
             if configured or Path(plane.root or '/').resolve()==Path('/'):
@@ -1350,6 +1410,11 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
             lease={'schema_version':1,'lease_id':secrets.token_hex(16),'phase':'RESERVED',
                 'scope':scope,'created_at':now,'expires_at':now+lease_seconds}
             _web_relay_store_lease(plane,lease)
+            if managed_attempt is not None:
+                _managed_relay_store_head(plane,auth.machine_id,{
+                    'server_epoch':plan['server_epoch'],'owner_binding':_relay_management_identity(auth.client),
+                    'attempt':managed_attempt,'plan_digest':plan['digest'],
+                    'lease_id':lease['lease_id'],'state':'RESERVED'})
             if shared_control:
                 return lease,review_web_relay_control_endpoint(plane,lease,config=cfg)
             return lease
@@ -1371,7 +1436,7 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
         raise ValueError('invalid private relay review')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
     if (not isinstance(request,dict) or set(request)!={'protocol_version'}
-            or type(request['protocol_version']) is not int or request['protocol_version'] not in (1,2)):
+            or type(request['protocol_version']) is not int or request['protocol_version'] not in (1,2,3)):
         raise ValueError('invalid private relay review request')
     version=request['protocol_version']
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_REVIEW,
@@ -1413,15 +1478,14 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
             reply={'protocol_version':version,'owner_id':auth.machine_id,
                 'server_epoch':plan['server_epoch'],'plan_digest':plan['digest'],'state':result,
                 'route_count':len(selected),'activation':'NOT_ACTIVE','retained_lease':retained}
-            if version==2:
-                # New managed lifecycle is selected only for the exact installed
-                # public candidate, never for an isolated/high-port fixture.
-                managed=(Path(plane.root or '/').resolve()==Path('/')
-                         and relay_installed_http_port(cfg)==80
-                         and installed_relay_selection()==80)
+            if version>=2:
+                managed=_managed_relay_selected(plane,cfg)
                 reply['managed_lifecycle']=managed
                 if not managed and result=='REVIEWED_INTENT':
                     reply['state']='NOT_READY'
+                if version==3:
+                    head=_managed_relay_head(plane,auth.machine_id,plan['server_epoch'])
+                    reply['managed_next_sequence']=_managed_relay_next(head) if managed else None
             return mgmt._with_response_mac(reply,auth)
         finally:
             plane.conn.execute('ROLLBACK')
@@ -1441,20 +1505,29 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
     if not isinstance(raw,bytes) or len(raw)>4096:
         raise ValueError('invalid private relay request')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
-    if (not isinstance(request,dict) or type(request.get('protocol_version')) is not int
-            or request!={'protocol_version':1,'server_epoch':plan['server_epoch'],'plan_digest':plan['digest']}):
+    if not isinstance(request,dict) or type(request.get('protocol_version')) is not int:
+        raise ValueError('private relay request does not match reviewed intent')
+    version=request['protocol_version']
+    managed_attempt=None
+    expected={'protocol_version':version,'server_epoch':plan['server_epoch'],'plan_digest':plan['digest']}
+    if version==2:
+        managed_attempt=_managed_relay_identity(request.get('managed_attempt'))
+        expected['managed_attempt']=managed_attempt
+    if version not in (1,2) or request!=expected:
         raise ValueError('private relay request does not match reviewed intent')
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_RESERVE,
                                       method='POST',path=_WEB_RELAY_LEASE_PATH)
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
     result=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,
-        lease_seconds=lease_seconds,shared_control=shared_control)
+        lease_seconds=lease_seconds,shared_control=shared_control,managed_attempt=managed_attempt)
     lease,review=result if shared_control else (result,None)
     # No internal port or enrollment information in the signed receipt.
     reply={'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
         'expires_at':lease['expires_at'],'server_epoch':lease['scope']['server_epoch'],
         'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']}
+    if managed_attempt is not None:
+        reply['managed_attempt']=managed_attempt
     if review is not None:
         reply['control_endpoint']={k:review[k] for k in ('control_host','control_port','control_tls_name')}
         reply['control_endpoint']['review_digest']=review['digest']
@@ -1591,6 +1664,50 @@ def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
 
 
 
+def _cancel_managed_relay_attempt(plane,auth,request):
+    """Consume an exact attempt before or after reserve, atomically with lease retirement.
+
+    One high-water record per owner/epoch. Older delayed reservations are
+    rejected even after their leases have been released. No retry of reserve.
+    """
+    attempt=_managed_relay_identity(request['managed_attempt'])
+    epoch=request['server_epoch']
+    digest=request['plan_digest']
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        def writer():
+            binding=_relay_management_identity(auth.client)
+            if _relay_management_identity(state.get('clients',{}).get(auth.machine_id))!=binding:
+                raise ValueError('relay enrollment changed after authentication')
+            row=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            if row is None or row[0]!=epoch:
+                raise ValueError('managed relay epoch changed')
+            head=_managed_relay_head(plane,auth.machine_id,epoch)
+            records,_=_web_relay_leases_locked(plane)
+            existing=next((r for r in records.values() if r['scope']['owner_id']==auth.machine_id),None)
+            if head is not None and head['attempt']==attempt:
+                if head['plan_digest']!=digest or head['owner_binding']!=binding:
+                    raise ValueError('managed relay cancellation scope changed')
+                if existing is not None and (existing['lease_id']!=head['lease_id']
+                        or existing['scope']['server_epoch']!=epoch
+                        or existing['scope']['plan_digest']!=digest):
+                    raise ValueError('managed relay cancellation lease conflict')
+                record={**head,'state':'CANCELLED'}
+            elif attempt['sequence']==_managed_relay_next(head) and existing is None:
+                record={'server_epoch':epoch,'owner_binding':binding,'attempt':attempt,
+                        'plan_digest':digest,'lease_id':None,'state':'CANCELLED'}
+            else:
+                raise ValueError('managed relay cancellation conflicts with current attempt')
+            if existing is not None and existing['phase']!='RETIRING':
+                _web_relay_store_lease(plane,{**existing,'phase':'RETIRING'})
+            _managed_relay_store_head(plane,auth.machine_id,record)
+            return {'protocol_version':2,'owner_id':auth.machine_id,'server_epoch':epoch,
+                    'plan_digest':digest,'managed_attempt':attempt,'state':'CANCELLED',
+                    'lease_id':record['lease_id'],'lease_retained':existing is not None,
+                    'activation':'NOT_ACTIVE'}
+        return plane.operate('web-relay-attempt-cancel','Fenced managed relay attempt',writer)
+
+
 def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
     """Signed, owner-scoped status or durable revocation.
 
@@ -1607,6 +1724,18 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
     if not isinstance(raw,bytes) or not 0<len(raw)<=4096:
         raise ValueError('invalid relay lease action request')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if isinstance(request,dict) and request.get('protocol_version')==2:
+        if (action!='revoke' or type(request['protocol_version']) is not int
+                or set(request)!={'protocol_version','server_epoch','plan_digest','managed_attempt'}
+                or not isinstance(request['server_epoch'],str) or not request['server_epoch']
+                or not isinstance(request['plan_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['plan_digest'])):
+            raise ValueError('invalid managed relay cancellation request')
+        _managed_relay_identity(request['managed_attempt'])
+        auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_REVOKE,
+                                         method='POST',path='/v1/web-relay/revoke')
+        mgmt._require_managed_host(plane,auth.machine_id)
+        mgmt._commit_auth_nonce(verifier,auth)
+        return mgmt._with_response_mac(_cancel_managed_relay_attempt(plane,auth,request),auth)
     if (not isinstance(request,dict) or set(request)!={
             'protocol_version','lease_id','server_epoch','scope_digest'}
             or type(request['protocol_version']) is not int or request['protocol_version']!=1

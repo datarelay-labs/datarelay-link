@@ -497,6 +497,84 @@ class HsiServiceHostnames(unittest.TestCase):
             frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=bindings,**args)
 
     @unittest.skipUnless(sys.platform=="linux","Linux INET_DIAG contract")
+    def test_managed_attempt_fence_serializes_reserve_and_cancel(self):
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        config={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+                "deployment_mode":"single443","web_relay_port_start":18000,"web_relay_port_end":18009}
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(config))
+        v24.set_service_object(self.plane,"web-origin",type="tcp",port=19080,application="http",oneshot=True)
+        self.plane.reserve_pending_web_publication(OWNER_A,"portal",destination="this-host",
+            service="web-origin",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        registry={"clients":{OWNER_A:dict(identity)}}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value=registry
+        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        epoch=plan["server_epoch"]
+        pool=range(18000,18010)
+        def body(seq,aid,**overrides):
+            return dict({"protocol_version":2,"server_epoch":epoch,"plan_digest":plan["digest"],
+                         "managed_attempt":{"attempt_id":aid*32,"sequence":seq}},**overrides)
+        def cancel(request):
+            result=frp_frontend.authenticated_web_relay_lease_action(self.plane,verifier,{},
+                json.dumps(request).encode(),action="revoke")
+            mac=result.pop("response_hmac")
+            self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(result)))
+            return result
+        def reserve(request):
+            return frp_frontend.reserve_authenticated_web_relay_lease(self.plane,verifier,{},
+                json.dumps(request).encode(),plan=plan,private_ports=pool,shared_control=True)
+        def release(lease):
+            current=frp_frontend._web_relay_leases_locked(self.plane)[0][lease["lease_id"]]
+            frp_frontend.release_retired_web_relay_lease(self.plane,allocator,current,supervisor_absence=lambda _:True)
+        revision=self.plane.current_revision()
+        with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=True), \
+                mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True), \
+                mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                mock.patch.object(sync,"_commit_auth_nonce"):
+            # Cancel before delayed reservation. No port or lease was granted.
+            first=body(1,"a")
+            self.assertFalse(cancel(first)["lease_retained"])
+            with self.assertRaisesRegex(ValueError,"consumed or stale"):
+                reserve(first)
+            self.assertFalse(frp_frontend.web_relay_leased_ports(self.plane))
+            self.assertFalse(cancel(first)["lease_retained"])
+            # Reserve before cancel. Exact lease enters quarantine, never disappears at revoke.
+            second=body(2,"b")
+            lease,reply=reserve(second)
+            self.assertEqual(reply["managed_attempt"],second["managed_attempt"])
+            self.assertTrue(cancel(second)["lease_retained"])
+            self.assertEqual(frp_frontend._web_relay_leases_locked(self.plane)[0][lease["lease_id"]]["phase"],"RETIRING")
+            for bad in (first,body(2,"c"),body(3,"d"),body(2,"b",plan_digest="0"*64),
+                        body(2,"b",server_epoch="other")):
+                with self.assertRaises(ValueError):
+                    cancel(bad)
+            self.assertTrue(frp_frontend.web_relay_leased_ports(self.plane))
+            release(lease)
+            self.assertFalse(cancel(second)["lease_retained"])
+            with self.assertRaisesRegex(ValueError,"consumed or stale"):
+                reserve(second)
+            # Single high-water record, next sequence only; no revision mutation.
+            third=body(3,"d")
+            lease,_=reserve(third)
+            with self.assertRaises(ValueError):
+                cancel(second)
+            self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM system_meta WHERE key LIKE ?",
+                (frp_frontend._MANAGED_RELAY_ATTEMPT_PREFIX+"%",)).fetchone()[0],1)
+            self.assertEqual(self.plane.current_revision(),revision)
+            cancel(third)
+            release(lease)
+
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket
         import struct
