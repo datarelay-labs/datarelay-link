@@ -633,6 +633,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(ports,set(range(18000,18005)))
             self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            self.assertEqual(frp_frontend.read_web_relay_leased_ports(self.tmp),ports)
             with self.assertRaisesRegex(ValueError,"already holds"):
                 frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,private_ports=pool,lease_seconds=900)
             with self.assertRaisesRegex(ControlPlaneError,"private web relay lease"):

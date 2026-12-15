@@ -741,6 +741,29 @@ def web_relay_leased_ports(plane):
     return _web_relay_leases_locked(plane)[1]
 
 
+def read_web_relay_leased_ports(root):
+    """Allocator-side read of the same durable SQLite operational reservations.
+
+    Called under its existing registry transaction. No DB initialization,
+    mutation, migration or policy-plane construction on the allocation path.
+    Missing DB is the pre-initialization case; malformed/unreadable existing
+    DB never becomes an empty reservation set.
+    """
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from drlink_control_db import db_path
+    path=db_path(root)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return set()
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',
+                                 uri=True,timeout=2)) as conn:
+        conn.row_factory=sqlite3.Row
+        return web_relay_leased_ports(SimpleNamespace(conn=conn))
+
+
 def _web_relay_store_lease(plane,lease):
     plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

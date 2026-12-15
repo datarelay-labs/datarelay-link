@@ -2369,7 +2369,18 @@ class Allocator:
         return used_ports_from_state(state)
 
     def protected_ports(self):
-        return infrastructure_protected_ports(self.cfg)
+        protected=infrastructure_protected_ports(self.cfg)
+        # The private web relay ledger is operational SQLite state, not an
+        # allocator registry projection. Hold the existing registry transaction
+        # while choosing/reserving a port. Do not infer free from corrupt state.
+        try:
+            from frp_frontend import read_web_relay_leased_ports
+            if RP is None:
+                raise ValueError("SQLite authority unavailable")
+            protected.update(read_web_relay_leased_ports(RP.root_from_cfg(self.cfg)))
+        except Exception as exc:
+            raise RegistrySchemaError("Private web relay port inventory unavailable") from exc
+        return protected
 
     def allocate_port(self, used, *, start=None, end=None):
         protected = self.protected_ports()
