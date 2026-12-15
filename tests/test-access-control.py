@@ -881,6 +881,82 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 scheduler.retire()
                 scheduler._thread.join(5)
 
+    def test_installed_qualification_dispatch_requires_exact_owner_and_reuses_signed_path(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        import drlink_mgmt_sync as mgmt
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root='/')
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._lanes={}
+        supervisor._installed_observer=mock.Mock()
+        supervisor._qualification_http_port=None
+        generation=object.__new__(tls.NativeInstalledRelayFrontendGeneration)
+        generation.base=Path('/')
+        generation.verify_routes=mock.Mock()
+        generation.verify_routes.management_contract.source_observer.allocator=supervisor._installed_observer
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.generation=generation
+        owner.blocked=False
+        owner._web_stage=None
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        kwargs=dict(verifier=verifier,private_ports=[18000,18001,18002,18003],
+                    transport_check=lambda:True,shared_frontend=owner)
+        with mock.patch.object(tls,'_installed_control_transaction_owner'), \
+                mock.patch.object(tls,'_read_web_resource_record',return_value=None), \
+                mock.patch.object(frontend,'review_authenticated_web_relay_plan',
+                    return_value={'state':'REVIEWED_INTENT','activation':'NOT_ACTIVE'}) as review:
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',**kwargs)[0],403)
+            review.assert_not_called()
+            supervisor._qualification_http_port=18480
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',**kwargs),
+                             (200,{'state':'REVIEWED_INTENT','activation':'NOT_ACTIVE'}))
+            self.assertIs(review.call_args.args[1],verifier)
+            self.assertTrue(review.call_args.kwargs['available'])
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',
+                             **dict(kwargs,transport_check=lambda:False))[0],403)
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',
+                             **dict(kwargs,shared_frontend=None))[0],403)
+            review.assert_called_once()
+
+    def test_installed_qualification_stage_waits_for_complete_reviewed_lane_set(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root='/')
+        supervisor._allocator=mock.Mock()
+        from contextlib import nullcontext
+        supervisor._allocator.registry_lock.return_value=nullcontext()
+        supervisor._qualification_http_port=18480
+        supervisor._lock=RLock()
+        supervisor._installed_qualification_owner=mock.Mock()
+        supervisor._authority_current=mock.Mock(return_value=True)
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.contains=mock.Mock(return_value=True)
+        owner.stage_web_ingress=mock.Mock()
+        owner.apply_staged_web_ingress=mock.Mock(return_value={'state':'SCHEDULED','activation':'NOT_ACTIVE'})
+        plan={'digest':'a'*64,'routes':[{'id':p,'state':'REVIEWED_INTENT','blockers':[]} for p in ('a','b')]}
+        def lane(p):
+            return {'lease':{'scope':{'plan_digest':plan['digest'],'routes':{'proxy':{'publication_id':p}}}}}
+        supervisor._lanes={'a':lane('a')}
+        with mock.patch.object(frontend,'plan_pending_web_ingress',return_value=plan), \
+                mock.patch.object(frontend,'_web_relay_forbidden_ports',return_value=set()), \
+                mock.patch('frp_infrastructure_ports.web_relay_port_pool',return_value={18000}), \
+                mock.patch.object(frontend,'_web_relay_port_unoccupied',return_value=True):
+            self.assertIsNone(owner._reconcile_installed_qualification_stage())
+            owner.stage_web_ingress.assert_not_called()
+            supervisor._lanes['b']=lane('b')
+            self.assertEqual(owner._reconcile_installed_qualification_stage(),
+                             {'state':'SCHEDULED','activation':'NOT_ACTIVE'})
+            owner.stage_web_ingress.assert_called_once_with(http_port=18480)
+            owner.apply_staged_web_ingress.assert_called_once_with()
+
     def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
         from unittest import mock
         from threading import RLock

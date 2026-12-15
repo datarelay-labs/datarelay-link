@@ -2977,13 +2977,22 @@ def _read_native_ingress_source(connection,mode,*,deadline=None):
         connection.settimeout(previous)
 
 
-def native_origin_tls_context(root, route):
+def native_origin_tls_context(root, route, *, installed_peer=None):
     """Build exact reviewed origin trust, not a public/system-CA fallback."""
     import ssl
     import drlink_mcp_tls as tls
     from frp_hostname import normalize_web_origin_fields
-    if (not root or Path(root).resolve()==Path('/')
-            or route.get('state')!='REVIEWED_INTENT'
+    if root and Path(root).resolve()==Path('/'):
+        if (type(installed_peer) is not NativeWebIngressFrontendPeer
+                or type(installed_peer.generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or installed_peer.generation.base!=Path('/')
+                or not installed_peer.current()
+                or not installed_peer.installed_resources.transferred
+                or route not in installed_peer.installed_resources.plan['routes']):
+            raise ValueError('installed HTTPS origin requires current owned Web route')
+    elif installed_peer is not None:
+        raise ValueError('installed HTTPS origin peer cannot bind isolated route')
+    if (not root or route.get('state')!='REVIEWED_INTENT'
             or route.get('application')!='https'
             or route.get('tls_mode')=='passthrough'
             or route.get('origin_trust')!='SERVER_MANAGED'
@@ -4862,7 +4871,8 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
     # separately so /v1/profiles and other allocator internals do not match.
     management = (
         'location ~ ^/v1/(?:catalog|remote-services-status|remote-services|agent-lifecycle|'
-        'ai-jobs/claim|ai-jobs/complete|install-grant(?:/close)?|remote-services/[^/]+|web-publications(?:/[^/]+)?)$'
+        'ai-jobs/claim|ai-jobs/complete|install-grant(?:/close)?|remote-services/[^/]+|web-publications(?:/[^/]+)?|'
+        'web-relay/(?:review|session|material|status|revoke))$'
     )
     return (
         # Stock Nginx rejects authority-form CONNECT before location routing.

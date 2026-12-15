@@ -2811,6 +2811,35 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
             absence.assert_not_called()
             remove.assert_not_called()
 
+    def test_control_prestart_retains_exact_unpublished_stage_across_retry(self):
+        import base64
+        record,resources=self._reboot_web_record_fixture()
+        prior=record['previous']
+        target=b'canonical ordinary frontend'
+        reviews=record['previous_reviews']
+        for stage in (None,resources):
+            journal=mcp_tls._plan_installed_control_prestart(prior,target,None,stage,reviews)
+            self.assertEqual(journal['schema_version'],1)
+            self.assertEqual(journal['previous_reviews'],reviews)
+            self.assertEqual(journal['current_reviews'],[])
+            parsed={**journal,'previous':base64.b64decode(journal['previous']),
+                    'candidate':base64.b64decode(journal['candidate'])}
+            retry=mcp_tls._plan_installed_control_prestart(target,target,parsed,stage,[])
+            if stage is not None:
+                self.assertEqual(retry,journal)
+                self.assertTrue(mcp_tls._unapplied_web_journal_matches(parsed,stage))
+                with self.assertRaisesRegex(ValueError,'unpublished stage journal changed'):
+                    mcp_tls._plan_installed_control_prestart(target,b'foreign target',parsed,stage,[])
+            else:
+                self.assertEqual(retry['current_reviews'],[])
+        with self.assertRaisesRegex(ValueError,'exact durable review'):
+            mcp_tls._plan_installed_control_prestart(prior,target,None,None,[])
+        with self.assertRaisesRegex(ValueError,'not proven unpublished'):
+            mcp_tls._plan_installed_control_prestart(prior,target,None,
+                dict(resources,prior_sha256='f'*64),reviews)
+        with self.assertRaisesRegex(ValueError,'non-Web generation'):
+            mcp_tls._plan_installed_control_prestart(record['candidate'],target,None,None,reviews)
+
     def test_frontend_prestart_refuses_wrong_process_and_live_master(self):
         cls=mcp_tls.NativeSystemdFrontendIdentity
         values={'Id':cls.UNIT,'ActiveState':'activating','SubState':'start-pre',

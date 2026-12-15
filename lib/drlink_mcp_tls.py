@@ -2500,8 +2500,15 @@ def _recover_unapplied_web_resource_record(base,record,observed,*,installed_gene
     safe to remove. Applied/unknown configurations remain quarantined.
     """
     from frp_control_locks import fsync_dir
+    prior_boot=False
     if base==Path('/'):
-        _installed_web_resource_owner(base,record,installed_generation)
+        if type(installed_generation) is not NativeInstalledRelayFrontendGeneration:
+            raise ValueError('unpublished recovery requires exact installed owner')
+        prior_boot=bool(record.get('boot_id') and _installed_reboot_resources_absent(record))
+        if prior_boot:
+            _installed_control_transaction_owner(base,installed_generation.reload_exact,installed_generation.verify_exact)
+        else:
+            _installed_web_resource_owner(base,record,installed_generation)
         if installed_generation.path.read_bytes()!=observed:
             raise ValueError('installed unpublished generation changed')
     if (_read_private_relay_frontend_journal(base) is not None
@@ -2509,9 +2516,15 @@ def _recover_unapplied_web_resource_record(base,record,observed,*,installed_gene
             or _web_frontend_marker(observed) is not None
             or _read_web_resource_record(base)!=record):
         raise ValueError('web resource generation is not proven unpublished')
-    _remove_retired_web_resources(base,record,observed)
+    if not prior_boot:
+        _remove_retired_web_resources(base,record,observed)
     if base==Path('/'):
-        _installed_web_resource_owner(base,record,installed_generation)
+        if prior_boot:
+            if not _installed_reboot_resources_absent(record):
+                raise ValueError('prior boot resource absence changed')
+            _installed_control_transaction_owner(base,installed_generation.reload_exact,installed_generation.verify_exact)
+        else:
+            _installed_web_resource_owner(base,record,installed_generation)
     _clear_web_resource_record(base,record['digest'])
 
 
@@ -4459,6 +4472,18 @@ def _installed_retiring_web_resources(owner,record):
     return False
 
 
+def _unapplied_web_journal_matches(record,resources):
+    return (record is not None and resources is not None
+            and record['schema_version']==1 and not record['current_reviews']
+            and record['previous_sha256']==resources['prior_sha256']
+            and _web_frontend_marker(record['previous']) is None
+            and _web_frontend_marker(record['candidate']) is None
+            and _relay_frontend_marker(record['candidate']) is None
+            and resources['candidate_sha256'] not in (record['previous_sha256'],record['candidate_sha256'])
+            and not any(os.fsencode(p) in record['candidate'] for p in
+                        (resources['material_dir'],*resources['sockets'])))
+
+
 def _require_installed_web_transaction(owner,record=None,resources=None,stage=None):
     if owner is None:
         return
@@ -4467,6 +4492,14 @@ def _require_installed_web_transaction(owner,record=None,resources=None,stage=No
     if record is not None and record['schema_version']==1 and resources is None:
         return _require_installed_control_only(owner,record)
     try:
+        if stage is None and resources is not None and (
+                record is None or _unapplied_web_journal_matches(record,resources)):
+            # Recovery of an unpublished stage, never admission.
+            if resources.get('boot_id') and _installed_reboot_resources_absent(resources):
+                _installed_control_transaction_owner(owner.base,owner.reload_exact,owner.verify_exact)
+            else:
+                _installed_web_resource_owner(owner.base,resources,owner)
+            return
         if record is not None:
             if record['schema_version']!=3:
                 raise ValueError('installed Web transaction requires bound resource journal')
@@ -4558,6 +4591,41 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         'termination_identity':record['termination_identity']}
 
 
+def _plan_installed_control_prestart(observed,target,record,resources,retained_reviews):
+    """Remove only an exactly reviewed control mapping; never clear leases."""
+    import base64
+    if _web_frontend_marker(observed) is not None or _web_frontend_marker(target) is not None or _relay_frontend_marker(target) is not None:
+        raise ValueError('cold control recovery requires non-Web generation')
+    previous=observed
+    marker=_relay_frontend_marker(observed)
+    if record is not None:
+        if record['schema_version']!=1 or observed not in (record['previous'],record['candidate']):
+            raise ValueError('cold control configuration changed independently')
+        reviews=record['previous_reviews'] if observed==record['previous'] else record['current_reviews']
+        if resources is not None:
+            if not _unapplied_web_journal_matches(record,resources) or target!=record['candidate']:
+                raise ValueError('cold unpublished stage journal changed')
+            previous=record['previous']
+            reviews=record['previous_reviews']
+    else:
+        reviews=retained_reviews if marker is not None else []
+        if marker!=(_relay_frontend_review_digest(reviews) if reviews else None):
+            raise ValueError('cold control mapping lacks exact durable review')
+        if resources is not None and (
+                hashlib.sha256(observed).hexdigest()!=resources['prior_sha256']
+                or resources['candidate_sha256']==hashlib.sha256(observed).hexdigest()):
+            raise ValueError('cold stage is not proven unpublished')
+    journal={'schema_version':1,'previous':base64.b64encode(previous).decode('ascii'),
+        'candidate':base64.b64encode(target).decode('ascii'),
+        'previous_sha256':hashlib.sha256(previous).hexdigest(),
+        'candidate_sha256':hashlib.sha256(target).hexdigest(),
+        'previous_reviews':reviews,'current_reviews':[]}
+    if resources is not None and not _unapplied_web_journal_matches(
+            {**journal,'previous':previous,'candidate':target},resources):
+        raise ValueError('cold unpublished resource binding unavailable')
+    return journal
+
+
 def recover_installed_web_before_start():
     """Service entrypoint: ordinary startup unchanged, retained evidence
     requires the existing exact recovery transaction before nginx runs.
@@ -4573,7 +4641,7 @@ def recover_installed_web_before_start():
 
 
 def prepare_installed_reboot_web_frontend():
-    """Internal prestart recovery for a bound Web generation.
+    """Internal prestart recovery for an exact retained Relay generation.
 
     No listener start, reload, ACL change, journal clearance or port release.
     The subsequent live owner must independently prove retirement. Ordinary
@@ -4594,8 +4662,8 @@ def prepare_installed_reboot_web_frontend():
         resources=_read_web_resource_record(base)
         if record is None and resources is None and _relay_frontend_marker(observed) is None and _web_frontend_marker(observed) is None:
             return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
-        if record is None or record['schema_version']!=3:
-            raise ValueError('cold frontend state requires separate recovery')
+        if record is not None and record['schema_version'] not in (1,3):
+            raise ValueError('cold frontend state requires bound recovery evidence')
         cfg_path=base/'etc/drlink/config.json'
         before=cfg_path.read_bytes()
         cfg=config.load_config(cfg_path)
@@ -4606,7 +4674,6 @@ def prepare_installed_reboot_web_frontend():
         target,_=_render_current_frontend_config(base,relay_control_reviews=[])
         _validate_frontend_candidate(path,target)
         target=target.encode('utf-8')
-        journal=_plan_installed_reboot_web_retirement(observed,target,record,resources)
         def current():
             return (_installed_frontend_prestart_identity()==identity
                     and cfg_path.read_bytes()==before and path.read_bytes()==observed
@@ -4615,6 +4682,15 @@ def prepare_installed_reboot_web_frontend():
             raise ValueError('cold recovery authority changed before quarantine')
         plane=ControlPlane('/')
         try:
+            if record is not None and record['schema_version']==3:
+                journal=_plan_installed_reboot_web_retirement(observed,target,record,resources)
+            else:
+                reviews=[]
+                if record is None and _relay_frontend_marker(observed) is not None:
+                    retained,_=frontend._web_relay_leases_locked(plane)
+                    reviews=[lease['material_receipt']['control_review'] for lease in retained.values()
+                             if 'control_review' in lease.get('material_receipt',{})]
+                journal=_plan_installed_control_prestart(observed,target,record,resources,reviews)
             frontend._recover_web_relay_leases_locked(plane)
         finally:
             plane.close()
@@ -4623,7 +4699,8 @@ def prepare_installed_reboot_web_frontend():
         # Persist the exact two-generation evidence before replacing bytes.
         _store_private_relay_frontend_journal(base,journal)
         written=_read_private_relay_frontend_journal(base)
-        expected={**journal,'previous':observed,'candidate':target}
+        import base64
+        expected={**journal,'previous':base64.b64decode(journal['previous']),'candidate':target}
         if (not current() or written!=expected
                 or _render_current_frontend_config(base,relay_control_reviews=[])[0].encode('utf-8')!=target
                 or not current()):
@@ -4673,7 +4750,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             if path.read_bytes()!=observed:
                 raise McpTlsError('frontend changed during resource recovery; quarantine retained',
                                   failure_class='PROXY_RELOAD_FAILED')
-        if resources is not None and record is not None and record['schema_version']!=3:
+        unpublished=(installed is not None and _unapplied_web_journal_matches(record,resources))
+        if resources is not None and record is not None and record['schema_version']!=3 and not unpublished:
             raise McpTlsError('legacy journal lacks durable resource binding; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
         marker=_relay_frontend_marker(observed)
@@ -4721,7 +4799,7 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             _validate_frontend_candidate(path,rendered)
             state='REMOVED_PRIVATE_ROUTES'
         if (_relay_frontend_marker(target) is not None or _web_frontend_marker(target) is not None
-                or path.read_bytes()!=observed):
+                or path.read_bytes()!=observed or unpublished and target!=record['candidate']):
             raise McpTlsError('private relay recovery candidate conflict; quarantine retained',
                               failure_class='PROXY_CONFIG_INVALID')
         digest=hashlib.sha256(target).hexdigest()
@@ -4732,6 +4810,11 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             'candidate':base64.b64encode(target).decode('ascii'),
             'previous_sha256':hashlib.sha256(observed).hexdigest(),
             'candidate_sha256':digest,'previous_reviews':reviews,'current_reviews':[]}
+        if unpublished:
+            # Preserve original prior hash across a restart after config
+            # replacement. It is the immutable unpublished-stage binding.
+            journal.update(previous=base64.b64encode(record['previous']).decode('ascii'),
+                previous_sha256=record['previous_sha256'],previous_reviews=record['previous_reviews'])
         if retired_web:
             journal.update(schema_version=2,previous_web_review=observed_web,
                            current_web_review=None,retired_web_reviews=retired_web)
@@ -4746,7 +4829,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
         _require_installed_web_transaction(installed,record,resources)
         _store_private_relay_frontend_journal(base,journal)
-        _require_installed_web_transaction(installed,journal,resources)
+        if installed is not None:
+            _require_installed_web_transaction(installed,_read_private_relay_frontend_journal(base),resources)
         if installed is not None and path.read_bytes()!=observed:
             raise McpTlsError('installed recovery frontend changed after journal commit',
                               failure_class='PROXY_RELOAD_FAILED')
@@ -4759,6 +4843,13 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 _expected_relay_generation(target,[],retired_web=retired_web)) is not True:
             raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
+        if unpublished:
+            _require_installed_web_transaction(installed,_read_private_relay_frontend_journal(base),resources)
+            if not (resources.get('boot_id') and _installed_reboot_resources_absent(resources)):
+                _remove_retired_web_resources(base,resources,target)
+            if path.read_bytes()!=target or _read_web_resource_record(base)!=resources:
+                raise ValueError('unpublished retirement ownership changed')
+            _clear_web_resource_record(base,resources['digest'])
         if bound:
             resources=_read_web_resource_record(base)
             if resources is not None:

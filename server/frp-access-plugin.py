@@ -721,7 +721,7 @@ class PrivateWebRelaySupervisor:
     A failed teardown quarantines the lease rather than admitting another
     process.
     """
-    def __init__(self,plane,allocator,cache,*,workspace,frps_binary,installed_observer=None):
+    def __init__(self,plane,allocator,cache,*,workspace,frps_binary,installed_observer=None,qualification_http_port=None):
         import stat
         import drlink_mcp_tls as tls
         root=Path(plane.root or '/').resolve()
@@ -737,8 +737,20 @@ class PrivateWebRelaySupervisor:
                     or binary!=Path('/usr/local/bin/frps')):
                 raise ValueError("installed private relay requires canonical service-owned resources")
             tls._require_installed_source_service('drlink-allocator.service')
-        elif installed_observer is not None:
+        elif installed_observer is not None or qualification_http_port is not None:
             raise ValueError("isolated relay cannot use installed service authority")
+        if qualification_http_port is not None:
+            from frp_frontend import _web_relay_forbidden_ports
+            from frp_infrastructure_ports import web_relay_port_pool
+            if (type(qualification_http_port) is not int or not 1024<qualification_http_port<=65535
+                    or qualification_http_port in {6443,6103}
+                    or not web_relay_port_pool(allocator.cfg)):
+                raise ValueError("installed relay qualification HTTP port unavailable")
+            with allocator.registry_lock():
+                if qualification_http_port in (_web_relay_forbidden_ports(plane,registry=allocator.load_registry())
+                                              |web_relay_port_pool(allocator.cfg)):
+                    raise ValueError("installed relay qualification HTTP port conflicts")
+        self._qualification_http_port=qualification_http_port
         if (sys.platform!="linux" or not runtime.is_absolute()
                 or runtime.resolve(strict=True)!=runtime or root not in runtime.parents
                 or root not in cache.config_path.resolve().parents):
@@ -800,7 +812,21 @@ class PrivateWebRelaySupervisor:
         return (not lane["stopping"].is_set() and peer is not None
                 and peer.callback(connection,callback_port=lane["lease"]["scope"]["callback_port"]))
 
-    def start(self,issued,*,startup_timeout=8.0):
+    def _installed_qualification_owner(self,shared_frontend):
+        import drlink_mcp_tls as tls
+        if (getattr(self,'_qualification_http_port',None) is None
+                or type(shared_frontend) is not SharedRelayFrontendOwner
+                or shared_frontend.supervisor is not self
+                or type(shared_frontend.generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or shared_frontend.generation.base!=Path('/')
+                or shared_frontend.generation.verify_routes.management_contract.source_observer.allocator
+                   is not self._installed_observer):
+            raise ValueError("installed relay qualification requires exact lifecycle owner")
+        tls._installed_control_transaction_owner(Path('/'),shared_frontend.generation.reload_exact,
+                                                 shared_frontend.generation.verify_exact)
+        return shared_frontend
+
+    def start(self,issued,*,startup_timeout=8.0,shared_frontend=None):
         """Claim and stage exactly once; return metadata, never private material.
 
         Do not deliver Agent credentials until this succeeds. FRPS is bound
@@ -810,7 +836,10 @@ class PrivateWebRelaySupervisor:
         import subprocess
         import frp_frontend as frontend
         if getattr(self,"_installed_observer",None) is not None:
-            raise ValueError("installed Web relay admission not yet qualified")
+            self._installed_qualification_owner(shared_frontend)
+            if (shared_frontend.blocked or shared_frontend._web_stage is not None
+                    or not shared_frontend.generation.verify_exact(shared_frontend._expected())):
+                raise ValueError("installed relay qualification generation unconfirmed")
         if not isinstance(startup_timeout,(int,float)) or isinstance(startup_timeout,bool) or not 0<startup_timeout<=30:
             raise ValueError("invalid private relay startup bound")
         if (not isinstance(issued,dict) or set(issued)!={"lease","server_material","agent_response"}
@@ -1247,7 +1276,9 @@ class PrivateWebRelaySupervisor:
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
             timeout=idle_timeout if idle_timeout is not None else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
             if tls_origin is not None:
-                context,hostname=frontend.native_origin_tls_context(self._plane.root,tls_origin)
+                options=({'installed_peer':frontend_peer}
+                         if Path(self._plane.root).resolve()==Path('/') else {})
+                context,hostname=frontend.native_origin_tls_context(self._plane.root,tls_origin,**options)
                 outcome=frontend.relay_verified_https_origin(ingress,upstream,
                     context=context,hostname=hostname,authorize_fn=authorized,idle_timeout=timeout)
             else:
@@ -1384,10 +1415,12 @@ class PrivateWebRelaySupervisor:
                                            '/v1/web-relay/status','/v1/web-relay/revoke')):
             return None
         try:
-            trusted=(Path(self._plane.root or '/').resolve()!=Path('/')
-                and isinstance(verifier,mgmt.AllocatorMgmtVerifier)
+            installed=Path(self._plane.root or '/').resolve()==Path('/')
+            trusted=(isinstance(verifier,mgmt.AllocatorMgmtVerifier)
                 and verifier.allocator is self._allocator
                 and callable(transport_check) and transport_check() is True)
+            if installed and trusted:
+                self._installed_qualification_owner(shared_frontend)
         except Exception:
             trusted=False
         if (not trusted or shared_frontend is not None and (
@@ -1422,7 +1455,7 @@ class PrivateWebRelaySupervisor:
                     issued=frontend.issue_authenticated_web_relay_material(self._plane,
                         verifier,headers,raw,**options)
                     lease=issued['lease']
-                    ready=self.start(issued)
+                    ready=self.start(issued,**({'shared_frontend':shared_frontend} if installed else {}))
                     if (ready!={'lease_id':lease['lease_id'],'scope_digest':lease['scope']['digest'],
                                 'state':'PRIVATE_READY','activation':'NOT_ACTIVE'}
                             or not self._authority_current(self._lanes[lease['lease_id']])):
@@ -1975,8 +2008,46 @@ class SharedRelayFrontendOwner:
                     self.supervisor.reconcile()
             released_issued=self._release_retired_lanes()
             released=self._retire_unissued_reservations()
+            if self.generation.base==Path('/') and getattr(self.supervisor,'_qualification_http_port',None) is not None:
+                result=self._reconcile_installed_qualification_stage()
+                if result is not None:
+                    return result
             return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
                     "released_unissued":released,"released_issued":released_issued}
+
+    def _reconcile_installed_qualification_stage(self):
+        # Called only under the existing owner lock, after control reconcile.
+        # A partial set waits for the other reviewed Agents; a complete set
+        # is staged/applied once using the already reviewed lifecycle.
+        import frp_frontend as frontend
+        from frp_infrastructure_ports import web_relay_port_pool
+        supervisor=self.supervisor
+        supervisor._installed_qualification_owner(self)
+        plan=frontend.plan_pending_web_ingress(supervisor._plane)
+        selected=[r for r in plan['routes'] if r['state']!='DESIRED_DISABLED']
+        if not selected or any(r['state']!='REVIEWED_INTENT' or r['blockers'] for r in selected):
+            return None
+        expected={r['id'] for r in selected}
+        found=[]
+        for lane in supervisor._lanes.values():
+            lease=lane['lease']
+            if not supervisor._authority_current(lane) or not self.contains(lease):
+                continue
+            if lease['scope']['plan_digest']!=plan['digest']:
+                return None
+            found.extend(r['publication_id'] for r in lease['scope']['routes'].values())
+        if len(found)!=len(expected) or set(found)!=expected:
+            return None
+        port=supervisor._qualification_http_port
+        with supervisor._allocator.registry_lock():
+            if port in (frontend._web_relay_forbidden_ports(supervisor._plane,
+                            registry=supervisor._allocator.load_registry())
+                        |web_relay_port_pool(supervisor._allocator.cfg)):
+                raise ValueError('qualification HTTP port now conflicts with Server authority')
+        if not frontend._web_relay_port_unoccupied(port):
+            raise ValueError('qualification HTTP port is occupied')
+        self.stage_web_ingress(http_port=port)
+        return self.apply_staged_web_ingress()
 
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.

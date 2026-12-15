@@ -5472,8 +5472,7 @@ def make_handler(allocator,*,native_source_observer=None):
                 # AI job completion may carry bounded file payloads (content_b64).
                 relay_path=path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
                                     '/v1/web-relay/status','/v1/web-relay/revoke')
-                max_len = (4096 if relay_path and native_source_observer is not None
-                           and native_source_observer.root!=Path('/') else
+                max_len = (4096 if relay_path and native_source_observer is not None else
                            1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
@@ -5489,9 +5488,15 @@ def make_handler(allocator,*,native_source_observer=None):
                     return
                 try:
                     if relay_path:
-                        native_relay_owner=(getattr(self.server,'native_relay_owner',None)
-                                            if native_source_observer is not None
-                                            and native_source_observer.root!=Path('/') else None)
+                        native_relay_owner=getattr(self.server,'native_relay_owner',None)
+                        if native_source_observer is None:
+                            native_relay_owner=None
+                        elif native_source_observer.root==Path('/') and native_relay_owner is not None:
+                            # Ordinary installed and recovery-only modes do
+                            # not expose the qualification dispatch.
+                            selected=self.server.native_relay_qualification_http_port
+                            if selected is None or getattr(native_relay_owner.supervisor,'_qualification_http_port',None)!=selected:
+                                native_relay_owner=None
                         if native_relay_owner is None:
                             self.send_json(404, {'error':'not found'})
                             return
@@ -5792,10 +5797,19 @@ class _InstalledRelayRecoveryFactory:
     the accept loop. This is recovery-only until installed Web resources
     and Agent admission are qualified; main() does not select it.
     """
-    def __init__(self, allocator, observer, contract=None):
+    def __init__(self, allocator, observer, contract=None, *, qualification_http_port=None):
         self.allocator=allocator
         self.observer=observer
         self.contract=contract
+        if qualification_http_port is not None:
+            if type(qualification_http_port) is not int or not 1024<qualification_http_port<=65535:
+                raise ValueError('native relay qualification requires explicit high HTTP port')
+            from frp_infrastructure_ports import web_relay_port_pool
+            from frp_frontend import _external_reserved_ports
+            if (not web_relay_port_pool(allocator.cfg)
+                    or qualification_http_port in set(_external_reserved_ports(allocator.cfg))|{6443,6103}):
+                raise ValueError('native relay qualification HTTP port conflicts with Server ports')
+        self.qualification_http_port=qualification_http_port
         self._attempted=False
         self._resources=None
         self.assert_current()
@@ -5856,7 +5870,8 @@ class _InstalledRelayRecoveryFactory:
             cache=plugin.PolicyCache(Path('/etc/drlink/config.json'))
             supervisor=plugin.PrivateWebRelaySupervisor(plane,self.allocator,cache,
                 workspace=Path('/run/drlink/allocator'),frps_binary=Path('/usr/local/bin/frps'),
-                installed_observer=self.observer)
+                installed_observer=self.observer,
+                qualification_http_port=self.qualification_http_port)
             proof=tls.NativeRelayRouteProof(port=self.contract.port,management=self.contract.control,
                 relay_peers=supervisor.shared_control_route_peers,
                 retired_names=supervisor.shared_control_retired_names,management_contract=self.contract)
@@ -5927,6 +5942,8 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
         ssl_context = context
         idle_probe_reader = None
         native_relay_owner = None
+        native_relay_qualification_http_port = (installed_factory.qualification_http_port
+                                                if installed_factory is not None else None)
         native_relay_closing = False
         _relay_job = None
         _relay_next = 0.0
@@ -5948,7 +5965,8 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                     or (root==Path('/') and (installed_factory is None
                         or type(generation) is not NativeInstalledRelayFrontendGeneration
                         or installed_factory._resources is None
-                        or installed_factory._resources[0] is not owner))
+                        or installed_factory._resources[0] is not owner
+                        or getattr(supervisor,'_qualification_http_port',None)!=self.native_relay_qualification_http_port))
                     or native_source_observer is None
                     or not isinstance(context,ssl.SSLContext) or context.protocol!=ssl.PROTOCOL_TLS_SERVER
                     or not isinstance(generation,NativeRelayFrontendGeneration)
@@ -6145,7 +6163,10 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--observe-native-source',action='store_true')
     parser.add_argument('--native-relay-recovery',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--native-relay-qualification-http-port',type=int,help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.native_relay_qualification_http_port is not None and not args.native_relay_recovery:
+        parser.error('native relay qualification requires explicit native relay recovery mode')
 
     allocator = Allocator(args.config)
     observer=None
@@ -6161,7 +6182,9 @@ def main():
             raise SystemExit('ERROR: installed source observation requires canonical Server config')
         observer=NativeManagementSourceObserver(root,installed_service='drlink-allocator.service')
         if args.native_relay_recovery:
-            factory=_InstalledRelayRecoveryFactory(allocator,observer)
+            options=({'qualification_http_port':args.native_relay_qualification_http_port}
+                     if args.native_relay_qualification_http_port is not None else {})
+            factory=_InstalledRelayRecoveryFactory(allocator,observer,**options)
     try:
         allocator.load_registry()
     except RegistrySchemaError as exc:

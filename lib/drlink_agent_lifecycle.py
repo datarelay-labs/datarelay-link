@@ -227,7 +227,7 @@ def _worker_loop(root: Optional[str] = None) -> int:
             backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
 
 
-def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, retire_only=False, review_only=False):
+def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, retire_only=False, review_only=False, installed=False):
     """Explicit isolated one-shot mode of the existing portable lifecycle worker.
 
     Readiness is not authorization to start. No automatic re-reservation,
@@ -238,9 +238,12 @@ def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, re
     from drlink_v24_runtime import _client_state_path
     if retire_only and review_only:
         raise ValueError('conflicting private Relay modes')
-    agent=PrivateWebRelayAgent(root,workspace=workspace,binary=binary)
+    options={'installed':True} if installed else {}
+    agent=PrivateWebRelayAgent(root,workspace=workspace,binary=binary,**options)
     base=agent.workspace
     state=_client_state_path(str(agent.root))
+    if installed and state!=Path('/etc/frp/client-state.json'):
+        raise ValueError('installed private Relay requires canonical Linux Agent state')
     # One isolated qualification owner per Agent, not merely per workspace.
     # Reuse the ordinary Apply/upgrade -> synchronize ordering. This one-shot
     # mode owns those barriers for the complete private child lifetime;
@@ -340,6 +343,7 @@ def main(argv=None) -> int:
     relay_cmd.add_argument("--binary",required=True)
     relay_cmd.add_argument("--epoch")
     relay_cmd.add_argument("--digest")
+    relay_cmd.add_argument("--installed",action="store_true",help=argparse.SUPPRESS)
     relay_mode=relay_cmd.add_mutually_exclusive_group()
     relay_mode.add_argument("--retire-only",action="store_true")
     relay_mode.add_argument("--review-only",action="store_true")
@@ -352,7 +356,8 @@ def main(argv=None) -> int:
             parser.error("private-relay requires the explicitly reviewed epoch and digest")
         try:
             result=private_relay_worker(args.root,workspace=args.workspace,binary=args.binary,
-                epoch=args.epoch,digest=args.digest,retire_only=args.retire_only,review_only=args.review_only)
+                epoch=args.epoch,digest=args.digest,retire_only=args.retire_only,review_only=args.review_only,
+                installed=args.installed)
         except Exception:
             print("Private Relay retirement or review required.",file=__import__('sys').stderr)
             return 1

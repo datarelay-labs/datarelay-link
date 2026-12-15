@@ -89,6 +89,28 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["status"], "HEARTBEAT")
             reconcile.assert_called_once_with(self.root)
 
+    def test_installed_agent_explicit_entry_requires_canonical_workspace_and_binary(self):
+        import drlink_frpc_supervisor as supervisor
+        cls=supervisor.PrivateWebRelayAgent
+        workspace=cls.INSTALLED_WORKSPACE/('attempt-'+'a'*32)
+        with mock.patch.object(supervisor.os,'geteuid',return_value=0):
+            for args in ({'workspace':workspace,'binary':cls.INSTALLED_BINARY},
+                         {'workspace':Path('/tmp/foreign'),'binary':cls.INSTALLED_BINARY,'installed':True},
+                         {'workspace':workspace,'binary':Path('/tmp/frpc'),'installed':True}):
+                with self.subTest(args=args),self.assertRaisesRegex(ValueError,'canonical qualification workspace'):
+                    cls('/',**args)
+            with self.assertRaisesRegex(ValueError,'cannot bind isolated root'):
+                cls(self.root,workspace=workspace,binary=cls.INSTALLED_BINARY,installed=True)
+
+    def test_installed_agent_entrypoint_reuses_signed_one_shot_worker(self):
+        with mock.patch.object(lifecycle,'private_relay_worker',
+                return_value={'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}) as worker:
+            workspace='/var/lib/drlink/runtime/private-web-relay/attempt-'+'a'*32
+            self.assertEqual(lifecycle.main(['private-relay','--root','/','--workspace',workspace,
+                '--binary','/usr/local/bin/frpc','--epoch','fixture','--digest','b'*64,'--installed']),0)
+            worker.assert_called_once_with('/',workspace=workspace,binary='/usr/local/bin/frpc',
+                epoch='fixture',digest='b'*64,retire_only=False,review_only=False,installed=True)
+
     def test_private_relay_excludes_existing_agent_writers_until_teardown(self):
         import drlink_frpc_supervisor as supervisor
         import drlink_mgmt_sync as mgmt

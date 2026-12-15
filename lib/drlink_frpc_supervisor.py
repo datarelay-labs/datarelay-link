@@ -106,12 +106,32 @@ class PrivateWebRelayAgent:
     must be retired by the Server and receive a new lease. No installed entry
     point invokes this class. Caller schedules reconcile and owns revocation.
     """
-    def __init__(self,root,*,workspace,binary):
+    INSTALLED_WORKSPACE=Path('/var/lib/drlink/runtime/private-web-relay')
+    INSTALLED_BINARY=Path('/usr/local/bin/frpc')
+
+    def __init__(self,root,*,workspace,binary,installed=False):
         import stat
+        import sys
         self.root=Path(root).resolve(strict=True)
         self.workspace=Path(workspace)
         self.binary=Path(binary)
-        if (os.name!='posix' or self.root==Path('/')
+        self.installed=installed
+        if self.root==Path('/'):
+            if (installed is not True or sys.platform!='linux' or os.geteuid()!=0
+                    or self.binary!=self.INSTALLED_BINARY
+                    or self.workspace.parent!=self.INSTALLED_WORKSPACE
+                    or not re.fullmatch(r'attempt-[0-9a-f]{32}',self.workspace.name)):
+                raise ValueError('installed private Agent relay requires explicit canonical qualification workspace')
+            for parent in self.workspace.parents:
+                info=parent.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                        or info.st_mode&0o022 or parent.resolve(strict=True)!=parent):
+                    raise ValueError('installed private Agent workspace ancestry unavailable')
+            if stat.S_IMODE(self.INSTALLED_WORKSPACE.stat().st_mode)!=0o700:
+                raise ValueError('installed private Agent workspace parent must be owner-only')
+        elif installed:
+            raise ValueError('installed private Agent relay cannot bind isolated root')
+        if (os.name!='posix'
                 or not self.workspace.is_absolute()
                 or self.workspace.resolve(strict=True)!=self.workspace
                 or self.root not in self.workspace.parents):
@@ -156,6 +176,8 @@ class PrivateWebRelayAgent:
                 raise ValueError('private Agent relay lease expired')
             self._deadline=time.monotonic()+remaining
             self._lease_receipt=dict(lease)
+            if getattr(self,'installed',False) and 'control_endpoint' not in lease:
+                raise ValueError('installed Agent requires signed shared control endpoint')
             issued=mgmt.request_private_web_relay_material(root=str(self.root),
                 lease=lease,control_tls_name=control_tls_name)
             connection=issued.pop('connection')
