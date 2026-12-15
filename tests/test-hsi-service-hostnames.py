@@ -1284,6 +1284,35 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(path.read_bytes(),b"canonical empty")
         self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
 
+    @unittest.skipUnless(sys.platform=="linux","Linux Unix listener ownership contract")
+    def test_web_resource_retirement_preserves_replaced_path(self):
+        import socket
+        from unittest import mock
+        directory=Path(self.tmp)
+        resources=frp_frontend.NativeWebIngressResources.__new__(frp_frontend.NativeWebIngressResources)
+        resources._directory_current=mock.Mock(return_value=True)
+        path=directory/"owned.sock"
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            info=path.lstat()
+            resources.socket_paths={path:(info.st_dev,info.st_ino)}
+            resources.listeners={"pub":listener}
+            with self.assertRaisesRegex(ValueError,"teardown unconfirmed"):
+                resources.remove_closed_listeners()
+            listener.close()
+            # Move the old inode aside to avoid immediate inode reuse.
+            retained=directory/"retained.sock"
+            path.rename(retained)
+            path.write_text("independent replacement")
+            with self.assertRaisesRegex(ValueError,"replaced"):
+                resources.remove_closed_listeners()
+            self.assertEqual(path.read_text(),"independent replacement")
+            path.unlink()
+            retained.rename(path)
+            resources.remove_closed_listeners()
+            self.assertFalse(path.exists())
+
     @unittest.skipUnless(sys.platform=="linux","Linux Unix listener identity contract")
     def test_native_ingress_listener_rejects_path_replacement_and_wrong_route(self):
         import socket

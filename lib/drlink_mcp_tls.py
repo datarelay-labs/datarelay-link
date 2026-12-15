@@ -3267,6 +3267,24 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 
 
+def render_reviewed_relay_generation(base,control_reviews,web_input=None):
+    """Canonical marked candidate bytes shared by staging and transaction."""
+    web=_web_frontend_review(web_input,control_reviews) if web_input is not None else None
+    if web is None:
+        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews)
+    else:
+        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,
+                                                       reviewed_web_ingress=web_input)
+    candidate=rendered.encode('utf-8')
+    if control_reviews:
+        candidate=(_PRIVATE_RELAY_FRONTEND_MARKER+
+            _relay_frontend_review_digest(control_reviews).encode('ascii')+b'\n'+candidate)
+    if web is not None:
+        candidate=(_PRIVATE_WEB_FRONTEND_MARKER+
+            _web_frontend_review_digest(web).encode('ascii')+b'\n'+candidate)
+    return candidate,port
+
+
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
                                       review_current,reload_exact,verify_exact,
                                       reviewed_web_ingress=None,web_review_current=None):
@@ -3332,16 +3350,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
-        if web is None:
-            rendered,port=_render_current_frontend_config(base,relay_control_reviews=current)
-        else:
-            rendered,port=_render_current_frontend_config(base,relay_control_reviews=current,
-                                                           reviewed_web_ingress=web_input)
-        candidate=rendered.encode('utf-8')
-        if current:
-            candidate=_PRIVATE_RELAY_FRONTEND_MARKER+current_digest.encode('ascii')+b'\n'+candidate
-        if web_digest is not None:
-            candidate=_PRIVATE_WEB_FRONTEND_MARKER+web_digest.encode('ascii')+b'\n'+candidate
+        candidate,port=render_reviewed_relay_generation(base,current,web_input)
         _validate_frontend_candidate(path,candidate.decode('utf-8'))
         if path.read_bytes()!=old or not current_matches():
             raise McpTlsError('private relay frontend changed before replacement',

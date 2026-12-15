@@ -1967,6 +1967,201 @@ def native_ingress_socket_path(directory,route):
     return path
 
 
+class NativeWebIngressResources:
+    """Explicit isolated owner of newly allocated socket and material inodes.
+
+    No auto-finalizer: uncertainty must preserve exact recovery evidence.
+    Only a caller holding the generation lifecycle can clean these resources.
+    The pre-existing dedicated worker account/directory is never modified.
+    """
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port):
+        import tempfile
+        from copy import deepcopy
+        root=Path(plane.root or '/').resolve(strict=True)
+        workspace=Path(workspace)
+        directory=Path(directory)
+        if (sys.platform!='linux' or root==Path('/') or not workspace.is_absolute()
+                or workspace.resolve(strict=True)!=workspace or root not in workspace.parents
+                or not directory.is_absolute() or directory.resolve(strict=True)!=directory
+                or root not in directory.parents or type(worker_uid) is not int or worker_uid<=0
+                or os.geteuid() not in (0,worker_uid)
+                or type(http_port) is not int or not 1024<http_port<=65535):
+            raise ValueError('isolated web resource ownership unavailable')
+        info=workspace.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
+            raise ValueError('web material workspace must be owner-only')
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=worker_uid or stat.S_IMODE(info.st_mode)!=0o700:
+            raise ValueError('web socket directory must be worker-only')
+        for parent in directory.parents:
+            info_parent=parent.stat()
+            if info_parent.st_uid not in (0,worker_uid) or (
+                    info_parent.st_mode&0o022 and not (info_parent.st_uid==0 and info_parent.st_mode&stat.S_ISVTX)):
+                raise ValueError('web socket ancestry unavailable')
+        selected=validate_web_ingress_relay_bindings(plan,relay_bindings,reserved_ports=(http_port,))
+        if len(selected)>256 or any(r.get('origin_tls_name') and r.get('origin_trust')!='SERVER_MANAGED'
+                                    for r in selected):
+            raise ValueError('native web resource scope unavailable')
+        assert_pending_web_ingress_plan_current(plane,plan)
+        self.root=root
+        self.directory=directory
+        self.directory_identity=(info.st_dev,info.st_ino)
+        self.uid=worker_uid
+        self.plan=deepcopy(plan)
+        self.bindings=deepcopy(relay_bindings)
+        self.http_port=http_port
+        self.material_dir=Path(tempfile.mkdtemp(prefix='shared-web-',dir=str(workspace)))
+        material_info=self.material_dir.lstat()
+        self.material_identity=(material_info.st_dev,material_info.st_ino)
+        self.files={}
+        self.listeners={}
+        self.socket_paths={}
+        self.peer=None
+        self.transferred=False
+        self.cert_files={}
+        self.trust_files={}
+        self.selected=deepcopy(selected)
+
+    def _directory_current(self):
+        info=self.directory.lstat()
+        return (self.directory.resolve(strict=True)==self.directory and stat.S_ISDIR(info.st_mode)
+                and (info.st_dev,info.st_ino)==self.directory_identity and info.st_uid==self.uid
+                and stat.S_IMODE(info.st_mode)==0o700)
+
+    def _material_current(self):
+        info=self.material_dir.lstat()
+        return (self.material_dir.resolve(strict=True)==self.material_dir and stat.S_ISDIR(info.st_mode)
+                and (info.st_dev,info.st_ino)==self.material_identity
+                and info.st_uid==os.geteuid() and stat.S_IMODE(info.st_mode)==0o700)
+
+    def provision(self,plane):
+        import socket
+        if (Path(plane.root or '/').resolve()!=self.root or self.files or self.listeners
+                or not self._directory_current() or not self._material_current()):
+            raise ValueError('web resources already provisioned or replaced')
+        def write(name,data):
+            path=self.material_dir/name
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as stream:
+                info=os.fstat(stream.fileno())
+                self.files[path]=(info.st_dev,info.st_ino,hashlib.sha256(data).hexdigest())
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return str(path)
+        self.cert_files,self.trust_files,_=_materialize_web_ingress_material(
+            plane,self.plan,root=self.root,write=write)
+        for route in self.selected:
+            rid=route['id']
+            path=Path(native_ingress_socket_path(self.directory,{'publication_id':rid}))
+            if not self._directory_current():
+                raise ValueError('web socket directory changed')
+            listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            self.listeners[rid]=listener
+            # bind never replaces a retained filesystem entry.
+            listener.bind(str(path))
+            info=path.lstat()
+            self.socket_paths[path]=(info.st_dev,info.st_ino)
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid!=os.geteuid():
+                raise ValueError('new web listener ownership changed')
+            # Only the newly created socket inode is made accessible to the
+            # existing dedicated worker, never the directory/account itself.
+            if os.geteuid()==0:
+                os.chown(path,self.uid,-1,follow_symlinks=False)
+            os.chmod(path,0o600)
+            info=path.lstat()
+            if ((info.st_dev,info.st_ino)!=self.socket_paths[path]
+                    or info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o600):
+                raise ValueError('web listener permissions unavailable')
+            listener.listen(128)
+        assert_pending_web_ingress_plan_current(plane,self.plan)
+
+    def review(self,plane):
+        from copy import deepcopy
+        if Path(plane.root or '/').resolve()!=self.root:
+            raise ValueError('web resource control plane changed')
+        assert_pending_web_ingress_plan_current(plane,self.plan)
+        if not self._directory_current() or not self._material_current():
+            raise ValueError('web resource directory changed')
+        for path,(dev,ino,digest) in self.files.items():
+            info=path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev,info.st_ino)!=(dev,ino)
+                    or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600
+                    or hashlib.sha256(path.read_bytes()).hexdigest()!=digest):
+                raise ValueError('web material identity changed')
+        if set(self.listeners)!={r['id'] for r in self.selected}:
+            raise ValueError('web listener set incomplete')
+        # Re-use the exact kernel/filesystem listener verification.
+        checker=NativeWebIngressFrontendPeer.__new__(NativeWebIngressFrontendPeer)
+        checker.uid=self.uid
+        for rid,listener in self.listeners.items():
+            path=native_ingress_socket_path(self.directory,{'publication_id':rid})
+            identity=checker._listener_identity(listener,path)
+            if identity[:2]!=self.socket_paths[Path(path)]:
+                raise ValueError('web listener identity changed')
+        return deepcopy({'plan':self.plan,'relay_bindings':self.bindings,
+            'certificate_files':self.cert_files,'origin_trust_files':self.trust_files,
+            'http_port':self.http_port,'ipv6':False})
+
+    def prepare_peer(self,generation,digest):
+        if self.peer is not None or self.transferred:
+            raise ValueError('web resources already assigned')
+        self.peer=NativeWebIngressFrontendPeer(generation,self.directory,plan=self.plan,
+            relay_bindings=self.bindings,config_sha256=digest,worker_uid=self.uid,
+            route_listeners=self.listeners)
+        return self.peer
+
+    def transfer(self,peer):
+        if self.transferred or peer is not self.peer or not peer.current():
+            raise ValueError('web resource handoff lacks verified generation')
+        self.transferred=True
+
+    def close_untransferred(self):
+        if self.transferred:
+            raise ValueError('web listeners belong to ingress scheduler')
+        for listener in self.listeners.values():
+            listener.close()
+
+    def remove_closed_listeners(self):
+        """Remove only our recorded inodes after the owning FD has closed."""
+        if not self._directory_current() or any(l.fileno()!=-1 for l in self.listeners.values()):
+            raise ValueError('web listener teardown unconfirmed')
+        with open('/proc/net/unix',encoding='ascii') as table:
+            live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+        for path,identity in self.socket_paths.items():
+            if str(path) in live:
+                raise ValueError('web listener kernel path remains live')
+            try:
+                info=path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISSOCK(info.st_mode) or (info.st_dev,info.st_ino)!=identity:
+                raise ValueError('web listener path replaced or still live')
+        for path,identity in self.socket_paths.items():
+            try:
+                info=path.lstat()
+            except FileNotFoundError:
+                continue
+            if (info.st_dev,info.st_ino)!=identity or not stat.S_ISSOCK(info.st_mode):
+                raise ValueError('web listener changed before removal')
+            path.unlink()
+
+    def remove_material(self):
+        """Caller must first prove no running or recoverable config uses it."""
+        if not self._material_current():
+            raise ValueError('web material directory changed')
+        entries=set(self.material_dir.iterdir())
+        if entries-set(self.files):
+            raise ValueError('unexpected web material entry')
+        for path in entries:
+            info=path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev,info.st_ino)!=self.files[path][:2]):
+                raise ValueError('web material path replaced')
+        for path in entries:
+            path.unlink()
+        self.material_dir.rmdir()
+
+
 class NativeWebIngressFrontendPeer:
     """A dedicated isolated Unix listener, restricted to owned nginx workers."""
     def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners):
@@ -2832,6 +3027,42 @@ def prepare_web_relay_fixture(plane, plan, *, workspace, relay_bindings, control
         raise
 
 
+def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files=None):
+    """Copy only reviewed staged material into caller-owned private files."""
+    import drlink_mcp_tls as tls
+    cert_files, trust_files, trust_digests = {}, {}, {}
+    supplied = origin_trust_files or {}
+    required = {r['id'] for r in plan['routes'] if r['state']=='REVIEWED_INTENT' and r.get('origin_tls_name')}
+    named = {r['id'] for r in plan['routes'] if r['id'] in required and r.get('origin_trust_ref')}
+    if not isinstance(supplied,dict) or set(supplied)!=required-named:
+        raise ValueError('candidate origin trust set must match reviewed HTTPS origins')
+    for route in plan['routes']:
+        if route['state']!='REVIEWED_INTENT':
+            continue
+        if 'certificate' in route:
+            expected = route['certificate']
+            scope = expected['scope_id']
+            cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],expected)
+            if scope not in cert_files:
+                cert_files[scope] = {'certificate':write(scope+'.crt',cert),
+                                     'private_key':write(scope+'.key',key)}
+        if route['id'] in required:
+            if route['id'] in named:
+                raw,_ = tls._read_reviewed_origin_trust(plane.root,route['origin_trust_ref'],
+                    expected_sha256=route['origin_trust_sha256'])
+            else:
+                source = Path(supplied[route['id']]).resolve(strict=True)
+                if root not in source.parents or Path(supplied[route['id']]).is_symlink():
+                    raise ValueError('candidate origin trust file must belong to the fixture root')
+                raw = tls._read_remote_service_material(source,nofollow=True)
+                # Fixture-only explicit CA path; named references cannot be overridden.
+                tls._strict_remote_service_chain(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            trust_digests[route['id']] = digest
+            trust_files[route['id']] = write('trust-'+hashlib.sha256(route['id'].encode()).hexdigest()+'.pem',raw)
+    return cert_files,trust_files,trust_digests
+
+
 def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
                                   origin_trust_files=None, http_port, https_port,
                                   tls_internal_port, stream_module_path, native_socket_dir=None, native_ipv6=False):
@@ -2876,36 +3107,8 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
         return str(path)
 
     try:
-        cert_files, trust_files, trust_digests = {}, {}, {}
-        supplied = origin_trust_files or {}
-        required = {r['id'] for r in plan['routes'] if r['state']=='REVIEWED_INTENT' and r.get('origin_tls_name')}
-        named = {r['id'] for r in plan['routes'] if r['id'] in required and r.get('origin_trust_ref')}
-        if not isinstance(supplied,dict) or set(supplied)!=required-named:
-            raise ValueError('candidate origin trust set must match reviewed HTTPS origins')
-        for route in plan['routes']:
-            if route['state']!='REVIEWED_INTENT':
-                continue
-            if 'certificate' in route:
-                expected = route['certificate']
-                scope = expected['scope_id']
-                cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],expected)
-                if scope not in cert_files:
-                    cert_files[scope] = {'certificate':write(scope+'.crt',cert),
-                                         'private_key':write(scope+'.key',key)}
-            if route['id'] in required:
-                if route['id'] in named:
-                    raw,_ = tls._read_reviewed_origin_trust(plane.root,route['origin_trust_ref'],
-                        expected_sha256=route['origin_trust_sha256'])
-                else:
-                    source = Path(supplied[route['id']]).resolve(strict=True)
-                    if root not in source.parents or Path(supplied[route['id']]).is_symlink():
-                        raise ValueError('candidate origin trust file must belong to the fixture root')
-                    raw = tls._read_remote_service_material(source,nofollow=True)
-                    # Fixture-only explicit CA path; named references cannot be overridden.
-                    tls._strict_remote_service_chain(raw)
-                digest = hashlib.sha256(raw).hexdigest()
-                trust_digests[route['id']] = digest
-                trust_files[route['id']] = write('trust-'+hashlib.sha256(route['id'].encode()).hexdigest()+'.pem',raw)
+        cert_files,trust_files,trust_digests=_materialize_web_ingress_material(
+            plane,plan,root=root,write=write,origin_trust_files=origin_trust_files)
         (base/'nginx').mkdir(mode=0o700)
         rendered = render_web_ingress_candidate(plan,relay_bindings=relay_bindings,
             certificate_files=cert_files,origin_trust_files=trust_files,

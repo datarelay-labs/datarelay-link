@@ -975,6 +975,8 @@ class PrivateWebRelaySupervisor:
             raise ValueError("private relay ingress absence proof required")
         with self._lock:
             lane=self._lanes.get(lease_id)
+            if getattr(self,"_web_resources",None) is not None:
+                raise ValueError("shared web generation resource retirement unconfirmed")
             ingress=getattr(self,"_ingress",None)
             if (ingress is not None and ingress.owns_lease(lease_id)
                     and (not ingress.reaped() or not ingress.paths_absent())):
@@ -1193,7 +1195,8 @@ class PrivateWebRelaySupervisor:
         with self._lock:
             issued=None
             try:
-                if shared_frontend is not None and shared_frontend.blocked and path in (
+                if shared_frontend is not None and (shared_frontend.blocked
+                        or getattr(shared_frontend,"_web_stage",None) is not None) and path in (
                         '/v1/web-relay/session','/v1/web-relay/material'):
                     raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
@@ -1457,6 +1460,7 @@ class SharedRelayFrontendOwner:
         self.generation=generation
         self.reviews=[]
         self.blocked=False
+        self._web_stage=None
         with supervisor._lock:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
@@ -1479,6 +1483,8 @@ class SharedRelayFrontendOwner:
         with self.supervisor._lock:
             if self.blocked:
                 raise ValueError("shared relay frontend requires recovery")
+            if getattr(self,"_web_stage",None) is not None:
+                raise ValueError("shared web candidate owns frontend lifecycle")
             try:
                 current=self.supervisor.shared_control_reviews()
                 if tls._relay_frontend_review_digest(current)==tls._relay_frontend_review_digest(self.reviews):
@@ -1501,6 +1507,127 @@ class SharedRelayFrontendOwner:
                 self.blocked=True
                 self.retire_ingress()
                 raise
+
+    def stage_web_ingress(self,*,http_port):
+        """Derive all resources from current supervised leases, not request data.
+
+        Staging alone never writes frontend.conf, reloads nginx, or delivers
+        an activation receipt. Explicit ownership remains even on failure.
+        """
+        import hashlib
+        import pwd
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        from frp_server_config import load_config
+        with self.supervisor._lock:
+            if (self.blocked or self._web_stage is not None
+                    or getattr(self.supervisor,"_ingress",None) is not None
+                    or self.generation.web_probe is not None
+                    or self.generation.verified_web_review is not None):
+                raise ValueError("shared web staging unavailable")
+            raw=self.generation.path.read_bytes()
+            if (hashlib.sha256(raw).hexdigest()!=self.sha256
+                    or tls._web_frontend_marker(raw) is not None
+                    or tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                    or not self.generation.verify_exact(self._expected())):
+                raise ValueError("shared web prior generation unavailable")
+            reviews=self.supervisor.shared_control_reviews()
+            if tls._relay_frontend_review_digest(reviews)!=tls._relay_frontend_review_digest(self.reviews):
+                raise ValueError("shared control reviews changed")
+            plane=self.supervisor._plane
+            plan=frontend.plan_pending_web_ingress(plane)
+            bindings={}
+            reserved=set()
+            for lane in self.supervisor._lanes.values():
+                lease=lane["lease"]
+                reserved.update(frontend._web_relay_scope_ports(lease["scope"]))
+                if not self.supervisor._authority_current(lane) or not self.contains(lease):
+                    continue
+                if (lease["scope"]["plan_digest"]!=plan["digest"]
+                        or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
+                    raise ValueError("shared web lease source authority changed")
+                for r in lease["scope"]["routes"].values():
+                    rid=r["publication_id"]
+                    if rid in bindings:
+                        raise ValueError("duplicate shared web binding")
+                    bindings[rid]={"owner_id":r["owner_id"],"generation":r["generation"],
+                        "proxy_name":r["proxy_name"],"selector_digest":r["selector_digest"],
+                        "address":"127.0.0.1","port":r["relay_port"]}
+            if http_port in reserved:
+                raise ValueError("shared web HTTP port conflicts with a leased port")
+            cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            resources=frontend.NativeWebIngressResources(plane,plan,
+                workspace=self.supervisor._workspace,relay_bindings=bindings,
+                directory=cfg["isolated_source_socket_dir"],
+                worker_uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid,http_port=http_port)
+            self._web_stage={"resources":resources,"prior_sha256":self.sha256,
+                             "candidate_sha256":None,"peer":None}
+            self.supervisor._web_resources=resources
+            try:
+                resources.provision(plane)
+                web=resources.review(plane)
+                candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web)
+                digest=hashlib.sha256(candidate).hexdigest()
+                peer=resources.prepare_peer(self.generation,digest)
+                self._web_stage.update(candidate_sha256=digest,peer=peer)
+                self.generation.prepare_web_probe(peer,
+                    source_address=self.generation.verify_routes.management_contract.source_address,
+                    port=port)
+                return {"state":"STAGED","activation":"NOT_ACTIVE","config_sha256":digest,
+                        "review_digest":tls._web_frontend_review_digest(tls._web_frontend_review(web,reviews)),
+                        "routes":len(bindings),"port":port}
+            except BaseException:
+                # Preserve explicit owner on cleanup failure; never infer
+                # absence from an incomplete construction.
+                self.discard_staged_web_ingress()
+                raise
+
+    def retire_web_resources(self):
+        """Close unpublished listeners or remove reaped scheduler paths.
+
+        Material survives until the journal and running generation are clean.
+        """
+        with self.supervisor._lock:
+            stage=self._web_stage
+            if stage is None:
+                return False
+            resources=stage["resources"]
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if resources.transferred:
+                if scheduler is None or scheduler.peer is not resources.peer:
+                    raise ValueError("shared web scheduler ownership missing")
+                scheduler.retire()
+                if not scheduler.reaped():
+                    return False
+            else:
+                resources.close_untransferred()
+            resources.remove_closed_listeners()
+            return True
+
+    def discard_staged_web_ingress(self):
+        """Discard only a candidate whose original generation still owns config."""
+        import hashlib
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stage=self._web_stage
+            if stage is None:
+                return False
+            raw=self.generation.path.read_bytes()
+            if (stage["resources"].transferred
+                    or hashlib.sha256(raw).hexdigest()!=stage["prior_sha256"]
+                    or tls._web_frontend_marker(raw) is not None
+                    or tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                    or self.generation.reload_pending):
+                raise ValueError("staged web material requires generation recovery")
+            if self.generation.web_probe is not None:
+                if self.generation.web_probe.peer is not stage["peer"]:
+                    raise ValueError("staged web probe ownership mismatch")
+                self.generation.web_probe=None
+            self.retire_web_resources()
+            stage["resources"].remove_material()
+            self._web_stage=None
+            self.supervisor._web_resources=None
+            return True
 
     def start_ingress(self,peer,*,capacity=128):
         """Adopt exact reviewed listeners for the already verified generation.
@@ -1537,7 +1664,12 @@ class SharedRelayFrontendOwner:
                         "mode":"TLS_PASSTHROUGH" if item["tls_mode"]=="passthrough" else "HTTP"}
             if set(routes)!=set(reviewed):
                 raise ValueError("shared ingress lease set incomplete")
+            stage=getattr(self,"_web_stage",None)
+            if stage is not None and stage["peer"] is not peer:
+                raise ValueError("staged web ingress peer ownership mismatch")
             scheduler=SharedRelayIngressScheduler(self.supervisor,peer,routes,capacity=capacity)
+            if stage is not None:
+                stage["resources"].transfer(peer)
             self.supervisor._ingress=scheduler
             try:
                 scheduler.start()
@@ -1572,6 +1704,21 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared ingress teardown unconfirmed")
             if not scheduler.paths_absent():
                 raise ValueError("shared ingress socket path remains")
+            stage=getattr(self,"_web_stage",None)
+            if stage is not None:
+                import hashlib
+                import drlink_mcp_tls as tls
+                raw=self.generation.path.read_bytes()
+                receipt=self.generation.verified_generation
+                if (stage["resources"].peer is not scheduler.peer
+                        or self.generation.reload_pending
+                        or receipt is None or receipt[0]!=hashlib.sha256(raw).hexdigest()
+                        or tls._web_frontend_marker(raw) is not None
+                        or tls._read_private_relay_frontend_journal(self.generation.base) is not None):
+                    raise ValueError("shared web material retirement unconfirmed")
+                stage["resources"].remove_material()
+                self._web_stage=None
+                self.supervisor._web_resources=None
             self.supervisor._ingress=None
             return True
 
