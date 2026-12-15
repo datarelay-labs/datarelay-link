@@ -4089,6 +4089,38 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
         raise ValueError('frontend changed during resource retirement')
 
 
+def _installed_control_transaction_owner(base, reload_exact, verify_exact):
+    """Internal construction authority, not a public feature switch."""
+    if base != Path('/'):
+        return None
+    owner = getattr(verify_exact, '__self__', None)
+    try:
+        if (type(owner) is not NativeInstalledRelayFrontendGeneration
+                or owner.base != base
+                or owner.path != NativeSystemdFrontendIdentity.CONFIG
+                or verify_exact != owner.verify_exact
+                or reload_exact != owner.reload_exact
+                or not isinstance(owner.verify_routes, NativeRelayRouteProof)
+                or not isinstance(owner.verify_routes.management_contract,
+                                  NativeRelayManagementContract)
+                or not isinstance(owner.verify_routes.management_contract.source_observer,
+                                  NativeManagementSourceObservers)
+                or owner.verify_routes.management_contract.source_observer.root != base
+                or not owner._master_current()):
+            raise ValueError('installed relay owner unavailable')
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise McpTlsError('installed private relay requires exact current native control authority',
+                          failure_class='PROXY_CONFIG_INVALID') from exc
+    return owner
+
+
+def _require_installed_control_only(owner, record=None, resources=None):
+    if owner is not None and (not owner._master_current() or resources is not None
+            or record is not None and record['schema_version'] != 1):
+        raise McpTlsError('installed control transition unavailable or Web recovery required',
+                          failure_class='PROXY_CONFIG_INVALID')
+
+
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                    retained_reviews=None):
     """Remove interrupted private control mappings without resuming leases.
@@ -4102,15 +4134,20 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
     import base64
     from frp_control_locks import lifecycle_lock_path
     base=_root(root).resolve(strict=True)
-    if (base==Path('/') or not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact))
+    if (not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact))
             or retained_reviews is not None and not callable(retained_reviews)):
-        raise McpTlsError('private relay recovery requires isolated native authority',
+        raise McpTlsError('private relay recovery requires native authority',
                           failure_class='PROXY_CONFIG_INVALID')
+    installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
+    if installed is not None:
+        _require_installed_control_only(installed,
+            _read_private_relay_frontend_journal(base),_read_web_resource_record(base))
     if quarantine() is not True:
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
         resources=_read_web_resource_record(base)
+        _require_installed_control_only(installed,record,resources)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
@@ -4152,7 +4189,11 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 record['current_web_review'],*record['retired_web_reviews'])
         # Preserve exact empty prior bytes when available. Otherwise use the
         # current canonical renderer with no private control routes.
-        if record is not None and not record['previous_reviews']:
+        if installed is not None:
+            target,_=installed.render_candidate([])
+            _validate_frontend_candidate(path,target.decode('utf-8'))
+            state='REMOVED_PRIVATE_ROUTES'
+        elif record is not None and not record['previous_reviews']:
             target=record['previous']
             state='RESTORED_PRIOR'
         elif record is not None and not record['current_reviews']:
@@ -4187,7 +4228,12 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                   failure_class='PROXY_RELOAD_FAILED')
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
+        _require_installed_control_only(installed,record,resources)
         _store_private_relay_frontend_journal(base,journal)
+        _require_installed_control_only(installed,record,resources)
+        if installed is not None and path.read_bytes()!=observed:
+            raise McpTlsError('installed recovery frontend changed after journal commit',
+                              failure_class='PROXY_RELOAD_FAILED')
         if observed!=target:
             _write_private_relay_frontend_file(path,target)
         reload_exact()
@@ -4231,23 +4277,29 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       review_current,reload_exact,verify_exact,
                                       reviewed_web_ingress=None,web_review_current=None,
                                       web_resources=None):
-    """Apply an isolated, reviewed frontend generation and compensate on failure.
+    """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
     reload_exact must reload the exact supervised nginx instance.
     verify_exact must establish the running generation and retired-worker
     absence, including unchanged management routes, not just a config hash
-    or successful signal. No installed production caller is enabled here.
+    or successful signal. Installed control requires the exact native owner.
+    No installed public Web transition or default activation is enabled.
     This synchronous transaction cannot prove recovery after process crash;
     uncertainty must retain the lease/port quarantine.
     """
     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
     from copy import deepcopy
     base=_root(root).resolve(strict=True)
-    if (base==Path('/') or not all(callable(fn) for fn in
+    if (not all(callable(fn) for fn in
             (review_current,reload_exact,verify_exact))
             or not isinstance(expected_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',expected_sha256)):
-        raise McpTlsError('private relay transition requires isolated native authority',
+        raise McpTlsError('private relay transition requires native authority',
+                          failure_class='PROXY_CONFIG_INVALID')
+    installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
+    if installed is not None and (reviewed_web_ingress is not None
+                                  or web_review_current is not None or web_resources is not None):
+        raise McpTlsError('installed Web transition not yet qualified',
                           failure_class='PROXY_CONFIG_INVALID')
     path=base/'etc/drlink/frontend.conf'
     if not path.is_file() or path.is_symlink() or path.resolve()!=path:
@@ -4313,7 +4365,11 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
-        candidate,port=render_reviewed_relay_generation(base,current,web_input)
+        _require_installed_control_only(installed,resources=resources)
+        if installed is not None:
+            candidate,port=installed.render_candidate(current)
+        else:
+            candidate,port=render_reviewed_relay_generation(base,current,web_input)
         if resources is not None:
             if (hashlib.sha256(candidate).hexdigest()!=resources['candidate_sha256']
                     or generation.web_probe.peer.digest!=resources['candidate_sha256']
@@ -4347,8 +4403,12 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if resources is not None:
             journal.update(schema_version=3,resource_record=resources,
                            resource_phase='APPLYING',termination_identity=None)
+        _require_installed_control_only(installed,resources=resources)
         _store_private_relay_frontend_journal(base,journal)
         try:
+            _require_installed_control_only(installed,resources=resources)
+            if installed is not None and path.read_bytes()!=old:
+                raise ValueError('installed frontend changed after journal commit')
             _write_private_relay_frontend_file(path,candidate)
             reload_exact()
             if path.read_bytes()!=candidate or not confirm(candidate,current,web):
@@ -4375,6 +4435,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 observed=path.read_bytes()
                 if observed not in (old,candidate):
                     raise ValueError('frontend replaced by another writer')
+                _require_installed_control_only(installed,resources=resources)
                 if resources is not None:
                     # Stop local acceptance before rollback. Retain the
                     # original resource snapshot across journal rewrites.

@@ -2174,6 +2174,46 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 previous_reviews=[],current_reviews=[],review_current=lambda:[],
                 reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact)
 
+    def test_installed_transaction_requires_exact_bound_current_owner(self):
+        # Construct the proof object graph only. No /etc, /run, systemd,
+        # listeners, process signals or installed state are accessed.
+        generation=self.generation
+        observers=object.__new__(mcp_tls.NativeManagementSourceObservers)
+        observers.root=Path('/')
+        contract=object.__new__(mcp_tls.NativeRelayManagementContract)
+        contract.source_observer=observers
+        proof=object.__new__(mcp_tls.NativeRelayRouteProof)
+        proof.management_contract=contract
+        generation.verify_routes=proof
+        gate=mcp_tls._installed_control_transaction_owner
+        with mock.patch.object(generation,'_master_current',return_value=True):
+            self.assertIs(gate(Path('/'),generation.reload_exact,generation.verify_exact),generation)
+            with self.assertRaises(mcp_tls.McpTlsError):
+                gate(Path('/'),lambda:None,generation.verify_exact)
+            with self.assertRaises(mcp_tls.McpTlsError):
+                gate(Path('/'),generation.reload_exact,lambda _:True)
+            observers.root=Path('/foreign')
+            with self.assertRaises(mcp_tls.McpTlsError):
+                gate(Path('/'),generation.reload_exact,generation.verify_exact)
+        observers.root=Path('/')
+        with mock.patch.object(generation,'_master_current',return_value=False):
+            with self.assertRaises(mcp_tls.McpTlsError):
+                gate(Path('/'),generation.reload_exact,generation.verify_exact)
+        self.assertIsNone(gate(Path('/isolated'),lambda:None,lambda _:True))
+
+    def test_installed_control_transaction_refuses_web_and_lost_owner(self):
+        generation=self.generation
+        guard=mcp_tls._require_installed_control_only
+        with mock.patch.object(generation,'_master_current',return_value=True):
+            guard(generation,{'schema_version':1})
+            for record,resources in (({'schema_version':2},None),
+                                     ({'schema_version':3},None),(None,{})):
+                with self.subTest(record=record,resources=resources), self.assertRaises(mcp_tls.McpTlsError):
+                    guard(generation,record,resources)
+        with mock.patch.object(generation,'_master_current',return_value=False):
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(generation)
+
     def test_unqualified_installed_generation_does_not_capture_systemd_owner(self):
         with mock.patch.object(mcp_tls,'NativeSystemdFrontendIdentity') as owner:
             with self.assertRaises(ValueError):
