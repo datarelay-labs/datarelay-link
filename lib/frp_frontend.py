@@ -5023,8 +5023,18 @@ def main(argv=None):
     parser.add_argument('--external-root', default=None)
     parser.add_argument('--external-intent-digest', action='store_true')
     parser.add_argument('--assert-web-relay-quiescent', action='store_true')
+    parser.add_argument('--recover-installed-web-before-start', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
+    if args.recover_installed_web_before_start:
+        import drlink_mcp_tls as tls
+        # Ordinary installs (including older systemd) do not need the
+        # installed-generation identity check unless relay evidence exists.
+        try:
+            tls.recover_installed_web_before_start()
+        except (OSError,ValueError,tls.McpTlsError) as exc:
+            parser.exit(1,'ERROR: %s\n'%exc)
+        return
     if args.assert_web_relay_quiescent:
         if args.external_root is None:
             parser.error('--external-root is required for Relay maintenance validation')

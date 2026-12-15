@@ -4532,8 +4532,6 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
                 resources is None and record['resource_phase']=='RETIRING')):
         raise ValueError('cold Web recovery requires exact bound journal')
     snapshot=record['resource_record']
-    if not _installed_reboot_resources_absent(snapshot):
-        raise ValueError('prior-boot Web resource absence unconfirmed')
     if observed==record['previous']:
         reviews=record['previous_reviews']
         web=record['previous_web_review']
@@ -4560,12 +4558,27 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         'termination_identity':record['termination_identity']}
 
 
+def recover_installed_web_before_start():
+    """Service entrypoint: ordinary startup unchanged, retained evidence
+    requires the existing exact recovery transaction before nginx runs.
+    """
+    base=Path('/')
+    path=NativeSystemdFrontendIdentity.CONFIG
+    raw=path.read_bytes()
+    if (not os.path.lexists(_private_relay_frontend_journal_path(base))
+            and not os.path.lexists(_web_resource_record_path(base))
+            and _relay_frontend_marker(raw) is None and _web_frontend_marker(raw) is None):
+        return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+    return prepare_installed_reboot_web_frontend()
+
+
 def prepare_installed_reboot_web_frontend():
-    """Internal prestart recovery for a prior-boot bound Web generation.
+    """Internal prestart recovery for a bound Web generation.
 
     No listener start, reload, ACL change, journal clearance or port release.
     The subsequent live owner must independently prove retirement. Ordinary
-    installs are unaffected; same-boot or legacy uncertain state is rejected.
+    installs are unaffected. Resource absence and cleanup are deliberately
+    deferred to the existing exact running-generation retirement proof.
     """
     from drlink_control_plane import ControlPlane
     from frp_control_locks import acquire_maintenance_locks
@@ -4597,8 +4610,7 @@ def prepare_installed_reboot_web_frontend():
         def current():
             return (_installed_frontend_prestart_identity()==identity
                     and cfg_path.read_bytes()==before and path.read_bytes()==observed
-                    and _read_web_resource_record(base)==resources
-                    and _installed_reboot_resources_absent(journal['resource_record']))
+                    and _read_web_resource_record(base)==resources)
         if not current() or _read_private_relay_frontend_journal(base)!=record:
             raise ValueError('cold recovery authority changed before quarantine')
         plane=ControlPlane('/')

@@ -2774,6 +2774,43 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 clear.assert_not_called()
                 self.assertTrue(journal.exists())
 
+    def test_frontend_service_entrypoint_only_recovers_retained_evidence(self):
+        fe=self.fe
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'frontend.conf'
+            journal=Path(tmp)/'journal.json'
+            resources=Path(tmp)/'resources.json'
+            path.write_bytes(b'ordinary frontend')
+            with mock.patch.object(mcp_tls.NativeSystemdFrontendIdentity,'CONFIG',path), \
+                    mock.patch.object(mcp_tls,'_private_relay_frontend_journal_path',return_value=journal), \
+                    mock.patch.object(mcp_tls,'_web_resource_record_path',return_value=resources), \
+                    mock.patch.object(mcp_tls,'prepare_installed_reboot_web_frontend',
+                        return_value={'state':'PREPARED_RETIREMENT'}) as prepare:
+                fe.main(['--recover-installed-web-before-start'])
+                prepare.assert_not_called()
+                journal.write_bytes(b'fixture')
+                fe.main(['--recover-installed-web-before-start'])
+                prepare.assert_called_once_with()
+                journal.unlink()
+                resources.symlink_to(Path(tmp)/'missing')
+                fe.main(['--recover-installed-web-before-start'])
+                self.assertEqual(prepare.call_count,2)
+                resources.unlink()
+                path.write_bytes(mcp_tls._PRIVATE_RELAY_FRONTEND_MARKER+b'a'*64+b'\n')
+                fe.main(['--recover-installed-web-before-start'])
+                self.assertEqual(prepare.call_count,3)
+
+    def test_same_boot_bound_journal_can_prepare_clean_config_without_reaping(self):
+        record,resources=self._reboot_web_record_fixture()
+        with mock.patch.object(mcp_tls,'_installed_reboot_resources_absent',return_value=False) as absence, \
+                mock.patch.object(mcp_tls,'_remove_retired_web_resources') as remove:
+            journal=mcp_tls._plan_installed_reboot_web_retirement(
+                record['candidate'],b'ordinary frontend',record,resources)
+            self.assertEqual(journal['resource_phase'],'RETIRING')
+            self.assertEqual(journal['resource_record'],resources)
+            absence.assert_not_called()
+            remove.assert_not_called()
+
     def test_frontend_prestart_refuses_wrong_process_and_live_master(self):
         cls=mcp_tls.NativeSystemdFrontendIdentity
         values={'Id':cls.UNIT,'ActiveState':'activating','SubState':'start-pre',

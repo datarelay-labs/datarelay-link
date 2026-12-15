@@ -326,6 +326,65 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             factory.assert_not_called()
             handler.assert_not_called()
 
+    def test_installed_recovery_waits_for_dependencies_without_attempting_recovery(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(tls.NativeSystemdFrontendIdentity,'_unit',side_effect=[
+                    ValueError('not running'),(123,'fixture','fixture'),(123,'fixture','fixture')]), \
+                mock.patch.object(frontend,'InstalledNativeSourceTopology'), \
+                mock.patch.object(tls,'NativeMcpSourceObserverClient',
+                    side_effect=[FileNotFoundError('not ready'),mock.Mock()]), \
+                mock.patch.object(tls,'installed_relay_management_contract') as build:
+            factory=self.mod._InstalledRelayRecoveryFactory(allocator,observer)
+            self.assertFalse(factory.ready())
+            self.assertFalse(factory.ready())
+            self.assertTrue(factory.ready())
+            self.assertFalse(factory._attempted)
+            build.assert_not_called()
+
+    def test_allocator_main_selects_recovery_only_with_explicit_mode(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={'listen_host':'127.0.0.1'}
+        for explicit in (False,True):
+            args=['frp-port-allocator.py','--config',allocator.config_path]
+            if explicit:
+                args.append('--native-relay-recovery')
+            with self.subTest(explicit=explicit), \
+                    mock.patch.object(sys,'argv',args), \
+                    mock.patch.object(self.mod,'Allocator',return_value=allocator), \
+                    mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                    mock.patch('frp_infrastructure_ports.web_relay_port_pool',return_value={18000,18001,18002,18003}), \
+                    mock.patch.object(tls,'NativeManagementSourceObserver') as observer, \
+                    mock.patch.object(self.mod,'_InstalledRelayRecoveryFactory') as factory, \
+                    mock.patch('drlink_upgrade_reconcile.reconcile_from_allocator',return_value={'ok':True}), \
+                    mock.patch.object(self.mod,'cfg_allocator_listen_port',return_value=6099), \
+                    mock.patch.object(self.mod,'allocator_ssl_context') as ssl_context, \
+                    mock.patch.object(self.mod,'make_allocator_server') as make:
+                self.mod.main()
+                expected_observer=observer.return_value if explicit else None
+                expected_factory=factory.return_value if explicit else None
+                make.assert_called_once_with(allocator,'127.0.0.1',6099,ssl_context.return_value,
+                    native_source_observer=expected_observer,native_relay_owner_factory=expected_factory)
+                make.return_value.serve_forever.assert_called_once()
+                make.return_value.server_close.assert_called_once()
+                if explicit:
+                    factory.assert_called_once_with(allocator,expected_observer)
+                else:
+                    observer.assert_not_called()
+                    factory.assert_not_called()
+
     def test_installed_recovery_factory_defers_canonical_contract_and_never_replays_failure(self):
         from unittest import mock
         import drlink_mcp_tls as tls

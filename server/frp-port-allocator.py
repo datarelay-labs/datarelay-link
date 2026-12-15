@@ -5815,6 +5815,21 @@ class _InstalledRelayRecoveryFactory:
             raise ValueError('installed relay recovery requires canonical allocator observation contract')
         tls._require_installed_source_service('drlink-allocator.service')
 
+    def ready(self):
+        # Startup dependencies may not be ready while this service is
+        # already accepting ordinary management. Observation is read-only;
+        # no recovery attempt is made until the existing owners exist.
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        try:
+            self.assert_current()
+            tls.NativeSystemdFrontendIdentity._unit()
+            frontend.InstalledNativeSourceTopology()
+            tls.NativeMcpSourceObserverClient('/',tls._INSTALLED_MCP_CONTROL_SOCKET,installed=True)
+            return True
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+            return False
+
     def __call__(self):
         import drlink_mcp_tls as tls
         self.assert_current()
@@ -5879,7 +5894,7 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                           native_relay_owner_factory=None):
     # Baseline proof needs an already-serving backend. Construct the owner
     # from the existing service lifecycle, not the accept loop or an HTTP
-    # request. Installed main() still does not select the isolated path.
+    # request. Installed recovery is selected only by the explicit internal service mode.
     root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
     installed_factory=None
     if native_relay_owner_factory is not None:
@@ -5994,6 +6009,11 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
             try:
                 if self.native_relay_closing:
                     return
+                if installed_factory is not None and not installed_factory.ready():
+                    with self._relay_state_lock:
+                        self._relay_start_attempted=False
+                        self._relay_next=time.monotonic()+5
+                    return
                 owner=native_relay_owner_factory()
                 self.attach_native_relay_owner(owner)
             except Exception:
@@ -6046,7 +6066,8 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                         target=None
                         name=None
                         if (native_relay_owner_factory is not None
-                                and self.native_relay_owner is None and not self._relay_start_attempted):
+                                and self.native_relay_owner is None and not self._relay_start_attempted
+                                and (installed_factory is None or time.monotonic()>=self._relay_next)):
                             self._relay_start_attempted=True
                             target=self._start_native_relay_owner
                             name='drlink-native-relay-start'
@@ -6123,16 +6144,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
     parser.add_argument('--observe-native-source',action='store_true')
+    parser.add_argument('--native-relay-recovery',action='store_true',help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     allocator = Allocator(args.config)
     observer=None
-    if args.observe_native_source:
+    factory=None
+    if args.native_relay_recovery:
+        from frp_infrastructure_ports import web_relay_port_pool
+        if not web_relay_port_pool(allocator.cfg):
+            raise SystemExit('ERROR: native relay requires an explicit private relay pool')
+    if args.observe_native_source or args.native_relay_recovery:
         from drlink_mcp_tls import NativeManagementSourceObserver
         root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve(strict=True)
         if root!=Path('/') or Path(args.config)!=Path('/etc/drlink/config.json'):
             raise SystemExit('ERROR: installed source observation requires canonical Server config')
         observer=NativeManagementSourceObserver(root,installed_service='drlink-allocator.service')
+        if args.native_relay_recovery:
+            factory=_InstalledRelayRecoveryFactory(allocator,observer)
     try:
         allocator.load_registry()
     except RegistrySchemaError as exc:
@@ -6168,8 +6197,8 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    # Observation only; no installed relay owner or factory is selected.
-    server = make_allocator_server(allocator, host, port, context,native_source_observer=observer)
+    server = make_allocator_server(allocator, host, port, context,native_source_observer=observer,
+                                   native_relay_owner_factory=factory)
     try:
         server.enable_native_ingress()
         server.enable_native_deferred()
