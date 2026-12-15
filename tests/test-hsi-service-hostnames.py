@@ -1685,6 +1685,42 @@ class HsiServiceHostnames(unittest.TestCase):
                      mock.patch.object(probe,"_accept",return_value=ingress):
                     self.assertEqual(probe._positive(route,expected,set()),accepted)
 
+    def test_native_probe_reader_rejects_slow_trickle_after_absolute_deadline(self):
+        tls=drlink_mcp_tls
+        conn=mock.Mock()
+        conn.recv_into.return_value=1
+        reader=tls._NativeProbeReader(conn,10.0)
+        with mock.patch.object(tls.time,"monotonic",side_effect=[8.5,8.6,9.5,10.1]):
+            self.assertEqual(reader.readinto(bytearray(8)),1)
+            with self.assertRaises(TimeoutError):
+                reader.readinto(bytearray(8))
+        self.assertEqual(conn.settimeout.call_args_list,[mock.call(1.5),mock.call(0.5)])
+        reader.close()
+        conn.close.assert_not_called()
+
+    def test_native_route_proof_does_not_start_next_probe_after_deadline(self):
+        tls=drlink_mcp_tls
+        review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
+        proof=tls.NativeRelayRouteProof(port=443,
+            management={"hostname":"control.example.test","ca_pem":"fixture","fingerprint":"b"*64},
+            relay_peers=lambda:{"relay.example.test":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}},
+            retired_names=lambda:set(),management_contract=lambda _:True)
+        expected={"reviews":[review],"review_digest":tls._relay_frontend_review_digest([review])}
+        with mock.patch.object(tls.time,"monotonic",side_effect=[1.0,1.5,3.0]), \
+             mock.patch.object(tls,"_probe_private_relay_tls",return_value=True) as control, \
+             mock.patch.object(tls,"_probe_relay_management_health") as health:
+            self.assertFalse(proof(expected,deadline=2.0))
+            self.assertEqual(control.call_args.kwargs["deadline"],2.0)
+            health.assert_not_called()
+
+    def test_native_source_observer_expired_deadline_does_not_arm(self):
+        tls=drlink_mcp_tls
+        observer=tls.NativeManagementSourceObserver(self.tmp)
+        with mock.patch.object(tls.time,"monotonic",return_value=10.0):
+            with self.assertRaises(TimeoutError):
+                observer.arm("a"*32,"/healthz",deadline=9.0)
+        self.assertEqual(observer.pending,{})
+
     def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
         tls=drlink_mcp_tls
         review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
@@ -1698,7 +1734,7 @@ class HsiServiceHostnames(unittest.TestCase):
              mock.patch.object(tls,"_probe_relay_management_health",return_value=True), \
              mock.patch.object(tls,"_probe_absent_relay_sni",return_value=True) as absent:
             self.assertTrue(proof(expected))
-            absent.assert_called_once_with(443,"retired.example.test")
+            absent.assert_called_once_with(443,"retired.example.test",deadline=None)
             self.assertFalse(proof({**expected,"review_digest":"0"*64}))
             proof.management_contract=lambda _:False
             self.assertFalse(proof(expected))

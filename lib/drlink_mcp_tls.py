@@ -16,6 +16,8 @@ library (Let's Encrypt / Certbot ACME client) against a configurable directory.
 from __future__ import annotations
 
 import hashlib
+import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -2520,7 +2522,51 @@ def _clear_private_relay_frontend_journal(base):
 
 
 
-def _probe_private_relay_tls(port,hostname,ca_pem,fingerprint,*,timeout=2):
+def _native_probe_remaining(deadline,cap=2):
+    remaining=cap if deadline is None else min(cap,deadline-time.monotonic())
+    if remaining<=0:
+        raise TimeoutError('native generation proof deadline exceeded')
+    return remaining
+
+
+class _NativeProbeReader(io.RawIOBase):
+    """Recompute the absolute budget on every buffered HTTP/IPC read.
+
+    Socket inactivity timeouts alone allow a slow trickle of bytes to
+    extend the total probe indefinitely. Do not transfer socket ownership.
+    """
+    def __init__(self,conn,deadline):
+        super().__init__()
+        self.conn=conn
+        self.deadline=deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self,buffer):
+        self.conn.settimeout(_native_probe_remaining(self.deadline))
+        count=self.conn.recv_into(buffer)
+        _native_probe_remaining(self.deadline)
+        return count
+
+
+class _NativeProbeHTTPTransport:
+    def __init__(self,conn,deadline):
+        self.conn=conn
+        self.deadline=deadline
+
+    def makefile(self,mode):
+        if mode!='rb':
+            raise ValueError('native HTTP probe requires read-only transport')
+        return io.BufferedReader(_NativeProbeReader(self.conn,self.deadline))
+
+
+def _native_probe_deadline(timeout,deadline):
+    own=time.monotonic()+timeout
+    return min(own,deadline) if deadline is not None else own
+
+
+def _probe_private_relay_tls(port,hostname,ca_pem,fingerprint,*,timeout=2,deadline=None):
     """Observe the exact TLS 1.3 peer without possessing an Agent credential.
 
     Only certificate routing is verified here. No FRP Login, token, client
@@ -2529,32 +2575,37 @@ def _probe_private_relay_tls(port,hostname,ca_pem,fingerprint,*,timeout=2):
     """
     if not isinstance(fingerprint,str) or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
         return False
+    deadline=_native_probe_deadline(timeout,deadline)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version=ssl.TLSVersion.TLSv1_3
     ctx.maximum_version=ssl.TLSVersion.TLSv1_3
     ctx.load_verify_locations(cadata=ca_pem)
     try:
-        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+        with socket.create_connection(('127.0.0.1',port),timeout=_native_probe_remaining(deadline,timeout)) as raw:
+            raw.settimeout(_native_probe_remaining(deadline,timeout))
             with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
                 if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=fingerprint:
                     return False
                 try:
                     # TLS 1.3 can expose the server certificate before the
                     # peer's required-client-certificate alert is consumed.
+                    tls.settimeout(_native_probe_remaining(deadline,timeout))
                     tls.recv(1)
                 except ssl.SSLError as exc:
-                    return exc.reason=='TLSV13_ALERT_CERTIFICATE_REQUIRED'
+                    return (_native_probe_remaining(deadline,timeout)>0
+                            and exc.reason=='TLSV13_ALERT_CERTIFICATE_REQUIRED')
                 return False
     except (OSError,ValueError):
         return False
 
 
-def _probe_absent_relay_sni(port,hostname,*,timeout=2,address='127.0.0.1'):
+def _probe_absent_relay_sni(port,hostname,*,timeout=2,address='127.0.0.1',deadline=None):
     """Demand immediate EOF/reset before any TLS response, not a timeout.
 
     Send a standard ClientHello from a memory BIO, without credentials.
     No unverified TLS session is established and no application data is sent.
     """
+    deadline=_native_probe_deadline(timeout,deadline)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     incoming,outgoing=ssl.MemoryBIO(),ssl.MemoryBIO()
     tls=ctx.wrap_bio(incoming,outgoing,server_side=False,server_hostname=hostname)
@@ -2567,17 +2618,19 @@ def _probe_absent_relay_sni(port,hostname,*,timeout=2,address='127.0.0.1'):
     if not hello:
         return False
     try:
-        with socket.create_connection((address,port),timeout=timeout) as raw:
+        with socket.create_connection((address,port),timeout=_native_probe_remaining(deadline,timeout)) as raw:
+            raw.settimeout(_native_probe_remaining(deadline,timeout))
             raw.sendall(hello)
+            raw.settimeout(_native_probe_remaining(deadline,timeout))
             try:
-                return raw.recv(1)==b''
+                return raw.recv(1)==b'' and _native_probe_remaining(deadline,timeout)>0
             except ConnectionResetError:
-                return True
+                return _native_probe_remaining(deadline,timeout)>0
     except OSError:
         return False
 
 
-def _probe_retired_relay_default_peer(port,hostname,management,*,timeout=2,address='127.0.0.1'):
+def _probe_retired_relay_default_peer(port,hostname,management,*,timeout=2,address='127.0.0.1',deadline=None):
     """Observe the legacy HTTPS default only for a negative SNI probe.
 
     With no stream routes the pre-existing HTTPS listener may present its
@@ -2586,36 +2639,43 @@ def _probe_retired_relay_default_peer(port,hostname,management,*,timeout=2,addre
     probe. Do not send credentials/application bytes or accept this as an
     authenticated connection to the retired identity.
     """
+    deadline=_native_probe_deadline(timeout,deadline)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname=False  # Deliberately different SNI; exact known leaf pin below.
     ctx.load_verify_locations(cadata=management['ca_pem'])
     try:
-        with socket.create_connection((address,port),timeout=timeout) as raw:
+        with socket.create_connection((address,port),timeout=_native_probe_remaining(deadline,timeout)) as raw:
+            raw.settimeout(_native_probe_remaining(deadline,timeout))
             with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
-                return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()==management['fingerprint']
+                return (_native_probe_remaining(deadline,timeout)>0 and
+                        hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()==management['fingerprint'])
     except (OSError,ValueError):
         return False
 
 
-def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2):
+def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2,deadline=None):
     """Check the existing allocator HTTPS route with its exact trusted leaf."""
     import http.client
+    deadline=_native_probe_deadline(timeout,deadline)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(cadata=ca_pem)
     try:
-        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+        with socket.create_connection(('127.0.0.1',port),timeout=_native_probe_remaining(deadline,timeout)) as raw:
+            raw.settimeout(_native_probe_remaining(deadline,timeout))
             with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
                 if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=fingerprint:
                     return False
+                tls.settimeout(_native_probe_remaining(deadline,timeout))
                 tls.sendall(('GET /healthz HTTP/1.1\r\nHost: '+hostname+
                              '\r\nConnection: close\r\n\r\n').encode('ascii'))
-                response=http.client.HTTPResponse(tls)
+                response=http.client.HTTPResponse(_NativeProbeHTTPTransport(tls,deadline))
                 response.begin()
                 data=response.read(16385)
                 if response.status!=200 or len(data)>16384:
                     return False
                 result=json.loads(data)
-                return isinstance(result,dict) and result.get('status')=='ok'
+                return (_native_probe_remaining(deadline,timeout)>0 and
+                        isinstance(result,dict) and result.get('status')=='ok')
     except (OSError,ValueError,http.client.HTTPException):
         return False
 
@@ -2638,16 +2698,21 @@ class NativeManagementSourceObserver:
         self.lock=threading.Lock()
         self.pending={}
 
-    def arm(self,nonce,path):
+    def arm(self,nonce,path,*,deadline=None):
         if (not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce)
                 or path not in ('/healthz','/.well-known/oauth-protected-resource/mcp')):
             raise ValueError('invalid native source observation probe')
-        with self.lock:
+        if not self.lock.acquire(timeout=_native_probe_remaining(deadline)):
+            raise TimeoutError('native source observer lock deadline exceeded')
+        try:
             now=time.monotonic()
             self.pending={k:v for k,v in self.pending.items() if v['deadline']>now}
             if nonce in self.pending or len(self.pending)>=64:
                 raise ValueError('native source observation capacity unavailable')
-            self.pending[nonce]={'path':path,'deadline':now+10,'source':None,'observed':False}
+            self.pending[nonce]={'path':path,'deadline':min(now+10,deadline) if deadline is not None else now+10,
+                                 'source':None,'observed':False}
+        finally:
+            self.lock.release()
 
     def observe(self,peer,headers,path):
         from frp_client_registry import request_source_ip
@@ -2664,13 +2729,17 @@ class NativeManagementSourceObserver:
             item['source']=request_source_ip(peer,headers)
             item['observed']=True
 
-    def __call__(self,nonce,path):
-        with self.lock:
+    def __call__(self,nonce,path,*,deadline=None):
+        if not self.lock.acquire(timeout=_native_probe_remaining(deadline)):
+            raise TimeoutError('native source observer lock deadline exceeded')
+        try:
             item=self.pending.pop(nonce,None)
             if (item is None or item['path']!=path or item['deadline']<=time.monotonic()
                     or not item['observed']):
                 return None
             return item['source']
+        finally:
+            self.lock.release()
 
 
 
@@ -2698,36 +2767,39 @@ class NativeMcpSourceObserverClient:
             raise ValueError('native MCP source observer socket is not owner-only')
         return info.st_dev,info.st_ino
 
-    def _call(self,op,nonce,path):
+    def _call(self,op,nonce,path,*,deadline=None):
         import struct
         from frp_frontend import _unique_json
         if (path!='/.well-known/oauth-protected-resource/mcp'
                 or not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce)
                 or self._socket_identity()!=self.identity):
             raise ValueError('native MCP source observation scope mismatch')
+        deadline=_native_probe_deadline(2,deadline)
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
-            conn.settimeout(2)
+            conn.settimeout(_native_probe_remaining(deadline))
             conn.connect(str(self.path))
             _,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if uid!=os.geteuid() or self._socket_identity()!=self.identity:
                 raise ValueError('native MCP source observer peer changed')
+            conn.settimeout(_native_probe_remaining(deadline))
             conn.sendall(json.dumps({'op':op,'nonce':nonce,'path':path}).encode()+b'\n')
             conn.shutdown(socket.SHUT_WR)
-            with conn.makefile('rb') as stream:
+            with io.BufferedReader(_NativeProbeReader(conn,deadline)) as stream:
                 raw=stream.readline(4097)
             if len(raw)>4096 or not raw.endswith(b'\n'):
                 raise ValueError('invalid native MCP source observation response')
             reply=json.loads(raw,object_pairs_hook=_unique_json)
             if not isinstance(reply,dict) or reply.get('ok') is not True:
                 raise ValueError('native MCP source observation unavailable')
+            _native_probe_remaining(deadline)
             return reply
 
-    def arm(self,nonce,path):
-        if self._call('native_source_arm',nonce,path)!={'ok':True}:
+    def arm(self,nonce,path,*,deadline=None):
+        if self._call('native_source_arm',nonce,path,deadline=deadline)!={'ok':True}:
             raise ValueError('native MCP source observation arm rejected')
 
-    def __call__(self,nonce,path):
-        reply=self._call('native_source_read',nonce,path)
+    def __call__(self,nonce,path,*,deadline=None):
+        reply=self._call('native_source_read',nonce,path,deadline=deadline)
         if set(reply)!={'ok','source'} or not isinstance(reply['source'],str):
             return None
         return reply['source']
@@ -2751,11 +2823,11 @@ class NativeManagementSourceObservers:
             return self.mcp
         raise ValueError('unknown native management observation path')
 
-    def arm(self,nonce,path):
-        self._backend(path).arm(nonce,path)
+    def arm(self,nonce,path,*,deadline=None):
+        self._backend(path).arm(nonce,path,deadline=deadline)
 
-    def __call__(self,nonce,path):
-        return self._backend(path)(nonce,path)
+    def __call__(self,nonce,path,*,deadline=None):
+        return self._backend(path)(nonce,path,deadline=deadline)
 
 
 class NativeRelayManagementContract:
@@ -2790,9 +2862,10 @@ class NativeRelayManagementContract:
         self.source_address=str(address)
         self.source_observer=source_observer
 
-    def _request(self,peer,path,*,websocket=False):
+    def _request(self,peer,path,*,websocket=False,deadline=None):
         import base64
         import http.client
+        deadline=_native_probe_deadline(2,deadline)
         nonce=secrets.token_hex(16)
         key=base64.b64encode(secrets.token_bytes(16)).decode('ascii')
         host=peer['hostname']
@@ -2808,24 +2881,27 @@ class NativeRelayManagementContract:
                       'Sec-WebSocket-Version: 13','Sec-WebSocket-Key: '+key]
         else:
             headers+=['Connection: close','Accept: application/json']
-        if not websocket and isinstance(self.source_observer,(NativeManagementSourceObserver,NativeManagementSourceObservers)):
-            self.source_observer.arm(nonce,path)
-        with socket.create_connection(('127.0.0.1',self.port),timeout=2,
+        if not websocket and isinstance(self.source_observer,(
+                NativeManagementSourceObserver,NativeManagementSourceObservers,NativeMcpSourceObserverClient)):
+            self.source_observer.arm(nonce,path,deadline=deadline)
+        with socket.create_connection(('127.0.0.1',self.port),timeout=_native_probe_remaining(deadline),
                                       source_address=(self.source_address,0)) as raw:
             if raw.getsockname()[0]!=self.source_address:
                 return False
+            raw.settimeout(_native_probe_remaining(deadline))
             with ctx.wrap_socket(raw,server_hostname=host) as tls:
                 if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=peer['fingerprint']:
                     return False
+                tls.settimeout(_native_probe_remaining(deadline))
                 tls.sendall(('\r\n'.join(headers)+'\r\n\r\n').encode('ascii'))
-                response=http.client.HTTPResponse(tls)
+                response=http.client.HTTPResponse(_NativeProbeHTTPTransport(tls,deadline))
                 response.begin()
                 if websocket:
                     accept=base64.b64encode(hashlib.sha1((key+
                         '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')).digest()).decode('ascii')
                     # Stock FRP WSS handshake is only transport compatibility;
                     # it is not an authoritative original-source receipt.
-                    return (response.status==101
+                    return (_native_probe_remaining(deadline)>0 and response.status==101
                         and response.getheader('Upgrade','').lower()=='websocket'
                         and 'upgrade' in {v.strip().lower() for v in response.getheader('Connection','').split(',')}
                         and response.getheader('Sec-WebSocket-Accept')==accept)
@@ -2846,14 +2922,22 @@ class NativeRelayManagementContract:
                    and not resource.username and not resource.password
                    and isinstance(servers,list) and bool(servers)
                    and all(isinstance(v,str) and urlsplit(v).scheme=='https' for v in servers))
-        return (valid and self.source_observer(nonce,path)==self.source_address)
+        if not valid:
+            return False
+        _native_probe_remaining(deadline)
+        if isinstance(self.source_observer,(NativeManagementSourceObserver,NativeManagementSourceObservers,NativeMcpSourceObserverClient)):
+            source=self.source_observer(nonce,path,deadline=deadline)
+        else:
+            source=self.source_observer(nonce,path)
+        return _native_probe_remaining(deadline)>0 and source==self.source_address
 
-    def __call__(self,expected):
+    def __call__(self,expected,*,deadline=None):
         try:
-            return (self._request(self.control,'/healthz')
-                    and self._request(self.control,'/~!frp',websocket=True)
-                    and self._request(self.mcp,'/.well-known/oauth-protected-resource/mcp'))
-        except (OSError,ValueError,TypeError,KeyError):
+            _native_probe_remaining(deadline)
+            return (self._request(self.control,'/healthz',deadline=deadline)
+                    and self._request(self.control,'/~!frp',websocket=True,deadline=deadline)
+                    and self._request(self.mcp,'/.well-known/oauth-protected-resource/mcp',deadline=deadline))
+        except (OSError,ValueError,TypeError,KeyError,http.client.HTTPException):
             return False
 
 
@@ -3209,9 +3293,9 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                             if exc.errno==errno.ECONNREFUSED:
                                 continue
                             return False
-                    if not (_probe_absent_relay_sni(port,route['hostname'],address=address,timeout=budget())
+                    if not (_probe_absent_relay_sni(port,route['hostname'],address=address,timeout=budget(),deadline=deadline)
                             or not expected['reviews'] and _probe_retired_relay_default_peer(
-                                port,route['hostname'],management,address=address,timeout=budget())):
+                                port,route['hostname'],management,address=address,timeout=budget(),deadline=deadline)):
                         return False
             for address in addresses:
                 try:
@@ -3260,8 +3344,9 @@ class NativeRelayRouteProof:
         self.retired_names=retired_names
         self.management_contract=management_contract
 
-    def __call__(self,expected):
+    def __call__(self,expected,*,deadline=None):
         try:
+            _native_probe_remaining(deadline)
             reviews=expected['reviews']
             # Control-only proof cannot qualify public web routes or absence.
             if expected.get('web_review') is not None or expected.get('retired_web_reviews'):
@@ -3279,20 +3364,28 @@ class NativeRelayRouteProof:
             if self.management['hostname'] in names|retired:
                 return False
             for r in reviews:
+                _native_probe_remaining(deadline)
                 if r['control_port']!=self.port:
                     return False
                 name=r['control_tls_name']
                 peer=peers[name]
                 if (peer['review']!=r or not _probe_private_relay_tls(self.port,name,
-                    peer['ca_pem'],peer['fingerprint'])):
+                    peer['ca_pem'],peer['fingerprint'],deadline=deadline)):
                     return False
-            if not _probe_relay_management_health(self.port,**self.management):
+            _native_probe_remaining(deadline)
+            if not _probe_relay_management_health(self.port,**self.management,deadline=deadline):
                 return False
             for name in sorted(retired):
-                if not _probe_absent_relay_sni(self.port,name):
-                    if names or not _probe_retired_relay_default_peer(self.port,name,self.management):
+                _native_probe_remaining(deadline)
+                if not _probe_absent_relay_sni(self.port,name,deadline=deadline):
+                    if names or not _probe_retired_relay_default_peer(self.port,name,self.management,deadline=deadline):
                         return False
-            return self.management_contract(expected) is True
+            _native_probe_remaining(deadline)
+            if isinstance(self.management_contract,NativeRelayManagementContract):
+                result=self.management_contract(expected,deadline=deadline)
+            else:
+                result=self.management_contract(expected)
+            return result is True and _native_probe_remaining(deadline)>0
         except (OSError,ValueError,KeyError,TypeError):
             return False
 
@@ -3490,12 +3583,14 @@ class NativeRelayFrontendGeneration:
         web=expected.get('web_review')
         retired=expected.get('retired_web_reviews')
         if web is None and not retired:
+            if isinstance(self.verify_routes,NativeRelayRouteProof):
+                return self.verify_routes(expected,deadline=deadline) is True
             return self.verify_routes(expected) is True
         proof=self.verify_routes
         if not isinstance(proof,NativeRelayRouteProof) or web is not None and retired:
             return False
         control={k:expected[k] for k in ('config_sha256','review_digest','reviews')}
-        if proof(control) is not True:
+        if proof(control,deadline=deadline) is not True:
             return False
         if web is not None:
             probe=self.web_probe
