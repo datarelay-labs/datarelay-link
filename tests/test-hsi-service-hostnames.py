@@ -1792,6 +1792,12 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertIsNone(tls._read_private_relay_frontend_journal(root))
 
     def test_bound_web_journal_keeps_original_resource_identity_through_retirement(self):
+        self._assert_bound_web_journal_identity(None)
+
+    def test_generation_bound_web_journal_keeps_original_resource_identity(self):
+        self._assert_bound_web_journal_identity("e"*32)
+
+    def _assert_bound_web_journal_identity(self,socket_generation):
         import base64
         import hashlib
         from copy import deepcopy
@@ -1808,17 +1814,26 @@ class HsiServiceHostnames(unittest.TestCase):
                   "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
                   "application":"http","tls_mode":None,"certificate":None,
                   "origin_tls_name":None,"origin_trust_sha256":None}]}
+        if socket_generation is not None:
+            web["socket_generation"]=socket_generation
         candidate=(tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(web).encode()+b"\n"+
             tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\ncandidate")
         directory=root/"web-sockets"
         material=root/"shared-web-test"
-        socket_path=frp_frontend.native_ingress_socket_path(directory,web["routes"][0])
+        socket_path=frp_frontend.native_ingress_socket_path(directory,web["routes"][0],
+            socket_generation=socket_generation)
         resource=dict(schema_version=1,transaction_id="e"*32,plan_digest=web["plan_digest"],
             prior_sha256=hashlib.sha256(prior).hexdigest(),
             candidate_sha256=hashlib.sha256(candidate).hexdigest(),phase="STAGED",
             directory=str(directory),directory_identity=[1,2],material_dir=str(material),
             material_identity=[1,3],worker_uid=1000,files={},sockets={socket_path:[1,4]},pending=None)
+        if socket_generation is not None:
+            resource["socket_generation"]=socket_generation
         digest=tls._store_web_resource_record(root,resource,previous_digest=None)
+        if socket_generation is not None:
+            with self.assertRaisesRegex(ValueError,"generation cannot change"):
+                tls._store_web_resource_record(root,{**resource,"transaction_id":"f"*32,
+                    "socket_generation":"f"*32},previous_digest=digest)
         snapshot=tls._read_web_resource_record(root)
         journal=dict(schema_version=3,previous=base64.b64encode(prior).decode(),
             candidate=base64.b64encode(candidate).decode(),previous_sha256=resource["prior_sha256"],
@@ -1827,6 +1842,21 @@ class HsiServiceHostnames(unittest.TestCase):
             resource_record=snapshot,resource_phase="APPLYING",termination_identity=None)
         tls._store_private_relay_frontend_journal(root,journal)
         self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_record"],snapshot)
+        if socket_generation is not None:
+            wrong=deepcopy(journal)
+            wrong["current_web_review"]["socket_generation"]="f"*32
+            wrong_candidate=(tls._PRIVATE_WEB_FRONTEND_MARKER+
+                tls._web_frontend_review_digest(wrong["current_web_review"]).encode()+b"\n"+
+                tls._PRIVATE_RELAY_FRONTEND_MARKER+
+                tls._relay_frontend_review_digest([review]).encode()+b"\ncandidate")
+            wrong["candidate"]=base64.b64encode(wrong_candidate).decode()
+            wrong["candidate_sha256"]=hashlib.sha256(wrong_candidate).hexdigest()
+            # A wrong review cannot adopt the old ledger even if its
+            # candidate hash and marker are internally consistent.
+            tls._store_private_relay_frontend_journal(root,wrong)
+            with self.assertRaises(ValueError):
+                tls._read_private_relay_frontend_journal(root)
+            tls._store_private_relay_frontend_journal(root,journal)
         # The retirement transaction has different config hashes, but the
         # original immutable resource snapshot is not rewritten.
         clean=b"canonical clean frontend"
@@ -1983,6 +2013,80 @@ class HsiServiceHostnames(unittest.TestCase):
             retained.rename(path)
             resources.remove_closed_listeners()
             self.assertFalse(path.exists())
+
+    @unittest.skipUnless(sys.platform=="linux","Linux generation resource recovery")
+    def test_generation_cleanup_preserves_other_owned_namespace(self):
+        import socket
+        root=Path(self.tmp).resolve()
+        directory=root/"sockets"
+        directory.mkdir(mode=0o700)
+        material=root/"shared-web-old"
+        material.mkdir(mode=0o700)
+        generation="a"*32
+        other="b"*32
+        def path(g):
+            return frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                socket_generation=g)
+        def identity(p):
+            info=Path(p).lstat()
+            return [info.st_dev,info.st_ino]
+        old,new=path(generation),path(other)
+        old_tls=frp_frontend.native_web_tls_socket_path(directory,socket_generation=generation)
+        new_tls=frp_frontend.native_web_tls_socket_path(directory,socket_generation=other)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as retired:
+            retired.bind(old)
+            retired.listen(1)
+        record=dict(schema_version=1,transaction_id=generation,socket_generation=generation,
+            plan_digest="d"*64,prior_sha256="e"*64,candidate_sha256="f"*64,phase="STAGED",
+            directory=str(directory),directory_identity=identity(directory),
+            material_dir=str(material),material_identity=identity(material),worker_uid=os.geteuid(),
+            files={},sockets={old:identity(old)},pending=None)
+        record["digest"]=frp_frontend._web_ingress_digest(record)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as replacement, \
+                socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as replacement_tls:
+            replacement.bind(new)
+            replacement.listen(1)
+            replacement_tls.bind(new_tls)
+            replacement_tls.listen(1)
+            before=identity(new),identity(new_tls)
+            with self.assertRaisesRegex(ValueError,"references staged"):
+                drlink_mcp_tls._remove_retired_web_resources(root,record,old_tls.encode())
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as unknown:
+                unknown.bind(old_tls)
+                unknown.listen(1)
+                with self.assertRaisesRegex(ValueError,"unreceipted web termination"):
+                    drlink_mcp_tls._remove_retired_web_resources(root,record,b"clean")
+            Path(old_tls).unlink()  # isolated test fixture only
+            drlink_mcp_tls._remove_retired_web_resources(root,record,(new+" "+new_tls).encode())
+            self.assertFalse(Path(old).exists())
+            self.assertFalse(material.exists())
+            self.assertEqual((identity(new),identity(new_tls)),before)
+            self.assertEqual(replacement.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
+
+    @unittest.skipUnless(sys.platform=="linux","Linux generation socket namespace")
+    def test_same_publication_can_own_distinct_generation_socket_paths(self):
+        import socket
+        from contextlib import ExitStack
+        directory=Path(self.tmp)
+        route={"publication_id":"pub"}
+        generations=[None,"a"*32,"b"*32]
+        paths=[frp_frontend.native_ingress_socket_path(directory,route,socket_generation=g)
+               for g in generations]
+        tls_paths=[frp_frontend.native_web_tls_socket_path(directory,socket_generation=g)
+                   for g in generations]
+        self.assertEqual(len(set(paths+tls_paths)),6)
+        with ExitStack() as stack:
+            for path in paths+tls_paths:
+                listener=stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                listener.bind(path)
+                listener.listen(1)
+                self.assertEqual(listener.getsockname(),path)
+            self.assertTrue(all(Path(path).exists() for path in paths+tls_paths))
+        for invalid in ("../bad","a"*31,"A"*32,True):
+            with self.assertRaises(ValueError):
+                frp_frontend.native_ingress_socket_path(directory,route,socket_generation=invalid)
+            with self.assertRaises(ValueError):
+                frp_frontend.native_web_tls_socket_path(directory,socket_generation=invalid)
 
     @unittest.skipUnless(sys.platform=="linux","Linux Unix listener identity contract")
     def test_native_ingress_listener_rejects_path_replacement_and_wrong_route(self):

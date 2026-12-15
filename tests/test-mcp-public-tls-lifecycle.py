@@ -2473,7 +2473,8 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         plan['digest']=fe._web_ingress_digest(plan)
         web=dict(plan=plan,relay_bindings={'pub':dict(owner_id='b'*32,generation=1,
             proxy_name='proxy',selector_digest='d'*64,address='127.0.0.1',port=18001)},
-            certificate_files={},origin_trust_files={},http_port=18480,ipv6=False)
+            certificate_files={},origin_trust_files={},http_port=18480,ipv6=False,
+            socket_generation='a'*32)
         owner._review_owned_resources=mock.Mock(return_value=web)
         with tempfile.TemporaryDirectory() as tmp:
             module=Path(tmp)/'ngx_stream_module.so'
@@ -2489,7 +2490,10 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     mock.patch.object(self.topology,'current',return_value=True):
                 rendered=fe.render_nginx_conf(**args)
                 self.assertIn('listen 127.0.0.1:18480 default_server;',rendered)
-                self.assertIn('proxy_pass http://unix:'+str(self.topology.DIRECTORY),rendered)
+                self.assertIn('proxy_pass http://unix:'+fe.native_ingress_socket_path(
+                    self.topology.DIRECTORY,{'publication_id':'pub'},socket_generation='a'*32),rendered)
+                self.assertNotIn(fe.native_ingress_socket_path(self.topology.DIRECTORY,
+                    {'publication_id':'pub'}),rendered)
                 self.assertIn('listen unix:/run/drlink-frontend-source/management.sock ssl proxy_protocol;',rendered)
                 self.assertNotIn('listen 18480;',rendered)
                 self.assertNotIn('listen 18000;',rendered)
@@ -2517,6 +2521,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     review=mcp_tls._web_frontend_review(public,[control])
                     self.assertTrue(review['public_http'])
                     self.assertEqual(review['http_port'],80)
+                    self.assertEqual(review['socket_generation'],'a'*32)
                     legacy={'old.example.com':16000}
                     external=[{'hostname':'external.example.com','backend_port':19000,
                                'certificate':'/etc/ssl/external.crt','private_key':'/etc/ssl/external.key'}]
@@ -2744,6 +2749,8 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         owner.directory_identity=(1,2)
         owner.uid=1234
         owner.plan={'digest':'b'*64}
+        owner.socket_generation='e'*32
+        peer.socket_generation=owner.socket_generation
         owner.pending=None
         owner.candidate_sha256='a'*64
         owner.listeners={'pub':listener}
@@ -2767,7 +2774,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         self.assertTrue(peer._installed_receipt_current())
         self.assertEqual(owner.assert_record_current.call_count,1)
         for attr,bad in (('candidate_sha256','c'*64),('peer',None),('pending',{}),
-                         ('directory_identity',(1,5)),('socket_paths',{}),
+                         ('directory_identity',(1,5)),('socket_paths',{}),('socket_generation','f'*32),
                          ('listeners',{'pub':mock.Mock()})):
             prior=getattr(owner,attr)
             setattr(owner,attr,bad)

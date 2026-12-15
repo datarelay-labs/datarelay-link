@@ -822,7 +822,7 @@ def validate_isolated_web_destinations(value,ipv6):
 def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files,
                                   origin_trust_files, http_port, internal_listen,
                                   tls_socket, tls_internal_port, native_socket_dir,
-                                  http_v6, idle, public_http=False):
+                                  http_v6, idle, public_http=False, socket_generation=None):
     """One route renderer for both isolated candidate and shared frontend.
 
     The callers own listener topology, exact reviewed binding validation,
@@ -840,7 +840,7 @@ def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files
         port = relay_bindings[route['id']]['port']
         endpoint='127.0.0.1:%d'%port
         if native:
-            endpoint='unix:'+native_ingress_socket_path(native_socket_dir,{'publication_id':route['id']})
+            endpoint='unix:'+native_ingress_socket_path(native_socket_dir,{'publication_id':route['id']},socket_generation=socket_generation)
         scheme, mode, app = route['public_scheme'],route['tls_mode'],route['application']
         if scheme == 'https' and mode == 'passthrough' and app == 'https':
             stream_routes.append('        %s %s;' % (hostname,endpoint))
@@ -3137,8 +3137,26 @@ class LinuxRelayProcessPeer:
 
 
 
-def native_ingress_socket_path(directory,route):
-    name='web-'+hashlib.sha256(route['publication_id'].encode()).hexdigest()[:24]+'.sock'
+def _native_socket_generation(value):
+    if value is not None and (not isinstance(value,str) or not re.fullmatch(r'[0-9a-f]{32}',value)):
+        raise ValueError('invalid native Web socket generation')
+    return value
+
+
+def native_web_tls_socket_path(directory,*,socket_generation=None):
+    generation=_native_socket_generation(socket_generation)
+    name='web-tls.sock' if generation is None else (
+        'web-tls-'+hashlib.sha256(generation.encode()).hexdigest()[:24]+'.sock')
+    path=_candidate_path(str(Path(directory)/name),'native TLS termination socket')
+    if len(os.fsencode(path))>100:
+        raise ValueError('native TLS termination socket path too long')
+    return path
+
+
+def native_ingress_socket_path(directory,route,*,socket_generation=None):
+    generation=_native_socket_generation(socket_generation)
+    identity=route['publication_id'] if generation is None else generation+':'+route['publication_id']
+    name='web-'+hashlib.sha256(identity.encode()).hexdigest()[:24]+'.sock'
     path=_candidate_path(str(Path(directory)/name),'native ingress socket')
     if len(os.fsencode(path))>100:
         raise ValueError('native ingress socket path too long')
@@ -3219,6 +3237,7 @@ class NativeWebIngressResources:
         self.ipv6=ipv6
         self.destinations=validate_isolated_web_destinations(destinations,ipv6) if destinations is not None else None
         self.transaction_id=secrets.token_hex(16)
+        self.socket_generation=self.transaction_id
         self.prior_sha256=prior_sha256
         self.candidate_sha256=None
         self.material_dir=workspace/('shared-web-'+self.transaction_id)
@@ -3248,6 +3267,7 @@ class NativeWebIngressResources:
     def _record(self):
         result={'schema_version':1,'transaction_id':self.transaction_id,
             'plan_digest':self.plan['digest'],'prior_sha256':self.prior_sha256,
+            'socket_generation':self.socket_generation,
             'candidate_sha256':self.candidate_sha256,
             'phase':'STAGED' if self.candidate_sha256 is not None else 'STAGING',
             'directory':str(self.directory),'directory_identity':list(self.directory_identity),
@@ -3323,7 +3343,7 @@ class NativeWebIngressResources:
             plane,self.plan,root=self.root,write=write)
         for route in self.selected:
             rid=route['id']
-            path=Path(native_ingress_socket_path(self.directory,{'publication_id':rid}))
+            path=Path(native_ingress_socket_path(self.directory,{'publication_id':rid},socket_generation=self.socket_generation))
             if not self._directory_current():
                 raise ValueError('web socket directory changed')
             listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
@@ -3374,13 +3394,13 @@ class NativeWebIngressResources:
         checker.uid=self.uid
         checker.installed_resources=self if self.root==Path('/') else None
         for rid,listener in self.listeners.items():
-            path=native_ingress_socket_path(self.directory,{'publication_id':rid})
+            path=native_ingress_socket_path(self.directory,{'publication_id':rid},socket_generation=self.socket_generation)
             identity=checker._listener_identity(listener,path)
             if identity[:2]!=self.socket_paths[Path(path)]:
                 raise ValueError('web listener identity changed')
         result={'plan':self.plan,'relay_bindings':self.bindings,
             'certificate_files':self.cert_files,'origin_trust_files':self.trust_files,
-            'http_port':self.http_port,'ipv6':self.ipv6}
+            'http_port':self.http_port,'ipv6':self.ipv6,'socket_generation':self.socket_generation}
         if getattr(self,'public_http',False):
             if installed_relay_selection()!=80:
                 raise ValueError('installed public Web selection changed')
@@ -3413,7 +3433,8 @@ class NativeWebIngressResources:
         self.assert_record_current()
         self.peer=NativeWebIngressFrontendPeer(generation,self.directory,plan=self.plan,
             relay_bindings=self.bindings,config_sha256=digest,worker_uid=self.uid,
-            route_listeners=self.listeners,installed_resources=self if self.root==Path('/') else None)
+            route_listeners=self.listeners,installed_resources=self if self.root==Path('/') else None,
+            socket_generation=self.socket_generation)
         self.candidate_sha256=digest
         self._persist()
         return self.peer
@@ -3482,7 +3503,7 @@ class NativeWebIngressResources:
 
 class NativeWebIngressFrontendPeer:
     """A dedicated Unix listener, restricted to owned nginx workers."""
-    def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners,installed_resources=None):
+    def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners,installed_resources=None,socket_generation=None):
         import drlink_mcp_tls as tls
         self.directory=Path(directory)
         if not isinstance(generation,tls.NativeRelayFrontendGeneration):
@@ -3495,6 +3516,7 @@ class NativeWebIngressFrontendPeer:
                     or installed_resources.directory!=self.directory
                     or installed_resources.uid!=worker_uid
                     or installed_resources.plan!=plan or installed_resources.bindings!=relay_bindings
+                    or installed_resources.socket_generation!=socket_generation
                     or installed_resources.listeners is not route_listeners
                     or installed_resources.pending is not None
                     or installed_resources.peer is not None
@@ -3512,6 +3534,7 @@ class NativeWebIngressFrontendPeer:
             raise ValueError('native ingress requires exact isolated frontend authority')
         self.generation=generation
         self.installed_resources=installed_resources
+        self.socket_generation=_native_socket_generation(socket_generation)
         self.digest=config_sha256
         self.uid=worker_uid
         info=self.directory.lstat()
@@ -3534,7 +3557,7 @@ class NativeWebIngressFrontendPeer:
         for publication_id,listener in route_listeners.items():
             if not isinstance(publication_id,str) or not publication_id:
                 raise ValueError('invalid native ingress publication identity')
-            path=native_ingress_socket_path(self.directory,{'publication_id':publication_id})
+            path=native_ingress_socket_path(self.directory,{'publication_id':publication_id},socket_generation=self.socket_generation)
             identity=self._listener_identity(listener,path)
             if identity in [entry[2] for entry in self.listeners.values()]:
                 raise ValueError('duplicate native ingress listener identity')
@@ -3551,6 +3574,7 @@ class NativeWebIngressFrontendPeer:
                     or owner.installed_generation is not self.generation
                     or owner.peer is not self or owner.candidate_sha256!=self.digest
                     or owner.pending is not None or owner.plan['digest']!=self.plan_digest
+                    or owner.socket_generation!=self.socket_generation
                     or owner.directory!=self.directory or owner.uid!=self.uid
                     or owner.directory_identity!=self.identity
                     or not owner._directory_current()
@@ -3608,7 +3632,8 @@ class NativeWebIngressFrontendPeer:
             return False
         info=self.directory.lstat()
         review=self.generation.verified_web_review
-        if not isinstance(review,dict) or review['plan_digest']!=self.plan_digest:
+        if (not isinstance(review,dict) or review['plan_digest']!=self.plan_digest
+                or review.get('socket_generation')!=self.socket_generation):
             return False
         routes={r['publication_id']:(r['owner_id'],r['proxy_name'],r['generation'],
                     r['selector_digest'],r['relay_port'],review['server_epoch']) for r in review['routes']}
@@ -3626,7 +3651,7 @@ class NativeWebIngressFrontendPeer:
         import struct
         from drlink_frpc_supervisor import process_start
         if (not self.current() or not self._route_listener_current(route) or connection.family!=socket.AF_UNIX
-                or connection.getsockname()!=native_ingress_socket_path(self.directory,route)):
+                or connection.getsockname()!=native_ingress_socket_path(self.directory,route,socket_generation=self.socket_generation)):
             raise ValueError('native ingress peer route mismatch')
         pid,uid,_=struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         start=process_start(pid)
@@ -5263,7 +5288,7 @@ def render_nginx_conf(
         web=reviewed_web_ingress
         web_fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
         public_http=isinstance(web,dict) and web.get('public_http') is True
-        if (not isinstance(web,dict) or set(web) not in (web_fields,web_fields|{'destinations'},web_fields|{'public_http'})
+        if (not isinstance(web,dict) or set(web)-{'socket_generation'} not in (web_fields,web_fields|{'destinations'},web_fields|{'public_http'})
                 or ('public_http' in web and not (public_http and installed_web
                     and installed_relay_selection()==80 and web['http_port']==80
                     and web['plan']['topology'].get('public_http') is True
@@ -5273,6 +5298,9 @@ def render_nginx_conf(
                 or not isinstance(web['origin_trust_files'],dict)
                 or type(web['http_port']) is not int or not (public_http or 1024<web['http_port']<=65535)):
             raise ValueError('invalid isolated shared web ingress review')
+        socket_generation=_native_socket_generation(web.get('socket_generation'))
+        if 'socket_generation' in web and socket_generation is None:
+            raise ValueError('missing Web socket generation')
         destinations=validate_isolated_web_destinations(web['destinations'],web['ipv6']) if 'destinations' in web else {}
         web_port=web['http_port']
         reserved={frontend_port,allocator_listen_port,control_listen_port,mcp_bridge_port,
@@ -5312,7 +5340,7 @@ def render_nginx_conf(
                and (r.get('origin_trust')!='SERVER_MANAGED'
                     or not r.get('origin_trust_ref') or not r.get('origin_trust_sha256')) for r in selected):
             raise ValueError('native HTTPS origin requires reviewed Server-managed trust')
-        web_tls_socket=_candidate_path(str(source_dir/'web-tls.sock'),'shared web termination socket')
+        web_tls_socket=native_web_tls_socket_path(source_dir,socket_generation=socket_generation)
         if len(os.fsencode(web_tls_socket))>100:
             raise ValueError('shared web termination socket path too long')
         # No caller-supplied material outside this fixture. The shared route
@@ -5344,6 +5372,7 @@ def render_nginx_conf(
             origin_trust_files=web['origin_trust_files'],http_port=web_port,
             internal_listen=listen,tls_socket=web_tls_socket,tls_internal_port=None,
             native_socket_dir=source_dir,http_v6=http_v6,public_http=public_http,
+            socket_generation=socket_generation,
             idle=remote_service_idle_timeout_seconds({
                 'remote_service_idle_timeout_seconds':web['plan']['topology']['idle_timeout_seconds']}))
         web_http=''.join(blocks)

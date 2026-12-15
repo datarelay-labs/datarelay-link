@@ -2539,7 +2539,7 @@ def _web_frontend_review(web,control_reviews):
     """Durable non-secret identity; no PEMs or caller material paths."""
     import frp_frontend as frontend
     fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
-    if not isinstance(web,dict) or set(web) not in (fields,fields|{'destinations'},fields|{'public_http'}):
+    if not isinstance(web,dict) or set(web)-{'socket_generation'} not in (fields,fields|{'destinations'},fields|{'public_http'}):
         raise ValueError('invalid shared web generation input')
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
@@ -2566,17 +2566,21 @@ def _web_frontend_review(web,control_reviews):
         result['public_http']=web['public_http']
     if 'destinations' in web:
         result['destinations']=frontend.validate_isolated_web_destinations(web['destinations'],web['ipv6'])
+    if 'socket_generation' in web:
+        result['socket_generation']=frontend._native_socket_generation(web['socket_generation'])
+        if result['socket_generation'] is None:
+            raise ValueError('missing Web socket generation')
     _web_frontend_review_digest(result)
     return result
 
 
 def _web_frontend_review_digest(review):
-    from frp_frontend import _web_ingress_digest,_web_ingress_name
+    from frp_frontend import _web_ingress_digest,_web_ingress_name,_native_socket_generation
     if review is None:
         return None
     fields={'schema_version','plan_digest','server_epoch','http_port','ipv6','routes'}
     public=isinstance(review,dict) and review.get('public_http') is True
-    if (not isinstance(review,dict) or set(review) not in (fields,fields|{'destinations'},fields|{'public_http'})
+    if (not isinstance(review,dict) or set(review)-{'socket_generation'} not in (fields,fields|{'destinations'},fields|{'public_http'})
             or ('public_http' in review and not (public and review['http_port']==80 and review['ipv6'] is False))
             or type(review['schema_version']) is not int
             or review['schema_version']!=1 or not isinstance(review['plan_digest'],str)
@@ -2586,6 +2590,8 @@ def _web_frontend_review_digest(review):
             or type(review['ipv6']) is not bool or not isinstance(review['routes'],list)
             or not 1<=len(review['routes'])<=256):
         raise ValueError('invalid durable web generation review')
+    if 'socket_generation' in review and _native_socket_generation(review['socket_generation']) is None:
+        raise ValueError('missing durable Web socket generation')
     if 'destinations' in review:
         from frp_frontend import validate_isolated_web_destinations
         if validate_isolated_web_destinations(review['destinations'],review['ipv6'])!=review['destinations']:
@@ -2747,6 +2753,11 @@ def _validate_web_resource_record(base,record):
     fields={'schema_version','transaction_id','plan_digest','prior_sha256','candidate_sha256',
             'phase','directory','directory_identity','material_dir','material_identity',
             'worker_uid','files','sockets','pending','digest'}
+    if isinstance(record,dict) and 'socket_generation' in record:
+        fields.add('socket_generation')
+        if (not isinstance(record['socket_generation'],str)
+                or record['socket_generation']!=record.get('transaction_id')):
+            raise ValueError('Web resource socket generation mismatch')
     # Old installed receipts remain readable for quarantine, but cannot
     # establish reboot absence. New installed writers must bind a boot ID.
     if base==Path('/') and isinstance(record,dict) and 'boot_id' in record:
@@ -2846,6 +2857,8 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
     existing=_read_web_resource_record(base)
     if (existing['digest'] if existing else None)!=previous_digest:
         raise ValueError('web resource record changed independently')
+    if existing is not None and record.get('socket_generation')!=existing.get('socket_generation'):
+        raise ValueError('Web resource socket generation cannot change ownership')
     if base==Path('/') and existing is not None:
         # The stage advances its own receipt; it cannot take ownership of
         # a different transaction or rewrite already captured inodes.
@@ -2881,6 +2894,11 @@ def _clear_web_resource_record(base,expected_digest):
         raise OSError('web resource record clearance durability unavailable')
 
 
+def _record_web_tls_socket(record):
+    from frp_frontend import native_web_tls_socket_path
+    return native_web_tls_socket_path(record['directory'],socket_generation=record.get('socket_generation'))
+
+
 def _installed_reboot_resources_absent(record):
     """Only prior-boot ephemeral resources with independently proven absence.
 
@@ -2894,7 +2912,7 @@ def _installed_reboot_resources_absent(record):
     directory=Path(record['directory'])
     material=Path(record['material_dir'])
     paths={material,*(Path(name) for name in record['files']),
-           *(Path(name) for name in record['sockets']),directory/'web-tls.sock'}
+           *(Path(name) for name in record['sockets']),Path(_record_web_tls_socket(record))}
     if record['pending'] is not None:
         paths.add(Path(record['pending']['path']))
     for path in paths:
@@ -2969,13 +2987,17 @@ def _remove_retired_web_resources(base,record,observed):
     pending=record['pending']
     if pending is not None and lookup(Path(pending['path'])) is not None:
         raise ValueError('unreceipted web resource creation; quarantine retained')
-    # The prior config must not name any of the staged material or sockets.
-    if any(os.fsencode(path) in observed for path in (str(material),*record['sockets'])):
+    # The prior config must not name any staged material or sockets,
+    # including the exact future Nginx-owned TLS termination listener.
+    termination=Path(_record_web_tls_socket(record))
+    if any(os.fsencode(path) in observed for path in (str(material),*record['sockets'],str(termination))):
         raise ValueError('prior frontend references staged web resource')
+    if lookup(termination) is not None:
+        raise ValueError('unreceipted web termination socket; quarantine retained')
     with open('/proc/net/unix',encoding='ascii') as table:
         live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
     pending_socket={pending['path']} if pending is not None and pending['kind']=='socket' else set()
-    if (set(record['sockets'])|pending_socket)&live:
+    if (set(record['sockets'])|pending_socket|{str(termination)})&live:
         raise ValueError('staged web kernel listener still live')
     material_info=lookup(material)
     if material_info is not None:
@@ -3082,8 +3104,9 @@ def _read_private_relay_frontend_journal(base):
             matching=[w for w in (record['previous_web_review'],record['current_web_review'],
                                   *record['retired_web_reviews'])
                       if w is not None and w['plan_digest']==snapshot['plan_digest']]
-            if not matching or any(set(snapshot['sockets'])!={
-                    native_ingress_socket_path(snapshot['directory'],r) for r in w['routes']}
+            if not matching or any(w.get('socket_generation')!=snapshot.get('socket_generation')
+                    or set(snapshot['sockets'])!={native_ingress_socket_path(snapshot['directory'],r,
+                        socket_generation=w.get('socket_generation')) for r in w['routes']}
                     for w in matching):
                 raise ValueError('web journal resource route set mismatch')
             termination=record['termination_identity']
@@ -3096,7 +3119,8 @@ def _read_private_relay_frontend_journal(base):
             if (resources['phase']!='STAGED' or resources['pending'] is not None
                     or resources['prior_sha256']!=record['previous_sha256']
                     or resources['candidate_sha256']!=record['candidate_sha256']
-                    or web is None or resources['plan_digest']!=web['plan_digest']):
+                    or web is None or resources['plan_digest']!=web['plan_digest']
+                    or resources.get('socket_generation')!=web.get('socket_generation')):
                 raise ValueError('web journal/resource generation mismatch')
         retired=record['retired_web_reviews']
         if (not isinstance(retired,list) or len(retired)>2 or retired!=_retired_web_reviews(*retired)
@@ -3871,7 +3895,8 @@ class NativeWebRouteProof:
             pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if (uid!=self.peer.uid or (pid,process_start(pid)) not in workers
                     or self.generation.base==Path('/') and not self.peer._installed_receipt_current()
-                    or conn.getsockname()!=frontend.native_ingress_socket_path(self.peer.directory,route)
+                    or conn.getsockname()!=frontend.native_ingress_socket_path(self.peer.directory,route,
+                        socket_generation=expected['web_review'].get('socket_generation'))
                     or self.generation._workers()!=workers
                     or hashlib.sha256(self.generation.path.read_bytes()).hexdigest()!=expected['config_sha256']):
                 raise ValueError('web probe worker identity changed')
@@ -4017,6 +4042,7 @@ class NativeWebRouteProof:
             review=expected['web_review']
             if (self.used or _web_frontend_review_digest(review)!=expected['web_review_digest']
                     or review['plan_digest']!=self.peer.plan_digest
+                    or review.get('socket_generation')!=getattr(self.peer,'socket_generation',None)
                     or expected['config_sha256']!=self.peer.digest
                     or review['ipv6']!=(len(self.sources)==2)
                     or review.get('destinations',{})!=self.destinations or hashlib.sha256(
@@ -4192,9 +4218,11 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
             _assert_local_web_destinations(review.get('destinations',{}),timeout=budget())
             addresses.extend(review.get('destinations',{}).values())
             for route in review['routes']:
-                paths.add(frontend.native_ingress_socket_path(directory,route))
+                paths.add(frontend.native_ingress_socket_path(directory,route,
+                    socket_generation=review.get('socket_generation')))
                 if route['tls_mode']=='server':
-                    paths.add(str(directory/'web-tls.sock'))
+                    paths.add(frontend.native_web_tls_socket_path(directory,
+                        socket_generation=review.get('socket_generation')))
                 for address in addresses:
                     if address!='127.0.0.1':
                         try:
@@ -4605,7 +4633,8 @@ class NativeRelayFrontendGeneration:
             paths={str(directory/name) for name in ('management.sock','relay.sock')}
             web=expected.get('web_review')
             if web is not None and any(r['tls_mode']=='server' for r in web['routes']):
-                paths.add(str(directory/'web-tls.sock'))
+                from frp_frontend import native_web_tls_socket_path
+                paths.add(native_web_tls_socket_path(directory,socket_generation=web.get('socket_generation')))
             sockets={}
             for name in paths:
                 info=Path(name).lstat()
@@ -4914,7 +4943,7 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
             or [info.st_dev,info.st_ino]!=resources['directory_identity']
             or info.st_uid!=resources['worker_uid'] or stat.S_IMODE(info.st_mode)!=0o700):
         raise ValueError('retired web socket directory changed')
-    path=directory/'web-tls.sock'
+    path=Path(_record_web_tls_socket(resources))
     if os.fsencode(path) in target:
         raise ValueError('clean generation references web termination socket')
     with open('/proc/net/unix',encoding='ascii') as table:
@@ -5086,7 +5115,7 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
             or _web_frontend_marker(target) is not None
             or any(os.fsencode(p) in target for p in (
                 snapshot['material_dir'],*snapshot['sockets'],
-                str(Path(snapshot['directory'])/'web-tls.sock')))):
+                _record_web_tls_socket(snapshot)))):
         raise ValueError('cold recovery target is not clean')
     return {'schema_version':3,'previous':base64.b64encode(observed).decode('ascii'),
         'candidate':base64.b64encode(target).decode('ascii'),
@@ -5501,7 +5530,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     or generation.web_probe.peer.digest!=resources['candidate_sha256']
                     or generation.web_probe.port!=port):
                 raise McpTlsError('native web staged candidate changed',failure_class='PROXY_CONFIG_INVALID')
-            termination=Path(resources['directory'])/'web-tls.sock'
+            termination=Path(_record_web_tls_socket(resources))
             # Never adopt a stale socket as our future Nginx listener.
             try:
                 termination.lstat()
