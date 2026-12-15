@@ -949,6 +949,40 @@ class PrivateWebRelaySupervisor:
             return result
 
 
+
+    def shared_control_reviews(self):
+        """Snapshot current private children for a reviewed frontend transition.
+
+        The caller must still fence configuration replacement and confirm
+        the exact rendered mapping before delivering Agent material. Never
+        reconstruct a live mapping solely from persisted leases after restart.
+        """
+        import socket
+        from copy import deepcopy
+        with self._lock:
+            reviews=[]
+            for lane in self._lanes.values():
+                lease=lane["lease"]
+                review=lease.get("material_receipt",{}).get("control_review")
+                if review is None or not self._authority_current(lane):
+                    continue
+                if "runtime_claim" not in lease or lane["peer"] is None:
+                    raise ValueError("private relay control ownership unavailable")
+                port=review["private_port"]
+                if port!=lease["scope"]["control_port"]:
+                    raise ValueError("private relay control review changed")
+                try:
+                    with socket.create_connection(("127.0.0.1",port),timeout=0.5) as conn:
+                        if not lane["peer"].owns(conn,peer_port=port):
+                            raise ValueError("private relay control child identity mismatch")
+                except OSError:
+                    raise ValueError("private relay control listener unavailable") from None
+                if not self._authority_current(lane):
+                    raise ValueError("private relay control authority changed")
+                reviews.append(deepcopy(review))
+            return reviews
+
+
     def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
         """Isolated lifecycle dispatch; installed allocator does not call this.
 

@@ -727,12 +727,22 @@ def _web_relay_leases_locked(plane):
         if 'material_receipt' in lease:
             receipt=lease['material_receipt']
             digests={'csr_sha256','agent_certificate_sha256','server_certificate_sha256'}
-            if (not isinstance(receipt,dict) or set(receipt)!=digests|{'issued_at'}
+            if (not isinstance(receipt,dict) or set(receipt)-{'control_review'}!=digests|{'issued_at'}
                     or type(receipt['issued_at']) is not int
                     or not lease['created_at']<=receipt['issued_at']<lease['expires_at']
                     or any(not isinstance(receipt[k],str) or not re.fullmatch(r'[0-9a-f]{64}',receipt[k])
                            for k in digests)):
                 raise ValueError('invalid relay material issuance receipt')
+            if 'control_review' in receipt:
+                review=receipt['control_review']
+                if (not isinstance(review,dict)
+                        or validate_web_relay_control_routes([review],public_host=review.get('control_host'),
+                            frontend_port=review.get('control_port'))!={review.get('control_tls_name'):lease['scope']['control_port']}
+                        or review['lease_id']!=lease['lease_id']
+                        or review['owner_id']!=lease['scope']['owner_id']
+                        or review['server_epoch']!=lease['scope']['server_epoch']
+                        or review['scope_digest']!=lease['scope']['digest']):
+                    raise ValueError('invalid retained relay control review')
         if 'runtime_claim' in lease:
             claim=lease['runtime_claim']
             if ('material_receipt' not in lease or not isinstance(claim,dict)
@@ -1113,6 +1123,93 @@ def recover_web_relay_leases(plane,allocator):
 
 
 
+
+def review_web_relay_control_endpoint(plane,lease,*,config=None):
+    """Review a distinct TLS identity for stock FRP over existing single443.
+
+    The Agent connects to the existing control DNS name; only its TLS SNI
+    differs. No per-session DNS record, public listener or plaintext fallback.
+    This is an endpoint review, not evidence of installed routing.
+    Caller owns the authoritative lease snapshot.
+    """
+    import frp_server_config as server_config
+    from frp_infrastructure_ports import web_relay_port_pool
+    records,_=_web_relay_leases_locked(plane)
+    if not isinstance(lease,dict) or records.get(lease.get('lease_id'))!=lease or lease['phase']!='RESERVED':
+        raise ValueError('private relay control endpoint requires exact retained lease')
+    import time
+    if not lease['created_at']<=int(time.time())<lease['expires_at']:
+        raise ValueError('private relay control endpoint lease expired')
+    if config is None:
+        config=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+    if normalize_deployment_mode(config.get('deployment_mode'))!='single443':
+        raise ValueError('Direct control topology cannot multiplex private relay without reviewed migration')
+    host=_web_ingress_name(server_config.control_host(config))
+    port=config.get('frp_control_public_port',DEFAULT_FRONTEND_PORT)
+    if type(port) is not int or not 1<=port<=65535:
+        raise ValueError('invalid existing public control port')
+    pool=web_relay_port_pool(config)
+    if not pool or not set(_web_relay_scope_ports(lease['scope']))<=pool:
+        raise ValueError('relay control endpoint requires configured private pool')
+    # Do not add a transient alias to the global pending-plan digest: issuing
+    # another lease must not by itself invalidate every reviewed route.
+    name=_web_ingress_name('drlink-relay-'+lease['lease_id']+'.'+host)
+    reserved=web_ingress_reserved_hosts(plane,config=config)
+    reserved.update(str(row[0]).lower() for row in plane.conn.execute(
+        "SELECT public_hostname FROM published_services WHERE released=0 AND public_hostname IS NOT NULL"))
+    if name in reserved:
+        raise ValueError('relay control SNI conflicts with an existing authority')
+    scope=lease['scope']
+    review={'schema_version':1,'activation':'NOT_ACTIVE','deployment_mode':'single443',
+            'lease_id':lease['lease_id'],'owner_id':scope['owner_id'],
+            'server_epoch':scope['server_epoch'],'scope_digest':scope['digest'],
+            'control_host':host,'control_port':port,'control_tls_name':name,
+            'private_port':scope['control_port']}
+    review['digest']=_web_ingress_digest(review)
+    return review
+
+
+def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserved_ports=(),reserved_hosts=()):
+    """Pure frontend input validator; never discover or activate routes.
+
+    A trusted lifecycle must re-review exact live claims and child ownership
+    before passing this internal projection. An ordinary user SNI map cannot
+    use the private control route input as an activation authority.
+    """
+    if reviews is None:
+        return {}
+    if not isinstance(reviews,(list,tuple)) or len(reviews)>256:
+        raise ValueError('invalid private relay control review collection')
+    host=_web_ingress_name(public_host)
+    fields={'schema_version','activation','deployment_mode','lease_id','owner_id',
+            'server_epoch','scope_digest','control_host','control_port','control_tls_name','private_port','digest'}
+    used_names={str(h).lower() for h in reserved_hosts if h}|{host}
+    used_ports=set(reserved_ports)|{frontend_port}
+    routes={}
+    owners=set()
+    for r in reviews:
+        if (not isinstance(r,dict) or set(r)!=fields
+                or type(r['schema_version']) is not int or r['schema_version']!=1
+                or r['activation']!='NOT_ACTIVE' or r['deployment_mode']!='single443'
+                or r['digest']!=_web_ingress_digest({k:v for k,v in r.items() if k!='digest'})
+                or not isinstance(r['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',r['lease_id'])
+                or not isinstance(r['owner_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',r['owner_id'])
+                or r['owner_id'] in owners or not isinstance(r['server_epoch'],str) or not r['server_epoch']
+                or not isinstance(r['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',r['scope_digest'])
+                or r['control_host']!=host or type(r['control_port']) is not int or r['control_port']!=frontend_port
+                or r['control_tls_name']!='drlink-relay-'+r['lease_id']+'.'+host
+                or _web_ingress_name(r['control_tls_name'])!=r['control_tls_name']
+                or r['control_tls_name'] in used_names
+                or type(r['private_port']) is not int or not 1024<r['private_port']<=65535
+                or r['private_port'] in used_ports):
+            raise ValueError('private relay control review or route collision')
+        owners.add(r['owner_id'])
+        used_names.add(r['control_tls_name'])
+        used_ports.add(r['private_port'])
+        routes[r['control_tls_name']]=r['private_port']
+    return routes
+
+
 def _web_relay_csr_subject(owner_id,lease_id):
     from cryptography import x509
     from cryptography.x509.oid import NameOID
@@ -1327,9 +1424,12 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
         inventory_port=scope['inventory_port'])
     if reviewed!=scope:
         raise ValueError('relay lease authority changed')
+    control_review=lease.get('material_receipt',{}).get('control_review')
+    if control_review is not None and review_web_relay_control_endpoint(plane,lease)!=control_review:
+        raise ValueError('relay shared control endpoint changed')
 
 
-def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name,control_endpoint=None,isolated_control=False):
+def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name=None,control_endpoint=None,isolated_control=False,shared_control=False):
     """Internal lifecycle entry; no installed listener or API registration.
 
     A future qualified supervisor supplies the Server-owned TLS identity and
@@ -1357,7 +1457,11 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
     if isolated_control:
         if Path(plane.root or '/').resolve()==Path('/') or control_endpoint is not None or control_tls_name!='127.0.0.1':
             raise ValueError('isolated relay endpoint requires private native fixture root')
-    _web_relay_tls_name(control_tls_name)
+    if shared_control:
+        if isolated_control or control_endpoint is not None or control_tls_name is not None:
+            raise ValueError('shared relay control identity must derive from Server authority')
+    else:
+        _web_relay_tls_name(control_tls_name)
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_MATERIAL,
                                       method='POST',path=_WEB_RELAY_MATERIAL_PATH)
     mgmt._require_managed_host(plane,auth.machine_id)
@@ -1375,16 +1479,22 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
             _review_current_web_relay_scope_locked(plane,auth,lease,state)
             if 'material_receipt' in lease:
                 raise ValueError('relay material already issued; retire lease before reprovisioning')
+            review=review_web_relay_control_endpoint(plane,lease) if shared_control else None
+            tls_name=review['control_tls_name'] if review else control_tls_name
             server,agent,receipt=_build_web_relay_session_material(lease,csr,
-                control_tls_name=control_tls_name,now=int(time.time()))
-            endpoint=({'host':'127.0.0.1','port':lease['scope']['control_port']}
-                      if isolated_control else control_endpoint)
+                control_tls_name=tls_name,now=int(time.time()))
+            if review:
+                receipt['control_review']=review
+                endpoint={'host':review['control_host'],'port':review['control_port']}
+            else:
+                endpoint=({'host':'127.0.0.1','port':lease['scope']['control_port']}
+                          if isolated_control else control_endpoint)
             if endpoint is not None:
                 if not isinstance(endpoint,dict) or set(endpoint)!={'host','port'}:
                     raise ValueError('invalid reviewed relay control endpoint')
                 agent['connection']=web_relay_agent_connection(lease['scope'],
                     control_host=endpoint['host'],control_public_port=endpoint['port'],
-                    control_tls_name=control_tls_name)
+                    control_tls_name=tls_name)
             lease={**lease,'material_receipt':receipt}
             _web_relay_store_lease(plane,lease)
             # Keep secret objects in this return value only. operate's audit
@@ -1571,6 +1681,7 @@ def render_web_relay_agent_connection(connection, *, owner_id,agent_material):
            'clientID = '+q(owner_id),
            'loginFailExit = true',
            'transport.tls.enable = true',
+           'transport.tls.disableCustomTLSFirstByte = true',
            'transport.tls.serverName = '+q(connection['control_tls_name']),
            'transport.heartbeatInterval = 30','transport.heartbeatTimeout = 90',
            *_web_relay_auth_tls(am)]
@@ -2593,6 +2704,7 @@ def render_nginx_conf(
     external_reserved_hosts=(),
     external_reserved_ports=(),
     service_sni_routes=None,
+    relay_control_reviews=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
     service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
@@ -2647,6 +2759,18 @@ def render_nginx_conf(
         if route_name in routes:
             raise ValueError('service SNI hostname is duplicated')
         routes[route_name] = route_port
+    # Control-only mTLS lanes are distinct from service passthrough routes.
+    # The installed writer does not supply these reviews until the lifecycle
+    # and original-source coexistence qualification is complete.
+    if relay_control_reviews:
+        if external:
+            raise ValueError('private relay shared frontend with external vhosts not qualified')
+        relay_routes=validate_web_relay_control_routes(relay_control_reviews,
+            public_host=host,frontend_port=frontend_port,
+            reserved_hosts=(mcp_host,challenge_host,*external_reserved_hosts,*routes),
+            reserved_ports=(allocator_listen_port,control_listen_port,mcp_bridge_port,http_port,
+                            sni_http_port,*routes.values()))
+        routes.update(relay_routes)
     stream_block = ''
     load_module = ''
     http_frontend_listen = str(frontend_port)

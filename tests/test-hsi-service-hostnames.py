@@ -533,8 +533,9 @@ class HsiServiceHostnames(unittest.TestCase):
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives import serialization
         root=Path(self.tmp)
-        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
-            "public_ip":"control.example.com","publication_domain":"web.example.com"}))
+        config={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+                "deployment_mode":"single443","web_relay_port_start":18000,"web_relay_port_end":18009}
+        (root/"etc/drlink/config.json").write_text(json.dumps(config))
         v24.set_service_object(self.plane,"relay-http",type="tcp",port=19080,application="http",oneshot=True)
         v24.set_service_object(self.plane,"relay-alt",type="tcp",port=19081,application="http",oneshot=True)
         first=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
@@ -631,6 +632,26 @@ class HsiServiceHostnames(unittest.TestCase):
                 private_ports=pool,lease_seconds=900)
             ports=set(frp_frontend._web_relay_scope_ports(lease["scope"]))
             self.assertEqual(ports,set(range(18000,18005)))
+            control=frp_frontend.review_web_relay_control_endpoint(self.plane,lease)
+            self.assertEqual(control["private_port"],18000)
+            self.assertEqual(control["control_host"],"control.example.com")
+            self.assertEqual(control["control_tls_name"],"drlink-relay-"+lease["lease_id"]+".control.example.com")
+            with self.assertRaisesRegex(ValueError,"Direct control topology"):
+                frp_frontend.review_web_relay_control_endpoint(self.plane,lease,config={**config,"deployment_mode":"direct"})
+            module=root/"ngx_stream_module.so"
+            module.write_bytes(b"fixture path")
+            render_args=dict(public_host=control["control_host"],frontend_port=443,
+                allocator_listen_port=6099,control_listen_port=7000,ca_cert="/etc/drlink/pki/ca.crt",
+                server_cert="/etc/drlink/pki/server.crt",server_key="/etc/drlink/pki/server.key",
+                relay_control_reviews=[control],stream_module_path=str(module))
+            rendered=frp_frontend.render_nginx_conf(**render_args)
+            self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",rendered)
+            self.assertIn('default "";',rendered)
+            self.assertIn("control.example.com 127.0.0.1:6443;",rendered)
+            self.assertNotIn("listen 18000;",rendered)
+            for conflict in ({control["control_tls_name"]:6013},{"legacy.example.com":18000}):
+                with self.assertRaises(ValueError):
+                    frp_frontend.render_nginx_conf(**render_args,service_sni_routes=conflict)
             self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
             self.assertEqual(frp_frontend.read_web_relay_leased_ports(self.tmp),ports)
@@ -656,15 +677,13 @@ class HsiServiceHostnames(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         issue(self.plane,verifier,{},json.dumps({**body,**change}).encode(),
                               control_tls_name="control.example.com")
-                issued=issue(self.plane,verifier,{},json.dumps(body).encode(),
-                             control_tls_name="control.example.com",
-                             control_endpoint={"host":"control.example.com","port":443})
+                issued=issue(self.plane,verifier,{},json.dumps(body).encode(),shared_control=True)
                 self.assertEqual(consume.call_args.args,(verifier,auth))
                 with self.assertRaisesRegex(ValueError,"already issued"):
                     issue(self.plane,verifier,{},json.dumps(body).encode(),
                           control_tls_name="control.example.com")
             lease=issued["lease"]
-            self.assertIn("material_receipt",lease)
+            self.assertEqual(lease["material_receipt"]["control_review"],control)
             reply=dict(issued["agent_response"])
             response_hmac=reply.pop("response_hmac")
             self.assertEqual(response_hmac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
@@ -672,13 +691,13 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertNotIn("private_key",reply)
             self.assertNotIn("inventory_password",reply)
             args=dict(owner_id=OWNER_A,lease_id=lease["lease_id"],server_epoch=body["server_epoch"],
-                      scope_digest=body["scope_digest"],control_tls_name="control.example.com",now=int(time.time()))
+                      scope_digest=body["scope_digest"],control_tls_name=control["control_tls_name"],now=int(time.time()))
             material=frp_frontend.validate_web_relay_agent_material(key,reply,**args)
             self.assertIs(material["private_key"],key)
             connection=material["connection"]
             self.assertEqual(connection,frp_frontend.web_relay_agent_connection(lease["scope"],
                 control_host="control.example.com",control_public_port=443,
-                control_tls_name="control.example.com"))
+                control_tls_name=control["control_tls_name"]))
             self.assertNotIn("enrollment_binding",json.dumps(connection))
             self.assertNotIn(foreign["id"],json.dumps(connection))
             with self.assertRaises(ValueError):
