@@ -211,6 +211,10 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         generation.verify_routes=proof
         generation.reload_pending=False
         generation.verified_generation=None
+        generation.path=root/"frontend.conf"
+        generation.path.write_bytes(b"fixture frontend")
+        generation._master_current.return_value=True
+        generation._workers.return_value={(123,456)}
         owner=mock.Mock()
         owner.supervisor._lock=threading.RLock()
         owner.generation=generation
@@ -218,7 +222,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         owner.supervisor._plane.root=str(root)
         owner.blocked=False
         owner._web_stage=None
-        owner.sha256="a"*64
+        owner.sha256=self.mod.hashlib.sha256(generation.path.read_bytes()).hexdigest()
         owner.reconcile_lifecycle.return_value={"state":"RECONCILED"}
         def dispatch(method,path,headers,body,**kwargs):
             self.assertEqual((method,body),("POST",b"{}"))
@@ -230,8 +234,30 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             self.assertIs(kwargs["shared_frontend"],owner)
             return 200,{"state":"fixture","activation":"NOT_ACTIVE"}
         owner.supervisor.handle_private_management.side_effect=dispatch
+        # Direct fixture attachment and automatic owner startup share the
+        # exact same current-generation fence.
+        manual=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+            native_source_observer=observer)
+        try:
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                manual.attach_native_relay_owner(owner)
+            generation.verified_generation=(owner.sha256,frozenset({(123,456)}))
+            generation._workers.return_value={(123,999)}
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                manual.attach_native_relay_owner(owner)
+            generation._workers.return_value={(123,456)}
+        finally:
+            manual.server_close()
+        entered=threading.Event()
+        release=threading.Event()
+        def start_owner():
+            entered.set()
+            if not release.wait(5):
+                raise ValueError("fixture startup deadline")
+            return owner
+        factory=mock.Mock(side_effect=start_owner)
         server=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
-                                             native_source_observer=observer)
+            native_source_observer=observer,native_relay_owner_factory=factory)
         thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02})
         thread.start()
         def request(path="/v1/web-relay/status"):
@@ -245,12 +271,19 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             finally:
                 conn.close()
         try:
+            self.assertTrue(entered.wait(5))
             self.assertEqual(request()[0],404)
             owner.supervisor.handle_private_management.assert_not_called()
+            # Once a factory is selected, no second attachment actor can
+            # race its recovery/proof and publish another owner.
             with self.assertRaisesRegex(ValueError,"verified isolated"):
                 server.attach_native_relay_owner(owner)
-            generation.verified_generation=(owner.sha256,frozenset({(123,456)}))
-            server.attach_native_relay_owner(owner)
+            release.set()
+            deadline=time.monotonic()+5
+            while server.native_relay_owner is None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIs(server.native_relay_owner,owner)
+            factory.assert_called_once_with()
             self.assertEqual(request(),(200,{"state":"fixture","activation":"NOT_ACTIVE"}))
             owner.supervisor.handle_private_management.assert_called_once()
             # Recovery refuses reserve/material but retains signed review,
@@ -272,10 +305,34 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"verified isolated"):
                 server.attach_native_relay_owner(owner)
         finally:
+            release.set()
             server.shutdown()
             thread.join(5)
             server.server_close()
         owner.fence_service_shutdown.assert_called_once_with()
+        generation.close.assert_called_once_with()
+
+    def test_native_relay_failed_start_is_not_replayed(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        root=Path(self.tmp.name).resolve()
+        pki=frp_pki.ensure_pki(str(root/"pki"),"127.0.0.1")
+        context=self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                                "tls_server_key":pki["server_key"]})
+        observer=tls.NativeManagementSourceObserver(root)
+        factory=mock.Mock(side_effect=ValueError("ambiguous recovery"))
+        server=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+            native_source_observer=observer,native_relay_owner_factory=factory)
+        try:
+            server.service_actions()
+            server._relay_job.join(5)
+            self.assertFalse(server._relay_job.is_alive())
+            self.assertTrue(server._relay_recovery_required)
+            self.assertIsNone(server.native_relay_owner)
+            server.service_actions()
+            factory.assert_called_once_with()
+        finally:
+            server.server_close()
 
     def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
         import http.client

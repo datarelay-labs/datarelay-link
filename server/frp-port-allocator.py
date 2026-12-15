@@ -5779,10 +5779,14 @@ def allocator_ssl_context(cfg):
     return context
 
 
-def make_allocator_server(allocator, host, port, context,*,native_source_observer=None):
-    # Start the actual isolated backend before constructing the frontend
-    # owner: its baseline verification needs the live health/source probe.
-    # The installed main() supplies neither observer nor owner.
+def make_allocator_server(allocator, host, port, context,*,native_source_observer=None,
+                          native_relay_owner_factory=None):
+    # Baseline proof needs an already-serving backend. Construct the owner
+    # from the existing service lifecycle, not the accept loop or an HTTP
+    # request. Installed main() still does not select the isolated path.
+    if native_relay_owner_factory is not None and (
+            native_source_observer is None or not callable(native_relay_owner_factory)):
+        raise ValueError('native relay startup requires explicit source observer')
     handler = make_handler(allocator,native_source_observer=native_source_observer)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)
@@ -5806,6 +5810,11 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
         _relay_next = 0.0
         _relay_recovery_required = False
 
+        def __init__(self,*args,**kwargs):
+            self._relay_state_lock=threading.Lock()
+            self._relay_start_attempted=False
+            super().__init__(*args,**kwargs)
+
         def attach_native_relay_owner(self,owner):
             from drlink_mcp_tls import (NativeRelayFrontendGeneration,NativeRelayRouteProof,
                 NativeRelayManagementContract,NativeManagementSourceObservers)
@@ -5828,7 +5837,62 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                     or not generation.verified_generation[1]
                     or generation.verified_generation[0]!=owner.sha256):
                 raise ValueError('native relay requires exact verified isolated generation owner')
-            self.native_relay_owner=owner
+            # An empty-generation proof can go stale between construction
+            # and service attachment. Recheck actual owner, workers and bytes
+            # under the supervisor lock before publishing the dispatch owner.
+            with supervisor._lock:
+                try:
+                    receipt=generation.verified_generation
+                    current=(not owner.blocked and owner._web_stage is None
+                        and not generation.reload_pending and receipt is not None
+                        and receipt[0]==owner.sha256
+                        and generation._master_current()
+                        and frozenset(generation._workers())==receipt[1]
+                        and hashlib.sha256(generation.path.read_bytes()).hexdigest()==receipt[0]
+                        and generation.verified_generation==receipt
+                        and generation._master_current())
+                except (OSError,ValueError,TypeError,AttributeError):
+                    current=False
+                with self._relay_state_lock:
+                    if (not current or self.native_relay_owner is not None
+                            or self.native_relay_closing or self._relay_recovery_required
+                            or (native_relay_owner_factory is not None
+                                and threading.current_thread() is not self._relay_job)):
+                        raise ValueError('native relay requires exact verified isolated generation owner')
+                    self.native_relay_owner=owner
+
+        def _start_native_relay_owner(self):
+            # Factory is private construction code, not configuration input.
+            # It must recover/quarantine before returning an exact owner.
+            owner=None
+            try:
+                if self.native_relay_closing:
+                    return
+                owner=native_relay_owner_factory()
+                self.attach_native_relay_owner(owner)
+            except Exception:
+                with self._relay_state_lock:
+                    self._relay_recovery_required=True
+                    attached=self.native_relay_owner is owner
+                if owner is not None and not attached:
+                    try:
+                        # Never tear down a returned foreign owner. A factory
+                        # must retain responsibility for resources it has not
+                        # transferred to this exact allocator/root.
+                        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
+                        if (owner.supervisor._allocator is not allocator
+                                or owner.generation.base!=root
+                                or Path(owner.supervisor._plane.root).resolve()!=root):
+                            raise ValueError('foreign native relay owner')
+                        try:
+                            owner.fence_service_shutdown()
+                        finally:
+                            owner.generation.close()
+                    except Exception:
+                        print('WARNING: native relay startup cleanup requires recovery',flush=True)
+                # Do not replay an ambiguous cold recovery or attach a
+                # partial owner. Ordinary management remains available.
+                print('WARNING: native relay startup requires recovery',flush=True)
 
         def _reconcile_native_relay(self):
             owner=self.native_relay_owner
@@ -5852,28 +5916,49 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
         def service_actions(self):
             if self.idle_probe_reader is not None:
                 self.idle_probe_reader.retire_idle()
-            if (self.native_relay_owner is not None and not self.native_relay_closing
-                    and not self._relay_recovery_required
-                    and time.monotonic()>=self._relay_next
-                    and (self._relay_job is None or not self._relay_job.is_alive())):
-                # Never run a TLS/worker-drain proof on the accept loop.
-                # One bounded outstanding reconciliation, no queued retries.
-                self._relay_next=time.monotonic()+5
-                self._relay_job=threading.Thread(target=self._reconcile_native_relay,
-                    name='drlink-native-relay-reconcile',daemon=True)
-                self._relay_job.start()
+            if native_source_observer is not None:
+                with self._relay_state_lock:
+                    idle=self._relay_job is None or not self._relay_job.is_alive()
+                    if (not self.native_relay_closing and not self._relay_recovery_required and idle):
+                        target=None
+                        name=None
+                        if (native_relay_owner_factory is not None
+                                and self.native_relay_owner is None and not self._relay_start_attempted):
+                            self._relay_start_attempted=True
+                            target=self._start_native_relay_owner
+                            name='drlink-native-relay-start'
+                        elif self.native_relay_owner is not None and time.monotonic()>=self._relay_next:
+                            self._relay_next=time.monotonic()+5
+                            target=self._reconcile_native_relay
+                            name='drlink-native-relay-reconcile'
+                        if target is not None:
+                            # The same one-job slot covers startup and periodic
+                            # reconciliation. Never block ordinary accepts.
+                            self._relay_job=threading.Thread(target=target,name=name,daemon=True)
+                            try:
+                                self._relay_job.start()
+                            except Exception:
+                                self._relay_recovery_required=True
+                                self._relay_job=None
             super().service_actions()
 
         def server_close(self):
-            self.native_relay_closing=True
+            with self._relay_state_lock:
+                self.native_relay_closing=True
+                job=self._relay_job
             try:
-                if self.native_relay_owner is not None:
-                    job=self._relay_job
-                    if job is not None:
-                        job.join(timeout=65)
-                        if job.is_alive():
-                            raise RuntimeError('native relay reconciliation shutdown unconfirmed')
-                    self.native_relay_owner.fence_service_shutdown()
+                # The startup worker may exist before an owner is attached.
+                # A late attachment cannot pass the closing-state CAS.
+                if job is not None:
+                    job.join(timeout=65)
+                    if job.is_alive():
+                        raise RuntimeError('native relay lifecycle shutdown unconfirmed')
+                owner=self.native_relay_owner
+                if owner is not None:
+                    try:
+                        owner.fence_service_shutdown()
+                    finally:
+                        owner.generation.close()
             finally:
                 try:
                     super().server_close()
