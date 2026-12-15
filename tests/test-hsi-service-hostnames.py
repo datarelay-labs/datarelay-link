@@ -586,6 +586,50 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(json.loads(row[0])["destination"],"this-host")
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
 
+    def test_managed_web_wizard_defaults_edit_cancel_and_stale_review(self):
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        before=self.plane.current_revision()
+        text=run(["","https","","none","4","3"])
+        self.assertIn("Publication : FQDN (PENDING_INGRESS",text)
+        self.assertEqual(self.plane.current_revision(),before)
+        text=run(["","https","","none","4","1"])
+        self.assertIn("TLS Mode    : server",text)
+        row=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
+        self.assertEqual(row["destination"],"this-host")
+        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        text=run(["2","1","n","1"])
+        self.assertEqual(text.count("Change field"),1)
+        self.assertFalse(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
+        rev=self.plane.current_revision()
+        run(["1"])
+        self.assertEqual(self.plane.current_revision(),rev)
+        from unittest.mock import patch
+        from drlink_v24_wizard import _review_menu
+        def race(*args,**kwargs):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",{"enabled":"yes"})
+            return "apply"
+        with patch("drlink_v24_wizard._review_menu",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"changed after review"):
+                run([])
+        self.assertTrue(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0],0)
+
     def test_managed_server_pending_fqdn_cli_and_reviewed_cancel(self):
         cfg=Path(self.tmp,"etc/drlink/config.json")
         registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")

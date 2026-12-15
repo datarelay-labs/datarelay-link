@@ -1459,8 +1459,6 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         host, name = rest[1], rest[3]
         pending = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],name)
         if len(rest) == 4:
-            if pending:
-                raise ControlPlaneError("Pending FQDN edit: specify the fields to change")
             from drlink_v24_wizard import run_managed_remote_service_wizard
             return run_managed_remote_service_wizard(plane, host, name)
         kv = v24.parse_kv_tokens(
@@ -1826,8 +1824,6 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         name = rest[1]
         pending = v24.pending_web_agent_record(plane,name)
         if not rest[2:]:
-            if pending:
-                raise ControlPlaneError("Pending FQDN edit: specify publication fqdn and the fields to change")
             from drlink_v24_wizard import run_wizard
 
             return run_wizard(plane, "remote-service", name)

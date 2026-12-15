@@ -7478,7 +7478,7 @@ def pending_web_managed_record(plane, client_id, name):
             **json.loads(row["publication_intent_json"])}
 
 
-def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None):
+def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None):
     """Server-owned reservation, not an Agent application or port request."""
     from frp_control_locks import ExclusiveFileLock, LockTimeout, registry_lock_path
     from frp_server_config import load_config
@@ -7515,6 +7515,11 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
             _require_managed_host(plane,client_id)
             current = pending_web_managed_record(plane,client_id,name)
             epoch = current_server_epoch(plane)
+            if reviewed is not None:
+                actual = (epoch, current["id"] if current else None,
+                          current["generation"] if current else None)
+                if actual != reviewed:
+                    raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN changed after review")
             if cancel:
                 if not observed:
                     raise ControlPlaneError("Cancellation requires observed FQDN reservation")
@@ -8786,7 +8791,7 @@ def pending_web_agent_record(plane_db, name):
                  if row["name"].casefold() == name.casefold()),None)
 
 
-def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None):
+def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None):
     """Online-only reservation changes, isolated from legacy Agent runtime."""
     import drlink_mgmt_sync as mgmt
     import drlink_v24_runtime as runtime
@@ -8801,6 +8806,12 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             catalog = mgmt.fetch_server_catalog(root=root)
             epoch,records = mgmt.pending_web_catalog_records(catalog)
             current = next((row for row in records if row["name"].casefold()==name.casefold()),None)
+            if reviewed is not None:
+                actual = (epoch, current["id"] if current else None,
+                          current["generation"] if current else None)
+                if actual != reviewed:
+                    mgmt.refresh_pending_web_projection(plane_db,catalog)
+                    raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN changed after review")
             cached = observed if cancel else pending_web_agent_record(plane_db,name)
             if cached and (current is None or any(cached[key]!=current[key] for key in ("id","generation","server_epoch"))):
                 mgmt.refresh_pending_web_projection(plane_db,catalog)

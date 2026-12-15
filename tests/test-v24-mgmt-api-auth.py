@@ -747,6 +747,38 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
 
+    def test_agent_web_wizard_signed_create_and_edit(self):
+        import io
+        from contextlib import redirect_stdout
+        import drlink_v24_cli as cli
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(agent,["remote-service","portal"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        text=run(["","https","","4","3"])
+        self.assertIn("Publication : FQDN",text)
+        self.assertEqual(self._snapshot()["services"],0)
+        text=run(["","https","","4","1"])
+        self.assertIn("TLS Mode    : server",text)
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["destination"],"this-host")
+        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        run(["2","7","passthrough","1"])
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["tls_mode"],"passthrough")
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
     def test_agent_cli_pending_fqdn_projection_and_no_legacy_runtime(self):
         import io
         from contextlib import redirect_stdout
