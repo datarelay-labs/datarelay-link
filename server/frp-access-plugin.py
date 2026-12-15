@@ -752,6 +752,7 @@ class PrivateWebRelaySupervisor:
         self._lanes={}
         self._lock=threading.RLock()
         self._ingress=None
+        self._direct_ingress={}
 
     def _authority_current(self,lane):
         import frp_frontend as frontend
@@ -912,6 +913,9 @@ class PrivateWebRelaySupervisor:
                 # Stop all routes of this generation: its review is atomic.
                 # Never wait for ingress workers while holding supervisor lock.
                 ingress.retire()
+            for (owned_lease,_),owner in getattr(self,"_direct_ingress",{}).items():
+                if owned_lease==lease_id:
+                    owner.retire()
             bindings=lane.get("source_bindings")
             if bindings is not None:
                 bindings.retire()
@@ -989,12 +993,61 @@ class PrivateWebRelaySupervisor:
                     or (lane.get("source_bindings") is not None and not lane["source_bindings"].empty())
                     or (lane["process"] is not None and lane["process"].poll() is None)):
                 raise ValueError("private relay teardown is not confirmed")
+            direct={key:owner for key,owner in getattr(self,"_direct_ingress",{}).items()
+                    if key[0]==lease_id}
+            if any(not owner.absent() for owner in direct.values()):
+                raise ValueError("direct fixture ingress retirement unconfirmed")
             result=frontend.release_retired_web_relay_lease(self._plane,self._allocator,lane["lease"],
                 supervisor_absence=ingress_absence)
+            for key in direct:
+                del self._direct_ingress[key]
             del self._lanes[lease_id]
             return result
 
 
+
+    def adopt_direct_ingress(self,lease_id,*,listener,proxy_name):
+        """Internal isolated raw passthrough fixture, not public port allocation.
+
+        Port publications still use existing installed authority. Do not
+        bypass Host selection or TLS termination for an HTTP Web route.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        # The allocator's compound transaction supports same-thread
+        # registry reads by the canonical lease authority check.
+        with self._lock, self._allocator.remote_service_transaction():
+            lane=self._lanes.get(lease_id)
+            if lane is None or not self._authority_current(lane):
+                raise ValueError("direct ingress lease authority unavailable")
+            route=lane["lease"]["scope"]["routes"].get(proxy_name)
+            plan=frontend.plan_pending_web_ingress(self._plane)
+            matches=[r for r in plan["routes"] if route is not None
+                and r["id"]==route["publication_id"] and r["state"]=="REVIEWED_INTENT"
+                and r["selector_digest"]==route["selector_digest"]
+                and r["generation"]==route["generation"]
+                and r["owner_id"]==route["owner_id"]
+                and r["tls_mode"]=="passthrough" and r["application"]=="https"]
+            if (len(matches)!=1 or lane["lease"]["scope"]["plan_digest"]!=plan["digest"]
+                    or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
+                raise ValueError("direct fixture requires exact reviewed passthrough route")
+            key=(lease_id,proxy_name)
+            port=listener.getsockname()[1]
+            forbidden=frontend._web_relay_forbidden_ports(
+                self._plane,registry=self._allocator.load_registry())
+            forbidden.update(frontend.web_relay_protected_ports(self._plane))
+            for owner in self._direct_ingress.values():
+                forbidden.add(owner.endpoint[1])
+            resources=getattr(self,"_web_resources",None)
+            if resources is not None:
+                forbidden.add(resources.http_port)
+            elif tls._read_web_resource_record(Path(self._plane.root).resolve()) is not None:
+                raise ValueError("web resource recovery required")
+            if key in self._direct_ingress or port in forbidden:
+                raise ValueError("direct fixture port or route conflicts with owned authority")
+            owner=frontend.NativeDirectIngressListener(listener,route)
+            self._direct_ingress[key]=owner
+            return {"state":"OWNED","activation":"NOT_ACTIVE"}
 
     def relay_direct_ingress(self,lease_id,*,listener,proxy_name):
         """Owned per-route native TCP accept path for isolated qualification.
@@ -1005,14 +1058,16 @@ class PrivateWebRelaySupervisor:
         independently before entering a corresponding transport seam.
         """
         import frp_frontend as frontend
-        import frp_egress_runtime as runtime
         with self._lock:
             lane=self._lanes.get(lease_id)
             bindings=lane.get("source_bindings") if lane else None
-            if not isinstance(bindings,frontend.NativeWebIngressSourceBindings) or not self._authority_current(lane):
+            owner=getattr(self,"_direct_ingress",{}).get((lease_id,proxy_name))
+            if (not isinstance(bindings,frontend.NativeWebIngressSourceBindings)
+                    or not isinstance(owner,frontend.NativeDirectIngressListener)
+                    or owner.listener is not listener or not self._authority_current(lane)):
                 raise ValueError("isolated ingress source authority unavailable")
-        accepted=bindings.accept_direct(listener,proxy_name)
-        return self._relay_admitted_ingress(lane,bindings,accepted)
+        accepted=bindings.accept_direct(listener,proxy_name,owner=owner)
+        return self._relay_admitted_ingress(lane,bindings,accepted,frontend_peer=owner)
 
     def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode,accepted=None):
         """Only a reviewed, isolated Unix worker can supply a source frame."""
@@ -1063,7 +1118,10 @@ class PrivateWebRelaySupervisor:
             # Remote Access decision was made above by the native callback.
             def authorized():
                 return (self._authority_current(lane) and
-                        (frontend_peer is None or frontend_peer.current()))
+                        (frontend_peer is None or (
+                            frontend_peer.current(frontend_peer.route)
+                            if isinstance(frontend_peer,frontend.NativeDirectIngressListener)
+                            else frontend_peer.current())))
             if not authorized():
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
             timeout=idle_timeout if idle_timeout is not None else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
@@ -1266,7 +1324,7 @@ class PrivateWebRelaySupervisor:
         """Cold start: persisted claims are quarantined, never resumed or reaped blindly."""
         import frp_frontend as frontend
         with self._lock:
-            if self._lanes:
+            if self._lanes or getattr(self,"_direct_ingress",{}):
                 raise ValueError("cold recovery requires an empty supervisor")
             return frontend.recover_web_relay_leases(self._plane,self._allocator)
 
@@ -1559,8 +1617,10 @@ class SharedRelayFrontendOwner:
                     bindings[rid]={"owner_id":r["owner_id"],"generation":r["generation"],
                         "proxy_name":r["proxy_name"],"selector_digest":r["selector_digest"],
                         "address":"127.0.0.1","port":r["relay_port"]}
+            reserved.update(owner.endpoint[1] for owner in
+                            getattr(self.supervisor,"_direct_ingress",{}).values())
             if http_port in reserved:
-                raise ValueError("shared web HTTP port conflicts with a leased port")
+                raise ValueError("shared web HTTP port conflicts with a leased or direct fixture port")
             if ipv6_source is not None:
                 ipv6_source=tls.NativeWebRouteProof.validate_ipv6_source(ipv6_source)
             if destinations is not None:

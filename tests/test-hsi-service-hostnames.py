@@ -1553,6 +1553,35 @@ class HsiServiceHostnames(unittest.TestCase):
                 # The probe only sent its ClientHello; no application origin
                 # response or policy decision is fabricated.
 
+    def test_direct_fixture_listener_receipt_fences_replacement_and_route(self):
+        import socket
+        route={"proxy_name":"proxy","publication_id":"pub","generation":1}
+        listener=mock.Mock()
+        listener.family=socket.AF_INET
+        listener.getsockname.return_value=("10.254.0.2",18481)
+        listener.getsockopt.return_value=0
+        with mock.patch.object(frp_frontend.NativeDirectIngressListener,
+                               "_identity",return_value=(1,2)) as identity:
+            owner=frp_frontend.NativeDirectIngressListener(listener,route)
+            self.assertTrue(owner.current(route))
+            self.assertFalse(owner.current(dict(route,generation=2)))
+            identity.return_value=(1,3)
+            self.assertFalse(owner.current(route))
+            identity.return_value=(1,2)
+            listener.getsockname.return_value=("10.254.0.3",18481)
+            self.assertFalse(owner.current(route))
+            listener.getsockname.return_value=owner.endpoint
+            owner.retire()
+            self.assertFalse(owner.current(route))
+            listener.close.assert_called_once()
+            listener.fileno.return_value=-1
+            import io
+            with mock.patch("builtins.open",side_effect=lambda *a,**k:io.StringIO(
+                    "header\n 0: 0200FE0A:4831 00000000:0000 0A 0:0 0:0 0 0 0 2\n")):
+                self.assertFalse(owner.absent())
+            with mock.patch("builtins.open",side_effect=lambda *a,**k:io.StringIO("header\n")):
+                self.assertTrue(owner.absent())
+
     def test_explicit_web_destinations_are_private_and_family_bound(self):
         validate=frp_frontend.validate_isolated_web_destinations
         self.assertEqual(validate({"ipv4":"10.1.2.3","ipv6":"FD00:0::2"},True),

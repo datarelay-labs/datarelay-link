@@ -2623,6 +2623,83 @@ def relay_verified_https_origin(ingress, upstream, *, context, hostname,
         upstream.close()
 
 
+class NativeDirectIngressListener:
+    """Owner-transferred raw TCP fixture listener, never an installed port grant.
+
+    The native supervisor validates the exact route and port authority before
+    creating this receipt. No caller-provided source address is trusted.
+    """
+    def __init__(self,listener,route):
+        import socket
+        import threading
+        from copy import deepcopy
+        self.listener=listener
+        self.route=deepcopy(route)
+        self.retired=threading.Event()
+        self.endpoint=listener.getsockname()
+        self.family=listener.family
+        self.identity=self._identity()
+        address=ipaddress.ip_address(self.endpoint[0])
+        validate_isolated_web_destinations(
+            {'ipv%d'%address.version:str(address)},address.version==6)
+        if not 1024<self.endpoint[1]<=65535:
+            raise ValueError('direct fixture port unavailable')
+        # No shared kernel listener or implicit dual-stack binding.
+        if (listener.getsockopt(socket.SOL_SOCKET,socket.SO_REUSEPORT)
+                or self.family==socket.AF_INET6
+                and not listener.getsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY)):
+            raise ValueError('direct fixture listener is not exclusive')
+        listener.setblocking(False)
+
+    def _identity(self):
+        import socket
+        if (self.listener.family not in (socket.AF_INET,socket.AF_INET6)
+                or self.listener.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
+                or self.listener.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP
+                or self.listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1):
+            raise ValueError('direct fixture requires a TCP listener')
+        info=os.fstat(self.listener.fileno())
+        if not stat.S_ISSOCK(info.st_mode):
+            raise ValueError('direct fixture socket identity unavailable')
+        return (info.st_dev,info.st_ino)
+
+    def current(self,route):
+        import socket
+        try:
+            return (not self.retired.is_set() and route==self.route
+                    and self.listener.family==self.family
+                    and self.listener.getsockname()==self.endpoint
+                    and self._identity()==self.identity
+                    and not self.listener.getsockopt(socket.SOL_SOCKET,socket.SO_REUSEPORT)
+                    and (self.family!=socket.AF_INET6 or self.listener.getsockopt(
+                        socket.IPPROTO_IPV6,socket.IPV6_V6ONLY)==1))
+        except (OSError,ValueError):
+            return False
+
+    def retire(self):
+        self.retired.set()
+        self.listener.close()
+
+    def absent(self):
+        # Closed local descriptor is insufficient if a duplicated or
+        # independently replaced listener still holds the reserved port.
+        if not self.retired.is_set() or self.listener.fileno()!=-1:
+            return False
+        try:
+            for table in ('/proc/net/tcp','/proc/net/tcp6'):
+                with open(table,encoding='ascii') as stream:
+                    for line in list(stream)[1:]:
+                        parts=line.split()
+                        if len(parts)<10:
+                            return False
+                        if parts[3]=='0A' and (int(parts[1].rsplit(':',1)[1],16)==self.endpoint[1]
+                                or int(parts[9])==self.identity[1]):
+                            return False
+            return True
+        except (OSError,ValueError,IndexError):
+            return False
+
+
 class NativeWebIngressSourceBindings:
     """Exact one-use ingress-to-stock-FRPS TCP source correlation.
 
@@ -2669,7 +2746,7 @@ class NativeWebIngressSourceBindings:
             raise ValueError('invalid accepted ingress peer port')
         return str(ip)
 
-    def accept_direct(self,listener,proxy_name):
+    def accept_direct(self,listener,proxy_name,*,owner):
         """Accept one connection on an owned, already provisioned TCP listener.
 
         The caller selects the reviewed per-route listener. This method does
@@ -2678,7 +2755,9 @@ class NativeWebIngressSourceBindings:
         trusted transport adapter.
         """
         import socket
-        if (proxy_name not in self.scope['routes'] or self.closed
+        route=self.scope['routes'].get(proxy_name)
+        if (not isinstance(owner,NativeDirectIngressListener) or owner.listener is not listener
+                or not owner.current(route) or proxy_name not in self.scope['routes'] or self.closed
                 or listener.family not in (socket.AF_INET,socket.AF_INET6)
                 or listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1
                 or listener.getsockopt(socket.SOL_SOCKET,socket.SO_PROTOCOL)!=socket.IPPROTO_TCP
@@ -2686,13 +2765,18 @@ class NativeWebIngressSourceBindings:
             raise ValueError('direct ingress listener or authority unavailable')
         conn,_=listener.accept()
         try:
+            conn.settimeout(3)
             source=self._tcp_source(conn)
             local=conn.getsockname()
             bound=listener.getsockname()
             if local[1]!=bound[1] or (
                     not ipaddress.ip_address(bound[0]).is_unspecified and local[0]!=bound[0]):
                 raise ValueError('accepted ingress listener changed')
-            return self._connect(conn,proxy_name,source)
+            def source_proof():
+                return owner.current(route) and self._tcp_source(conn)==source
+            if not source_proof():
+                raise ValueError('direct ingress ownership changed')
+            return self._connect(conn,proxy_name,source,source_proof=source_proof)
         except BaseException:
             conn.close()
             raise
