@@ -3443,6 +3443,17 @@ class NativeWebIngressResources:
         self.assert_record_current()
         if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
             raise ValueError('web resource handoff lacks verified generation')
+        # A successful probe is not sufficient: the exact candidate must
+        # have committed ACTIVE before its accept FDs change owners.
+        import drlink_mcp_tls as tls
+        record=tls._read_private_relay_frontend_journal(self.root)
+        if (record is None or record['schema_version']!=3
+                or record['resource_phase']!='ACTIVE'
+                or record['candidate_sha256']!=peer.digest
+                or record['resource_record']['digest']!=self.record_digest
+                or record['current_web_review']!=peer.generation.verified_web_review
+                or record['candidate']!=peer.generation.path.read_bytes()):
+            raise ValueError('web resource handoff lacks committed active generation')
         self.transferred=True
 
     def close_untransferred(self):

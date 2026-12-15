@@ -1791,6 +1791,103 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(proof.call_args.args[0]["retired_web_reviews"],[result["web_review"]])
             self.assertIsNone(tls._read_private_relay_frontend_journal(root))
 
+    def test_bound_native_transition_promotes_only_verified_candidate(self):
+        import hashlib
+        from copy import deepcopy
+        from types import SimpleNamespace
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        original=b"prior frontend"
+        path.write_bytes(original)
+        owner="a"*32
+        route=dict(id="pub",owner_id=owner,hostname="portal.example.com",
+            proxy_name="proxy",generation=1,selector_digest="b"*64,
+            state="REVIEWED_INTENT",blockers=[],application="http",public_scheme="http",
+            tls_mode=None)
+        plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+            server_epoch="epoch",topology={},routes=[route])
+        plan["digest"]=frp_frontend._web_ingress_digest(plan)
+        bindings={"pub":dict(owner_id=owner,generation=1,proxy_name="proxy",
+            selector_digest="b"*64,address="127.0.0.1",port=18001)}
+        web=dict(plan=plan,relay_bindings=bindings,certificate_files={},origin_trust_files={},
+            http_port=18480,ipv6=False,socket_generation="e"*32)
+        review={"lease_id":"c"*32,"owner_id":owner,"server_epoch":"epoch"}
+        phases=[]
+        class FixtureGeneration(tls.NativeRelayFrontendGeneration):
+            def reload_exact(self):
+                self.reload_pending=True
+            def verify_exact(self,expected):
+                if expected.get("web_review") is not None:
+                    phases.append(tls._read_private_relay_frontend_journal(root)["resource_phase"])
+                self.reload_pending=False
+                self.verified_generation=(expected["config_sha256"],frozenset(self._workers()))
+                self.verified_web_review=expected.get("web_review")
+                self.verified_web_peer=self.peer if self.verified_web_review else None
+                return True
+            def _workers(self):
+                return {(42,"123")}
+            def _master_current(self):
+                return True
+        generation=object.__new__(FixtureGeneration)
+        generation.base=root
+        generation.path=path
+        generation._initialize_generation_state(mock.Mock(),15)
+        directory=root/"web-sockets"
+        material=root/"shared-web-test"
+        directory.mkdir()
+        material.mkdir()
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+                mock.patch.object(tls,"_validate_frontend_candidate"):
+            candidate,port=tls.render_reviewed_relay_generation(root,[review],web)
+            digest=hashlib.sha256(candidate).hexdigest()
+            resource=dict(schema_version=1,transaction_id="e"*32,plan_digest=plan["digest"],
+                prior_sha256=hashlib.sha256(original).hexdigest(),candidate_sha256=digest,phase="STAGED",
+                directory=str(directory),directory_identity=[1,2],material_dir=str(material),
+                material_identity=[1,3],worker_uid=1000,files={},sockets={
+                    frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                        socket_generation="e"*32):[1,4]},pending=None,socket_generation="e"*32)
+            resource_digest=tls._store_web_resource_record(root,resource,previous_digest=None)
+            stage=object.__new__(frp_frontend.NativeWebIngressResources)
+            stage.root=root
+            stage.transferred=False
+            stage.record_digest=resource_digest
+            stage.assert_record_current=mock.Mock()
+            stage.peer=SimpleNamespace(generation=generation,digest=digest)
+            generation.peer=stage.peer
+            probe=object.__new__(tls.NativeWebRouteProof)
+            probe.peer=stage.peer
+            probe.used=False
+            probe.sources=["192.168.1.2"]
+            probe.destinations={}
+            probe.port=port
+            generation.web_probe=probe
+            result=tls.transition_private_relay_frontend(root,
+                expected_sha256=resource["prior_sha256"],previous_reviews=[],current_reviews=[review],
+                review_current=lambda:[review],reload_exact=generation.reload_exact,
+                verify_exact=generation.verify_exact,reviewed_web_ingress=web,
+                web_review_current=lambda:deepcopy(web),web_resources=stage)
+        self.assertEqual(phases,["APPLYING"])
+        self.assertEqual(result["activation"],"NOT_ACTIVE")
+        journal=tls._read_private_relay_frontend_journal(root)
+        self.assertEqual(journal["resource_phase"],"ACTIVE")
+        self.assertEqual(journal["candidate"],candidate)
+        self.assertEqual(journal["resource_record"],tls._read_web_resource_record(root))
+        # Transfer is gated by the actual durable phase, not a probe alone.
+        import base64
+        stage.peer.current=lambda:True
+        stage.candidate_sha256=digest
+        applying={**journal,"resource_phase":"APPLYING",
+                  "previous":base64.b64encode(journal["previous"]).decode(),
+                  "candidate":base64.b64encode(journal["candidate"]).decode()}
+        tls._store_private_relay_frontend_journal(root,applying)
+        with self.assertRaisesRegex(ValueError,"committed active generation"):
+            stage.transfer(stage.peer)
+        self.assertFalse(stage.transferred)
+        tls._store_private_relay_frontend_journal(root,{**applying,"resource_phase":"ACTIVE"})
+        stage.transfer(stage.peer)
+        self.assertTrue(stage.transferred)
+
     def test_bound_web_journal_keeps_original_resource_identity_through_retirement(self):
         self._assert_bound_web_journal_identity(None)
 
@@ -1857,6 +1954,11 @@ class HsiServiceHostnames(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tls._read_private_relay_frontend_journal(root)
             tls._store_private_relay_frontend_journal(root,journal)
+        # Both old APPLYING receipts and committed ACTIVE receipts remain
+        # readable, and retirement retains the original resource identity.
+        journal["resource_phase"]="ACTIVE"
+        tls._store_private_relay_frontend_journal(root,journal)
+        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],"ACTIVE")
         # The retirement transaction has different config hashes, but the
         # original immutable resource snapshot is not rewritten.
         clean=b"canonical clean frontend"

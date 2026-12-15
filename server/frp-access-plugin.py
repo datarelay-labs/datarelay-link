@@ -2377,7 +2377,7 @@ class SharedRelayFrontendOwner:
                 record=tls._read_private_relay_frontend_journal(self.generation.base)
                 raw=self.generation.path.read_bytes()
                 if (record is None or record["schema_version"]!=3
-                        or record["resource_phase"]!="APPLYING"
+                        or record["resource_phase"]!="ACTIVE"
                         or record["current_web_review"]!=review
                         or record["candidate_sha256"]!=self.sha256
                         or record["candidate"]!=raw

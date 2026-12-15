@@ -3085,11 +3085,11 @@ def _read_private_relay_frontend_journal(base):
         if version==3:
             snapshot=_validate_web_resource_record(base,record['resource_record'])
             if (snapshot['phase']!='STAGED' or snapshot['pending'] is not None
-                    or record['resource_phase'] not in ('APPLYING','RETIRING')
+                    or record['resource_phase'] not in ('APPLYING','ACTIVE','RETIRING')
                     or (resources!=snapshot and not (
                         resources is None and record['resource_phase']=='RETIRING'))):
                 raise ValueError('web journal durable resource binding mismatch')
-            if record['resource_phase']=='APPLYING':
+            if record['resource_phase'] in ('APPLYING','ACTIVE'):
                 web=record['current_web_review']
                 if (web is None or snapshot['plan_digest']!=web['plan_digest']
                         or snapshot['prior_sha256']!=record['previous_sha256']
@@ -3110,6 +3110,11 @@ def _read_private_relay_frontend_journal(base):
                     for w in matching):
                 raise ValueError('web journal resource route set mismatch')
             termination=record['termination_identity']
+            if record['resource_phase']=='ACTIVE' and (
+                    record['previous_web_review'] is not None or record['retired_web_reviews']
+                    or (any(r['tls_mode']=='server' for r in record['current_web_review']['routes'])
+                        and termination is None)):
+                raise ValueError('active web journal lacks exact generation receipt')
             if termination is not None and (not any(r['tls_mode']=='server'
                     for w in matching for r in w['routes']) or not isinstance(termination,list)
                     or len(termination)!=2 or any(type(v) is not int or v<0 for v in termination)):
@@ -4890,7 +4895,7 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             web=expected.get('web_review')
             if web is not None:
                 peer=self.web_probe.peer if isinstance(self.web_probe,NativeWebRouteProof) else self.verified_web_peer
-                if (record['resource_phase']!='APPLYING' or resources is None
+                if (record['resource_phase'] not in ('APPLYING','ACTIVE') or resources is None
                         or peer is None or peer.generation is not self
                         or peer.digest!=record['candidate_sha256']
                         or not peer._installed_receipt_current()):
@@ -5584,6 +5589,27 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             if not current_matches():
                 raise McpTlsError('private relay running frontend review changed',
                                   failure_class='PROXY_RELOAD_FAILED')
+            if resources is not None:
+                # The candidate journal is recoverable but not transferable.
+                # Promote only the exact proven worker cohort and resource
+                # owner, while still holding the lifecycle transaction lock.
+                web_resources.assert_record_current()
+                expected_record={**journal,'previous':old,'candidate':candidate}
+                workers=generation._workers()
+                if (not workers or generation.reload_pending
+                        or generation.verified_generation!=(resources['candidate_sha256'],frozenset(workers))
+                        or generation.verified_web_review!=web
+                        or generation.verified_web_peer is not web_resources.peer
+                        or not generation._master_current()
+                        or path.read_bytes()!=candidate
+                        or _read_web_resource_record(base)!=resources
+                        or _read_private_relay_frontend_journal(base)!=expected_record):
+                    raise ValueError('web candidate promotion authority changed')
+                journal['resource_phase']='ACTIVE'
+                _store_private_relay_frontend_journal(base,journal)
+                if (_read_private_relay_frontend_journal(base)!=
+                        {**expected_record,'resource_phase':'ACTIVE'}):
+                    raise ValueError('active web journal commit unconfirmed')
         except Exception:
             try:
                 # Never overwrite an independent writer's configuration.
