@@ -555,6 +555,43 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_private_relay_supervisor_retirement_order_and_quarantine(self):
+        from unittest import mock
+        from threading import Event,RLock
+        import frp_frontend as frontend
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock()
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        fence=mock.Mock()
+        process=mock.Mock()
+        process.poll.side_effect=[None,0,0]
+        lease={"lease_id":"lease","phase":"RESERVED","scope":{"digest":"scope"}}
+        retired={**lease,"phase":"RETIRING"}
+        supervisor._lanes={"lease":{"lease":lease,"fence":fence,"stopping":Event(),
+            "process":process,"server":None,"thread":None,"directory":None,
+            "peer":None,"inventory_password":"fixture"}}
+        order=[]
+        def retire(*args,**kwargs):
+            self.assertTrue(supervisor._lanes["lease"]["stopping"].is_set())
+            fence.retire.assert_called_once()
+            order.append("retire")
+            return retired
+        process.terminate.side_effect=lambda:order.append("terminate")
+        with mock.patch.object(frontend,"retire_web_relay_lease",side_effect=retire), \
+             mock.patch.object(frontend,"release_retired_web_relay_lease") as release:
+            self.assertEqual(supervisor.stop("lease")["state"],"RETIRING")
+            self.assertEqual(order,["retire","terminate"])
+            self.assertIn("lease",supervisor._lanes)
+            self.assertIsNone(supervisor._lanes["lease"]["inventory_password"])
+            release.assert_not_called()
+            proof=lambda _:True
+            release.return_value={"state":"RELEASED"}
+            self.assertEqual(supervisor.release("lease",ingress_absence=proof)["state"],"RELEASED")
+            release.assert_called_once_with(supervisor._plane,supervisor._allocator,retired,
+                                            supervisor_absence=proof)
+            self.assertNotIn("lease",supervisor._lanes)
+
     def test_healthz_503_when_policy_missing(self):
         from http.client import HTTPConnection
         from threading import Thread

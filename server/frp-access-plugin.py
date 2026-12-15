@@ -689,6 +689,264 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
     return Handler
 
 
+
+class PrivateWebRelaySupervisor:
+    """Isolated Linux lifecycle for an exact issued private Relay lease.
+
+    Reuses the installed access handler and stock FRPS. The caller owns the
+    existing allocator and ControlPlane writer. No public endpoint, production
+    listener, permission change or dispatch route is introduced here. Until
+    integrated qualification and public control mapping are implemented,
+    accept only an explicitly isolated fixture root. A failed teardown
+    quarantines the lease rather than admitting another process.
+    """
+    def __init__(self,plane,allocator,cache,*,workspace,frps_binary):
+        import stat
+        root=Path(plane.root or '/').resolve()
+        runtime=Path(workspace)
+        if (sys.platform!="linux" or root==Path("/") or not runtime.is_absolute()
+                or runtime.resolve(strict=True)!=runtime or root not in runtime.parents
+                or root not in cache.config_path.resolve().parents):
+            raise ValueError("private relay supervisor requires isolated native root")
+        info=runtime.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError("private relay runtime workspace is not owner-only")
+        binary=Path(frps_binary)
+        if not binary.is_absolute() or binary.resolve(strict=True)!=binary:
+            raise ValueError("relay FRPS binary path must be exact")
+        info=binary.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or not info.st_mode&0o111):
+            raise ValueError("relay FRPS binary must be root-controlled and executable")
+        if AccessServer is None:
+            raise ValueError("bounded private access server unavailable")
+        self._plane=plane
+        self._allocator=allocator
+        self._cache=cache
+        self._workspace=runtime
+        self._binary=binary
+        self._binary_identity=(info.st_dev,info.st_ino)
+        self._lanes={}
+        self._lock=threading.RLock()
+
+    def _authority_current(self,lane):
+        import frp_frontend as frontend
+        if lane["stopping"].is_set() or lane["fence"].retired:
+            return False
+        process=lane.get("process")
+        if process is None or process.poll() is not None:
+            return False
+        plane=None
+        try:
+            plane,error,_=self._cache.open_isolated()
+            if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
+                return False
+            return frontend.web_relay_lease_current(plane,self._allocator,lane["lease"])
+        except Exception:
+            return False
+        finally:
+            if plane is not None:
+                self._cache.release_isolated(plane,False)
+
+    def _inventory(self,lane):
+        import frp_frontend as frontend
+        peer=lane.get("peer")
+        if peer is None or lane["stopping"].is_set():
+            raise ValueError("private native relay process unavailable")
+        return frontend.read_private_native_relay_inventory(lane["lease"]["scope"],peer,
+            inventory_password=lane["inventory_password"])
+
+    def _transport(self,lane,connection):
+        peer=lane.get("peer")
+        return (not lane["stopping"].is_set() and peer is not None
+                and peer.callback(connection,callback_port=lane["lease"]["scope"]["callback_port"]))
+
+    def start(self,issued,*,startup_timeout=8.0):
+        """Claim and stage exactly once; return metadata, never private material.
+
+        Do not deliver Agent credentials until this succeeds. FRPS is bound
+        only to its reviewed private addresses. Readiness authenticates the
+        native registry socket; it does not imply a logged-in Agent or ALLOW.
+        """
+        import subprocess
+        import frp_frontend as frontend
+        if not isinstance(startup_timeout,(int,float)) or isinstance(startup_timeout,bool) or not 0<startup_timeout<=30:
+            raise ValueError("invalid private relay startup bound")
+        if (not isinstance(issued,dict) or set(issued)!={"lease","server_material","agent_response"}
+                or not isinstance(issued["lease"],dict) or "material_receipt" not in issued["lease"]):
+            raise ValueError("private relay requires exact issued material")
+        with self._lock:
+            lease=issued["lease"]
+            lease_id=lease["lease_id"]
+            if lease_id in self._lanes:
+                raise ValueError("private relay runtime already owned")
+            current=self._binary.stat()
+            if (current.st_dev,current.st_ino)!=self._binary_identity or current.st_uid!=0 or current.st_mode&0o022:
+                raise ValueError("private relay binary identity changed")
+            claimed=frontend.claim_web_relay_runtime(self._plane,self._allocator,lease)
+            scope=claimed["scope"]
+            material=issued["server_material"]
+            lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
+                  "stopping":threading.Event(),"peer":None,"process":None,
+                  "server":None,"thread":None,"directory":None,"inventory_password":None}
+            self._lanes[lease_id]=lane
+            try:
+                directory,paths=frontend.stage_private_web_relay_material(self._workspace,material,
+                    expected_certificate_sha256=claimed["material_receipt"]["server_certificate_sha256"])
+                lane["directory"]=directory
+                config=frontend.render_web_relay_server_config(scope,server_material=paths,
+                    callback_path=material["callback_path"],inventory_password=material["inventory_password"])
+                lane["inventory_password"]=material["inventory_password"]
+                path=Path(directory.name)/"frps.toml"
+                fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"w",encoding="utf-8") as handle:
+                    handle.write(config)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                handler=make_handler(self._cache,material["callback_path"],
+                    relay_session_fence=lane["fence"],
+                    relay_transport_check=lambda connection:self._transport(lane,connection),
+                    relay_authority_check=lambda:self._authority_current(lane),
+                    relay_native_inventory=lambda:self._inventory(lane))
+                # Shared policy cache; reuse bounded worker implementation.
+                # Keep a small per-lane budget, not 512 workers per owner.
+                class PrivateAccessServer(AccessServer):
+                    max_concurrent=16
+                    request_queue_size=32
+                    request_timeout=5.0
+                server=PrivateAccessServer(("127.0.0.1",scope["callback_port"]),handler)
+                lane["server"]=server
+                thread=threading.Thread(target=server.serve_forever,
+                    kwargs={"poll_interval":0.1},name="drlink-private-relay",daemon=True)
+                thread.start()
+                lane["thread"]=thread
+                process=subprocess.Popen([str(self._binary),"-c",str(path)],
+                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    cwd=directory.name,close_fds=True)
+                lane["process"]=process
+                deadline=time.monotonic()+startup_timeout
+                while time.monotonic()<deadline:
+                    if process.poll() is not None or not thread.is_alive():
+                        raise ValueError("private native relay exited during startup")
+                    try:
+                        if lane["peer"] is None:
+                            lane["peer"]=frontend.LinuxRelayProcessPeer(process.pid,
+                                expected_executable=self._binary,expected_uid=os.geteuid())
+                        inventory=self._inventory(lane)
+                    except (ValueError,OSError):
+                        time.sleep(0.05)
+                        continue
+                    if inventory:
+                        raise ValueError("private native relay not empty before delivery")
+                    if not self._authority_current(lane):
+                        raise ValueError("private relay authority changed during startup")
+                    return {"lease_id":lease_id,"scope_digest":scope["digest"],
+                            "state":"PRIVATE_READY","activation":"NOT_ACTIVE"}
+                raise ValueError("private native relay startup deadline exceeded")
+            except BaseException:
+                # Do not release a durable claim on ambiguous startup.
+                # Keep the lane in memory even if teardown fails.
+                try:
+                    self.stop(lease_id)
+                except Exception:
+                    _LOG.warning("private relay startup cleanup incomplete; lease quarantined")
+                raise
+
+    def stop(self,lease_id):
+        """Retire authority first, then stop only the child we spawned.
+
+        No signal by stored PID, process enumeration or unknown-process kill.
+        Keep the lease RETIRING even after cleanup; release is a separate
+        operation with exact supervisor and ingress absence evidence.
+        """
+        import subprocess
+        import frp_frontend as frontend
+        with self._lock:
+            lane=self._lanes.get(lease_id)
+            if lane is None:
+                raise ValueError("private relay runtime not owned by this supervisor")
+            lane["stopping"].set()
+            lane["fence"].retire()
+            retired=None
+            authority_error=False
+            try:
+                retired=frontend.retire_web_relay_lease(self._plane,self._allocator,lease_id,
+                    expected_scope_digest=lane["lease"]["scope"]["digest"])
+                lane["lease"]=retired
+            except Exception:
+                authority_error=True
+            process=lane["process"]
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+            if process is not None and process.poll() is None:
+                raise ValueError("private relay child teardown unconfirmed")
+            server,thread=lane["server"],lane["thread"]
+            if server is not None:
+                if thread is not None and thread.is_alive():
+                    server.shutdown()
+                    thread.join(timeout=3)
+                    if thread.is_alive():
+                        raise ValueError("private relay callback teardown unconfirmed")
+                server.server_close()
+                lane["server"]=None
+                lane["thread"]=None
+            directory=lane["directory"]
+            if directory is not None:
+                directory.cleanup()
+                if Path(directory.name).exists():
+                    raise ValueError("private relay material teardown unconfirmed")
+                lane["directory"]=None
+            lane["peer"]=None
+            lane["inventory_password"]=None
+            if authority_error:
+                raise ValueError("private relay retirement persistence unavailable")
+            return {"lease_id":lease_id,"state":"RETIRING","activation":"NOT_ACTIVE"}
+
+    def reconcile(self):
+        """Caller-driven expiry/revocation/fault scan, no autonomous retries."""
+        with self._lock:
+            retired=[]
+            for lease_id,lane in list(self._lanes.items()):
+                if (lane["lease"]["phase"]=="RETIRING" and lane["stopping"].is_set()
+                        and lane["server"] is None and lane["directory"] is None
+                        and (lane["process"] is None or lane["process"].poll() is not None)):
+                    continue
+                if lane["stopping"].is_set() or not self._authority_current(lane):
+                    retired.append(self.stop(lease_id))
+            return retired
+
+    def release(self,lease_id,*,ingress_absence):
+        """Release only a locally owned, durably retired and fully reaped lane."""
+        import frp_frontend as frontend
+        if not callable(ingress_absence):
+            raise ValueError("private relay ingress absence proof required")
+        with self._lock:
+            lane=self._lanes.get(lease_id)
+            if (lane is None or not lane["stopping"].is_set()
+                    or lane["lease"]["phase"]!="RETIRING"
+                    or lane["server"] is not None or lane["directory"] is not None
+                    or (lane["process"] is not None and lane["process"].poll() is None)):
+                raise ValueError("private relay teardown is not confirmed")
+            result=frontend.release_retired_web_relay_lease(self._plane,self._allocator,lane["lease"],
+                supervisor_absence=ingress_absence)
+            del self._lanes[lease_id]
+            return result
+
+    def recover(self):
+        """Cold start: persisted claims are quarantined, never resumed or reaped blindly."""
+        import frp_frontend as frontend
+        with self._lock:
+            if self._lanes:
+                raise ValueError("cold recovery requires an empty supervisor")
+            return frontend.recover_web_relay_leases(self._plane,self._allocator)
+
+
 def _start_expiry_relay(cfg: dict) -> None:
     """Serve the egress account's lapsed-Rule observations (drlink-egress cannot write the Control DB)."""
     try:

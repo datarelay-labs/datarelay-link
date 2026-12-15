@@ -715,7 +715,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -733,6 +733,14 @@ def _web_relay_leases_locked(plane):
                     or any(not isinstance(receipt[k],str) or not re.fullmatch(r'[0-9a-f]{64}',receipt[k])
                            for k in digests)):
                 raise ValueError('invalid relay material issuance receipt')
+        if 'runtime_claim' in lease:
+            claim=lease['runtime_claim']
+            if ('material_receipt' not in lease or not isinstance(claim,dict)
+                    or set(claim)!={'claim_id','claimed_at'}
+                    or not isinstance(claim['claim_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',claim['claim_id'])
+                    or type(claim['claimed_at']) is not int
+                    or not lease['material_receipt']['issued_at']<=claim['claimed_at']<lease['expires_at']):
+                raise ValueError('invalid durable relay runtime claim')
         scope=lease['scope']
         ports=_web_relay_scope_ports(scope)
         owner=scope.get('owner_id')
@@ -914,6 +922,37 @@ def web_relay_lease_current(plane,allocator,lease):
                 plane.conn.execute('ROLLBACK')
     except Exception:
         return False
+
+
+def claim_web_relay_runtime(plane,allocator,lease):
+    """Durable one-shot child-start admission; never a listener or policy grant.
+
+    A crash at any point after this commit makes the lane non-resumable.
+    A cold supervisor must quarantine it, not repeat the claim or issue new
+    material on the same lease. Keep the exact updated lease for callbacks.
+    """
+    import secrets
+    import time
+    import drlink_mgmt_sync as mgmt
+    if plane.conn.in_transaction:
+        raise ValueError('relay runtime claim requires independent transaction')
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            current=records.get(lease['lease_id'])
+            if current!=lease or 'material_receipt' not in current or 'runtime_claim' in current:
+                raise ValueError('relay runtime claim conflict or already claimed')
+            owner=current['scope']['owner_id']
+            auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+            _review_current_web_relay_scope_locked(plane,auth,current,state)
+            now=int(time.time())
+            if not current['material_receipt']['issued_at']<=now<current['expires_at']:
+                raise ValueError('relay runtime claim expired')
+            current={**current,'runtime_claim':{'claim_id':secrets.token_hex(16),'claimed_at':now}}
+            _web_relay_store_lease(plane,current)
+            return current
+        return plane.operate('web-relay-runtime-claim','Claimed private relay child lifetime; not active',writer)
 
 
 def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
@@ -1312,69 +1351,86 @@ def stage_private_web_relay_material(workspace,material,*,expected_certificate_s
         raise
 
 
-def render_web_relay_session_configs(scope, *, control_host, control_public_port,
-                                     control_tls_name, server_material, agent_material,
-                                     callback_path, inventory_password):
-    """Render separate stock FRP session lane; no files, processes or grants.
+def _web_relay_material_paths(m):
+    required={'token','certificate','private_key','peer_ca'}
+    if not isinstance(m,dict) or set(m)!=required:
+        raise ValueError('relay session TLS/token material incomplete')
+    result={}
+    for k,v in m.items():
+        if (not isinstance(v,str) or not (v.startswith('/') or re.match(r'^[A-Za-z]:[\\/]',v))
+                or any(ord(c)<32 or ord(c)==127 for c in v)
+                or '..' in re.split(r'[\\/]',v)):
+            raise ValueError('invalid absolute relay session material path')
+        result[k]=v
+    if len(set(result.values()))!=len(required):
+        raise ValueError('relay session material paths overlap')
+    return result
 
-    The lifecycle must establish exclusive per-session mTLS/token material
-    and private authenticated callback transport before starting. Rendering
-    paths is not proof of material ownership or transport security.
-    """
+def _web_relay_auth_tls(m):
+    q=json.dumps
+    return ['auth.method = "token"',
+            'auth.tokenSource.type = "file"',
+            'auth.tokenSource.file.path = '+q(m['token']),
+            'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]',
+            'transport.tls.certFile = '+q(m['certificate']),
+            'transport.tls.keyFile = '+q(m['private_key']),
+            'transport.tls.trustedCaFile = '+q(m['peer_ca'])]
+
+def render_web_relay_server_config(scope, *, server_material,callback_path,inventory_password):
+    """Render the private Server lane without Agent paths or secrets."""
     _validate_web_relay_scope(scope)
-    host=_require_host(control_host,'relay control host')
-    port=_require_port(control_public_port,'relay control port')
-    tls_name=_require_host(control_tls_name,'relay TLS identity')
     if not isinstance(callback_path,str) or not re.fullmatch(r'/[a-zA-Z0-9_-]{16,128}',callback_path):
         raise ValueError('relay callback path must be scoped')
     if not isinstance(inventory_password,str) or not re.fullmatch(r'[0-9a-f]{64}',inventory_password):
         raise ValueError('private native inventory requires a session-specific password')
-    required={'token','certificate','private_key','peer_ca'}
-    def material(m):
-        if not isinstance(m,dict) or set(m)!=required:
-            raise ValueError('relay session TLS/token material incomplete')
-        result={}
-        for k,v in m.items():
-            if (not isinstance(v,str) or not (v.startswith('/') or re.match(r'^[A-Za-z]:[\\/]',v))
-                    or any(ord(c)<32 or ord(c)==127 for c in v)
-                    or '..' in re.split(r'[\\/]',v)):
-                raise ValueError('invalid absolute relay session material path')
-            result[k]=v
-        if len(set(result.values()))!=len(required):
-            raise ValueError('relay session material paths overlap')
-        return result
-    sm,am=material(server_material),material(agent_material)
+    sm=_web_relay_material_paths(server_material)
     q=json.dumps
-    def auth_tls(m):
-        return ['auth.method = "token"',
-                'auth.tokenSource.type = "file"',
-                'auth.tokenSource.file.path = '+q(m['token']),
-                'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]',
-                'transport.tls.certFile = '+q(m['certificate']),
-                'transport.tls.keyFile = '+q(m['private_key']),
-                'transport.tls.trustedCaFile = '+q(m['peer_ca'])]
     routes=scope['routes']
     server=['bindAddr = "127.0.0.1"','bindPort = %d'%scope['control_port'],
             'maxPortsPerClient = %d'%len(routes),'detailedErrorsToClient = false',
             'proxyBindAddr = "127.0.0.1"','transport.tls.force = true',
             'transport.heartbeatTimeout = 90',
             'allowPorts = [%s]'%', '.join('{ single = %d }'%r['relay_port'] for r in routes.values()),
-            *auth_tls(sm),'webServer.addr = "127.0.0.1"',
+            *_web_relay_auth_tls(sm),'webServer.addr = "127.0.0.1"',
             'webServer.port = %d'%scope['inventory_port'],
             'webServer.user = "drlink-relay"','webServer.password = '+q(inventory_password),
             '[[httpPlugins]]','name = "drlink-session-access"',
             'addr = "127.0.0.1:%d"'%scope['callback_port'],'path = '+q(callback_path),
             'ops = ["Login", "Ping", "NewWorkConn", "NewProxy", "CloseProxy", "NewUserConn"]']
+    return '\n'.join(server)+'\n'
+
+
+def render_web_relay_agent_config(scope, *, control_host,control_public_port,control_tls_name,agent_material):
+    """Render the matching Agent lane; caller supplies authenticated endpoint and scope."""
+    _validate_web_relay_scope(scope)
+    host=_require_host(control_host,'relay control host')
+    port=_require_port(control_public_port,'relay control port')
+    tls_name=_require_host(control_tls_name,'relay TLS identity')
+    _web_relay_tls_name(tls_name)
+    am=_web_relay_material_paths(agent_material)
+    q=json.dumps
+    routes=scope['routes']
     agent=['serverAddr = '+q(host),'serverPort = %d'%port,
            'clientID = '+q(scope['owner_id']),
            'transport.tls.enable = true','transport.tls.serverName = '+q(tls_name),
            'transport.heartbeatInterval = 30','transport.heartbeatTimeout = 90',
-           *auth_tls(am)]
+           *_web_relay_auth_tls(am)]
     for proxy,r in sorted(routes.items()):
         agent+=['[[proxies]]','name = '+q(proxy),'type = "tcp"',
                 'localIP = '+q(r['target_host']),'localPort = %d'%r['target_port'],
                 'remotePort = %d'%r['relay_port']]
-    return '\n'.join(server)+'\n','\n'.join(agent)+'\n'
+    return '\n'.join(agent)+'\n'
+
+
+def render_web_relay_session_configs(scope, *, control_host, control_public_port,
+                                     control_tls_name, server_material, agent_material,
+                                     callback_path, inventory_password):
+    """Render the two native configs without starting either process."""
+    return (render_web_relay_server_config(scope,server_material=server_material,
+                callback_path=callback_path,inventory_password=inventory_password),
+            render_web_relay_agent_config(scope,control_host=control_host,
+                control_public_port=control_public_port,control_tls_name=control_tls_name,
+                agent_material=agent_material))
 
 
 def web_relay_callback_binding(scope, *, authenticated_run_id, op, content):
@@ -1630,6 +1686,11 @@ class WebRelaySessionFence:
     def retire(self):
         with self._lock:
             self._retired=True
+
+    @property
+    def retired(self):
+        with self._lock:
+            return self._retired
 
     def review_login(self,content):
         """Pre-auth hook: reject reuse; never infer authenticated RunID."""

@@ -701,7 +701,16 @@ class HsiServiceHostnames(unittest.TestCase):
             with self.assertRaises(ValueError):
                 frp_frontend.validate_web_relay_agent_material(key,
                     {**reply,"peer_ca":reply["certificate_issuer"]},**args)
+            claimed=frp_frontend.claim_web_relay_runtime(self.plane,allocator,lease)
+            self.assertIn("runtime_claim",claimed)
+            self.assertEqual(claimed["material_receipt"],lease["material_receipt"])
+            self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+            for previous in (lease,claimed):
+                with self.assertRaisesRegex(ValueError,"runtime claim conflict"):
+                    frp_frontend.claim_web_relay_runtime(self.plane,allocator,previous)
             retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
+            self.assertEqual(retired["runtime_claim"],claimed["runtime_claim"])
             self.assertEqual(retired["phase"],"RETIRING")
             self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             with self.assertRaisesRegex(ValueError,"not confirmed"):
