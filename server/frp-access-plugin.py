@@ -1157,6 +1157,9 @@ class SharedRelayFrontendOwner:
                 or not isinstance(generation,tls.NativeRelayFrontendGeneration)
                 or not isinstance(generation.verify_routes,tls.NativeRelayRouteProof)
                 or not isinstance(generation.verify_routes.management_contract,tls.NativeRelayManagementContract)
+                or not isinstance(generation.verify_routes.management_contract.source_observer,
+                                  tls.NativeManagementSourceObservers)
+                or generation.verify_routes.management_contract.source_observer.root!=generation.base
                 or generation.base!=Path(supervisor._plane.root).resolve()):
             raise ValueError("shared relay requires isolated native frontend authority")
         self.supervisor=supervisor

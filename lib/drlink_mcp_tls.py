@@ -2287,6 +2287,91 @@ class NativeManagementSourceObserver:
             return item['source']
 
 
+
+class NativeMcpSourceObserverClient:
+    """Bounded same-UID private IPC to the explicitly isolated MCP adapter.
+
+    No public metadata response carries the observation. The existing
+    private control socket retains its normal ownership and peer checks.
+    """
+    def __init__(self,root,control_socket):
+        self.root=_root(root).resolve(strict=True)
+        self.path=Path(control_socket)
+        if (self.root==Path('/') or not self.path.is_absolute()
+                or self.path.parent.resolve(strict=True)!=self.path.parent
+                or self.root not in self.path.parent.parents):
+            raise ValueError('native MCP source observer requires isolated socket')
+        self.identity=self._socket_identity()
+
+    def _socket_identity(self):
+        parent=self.path.parent.stat()
+        info=self.path.lstat()
+        if (parent.st_uid!=os.geteuid() or stat.S_IMODE(parent.st_mode)!=0o700
+                or not stat.S_ISSOCK(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o600):
+            raise ValueError('native MCP source observer socket is not owner-only')
+        return info.st_dev,info.st_ino
+
+    def _call(self,op,nonce,path):
+        import struct
+        from frp_frontend import _unique_json
+        if (path!='/.well-known/oauth-protected-resource/mcp'
+                or not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce)
+                or self._socket_identity()!=self.identity):
+            raise ValueError('native MCP source observation scope mismatch')
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+            conn.settimeout(2)
+            conn.connect(str(self.path))
+            _,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+            if uid!=os.geteuid() or self._socket_identity()!=self.identity:
+                raise ValueError('native MCP source observer peer changed')
+            conn.sendall(json.dumps({'op':op,'nonce':nonce,'path':path}).encode()+b'\n')
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile('rb') as stream:
+                raw=stream.readline(4097)
+            if len(raw)>4096 or not raw.endswith(b'\n'):
+                raise ValueError('invalid native MCP source observation response')
+            reply=json.loads(raw,object_pairs_hook=_unique_json)
+            if not isinstance(reply,dict) or reply.get('ok') is not True:
+                raise ValueError('native MCP source observation unavailable')
+            return reply
+
+    def arm(self,nonce,path):
+        if self._call('native_source_arm',nonce,path)!={'ok':True}:
+            raise ValueError('native MCP source observation arm rejected')
+
+    def __call__(self,nonce,path):
+        reply=self._call('native_source_read',nonce,path)
+        if set(reply)!={'ok','source'} or not isinstance(reply['source'],str):
+            return None
+        return reply['source']
+
+
+class NativeManagementSourceObservers:
+    """Select the exact backend observation by the fixed read-only path."""
+    def __init__(self,allocator,mcp):
+        if (not isinstance(allocator,NativeManagementSourceObserver)
+                or not isinstance(mcp,NativeMcpSourceObserverClient)
+                or allocator.root!=mcp.root):
+            raise ValueError('native management source observers require common isolated root')
+        self.root=allocator.root
+        self.allocator=allocator
+        self.mcp=mcp
+
+    def _backend(self,path):
+        if path=='/healthz':
+            return self.allocator
+        if path=='/.well-known/oauth-protected-resource/mcp':
+            return self.mcp
+        raise ValueError('unknown native management observation path')
+
+    def arm(self,nonce,path):
+        self._backend(path).arm(nonce,path)
+
+    def __call__(self,nonce,path):
+        return self._backend(path)(nonce,path)
+
+
 class NativeRelayManagementContract:
     """Independent isolated WSS, MCP metadata and source-preservation probes.
 
@@ -2337,7 +2422,7 @@ class NativeRelayManagementContract:
                       'Sec-WebSocket-Version: 13','Sec-WebSocket-Key: '+key]
         else:
             headers+=['Connection: close','Accept: application/json']
-        if not websocket and isinstance(self.source_observer,NativeManagementSourceObserver):
+        if not websocket and isinstance(self.source_observer,(NativeManagementSourceObserver,NativeManagementSourceObservers)):
             self.source_observer.arm(nonce,path)
         with socket.create_connection(('127.0.0.1',self.port),timeout=2,
                                       source_address=(self.source_address,0)) as raw:
@@ -2530,6 +2615,80 @@ class NativeRelayFrontendGeneration:
             raise ValueError('native frontend master changed during worker observation')
         return workers
 
+    def _source_boundary_current(self,workers,expected):
+        """Confirm private Unix listeners are held by the exact generation.
+
+        Filesystem socket inode and kernel socket inode differ. Resolve the
+        exact listening paths through procfs, then require each verified
+        worker to hold both listener descriptors. No privilege changes,
+        process injection, or scanning unrelated process descriptors.
+        """
+        import pwd
+        from drlink_frpc_supervisor import process_start
+        from frp_server_config import load_config
+        try:
+            cfg=load_config(self.base/'etc/drlink/config.json')
+            raw_dir=cfg.get('isolated_source_socket_dir')
+            user=cfg.get('isolated_source_worker')
+            if not expected['reviews']:
+                # Empty mappings can use the ordinary direct HTTPS listener.
+                # Previous-worker retirement and negative SNI probes provide
+                # the independent absence proof.
+                return True
+            if not isinstance(raw_dir,str) or not isinstance(user,str):
+                return False
+            directory=Path(raw_dir)
+            if (not directory.is_absolute() or directory.resolve(strict=True)!=directory
+                    or self.base not in directory.parents):
+                return False
+            uid=pwd.getpwnam(user).pw_uid
+            info=directory.stat()
+            if uid==0 or info.st_uid!=uid or stat.S_IMODE(info.st_mode)!=0o700:
+                return False
+            paths={str(directory/name) for name in ('management.sock','relay.sock')}
+            sockets={}
+            for name in paths:
+                info=Path(name).lstat()
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0,uid):
+                    return False
+            # /proc/net/unix: Num RefCount Protocol Flags Type St Inode Path.
+            # Only accept listening stream sockets, not accepted connections.
+            with open('/proc/net/unix',encoding='ascii') as table:
+                for line in table:
+                    parts=line.split()
+                    if len(parts)!=8 or parts[7] not in paths:
+                        continue
+                    if parts[4]!='0001' or not (int(parts[3],16)&0x10000):
+                        continue
+                    if parts[7] in sockets or not parts[6].isdigit():
+                        return False
+                    sockets[parts[7]]='socket:['+parts[6]+']'
+            if set(sockets)!=paths or len(set(sockets.values()))!=2:
+                return False
+            targets=set(sockets.values())
+            for pid,start in workers:
+                proc=Path('/proc')/str(pid)
+                if process_start(pid)!=start:
+                    return False
+                uids=[line.split()[1:] for line in (proc/'status').read_text().splitlines()
+                      if line.startswith('Uid:')]
+                if len(uids)!=1 or len(uids[0])!=4 or int(uids[0][1])!=uid:
+                    return False
+                found=set()
+                with os.scandir(proc/'fd') as entries:
+                    for entry in entries:
+                        try:
+                            target=os.readlink(entry.path)
+                        except FileNotFoundError:
+                            continue
+                        if target in targets:
+                            found.add(target)
+                if found!=targets or process_start(pid)!=start:
+                    return False
+            return self._workers()==workers
+        except (OSError,ValueError,KeyError,TypeError,IndexError):
+            return False
+
     def reload_exact(self):
         import signal
         workers=self._workers()
@@ -2550,7 +2709,10 @@ class NativeRelayFrontendGeneration:
             workers=self._workers()
             retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
             if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
-                if (self.verify_routes(expected) is True and self._workers()==workers
+                if (self._source_boundary_current(workers,expected)
+                        and self.verify_routes(expected) is True
+                        and self._source_boundary_current(workers,expected)
+                        and self._workers()==workers
                         and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
                     self.previous_workers.clear()
                     self.reload_pending=False

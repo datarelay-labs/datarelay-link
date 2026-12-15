@@ -520,8 +520,34 @@ fn cors(response: &mut Response) {
     );
 }
 
-async fn oauth_metadata(State(state): State<AppState>, uri: Uri) -> Response {
-    let op = control_call(&state, json!({"op":"oauth_metadata"})).await;
+async fn oauth_metadata(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    let mut request = json!({"op":"oauth_metadata"});
+    // Only the explicitly isolated control adapter can arm/read this
+    // observation. Never echo it in metadata or change OAuth admission.
+    if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1")
+        && uri.path() == "/.well-known/oauth-protected-resource/mcp"
+    {
+        let probe_values = headers.get_all("x-drlink-native-probe");
+        let mut values = probe_values.iter();
+        if let Some(nonce) = values.next().and_then(|v| v.to_str().ok()) {
+            if values.next().is_none()
+                && nonce.len() == 32
+                && nonce.bytes().all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+            {
+                request["native_source_probe"] = json!({
+                    "nonce":nonce,"path":uri.path(),"peer":peer.ip().to_string(),
+                    "forwarded_headers":forwarded_header_map(&headers),
+                    "native_source":client_source(peer,&headers)
+                });
+            }
+        }
+    }
+    let op = control_call(&state, request).await;
     let Ok(reply) = op else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1346,6 +1372,9 @@ async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
     command.arg(program).arg("--socket").arg(socket);
     if let Ok(root) = env::var("DRLINK_MCP_ROOT") {
         command.arg("--root").arg(root);
+    }
+    if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1") {
+        command.arg("--observe-native-source");
     }
     command
         .stdin(Stdio::null())

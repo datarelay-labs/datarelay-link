@@ -1157,6 +1157,36 @@ class HsiServiceHostnames(unittest.TestCase):
         observer.observe("10.254.0.2",headers,"/healthz")
         self.assertEqual(observer("a"*32,"/healthz"),"10.254.0.2")
 
+    def test_native_mcp_observer_requires_agreement_and_private_arming(self):
+        import drlink_mcp_control as control
+        observer=drlink_mcp_tls.NativeManagementSourceObserver(self.tmp)
+        bridge=mock.Mock()
+        bridge.oauth_metadata.return_value={"resource":"https://mcp.example.test/mcp"}
+        bridge.as_metadata.return_value={}
+        bridge.canonical_public_base.return_value="https://mcp.example.test"
+        nonce="a"*32
+        path="/.well-known/oauth-protected-resource/mcp"
+        arm={"op":"native_source_arm","nonce":nonce,"path":path}
+        read={**arm,"op":"native_source_read"}
+        probe={"nonce":nonce,"path":path,"peer":"127.0.0.1",
+               "forwarded_headers":{"X-Forwarded-For":"10.254.0.1"},
+               "native_source":"10.254.0.1"}
+        metadata={"op":"oauth_metadata","native_source_probe":probe}
+        dispatch=lambda request:control._dispatch(bridge,request,native_source_observer=observer)
+        self.assertFalse(control._dispatch(bridge,arm)["ok"])
+        self.assertTrue(dispatch(arm)["ok"])
+        reply=dispatch({"op":"oauth_metadata","native_source_probe":{**probe,"native_source":"10.254.0.2"}})
+        self.assertNotIn("native_source_probe",reply)
+        self.assertIsNone(dispatch(read)["source"])
+        self.assertTrue(dispatch(arm)["ok"])
+        self.assertEqual(dispatch(metadata),control._dispatch(bridge,{"op":"oauth_metadata"}))
+        self.assertEqual(dispatch(read)["source"],"10.254.0.1")
+        self.assertIsNone(dispatch(read)["source"])
+        self.assertTrue(dispatch(arm)["ok"])
+        dispatch(metadata)
+        dispatch(metadata)
+        self.assertIsNone(dispatch(read)["source"])
+
     def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
         tls=drlink_mcp_tls
         review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
