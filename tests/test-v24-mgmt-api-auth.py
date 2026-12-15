@@ -2804,6 +2804,26 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
         self.assertNotIn("re-enrolled", msg.lower())
         self.assertNotIn("management identity has been revoked", msg.lower())
 
+    def test_reviewed_publication_missing_local_response_key_never_sends(self):
+        from unittest import mock
+        requests = [
+            ("POST", "/v1/web-publications", {"name": "portal"}),
+            ("DELETE", "/v1/web-publications/portal", {"expected_server_epoch": "epoch"}),
+            ("POST", "/v1/remote-services", {"name": "shell", "expected_server_epoch": "epoch"}),
+            ("DELETE", "/v1/remote-services/shell", {"expected_server_epoch": "epoch"}),
+        ]
+        with mock.patch.dict(os.environ, {"DRLINK_TEST_ROOT": self.agent_tmp}), \
+             mock.patch.object(mgmt, "_load_response_mac", return_value=""), \
+             mock.patch.object(mgmt, "_sign_request_headers") as sign, \
+             mock.patch.object(mgmt, "_management_opener") as opener:
+            for method, path, body in requests:
+                with self.subTest(method=method, path=path), self.assertRaises(mgmt.MgmtSyncError) as exc:
+                    mgmt._request_json(method, self.base + path, body, root=self.agent_tmp)
+                self.assertNotIsInstance(exc.exception, mgmt.MgmtAmbiguousWriteError)
+                self.assertIn("response key", str(exc.exception))
+            sign.assert_not_called()
+            opener.assert_not_called()
+
     def test_pending_web_gateway_and_invalid_encoding_are_ambiguous(self):
         from io import BytesIO
         from unittest import mock

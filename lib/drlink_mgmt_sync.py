@@ -910,6 +910,14 @@ def _request_json(
     pending_web_write = method.upper() != "GET" and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
     epoch_port_write = method.upper() != "GET" and isinstance(body,dict) and "expected_server_epoch" in body and (
         path == "/v1/remote-services" or path.startswith("/v1/remote-services/"))
+    if pending_web_write or epoch_port_write:
+        # Reviewed publication effects require an authenticated ownership
+        # receipt. A missing local key is a preflight failure, not a reason
+        # to send a mutation that this Agent cannot subsequently verify.
+        # This also prevents the legacy unsigned test-root exception from
+        # weakening the reviewed publication contract.
+        if not _load_response_mac(root):
+            raise MgmtSyncError("Reviewed publication write requires an enrolled response key. No changes were applied.")
     payload = b""
     if body is not None:
         payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
