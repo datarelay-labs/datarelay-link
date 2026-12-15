@@ -553,6 +553,10 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_REMOTE_SERVICE_SET, parsed
     if method_u == "POST" and parsed == "/v1/remote-services-status":
         return MGMT.MGMT_OP_REMOTE_SERVICE_STATUS, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/session":
+        return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/material":
+        return MGMT.MGMT_OP_WEB_RELAY_MATERIAL, parsed
     if method_u == "POST" and parsed == "/v1/agent-lifecycle":
         return MGMT.MGMT_OP_AGENT_LIFECYCLE, parsed
     if method_u == "DELETE" and parsed.startswith(("/v1/remote-services/", "/v1/web-publications/")):
@@ -618,7 +622,8 @@ def _load_response_mac(root: Optional[str] = None) -> str:
 
 
 def _verify_response_mac(
-    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None
+    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None,
+    require_key: bool = False,
 ) -> dict:
     """Authenticate a management response and bind it to the request that produced it.
 
@@ -629,7 +634,7 @@ def _verify_response_mac(
     """
     mac = _load_response_mac(root)
     if not mac:
-        if os.environ.get("DRLINK_TEST_ROOT"):
+        if not require_key and os.environ.get("DRLINK_TEST_ROOT"):
             data.pop("response_hmac", None)
             data.pop("request_nonce", None)
             return data
@@ -906,7 +911,17 @@ def _request_json(
     root: Optional[str] = None,
     timeout: float = 8.0,
 ) -> dict:
-    path = urlparse(url).path
+    parsed_url = urlparse(url)
+    path = parsed_url.path
+    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/session","/v1/web-relay/material")
+    if relay_write:
+        # Credential delivery must never use a lab insecure override, HTTP,
+        # redirects or unsigned test-root compatibility responses.
+        if (parsed_url.scheme!="https" or not parsed_url.hostname
+                or parsed_url.username is not None or parsed_url.password is not None
+                or parsed_url.params or parsed_url.query or parsed_url.fragment
+                or mgmt_insecure_tls_enabled() or not _load_response_mac(root)):
+            raise MgmtSyncError("Private relay requires verified HTTPS and an enrolled response key.")
     pending_web_write = method.upper() != "GET" and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
     epoch_port_write = method.upper() != "GET" and isinstance(body,dict) and "expected_server_epoch" in body and (
         path == "/v1/remote-services" or path.startswith("/v1/remote-services/"))
@@ -929,8 +944,11 @@ def _request_json(
         method=method,
     )
     session = getattr(_AGENT_TRANSPORT, 'session', None)
-    native_https = session is not None and urlparse(url).scheme == 'https'
+    # The rare credential exchange uses the bounded, no-redirect opener.
+    native_https = not relay_write and session is not None and urlparse(url).scheme == 'https'
     ctx = None if native_https else _tls_context(url, root)
+    if relay_write and (ctx is None or not ctx.check_hostname or ctx.verify_mode!=ssl.CERT_REQUIRED):
+        raise MgmtSyncError("Private relay requires verified management TLS.")
     try:
         # AP-1: this Agent's saved customer proxy (if any) carries the call;
         # a failing proxy is an error, never a silent direct connection.
@@ -951,10 +969,23 @@ def _request_json(
         if native_https:
             raw = session.exchange(method, url, payload, headers, root, customer_proxy, timeout)
         else:
-            opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
-            with opened as resp:
-                raw = resp.read()
+            opener = _management_opener(customer_proxy, ctx)
+            if relay_write:
+                class _RejectRelayRedirect(urllib.request.HTTPRedirectHandler):
+                    handler_order = 100
+                    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                        raise urllib.error.HTTPError(req.full_url,code,"private relay redirect rejected",hdrs,fp)
+                opener.add_handler(_RejectRelayRedirect())
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(32769) if relay_write else resp.read()
+                if relay_write and len(raw)>32768:
+                    raise ValueError("private relay response exceeds bound")
     except urllib.error.HTTPError as exc:
+        if relay_write:
+            # Never render, log or preserve a possible credential response body
+            # in a diagnostic. A non-2xx receipt cannot prove non-issuance.
+            exc.close()
+            raise MgmtAmbiguousWriteError("Private relay request rejected or delivery uncertain; reconcile lease.") from None
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -992,6 +1023,8 @@ def _request_json(
             % (code, (parsed_error or detail).strip() or exc.reason)
         ) from exc
     except Exception as exc:
+        if relay_write:
+            raise MgmtAmbiguousWriteError("Private relay delivery uncertain; reconcile lease.") from None
         if method.upper() != "GET":
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server management response was not received.\n\n"
@@ -1015,8 +1048,14 @@ def _request_json(
             )
         return {}
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (TypeError, UnicodeError, json.JSONDecodeError) as exc:
+        if relay_write:
+            from frp_frontend import _unique_json
+            data = json.loads(raw.decode("utf-8"),object_pairs_hook=_unique_json)
+        else:
+            data = json.loads(raw.decode("utf-8"))
+    except (TypeError, UnicodeError, ValueError) as exc:
+        if relay_write:
+            raise MgmtAmbiguousWriteError("Private relay response invalid; retire or reconcile lease.") from None
         if native_https:
             session.close()
         if mutating:
@@ -1040,6 +1079,8 @@ def _request_json(
         raise MgmtSyncError(
             "ERROR:\nServer management response was malformed.\n\nNo changes were applied."
         )
+    if relay_write and data.get("error"):
+        raise MgmtAmbiguousWriteError("Private relay delivery uncertain; reconcile lease.")
     if (pending_web_write or epoch_port_write) and data.get("error"):
         if native_https:
             session.close()
@@ -1054,8 +1095,11 @@ def _request_json(
             % str(data.get("error")).strip()
         )
     try:
-        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
+        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"),
+                                    **({"require_key":True} if relay_write else {}))
     except MgmtSyncError as exc:
+        if relay_write:
+            raise MgmtAmbiguousWriteError("Private relay response authentication failed; retire or reconcile lease.") from None
         if native_https:
             session.close()
         if mutating:
@@ -1065,6 +1109,51 @@ def _request_json(
                 "The caller must verify or restore the previous Server state."
             ) from exc
         raise
+
+
+
+def request_private_web_relay_material(*,root,lease,control_tls_name):
+    """Internal Agent-side acquisition; no disk writes, startup or automatic retry.
+
+    The reservation receipt must be the authenticated response to the owner's
+    signed reservation request. The later qualified supervisor owns staging
+    and cleanup. Failed/lost delivery never initiates a replacement lease.
+    """
+    import frp_frontend as frontend
+    import re
+    base=resolve_mgmt_base_url(root)
+    if not base:
+        raise MgmtSyncError("No Server management URL for private relay.")
+    parsed=urlparse(base)
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment):
+        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
+    owner=_agent_identity(root).get("machine_id")
+    fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
+    if (not isinstance(lease,dict) or set(lease)!=fields or lease["state"]!="NOT_ACTIVE"
+            or lease["owner_id"]!=owner or type(lease["expires_at"]) is not int
+            or not int(time.time())<lease["expires_at"]<=int(time.time())+3600
+            or not isinstance(lease["server_epoch"],str)
+            or not isinstance(lease["scope_digest"],str)
+            or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])):
+        raise MgmtSyncError("Private relay reservation scope mismatch.")
+    try:
+        frontend._web_relay_tls_name(control_tls_name)
+        key,csr=frontend.new_web_relay_agent_csr(owner,lease["lease_id"])
+    except Exception:
+        raise MgmtSyncError("Private relay local CSR preparation failed.") from None
+    request={"protocol_version":1,"lease_id":lease["lease_id"],
+             "server_epoch":lease["server_epoch"],"scope_digest":lease["scope_digest"],"csr_pem":csr}
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/material",request,root=root)
+    try:
+        if response.get("expires_at")!=lease["expires_at"]:
+            raise ValueError("relay expiry mismatch")
+        return frontend.validate_web_relay_agent_material(key,response,owner_id=owner,
+            lease_id=lease["lease_id"],server_epoch=lease["server_epoch"],scope_digest=lease["scope_digest"],
+            control_tls_name=control_tls_name,now=int(time.time()))
+    except Exception:
+        raise MgmtAmbiguousWriteError("Private relay material could not be validated; retire the lease.") from None
 
 
 def fetch_server_catalog(root: Optional[str] = None) -> dict:
@@ -3728,6 +3817,11 @@ def handle_allocator_http(
     Authentication is mandatory. There is no machine-id-only or shared-token path.
     """
     parsed = urlparse(path).path
+    # Reserve the signing operation names without exposing an installed API.
+    # The qualified relay lifecycle must own dispatch, confidential delivery,
+    # process staging and cleanup together before these routes are registered.
+    if parsed in ("/v1/web-relay/session","/v1/web-relay/material"):
+        return None
     bound = _canonical_operation(method, parsed)
     if bound is None:
         return None

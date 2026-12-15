@@ -714,8 +714,8 @@ def _web_relay_leases_locked(plane):
     for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
-        if (not isinstance(lease,dict) or set(lease)!={
-                'schema_version','lease_id','phase','scope','created_at','expires_at'}
+        fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -724,6 +724,15 @@ def _web_relay_leases_locked(plane):
                 or type(lease['created_at']) is not int or type(lease['expires_at']) is not int
                 or lease['expires_at']<=lease['created_at']):
             raise ValueError('invalid durable web relay lease; refuse allocation')
+        if 'material_receipt' in lease:
+            receipt=lease['material_receipt']
+            digests={'csr_sha256','agent_certificate_sha256','server_certificate_sha256'}
+            if (not isinstance(receipt,dict) or set(receipt)!=digests|{'issued_at'}
+                    or type(receipt['issued_at']) is not int
+                    or not lease['created_at']<=receipt['issued_at']<lease['expires_at']
+                    or any(not isinstance(receipt[k],str) or not re.fullmatch(r'[0-9a-f]{64}',receipt[k])
+                           for k in digests)):
+                raise ValueError('invalid relay material issuance receipt')
         scope=lease['scope']
         ports=_web_relay_scope_ports(scope)
         owner=scope.get('owner_id')
@@ -876,7 +885,8 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
     # Do not return enrollment fingerprint or internal route inventory to the
     # public API. This receipt alone is not a usable transport credential.
     return lease,mgmt._with_response_mac({'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
-        'expires_at':lease['expires_at'],'server_epoch':lease['scope']['server_epoch']},auth)
+        'expires_at':lease['expires_at'],'server_epoch':lease['scope']['server_epoch'],
+        'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']},auth)
 
 
 def web_relay_lease_current(plane,allocator,lease):
@@ -898,15 +908,8 @@ def web_relay_lease_current(plane,allocator,lease):
                 scope=current['scope']
                 client=state['clients'][scope['owner_id']]
                 auth=mgmt.MgmtAuthContext(scope['owner_id'],client,'',0,allocator=allocator)
-                plan=plan_pending_web_ingress(plane)
-                bindings={r['publication_id']:{'owner_id':r['owner_id'],
-                    'generation':r['generation'],'proxy_name':r['proxy_name'],
-                    'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
-                    for r in scope['routes'].values()}
-                reviewed=_review_web_relay_scope_locked(plane,auth,plan,state=state,relay_bindings=bindings,
-                    control_port=scope['control_port'],callback_port=scope['callback_port'],
-                    inventory_port=scope['inventory_port'])
-                return reviewed==scope
+                _review_current_web_relay_scope_locked(plane,auth,current,state)
+                return True
             finally:
                 plane.conn.execute('ROLLBACK')
     except Exception:
@@ -979,6 +982,334 @@ def recover_web_relay_leases(plane,allocator):
                 retired.append(lease)
             return retired
         return plane.operate('web-relay-recover','Quarantined recovered private relay leases',writer)
+
+
+
+def _web_relay_csr_subject(owner_id,lease_id):
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    if (not isinstance(owner_id,str) or not re.fullmatch(r'[0-9a-f]{32}',owner_id)
+            or not isinstance(lease_id,str) or not re.fullmatch(r'[0-9a-f]{32}',lease_id)):
+        raise ValueError('invalid relay certificate subject')
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,owner_id+'-'+lease_id[:16])])
+
+
+def _web_relay_public_key_bytes(key):
+    from cryptography.hazmat.primitives import serialization
+    return key.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _web_relay_read_csr(csr_pem,owner_id,lease_id):
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec
+    if not isinstance(csr_pem,str) or not 0<len(csr_pem)<=4096:
+        raise ValueError('invalid relay CSR size')
+    try:
+        csr=x509.load_pem_x509_csr(csr_pem.encode('ascii'))
+        key=csr.public_key()
+        if (not isinstance(key,ec.EllipticCurvePublicKey) or not isinstance(key.curve,ec.SECP256R1)
+                or not csr.is_signature_valid or csr.subject!=_web_relay_csr_subject(owner_id,lease_id)
+                or len(csr.extensions)!=0):
+            raise ValueError('relay CSR identity or proof of possession mismatch')
+        return csr
+    except (ValueError,TypeError,UnicodeError) as exc:
+        raise ValueError('invalid scoped relay CSR') from exc
+
+
+def new_web_relay_agent_csr(owner_id,lease_id):
+    """Return an ephemeral local private key and the CSR, never a key in a request."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes,serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key=ec.generate_private_key(ec.SECP256R1())
+    csr=x509.CertificateSigningRequestBuilder().subject_name(
+        _web_relay_csr_subject(owner_id,lease_id)).sign(key,hashes.SHA256())
+    return key,csr.public_bytes(serialization.Encoding.PEM).decode('ascii')
+
+
+def _web_relay_tls_name(name):
+    from cryptography import x509
+    from frp_hostname import normalize_public_hostname
+    if not isinstance(name,str) or not name:
+        raise ValueError('missing reviewed relay TLS identity')
+    try:
+        address=ipaddress.ip_address(name)
+    except ValueError:
+        if normalize_public_hostname(name)!=name:
+            raise ValueError('relay TLS identity must be canonical DNS or IP')
+        return x509.DNSName(name)
+    if str(address)!=name:
+        raise ValueError('relay TLS address must be canonical')
+    return x509.IPAddress(address)
+
+
+def _build_web_relay_session_material(lease,csr,*,control_tls_name,now):
+    """One lease, two exclusive trust roots, no persisted CA signing keys.
+
+    Caller must own the reviewed lease transaction. Nothing is written to
+    disk or installed in system trust. Never use the enrollment/MCP CA.
+    """
+    import secrets
+    from datetime import datetime,timedelta,timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes,serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID,ExtendedKeyUsageOID
+    scope=lease['scope']
+    end=datetime.fromtimestamp(lease['expires_at'],timezone.utc)
+    start=datetime.fromtimestamp(now,timezone.utc)-timedelta(seconds=30)
+    if not lease['created_at']<=now<lease['expires_at'] or lease['expires_at']-now<60:
+        raise ValueError('relay lease no longer permits material issuance')
+    identity=_web_relay_tls_name(control_tls_name)
+    def cert_base(subject,issuer,key):
+        return (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+                .public_key(key).serial_number(x509.random_serial_number())
+                .not_valid_before(start).not_valid_after(end))
+    def authority(role):
+        key=ec.generate_private_key(ec.SECP256R1())
+        subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
+            'DRLink relay '+role+' '+lease['lease_id'])])
+        cert=(cert_base(subject,subject,key.public_key())
+              .add_extension(x509.BasicConstraints(ca=True,path_length=0),critical=True)
+              .add_extension(x509.KeyUsage(False,False,False,False,False,True,True,False,False),critical=True)
+              .sign(key,hashes.SHA256()))
+        return key,cert
+    def leaf(subject,key,issuer,ca_key,eku,san=None):
+        builder=(cert_base(subject,issuer.subject,key)
+                 .add_extension(x509.BasicConstraints(ca=False,path_length=None),critical=True)
+                 .add_extension(x509.KeyUsage(True,False,False,False,False,False,False,False,False),critical=True)
+                 .add_extension(x509.ExtendedKeyUsage([eku]),critical=True))
+        if san is not None:
+            builder=builder.add_extension(x509.SubjectAlternativeName([san]),critical=False)
+        return builder.sign(ca_key,hashes.SHA256())
+    agent_ca_key,agent_ca=authority('client')
+    server_ca_key,server_ca=authority('server')
+    server_key=ec.generate_private_key(ec.SECP256R1())
+    server_cert=leaf(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,control_tls_name[:64])]),
+                     server_key.public_key(),server_ca,server_ca_key,ExtendedKeyUsageOID.SERVER_AUTH,identity)
+    agent_cert=leaf(csr.subject,csr.public_key(),agent_ca,agent_ca_key,ExtendedKeyUsageOID.CLIENT_AUTH)
+    def pem(cert):
+        return cert.public_bytes(serialization.Encoding.PEM).decode('ascii')
+    token=secrets.token_hex(32)
+    server={'token':token,'certificate':pem(server_cert),
+            'private_key':server_key.private_bytes(serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode('ascii'),
+            'peer_ca':pem(agent_ca),'inventory_password':secrets.token_hex(32),
+            'callback_path':'/'+secrets.token_hex(24)}
+    agent={'protocol_version':1,'lease_id':lease['lease_id'],'owner_id':scope['owner_id'],
+           'server_epoch':scope['server_epoch'],'scope_digest':scope['digest'],
+           'expires_at':lease['expires_at'],'control_tls_name':control_tls_name,
+           'token':token,'certificate':pem(agent_cert),'peer_ca':pem(server_ca),
+           'certificate_issuer':pem(agent_ca)}
+    receipt={'csr_sha256':hashlib.sha256(csr.public_bytes(serialization.Encoding.DER)).hexdigest(),
+             'agent_certificate_sha256':agent_cert.fingerprint(hashes.SHA256()).hex(),
+             'server_certificate_sha256':server_cert.fingerprint(hashes.SHA256()).hex(),
+             'issued_at':now}
+    return server,agent,receipt
+
+
+def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_epoch,scope_digest,
+                                      control_tls_name,now):
+    """Validate an already authenticated management reply before local staging.
+
+    The caller must verify the exact management response MAC and request nonce
+    over verified HTTPS first. This is not a substitute for that authority.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    fields={'protocol_version','lease_id','owner_id','server_epoch','scope_digest',
+            'expires_at','control_tls_name','token','certificate','peer_ca','certificate_issuer'}
+    if (not isinstance(response,dict) or set(response)!=fields
+            or type(response['protocol_version']) is not int or response['protocol_version']!=1
+            or any(response[k]!=v for k,v in {'owner_id':owner_id,'lease_id':lease_id,
+                'server_epoch':server_epoch,'scope_digest':scope_digest,
+                'control_tls_name':control_tls_name}.items())
+            or type(response['expires_at']) is not int or not now<response['expires_at']<=now+3600
+            or not isinstance(response['token'],str) or not re.fullmatch(r'[0-9a-f]{64}',response['token'])):
+        raise ValueError('relay material response scope mismatch')
+    _web_relay_tls_name(control_tls_name)
+    def cert(name):
+        value=response[name]
+        if not isinstance(value,str) or not 0<len(value)<=8192 or value.count('-----BEGIN CERTIFICATE-----')!=1:
+            raise ValueError('invalid relay certificate material')
+        return x509.load_pem_x509_certificate(value.encode('ascii'))
+    leaf,issuer,peer=cert('certificate'),cert('certificate_issuer'),cert('peer_ca')
+    def check_ca(ca):
+        pub=ca.public_key()
+        constraints=ca.extensions.get_extension_for_class(x509.BasicConstraints).value
+        usage=ca.extensions.get_extension_for_class(x509.KeyUsage).value
+        if (not isinstance(pub,ec.EllipticCurvePublicKey) or not isinstance(pub.curve,ec.SECP256R1)
+                or ca.subject!=ca.issuer or not constraints.ca or constraints.path_length!=0
+                or not usage.key_cert_sign):
+            raise ValueError('invalid exclusive relay trust root')
+        pub.verify(ca.signature,ca.tbs_certificate_bytes,ec.ECDSA(ca.signature_hash_algorithm))
+    def timestamp(cert,name):
+        from datetime import timezone
+        value=getattr(cert,name+'_utc',None)
+        if value is None:
+            value=getattr(cert,name).replace(tzinfo=timezone.utc)
+        return int(value.timestamp())
+    for item in (leaf,issuer,peer):
+        if not timestamp(item,'not_valid_before')<=now<timestamp(item,'not_valid_after')==response['expires_at']:
+            raise ValueError('relay certificate validity differs from lease')
+    check_ca(issuer)
+    check_ca(peer)
+    if _web_relay_public_key_bytes(issuer.public_key())==_web_relay_public_key_bytes(peer.public_key()):
+        raise ValueError('relay peer trust roots must be exclusive')
+    if (leaf.subject!=_web_relay_csr_subject(owner_id,lease_id) or leaf.issuer!=issuer.subject
+            or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+            or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)!=[ExtendedKeyUsageOID.CLIENT_AUTH]
+            or _web_relay_public_key_bytes(leaf.public_key())!=_web_relay_public_key_bytes(key.public_key())):
+        raise ValueError('relay client certificate is not bound to local key')
+    issuer.public_key().verify(leaf.signature,leaf.tbs_certificate_bytes,ec.ECDSA(leaf.signature_hash_algorithm))
+    return {'token':response['token'],'certificate':response['certificate'],
+            'peer_ca':response['peer_ca'],'private_key':key}
+
+
+
+_WEB_RELAY_MATERIAL_PATH = '/v1/web-relay/material'
+
+
+def _review_current_web_relay_scope_locked(plane,auth,lease,state):
+    import time
+    scope=lease['scope']
+    if (lease['phase']!='RESERVED' or scope['owner_id']!=auth.machine_id
+            or not lease['created_at']<=int(time.time())<lease['expires_at']):
+        raise ValueError('relay lease is not current')
+    plan=plan_pending_web_ingress(plane)
+    bindings={r['publication_id']:{'owner_id':r['owner_id'],
+        'generation':r['generation'],'proxy_name':r['proxy_name'],
+        'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
+        for r in scope['routes'].values()}
+    reviewed=_review_web_relay_scope_locked(plane,auth,plan,state=state,relay_bindings=bindings,
+        control_port=scope['control_port'],callback_port=scope['callback_port'],
+        inventory_port=scope['inventory_port'])
+    if reviewed!=scope:
+        raise ValueError('relay lease authority changed')
+
+
+def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name):
+    """Internal lifecycle entry; no installed listener or API registration.
+
+    A future qualified supervisor supplies the Server-owned TLS identity and
+    stages the returned private Server material before allowing delivery over
+    authenticated HTTPS. The one-shot receipt commits before material leaves
+    this transaction. Lost delivery requires retiring the lane, never reissue.
+    """
+    import time
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction:
+        raise ValueError('relay material requires enrolled management verifier and owned transaction')
+    if not isinstance(raw,bytes) or not 0<len(raw)<=8192:
+        raise ValueError('invalid relay material request size')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or set(request)!={
+            'protocol_version','lease_id','server_epoch','scope_digest','csr_pem'}
+            or type(request['protocol_version']) is not int or request['protocol_version']!=1
+            or not isinstance(request['lease_id'],str)
+            or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['scope_digest'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
+            or not isinstance(request['server_epoch'],str)):
+        raise ValueError('invalid relay material request')
+    _web_relay_tls_name(control_tls_name)
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_MATERIAL,
+                                      method='POST',path=_WEB_RELAY_MATERIAL_PATH)
+    mgmt._require_managed_host(plane,auth.machine_id)
+    csr=_web_relay_read_csr(request['csr_pem'],auth.machine_id,request['lease_id'])
+    mgmt._commit_auth_nonce(verifier,auth)
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(request['lease_id'])
+            if (not lease or lease['scope']['owner_id']!=auth.machine_id
+                    or lease['scope']['server_epoch']!=request['server_epoch']
+                    or lease['scope']['digest']!=request['scope_digest']):
+                raise ValueError('relay material lease conflict')
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+            if 'material_receipt' in lease:
+                raise ValueError('relay material already issued; retire lease before reprovisioning')
+            server,agent,receipt=_build_web_relay_session_material(lease,csr,
+                control_tls_name=control_tls_name,now=int(time.time()))
+            lease={**lease,'material_receipt':receipt}
+            _web_relay_store_lease(plane,lease)
+            # Keep secret objects in this return value only. operate's audit
+            # records its fixed summary and never the returned material.
+            return {'lease':lease,'server_material':server,
+                    'agent_response':mgmt._with_response_mac(agent,auth)}
+        return plane.operate('web-relay-material','Issued exclusive relay material; not active',writer)
+
+
+
+def stage_private_web_relay_material(workspace,material,*,expected_certificate_sha256):
+    """Stage validated material in a supervisor-owned ephemeral POSIX directory.
+
+    This helper does not start FRP, add trust roots to the OS, or choose a
+    runtime location. The qualified supervisor supplies an existing private
+    runtime workspace outside backup/support trees, retains the returned
+    directory handle for the entire child lifetime, and retires the lease
+    before cleanup. On Windows a native ACL-owned staging path is required;
+    never fall back to a potentially world-readable POSIX emulation.
+    """
+    import tempfile
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes,serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    if os.name!='posix':
+        raise ValueError('native private relay material staging requires POSIX permissions')
+    base=Path(workspace)
+    if not base.is_absolute() or base.resolve(strict=True)!=base:
+        raise ValueError('relay staging workspace must be an exact absolute private directory')
+    info=base.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
+        raise ValueError('relay staging workspace must be owner-only')
+    required={'token','certificate','private_key','peer_ca'}
+    if (not isinstance(material,dict) or not required<=set(material)
+            or set(material)-required-{'inventory_password','callback_path'}
+            or not isinstance(material['token'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',material['token'])
+            or not isinstance(expected_certificate_sha256,str)
+            or not re.fullmatch(r'[0-9a-f]{64}',expected_certificate_sha256)):
+        raise ValueError('invalid private relay staging material')
+    cert=x509.load_pem_x509_certificate(material['certificate'].encode('ascii'))
+    if cert.fingerprint(hashes.SHA256()).hex()!=expected_certificate_sha256:
+        raise ValueError('relay staging certificate differs from reviewed receipt')
+    key=material['private_key']
+    if isinstance(key,str):
+        key=serialization.load_pem_private_key(key.encode('ascii'),password=None)
+    if (not isinstance(key,ec.EllipticCurvePrivateKey) or not isinstance(key.curve,ec.SECP256R1)
+            or _web_relay_public_key_bytes(key.public_key())!=_web_relay_public_key_bytes(cert.public_key())):
+        raise ValueError('relay staging certificate and private key mismatch')
+    ca=x509.load_pem_x509_certificate(material['peer_ca'].encode('ascii'))
+    if not ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+        raise ValueError('relay staging peer trust root is not a CA')
+    payloads={'token':material['token'].encode('ascii'),
+              'certificate':cert.public_bytes(serialization.Encoding.PEM),
+              'private_key':key.private_bytes(serialization.Encoding.PEM,
+                 serialization.PrivateFormat.PKCS8,serialization.NoEncryption()),
+              'peer_ca':ca.public_bytes(serialization.Encoding.PEM)}
+    names={'token':'token','certificate':'session.crt','private_key':'session.key','peer_ca':'peer-ca.crt'}
+    directory=tempfile.TemporaryDirectory(prefix='relay-',dir=base)
+    try:
+        private=Path(directory.name)
+        if stat.S_IMODE(private.stat().st_mode)!=0o700:
+            raise ValueError('relay session directory is not private')
+        paths={}
+        for field,payload in payloads.items():
+            path=private/names[field]
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            paths[field]=str(path)
+        return directory,paths
+    except BaseException:
+        directory.cleanup()
+        raise
 
 
 def render_web_relay_session_configs(scope, *, control_host, control_public_port,

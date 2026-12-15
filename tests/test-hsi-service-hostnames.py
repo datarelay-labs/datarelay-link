@@ -641,6 +641,66 @@ class HsiServiceHostnames(unittest.TestCase):
             with mock.patch("time.time",return_value=lease["expires_at"]):
                 self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            # These source regressions exercise issuance only in the isolated
+            # fixture when the later batch test campaign runs.
+            import time
+            key,csr=frp_frontend.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+            body={"protocol_version":1,"lease_id":lease["lease_id"],
+                  "server_epoch":lease["scope"]["server_epoch"],
+                  "scope_digest":lease["scope"]["digest"],"csr_pem":csr}
+            verifier=sync.AllocatorMgmtVerifier(allocator)
+            with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                 mock.patch.object(sync,"_commit_auth_nonce") as consume:
+                issue=frp_frontend.issue_authenticated_web_relay_material
+                for change in ({"scope_digest":"0"*64},{"lease_id":"0"*32}):
+                    with self.assertRaises(ValueError):
+                        issue(self.plane,verifier,{},json.dumps({**body,**change}).encode(),
+                              control_tls_name="control.example.com")
+                issued=issue(self.plane,verifier,{},json.dumps(body).encode(),
+                             control_tls_name="control.example.com")
+                self.assertEqual(consume.call_args.args,(verifier,auth))
+                with self.assertRaisesRegex(ValueError,"already issued"):
+                    issue(self.plane,verifier,{},json.dumps(body).encode(),
+                          control_tls_name="control.example.com")
+            lease=issued["lease"]
+            self.assertIn("material_receipt",lease)
+            reply=dict(issued["agent_response"])
+            response_hmac=reply.pop("response_hmac")
+            self.assertEqual(response_hmac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
+            self.assertEqual(reply.pop("request_nonce"),auth.nonce)
+            self.assertNotIn("private_key",reply)
+            self.assertNotIn("inventory_password",reply)
+            args=dict(owner_id=OWNER_A,lease_id=lease["lease_id"],server_epoch=body["server_epoch"],
+                      scope_digest=body["scope_digest"],control_tls_name="control.example.com",now=int(time.time()))
+            material=frp_frontend.validate_web_relay_agent_material(key,reply,**args)
+            self.assertIs(material["private_key"],key)
+            self.assertEqual(material["token"],issued["server_material"]["token"])
+            self.assertNotEqual(material["peer_ca"],issued["server_material"]["peer_ca"])
+            self.assertNotIn(material["token"],json.dumps(lease))
+            self.assertNotIn("BEGIN PRIVATE KEY",json.dumps(lease))
+            self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            if os.name=="posix":
+                import stat
+                workspace=root/"private-relay-runtime"
+                workspace.mkdir(mode=0o700)
+                directory,files=frp_frontend.stage_private_web_relay_material(workspace,
+                    issued["server_material"],expected_certificate_sha256=lease["material_receipt"]["server_certificate_sha256"])
+                try:
+                    self.assertEqual(set(files),{"token","certificate","private_key","peer_ca"})
+                    self.assertTrue(all(stat.S_IMODE(Path(f).stat().st_mode)==0o600 for f in files.values()))
+                    self.assertEqual(Path(files["token"]).read_text(),material["token"])
+                finally:
+                    directory.cleanup()
+                self.assertFalse(Path(directory.name).exists())
+                with self.assertRaisesRegex(ValueError,"receipt"):
+                    frp_frontend.stage_private_web_relay_material(workspace,
+                        issued["server_material"],expected_certificate_sha256="0"*64)
+            other,_=frp_frontend.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+            with self.assertRaises(ValueError):
+                frp_frontend.validate_web_relay_agent_material(other,reply,**args)
+            with self.assertRaises(ValueError):
+                frp_frontend.validate_web_relay_agent_material(key,
+                    {**reply,"peer_ca":reply["certificate_issuer"]},**args)
             retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
             self.assertEqual(retired["phase"],"RETIRING")
             self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
