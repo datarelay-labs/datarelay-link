@@ -750,6 +750,88 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertNotIn("web_relay_review_v3",mgmt.server_report_agent_lifecycle(
                 self.plane,auth,{"state":"connected"}))
 
+    def test_managed_operational_renewal_keeps_exact_runtime_and_credential_cap(self):
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        cfg={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+            "deployment_mode":"single443","frp_control_public_port":443,
+            "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(cfg))
+        self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
+        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        rev=self.plane.current_revision()
+        with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=True), \
+                mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True), \
+                mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                mock.patch.object(sync,"_commit_auth_nonce"):
+            raw=json.dumps({"protocol_version":3,"server_epoch":plan["server_epoch"],
+                "plan_digest":plan["digest"],"managed_attempt":{"attempt_id":"a"*32,"sequence":1}}).encode()
+            lease,reply=frp_frontend.reserve_authenticated_web_relay_lease(self.plane,verifier,{},raw,
+                plan=plan,private_ports=range(18000,18010),shared_control=True)
+            self.assertEqual(lease["expires_at"]-lease["created_at"],3600)
+            self.assertEqual(lease["renew_until"]-lease["created_at"],900)
+            self.assertEqual(reply["renew_until"],lease["renew_until"])
+            key,csr=frp_frontend.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+            body={"protocol_version":1,"lease_id":lease["lease_id"],"server_epoch":plan["server_epoch"],
+                  "scope_digest":lease["scope"]["digest"],"csr_pem":csr,
+                  "control_review_digest":reply["control_endpoint"]["review_digest"]}
+            issued=frp_frontend.issue_authenticated_web_relay_material(self.plane,verifier,{},
+                json.dumps(body).encode(),shared_control=True)
+            claimed=frp_frontend.claim_web_relay_runtime(self.plane,allocator,issued["lease"])
+            ports=frp_frontend.web_relay_leased_ports(self.plane)
+            request={k:body[k] for k in ("protocol_version","lease_id","server_epoch","scope_digest")}
+            request["expected_until"]=claimed["renew_until"]
+            def renew(request,observed=claimed):
+                return frp_frontend.renew_authenticated_web_relay_lease(self.plane,verifier,{},
+                    json.dumps(request).encode(),owned_lease=lambda _:observed)
+            with mock.patch("time.time",return_value=lease["created_at"]+600):
+                with self.assertRaisesRegex(ValueError,"identity"):
+                    renew(request,observed=issued["lease"])
+                with self.assertRaisesRegex(ValueError,"identity"):
+                    renew({**request,"scope_digest":"0"*64})
+                updated,receipt=renew(request)
+                self.assertEqual(updated,{**claimed,"renew_until":lease["created_at"]+1500})
+                self.assertEqual(receipt["renew_until"],updated["renew_until"])
+                self.assertEqual(receipt["previous_until"],claimed["renew_until"])
+                self.assertEqual(receipt["expires_at"],claimed["expires_at"])
+                mac=receipt.pop("response_hmac")
+                self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(receipt)))
+                with self.assertRaisesRegex(ValueError,"deadline"):
+                    renew(request)
+                self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+            with mock.patch("time.time",return_value=claimed["renew_until"]+1):
+                self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+            with mock.patch("time.time",return_value=updated["renew_until"]):
+                self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,updated))
+                with self.assertRaises(ValueError):
+                    renew({**request,"expected_until":updated["renew_until"]},observed=updated)
+            # Advance deterministically within each currently valid window.
+            # At the absolute credential cap no further extension is possible.
+            for elapsed in (1200,1800,2400,3000):
+                with mock.patch("time.time",return_value=lease["created_at"]+elapsed):
+                    updated,_=renew({**request,"expected_until":updated["renew_until"]},observed=updated)
+            self.assertEqual(updated["renew_until"],lease["expires_at"])
+            with mock.patch("time.time",return_value=lease["expires_at"]-1):
+                with self.assertRaisesRegex(ValueError,"cannot extend"):
+                    renew({**request,"expected_until":updated["renew_until"]},observed=updated)
+            with mock.patch("time.time",return_value=lease["expires_at"]):
+                self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,updated))
+            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            self.assertEqual(self.plane.current_revision(),rev)
+
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket
         import struct

@@ -1263,6 +1263,33 @@ def _web_relay_lease_ports(lease):
     return ports
 
 
+# Renewable leases retain the existing maximum one-hour credential lifetime.
+# The shorter operational deadline can advance only within that fixed cap.
+_WEB_RELAY_RENEW_WINDOW=900
+_WEB_RELAY_CREDENTIAL_MAX=3600
+
+
+def web_relay_operational_deadline(lease):
+    return lease.get('renew_until',lease['expires_at'])
+
+
+def _web_relay_runtime_same(current,observed):
+    """Ignore only monotonic extension of the renewable operational deadline.
+
+    Both caller and durable record must retain the identical immutable
+    runtime/material/scope identity. Never accept a rollback of the deadline.
+    """
+    if not isinstance(current,dict) or not isinstance(observed,dict):
+        return False
+    if current==observed:
+        return True
+    if 'renew_until' not in current or 'renew_until' not in observed:
+        return False
+    return (current['renew_until']>=observed['renew_until']
+            and {k:v for k,v in current.items() if k!='renew_until'}==
+                {k:v for k,v in observed.items() if k!='renew_until'})
+
+
 def _web_relay_leases_locked(plane):
     """Operational reservations only, never a policy or activation authority."""
     records={}
@@ -1272,7 +1299,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -1281,6 +1308,11 @@ def _web_relay_leases_locked(plane):
                 or type(lease['created_at']) is not int or type(lease['expires_at']) is not int
                 or lease['expires_at']<=lease['created_at']):
             raise ValueError('invalid durable web relay lease; refuse allocation')
+        if 'renew_until' in lease and (
+                type(lease['renew_until']) is not int
+                or not lease['created_at']<lease['renew_until']<=lease['expires_at']
+                or lease['expires_at']-lease['created_at']!=_WEB_RELAY_CREDENTIAL_MAX):
+            raise ValueError('invalid renewable relay lifetime')
         if 'material_receipt' in lease:
             receipt=lease['material_receipt']
             digests={'csr_sha256','agent_certificate_sha256','server_certificate_sha256'}
@@ -1524,7 +1556,7 @@ def _managed_relay_selected(plane,cfg):
 
 
 def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shared_control=False,
-                              managed_attempt=None):
+                              managed_attempt=None,renewable=False):
     """Internal writer after existing management nonce consumption.
 
     private_ports is an explicit Server-owned pool, never supplied by Agent.
@@ -1542,6 +1574,8 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
         raise ValueError('invalid explicit Server private relay pool')
     if type(lease_seconds) is not int or not 60<=lease_seconds<=3600:
         raise ValueError('invalid web relay lease duration')
+    if type(renewable) is not bool or renewable and managed_attempt is None:
+        raise ValueError('renewal requires fenced managed reservation')
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         def writer():
@@ -1594,6 +1628,9 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
             now=int(time.time())
             lease={'schema_version':1,'lease_id':secrets.token_hex(16),'phase':'RESERVED',
                 'scope':scope,'created_at':now,'expires_at':now+lease_seconds}
+            if renewable:
+                lease['expires_at']=now+_WEB_RELAY_CREDENTIAL_MAX
+                lease['renew_until']=now+_WEB_RELAY_RENEW_WINDOW
             _web_relay_store_lease(plane,lease)
             if managed_attempt is not None:
                 _managed_relay_store_head(plane,auth.machine_id,{
@@ -1697,17 +1734,17 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
     version=request['protocol_version']
     managed_attempt=None
     expected={'protocol_version':version,'server_epoch':plan['server_epoch'],'plan_digest':plan['digest']}
-    if version==2:
+    if version in (2,3):
         managed_attempt=_managed_relay_identity(request.get('managed_attempt'))
         expected['managed_attempt']=managed_attempt
-    if version not in (1,2) or request!=expected:
+    if version not in (1,2,3) or request!=expected:
         raise ValueError('private relay request does not match reviewed intent')
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_RESERVE,
                                       method='POST',path=_WEB_RELAY_LEASE_PATH)
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
     result=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,
-        lease_seconds=lease_seconds,shared_control=shared_control,managed_attempt=managed_attempt)
+        lease_seconds=lease_seconds,shared_control=shared_control,managed_attempt=managed_attempt,renewable=version==3)
     lease,review=result if shared_control else (result,None)
     # No internal port or enrollment information in the signed receipt.
     reply={'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
@@ -1715,6 +1752,8 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
         'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']}
     if managed_attempt is not None:
         reply['managed_attempt']=managed_attempt
+    if version==3:
+        reply['renew_until']=lease['renew_until']
     if review is not None:
         reply['control_endpoint']={k:review[k] for k in ('control_host','control_port','control_tls_name')}
         reply['control_endpoint']['review_digest']=review['digest']
@@ -1739,10 +1778,10 @@ def assert_current_public_web_admission(plane,binding,lease):
         raise ValueError('verified lease and binding required')
     records,_=_web_relay_leases_locked(plane)
     current=records.get(lease.get('lease_id'))
-    if (current is None or current!=lease or current['phase']!='RESERVED'
+    if (not _web_relay_runtime_same(current,lease) or current['phase']!='RESERVED'
             or 'runtime_claim' not in current
             or 'control_review' not in current.get('material_receipt',{})
-            or not current['created_at']<=int(time.time())<current['expires_at']):
+            or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
         raise ValueError('verified Web lease is not current')
     scope=current['scope']
     if scope['routes'].get(binding.get('proxy_name'))!=binding:
@@ -1775,8 +1814,8 @@ def web_relay_lease_current(plane,allocator,lease):
             try:
                 records,_=_web_relay_leases_locked(plane)
                 current=records.get(lease['lease_id'])
-                if (current!=lease or current['phase']!='RESERVED'
-                        or not current['created_at']<=int(time.time())<current['expires_at']):
+                if (not _web_relay_runtime_same(current,lease) or current['phase']!='RESERVED'
+                        or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
                     return False
                 scope=current['scope']
                 client=state['clients'][scope['owner_id']]
@@ -1812,7 +1851,7 @@ def claim_web_relay_runtime(plane,allocator,lease):
             auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
             _review_current_web_relay_scope_locked(plane,auth,current,state)
             now=int(time.time())
-            if not current['material_receipt']['issued_at']<=now<current['expires_at']:
+            if not current['material_receipt']['issued_at']<=now<web_relay_operational_deadline(current):
                 raise ValueError('relay runtime claim expired')
             current={**current,'runtime_claim':{'claim_id':secrets.token_hex(16),'claimed_at':now}}
             _web_relay_store_lease(plane,current)
@@ -1839,7 +1878,7 @@ def retain_direct_ingress(plane,allocator,lease,owner):
             proxy=owner.route['proxy_name']
             if (current!=lease or current['phase']!='RESERVED'
                     or 'runtime_claim' not in current or
-                    not current['created_at']<=int(time.time())<current['expires_at']
+                    not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)
                     or proxy in current.get('direct_ingress',{})
                     or not owner.current(current['scope']['routes'].get(proxy))):
                 raise ValueError('direct ingress lease or listener changed')
@@ -1934,6 +1973,74 @@ def _cancel_managed_relay_attempt(plane,auth,request):
                     'lease_id':record['lease_id'],'lease_retained':existing is not None,
                     'activation':'NOT_ACTIVE'}
         return plane.operate('web-relay-attempt-cancel','Fenced managed relay attempt',writer)
+
+
+def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease):
+    """Signed owner-only renewal of one existing live managed runtime.
+
+    No new credential, scope, port, configuration revision or runtime claim.
+    Dispatch must hold its supervisor ownership lock and verify the native
+    process and frontend before invoking this writer.
+    """
+    import time
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    from frp_server_config import load_config
+    if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction
+            or not isinstance(raw,bytes) or not 0<len(raw)<=4096
+            or not callable(owned_lease)):
+        raise ValueError('invalid relay renewal boundary')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or set(request)!={
+            'protocol_version','lease_id','server_epoch','scope_digest','expected_until'}
+            or type(request['protocol_version']) is not int or request['protocol_version']!=1
+            or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
+            or not isinstance(request['server_epoch'],str)
+            or type(request['expected_until']) is not int):
+        raise ValueError('invalid relay renewal request')
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_RENEW,
+                                    method='POST',path='/v1/web-relay/renew')
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    observed=owned_lease(request['lease_id'])
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        def writer():
+            cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+            if not _managed_relay_selected(plane,cfg):
+                raise ValueError('managed renewal selection unavailable')
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(request['lease_id'])
+            if (not _web_relay_runtime_same(lease,observed)
+                    or lease['scope']['owner_id']!=auth.machine_id
+                    or lease['scope']['server_epoch']!=request['server_epoch']
+                    or lease['scope']['digest']!=request['scope_digest']
+                    or lease.get('renew_until')!=request['expected_until']
+                    or 'runtime_claim' not in lease
+                    or 'control_review' not in lease.get('material_receipt',{})):
+                raise ValueError('relay renewal identity or deadline conflict')
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+            head=_managed_relay_head(plane,auth.machine_id,request['server_epoch'])
+            if (head is None or head['state']!='RESERVED' or head['lease_id']!=lease['lease_id']
+                    or head['owner_binding']!=_relay_management_identity(auth.client)
+                    or head['plan_digest']!=lease['scope']['plan_digest']):
+                raise ValueError('managed renewal attempt changed')
+            now=int(time.time())
+            if not lease['created_at']<=now<lease['renew_until']:
+                raise ValueError('relay renewal deadline expired')
+            until=min(lease['expires_at'],now+_WEB_RELAY_RENEW_WINDOW)
+            if until<=lease['renew_until']:
+                raise ValueError('relay renewal cannot extend current deadline')
+            updated={**lease,'renew_until':until}
+            _web_relay_store_lease(plane,updated)
+            return updated,mgmt._with_response_mac({
+                'lease_id':lease['lease_id'],'owner_id':auth.machine_id,
+                'server_epoch':request['server_epoch'],'scope_digest':request['scope_digest'],
+                'expires_at':lease['expires_at'],'renew_until':until,
+                'previous_until':request['expected_until'],'state':'RENEWED',
+                'activation':'NOT_ACTIVE'},auth)
+        return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
 
 
 def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
@@ -2118,7 +2225,7 @@ def review_web_relay_control_endpoint(plane,lease,*,config=None):
     if not isinstance(lease,dict) or records.get(lease.get('lease_id'))!=lease or lease['phase']!='RESERVED':
         raise ValueError('private relay control endpoint requires exact retained lease')
     import time
-    if not lease['created_at']<=int(time.time())<lease['expires_at']:
+    if not lease['created_at']<=int(time.time())<web_relay_operational_deadline(lease):
         raise ValueError('private relay control endpoint lease expired')
     if config is None:
         config=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
@@ -2263,7 +2370,7 @@ def _build_web_relay_session_material(lease,csr,*,control_tls_name,now):
     scope=lease['scope']
     end=datetime.fromtimestamp(lease['expires_at'],timezone.utc)
     start=datetime.fromtimestamp(now,timezone.utc)-timedelta(seconds=30)
-    if not lease['created_at']<=now<lease['expires_at'] or lease['expires_at']-now<60:
+    if not lease['created_at']<=now<web_relay_operational_deadline(lease) or web_relay_operational_deadline(lease)-now<60:
         raise ValueError('relay lease no longer permits material issuance')
     identity=_web_relay_tls_name(control_tls_name)
     def cert_base(subject,issuer,key):
@@ -2386,7 +2493,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
     import time
     scope=lease['scope']
     if (lease['phase']!='RESERVED' or scope['owner_id']!=auth.machine_id
-            or not lease['created_at']<=int(time.time())<lease['expires_at']):
+            or not lease['created_at']<=int(time.time())<web_relay_operational_deadline(lease)):
         raise ValueError('relay lease is not current')
     from frp_infrastructure_ports import web_relay_port_pool
     from frp_server_config import load_config

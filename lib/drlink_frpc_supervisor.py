@@ -197,6 +197,7 @@ class PrivateWebRelayAgent:
         self._lease_id=None
         self._lease_receipt=None
         self._deadline=None
+        self._operational_deadline=None
         self._expires_at=None
         self._directory=None
         self._process=None
@@ -222,6 +223,10 @@ class PrivateWebRelayAgent:
                 raise ValueError('private Agent relay lease expired')
             self._deadline=time.monotonic()+remaining
             self._lease_receipt=dict(lease)
+            operational=lease.get('renew_until',self._expires_at)
+            if type(operational) is not int or not time.time()<operational<=self._expires_at:
+                raise ValueError('private Agent operational deadline invalid')
+            self._operational_deadline=min(self._deadline,time.monotonic()+operational-time.time())
             if getattr(self,'installed',False) and 'control_endpoint' not in lease:
                 raise ValueError('installed Agent requires signed shared control endpoint')
             issued=mgmt.request_private_web_relay_material(root=str(self.root),
@@ -237,7 +242,8 @@ class PrivateWebRelayAgent:
             if ((info.st_dev,info.st_ino)!=self._binary_identity or info.st_uid!=0
                     or info.st_mode&0o022):
                 raise ValueError('private Agent frpc identity changed')
-            if time.time()>=self._expires_at or time.monotonic()>=self._deadline:
+            if (time.time()>=operational or time.monotonic()>=self._operational_deadline
+                    or time.time()>=self._expires_at or time.monotonic()>=self._deadline):
                 raise ValueError('private Agent relay lease expired before launch')
             self._process=subprocess.Popen([str(self.binary),'-c',str(path)],
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -284,7 +290,8 @@ class PrivateWebRelayAgent:
 
     def reconcile(self,*,authority_current=None):
         """Observe authenticated Server lease authority; fail closed on loss."""
-        if authority_current is None:
+        native_authority=authority_current is None
+        if native_authority:
             import drlink_mgmt_sync as mgmt
             def authority_current(_):
                 receipt=mgmt.request_private_web_relay_lease_action(root=str(self.root),
@@ -295,7 +302,24 @@ class PrivateWebRelayAgent:
         try:
             valid=(self._attempted and not self._retired and self._process is not None
                    and self._process.poll() is None and time.time()<self._expires_at
-                   and time.monotonic()<self._deadline and authority_current(self._lease_id) is True)
+                   and time.monotonic()<self._deadline)
+            if valid:
+                receipt=self._lease_receipt or {}
+                until=receipt.get('renew_until',self._expires_at)
+                deadline=getattr(self,'_operational_deadline',None) or self._deadline
+                valid=time.time()<until and time.monotonic()<deadline
+                if (valid and native_authority and 'renew_until' in receipt
+                        and until<self._expires_at
+                        and min(until-time.time(),deadline-time.monotonic())<=300):
+                    renewed=mgmt.request_private_web_relay_renewal(root=str(self.root),lease=receipt)
+                    # Lost/delayed receipt is not authority to replay or
+                    # revive a locally expired runtime.
+                    if time.time()>=until or time.monotonic()>=deadline:
+                        raise ValueError('local relay deadline passed during renewal')
+                    self._operational_deadline=min(self._deadline,
+                        time.monotonic()+renewed['renew_until']-time.time())
+                    self._lease_receipt=renewed
+                valid=valid and authority_current(self._lease_id) is True
         except Exception:
             valid=False
         if not valid:

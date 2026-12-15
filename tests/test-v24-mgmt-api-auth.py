@@ -273,6 +273,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(5))
             self.assertEqual(request()[0],404)
+            self.assertEqual(request("/v1/web-relay/renew")[0],404)
             owner.supervisor.handle_private_management.assert_not_called()
             # Once a factory is selected, no second attachment actor can
             # race its recovery/proof and publish another owner.
@@ -290,6 +291,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             # status and revoke so an owner can locate its retained lease.
             owner.reconcile_lifecycle.return_value={"state":"RECOVERY_REQUIRED"}
             server._reconcile_native_relay()
+            self.assertEqual(request("/v1/web-relay/renew")[0],503)
             self.assertTrue(server._relay_recovery_required)
             self.assertTrue(owner.blocked)
             for path in ("session","material"):

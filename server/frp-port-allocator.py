@@ -5475,7 +5475,7 @@ def make_handler(allocator,*,native_source_observer=None):
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
                 relay_path=path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
-                                    '/v1/web-relay/status','/v1/web-relay/revoke')
+                                    '/v1/web-relay/status','/v1/web-relay/renew','/v1/web-relay/revoke')
                 max_len = (4096 if relay_path and native_source_observer is not None else
                            1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)
                 if length is None or length <= 0 or length > max_len:
@@ -5506,7 +5506,7 @@ def make_handler(allocator,*,native_source_observer=None):
                             return
                         if (self.server.native_relay_closing or
                                 (self.server._relay_recovery_required and path in (
-                                    '/v1/web-relay/session','/v1/web-relay/material')) or
+                                    '/v1/web-relay/session','/v1/web-relay/material','/v1/web-relay/renew')) or
                                 Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()!=native_source_observer.root):
                             self.send_json(503, {'error':'private relay lifecycle unavailable'},close=True)
                             return

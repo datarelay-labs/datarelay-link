@@ -1478,7 +1478,7 @@ class PrivateWebRelaySupervisor:
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend
         if (method!='POST' or path not in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
-                                           '/v1/web-relay/status','/v1/web-relay/revoke')):
+                                           '/v1/web-relay/status','/v1/web-relay/renew','/v1/web-relay/revoke')):
             return None
         try:
             installed=Path(self._plane.root or '/').resolve()==Path('/')
@@ -1532,6 +1532,19 @@ class PrivateWebRelaySupervisor:
                                 or not self._authority_current(self._lanes[lease['lease_id']])):
                             raise ValueError('shared relay delivery generation changed')
                     return 200,issued['agent_response']
+                if path=='/v1/web-relay/renew':
+                    if not installed or shared_frontend is None or shared_frontend.blocked:
+                        raise ValueError('installed public renewal unavailable')
+                    def owned(lease_id):
+                        lane=self._lanes.get(lease_id)
+                        if lane is None or not shared_frontend.contains(lane['lease']):
+                            raise ValueError('renewal runtime not owned')
+                        route=next(iter(lane['lease']['scope']['routes'].values()))
+                        return self._verified_public_web_lease(lane,route)
+                    updated,reply=frontend.renew_authenticated_web_relay_lease(
+                        self._plane,verifier,headers,raw,owned_lease=owned)
+                    self._lanes[updated['lease_id']]['lease']=updated
+                    return 200,reply
                 action=path.rsplit('/',1)[1]
                 reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
                                                                     action=action)
@@ -1931,7 +1944,7 @@ class SharedRelayFrontendOwner:
                     and not any(review["lease_id"]==lease_id for review in self.reviews))
         released=0
         for lease in records.values():
-            if not never_issued(lease) or (lease["phase"]!="RETIRING" and time.time()<lease["expires_at"]):
+            if not never_issued(lease) or (lease["phase"]!="RETIRING" and time.time()<frontend.web_relay_operational_deadline(lease)):
                 continue
             retired=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
                 lease["lease_id"],expected_scope_digest=lease["scope"]["digest"])

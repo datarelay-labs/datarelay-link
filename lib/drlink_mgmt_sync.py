@@ -559,6 +559,8 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/material":
         return MGMT.MGMT_OP_WEB_RELAY_MATERIAL, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/renew":
+        return MGMT.MGMT_OP_WEB_RELAY_RENEW, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/status":
         return MGMT.MGMT_OP_WEB_RELAY_STATUS, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/revoke":
@@ -919,7 +921,7 @@ def _request_json(
 ) -> dict:
     parsed_url = urlparse(url)
     path = parsed_url.path
-    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke")
+    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke")
     if relay_write:
         # Credential delivery must never use a lab insecure override, HTTP,
         # redirects or unsigned test-root compatibility responses.
@@ -1188,7 +1190,7 @@ def request_private_web_relay_review(*,root,managed=False,fenced=False):
     return reply
 
 
-def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None):
+def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None,renewable=False):
     """Reserve an already reviewed plan once through signed management.
 
     The caller supplies the reviewed epoch/digest. No automatic re-review,
@@ -1209,10 +1211,14 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,manage
         raise MgmtSyncError("Private relay owner identity unavailable.")
     body={"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest}
     fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
+    if type(renewable) is not bool or renewable and managed_attempt is None:
+        raise MgmtSyncError("Renewal requires fenced managed reservation.")
     if managed_attempt is not None:
         from frp_frontend import _managed_relay_identity
-        body.update(protocol_version=2,managed_attempt=_managed_relay_identity(managed_attempt))
+        body.update(protocol_version=3 if renewable else 2,managed_attempt=_managed_relay_identity(managed_attempt))
         fields.add("managed_attempt")
+    if renewable:
+        fields.add("renew_until")
     response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",body,root=root)
     if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!=fields
             or managed_attempt is not None and response.get("managed_attempt")!=managed_attempt
@@ -1222,6 +1228,10 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,manage
             or not isinstance(response["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",response["scope_digest"])
             or type(response["expires_at"]) is not int or not int(time.time())<response["expires_at"]<=int(time.time())+3600):
         raise MgmtAmbiguousWriteError("Private relay reservation response invalid; reconcile lease.")
+    if renewable and (type(response["renew_until"]) is not int
+            or not int(time.time())<response["renew_until"]<response["expires_at"]
+            or response["renew_until"]>int(time.time())+900):
+        raise MgmtAmbiguousWriteError("Private relay operational deadline invalid.")
     if managed_attempt is not None:
         try:
             _managed_relay_identity(response["managed_attempt"])
@@ -1260,13 +1270,16 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
         raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
     owner=_agent_identity(root).get("machine_id")
     fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
-    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint"}!=fields or lease["state"]!="NOT_ACTIVE"
+    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint","renew_until"}!=fields or lease["state"]!="NOT_ACTIVE"
             or lease["owner_id"]!=owner or type(lease["expires_at"]) is not int
             or not int(time.time())<lease["expires_at"]<=int(time.time())+3600
             or not isinstance(lease["server_epoch"],str)
             or not isinstance(lease["scope_digest"],str)
             or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])):
         raise MgmtSyncError("Private relay reservation scope mismatch.")
+    if "renew_until" in lease and (type(lease["renew_until"]) is not int
+            or not int(time.time())<lease["renew_until"]<=lease["expires_at"]):
+        raise MgmtSyncError("Private relay operational deadline expired.")
     endpoint=None
     try:
         if "control_endpoint" in lease:
@@ -1330,6 +1343,37 @@ def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_att
         raise MgmtAmbiguousWriteError("Managed relay cancellation receipt invalid.")
     _managed_relay_identity(reply["managed_attempt"])
     return reply
+
+
+def request_private_web_relay_renewal(*,root,lease):
+    """Renew exactly the existing runtime, once, over verified management TLS."""
+    import re
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    owner=_agent_identity(root).get("machine_id")
+    now=int(time.time())
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment
+            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
+            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
+            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
+            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
+            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
+            or type(lease.get("renew_until")) is not int or type(lease.get("expires_at")) is not int
+            or not now<lease["renew_until"]<lease["expires_at"]<=now+3600):
+        raise MgmtSyncError("Private relay renewal scope invalid.")
+    body={"protocol_version":1,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")},
+          "expected_until":lease["renew_until"]}
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/renew",body,root=root)
+    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
+    expected.update(previous_until=lease["renew_until"],state="RENEWED",activation="NOT_ACTIVE")
+    if (not isinstance(response,dict) or set(response)!=set(expected)|{"renew_until"}
+            or any(response[k]!=v for k,v in expected.items())
+            or type(response["renew_until"]) is not int
+            or not lease["renew_until"]<response["renew_until"]<=min(lease["expires_at"],int(time.time())+900)):
+        raise MgmtAmbiguousWriteError("Private relay renewal receipt invalid.")
+    return {**lease,"renew_until":response["renew_until"]}
 
 
 def request_private_web_relay_lease_action(*,root,lease,action):
@@ -3415,6 +3459,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             if candidate and _managed_relay_selected(plane,load_config(
                     Path(plane.root or '/')/'etc/drlink/config.json')):
                 result["web_relay_review_v3"]=True
+                result["web_relay_renew_v1"]=True
         except (OSError,ValueError,TypeError,KeyError):
             pass  # optional Relay discovery must not suppress ordinary presence
     return result
@@ -4045,7 +4090,7 @@ def handle_allocator_http(
     # Reserve the signing operation names without exposing an installed API.
     # The qualified relay lifecycle must own dispatch, confidential delivery,
     # process staging and cleanup together before these routes are registered.
-    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke"):
+    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke"):
         return None
     bound = _canonical_operation(method, parsed)
     if bound is None:

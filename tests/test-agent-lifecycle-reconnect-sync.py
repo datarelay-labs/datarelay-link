@@ -531,6 +531,58 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
                 mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner)
 
+    def test_renewal_receipt_is_exact_and_agent_preserves_live_child(self):
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        import time
+        now=int(time.time())
+        owner="a"*32
+        lease={"lease_id":"b"*32,"owner_id":owner,"server_epoch":"epoch",
+               "scope_digest":"c"*64,"expires_at":now+2800,"renew_until":now+250}
+        reply={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
+        reply.update(previous_until=lease["renew_until"],renew_until=now+900,
+                     state="RENEWED",activation="NOT_ACTIVE")
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+                mock.patch.object(mgmt,"_agent_identity",return_value={"machine_id":owner}), \
+                mock.patch.object(mgmt,"_request_json",return_value=reply) as request:
+            renewed=mgmt.request_private_web_relay_renewal(root=self.root,lease=lease)
+            self.assertEqual(renewed,{**lease,"renew_until":now+900})
+            self.assertEqual(request.call_args.args[1],"https://control.example.com/v1/web-relay/renew")
+            self.assertEqual(request.call_args.args[2]["expected_until"],lease["renew_until"])
+            for bad in ({"previous_until":0},{"renew_until":now+1000},
+                        {"expires_at":now+2801},{"owner_id":"d"*32}):
+                request.return_value={**reply,**bad}
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt.request_private_web_relay_renewal(root=self.root,lease=lease)
+        agent=object.__new__(PrivateWebRelayAgent)
+        agent.root=Path(self.root)
+        agent._attempted=True
+        agent._retired=False
+        agent._process=mock.Mock()
+        agent._process.poll.return_value=None
+        agent._lease_id=lease["lease_id"]
+        agent._lease_receipt=lease
+        agent._expires_at=lease["expires_at"]
+        agent._deadline=time.monotonic()+2800
+        agent._operational_deadline=time.monotonic()+250
+        child=agent._process
+        with mock.patch.object(mgmt,"request_private_web_relay_renewal",return_value=renewed) as renew, \
+                mock.patch.object(mgmt,"request_private_web_relay_lease_action",
+                    return_value={"authority_current":True,"runtime_claimed":True}), \
+                mock.patch.object(agent,"stop",return_value={"state":"RETIRE_REQUIRED"}) as stop:
+            self.assertEqual(agent.reconcile()["state"],"CHILD_STARTED")
+            self.assertIs(agent._process,child)
+            self.assertEqual(agent._lease_receipt,renewed)
+            stop.assert_not_called()
+            renew.assert_called_once_with(root=self.root,lease=lease)
+            agent.reconcile()
+            renew.assert_called_once()
+            agent._lease_receipt=lease
+            agent._operational_deadline=time.monotonic()+250
+            renew.side_effect=mgmt.MgmtAmbiguousWriteError("lost receipt")
+            self.assertEqual(agent.reconcile()["state"],"RETIRE_REQUIRED")
+            stop.assert_called_once()
+
     def test_managed_recovery_fences_lost_reservation_without_replay(self):
         import drlink_mgmt_sync as mgmt
         base,attempt,lease,prior=self._stopped_managed_fixture(known=False,fenced=True)

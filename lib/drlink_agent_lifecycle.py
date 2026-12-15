@@ -171,7 +171,10 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         def relay_hint(result):
             if ((heartbeat or {}).get("web_relay_review_v3") is True
                     and isinstance(result,dict)):
-                return {**result,"web_relay_review_v3":True}
+                hint={**result,"web_relay_review_v3":True}
+                if heartbeat.get("web_relay_renew_v1") is True:
+                    hint["web_relay_renew_v1"]=True
+                return hint
             return result
 
         requests = (heartbeat or {}).get("remote_service_requests") or []
@@ -275,7 +278,7 @@ class SharedPrivateRelaySession:
     barriers. The separate owner lock excludes another local Relay owner,
     not ordinary synchronization or maintenance.
     """
-    def __init__(self,agent,*,epoch,digest,managed=False,managed_attempt=None):
+    def __init__(self,agent,*,epoch,digest,managed=False,managed_attempt=None,renewable=False):
         self.agent=agent
         self.state=_relay_state_path(agent)
         self.epoch=epoch
@@ -286,6 +289,7 @@ class SharedPrivateRelaySession:
         self.release_owner=None
         self.managed=managed
         self.managed_attempt=managed_attempt
+        self.renewable=renewable
         self.reserve_started=False
         self.local_stopped=False
         self.revocation_confirmed=False
@@ -345,7 +349,8 @@ class SharedPrivateRelaySession:
                     self.reserve_started=True
                     self.lease=mgmt.request_private_web_relay_reservation(
                         root=str(self.agent.root),server_epoch=self.epoch,plan_digest=self.digest,
-                        **({'managed_attempt':self.managed_attempt} if self.managed_attempt is not None else {}))
+                        **({'managed_attempt':self.managed_attempt} if self.managed_attempt is not None else {}),
+                        **({'renewable':True} if self.renewable else {}))
                     _store_relay_receipt(self.agent.workspace,self.lease)
                     if stopping() or load_lifecycle_intent(str(self.agent.root))!='running':
                         self.retire()
@@ -374,6 +379,7 @@ class ManagedPrivateRelayLifecycle:
         self.agent_factory=agent_factory
         self.prepare_owner=prepare_owner
         self.require_hint=require_hint
+        self.renewable=False
         self.retry_seconds=retry_seconds
         self.session=None
         self.finished=False
@@ -462,7 +468,7 @@ class ManagedPrivateRelayLifecycle:
                     {'state':'ATTEMPT','server_epoch':review['server_epoch'],
                      'plan_digest':review['plan_digest'],'managed_attempt':attempt},marker='managed-attempt.json')
                 self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
-                    digest=review['plan_digest'],managed=True,managed_attempt=attempt)
+                    digest=review['plan_digest'],managed=True,managed_attempt=attempt,renewable=self.renewable)
             except (OSError,ValueError,TypeError,KeyError):
                 # No reserve or child start took place. Preserve incomplete
                 # local evidence, do not terminate ordinary reconciliation.
@@ -826,6 +832,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                             or relay.require_hint and (result or {}).get("web_relay_review_v3") is not True):
                         relay.suspend()
                     else:
+                        relay.renewable=(result or {}).get("web_relay_renew_v1") is True
                         relay.resume()
                 elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.
