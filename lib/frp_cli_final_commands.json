@@ -2211,13 +2211,15 @@
       "certificate"
     ],
     "category": "System",
-    "summary": "MCP public certificate operations",
+    "summary": "MCP and scoped Remote Service certificate operations",
     "examples": [
       "system certificate issue",
       "system certificate import /path/fullchain.pem /path/privkey.pem",
       "system certificate renew",
       "system certificate status",
-      "system certificate preflight"
+      "system certificate preflight",
+      "system certificate remote-service status",
+      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
     ],
     "args": [
       {
@@ -2227,7 +2229,8 @@
           "import",
           "renew",
           "status",
-          "preflight"
+          "preflight",
+          "remote-service"
         ],
         "required": true
       }
@@ -2359,6 +2362,72 @@
       "system certificate preflight"
     ],
     "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "status"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Show staged Remote Service certificates",
+    "detail": "Read-only SAN coverage, validity and staging state; no frontend or browser trust claim.",
+    "examples": [
+      "system certificate remote-service status"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "import"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Stage a Remote Service certificate",
+    "detail": "Validate and atomically stage a matching SAN/wildcard certificate and private key. Reimport with the same SAN set replaces staged material only; no listener reload or MCP change.",
+    "examples": [
+      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
+    ],
+    "args": [
+      {
+        "name": "<CERT>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "<KEY>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "CHAIN",
+        "complete": "path",
+        "required": false
+      }
+    ],
     "tail": null,
     "internal": null,
     "aliases": [],

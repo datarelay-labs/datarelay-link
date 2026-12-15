@@ -620,7 +620,9 @@ After reconnect, DRLink synchronizes, allocates/activates, and transitions to `H
 
 `set service-object <NAME> application <tcp|http|https>` classifies ordinary TCP Service Objects without changing their transport or publishing a new endpoint. Verified new HTTP/HTTPS presets carry explicit intent; legacy objects are not classified by name or port. Omission preserves existing ordinary TCP intent. The same optional `application` field is supported for Server Service Objects in ConfigurationBundle.
 
-`set server publication-domain <FQDN>` and `unset server publication-domain` configure the independent publication suffix in Server Settings. No DNS, TLS, existing endpoint, listener or control/bootstrap authority changes occur. FQDN default publication and Server certificate import/activation remain planned.
+`set server publication-domain <FQDN>` and `unset server publication-domain` configure the independent publication suffix in Server Settings. No DNS, TLS, existing endpoint, listener or control/bootstrap authority changes occur. FQDN default publication and Server certificate activation remain planned.
+
+`system certificate remote-service import <CERT> <KEY> [CHAIN]` validates and stages one DNS SAN set in the Server-only secret store. Importing the same SAN set again atomically replaces its staged record; overlapping identical SANs across distinct sets are rejected. `system certificate remote-service status` lists only public certificate metadata and staging state. Both commands are available in the existing Certificates menu. STAGED is not ACTIVE: no frontend reload, listener change, automatic renewal, browser trust or MCP change. Backup/restore includes the secret tree; support output does not expose the material.
 
 ### Planned HSI-5..9 web-publication extension
 

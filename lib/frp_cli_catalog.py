@@ -1749,6 +1749,8 @@ def domain_help(topic, role):
                     "  system certificate renew",
                     "  system certificate status",
                     "  system certificate preflight",
+                    "  system certificate remote-service status",
+                    "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
                     "  set server publication-domain <FQDN>",
@@ -2533,6 +2535,8 @@ NAVIGATION_TREE = {
         ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
         ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
         ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
+        ("remote_certificate_status", "Remote Service Certificate Status", "Show staged web certificates, not active listeners.", "command", "system certificate remote-service status"),
+        ("remote_certificate_import", "Stage Remote Service Certificate", "Validate and store a matching web certificate/key without activating ingress.", "workflow", "import_remote_service_certificate"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (

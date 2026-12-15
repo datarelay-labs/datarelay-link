@@ -690,6 +690,164 @@ def validate_remote_service_certificate(
     return meta
 
 
+def _remote_service_store(root) -> Path:
+    from frp_state_paths import REMOTE_SERVICE_TLS_TREE
+    return _root(root) / REMOTE_SERVICE_TLS_TREE.path
+
+
+def _remote_service_scope(cert_pem) -> tuple[str, list[str], str]:
+    """One canonical SAN set is one staged certificate rotation scope."""
+    from frp_hostname import normalize_public_hostname
+    names = []
+    for san in parse_cert_meta(cert_pem)["sans"]:
+        wildcard = san.startswith("*.")
+        try:
+            name = normalize_public_hostname(san[2:] if wildcard else san)
+        except ValueError as exc:
+            raise McpTlsError("invalid Remote Service DNS SAN", failure_class="HOSTNAME_INVALID") from exc
+        if not name:
+            raise McpTlsError("invalid Remote Service DNS SAN", failure_class="HOSTNAME_INVALID")
+        names.append(("*." if wildcard else "") + name)
+    names = sorted(set(names))
+    if not names:
+        raise McpTlsError("Remote Service DNS SAN required", failure_class="HOSTNAME_MISMATCH")
+    scope = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()
+    host = ("drlink-cert-check." + names[0][2:]) if names[0].startswith("*.") else names[0]
+    return scope, names, host
+
+
+def _read_remote_service_material(path, *, secret=False, nofollow=False, limit=1024*1024):
+    # Check the opened descriptor, not a separate path stat. Source files may
+    # be operator-managed symlinks; the product-owned store may never be one.
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise McpTlsError("invalid certificate material file", failure_class="IMPORT_READ_FAILED")
+            if secret and stat.S_IMODE(info.st_mode) & 0o077:
+                raise McpTlsError("private material requires 0600 or stricter",
+                                  failure_class="UNSAFE_KEY_PERMISSIONS")
+            data = stream.read(limit + 1)
+            if not data or len(data) > limit:
+                raise McpTlsError("invalid certificate material size", failure_class="IMPORT_READ_FAILED")
+            return data
+    except OSError as exc:
+        raise McpTlsError("unable to read certificate material", failure_class="IMPORT_READ_FAILED") from exc
+
+
+def _check_remote_service_store(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.geteuid():
+        raise McpTlsError("unsafe Remote Service certificate store", failure_class="UNSAFE_KEY_PERMISSIONS")
+
+
+def _remote_service_record(path: Path) -> dict:
+    raw = _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024)
+    try:
+        record = json.loads(raw)
+        cert = record["fullchain_pem"]
+        key = record["key_pem"]
+        scope, names, host = _remote_service_scope(_pem_first_cert(cert))
+        if scope + ".json" != path.name or record["version"] != 1:
+            raise ValueError("scope mismatch")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
+    meta = parse_cert_meta(_pem_first_cert(cert))
+    if meta["expired"] or meta["not_yet_valid"]:
+        state = "EXPIRED" if meta["expired"] else "INVALID"
+    else:
+        meta = validate_remote_service_certificate(cert, key, hostname=host)
+        state = "STAGED"
+    return _remote_service_public_view(scope, names, meta, state)
+
+
+def _remote_service_public_view(scope, names, meta, state="STAGED") -> dict:
+    # Allow-list public fields; never return a PEM, source path, or private key.
+    return {"scope_id": scope, "sans": names, "state": state,
+            "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED",
+            **{field: meta[field] for field in ("fingerprint_sha256", "issuer", "not_before",
+                                                 "not_after", "days_remaining")}}
+
+
+def remote_service_certificate_status(root=None) -> list[dict]:
+    store = _remote_service_store(root)
+    if not store.exists() and not store.is_symlink():
+        return []
+    _check_remote_service_store(store)
+    result = []
+    for path in sorted(store.glob("*.json")):
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            raise McpTlsError("unexpected staged certificate record", failure_class="INVALID_CERT")
+        try:
+            result.append(_remote_service_record(path))
+        except (McpTlsError, ValueError, TypeError):
+            result.append({"scope_id": path.stem, "state": "INVALID",
+                           "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED"})
+    return result
+
+
+def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
+    """Validate and atomically replace one *staged* SAN scope, never activate it.
+
+    A single secret record makes key/chain replacement atomic. Exact SAN set
+    equality permits rotation; overlapping identical SANs in distinct sets
+    reject instead of silently replacing another certificate's scope.
+    """
+    cert = _read_remote_service_material(cert_path)
+    key = _read_remote_service_material(key_path, secret=True)
+    chain = _read_remote_service_material(chain_path) if chain_path is not None else None
+    try:
+        scope, names, host = _remote_service_scope(_pem_first_cert(cert))
+    except ValueError as exc:
+        raise McpTlsError("invalid Remote Service certificate", failure_class="INVALID_CERT") from exc
+    meta = validate_remote_service_certificate(cert, key, hostname=host, chain_pem=chain)
+    view = _remote_service_public_view(scope, names, meta)
+    # Serialize the validated key rather than storing arbitrary trailing input.
+    # Encrypted keys are already rejected by the common material validator.
+    _, _, serialization, *_rest = _load_cryptography()
+    key = serialization.load_pem_private_key(key, password=None).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    record = json.dumps({"version": 1, "fullchain_pem": meta["fullchain_pem"].decode("ascii"),
+                         "key_pem": key.decode("ascii")}, sort_keys=True).encode()
+    store = _remote_service_store(root)
+    # Share the lifecycle boundary with Server backup/restore and settings.
+    from frp_control_locks import lifecycle_lock_path, fsync_dir
+    lock = lifecycle_lock_path(_root(root))
+    try:
+        with ExclusiveFileLock(lock, timeout=30):
+            store.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _check_remote_service_store(store)
+            fsync_dir(store.parent)
+            for current in remote_service_certificate_status(root):
+                if current["scope_id"] == scope:
+                    continue
+                if current["state"] == "INVALID" or set(current.get("sans", ())) & set(names):
+                    raise McpTlsError("conflicting or invalid staged certificate scope",
+                                      failure_class="CERT_SCOPE_CONFLICT")
+            path = store / (scope + ".json")
+            if path.exists() or path.is_symlink():
+                if _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024) == record:
+                    return view
+            fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=store)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(record)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                durable_replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return view
+    except (OSError, LockTimeout) as exc:
+        raise McpTlsError("unable to store staged Remote Service certificate",
+                          failure_class="STAGING_FAILED") from exc
+
+
 def _write_secret_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
@@ -849,7 +1007,8 @@ def compute_status(state: dict, meta: Optional[dict] = None) -> str:
 # ---------------------------------------------------------------------------
 
 def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: str = "ok",
-           failure_class: str = "", extra: Optional[dict] = None) -> None:
+           failure_class: str = "", extra: Optional[dict] = None,
+           purpose: str = "mcp") -> None:
     details = {
         "hostname": hostname,
         "mode": mode,
@@ -869,7 +1028,7 @@ def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: st
             plane._audit(
                 revision=revision,
                 action=action,
-                entity_type="mcp_tls",
+                entity_type="remote_service_tls" if purpose == "remote-service" else "mcp_tls",
                 entity_id=hostname or "mcp-tls",
                 operation=action,
                 result=result,
