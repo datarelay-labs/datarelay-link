@@ -5784,15 +5784,111 @@ def allocator_ssl_context(cfg):
     return context
 
 
+class _InstalledRelayRecoveryFactory:
+    """Own the installed supervisor and generation from the allocator worker.
+
+    Construction is internal. The caller must supply the exact installed
+    source-observation contract. This is recovery-only until installed Web
+    resources and Agent admission are qualified; main() does not select it.
+    """
+    def __init__(self, allocator, observer, contract):
+        self.allocator=allocator
+        self.observer=observer
+        self.contract=contract
+        self._attempted=False
+        self._resources=None
+        self.assert_current()
+
+    def assert_current(self):
+        import drlink_mcp_tls as tls
+        if (Path(self.allocator.config_path)!=Path('/etc/drlink/config.json')
+                or Path(RP.root_from_cfg(self.allocator.cfg) or '/').resolve()!=Path('/')
+                or type(self.observer) is not tls.NativeManagementSourceObserver
+                or self.observer.root!=Path('/')
+                or self.observer.installed_service!='drlink-allocator.service'
+                or type(self.contract) is not tls.NativeRelayManagementContract
+                or type(self.contract.source_observer) is not tls.NativeManagementSourceObservers
+                or self.contract.source_observer.allocator is not self.observer
+                or self.contract.source_observer.root!=Path('/')):
+            raise ValueError('installed relay recovery requires canonical allocator observation contract')
+        tls._require_installed_source_service('drlink-allocator.service')
+
+    def __call__(self):
+        import drlink_mcp_tls as tls
+        self.assert_current()
+        if self._attempted:
+            raise ValueError('installed relay recovery cannot be replayed')
+        self._attempted=True
+        path=Path('/usr/local/lib/drlink/frp-access-plugin.py')
+        info=path.lstat()
+        if (path.resolve(strict=True)!=path or not stat.S_ISREG(info.st_mode)
+                or info.st_uid!=0 or info.st_mode&0o022):
+            raise ValueError('installed access plugin identity unavailable')
+        spec=importlib.util.spec_from_file_location('drlink_installed_relay_access',path)
+        if spec is None or spec.loader is None:
+            raise ValueError('installed relay access plugin unavailable')
+        plugin=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        plane=RP.open_plane(self.allocator.cfg,root='/')
+        cache=None
+        generation=None
+        try:
+            cache=plugin.PolicyCache(Path('/etc/drlink/config.json'))
+            supervisor=plugin.PrivateWebRelaySupervisor(plane,self.allocator,cache,
+                workspace=Path('/run/drlink/allocator'),frps_binary=Path('/usr/local/bin/frps'),
+                installed_observer=self.observer)
+            proof=tls.NativeRelayRouteProof(port=self.contract.port,management=self.contract.control,
+                relay_peers=supervisor.shared_control_route_peers,
+                retired_names=supervisor.shared_control_retired_names,management_contract=self.contract)
+            generation=tls.NativeInstalledRelayFrontendGeneration(verify_routes=proof)
+            self.assert_current()
+            owner=supervisor.open_recovered_frontend_owner(generation=generation)
+            self._resources=(owner,plane,cache)
+            return owner
+        except BaseException:
+            try:
+                if generation is not None:
+                    generation.close()
+            finally:
+                try:
+                    if cache is not None:
+                        cache._drop_idle()
+                finally:
+                    plane.close()
+            raise
+
+    def release(self,owner):
+        # Called after the allocator has fenced and closed this exact owner.
+        resources=self._resources
+        if resources is None or resources[0] is not owner:
+            raise ValueError('installed relay resource ownership mismatch')
+        self._resources=None
+        _,plane,cache=resources
+        try:
+            cache._drop_idle()
+        finally:
+            plane.close()
+
+
 def make_allocator_server(allocator, host, port, context,*,native_source_observer=None,
                           native_relay_owner_factory=None):
     # Baseline proof needs an already-serving backend. Construct the owner
     # from the existing service lifecycle, not the accept loop or an HTTP
     # request. Installed main() still does not select the isolated path.
-    if native_relay_owner_factory is not None and (
-            native_source_observer is None or not callable(native_relay_owner_factory)
-            or Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()==Path('/')):
-        raise ValueError('native relay startup requires explicit isolated source observer')
+    root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
+    installed_factory=None
+    if native_relay_owner_factory is not None:
+        if native_source_observer is None or not callable(native_relay_owner_factory):
+            raise ValueError('native relay startup requires explicit isolated source observer')
+        if root==Path('/'):
+            if (type(native_relay_owner_factory) is not _InstalledRelayRecoveryFactory
+                    or native_relay_owner_factory.allocator is not allocator
+                    or native_relay_owner_factory.observer is not native_source_observer):
+                raise ValueError('native relay startup requires explicit isolated source observer or installed recovery owner')
+            native_relay_owner_factory.assert_current()
+            installed_factory=native_relay_owner_factory
+        elif type(native_relay_owner_factory) is _InstalledRelayRecoveryFactory:
+            raise ValueError('installed relay recovery cannot bind an isolated allocator')
     handler = make_handler(allocator,native_source_observer=native_source_observer)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)
@@ -5823,12 +5919,17 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
 
         def attach_native_relay_owner(self,owner):
             from drlink_mcp_tls import (NativeRelayFrontendGeneration,NativeRelayRouteProof,
-                NativeRelayManagementContract,NativeManagementSourceObservers)
+                NativeRelayManagementContract,NativeManagementSourceObservers,
+                NativeInstalledRelayFrontendGeneration,_installed_control_transaction_owner)
             root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
             generation=owner.generation
             supervisor=owner.supervisor
             if (self.native_relay_owner is not None or self.native_relay_closing
-                    or root==Path('/') or native_source_observer is None
+                    or (root==Path('/') and (installed_factory is None
+                        or type(generation) is not NativeInstalledRelayFrontendGeneration
+                        or installed_factory._resources is None
+                        or installed_factory._resources[0] is not owner))
+                    or native_source_observer is None
                     or not isinstance(context,ssl.SSLContext) or context.protocol!=ssl.PROTOCOL_TLS_SERVER
                     or not isinstance(generation,NativeRelayFrontendGeneration)
                     or generation.base!=root or supervisor._allocator is not allocator
@@ -5848,6 +5949,10 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
             # under the supervisor lock before publishing the dispatch owner.
             with supervisor._lock:
                 try:
+                    if root==Path('/'):
+                        installed_factory.assert_current()
+                        _installed_control_transaction_owner(root,generation.reload_exact,
+                                                             generation.verify_exact)
                     receipt=generation.verified_generation
                     current=(not owner.blocked and owner._web_stage is None
                         and not generation.reload_pending and receipt is not None
@@ -5866,6 +5971,16 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                                 and threading.current_thread() is not self._relay_job)):
                         raise ValueError('native relay requires exact verified isolated generation owner')
                     self.native_relay_owner=owner
+
+        def _close_native_relay_owner(self,owner):
+            try:
+                owner.fence_service_shutdown()
+            finally:
+                try:
+                    owner.generation.close()
+                finally:
+                    if installed_factory is not None:
+                        installed_factory.release(owner)
 
         def _start_native_relay_owner(self):
             # Factory is private construction code, not configuration input.
@@ -5890,10 +6005,7 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                                 or owner.generation.base!=root
                                 or Path(owner.supervisor._plane.root).resolve()!=root):
                             raise ValueError('foreign native relay owner')
-                        try:
-                            owner.fence_service_shutdown()
-                        finally:
-                            owner.generation.close()
+                        self._close_native_relay_owner(owner)
                     except Exception:
                         print('WARNING: native relay startup cleanup requires recovery',flush=True)
                 # Do not replay an ambiguous cold recovery or attach a
@@ -5961,10 +6073,7 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                         raise RuntimeError('native relay lifecycle shutdown unconfirmed')
                 owner=self.native_relay_owner
                 if owner is not None:
-                    try:
-                        owner.fence_service_shutdown()
-                    finally:
-                        owner.generation.close()
+                    self._close_native_relay_owner(owner)
             finally:
                 try:
                     super().server_close()

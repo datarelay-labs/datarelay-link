@@ -713,23 +713,36 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
 
 
 class PrivateWebRelaySupervisor:
-    """Isolated Linux lifecycle for an exact issued private Relay lease.
+    """Linux lifecycle for an exact issued private Relay lease.
 
-    Reuses the installed access handler and stock FRPS. The caller owns the
-    existing allocator and ControlPlane writer. No public endpoint, production
-    listener, permission change or dispatch route is introduced here. Until
-    integrated qualification and public control mapping are implemented,
-    accept only an explicitly isolated fixture root. A failed teardown
-    quarantines the lease rather than admitting another process.
+    Reuses the access handler and stock FRPS. Installed construction is
+    restricted to the canonical Allocator service and existing private
+    runtime workspace. It does not enable installed management dispatch.
+    A failed teardown quarantines the lease rather than admitting another
+    process.
     """
-    def __init__(self,plane,allocator,cache,*,workspace,frps_binary):
+    def __init__(self,plane,allocator,cache,*,workspace,frps_binary,installed_observer=None):
         import stat
+        import drlink_mcp_tls as tls
         root=Path(plane.root or '/').resolve()
         runtime=Path(workspace)
-        if (sys.platform!="linux" or root==Path("/") or not runtime.is_absolute()
+        binary=Path(frps_binary)
+        if root==Path('/'):
+            if (type(installed_observer) is not tls.NativeManagementSourceObserver
+                    or installed_observer.root!=root
+                    or installed_observer.installed_service!='drlink-allocator.service'
+                    or Path(allocator.config_path)!=Path('/etc/drlink/config.json')
+                    or cache.config_path!=Path('/etc/drlink/config.json')
+                    or runtime!=Path('/run/drlink/allocator')
+                    or binary!=Path('/usr/local/bin/frps')):
+                raise ValueError("installed private relay requires canonical service-owned resources")
+            tls._require_installed_source_service('drlink-allocator.service')
+        elif installed_observer is not None:
+            raise ValueError("isolated relay cannot use installed service authority")
+        if (sys.platform!="linux" or not runtime.is_absolute()
                 or runtime.resolve(strict=True)!=runtime or root not in runtime.parents
                 or root not in cache.config_path.resolve().parents):
-            raise ValueError("private relay supervisor requires isolated native root")
+            raise ValueError("private relay supervisor requires exact native root")
         info=runtime.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
                 or stat.S_IMODE(info.st_mode)!=0o700):
@@ -746,6 +759,7 @@ class PrivateWebRelaySupervisor:
         self._plane=plane
         self._allocator=allocator
         self._cache=cache
+        self._installed_observer=installed_observer
         self._workspace=runtime
         self._binary=binary
         self._binary_identity=(info.st_dev,info.st_ino)
@@ -795,6 +809,8 @@ class PrivateWebRelaySupervisor:
         """
         import subprocess
         import frp_frontend as frontend
+        if getattr(self,"_installed_observer",None) is not None:
+            raise ValueError("installed Web relay admission not yet qualified")
         if not isinstance(startup_timeout,(int,float)) or isinstance(startup_timeout,bool) or not 0<startup_timeout<=30:
             raise ValueError("invalid private relay startup bound")
         if (not isinstance(issued,dict) or set(issued)!={"lease","server_material","agent_response"}
@@ -1319,8 +1335,14 @@ class PrivateWebRelaySupervisor:
         """Cold isolated recovery, never resume old private children."""
         import drlink_mcp_tls as tls
         if (not isinstance(generation,tls.NativeRelayFrontendGeneration)
-                or generation.base!=Path(self._plane.root).resolve()):
+                or generation.base!=Path(self._plane.root or '/').resolve()):
             raise ValueError("native frontend recovery authority mismatch")
+        if generation.base==Path('/'):
+            tls._installed_control_transaction_owner(generation.base,generation.reload_exact,
+                                                     generation.verify_exact)
+            if (generation.verify_routes.management_contract.source_observer.allocator
+                    is not self._installed_observer):
+                raise ValueError("installed relay recovery observer mismatch")
         with self._lock:
             retained=[]
             def quarantine():
@@ -1334,7 +1356,7 @@ class PrivateWebRelaySupervisor:
                 verify_exact=generation.verify_exact,retained_reviews=reviews)
 
     def open_recovered_frontend_owner(self,*,generation):
-        """Explicit isolated startup seam; quarantine before attaching dispatch.
+        """Explicit startup seam; quarantine before attaching dispatch.
 
         Recovery may remove an exact old frontend mapping but may not
         infer that an old FRPS child or its session material is absent.
@@ -1685,7 +1707,7 @@ class SharedRelayIngressScheduler:
 
 
 class SharedRelayFrontendOwner:
-    """One isolated supervisor owns a verified frontend generation.
+    """One supervisor owns a verified frontend generation.
 
     Start only from an empty, verified mapping after cold recovery. State
     advances only after the exact generation transaction succeeds. A failed
@@ -1704,6 +1726,12 @@ class SharedRelayFrontendOwner:
                 or generation.verify_routes.management_contract.source_observer.root!=generation.base
                 or generation.base!=Path(supervisor._plane.root).resolve()):
             raise ValueError("shared relay requires isolated native frontend authority")
+        if generation.base==Path('/'):
+            tls._installed_control_transaction_owner(generation.base,generation.reload_exact,
+                                                     generation.verify_exact)
+            if (generation.verify_routes.management_contract.source_observer.allocator
+                    is not supervisor._installed_observer):
+                raise ValueError("installed shared relay observer mismatch")
         self.supervisor=supervisor
         self.generation=generation
         self.reviews=[]

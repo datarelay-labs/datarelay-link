@@ -423,6 +423,32 @@ class AccessControlTests(unittest.TestCase):
 class PolicyCacheFailClosedTests(unittest.TestCase):
     """PolicyCache must fail closed when SQLite control plane is unavailable."""
 
+    def test_installed_supervisor_requires_canonical_resources_and_denies_child_admission(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        plane=mock.Mock()
+        plane.root='/'
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        cache=mock.Mock()
+        cache.config_path=Path('/etc/drlink/config.json')
+        cls=self.plugin.PrivateWebRelaySupervisor
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        with mock.patch.object(tls,'_require_installed_source_service') as require:
+            with self.assertRaisesRegex(ValueError,'canonical service-owned'):
+                cls(plane,allocator,cache,workspace=self.root,frps_binary='/usr/local/bin/frps',
+                    installed_observer=observer)
+            with self.assertRaisesRegex(ValueError,'canonical service-owned'):
+                cls(plane,allocator,cache,workspace='/run/drlink/allocator',
+                    frps_binary='/usr/local/bin/frps')
+            require.assert_not_called()
+        supervisor=object.__new__(cls)
+        supervisor._installed_observer=observer
+        with self.assertRaisesRegex(ValueError,'Web relay admission not yet qualified'):
+            supervisor.start({})
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

@@ -326,6 +326,49 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             factory.assert_not_called()
             handler.assert_not_called()
 
+    def test_installed_recovery_factory_binds_exact_observer_and_releases_resources(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        factory_type=self.mod._InstalledRelayRecoveryFactory
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        observers=object.__new__(tls.NativeManagementSourceObservers)
+        observers.root=Path('/')
+        observers.allocator=observer
+        contract=object.__new__(tls.NativeRelayManagementContract)
+        contract.source_observer=observers
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service') as require:
+            factory=factory_type(allocator,observer,contract)
+            require.assert_called_once_with('drlink-allocator.service')
+            other=object.__new__(tls.NativeManagementSourceObserver)
+            other.root=Path('/')
+            other.installed_service='drlink-allocator.service'
+            with self.assertRaisesRegex(ValueError,'canonical allocator observation'):
+                factory_type(allocator,other,contract)
+            with mock.patch.object(self.mod,'make_handler') as handler:
+                with self.assertRaisesRegex(ValueError,'installed recovery owner'):
+                    self.mod.make_allocator_server(allocator,'127.0.0.1',0,None,
+                        native_source_observer=other,native_relay_owner_factory=factory)
+                handler.assert_not_called()
+            allocator.config_path='/tmp/config.json'
+            with self.assertRaisesRegex(ValueError,'canonical allocator observation'):
+                factory.assert_current()
+        owner,plane,cache=mock.Mock(),mock.Mock(),mock.Mock()
+        factory._resources=(owner,plane,cache)
+        with self.assertRaisesRegex(ValueError,'ownership mismatch'):
+            factory.release(mock.Mock())
+        plane.close.assert_not_called()
+        cache._drop_idle.side_effect=RuntimeError('cleanup failed')
+        with self.assertRaisesRegex(RuntimeError,'cleanup failed'):
+            factory.release(owner)
+        plane.close.assert_called_once_with()
+        self.assertIsNone(factory._resources)
+
     def test_native_relay_failed_start_is_not_replayed(self):
         from unittest import mock
         import drlink_mcp_tls as tls
