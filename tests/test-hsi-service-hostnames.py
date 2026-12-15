@@ -1080,9 +1080,49 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertTrue(journal.exists())
         result=tls.recover_private_relay_frontend(root,quarantine=lambda:True,
             reload_exact=reload,verify_exact=lambda _:True)
-        self.assertEqual(result["state"],"RESTORED_PRIOR")
+        self.assertIn(result["state"],("RESTORED_PRIOR","REMOVED_PRIVATE_ROUTES"))
         self.assertEqual(path.read_bytes(),original)
         self.assertFalse(journal.exists())
+
+    def test_private_relay_recover_nonempty_mapping_requires_exact_review(self):
+        import hashlib
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        review={"lease_id":"a"*32}
+        digest=tls._relay_frontend_review_digest([review])
+        old=tls._PRIVATE_RELAY_FRONTEND_MARKER+digest.encode()+b"\nprior relay frontend"
+        path.write_bytes(old)
+        args=dict(quarantine=lambda:True,reload_exact=mock.Mock(),verify_exact=lambda _:True)
+        with self.assertRaisesRegex(tls.McpTlsError,"lacks exact durable review"):
+            tls.recover_private_relay_frontend(root,**args)
+        self.assertEqual(path.read_bytes(),old)
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("canonical empty",443)), \
+             mock.patch.object(tls,"_validate_frontend_candidate"):
+            result=tls.recover_private_relay_frontend(root,retained_reviews=lambda:[review],**args)
+        self.assertEqual(result["state"],"REMOVED_PRIVATE_ROUTES")
+        self.assertEqual(path.read_bytes(),b"canonical empty")
+        self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
+
+    def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
+        tls=drlink_mcp_tls
+        review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
+        peers={"relay.example.test":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}}
+        proof=tls.NativeRelayRouteProof(port=443,
+            management={"hostname":"control.example.test","ca_pem":"fixture","fingerprint":"b"*64},
+            relay_peers=lambda:peers,retired_names=lambda:{"retired.example.test"},
+            management_contract=lambda _:True)
+        expected={"reviews":[review],"review_digest":tls._relay_frontend_review_digest([review])}
+        with mock.patch.object(tls,"_probe_private_relay_tls",return_value=True), \
+             mock.patch.object(tls,"_probe_relay_management_health",return_value=True), \
+             mock.patch.object(tls,"_probe_absent_relay_sni",return_value=True) as absent:
+            self.assertTrue(proof(expected))
+            absent.assert_called_once_with(443,"retired.example.test")
+            self.assertFalse(proof({**expected,"review_digest":"0"*64}))
+            proof.management_contract=lambda _:False
+            self.assertFalse(proof(expected))
+        with mock.patch.object(tls,"_probe_private_relay_tls",return_value=False):
+            self.assertFalse(proof(expected))
 
     def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
         args = {

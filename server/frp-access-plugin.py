@@ -789,7 +789,8 @@ class PrivateWebRelaySupervisor:
             material=issued["server_material"]
             lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
                   "stopping":threading.Event(),"peer":None,"process":None,
-                  "server":None,"thread":None,"directory":None,"inventory_password":None}
+                  "server":None,"thread":None,"directory":None,"inventory_password":None,
+                  "server_ca_pem":issued["agent_response"].get("peer_ca")}
             self._lanes[lease_id]=lane
             try:
                 directory,paths=frontend.stage_private_web_relay_material(self._workspace,material,
@@ -983,6 +984,31 @@ class PrivateWebRelaySupervisor:
             return reviews
 
 
+    def shared_control_route_peers(self):
+        """Exact public certificate proof material; no private keys or tokens."""
+        with self._lock:
+            result={}
+            for lane in self._lanes.values():
+                lease=lane["lease"]
+                receipt=lease.get("material_receipt",{})
+                review=receipt.get("control_review")
+                if review is not None:
+                    result[review["control_tls_name"]]={"review":review,
+                        "ca_pem":lane.get("server_ca_pem"),
+                        "fingerprint":receipt["server_certificate_sha256"]}
+            from copy import deepcopy
+            return deepcopy(result)
+
+    def shared_control_retired_names(self):
+        """Include all durable retired routes, even after cold supervisor restart."""
+        import frp_frontend as frontend
+        with self._lock:
+            with self._allocator.registry_lock():
+                records,_=frontend._web_relay_leases_locked(self._plane)
+                return {r["material_receipt"]["control_review"]["control_tls_name"]
+                        for r in records.values() if r["phase"]=="RETIRING"
+                        and "control_review" in r.get("material_receipt",{})}
+
     def transition_shared_control_frontend(self,*,expected_sha256,previous_reviews,
                                            reload_exact,verify_exact):
         """Apply only the current supervised control mapping in an isolated root.
@@ -1006,12 +1032,16 @@ class PrivateWebRelaySupervisor:
                 or generation.base!=Path(self._plane.root).resolve()):
             raise ValueError("native frontend recovery authority mismatch")
         with self._lock:
+            retained=[]
             def quarantine():
-                self.recover()
+                retained.extend(self.recover())
                 return True
+            def reviews():
+                return [lease['material_receipt']['control_review'] for lease in retained
+                    if 'control_review' in lease.get('material_receipt',{})]
             return tls.recover_private_relay_frontend(self._plane.root,
                 quarantine=quarantine,reload_exact=generation.reload_exact,
-                verify_exact=generation.verify_exact)
+                verify_exact=generation.verify_exact,retained_reviews=reviews)
 
     def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
         """Isolated lifecycle dispatch; installed allocator does not call this.

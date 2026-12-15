@@ -2127,6 +2127,165 @@ def _clear_private_relay_frontend_journal(base):
 
 
 
+
+def _probe_private_relay_tls(port,hostname,ca_pem,fingerprint,*,timeout=2):
+    """Observe the exact TLS 1.3 peer without possessing an Agent credential.
+
+    Only certificate routing is verified here. No FRP Login, token, client
+    certificate or work connection is sent. The server must reject the
+    unauthenticated client after presenting its verified certificate.
+    """
+    if not isinstance(fingerprint,str) or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
+        return False
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version=ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cadata=ca_pem)
+    try:
+        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+            with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
+                if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=fingerprint:
+                    return False
+                try:
+                    # TLS 1.3 can expose the server certificate before the
+                    # peer's required-client-certificate alert is consumed.
+                    tls.recv(1)
+                except ssl.SSLError as exc:
+                    return exc.reason=='TLSV13_ALERT_CERTIFICATE_REQUIRED'
+                return False
+    except (OSError,ValueError):
+        return False
+
+
+def _probe_absent_relay_sni(port,hostname,*,timeout=2):
+    """Demand immediate EOF/reset before any TLS response, not a timeout.
+
+    Send a standard ClientHello from a memory BIO, without credentials.
+    No unverified TLS session is established and no application data is sent.
+    """
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    incoming,outgoing=ssl.MemoryBIO(),ssl.MemoryBIO()
+    tls=ctx.wrap_bio(incoming,outgoing,server_side=False,server_hostname=hostname)
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        hello=outgoing.read()
+    else:
+        return False
+    if not hello:
+        return False
+    try:
+        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+            raw.sendall(hello)
+            try:
+                return raw.recv(1)==b''
+            except ConnectionResetError:
+                return True
+    except OSError:
+        return False
+
+
+def _probe_retired_relay_default_peer(port,hostname,management,*,timeout=2):
+    """Observe the legacy HTTPS default only for a negative SNI probe.
+
+    With no stream routes the pre-existing HTTPS listener may present its
+    default certificate for an unknown name. Require the same trusted CA and
+    exact leaf pin as the independently hostname-verified management health
+    probe. Do not send credentials/application bytes or accept this as an
+    authenticated connection to the retired identity.
+    """
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname=False  # Deliberately different SNI; exact known leaf pin below.
+    ctx.load_verify_locations(cadata=management['ca_pem'])
+    try:
+        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+            with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
+                return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()==management['fingerprint']
+    except (OSError,ValueError):
+        return False
+
+
+def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2):
+    """Check the existing allocator HTTPS route with its exact trusted leaf."""
+    import http.client
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=ca_pem)
+    try:
+        with socket.create_connection(('127.0.0.1',port),timeout=timeout) as raw:
+            with ctx.wrap_socket(raw,server_hostname=hostname) as tls:
+                if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=fingerprint:
+                    return False
+                tls.sendall(('GET /healthz HTTP/1.1\r\nHost: '+hostname+
+                             '\r\nConnection: close\r\n\r\n').encode('ascii'))
+                response=http.client.HTTPResponse(tls)
+                response.begin()
+                data=response.read(16385)
+                if response.status!=200 or len(data)>16384:
+                    return False
+                result=json.loads(data)
+                return isinstance(result,dict) and result.get('status')=='ok'
+    except (OSError,ValueError,http.client.HTTPException):
+        return False
+
+
+class NativeRelayRouteProof:
+    """Independent route observation for the isolated frontend generation.
+
+    Live peer material is supplied from exact supervisor-owned issued lanes,
+    never from HTTP requests. Retired names remain negative probes throughout
+    rollback/recovery. The management contract includes a separate trusted
+    WSS/MCP/source-address observation; allocator health alone is insufficient.
+    """
+    def __init__(self,*,port,management,relay_peers,retired_names,management_contract):
+        if (type(port) is not int or not 1<=port<=65535
+                or not isinstance(management,dict) or set(management)!={
+                    'hostname','ca_pem','fingerprint'}
+                or not all(callable(fn) for fn in (relay_peers,retired_names,management_contract))):
+            raise ValueError('incomplete native relay route proof authority')
+        from copy import deepcopy
+        from frp_hostname import normalize_public_hostname
+        if normalize_public_hostname(management['hostname'])!=management['hostname']:
+            raise ValueError('invalid native management hostname')
+        self.port=port
+        self.management=deepcopy(management)
+        self.relay_peers=relay_peers
+        self.retired_names=retired_names
+        self.management_contract=management_contract
+
+    def __call__(self,expected):
+        try:
+            reviews=expected['reviews']
+            if _relay_frontend_review_digest(reviews)!=expected['review_digest']:
+                return False
+            names={r['control_tls_name'] for r in reviews}
+            if len(names)!=len(reviews):
+                return False
+            peers=self.relay_peers()
+            if not isinstance(peers,dict) or not names<=set(peers):
+                return False
+            retired=set(self.retired_names())|set(peers)
+            retired-=names
+            if self.management['hostname'] in names|retired:
+                return False
+            for r in reviews:
+                if r['control_port']!=self.port:
+                    return False
+                name=r['control_tls_name']
+                peer=peers[name]
+                if (peer['review']!=r or not _probe_private_relay_tls(self.port,name,
+                    peer['ca_pem'],peer['fingerprint'])):
+                    return False
+            if not _probe_relay_management_health(self.port,**self.management):
+                return False
+            for name in sorted(retired):
+                if not _probe_absent_relay_sni(self.port,name):
+                    if names or not _probe_retired_relay_default_peer(self.port,name,self.management):
+                        return False
+            return self.management_contract(expected) is True
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+
+
 class NativeRelayFrontendGeneration:
     """Fence the exact isolated nginx master and worker generation.
 
@@ -2242,18 +2401,21 @@ class NativeRelayFrontendGeneration:
         return False
 
 
-def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact):
-    """Recover an interrupted isolated transition without resuming any lease.
+def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
+                                   retained_reviews=None):
+    """Remove interrupted private control mappings without resuming leases.
 
-    Quarantine is an internal durable retirement operation, called before
-    acquiring the lifecycle lock to retain registry/SQLite lock ordering.
-    Recovery deliberately restores only an empty prior mapping. A prior
-    generation with private routes needs a fresh supervised removal review;
-    do not restore routes to potentially dead or reassigned children.
+    A cold supervisor must retire all leases first. If prior routes exist,
+    derive a fresh empty mapping from current canonical authority, never
+    reload stale private endpoints. Only exact journal bytes or a matching
+    durable review marker are eligible for recovery. Any unknown independent
+    configuration remains quarantined.
     """
+    import base64
     from frp_control_locks import lifecycle_lock_path
     base=_root(root).resolve(strict=True)
-    if base==Path('/') or not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact)):
+    if (base==Path('/') or not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact))
+            or retained_reviews is not None and not callable(retained_reviews)):
         raise McpTlsError('private relay recovery requires isolated native authority',
                           failure_class='PROXY_CONFIG_INVALID')
     if quarantine() is not True:
@@ -2261,27 +2423,60 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact):
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
         path=base/'etc/drlink/frontend.conf'
-        if record is None:
-            if path.is_file() and _relay_frontend_marker(path.read_bytes()) is not None:
-                raise McpTlsError('private relay mapping retained without recovery journal; quarantine required',
-                                  failure_class='PROXY_RELOAD_FAILED')
-            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
-        if observed not in (record['previous'],record['candidate']) or record['previous_reviews']:
-            raise McpTlsError('private relay recovery requires explicit mapping removal review; quarantine retained',
-                              failure_class='PROXY_RELOAD_FAILED')
-        if observed!=record['previous']:
-            _write_private_relay_frontend_file(path,record['previous'])
+        marker=_relay_frontend_marker(observed)
+        if record is None and marker is None:
+            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        if record is not None:
+            if observed==record['previous']:
+                reviews=record['previous_reviews']
+            elif observed==record['candidate']:
+                reviews=record['current_reviews']
+            else:
+                raise McpTlsError('private relay recovery configuration changed independently; quarantine retained',
+                                  failure_class='PROXY_RELOAD_FAILED')
+        else:
+            reviews=retained_reviews() if retained_reviews is not None else []
+            if not reviews or _relay_frontend_review_digest(reviews)!=marker:
+                raise McpTlsError('private relay mapping lacks exact durable review; quarantine retained',
+                                  failure_class='PROXY_RELOAD_FAILED')
+        # Preserve exact empty prior bytes when available. Otherwise use the
+        # current canonical renderer with no private control routes.
+        if record is not None and not record['previous_reviews']:
+            target=record['previous']
+            state='RESTORED_PRIOR'
+        elif record is not None and not record['current_reviews']:
+            target=record['candidate']
+            state='REMOVED_PRIVATE_ROUTES'
+        else:
+            rendered,_=_render_current_frontend_config(base,relay_control_reviews=[])
+            target=rendered.encode('utf-8')
+            _validate_frontend_candidate(path,rendered)
+            state='REMOVED_PRIVATE_ROUTES'
+        if _relay_frontend_marker(target) is not None or path.read_bytes()!=observed:
+            raise McpTlsError('private relay recovery candidate conflict; quarantine retained',
+                              failure_class='PROXY_CONFIG_INVALID')
+        digest=hashlib.sha256(target).hexdigest()
+        # Keep a recoverable exact two-generation journal even if recovery
+        # itself is interrupted. The retained lease ledger separately owns
+        # all retired names and ports; never release them from this function.
+        _store_private_relay_frontend_journal(base,{
+            'schema_version':1,'previous':base64.b64encode(observed).decode('ascii'),
+            'candidate':base64.b64encode(target).decode('ascii'),
+            'previous_sha256':hashlib.sha256(observed).hexdigest(),
+            'candidate_sha256':digest,'previous_reviews':reviews,'current_reviews':[]})
+        if observed!=target:
+            _write_private_relay_frontend_file(path,target)
         reload_exact()
-        if path.read_bytes()!=record['previous'] or verify_exact({
-            'config_sha256':record['previous_sha256'],
-            'review_digest':_relay_frontend_review_digest([]),'reviews':[]}) is not True:
+        if path.read_bytes()!=target or verify_exact({
+            'config_sha256':digest,'review_digest':_relay_frontend_review_digest([]),
+            'reviews':[]}) is not True:
             raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
         _clear_private_relay_frontend_journal(base)
-        return {'state':'RESTORED_PRIOR','config_sha256':record['previous_sha256'],'activation':'NOT_ACTIVE'}
+        return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 
 
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
