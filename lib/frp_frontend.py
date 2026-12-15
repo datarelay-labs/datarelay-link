@@ -366,6 +366,26 @@ def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=
     return selected
 
 
+def validate_isolated_web_destinations(value,ipv6):
+    """Optional explicit fixture addresses, never wildcard/public addresses."""
+    if not isinstance(value,dict) or not value or set(value)-{'ipv4','ipv6'}:
+        raise ValueError('invalid isolated web destination set')
+    result={}
+    for family,raw in value.items():
+        if not isinstance(raw,str) or '%' in raw:
+            raise ValueError('invalid isolated web destination address')
+        ip=ipaddress.ip_address(raw)
+        if family=='ipv4':
+            valid=ip.version==4 and any(ip in ipaddress.ip_network(cidr)
+                for cidr in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+        else:
+            valid=ipv6 is True and ip.version==6 and ip in ipaddress.ip_network('fc00::/7')
+        if not valid:
+            raise ValueError('web destination must be an explicit private fixture address')
+        result[family]=str(ip)
+    return result
+
+
 def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files,
                                   origin_trust_files, http_port, internal_listen,
                                   tls_socket, tls_internal_port, native_socket_dir,
@@ -1974,7 +1994,7 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -2012,6 +2032,7 @@ class NativeWebIngressResources:
         self.bindings=deepcopy(relay_bindings)
         self.http_port=http_port
         self.ipv6=ipv6
+        self.destinations=validate_isolated_web_destinations(destinations,ipv6) if destinations is not None else None
         self.transaction_id=secrets.token_hex(16)
         self.prior_sha256=prior_sha256
         self.candidate_sha256=None
@@ -2159,9 +2180,12 @@ class NativeWebIngressResources:
             identity=checker._listener_identity(listener,path)
             if identity[:2]!=self.socket_paths[Path(path)]:
                 raise ValueError('web listener identity changed')
-        return deepcopy({'plan':self.plan,'relay_bindings':self.bindings,
+        result={'plan':self.plan,'relay_bindings':self.bindings,
             'certificate_files':self.cert_files,'origin_trust_files':self.trust_files,
-            'http_port':self.http_port,'ipv6':self.ipv6})
+            'http_port':self.http_port,'ipv6':self.ipv6}
+        if self.destinations is not None:
+            result['destinations']=self.destinations
+        return deepcopy(result)
 
     def prepare_peer(self,generation,digest):
         if self.peer is not None or self.transferred:
@@ -3777,13 +3801,14 @@ def render_nginx_conf(
         # Internal candidate input, never an installed config setting.
         # Public plan/bindings must be re-read by the lifecycle owner.
         web=reviewed_web_ingress
-        if (not isinstance(web,dict) or set(web)!={
-                'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
+        web_fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
+        if (not isinstance(web,dict) or set(web) not in (web_fields,web_fields|{'destinations'})
                 or type(web['ipv6']) is not bool
                 or not isinstance(web['certificate_files'],dict)
                 or not isinstance(web['origin_trust_files'],dict)
                 or type(web['http_port']) is not int or not 1024<web['http_port']<=65535):
             raise ValueError('invalid isolated shared web ingress review')
+        destinations=validate_isolated_web_destinations(web['destinations'],web['ipv6']) if 'destinations' in web else {}
         web_port=web['http_port']
         reserved={frontend_port,allocator_listen_port,control_listen_port,mcp_bridge_port,
                   http_port,sni_http_port,*routes.values(),*external_reserved_ports}
@@ -3826,7 +3851,16 @@ def render_nginx_conf(
                     or root not in path.parents or not path.is_file()):
                 raise ValueError('shared web material must belong to isolated fixture')
         listen='unix:'+web_tls_socket+' ssl proxy_protocol'
-        http_v6='        listen [::1]:%d;\n'%web_port if web['ipv6'] else ''
+        # Keep the legacy loopback listeners. Add only explicit fixture
+        # destinations, never an extra IPv4 wildcard or dual-stack wildcard.
+        extra_http=[]
+        if web['ipv6']:
+            extra_http.append('[::1]:%d'%web_port)
+        if 'ipv4' in destinations:
+            extra_http.append('%s:%d'%(destinations['ipv4'],web_port))
+        if 'ipv6' in destinations:
+            extra_http.append('[%s]:%d'%(destinations['ipv6'],web_port))
+        http_v6=''.join('        listen %s;\n'%endpoint for endpoint in extra_http)
         web_stream,blocks,_=_render_web_ingress_fragments(selected,
             relay_bindings=web['relay_bindings'],certificate_files=web['certificate_files'],
             origin_trust_files=web['origin_trust_files'],http_port=web_port,
@@ -3838,8 +3872,9 @@ def render_nginx_conf(
         if any(r['public_scheme']=='http' for r in selected):
             web_http=('\n    server {\n        listen 127.0.0.1:%d default_server;\n%s'
                       '        server_name _;\n        return 421;\n    }\n'
-                      %(web_port,'        listen [::1]:%d default_server ipv6only=on;\n'%web_port
-                        if web['ipv6'] else ''))+web_http
+                      %(web_port,''.join('        listen %s default_server%s;\n'%(
+                          endpoint,' ipv6only=on' if endpoint.startswith('[') else '')
+                          for endpoint in extra_http)))+web_http
         if any(r['tls_mode']=='server' for r in selected):
             web_http=('\n    server {\n        listen %s default_server;\n'
                       '        ssl_reject_handshake on;\n    }\n'%listen)+web_http
@@ -3906,6 +3941,8 @@ def render_nginx_conf(
             second=['        %s 127.0.0.1:%d;'%(name,port) for name,port in sorted(routes.items())]
             shared_v6=('        listen [::1]:%d ipv6only=on;\n'%frontend_port
                        if reviewed_web_ingress is not None and reviewed_web_ingress['ipv6'] else '')
+            if reviewed_web_ingress is not None and 'ipv6' in destinations:
+                shared_v6+='        listen [%s]:%d ipv6only=on;\n'%(destinations['ipv6'],frontend_port)
             stream_block = '''
 stream {
     map $ssl_preread_server_name $drlink_sni_upstream {

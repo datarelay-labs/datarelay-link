@@ -751,6 +751,13 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertIn("listen [::1]:443 ipv6only=on;",combined)
                 self.assertIn("listen [::1]:18480 default_server ipv6only=on;",combined)
                 self.assertIn("listen 127.0.0.1:18480 default_server;",combined)
+                external=frp_frontend.render_nginx_conf(**opts,reviewed_web_ingress=dict(web,
+                    destinations={"ipv4":"10.254.1.2","ipv6":"fd00::2"}))
+                self.assertIn("listen 10.254.1.2:18480 default_server;",external)
+                self.assertIn("listen [fd00::2]:18480 default_server ipv6only=on;",external)
+                self.assertIn("listen [fd00::2]:443 ipv6only=on;",external)
+                self.assertIn("listen 443;",external)
+                self.assertIn("listen unix:"+str(worker_dir/"management.sock")+" ssl proxy_protocol;",external)
                 self.assertIn("proxy_set_header X-Real-IP $remote_addr;",combined)
                 self.assertIn("proxy_pass http://unix:",combined)
                 self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",combined)
@@ -1546,6 +1553,16 @@ class HsiServiceHostnames(unittest.TestCase):
                 # The probe only sent its ClientHello; no application origin
                 # response or policy decision is fabricated.
 
+    def test_explicit_web_destinations_are_private_and_family_bound(self):
+        validate=frp_frontend.validate_isolated_web_destinations
+        self.assertEqual(validate({"ipv4":"10.1.2.3","ipv6":"FD00:0::2"},True),
+                         {"ipv4":"10.1.2.3","ipv6":"fd00::2"})
+        for value,ipv6 in (({"ipv4":"0.0.0.0"},True),({"ipv4":"127.0.0.1"},True),
+                           ({"ipv4":"8.8.8.8"},True),({"ipv6":"::"},True),
+                           ({"ipv6":"fd00::2"},False),({"ipv6":"fd00::2%eth0"},True)):
+            with self.assertRaises(ValueError):
+                validate(value,ipv6)
+
     def test_native_web_probe_ipv6_source_and_total_deadline(self):
         import socket
         import time
@@ -1573,9 +1590,17 @@ class HsiServiceHostnames(unittest.TestCase):
                     self.assertEqual(probe._positive(route,expected,set()),accepted)
         with mock.patch.object(tls.socket,"create_connection") as connect:
             connect.return_value.getsockname.return_value=("fd00::1",49200,0,0)
+            connect.return_value.getpeername.return_value=("::1",443,0,0)
             probe._open(443)
             self.assertEqual(connect.call_args.args[0],("::1",443))
             self.assertEqual(connect.call_args.kwargs["source_address"],("fd00::1",0))
+            probe.destination="fd00::2"
+            connect.return_value.getpeername.return_value=("fd00::2",443,0,0)
+            probe._open(443)
+            self.assertEqual(connect.call_args.args[0],("fd00::2",443))
+            connect.return_value.getpeername.return_value=("fd00::3",443,0,0)
+            with self.assertRaisesRegex(ValueError,"bind changed"):
+                probe._open(443)
             probe.deadline=time.monotonic()-1
             connect.reset_mock()
             with self.assertRaisesRegex(ValueError,"deadline"):

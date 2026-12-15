@@ -2055,8 +2055,8 @@ _PRIVATE_WEB_FRONTEND_MARKER = b'# DRLINK_PRIVATE_WEB_INGRESS_SHA256='
 def _web_frontend_review(web,control_reviews):
     """Durable non-secret identity; no PEMs or caller material paths."""
     import frp_frontend as frontend
-    if not isinstance(web,dict) or set(web)!={
-            'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}:
+    fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
+    if not isinstance(web,dict) or set(web) not in (fields,fields|{'destinations'}):
         raise ValueError('invalid shared web generation input')
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
@@ -2077,6 +2077,8 @@ def _web_frontend_review(web,control_reviews):
             'origin_trust_sha256':r.get('origin_trust_sha256')})
     result={'schema_version':1,'plan_digest':plan['digest'],'server_epoch':plan['server_epoch'],
             'http_port':web['http_port'],'ipv6':web['ipv6'],'routes':routes}
+    if 'destinations' in web:
+        result['destinations']=frontend.validate_isolated_web_destinations(web['destinations'],web['ipv6'])
     _web_frontend_review_digest(result)
     return result
 
@@ -2086,7 +2088,7 @@ def _web_frontend_review_digest(review):
     if review is None:
         return None
     fields={'schema_version','plan_digest','server_epoch','http_port','ipv6','routes'}
-    if (not isinstance(review,dict) or set(review)!=fields or type(review['schema_version']) is not int
+    if (not isinstance(review,dict) or set(review) not in (fields,fields|{'destinations'}) or type(review['schema_version']) is not int
             or review['schema_version']!=1 or not isinstance(review['plan_digest'],str)
             or not re.fullmatch(r'[0-9a-f]{64}',review['plan_digest'])
             or not isinstance(review['server_epoch'],str) or not review['server_epoch']
@@ -2094,6 +2096,10 @@ def _web_frontend_review_digest(review):
             or type(review['ipv6']) is not bool or not isinstance(review['routes'],list)
             or not 1<=len(review['routes'])<=256):
         raise ValueError('invalid durable web generation review')
+    if 'destinations' in review:
+        from frp_frontend import validate_isolated_web_destinations
+        if validate_isolated_web_destinations(review['destinations'],review['ipv6'])!=review['destinations']:
+            raise ValueError('noncanonical durable web destinations')
     names=set()
     ids=set()
     ports=set()
@@ -2851,6 +2857,28 @@ class NativeRelayManagementContract:
             return False
 
 
+def _assert_local_web_destinations(destinations,*,timeout=2):
+    """Require actual assigned addresses, not merely a successful route lookup."""
+    if not destinations:
+        return
+    binary=next((p for p in ('/usr/sbin/ip','/usr/bin/ip','/sbin/ip') if Path(p).is_file()),None)
+    if binary is None:
+        raise ValueError('local interface inventory unavailable')
+    result=subprocess.run([binary,'-j','address','show'],capture_output=True,
+                          check=True,timeout=timeout)
+    inventory=json.loads(result.stdout)
+    assigned=set()
+    for interface in inventory:
+        for item in interface.get('addr_info',[]):
+            if item.get('family') not in ('inet','inet6') or item.get('tentative') or item.get('dadfailed'):
+                continue
+            if {'tentative','dadfailed'}&set(item.get('flags',[])):
+                continue
+            assigned.add(str(ipaddress.ip_address(item['local'])))
+    if not set(destinations.values())<=assigned:
+        raise ValueError('web destination is not assigned to a local interface')
+
+
 class NativeWebRouteProof:
     """Pre-admission observation on the exact isolated frontend generation.
 
@@ -2859,7 +2887,7 @@ class NativeWebRouteProof:
     ALLOW, origin availability, or application E2E. No scheduler may own
     the listener set concurrently with this one-shot proof.
     """
-    def __init__(self,generation,peer,*,source_address,port,ipv6_source=None):
+    def __init__(self,generation,peer,*,source_address,port,ipv6_source=None,destinations=None):
         import frp_frontend as frontend
         from frp_server_config import load_config
         if (not isinstance(generation,NativeRelayFrontendGeneration)
@@ -2885,6 +2913,11 @@ class NativeWebRouteProof:
         self.sources=[self.source]
         if ipv6_source is not None:
             self.sources.append(self.validate_ipv6_source(ipv6_source))
+        self.destinations=frontend.validate_isolated_web_destinations(destinations,ipv6_source is not None) if destinations is not None else {}
+        if set(self.sources)&set(self.destinations.values()):
+            raise ValueError('web proof source and nonloopback destination must differ')
+        _assert_local_web_destinations(self.destinations)
+        self.destination=None
         self.port=port
         self.used=False
         self.deadline=None
@@ -2906,10 +2939,12 @@ class NativeWebRouteProof:
         return remaining
 
     def _open(self,port):
-        destination='::1' if ipaddress.ip_address(self.source).version==6 else '127.0.0.1'
+        destination=getattr(self,'destination',None) or ('::1' if ipaddress.ip_address(self.source).version==6 else '127.0.0.1')
         conn=socket.create_connection((destination,port),timeout=self._budget(),
                                       source_address=(self.source,0))
-        if ipaddress.ip_address(conn.getsockname()[0])!=ipaddress.ip_address(self.source):
+        if (ipaddress.ip_address(conn.getsockname()[0])!=ipaddress.ip_address(self.source)
+                or ipaddress.ip_address(conn.getpeername()[0])!=ipaddress.ip_address(destination)
+                or conn.getpeername()[1]!=port):
             conn.close()
             raise ValueError('web probe source bind changed')
         return conn
@@ -2967,6 +3002,20 @@ class NativeWebRouteProof:
             data.extend(chunk)
         return bytes(data)
 
+    def _termination_client(self,raw,route):
+        cert,_=_reviewed_remote_service_material(self.generation.base,route['hostname'],route['certificate'])
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+        ctx.load_verify_locations(cadata=cert.decode('ascii'))
+        if hasattr(ssl,'VERIFY_X509_PARTIAL_CHAIN'):
+            ctx.verify_flags|=ssl.VERIFY_X509_PARTIAL_CHAIN
+        raw.settimeout(self._budget())
+        client=ctx.wrap_socket(raw,server_hostname=route['hostname'])
+        if hashlib.sha256(client.getpeercert(binary_form=True)).hexdigest()!=route['certificate']['fingerprint_sha256']:
+            client.close()
+            raise ValueError('web termination peer certificate changed')
+        return client
+
     def _positive(self,route,expected,workers):
         import frp_frontend as frontend
         from contextlib import ExitStack
@@ -2985,17 +3034,7 @@ class NativeWebRouteProof:
                             and self._read_exact(conn,len(hello),deadline=getattr(self,'deadline',None))==hello)
             client=raw
             if route['tls_mode']=='server':
-                cert,_=_reviewed_remote_service_material(self.generation.base,host,route['certificate'])
-                ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ctx.minimum_version=ssl.TLSVersion.TLSv1_2
-                ctx.load_verify_locations(cadata=cert.decode('ascii'))
-                # Isolated exact staged leaf/chain pin, not browser trust.
-                if hasattr(ssl,'VERIFY_X509_PARTIAL_CHAIN'):
-                    ctx.verify_flags|=ssl.VERIFY_X509_PARTIAL_CHAIN
-                raw.settimeout(self._budget())
-                client=stack.enter_context(ctx.wrap_socket(raw,server_hostname=host))
-                if hashlib.sha256(client.getpeercert(binary_form=True)).hexdigest()!=route['certificate']['fingerprint_sha256']:
-                    return False
+                client=stack.enter_context(self._termination_client(raw,route))
             nonce=secrets.token_hex(16)
             path='/__drlink_native_probe/'+nonce
             client.settimeout(self._budget())
@@ -3029,6 +3068,19 @@ class NativeWebRouteProof:
                 # Never generate an origin response or connect a backend.
                 return True
 
+    def _reject_host(self,client,host):
+        client.settimeout(self._budget())
+        client.sendall(('GET / HTTP/1.1\r\nHost: '+host+
+                        '\r\nConnection: close\r\n\r\n').encode('ascii'))
+        status=bytearray()
+        while len(status)<256 and not status.endswith(b'\r\n'):
+            client.settimeout(self._budget())
+            byte=client.recv(1)
+            if not byte:
+                return False
+            status.extend(byte)
+        return re.fullmatch(rb'HTTP/1\.[01] 421 [^\r\n]*\r\n',bytes(status)) is not None
+
     def _negative(self,review):
         # Random unregistered name cannot be a reviewed or reserved FQDN.
         import select
@@ -3046,20 +3098,23 @@ class NativeWebRouteProof:
             return False
         if any(r['public_scheme']=='http' for r in review['routes']):
             with self._open(review['http_port']) as raw:
-                raw.settimeout(self._budget())
-                raw.sendall(('GET / HTTP/1.1\r\nHost: '+host+
-                             '\r\nConnection: close\r\n\r\n').encode('ascii'))
-                status=bytearray()
-                while len(status)<256 and not status.endswith(b'\r\n'):
-                    raw.settimeout(self._budget())
-                    byte=raw.recv(1)
-                    if not byte:
-                        return False
-                    status.extend(byte)
-                if not re.fullmatch(rb'HTTP/1\.[01] 421 [^\r\n]*\r\n',bytes(status)):
+                if not self._reject_host(raw,host):
                     return False
             if select.select(listeners,[],[],0)[0]:
                 return False
+        for route in review['routes']:
+            if route['tls_mode']=='server':
+                # Valid reviewed SNI with a different Host must never reach
+                # the selected publication, including another reviewed name.
+                alternatives=[r['hostname'] for r in review['routes']
+                              if r['hostname']!=route['hostname'] and r['tls_mode']=='server']
+                for mismatch in [host]+alternatives[:1]:
+                    with self._open(self.port) as raw:
+                        with self._termination_client(raw,route) as client:
+                            if not self._reject_host(client,mismatch):
+                                return False
+                    if select.select(listeners,[],[],0)[0]:
+                        return False
         return True
 
     def observe(self,expected,*,deadline=None):
@@ -3069,11 +3124,13 @@ class NativeWebRouteProof:
             if (self.used or _web_frontend_review_digest(review)!=expected['web_review_digest']
                     or review['plan_digest']!=self.peer.plan_digest
                     or expected['config_sha256']!=self.peer.digest
-                    or review['ipv6']!=(len(self.sources)==2) or hashlib.sha256(
+                    or review['ipv6']!=(len(self.sources)==2)
+                    or review.get('destinations',{})!=self.destinations or hashlib.sha256(
                         self.generation.path.read_bytes()).hexdigest()!=self.peer.digest):
                 return False
             self.used=True
             self.deadline=min(time.monotonic()+self.generation.timeout,deadline) if deadline is not None else time.monotonic()+self.generation.timeout
+            _assert_local_web_destinations(self.destinations,timeout=self._budget())
             info=self.peer.directory.lstat()
             if ((info.st_dev,info.st_ino)!=self.peer.identity or info.st_uid!=self.peer.uid
                     or stat.S_IMODE(info.st_mode)!=0o700 or not stat.S_ISDIR(info.st_mode)):
@@ -3087,14 +3144,21 @@ class NativeWebRouteProof:
                 return False
             for source in self.sources:
                 self.source=source
-                if any(not self._positive(route,expected,workers) for route in review['routes']):
-                    return False
-                if not self._negative(review):
-                    return False
+                family=ipaddress.ip_address(source).version
+                destinations=['::1' if family==6 else '127.0.0.1']
+                extra=self.destinations.get('ipv%d'%family)
+                if extra is not None:
+                    destinations.append(extra)
+                for destination in destinations:
+                    self.destination=destination
+                    if any(not self._positive(route,expected,workers) for route in review['routes']):
+                        return False
+                    if not self._negative(review):
+                        return False
             self._budget()
             return (self.generation._workers()==workers
                     and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.peer.digest)
-        except (OSError,ValueError,TypeError,KeyError):
+        except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
             return False
 
 
@@ -3129,13 +3193,15 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
         paths=set()
         for review in reviews:
             _web_frontend_review_digest(review)
-            addresses=('127.0.0.1','::1') if review['ipv6'] else ('127.0.0.1',)
+            addresses=['127.0.0.1','::1'] if review['ipv6'] else ['127.0.0.1']
+            _assert_local_web_destinations(review.get('destinations',{}),timeout=budget())
+            addresses.extend(review.get('destinations',{}).values())
             for route in review['routes']:
                 paths.add(frontend.native_ingress_socket_path(directory,route))
                 if route['tls_mode']=='server':
                     paths.add(str(directory/'web-tls.sock'))
                 for address in addresses:
-                    if address=='::1':
+                    if address!='127.0.0.1':
                         try:
                             with socket.create_connection((address,port),timeout=budget()):
                                 pass
@@ -3166,7 +3232,7 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                 return False
         budget()
         return True
-    except (OSError,ValueError,TypeError,KeyError):
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
         return False
 
 
@@ -3412,13 +3478,13 @@ class NativeRelayFrontendGeneration:
             raise ValueError('native frontend master changed before reload')
         signal.pidfd_send_signal(self.pidfd,signal.SIGHUP)
 
-    def prepare_web_probe(self,peer,*,source_address,port,ipv6_source=None):
+    def prepare_web_probe(self,peer,*,source_address,port,ipv6_source=None,destinations=None):
         # The owner must provision and exclusively hold the listener set.
         # The probe is never a substitute for canonical policy admission.
         if (not isinstance(self.verify_routes,NativeRelayRouteProof)
                 or self.web_probe is not None or self.verified_web_review is not None):
             raise ValueError('native web probe already owned or unavailable')
-        self.web_probe=NativeWebRouteProof(self,peer,source_address=source_address,port=port,ipv6_source=ipv6_source)
+        self.web_probe=NativeWebRouteProof(self,peer,source_address=source_address,port=port,ipv6_source=ipv6_source,destinations=destinations)
 
     def _verify_route_behavior(self,expected,*,deadline=None):
         web=expected.get('web_review')
@@ -3725,7 +3791,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 or reload_exact!=generation.reload_exact
                 or not isinstance(generation.web_probe,NativeWebRouteProof)
                 or generation.web_probe.peer is not web_resources.peer
-                or generation.web_probe.used or web['ipv6']!=(len(generation.web_probe.sources)==2)):
+                or generation.web_probe.used or web['ipv6']!=(len(generation.web_probe.sources)==2)
+                or generation.web_probe.destinations!=web.get('destinations',{})):
             raise McpTlsError('native web generation requires exact staged resource owner',
                               failure_class='PROXY_CONFIG_INVALID')
     elif web_resources is not None:
