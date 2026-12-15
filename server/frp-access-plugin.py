@@ -387,7 +387,7 @@ class PolicyCache:
 def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=None,
                  relay_session_fence=None, relay_transport_check=None,
                  relay_authority_check=None, relay_native_inventory=None,
-                 relay_source_bindings=None):
+                 relay_source_bindings=None,relay_public_admission=None):
     # The ordinary installed handler never receives these internal callbacks.
     # An isolated session supervisor must provide all three trusted adapters.
     # Neither loopback nor a caller's headers are transport authentication.
@@ -396,6 +396,9 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
     if (session_lane and (relay_fixture_binding is not None or not all(callable(a) for a in adapters))
             or not session_lane and any(a is not None for a in adapters)):
         raise ValueError("incomplete private relay session callback boundary")
+    if relay_public_admission is not None and (
+            not session_lane or relay_source_bindings is None or not callable(relay_public_admission)):
+        raise ValueError("invalid public Web admission boundary")
     if relay_source_bindings is not None:
         import frp_frontend as frontend
         if (not session_lane or not isinstance(relay_source_bindings,frontend.NativeWebIngressSourceBindings)):
@@ -624,6 +627,17 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                     except Exception:
                         self._send_json(200,{"reject":True,"reject_reason":"ingress source unavailable","unchange":True})
                         return
+                verified_public_lease=None
+                if relay_public_admission is not None:
+                    # Observe the live scheduler before opening the request
+                    # policy plane; never acquire a second plane inside it.
+                    try:
+                        verified_public_lease=relay_public_admission(request_scope)
+                        if not isinstance(verified_public_lease,dict):
+                            raise ValueError("verified public Web lease required")
+                    except Exception:
+                        self._send_json(200,{"reject":True,"reject_reason":"web ingress proof unavailable","unchange":True})
+                        return
                 try:
                     plane, load_error, cfg = cache.open_isolated()
 
@@ -658,6 +672,8 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                             extra["validated_revision"] = validated
                         if session_lane:
                             extra["expected_relay_binding"] = request_scope
+                            if verified_public_lease is not None:
+                                extra["verified_public_relay_lease"]=verified_public_lease
                         elif scope is not None:
                             extra["expected_fixture_binding"] = scope
                         verdict = RP.authorize_remote(
@@ -894,7 +910,9 @@ class PrivateWebRelaySupervisor:
                     relay_transport_check=lambda connection:self._transport(lane,connection),
                     relay_authority_check=lambda:self._authority_current(lane),
                     relay_native_inventory=lambda:self._inventory(lane),
-                    relay_source_bindings=lane["source_bindings"])
+                    relay_source_bindings=lane["source_bindings"],
+                    relay_public_admission=(lambda route:self._verified_public_web_lease(lane,route))
+                        if self._qualification_http_port==80 else None)
                 # Shared policy cache; reuse bounded worker implementation.
                 # Keep a small per-lane budget, not 512 workers per owner.
                 class PrivateAccessServer(AccessServer):
@@ -1228,6 +1246,40 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("isolated ingress source authority unavailable")
         accepted=bindings.accept_direct(listener,proxy_name,owner=owner,scheduler=scheduler,accepted=accepted)
         return self._relay_admitted_ingress(lane,bindings,accepted,frontend_peer=owner)
+
+    def _verified_public_web_lease(self,lane,route):
+        """Only the current, proven installed public scheduler can enter policy.
+
+        Called after one-use source correlation, never from request headers,
+        ordinary callbacks, isolated fixtures or high-port qualification.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        with self._lock:
+            scheduler=self._ingress
+            peer=scheduler.peer if scheduler is not None else None
+            lease=lane["lease"]
+            item=scheduler.routes.get(route["publication_id"]) if scheduler is not None else None
+            if (self._qualification_http_port!=80
+                    or type(scheduler) is not SharedRelayIngressScheduler
+                    or self._installed_observer is None
+                    or Path(self._plane.root or "/").resolve()!=Path("/")
+                    or self._lanes.get(lease["lease_id"]) is not lane
+                    or type(peer) is not frontend.NativeWebIngressFrontendPeer
+                    or type(peer.generation) is not tls.NativeInstalledRelayFrontendGeneration
+                    or not peer.installed_resources.transferred
+                    or not scheduler.current()
+                    or item is None or item["lease_id"]!=lease["lease_id"] or item["route"]!=route
+                    or not peer._route_listener_current(route)
+                    or not self._authority_current(lane)):
+                raise ValueError("installed public Web ingress proof unavailable")
+            review=peer.generation.verified_web_review
+            if (review is None or review.get("public_http") is not True or review["http_port"]!=80
+                    or review["plan_digest"]!=lease["scope"]["plan_digest"]
+                    or review["server_epoch"]!=lease["scope"]["server_epoch"]):
+                raise ValueError("installed public Web generation review changed")
+            return deepcopy(lease)
 
     def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode,accepted,scheduler):
         """Only a reviewed, isolated Unix worker can supply a source frame."""

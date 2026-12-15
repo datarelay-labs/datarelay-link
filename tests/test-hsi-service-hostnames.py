@@ -644,6 +644,91 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
+    def test_verified_public_web_lease_uses_existing_remote_policy(self):
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        import drlink_runtime_policy as policy
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        cfg={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+            "deployment_mode":"single443","frp_control_public_port":443,
+            "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(cfg))
+        v24.set_service_object(self.plane,"web-origin",type="tcp",port=19080,application="http",oneshot=True)
+        self.plane.set_object_type("office","network")
+        self.plane.set_object_value("office","198.51.100.0/24")
+        self.plane.set_rule("remote","allow-office")
+        self.plane.set_rule_source("remote","allow-office","office")
+        self.plane.set_rule_destination("remote","allow-office","one")
+        self.plane.set_rule_service("remote","allow-office","tcp",19080)
+        self.plane.set_rule_action("remote","allow-office","allow")
+        self.plane.set_rule_enabled("remote","allow-office",True)
+        v24.ensure_policy_mode(self.plane,"remote","whitelist",oneshot=True)
+        publication=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="web-origin",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
+        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True):
+            lease,control=frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,
+                private_ports=range(18000,18010),lease_seconds=900,shared_control=True)
+        _,csr=frp_frontend.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+        body={"protocol_version":1,"lease_id":lease["lease_id"],"server_epoch":lease["scope"]["server_epoch"],
+              "scope_digest":lease["scope"]["digest"],"csr_pem":csr,"control_review_digest":control["digest"]}
+        with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                mock.patch.object(sync,"_commit_auth_nonce"):
+            issued=frp_frontend.issue_authenticated_web_relay_material(self.plane,verifier,{},json.dumps(body).encode(),shared_control=True)
+        claimed=frp_frontend.claim_web_relay_runtime(self.plane,allocator,issued["lease"])
+        binding=next(iter(claimed["scope"]["routes"].values()))
+        proxy=binding["proxy_name"]
+        def decide(source="198.51.100.9",proof=None,route=binding):
+            args={"proxy_name":proxy,"source_ip":source,"expected_relay_binding":route}
+            if proof is not None:
+                args["verified_public_relay_lease"]=proof
+            # SKIP_ACTIVATION leaves runtime generation zero in this test
+            # root. Simulate its qualification; exercise the real policy
+            # evaluation and durable lease/route checks, not a live reload.
+            with mock.patch.object(policy,"generation_status",return_value={
+                    "healthy":True,"generation":self.plane.current_revision(),
+                    "revision":self.plane.current_revision(),"mismatch":False}):
+                return policy.authorize_remote(self.plane,**args)
+        self.assertEqual(decide()["decision"],"DENY")
+        self.assertEqual(decide(proof=claimed)["decision"],"DENY") # real installed check rejects fixtures
+        rev=self.plane.current_revision()
+        # Only simulate the installed selection. Real durable lease, selector,
+        # policy generation and policy evaluator remain exercised.
+        with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=True):
+            self.assertEqual(decide()["decision"],"DENY")
+            self.assertEqual(decide(proof=issued["lease"])["decision"],"DENY")
+            self.assertEqual(decide(proof=claimed,route={**binding,"generation":999})["decision"],"DENY")
+            allowed=decide(proof=claimed)
+            self.assertEqual(allowed["decision"],"ALLOW",allowed)
+            self.assertEqual(decide(source="203.0.113.9",proof=claimed)["decision"],"DENY")
+            with mock.patch("time.time",return_value=claimed["expires_at"]):
+                self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+            with mock.patch.object(frp_frontend,"plan_pending_web_ingress",
+                    return_value={**plan,"digest":"0"*64}):
+                self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+            with mock.patch.object(policy,"generation_status",return_value={
+                    "healthy":True,"generation":rev,"revision":rev,"mismatch":False}):
+                self.assertEqual(policy.authorize_remote(self.plane,proxy_name=proxy,
+                    source_ip="198.51.100.9")["decision"],"DENY")
+            self.assertEqual(self.plane.current_revision(),rev)
+            self.assertFalse(policy.build_proxy_map(self.plane)[proxy]["enabled"])
+            self.plane.operate("fixture-retire","Retire exact test lease",
+                lambda:frp_frontend._web_relay_store_lease(self.plane,{**claimed,"phase":"RETIRING"}))
+            self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+        row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(publication["id"],)).fetchone()
+        self.assertEqual(tuple(row),(0,None))
+
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket
         import struct

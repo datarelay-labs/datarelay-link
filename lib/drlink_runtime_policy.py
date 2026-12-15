@@ -333,6 +333,7 @@ def authorize_remote(
     validated_revision: Optional[int] = None,
     expected_fixture_binding: Optional[dict] = None,
     expected_relay_binding: Optional[dict] = None,
+    verified_public_relay_lease: Optional[dict] = None,
 ) -> dict:
     """Authorize an inbound NewUserConn using canonical Remote Access rules.
 
@@ -379,6 +380,10 @@ def authorize_remote(
         result["reason"] = REASON_UNMAPPED_PROXY
         return result
 
+    public_web_admitted=False
+    if verified_public_relay_lease is not None and expected_relay_binding is None:
+        result["reason"]="RELAY_SESSION_BINDING_MISMATCH"
+        return result
     if expected_relay_binding is not None:
         # A private native callback carries an additional exact route binding.
         # It is never an activation grant. Keep pending FQDN deny in the common
@@ -414,6 +419,12 @@ def authorize_remote(
             from frp_frontend import _web_ingress_digest
             if _web_ingress_digest(review)!=binding.get("selector_digest"):
                 raise ValueError("relay selector changed")
+            if verified_public_relay_lease is not None:
+                from frp_frontend import assert_current_public_web_admission
+                public_web_admitted=assert_current_public_web_admission(
+                    plane,binding,verified_public_relay_lease) is True
+                if not public_web_admitted:
+                    raise ValueError("public Web activation proof unavailable")
         except Exception:
             result["reason"]="RELAY_SESSION_BINDING_MISMATCH"
             return result
@@ -442,7 +453,7 @@ def authorize_remote(
     result["public_port"] = mapped.get("public_port")
     result["client_label"] = mapped.get("client_label") or None
 
-    if not mapped.get("enabled", True):
+    if not mapped.get("enabled", True) and not public_web_admitted:
         result["reason"] = REASON_SERVICE_DISABLED
         return result
 

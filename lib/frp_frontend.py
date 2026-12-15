@@ -1721,6 +1721,47 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
     return lease,mgmt._with_response_mac(reply,auth)
 
 
+def assert_current_public_web_admission(plane,binding,lease):
+    """Recheck a supervisor-owned installed admission inside the policy snapshot.
+
+    A bare pending binding, high-port fixture, or durable lease by itself
+    is never an activation grant. The caller is the private callback after
+    native peer/source and scheduler proof, not a management API.
+    """
+    import time
+    from frp_server_config import load_config
+    if not plane.conn.in_transaction:
+        raise ValueError('web admission requires coherent policy snapshot')
+    cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+    if not _managed_relay_selected(plane,cfg):
+        raise ValueError('installed public Web selection unavailable')
+    if not isinstance(lease,dict) or not isinstance(binding,dict):
+        raise ValueError('verified lease and binding required')
+    records,_=_web_relay_leases_locked(plane)
+    current=records.get(lease.get('lease_id'))
+    if (current is None or current!=lease or current['phase']!='RESERVED'
+            or 'runtime_claim' not in current
+            or 'control_review' not in current.get('material_receipt',{})
+            or not current['created_at']<=int(time.time())<current['expires_at']):
+        raise ValueError('verified Web lease is not current')
+    scope=current['scope']
+    if scope['routes'].get(binding.get('proxy_name'))!=binding:
+        raise ValueError('verified Web lease route mismatch')
+    plan=plan_pending_web_ingress(plane)
+    if (scope['plan_digest']!=plan['digest'] or scope['server_epoch']!=plan['server_epoch']
+            or plan['topology'].get('public_http') is not True):
+        raise ValueError('verified Web plan changed')
+    selected=[r for r in plan['routes'] if r['id']==binding['publication_id']]
+    if (len(selected)!=1 or selected[0]['state']!='REVIEWED_INTENT'
+            or selected[0].get('desired_enabled') is not True
+            or selected[0]['owner_id']!=scope['owner_id']
+            or selected[0]['proxy_name']!=binding['proxy_name']
+            or selected[0]['generation']!=binding['generation']
+            or selected[0]['selector_digest']!=binding['selector_digest']):
+        raise ValueError('verified Web route is not enabled and current')
+    return True
+
+
 def web_relay_lease_current(plane,allocator,lease):
     """Current-authority callback, false on expiry, revoke or changed route."""
     import time
@@ -3818,8 +3859,9 @@ class NativeWebIngressSourceBindings:
     socket is connected to the exact supervised FRPS child. No HTTP header,
     caller-supplied address or loopback fallback supplies a policy identity.
 
-    This is an isolated source path, not an activation grant. The common
-    Remote Access evaluator still denies pending publications.
+    Source correlation alone is not an activation grant. The common
+    Remote Access evaluator denies pending publications unless the installed
+    public scheduler and exact durable lease separately prove admission.
     """
     def __init__(self,scope,*,authority_current,peer_current,capacity=128):
         import threading
